@@ -145,6 +145,7 @@ import type {
   GeoCoordinateProvenance,
   GeoResolutionSurface,
   OwnedOrderSpatialAuditSnapshot,
+  OwnedOrderSpatialAuditReason,
   OwnedOrderSpatialAuditStopSnapshot,
   ServiceAreaEvaluationResult,
   ServiceProductType,
@@ -4850,20 +4851,25 @@ export class OwnedMobilityService
       })();
     }
     const snapshot = this.captureTenantGovernanceSnapshot();
-    return this.withRollback(
+    const prepared = this.withRollback(
       () =>
-        this.afterMaybePromise(
-          this.prepareTenantBookingUpdate(
-            this.cloneOrder(this.requireBookingOrder(bookingId, tenantId)),
-            command,
-            requestId,
-            null,
-            afterCommit,
-          ),
-          (prepared) => project(prepared),
+        this.prepareTenantBookingUpdate(
+          this.cloneOrder(this.requireBookingOrder(bookingId, tenantId)),
+          command,
+          requestId,
+          null,
+          afterCommit,
         ),
       () => this.restoreTenantGovernanceSnapshot(snapshot),
     );
+    return this.afterMaybePromise(prepared, (committed) => {
+      const result = project(committed);
+      if (afterCommit.length === 0) return result;
+      return (async () => {
+        for (const effect of afterCommit) await effect();
+        return result;
+      })();
+    });
   }
 
   private prepareTenantBookingUpdate(
@@ -4917,13 +4923,6 @@ export class OwnedMobilityService
       );
     }
 
-    const nextDirection = command.direction ?? order.direction ?? undefined;
-    const nextFlightNo = command.flightNo ?? order.flightNo ?? undefined;
-    this.assertBookingRules(
-      businessDispatchSubtype,
-      nextDirection,
-      nextFlightNo,
-    );
     this.requireActiveBookingServiceProduct(businessDispatchSubtype);
 
     if (command.pickupAddressId !== undefined || command.pickup) {
@@ -4972,6 +4971,9 @@ export class OwnedMobilityService
     }
 
     order.businessDispatchSubtype = businessDispatchSubtype;
+    if (businessDispatchSubtype !== originalOrder.businessDispatchSubtype) {
+      order.serviceProductCode = businessDispatchSubtype;
+    }
     order.reservationWindowStart =
       command.reservationWindowStart ?? order.reservationWindowStart;
     order.reservationWindowEnd =
@@ -5004,7 +5006,8 @@ export class OwnedMobilityService
       command.benefitReference === undefined
         ? order.benefitReference
         : this.normalizeNullableText(command.benefitReference);
-    order.direction = command.direction ?? order.direction;
+    order.direction =
+      command.direction === undefined ? order.direction : command.direction;
     order.flightNo =
       command.flightNo === undefined
         ? order.flightNo
@@ -5038,6 +5041,56 @@ export class OwnedMobilityService
       );
       order.modifiableUntil = bookingWindow.modifiableUntil;
       order.cancelableUntil = bookingWindow.cancelableUntil;
+    }
+
+    // Compare resolved, normalized values, not the presence of resent fields.
+    const routeStop = (stop: AddressPayload) => [
+      stop.address.trim(),
+      stop.addressId ?? null,
+      stop.lat ?? null,
+      stop.lng ?? null,
+      stop.placeId ?? null,
+    ];
+    const routeChanged =
+      order.businessDispatchSubtype !== originalOrder.businessDispatchSubtype ||
+      order.direction !== originalOrder.direction ||
+      JSON.stringify(routeStop(order.pickup)) !==
+        JSON.stringify(routeStop(originalOrder.pickup)) ||
+      JSON.stringify(routeStop(order.dropoff)) !==
+        JSON.stringify(routeStop(originalOrder.dropoff));
+    this.assertBookingRules(
+      businessDispatchSubtype,
+      order.direction,
+      order.flightNo,
+      routeChanged,
+    );
+    if (routeChanged) {
+      const previousSnapshot = order.spatialAudit
+        ? this.cloneSpatialAuditSnapshot(order.spatialAudit)
+        : null;
+      order.spatialAudit = null;
+      order.complianceFlags = order.complianceFlags.filter(
+        (flag) =>
+          ![
+            "service_area_legacy_text_manual_review",
+            "service_area_manual_review",
+            "service_area_serviceable",
+          ].includes(flag),
+      );
+      const spatialContext = this.resolveBookingSpatialAuditContext(order);
+      this.applyServiceAreaCreationPolicy(order, spatialContext, requestId, {
+        reason: "booking_update",
+        previousSnapshot,
+        deferAudit: true,
+      });
+      if (order.spatialAudit)
+        afterCommit.push(async () => {
+          await this.recordSpatialAuditSnapshot(
+            order,
+            spatialContext,
+            requestId,
+          );
+        });
     }
 
     const nextApprovalSnapshot =
@@ -11134,7 +11187,21 @@ export class OwnedMobilityService
     >,
     direction?: "pickup" | "dropoff" | null,
     flightNo?: string | null,
+    requireAirportDirection = true,
   ) {
+    if (
+      businessDispatchSubtype === "credit_card_airport_transfer" &&
+      requireAirportDirection &&
+      direction !== "pickup" &&
+      direction !== "dropoff"
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "VALIDATION_ERROR",
+        "Airport transfer direction must be pickup or dropoff.",
+        { field: "direction" },
+      );
+    }
     if (
       businessDispatchSubtype === "credit_card_airport_transfer" &&
       direction === "pickup" &&
@@ -14861,8 +14928,17 @@ export class OwnedMobilityService
     order: OwnedOrderRecord,
     context: SpatialAuditContext,
     requestId?: string,
+    options?: {
+      reason: OwnedOrderSpatialAuditReason;
+      previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null;
+      deferAudit?: boolean;
+    },
   ): void {
-    const resolution = this.resolveServiceAreaGate(order);
+    const evaluationAt =
+      options?.reason === "booking_update"
+        ? new Date().toISOString()
+        : undefined;
+    const resolution = this.resolveServiceAreaGate(order, evaluationAt);
     if (!resolution) {
       return;
     }
@@ -14871,8 +14947,12 @@ export class OwnedMobilityService
       order,
       resolution,
       context,
+      options?.reason,
+      options?.previousSnapshot,
+      evaluationAt,
     );
-    this.recordSpatialAuditSnapshot(order, context, requestId);
+    if (!options?.deferAudit)
+      this.recordSpatialAuditSnapshot(order, context, requestId);
 
     const { evaluation, missingItems } = resolution;
     if (missingItems.length > 0) {
@@ -14949,18 +15029,31 @@ export class OwnedMobilityService
 
   private resolveServiceAreaGate(
     order: OwnedOrderRecord,
+    evaluationAt?: string,
   ): ServiceAreaGateResolution | null {
-    if (order.spatialAudit) {
-      return this.resolveServiceAreaGateFromSnapshot(order.spatialAudit);
-    }
-
-    if (!this.serviceAreaService) {
-      return null;
-    }
-
     const serviceProductType = this.resolveServiceProductCodeForOrder(order);
     const pickup = this.toServiceAreaPoint(order.pickup);
     const dropoff = this.toServiceAreaPoint(order.dropoff);
+    const direction = order.direction;
+    if (
+      serviceProductType === "credit_card_airport_transfer" &&
+      direction !== "pickup" &&
+      direction !== "dropoff"
+    ) {
+      // Persisted legacy records stay readable. Missing declared intent is a
+      // non-overridable dispatch block, never an inferred or generic success.
+      return {
+        serviceProductType,
+        pickup,
+        dropoff,
+        missingItems: ["airport_transfer_direction"],
+        evaluation: null,
+      };
+    }
+    if (order.spatialAudit) {
+      return this.resolveServiceAreaGateFromSnapshot(order.spatialAudit);
+    }
+    if (!this.serviceAreaService) return null;
     const missingItems = [
       ...(pickup ? [] : ["pickup_coordinates"]),
       ...(dropoff ? [] : ["dropoff_coordinates"]),
@@ -14987,19 +15080,20 @@ export class OwnedMobilityService
     }
 
     const evaluation =
-      serviceProductType === "credit_card_airport_transfer" && dropoff
+      serviceProductType === "credit_card_airport_transfer" &&
+      dropoff &&
+      (direction === "pickup" || direction === "dropoff")
         ? this.serviceAreaService.evaluateAirportTransferRoute({
             pickup,
             dropoff,
-            // The shared evaluator validates direction at runtime as well.
-            direction: order.direction as "pickup" | "dropoff",
-            requestedAt: order.createdAt,
+            direction,
+            requestedAt: evaluationAt ?? order.createdAt,
           })
         : this.serviceAreaService.evaluate({
             serviceProductType,
             pickup,
             ...(dropoff ? { dropoff } : {}),
-            requestedAt: order.createdAt,
+            requestedAt: evaluationAt ?? order.createdAt,
           });
 
     return {
@@ -15034,17 +15128,29 @@ export class OwnedMobilityService
     order: OwnedOrderRecord,
     resolution: ServiceAreaGateResolution,
     context: SpatialAuditContext,
+    reason: OwnedOrderSpatialAuditReason = "booking_creation",
+    previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null,
+    evaluationAt?: string,
   ): OwnedOrderSpatialAuditSnapshot {
     const evaluation = resolution.evaluation
       ? this.cloneServiceAreaEvaluation(resolution.evaluation)
       : null;
     const decision = evaluation?.decision ?? "manual_review";
+    const previousSnapshots = (previousSnapshot?.previousSnapshots ?? []).map(
+      (snapshot) => this.cloneSpatialAuditSnapshot(snapshot),
+    );
+    if (previousSnapshot) {
+      const previous = this.cloneSpatialAuditSnapshot(previousSnapshot);
+      delete previous.previousSnapshots;
+      previousSnapshots.push(previous);
+    }
 
     return {
       snapshotId: randomUUID(),
       snapshotVersion: 1,
-      capturedAt: new Date().toISOString(),
-      capturedReason: "booking_creation",
+      capturedAt: evaluationAt ?? new Date().toISOString(),
+      capturedReason: reason,
+      ...(previousSnapshots.length > 0 ? { previousSnapshots } : {}),
       actorId: context.actorId,
       actorType: context.actorType,
       surface: context.surface,
@@ -15148,11 +15254,19 @@ export class OwnedMobilityService
         actorType: context.actorType,
         tenantId: order.tenantId,
         moduleName: "order",
-        actionName: "order.spatial_audit.snapshot_created",
+        actionName:
+          order.spatialAudit.capturedReason === "booking_update"
+            ? "order.spatial_audit.snapshot_updated"
+            : "order.spatial_audit.snapshot_created",
         resourceType: "order",
         resourceId: order.orderId,
         newValuesSummary: {
           snapshotId: order.spatialAudit.snapshotId,
+          capturedReason: order.spatialAudit.capturedReason,
+          previousSnapshotIds:
+            order.spatialAudit.previousSnapshots?.map(
+              (snapshot) => snapshot.snapshotId,
+            ) ?? [],
           decision: order.spatialAudit.decision,
           surface: order.spatialAudit.surface,
           serviceProductType: order.spatialAudit.serviceProductType,
@@ -15193,8 +15307,9 @@ export class OwnedMobilityService
 
     const { evaluation, missingItems, serviceProductType } = resolution;
     const missingCoordinates = missingItems.length > 0;
+    const missingIntent = missingItems.includes("airport_transfer_direction");
     const decision = evaluation?.decision ?? "manual_review";
-    const blocked = decision === "not_serviceable";
+    const blocked = missingIntent || decision === "not_serviceable";
     const reviewRequired =
       !blocked && (missingCoordinates || decision === "manual_review");
     const state: ComplianceGateState = blocked
@@ -15225,8 +15340,9 @@ export class OwnedMobilityService
             : "submitted",
       evidenceRefs,
       missingItems,
-      nextAction:
-        state === "clear"
+      nextAction: missingIntent
+        ? "Declare pickup or dropoff on this airport booking before dispatch."
+        : state === "clear"
           ? "Pickup and dropoff coordinates are serviceable for the selected service product."
           : blocked
             ? this.resolveServiceAreaMessage(
@@ -15240,8 +15356,11 @@ export class OwnedMobilityService
                   "Ops must review this stop policy before dispatch.",
                 ),
       reviewerLabel: state === "clear" ? null : "ops dispatch / service area",
-      overrideAllowed: state !== "clear",
-      overrideActors: state === "clear" ? [] : ["ops_user", "platform_admin"],
+      overrideAllowed: !missingIntent && state !== "clear",
+      overrideActors:
+        missingIntent || state === "clear"
+          ? []
+          : ["ops_user", "platform_admin"],
       impacts: [
         {
           stage: "dispatch",
@@ -15359,6 +15478,13 @@ export class OwnedMobilityService
   ): OwnedOrderSpatialAuditSnapshot {
     return {
       ...snapshot,
+      ...(snapshot.previousSnapshots
+        ? {
+            previousSnapshots: snapshot.previousSnapshots.map((previous) =>
+              this.cloneSpatialAuditSnapshot(previous),
+            ),
+          }
+        : {}),
       stops: snapshot.stops.map((stop) => ({
         ...stop,
         location: stop.location ? { ...stop.location } : null,

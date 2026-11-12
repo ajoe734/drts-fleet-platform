@@ -103,6 +103,7 @@ function createOwnedMobilityService(
     auditNotificationService as never,
   );
 
+  const serviceAreaService = new ServiceAreaService();
   const service = new OwnedMobilityService(
     regulatoryRegistryService as never,
     auditNotificationService as never,
@@ -117,13 +118,14 @@ function createOwnedMobilityService(
     undefined,
     undefined,
     undefined,
-    new ServiceAreaService(),
+    serviceAreaService,
   );
 
   return {
     service,
     auditLogs,
     persistedWrites,
+    serviceAreaService,
   };
 }
 
@@ -184,8 +186,38 @@ it("writes cross-surface persisted anti-bypass proof for fleets closeout", async
     );
   expect(partnerVerification.verificationStatus).toBe("eligible");
 
-  const { service, auditLogs, persistedWrites } =
+  const { service, auditLogs, persistedWrites, serviceAreaService } =
     createOwnedMobilityService(tenantPartnerService);
+
+  // This SIM fixture declares a terminal-to-terminal dropoff at Terminal 2.
+  // It does not stand in for normal city-to-airport product acceptance.
+  // Publish the airport identity through the original governance operations;
+  // the global legacy coverage seed is not itself an airport declaration.
+  const airportContext = {
+    actorId: "map-closeout-sim-operator",
+    actorType: "platform_admin" as const,
+    requestId: "req-map-closeout-sim-airport-identity",
+  };
+  const airportIdentity = await serviceAreaService.createServiceArea(
+    {
+      areaCode: "UNIT_SIM_MAP_CLOSEOUT_AIRPORT_IDENTITY",
+      displayName: "SIM published airport identity for map closeout",
+      geometry: {
+        type: "circle",
+        center: { lat: 25.0797, lng: 121.2342 },
+        radiusMeters: 6500,
+      },
+      serviceProductTypes: ["credit_card_airport_transfer"],
+      effectiveFrom: "2020-01-01T00:00:00.000Z",
+      metadata: { airportIataCode: "TPE", externalFacts: "SIM" },
+    },
+    airportContext,
+  );
+  await serviceAreaService.publishServiceArea(
+    airportIdentity.record.serviceAreaId,
+    {},
+    airportContext,
+  );
 
   const tenantServiceable = await service.createTenantBooking(
     {
@@ -282,6 +314,7 @@ it("writes cross-surface persisted anti-bypass proof for fleets closeout", async
   const partnerServiceable = await service.createTenantBooking(
     {
       businessDispatchSubtype: "credit_card_airport_transfer",
+      direction: "dropoff",
       reservationWindowStart: "2026-07-11T12:00:00.000Z",
       reservationWindowEnd: "2026-07-11T13:00:00.000Z",
       partnerEntrySlug: "acme",
@@ -474,6 +507,7 @@ it("writes cross-surface persisted anti-bypass proof for fleets closeout", async
   const partnerCoordinateLess = await service.createTenantBooking(
     {
       businessDispatchSubtype: "credit_card_airport_transfer",
+      direction: "dropoff",
       reservationWindowStart: "2026-07-11T16:00:00.000Z",
       reservationWindowEnd: "2026-07-11T17:00:00.000Z",
       partnerEntrySlug: "acme",

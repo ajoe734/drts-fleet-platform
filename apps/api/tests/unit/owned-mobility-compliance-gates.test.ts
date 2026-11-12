@@ -325,6 +325,7 @@ describe("OwnedMobilityService compliance gates", () => {
     service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         partnerEntrySlug: "bank-airport-alpha",
         eligibilityVerificationId: "elig-001",
         pickup: { address: "Pickup" },
