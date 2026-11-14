@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useState } from "react";
 import type { FareVersion } from "@drts/contracts";
 import { createBookingClient } from "./booking-screen";
@@ -11,13 +12,14 @@ import {
   PlanScreen,
 } from "./plan-screen";
 import { AuthAlert, P5, P5Btn } from "../auth/ui";
-import { BOOK_T as T } from "../../lib/booking/translations";
 
 /**
  * Public 費用與優惠說明 (E-19a, /fees) and 計費說明 (E-05, /fares). Both read
  * only the public tariff API; neither needs or touches a passenger account.
  */
 export function PublicFareScreen({ kind }: { kind: "fees" | "fares" }) {
+  const { booking: T } = usePassengerMessages();
+
   const [client] = useState(createBookingClient);
   const [fare, setFare] = useState<FareVersion>();
   const [failed, setFailed] = useState(false);

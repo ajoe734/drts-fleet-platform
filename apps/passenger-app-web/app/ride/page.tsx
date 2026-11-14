@@ -1,6 +1,6 @@
 "use client";
 
-import { RIDE_T as T } from "../../components/demo/translations";
+import { usePassengerMessages } from "../../lib/i18n";
 
 import { Suspense } from "react";
 import { useSearchParams } from "next/navigation";
@@ -30,6 +30,8 @@ function RideContent() {
 }
 
 export default function Ride() {
+  const { demoRide: T } = usePassengerMessages();
+
   return (
     <Suspense fallback={<p role="status">{T.message016}</p>}>
       <RideContent />

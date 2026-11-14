@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../locale-config";
+
 export const PAY_T = {
   title: "付款方式",
   login: "重新登入",
@@ -38,3 +40,54 @@ export const PAY_T = {
   expired: "已到期",
   expiry: "到期",
 } as const;
+
+export const enUS: LocalizedResource<typeof PAY_T> = {
+  title: "Payment methods",
+  login: "Sign in again",
+  loading: "Loading payment methods...",
+  failed: "Unable to confirm payment methods. Please reload.",
+  retry: "Reload",
+  creditCards: "Credit cards",
+  empty: "No payment card set up",
+  default: "Default payment card",
+  makeDefault: "Set as default",
+  remove: "Delete",
+  removeTitle: "Confirm card deletion",
+  removeQuestion: "Are you sure you want to delete this card?",
+  confirmRemove: "Confirm deletion",
+  cancel: "Cancel",
+  add: "Add credit card",
+  addTitle: "Add credit card",
+  bind: "Link card",
+  bindingFailed:
+    "Card linking failed or the issuer declined it. Use another card.",
+  updateFailed:
+    "The payment method update is incomplete. Reload or contact support.",
+  unknown:
+    "The payment result is unconfirmed. Do not link the card again; contact support.",
+  pending:
+    "Card linking is awaiting confirmation. No completion result has been received; do not link it again.",
+  verify:
+    "This card requires verification by the payment provider. Linking is not complete.",
+  verifyLink: "Continue to payment-provider verification",
+  verifyUnavailable:
+    "An approved verification URL is not configured. Contact support.",
+  fieldsUnavailable:
+    "Payment-provider card fields are not configured. Cards cannot currently be added.",
+  fieldsPlaceholder: "PSP Hosted Fields card component",
+  synthetic:
+    "Test card fields: provides a synthetic one-time credential only, not proof of a real payment.",
+  back: "Back to card list",
+  selected: "Current selection",
+  choose: "Choose a payment method",
+  noCard: "Set up a payment card before booking a ride.",
+  afterTrip:
+    "Payment is charged automatically after the trip. No payment is needed in the vehicle.",
+  unpaid: "A trip payment failed. Settle it before booking another ride.",
+  unpaidHelp:
+    "Updating your card does not settle the outstanding trip. Contact support about that trip.",
+  support: "Contact support (02-2944-0985)",
+  paymentStatus: "Payment status",
+  expired: "Expired",
+  expiry: "Expires",
+};

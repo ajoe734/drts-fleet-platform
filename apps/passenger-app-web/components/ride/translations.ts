@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../../lib/locale-config";
+
 // A public announcement needs a real ISO calendar day; Date parsing alone
 // normalizes impossible February dates and accepts non-ISO strings such as 0.
 export function parsePublicFareEffectiveDate(value: unknown): Date | null {
@@ -188,4 +190,181 @@ export const t = {
   ShareUnsupported: "此瀏覽器不支援檔案分享，請改用「下載 PDF」",
   ShareFailed: "分享失敗，請重試或改用「下載 PDF」",
   ShareRetry: "重試準備分享",
+};
+
+export const enUS: LocalizedResource<typeof t> = {
+  FareChangeRule:
+    "The fare may change if you request a different destination or additional stops, or if a toll is legally payable. For a fixed-price ride, the amount payable at confirmation applies.",
+  EstRouteAndFare: "Estimated route and fare",
+  RetryOrContactSupport: "Try again later or contact customer support",
+  FareChangeRuleShort:
+    "The fare may change if you request a different destination or additional stops, or if a toll is legally payable.",
+  PaymentStatus: "Payment status",
+  EReceipt: "Electronic ride certificate",
+  ReceiptPreparing: "Preparing your ride certificate",
+  ReceiptNotGenerated:
+    "The certificate has not been generated. You can read it again, but this page does not request reissuance from the backend.",
+  CannotReadReceipt: "Unable to read the complete ride certificate",
+  NoMockData:
+    "Missing fields are not filled with demonstration data. Error code: ",
+  RatingSubmitted: "Rating submitted",
+  RatingPrefix: "You rated this ride ",
+  RatingSuffix: " stars. Ratings cannot be changed after submission.",
+  ServiceRating: "Service rating",
+  RequiredMark: "*Required",
+  PickStarScore: "Select a star rating",
+  SubmitRating: "Submit rating",
+  RatingUnavailable: "Rating is currently unavailable",
+  LeaveComment: "Additional comments (optional)",
+  NeedSupportContact: "Would you like customer support to contact you?",
+  NeedSupportContactDetail:
+    "Submitting with this enabled automatically creates a complaint case",
+  TripSummary: "This ride",
+  SummaryPickup: "Pickup",
+  SummaryDropoff: "Destination",
+  SummaryTime: "Time",
+  SummaryPlateDriver: "License plate · driver",
+  SummaryFare: "Fare",
+  FareBreakdownCollapse: "Collapse ▴",
+  FareBreakdownExpand: "Expand ▾",
+  CertificateFootnote: (receiptNo: string) =>
+    `Certificate number ${maskReceiptNo(receiptNo)} · personal data masked`,
+  ThanksForRating: "Thank you for your rating",
+  RatingHelps: "Your feedback helps us maintain service quality.",
+  CannotContactDriver: "The driver cannot be contacted directly right now",
+  RetryContactDriver: "Try contacting the driver again",
+  ContactSupportInstead:
+    "Contact customer support instead; we can help relay your message.",
+  ContactSupportPhone: "Contact support: 02-2944-0985",
+  SeatbeltReminder: "Keep your seat belt fastened throughout the ride",
+  SeatbeltBoth: "Passengers in both front and rear seats must wear seat belts.",
+  ReservationOnly: "This service accepts advance bookings only",
+  AuthoritativeContact:
+    "Use the contact and complaint information recorded for this ride",
+  CancelRide: "Cancel ride",
+  CancelFree: "No cancellation fee",
+  CancelFreeDuringReassign: "No cancellation fee during reassignment",
+  PublicFareLoading: "Loading public fares…",
+  PublicFareUnavailable:
+    "Public fares are currently unavailable. Please try again later.",
+  ViewReceipt: "View electronic ride certificate",
+  BackToHome: "Back to home",
+  BackToRide: "Back to ride",
+  Refresh: "Refresh",
+  ContactSupport: "Contact support",
+  Requote: "Get a new quote",
+  NoConfirmBeforeQuote:
+    "Your order will not be confirmed before the formal quote is ready",
+  DispatchIncomplete: "Dispatch information is incomplete",
+  CurrentRegulation:
+    "This page discloses the current fares announced by the competent authority",
+  ArrangingVehicle: "Arranging a suitable vehicle for you",
+  WheelchairRequirement: "Wheelchair requirements",
+  ArrangingAnother: "Arranging another vehicle for you",
+  Unassigned: "Assignment cancelled",
+  DriverContact: "Contact driver",
+  Vehicle: "Vehicle",
+  GettingDriverLocation: "Getting driver location",
+  RideMap: "Ride map",
+  PickupLabel: "Pickup: ",
+  DropoffLabel: "Destination: ",
+  LocationUpdated5sAgo: "Location updated 5 seconds ago",
+  DriverLocationDelayed: "Driver location updates are slightly delayed",
+  LiveRouteEstimateUnavailable:
+    "Arrival time and remaining distance cannot currently be estimated",
+  YourVehicleAndDriver: "Your vehicle and driver",
+  LicenseValid: "Practice registration valid",
+  ValidUntil: "· Valid until",
+  ReviewsCount: "reviews",
+  NewDriver: "New driver",
+  NoReviewsYet: "No ride reviews yet",
+  CurrentFareTable: "Current fare table",
+  AlreadyEffective: "In effect",
+  VersionInfo: (version: string, effectiveAt: string) => {
+    const versionStamp = `Version ${version} · effective date ${effectiveAt}`;
+    const effectiveDate = parsePublicFareEffectiveDate(effectiveAt);
+    if (!effectiveDate) return versionStamp;
+    const date = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Taipei",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    }).format(effectiveDate);
+    return `Taxi fares announced by Taipei City Government (effective ${date}) · ${versionStamp}`;
+  },
+  FareChangeRuleTitle: "Fare change rules",
+  Cancel: "Cancel",
+  AppTitle: "SmartTransport",
+  Loading: "Loading…",
+  MyRides: "My rides",
+  InProgress: "In progress",
+  History: "History",
+  NoRideHistory: "No ride history yet",
+  WriteReview: "⭐ Leave a rating",
+  ComplaintAndLostFound: "Complaints and lost-property form",
+  FormSubmitted: "Form submitted",
+  ComplaintPlaceholder:
+    "Describe your issue. For lost property, describe the item…",
+  Retry: "Try again",
+  ComplaintServiceIssue: "Driver service quality",
+  ComplaintFareIssue: "Fare issue",
+  ComplaintLostItem: "Find lost property",
+  ComplaintOther: "Other",
+  LostItemPlaceholder: "Lost-item description",
+  AgreeToContact:
+    "I agree to customer support contacting me through 02-2944-0985 or the contact information I provided",
+  ComplaintSubmitted: "Submitted",
+  ConfirmSubmit: "Confirm submission",
+  Submitting: "Submitting…",
+  StarLabels: [
+    "Very poor",
+    "Unsatisfied",
+    "Average",
+    "Satisfied",
+    "Very satisfied",
+  ],
+  RatingNotice:
+    "Ratings cannot be changed after submission. They are shared anonymously with the driver and used to manage driver service quality.",
+  DownloadPdf: "Download PDF",
+  DownloadHtml: "Download HTML",
+  EReceiptIframeTitle: "Electronic Receipt",
+  CannotLoadReceiptDetails:
+    "Unable to load the complete electronic receipt details",
+  WellDone: "What went well? (select all that apply)",
+  NeedsImprovement: "What could improve? (select all that apply)",
+  DesignPending: "(Screen design pending)",
+  RideCancelledThisTrip: "This ride was cancelled",
+  RideCancelledNote: "The ride was cancelled. No subsequent charge was made.",
+  RideHistory: "Ride records",
+  NoActiveRides: "There are currently no ride records",
+  BookRide: "Book a ride",
+  ActiveRideTitle: "Ride in progress",
+  ViewRide: "View ride",
+  ComplaintReceived: "We have received your issue",
+  ComplaintCaseNumber: "Complaint case number",
+  ComplaintCaseReferenceHint:
+    "Keep this case number. Provide it and the original ride information when contacting customer support.",
+  ComplaintResultUnconfirmed:
+    "No complaint case number has been received. Keep your original message and try again later.",
+  ComplaintProcessingNotice:
+    "Customer support will handle your issue as soon as possible and contact you if needed.",
+  IssueCategory: "Issue category",
+  LostItemDesc: "Lost-item description",
+  DetailDescription: "Details",
+  RideCancelledDetail:
+    "This ride was cancelled. Make a new booking if you still need a ride, or contact customer support for help.",
+  OrderNumber: "Order number",
+  CancellationTime: "Cancellation time",
+  PickupLocation: "Pickup location",
+  DropoffLocation: "Destination",
+  SharePdfPreparing: "Preparing a PDF to share…",
+  SharePdfReady: "PDF ready to share",
+  SharePdf: "Share",
+  ShareInProgress: "Sharing…",
+  ShareFinished: "Sharing completed",
+  ShareCancelled: "Sharing cancelled",
+  ShareUnsupported:
+    "This browser does not support file sharing. Use Download PDF instead.",
+  ShareFailed: "Sharing failed. Try again or use Download PDF.",
+  ShareRetry: "Retry preparing the file to share",
 };

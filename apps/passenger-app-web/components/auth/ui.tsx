@@ -1,3 +1,5 @@
+import { usePassengerLocale } from "../../lib/i18n";
+import { localizePassengerContent } from "../../lib/locale-presentation";
 import type { CSSProperties, ReactNode } from "react";
 import { P5Icon, P5Header, P5Card } from "../p5-ui";
 import {
@@ -139,6 +141,7 @@ export function AuthAlert({
   children: ReactNode;
   kind?: "danger" | "warn" | "info";
 }) {
+  const { locale } = usePassengerLocale();
   const colors =
     kind === "warn"
       ? [P5.warnBg, P5.warnBd, P5.warn]
@@ -157,7 +160,7 @@ export function AuthAlert({
         fontSize: 14,
       }}
     >
-      {children}
+      {localizePassengerContent(children, locale)}
     </div>
   );
 }

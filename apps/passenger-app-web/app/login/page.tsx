@@ -1,16 +1,19 @@
 "use client";
+import { usePassengerAuth } from "../../lib/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { AuthProvider } from "@drts/passenger-client";
 import { createAuthClient } from "../../lib/auth/client";
 import { redirectToProvider } from "../../lib/auth/navigation";
 import { authError } from "../../lib/auth/otp-state";
-import { providerLabel, t } from "../../lib/auth/translations";
+
 import { AuthScreen, AuthAlert, P5Btn, P5 } from "../../components/auth/ui";
 import { OtpFlow } from "../../components/auth/otp-flow";
 import { ConsentGate } from "../../components/auth/consent-gate";
 
 export default function LoginPage() {
+  const { t, providerLabel } = usePassengerAuth();
+
   const router = useRouter();
   const [client] = useState(createAuthClient);
   const [providers, setProviders] = useState<AuthProvider[]>([]);

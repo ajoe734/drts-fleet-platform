@@ -1,5 +1,8 @@
 "use client";
-import { t } from "../../components/ride/translations";
+import type { PassengerLocale } from "../../lib/locale-config";
+import { localizePassengerText } from "../../lib/locale-presentation";
+import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
+
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { passengerClient } from "../../lib/client";
@@ -15,21 +18,25 @@ import {
   P5Icon,
 } from "../../components/p5-ui";
 
-function formatFare(ride: PassengerRideAuthorityView): string {
+function formatFare(
+  ride: PassengerRideAuthorityView,
+  locale: PassengerLocale = "zh-TW",
+): string {
   const fareMinor =
     ride.receipt?.amountMinor ??
     ride.assignment?.routeFare?.payableFareMinor ??
     ride.assignment?.routeFare?.estimatedFareMinor ??
     (ride.order as any)?.estimatedFareMinor;
   if (fareMinor !== undefined && fareMinor !== null) {
-    return `車資 NT$ ${Math.round(fareMinor / 100)}`;
+    return `${locale === "en-US" ? "Fare" : "車資"} NT$ ${Math.round(fareMinor / 100)}`;
   }
-  return "車資 --";
+  return localizePassengerText("車資 --", locale);
 }
 
-function formatTime(iso: string): string {
+function formatTime(iso: string, locale: PassengerLocale = "zh-TW"): string {
   try {
     const d = new Date(iso);
+    if (locale === "en-US") return d.toLocaleString(locale, { hour12: false });
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   } catch {
     return iso;
@@ -37,6 +44,10 @@ function formatTime(iso: string): string {
 }
 
 export default function RidesListPage() {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   const [isDemo, setIsDemo] = useState(false);
   const [active, setActive] = useState<PassengerRideAuthorityView[]>([]);
   const [history, setHistory] = useState<PassengerRideAuthorityView[]>([]);
@@ -130,7 +141,7 @@ export default function RidesListPage() {
   if (error) {
     return (
       <div style={{ padding: 20, color: passengerChrome.text }}>
-        <p>{error}</p>
+        <p>{error && localizePassengerText(error, locale)}</p>
         <button onClick={loadInitial} style={{ padding: "8px 16px" }}>
           {t.Retry}
         </button>
@@ -152,7 +163,10 @@ export default function RidesListPage() {
         }}
       >
         <P5Phone url="ride.smarttransport.tw/rides">
-          <P5Header status="行程紀錄" order="" />
+          <P5Header
+            status={localizePassengerText("行程紀錄", locale)}
+            order=""
+          />
           <div
             style={{
               padding: "32px 14px",
@@ -224,7 +238,7 @@ export default function RidesListPage() {
                   marginBottom: 4,
                 }}
               >
-                {formatTime(ride.order.requestedPickupAt)}
+                {formatTime(ride.order.requestedPickupAt, locale)}
               </div>
               <div style={{ fontSize: 14 }}>{ride.order.pickup.address}</div>
               <div style={{ marginTop: 8 }}>
@@ -259,7 +273,13 @@ export default function RidesListPage() {
             return (
               <P5Card
                 key={ride.order.orderId}
-                title={isCompleted ? "已完成" : isCancelled ? "已取消" : "行程"}
+                title={
+                  isCompleted
+                    ? localizePassengerText("已完成", locale)
+                    : isCancelled
+                      ? localizePassengerText("已取消", locale)
+                      : localizePassengerText("行程", locale)
+                }
                 dimmed={isCancelled}
               >
                 <Link
@@ -285,13 +305,13 @@ export default function RidesListPage() {
                           marginBottom: 4,
                         }}
                       >
-                        {formatTime(ride.order.requestedPickupAt)}
+                        {formatTime(ride.order.requestedPickupAt, locale)}
                       </div>
                       <div style={{ fontSize: 14, fontWeight: 600 }}>
                         {isCompleted
-                          ? formatFare(ride)
+                          ? formatFare(ride, locale)
                           : isCancelled
-                            ? "乘客取消"
+                            ? localizePassengerText("乘客取消", locale)
                             : ride.order.pickup.address}
                       </div>
                       <div
@@ -355,7 +375,9 @@ export default function RidesListPage() {
                   color: passengerChrome.text,
                 }}
               >
-                {loadingMore ? "載入中..." : "載入更多"}
+                {loadingMore
+                  ? localizePassengerText("載入中...", locale)
+                  : localizePassengerText("載入更多", locale)}
               </button>
             </div>
           ) : null}

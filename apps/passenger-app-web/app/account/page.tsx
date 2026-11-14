@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerAuth } from "../../lib/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -15,7 +16,7 @@ import {
   type OtpProvider,
   type OtpPurpose,
 } from "../../lib/auth/otp-state";
-import { t, providerLabel } from "../../lib/auth/translations";
+
 import {
   AuthScreen,
   AuthAlert,
@@ -29,6 +30,8 @@ import { OtpFlow } from "../../components/auth/otp-flow";
 
 type Screen = "account" | "identities" | "logout" | "delete" | "deleted";
 export default function AccountPage() {
+  const { providerLabel, t } = usePassengerAuth();
+
   const router = useRouter();
   const [client] = useState(createAuthClient);
   const [account, setAccount] = useState<PassengerAccount | null>(null);

@@ -1,5 +1,5 @@
 "use client";
-import { t } from "./translations";
+import { usePassengerMessages } from "../../lib/i18n";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -18,6 +18,8 @@ const TERMINAL_PAYMENT_STATUSES = new Set(["refunded"]);
 type PaymentRead = { status?: string } | null;
 
 export function ReviewRideControls({ orderId }: { orderId: string }) {
+  const { review: t } = usePassengerMessages();
+
   // The trial shows its own test-driver controls without the rehearsal UUID.
   const trial = useTrialMode();
   const review = useReviewDemo() && !trial;

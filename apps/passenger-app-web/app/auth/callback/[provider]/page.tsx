@@ -1,8 +1,9 @@
 "use client";
+import { usePassengerAuth } from "../../../../lib/i18n";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useParams, useSearchParams } from "next/navigation";
 import { createAuthClient } from "../../../../lib/auth/client";
-import { t } from "../../../../lib/auth/translations";
+
 import {
   AuthScreen,
   AuthAlert,
@@ -13,6 +14,8 @@ import { ConsentGate } from "../../../../components/auth/consent-gate";
 import { PassengerApiError } from "@drts/passenger-client";
 
 function OAuthCallbackContent() {
+  const { t } = usePassengerAuth();
+
   const router = useRouter();
   const params = useParams();
   const search = useSearchParams();
@@ -105,6 +108,8 @@ function OAuthCallbackContent() {
 }
 
 export default function OAuthCallbackPage() {
+  const { t } = usePassengerAuth();
+
   return (
     <Suspense
       fallback={

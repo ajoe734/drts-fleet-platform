@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import { useRouter } from "next/navigation";
 import type { PassengerPaymentMethod } from "@drts/contracts";
 import {
@@ -7,13 +8,18 @@ import {
   passengerPaymentDisplay,
 } from "../../../../packages/passenger-client/src/payment/state";
 import { AuthAlert, P5Btn, P5 } from "../auth/ui";
-import { PAY_T as T } from "../../lib/payment/translations";
-import { BOOK_T } from "../../lib/booking/translations";
+import { getPassengerMessages } from "../../lib/translations";
+import type { PassengerLocale } from "../../lib/locale-config";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
 /** Passenger-facing card name: the nonproduction PSP's internal card type
  * "synthetic" reads 測試卡 and a brandless card reads 信用卡; real brands
  * (VISA, JCB…) and the demo's 示意卡 are shown as issued. */
-export function passengerCardLabel(method: PassengerPaymentMethod): string {
+export function passengerCardLabel(
+  method: PassengerPaymentMethod,
+  locale: PassengerLocale = "zh-TW",
+): string {
+  const { booking: BOOK_T, payment: T } = getPassengerMessages(locale);
   const type = method.cardType.trim();
   const cardType = /^synthetic$/i.test(type)
     ? BOOK_T.testCard
@@ -24,6 +30,8 @@ export function passengerCardLabel(method: PassengerPaymentMethod): string {
 }
 
 export function UnpaidPaymentNotice() {
+  const { payment: T } = usePassengerMessages();
+
   return (
     <AuthAlert>
       <p>{T.unpaid}</p>
@@ -34,6 +42,9 @@ export function UnpaidPaymentNotice() {
 }
 /** Actual consumers provide their authoritative status; missing is unavailable. */
 export function PassengerPaymentStatus({ status }: { status?: string }) {
+  const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const display = passengerPaymentDisplay(status);
   const color =
     display.tone === "success"
@@ -45,7 +56,7 @@ export function PassengerPaymentStatus({ status }: { status?: string }) {
           : P5.brand;
   return (
     <span role="status" aria-label={T.paymentStatus} style={{ color }}>
-      {display.label}
+      {localizePassengerText(display.label, locale)}
     </span>
   );
 }
@@ -60,6 +71,9 @@ export function PaymentMethodChoice({
   onSelect: (method: PassengerPaymentMethod) => void;
   disabled?: boolean;
 }) {
+  const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const router = useRouter();
   return (
     <fieldset
@@ -110,7 +124,7 @@ export function PaymentMethodChoice({
                 <span
                   style={{ fontFamily: P5.mono, fontWeight: 700, fontSize: 14 }}
                 >
-                  {passengerCardLabel(method)}
+                  {passengerCardLabel(method, locale)}
                 </span>
                 {expired && (
                   <span

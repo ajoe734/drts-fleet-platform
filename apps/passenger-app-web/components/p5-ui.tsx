@@ -1,3 +1,7 @@
+"use client";
+
+import { usePassengerLocale } from "../lib/i18n";
+import { localizePassengerText } from "../lib/locale-presentation";
 import React, { ReactNode, CSSProperties } from "react";
 import {
   REALM_COLORS,
@@ -143,6 +147,8 @@ export function P5Header({
   status: string;
   order?: string;
 }) {
+  const { locale } = usePassengerLocale();
+
   return (
     <div
       style={{
@@ -166,7 +172,9 @@ export function P5Header({
         >
           <P5Icon name="car" size={14} />
         </span>
-        <span style={{ fontSize: 13, fontWeight: 700 }}>智行叫車</span>
+        <span style={{ fontSize: 13, fontWeight: 700 }}>
+          {localizePassengerText("智行叫車", locale)}
+        </span>
         <span style={{ flex: 1 }} />
         <span style={{ fontFamily: P5.mono, fontSize: 10.5, opacity: 0.75 }}>
           {order}
@@ -257,6 +265,8 @@ export function P5Map({
     bottom?: number | string;
   };
 }) {
+  const { locale } = usePassengerLocale();
+
   return (
     <div
       style={{
@@ -340,7 +350,7 @@ export function P5Map({
           }}
         >
           <P5Icon name="pin" size={20} />
-          目前沒有可顯示的地圖資料
+          {localizePassengerText("目前沒有可顯示的地圖資料", locale)}
         </div>
       )}
       <div
@@ -355,7 +365,8 @@ export function P5Map({
           color: P5.mut,
         }}
       >
-        上車：{pickupAddress || "載入中..."}
+        {localizePassengerText("上車：", locale)}
+        {pickupAddress || localizePassengerText("載入中...", locale)}
       </div>
       {state === "fresh" && (routeSvgPath || carPosition || pinPosition) && (
         <div
@@ -371,7 +382,7 @@ export function P5Map({
             fontWeight: 600,
           }}
         >
-          {updateNotice || "位置已更新"}
+          {updateNotice || localizePassengerText("位置已更新", locale)}
         </div>
       )}
       {state === "stale" && (
@@ -389,7 +400,7 @@ export function P5Map({
             fontWeight: 600,
           }}
         >
-          司機位置更新稍有延遲
+          {localizePassengerText("司機位置更新稍有延遲", locale)}
         </div>
       )}
     </div>
@@ -447,8 +458,14 @@ export function P5VehicleCard({
   registrationValid?: boolean;
   tag?: ReactNode;
 }) {
+  const { locale } = usePassengerLocale();
+
   return (
-    <P5Card title="您的車輛與駕駛" dimmed={dimmed} tag={tag}>
+    <P5Card
+      title={localizePassengerText("您的車輛與駕駛", locale)}
+      dimmed={dimmed}
+      tag={tag}
+    >
       <div
         style={{
           display: "flex",
@@ -459,7 +476,7 @@ export function P5VehicleCard({
       >
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 14.5, fontWeight: 700 }}>
-            {carModel || "載入中..."}
+            {carModel || localizePassengerText("載入中...", locale)}
           </div>
           <div style={{ fontSize: 11.5, color: P5.mut, marginTop: 2 }}>
             {carDetails || ""}
@@ -490,11 +507,11 @@ export function P5VehicleCard({
                 marginTop: 3,
               }}
             >
-              ⚠ 車牌已更新，請重新核對
+              {localizePassengerText("⚠ 車牌已更新，請重新核對", locale)}
             </div>
           ) : (
             <div style={{ fontSize: 10, color: P5.dim, marginTop: 3 }}>
-              上車前請核對車牌
+              {localizePassengerText("上車前請核對車牌", locale)}
             </div>
           )}
         </div>
@@ -535,7 +552,7 @@ export function P5VehicleCard({
             }}
           >
             <span style={{ fontSize: 14, fontWeight: 700 }}>
-              {driver || "未知"}
+              {driver || localizePassengerText("未知", locale)}
             </span>
             {registrationValid === true && (
               <span
@@ -553,7 +570,7 @@ export function P5VehicleCard({
                 }}
               >
                 <P5Icon name="shield" size={10} />
-                執登有效
+                {localizePassengerText("執登有效", locale)}
               </span>
             )}
             {registrationValid === false && (
@@ -572,7 +589,7 @@ export function P5VehicleCard({
                 }}
               >
                 <P5Icon name="shield" size={10} />
-                執登無效
+                {localizePassengerText("執登無效", locale)}
               </span>
             )}
           </div>
@@ -613,7 +630,7 @@ export function P5VehicleCard({
                   <b style={{ fontSize: 15, color: P5.ink }}>{ratingScore}</b>
                 </span>
                 <span style={{ fontSize: 11, color: P5.mut }}>
-                  {ratingCount || 0} 則評價
+                  {ratingCount || 0} {localizePassengerText("則評價", locale)}
                 </span>
               </span>
             ) : rating === "new" ? (
@@ -630,10 +647,10 @@ export function P5VehicleCard({
                     borderRadius: 999,
                   }}
                 >
-                  新進駕駛
+                  {localizePassengerText("新進駕駛", locale)}
                 </span>
                 <span style={{ fontSize: 11, color: P5.mut }}>
-                  尚無乘車評價
+                  {localizePassengerText("尚無乘車評價", locale)}
                 </span>
               </span>
             ) : null}
@@ -661,8 +678,10 @@ export function P5RouteFare({
   fareRange?: string;
   fareFixed?: string;
 }) {
+  const { locale } = usePassengerLocale();
+
   return (
-    <P5Card title="預估路線與車資">
+    <P5Card title={localizePassengerText("預估路線與車資", locale)}>
       <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
         <div
           style={{
@@ -714,20 +733,20 @@ export function P5RouteFare({
         {mode === "range" && (
           <>
             <div style={{ fontSize: 16.5, fontWeight: 800 }}>
-              {fareRange || "預估車資計算中"}
+              {fareRange || localizePassengerText("預估車資計算中", locale)}
             </div>
             <div style={{ fontSize: 11, color: P5.mut, marginTop: 2 }}>
-              依計費表實際金額收費
+              {localizePassengerText("依計費表實際金額收費", locale)}
             </div>
           </>
         )}
         {mode === "fixed" && (
           <>
             <div style={{ fontSize: 16.5, fontWeight: 800 }}>
-              {fareFixed || "本趟應付計算中"}
+              {fareFixed || localizePassengerText("本趟應付計算中", locale)}
             </div>
             <div style={{ fontSize: 11, color: P5.mut, marginTop: 2 }}>
-              固定報價 · 已確認
+              {localizePassengerText("固定報價 · 已確認", locale)}
             </div>
           </>
         )}
@@ -741,10 +760,10 @@ export function P5RouteFare({
             }}
           >
             <div style={{ fontSize: 12.5, fontWeight: 700, color: P5.warn }}>
-              目前無法取得正式報價
+              {localizePassengerText("目前無法取得正式報價", locale)}
             </div>
             <div style={{ fontSize: 11, color: P5.mut, marginTop: 2 }}>
-              請稍後重試或聯絡客服
+              {localizePassengerText("請稍後重試或聯絡客服", locale)}
             </div>
           </div>
         )}
@@ -757,7 +776,10 @@ export function P5RouteFare({
               lineHeight: 1.55,
             }}
           >
-            若乘客要求變更目的地、增加停靠點，或因依法需支付通行費，實際車資可能調整。
+            {localizePassengerText(
+              "若乘客要求變更目的地、增加停靠點，或因依法需支付通行費，實際車資可能調整。",
+              locale,
+            )}
           </div>
         )}
       </div>
@@ -830,6 +852,8 @@ export function P5Actions({
   onContact?: () => void;
   onCancel?: () => void;
 }) {
+  const { locale } = usePassengerLocale();
+
   return (
     <div
       style={{
@@ -842,16 +866,16 @@ export function P5Actions({
     >
       {contact === "ready" && (
         <P5Btn kind="primary" icon="phone" onClick={onContact}>
-          聯絡司機
+          {localizePassengerText("聯絡司機", locale)}
         </P5Btn>
       )}
       {contact === "loading" && (
         <P5Btn kind="primary" icon="phone" onClick={onContact}>
-          正在建立安全通話…
+          {localizePassengerText("正在建立安全通話…", locale)}
         </P5Btn>
       )}
       <P5Btn icon="x" danger onClick={onCancel}>
-        取消行程
+        {localizePassengerText("取消行程", locale)}
       </P5Btn>
       {cancelNote && (
         <div style={{ textAlign: "center", fontSize: 11, color: P5.mut }}>
@@ -863,6 +887,8 @@ export function P5Actions({
 }
 
 export function P5Seatbelt() {
+  const { locale } = usePassengerLocale();
+
   return (
     <div
       role="status"
@@ -883,10 +909,10 @@ export function P5Seatbelt() {
       </span>
       <div style={{ flex: 1 }}>
         <div style={{ fontSize: 13, fontWeight: 700 }}>
-          上車後請全程繫妥安全帶
+          {localizePassengerText("上車後請全程繫妥安全帶", locale)}
         </div>
         <div style={{ fontSize: 11.5, color: P5.mut, marginTop: 2 }}>
-          前後座乘客都需要繫安全帶。
+          {localizePassengerText("前後座乘客都需要繫安全帶。", locale)}
         </div>
       </div>
       <span style={{ color: P5.dim, cursor: "pointer" }}>
@@ -899,6 +925,8 @@ export function P5Seatbelt() {
 /** The plan's in-app footer; it replaces the layout's shared contact footer
  * on any page that shows it (see globals.css). */
 export function P5Notice() {
+  const { locale } = usePassengerLocale();
+
   return (
     <div
       data-pax-footer=""
@@ -911,9 +939,9 @@ export function P5Notice() {
         flexShrink: 0,
       }}
     >
-      客服 02-2944-0985 · 主管機關申訴 1999
+      {localizePassengerText("客服 02-2944-0985 · 主管機關申訴 1999", locale)}
       <br />
-      本服務僅提供預約叫車
+      {localizePassengerText("本服務僅提供預約叫車", locale)}
     </div>
   );
 }

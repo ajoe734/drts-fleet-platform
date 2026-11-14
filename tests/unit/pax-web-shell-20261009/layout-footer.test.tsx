@@ -9,6 +9,7 @@ vi.mock("next/navigation", () => ({ usePathname: () => "/login" }));
 // passenger app tests do for next/navigation.
 const requestHeaders = vi.hoisted(() => () => ({
   headers: async () => new Headers({ host: "ride.smarttransport.tw" }),
+  cookies: async () => ({ get: () => undefined }),
 }));
 vi.mock(
   "../../../apps/passenger-app-web/node_modules/next/headers",

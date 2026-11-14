@@ -1,4 +1,7 @@
-import { t } from "./translations";
+"use client";
+
+import { usePassengerMessages } from "../../lib/i18n";
+
 import type { CreatePassengerComplaintResponse } from "@drts/contracts";
 import { useState, useRef } from "react";
 import { CORE_FOREGROUNDS } from "@drts/ui-tokens";
@@ -14,6 +17,8 @@ function P5Header({
   status: string;
   order?: string | undefined;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <div
       style={{
@@ -81,6 +86,8 @@ export function ComplaintForm({
   isOpen?: boolean | undefined;
   onOpenChange?: ((open: boolean) => void) | undefined;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   const [internalOpen, setInternalOpen] = useState(false);
   const open = isOpen !== undefined ? isOpen : internalOpen;
   const setOpen = (val: boolean) => {

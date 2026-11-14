@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../locale-config";
+
 /** zh-TW copy follows canonical p5-account-screens.jsx A-01..A-15. */
 const zhTW = {
   login: "登入智行叫車",
@@ -90,3 +92,96 @@ export function t(key: keyof typeof zhTW) {
 export function providerLabel(provider: string) {
   return zhTW[provider as keyof typeof zhTW] ?? provider;
 }
+
+export { zhTW };
+
+export const enUS: LocalizedResource<typeof zhTW> = {
+  login: "Sign in to the passenger app",
+  welcome: "Welcome to the passenger app",
+  social: "Or sign in with a social account",
+  unavailable: "Sign-in methods are currently unavailable during maintenance.",
+  load: "Loading...",
+  retry: "Retry",
+  back: "Back",
+  cancel: "Cancel",
+  phone: "Mobile number",
+  email: "Email",
+  google: "Google",
+  facebook: "Facebook",
+  line: "LINE",
+  phoneLogin: "Sign in with mobile number",
+  emailLogin: "Sign in with email",
+  phonePrompt: "Enter your mobile number",
+  emailPrompt: "Enter your email address",
+  request: "Get verification code",
+  codeTitle: "Enter verification code",
+  codeLabel: "6-digit verification code",
+  codeSent: "Verification code sent to",
+  verify: "Verify",
+  resend: "Resend verification code",
+  expired: "This code has expired. Request a new code.",
+  invalid: "Incorrect verification code",
+  attempts: "Attempts remaining for this operation",
+  locked: "Attempt limit reached. Request a new code.",
+  rate: "Too many requests. Please try again later.",
+  noSms: "SMS is not enabled, so a verification code cannot be sent.",
+  failed: "The operation failed. Please retry.",
+  conflict: "This identity is already linked to another passenger account.",
+  firstLogin: "First sign-in",
+  consentHeading: "Welcome. Please agree to the terms of service.",
+  consentIntro:
+    "To provide ride bookings, we need your agreement to our terms of service and privacy policy.",
+  consent: "I have read and agree to the",
+  terms: "Terms of service",
+  and: "and",
+  privacy: "Privacy policy",
+  continue: "Continue",
+  refuse: "Decline and sign out",
+  consentReadFailed: "Unable to read your consent record. Please retry.",
+  consentWriteFailed: "Unable to save. Please retry.",
+  legalUnavailable:
+    "The terms of service and privacy policy are unavailable. Please try again later.",
+  oauth: "Authorized sign-in",
+  redirect: "Redirecting to",
+  oauthProcessing: "Verifying authorization...",
+  oauthSuccess: "Signed in. Returning to the app...",
+  denied: "You cancelled social-account authorization.",
+  oauthFailed:
+    "Third-party sign-in failed. Retry or choose another sign-in method.",
+  linkFailed: "Unable to link this identity.",
+  account: "My account",
+  profile: "Personal details",
+  name: "Display name",
+  contactPhone: "Contact mobile number",
+  verified: "(Verified)",
+  unverified: "(Unverified)",
+  unset: "Not set",
+  verifyPhone: "Verify contact mobile number",
+  edit: "Edit details",
+  save: "Save",
+  manage: "Manage sign-in methods",
+  bound: "Linked",
+  add: "Add sign-in method",
+  link: "Link",
+  unlink: "Unlink",
+  lastIdentity:
+    "Unable to unlink. Your account must retain at least one sign-in method.",
+  logout: "Sign out",
+  logoutTitle: "Confirm sign-out",
+  logoutPrompt: "Are you sure you want to sign out?",
+  delete: "Delete account",
+  deletePrompt: "Are you sure you want to delete your account?",
+  deleteWarning:
+    "After deletion, you cannot sign in to the passenger app and all linked sign-in methods will be removed.",
+  retained:
+    "Your past trip and financial transaction records will be retained for the period required by law, but will be disassociated from your identity.",
+  deleteConfirm: "Confirm account deletion",
+  debt: "Settle outstanding payments before deleting your account.",
+  deleted: "Account deleted",
+  deletedSuccess: "Your account has been deleted.",
+  home: "Return to home",
+  payments: "Manage payment methods",
+  history: "Trip history",
+  changedSession:
+    "Your sign-in status or contact mobile number changed. Please try again.",
+};

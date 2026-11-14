@@ -1,4 +1,5 @@
 import { isIso8601InstantWithTimezone } from "@drts/contracts";
+import type { PassengerLocale } from "../locale-config";
 
 import type {
   ApiSuccessEnvelope,
@@ -308,9 +309,19 @@ const FARE_CHANGE_RULE_TEXT: Record<string, string> = {
   multi_taxi_passenger_confirmation: "車資如需變更，會先向您說明並經您確認。",
 };
 
+const FARE_CHANGE_RULE_TEXT_EN: Record<string, string> = {
+  multi_taxi_passenger_confirmation:
+    "Any fare change will be explained and confirmed with you first.",
+};
+
+function liveText(locale: PassengerLocale, chinese: string, english: string) {
+  return locale === "en-US" ? english : chinese;
+}
+
 function arrivalClock(
   calculatedAt: string,
   durationSeconds: number,
+  locale: PassengerLocale,
 ): string | null {
   if (!isIso8601InstantWithTimezone(calculatedAt)) return null;
   const anchor = Date.parse(calculatedAt);
@@ -323,7 +334,7 @@ function arrivalClock(
   )
     return null;
   try {
-    return new Intl.DateTimeFormat("zh-TW", {
+    return new Intl.DateTimeFormat(locale, {
       timeZone: "Asia/Taipei",
       hour: "2-digit",
       minute: "2-digit",
@@ -349,6 +360,7 @@ export function mapPassengerRideAuthorityToFixture(
   token: string,
   kind: "ride" | "fares" | "receipt" = "ride",
   quoteAnomalyCode?: string | null,
+  locale: PassengerLocale = "zh-TW",
 ): PassengerRideFixture {
   const view = (rawView as any)?.ride || rawView;
   const assignment =
@@ -363,7 +375,7 @@ export function mapPassengerRideAuthorityToFixture(
   const pickupMinutes = pickupEta ? pickupEtaMinutes(pickupEta.minutes) : null;
   const pickupClock =
     pickupEta && pickupMinutes !== null
-      ? arrivalClock(pickupEta.calculatedAt, pickupMinutes * 60)
+      ? arrivalClock(pickupEta.calculatedAt, pickupMinutes * 60, locale)
       : null;
   const pickupFresh =
     view.tracking?.locationFreshness === "fresh" &&
@@ -375,7 +387,7 @@ export function mapPassengerRideAuthorityToFixture(
     pickupMinutes !== null;
   const route = view.tracking?.dropoffRoute;
   const routeClock = route
-    ? arrivalClock(route.generatedAt, route.remainingDurationSeconds)
+    ? arrivalClock(route.generatedAt, route.remainingDurationSeconds, locale)
     : null;
   const gps = view.tracking?.location;
   const age = gps ? Date.now() - Date.parse(gps.recordedAt) : NaN;
@@ -418,10 +430,10 @@ export function mapPassengerRideAuthorityToFixture(
   const payableFareMinor = assignment?.routeFare?.payableFareMinor ?? null;
   const bookedQuote = view.bookingQuote;
   const bookedFareText = bookedQuote
-    ? `預估 ${formatMoney(bookedQuote.estimatedMin * 100)}${
+    ? `${liveText(locale, "預估", "Estimated")} ${formatMoney(bookedQuote.estimatedMin * 100, locale)}${
         bookedQuote.estimatedMin === bookedQuote.estimatedMax
           ? ""
-          : `–${formatMoney(bookedQuote.estimatedMax * 100)}`
+          : `–${formatMoney(bookedQuote.estimatedMax * 100, locale)}`
       }`
     : null;
   const distanceMeters =
@@ -432,12 +444,13 @@ export function mapPassengerRideAuthorityToFixture(
     assignment?.routeFare?.estimatedDurationSeconds ??
     bookedQuote?.route.durationSeconds ??
     null;
-  const payment = mapPassengerPayment(view.payment);
+  const payment = mapPassengerPayment(view.payment, locale);
   const certificate =
     kind === "receipt" || view.order?.status === "completed" || view.receipt
       ? mapPassengerCertificate(
           view.receipt,
           view.actions?.canReadReceipt || Boolean(view.receipt),
+          locale,
         )
       : undefined;
 
@@ -464,40 +477,69 @@ export function mapPassengerRideAuthorityToFixture(
       : {}),
     ...(quoteAnomalyCode && screenId === "A04" ? { quoteAnomalyCode } : {}),
     ...(view.order.status === "created"
-      ? { statusSubline: "系統正在安排可派車輛" }
+      ? {
+          statusSubline: liveText(
+            locale,
+            "系統正在安排可派車輛",
+            "The system is arranging an available vehicle",
+          ),
+        }
       : {}),
     ...(view.order.status === "dispatch_timeout"
       ? {
-          statusSubline:
+          statusSubline: liveText(
+            locale,
             "尚未有司機完成接單，請等待調度重新安排車輛，或取消行程。",
+            "No driver has accepted yet. Wait for dispatch to arrange another vehicle, or cancel the ride.",
+          ),
         }
       : {}),
     ...(view.order.requestedPickupAt
       ? {
-          requestedPickupText: `預約時間 ${formatDateTime(view.order.requestedPickupAt)}`,
+          requestedPickupText: `${liveText(locale, "預約時間", "Reservation time")} ${formatDateTime(view.order.requestedPickupAt, locale)}`,
         }
       : {}),
     ...(view.order.status === "cancelled" && view.order.cancelledAt
-      ? { cancelledAtText: formatDateTime(view.order.cancelledAt) }
+      ? { cancelledAtText: formatDateTime(view.order.cancelledAt, locale) }
       : {}),
     ...(canShowPickupEta
       ? {
-          etaMain: `預計 ${pickupMinutes} 分鐘抵達`,
-          etaSub: `更新於 ${formatDateTime(pickupEta.calculatedAt)} · 約 ${pickupClock} 抵達`,
+          etaMain:
+            locale === "en-US"
+              ? `Arriving in ${pickupMinutes} min`
+              : `預計 ${pickupMinutes} 分鐘抵達`,
+          etaSub:
+            locale === "en-US"
+              ? `Updated ${formatDateTime(pickupEta.calculatedAt, locale)} · Arriving around ${pickupClock}`
+              : `更新於 ${formatDateTime(pickupEta.calculatedAt, locale)} · 約 ${pickupClock} 抵達`,
         }
       : canShowDropoffRoute
         ? {
-            etaMain: `約 ${routeClock} 抵達目的地`,
-            etaSub: `剩餘 ${(route.remainingDistanceMeters / 1000).toFixed(1)} 公里 · 更新於 ${formatDateTime(route.generatedAt)}`,
+            etaMain:
+              locale === "en-US"
+                ? `Arriving at destination around ${routeClock}`
+                : `約 ${routeClock} 抵達目的地`,
+            etaSub:
+              locale === "en-US"
+                ? `${(route.remainingDistanceMeters / 1000).toFixed(1)} km remaining · Updated ${formatDateTime(route.generatedAt, locale)}`
+                : `剩餘 ${(route.remainingDistanceMeters / 1000).toFixed(1)} 公里 · 更新於 ${formatDateTime(route.generatedAt, locale)}`,
           }
         : {}),
     ...(distanceMeters === null
       ? {}
-      : { routeDistanceKm: `約 ${(distanceMeters / 1000).toFixed(1)} 公里` }),
+      : {
+          routeDistanceKm:
+            locale === "en-US"
+              ? `About ${(distanceMeters / 1000).toFixed(1)} km`
+              : `約 ${(distanceMeters / 1000).toFixed(1)} 公里`,
+        }),
     ...(durationSeconds === null
       ? {}
       : {
-          routeDurationMinutes: `約 ${Math.ceil(durationSeconds / 60)} 分鐘`,
+          routeDurationMinutes:
+            locale === "en-US"
+              ? `About ${Math.ceil(durationSeconds / 60)} min`
+              : `約 ${Math.ceil(durationSeconds / 60)} 分鐘`,
         }),
     routeFareMode: screenId === "A04" ? "anomaly" : "range",
     ...(view.order.status === "cancelled"
@@ -505,20 +547,37 @@ export function mapPassengerRideAuthorityToFixture(
       : {
           routeFareText:
             screenId === "A04"
-              ? "目前無法取得正式報價"
+              ? liveText(
+                  locale,
+                  "目前無法取得正式報價",
+                  "An official quote is currently unavailable",
+                )
               : payableFareMinor !== null
-                ? `應付 ${formatMoney(payableFareMinor)}`
+                ? `${liveText(locale, "應付", "Payable")} ${formatMoney(payableFareMinor, locale)}`
                 : fareMinor === null
-                  ? (bookedFareText ?? "依計費表實際金額收費")
-                  : `預估 ${formatMoney(fareMinor)}`,
+                  ? (bookedFareText ??
+                    liveText(
+                      locale,
+                      "依計費表實際金額收費",
+                      "Charged according to the fare table",
+                    ))
+                  : `${liveText(locale, "預估", "Estimated")} ${formatMoney(fareMinor, locale)}`,
         }),
     ...(screenId === "A04"
-      ? { routeFareHint: "正式報價完成前不會為您確認訂單" }
+      ? {
+          routeFareHint: liveText(
+            locale,
+            "正式報價完成前不會為您確認訂單",
+            "The order will not be confirmed before an official quote is available",
+          ),
+        }
       : view.order.status !== "cancelled" &&
           assignment?.routeFare?.fareChangeRuleDisplayText
         ? {
             routeFareHint:
-              FARE_CHANGE_RULE_TEXT[
+              (locale === "en-US"
+                ? FARE_CHANGE_RULE_TEXT_EN
+                : FARE_CHANGE_RULE_TEXT)[
                 assignment.routeFare.fareChangeRuleId ?? ""
               ] ?? assignment.routeFare.fareChangeRuleDisplayText,
           }
@@ -552,14 +611,22 @@ export function mapPassengerRideAuthorityToFixture(
       ? {
           banner: {
             tone: "warning" as const,
-            title: "請稍後重試或聯絡客服",
+            title: liveText(
+              locale,
+              "請稍後重試或聯絡客服",
+              "Try again later or contact support",
+            ),
             detail: "quote_provider_unavailable",
           },
         }
       : {}),
     ...(screenId === "P5-12" || view.actions.canContact === false
       ? {
-          contactSafetyNote: "目前無法直接聯絡司機，請改聯絡客服協助轉達。",
+          contactSafetyNote: liveText(
+            locale,
+            "目前無法直接聯絡司機，請改聯絡客服協助轉達。",
+            "The driver cannot be contacted directly right now. Contact support to relay your message.",
+          ),
         }
       : {}),
     canCancel:
@@ -571,8 +638,12 @@ export function mapPassengerRideAuthorityToFixture(
       view.order.status === "cancelled" ? false : view.actions.canReadReceipt,
     ...(view.order.status !== "cancelled" && view.actions.canCancel
       ? {
-          cancelNote: "取消條件依目前訂單狀態計算",
-          actionLabel: "取消行程",
+          cancelNote: liveText(
+            locale,
+            "取消條件依目前訂單狀態計算",
+            "Cancellation conditions depend on the current order state",
+          ),
+          actionLabel: liveText(locale, "取消行程", "Cancel ride"),
         }
       : {}),
     seatbeltNotice: ["arrived_pickup", "on_trip"].includes(view.order.status),
@@ -583,12 +654,19 @@ export function mapPassengerRideAuthorityToFixture(
           ratingSummary: view.rating
             ? {
                 state: "rated",
-                scoreText: `${view.rating.score} 星`,
-                countText: "評價已送出",
+                scoreText:
+                  locale === "en-US"
+                    ? `${view.rating.score} stars`
+                    : `${view.rating.score} 星`,
+                countText: liveText(locale, "評價已送出", "Rating submitted"),
               }
             : {
                 state: "unavailable",
-                countText: "感謝您的搭乘，請為本次服務評分",
+                countText: liveText(
+                  locale,
+                  "感謝您的搭乘，請為本次服務評分",
+                  "Thank you for riding. Please rate this service.",
+                ),
                 chips: [
                   "車內整潔",
                   "駕駛親切",
@@ -623,6 +701,7 @@ export function mapPassengerRideAuthorityToFixture(
 
 function mapPassengerPayment(
   payment: PassengerRideAuthorityView["payment"],
+  locale: PassengerLocale,
 ): PassengerPaymentPresentation | undefined {
   if (!payment) return undefined;
   const presentations: Record<
@@ -634,46 +713,86 @@ function mapPassengerPayment(
     }
   > = {
     not_selected: {
-      label: "尚未選擇付款方式",
-      detail: "目前尚無付款方式。",
+      label: liveText(
+        locale,
+        "尚未選擇付款方式",
+        "Payment method not selected",
+      ),
+      detail: liveText(
+        locale,
+        "目前尚無付款方式。",
+        "No payment method is currently selected.",
+      ),
       tone: "info",
     },
     authorized: {
-      label: "已授權，待完成扣款",
-      detail: "付款方式已授權，將依行程結果完成扣款。",
+      label: liveText(
+        locale,
+        "已授權，待完成扣款",
+        "Authorized; charge pending",
+      ),
+      detail: liveText(
+        locale,
+        "付款方式已授權，將依行程結果完成扣款。",
+        "The payment method is authorized. The charge will be completed according to the trip result.",
+      ),
       tone: "warning",
     },
     captured: {
-      label: "付款完成",
-      detail: "款項已完成扣款。",
+      label: liveText(locale, "付款完成", "Payment complete"),
+      detail: liveText(
+        locale,
+        "款項已完成扣款。",
+        "The payment has been charged.",
+      ),
       tone: "success",
     },
     failed: {
-      label: "付款失敗",
-      detail: "目前未完成付款；此頁不會自行重試扣款。",
+      label: liveText(locale, "付款失敗", "Payment failed"),
+      detail: liveText(
+        locale,
+        "目前未完成付款；此頁不會自行重試扣款。",
+        "Payment is incomplete. This page will not retry the charge automatically.",
+      ),
       tone: "danger",
     },
     refunded: {
-      label: "已退款",
-      detail: "退款狀態已由付款服務確認。",
+      label: liveText(locale, "已退款", "Refunded"),
+      detail: liveText(
+        locale,
+        "退款狀態已由付款服務確認。",
+        "The payment service has confirmed the refund.",
+      ),
       tone: "info",
     },
     manual_recovery: {
-      label: "請聯絡客服確認付款",
-      detail: "付款需要人工確認；此頁不會顯示為已付款。",
+      label: liveText(
+        locale,
+        "請聯絡客服確認付款",
+        "Contact support to confirm payment",
+      ),
+      detail: liveText(
+        locale,
+        "付款需要人工確認；此頁不會顯示為已付款。",
+        "Payment needs manual confirmation. This page will not show it as paid.",
+      ),
       tone: "warning",
     },
   };
   const presentation = presentations[payment.status] || {
-    label: "付款處理中",
-    detail: "正在確認交易結果。",
+    label: liveText(locale, "付款處理中", "Payment processing"),
+    detail: liveText(
+      locale,
+      "正在確認交易結果。",
+      "Confirming the transaction result.",
+    ),
     tone: "info" as const,
   };
   return {
     status: payment.status,
     ...presentation,
     ...(payment.amount
-      ? { amountText: formatMoney(payment.amount.amountMinor) }
+      ? { amountText: formatMoney(payment.amount.amountMinor, locale) }
       : {}),
   };
 }
@@ -681,6 +800,7 @@ function mapPassengerPayment(
 export function mapPassengerCertificate(
   receipt: MultiTaxiElectronicReceipt | null,
   canReadReceipt: boolean,
+  locale: PassengerLocale = "zh-TW",
 ): PassengerCertificatePresentation {
   if (!canReadReceipt) {
     return {
@@ -786,58 +906,105 @@ export function mapPassengerCertificate(
   }
 
   const fareParts: Array<[string, number | null | undefined]> = [
-    ["起程", fareBaseMinor],
-    ["續程", fareDistanceMinor],
-    ["延滯計時", fareTimeMinor],
-    ["夜間加成", fareNightMinor],
+    [liveText(locale, "起程", "Base fare"), fareBaseMinor],
+    [liveText(locale, "續程", "Distance fare"), fareDistanceMinor],
+    [liveText(locale, "延滯計時", "Waiting time"), fareTimeMinor],
+    [liveText(locale, "夜間加成", "Night surcharge"), fareNightMinor],
   ];
   const fareItems: PassengerCertificateRow[] = fareParts.flatMap(
     ([label, minor]) =>
       typeof minor === "number"
-        ? [{ label, value: formatMoney(minor), mono: true }]
+        ? [{ label, value: formatMoney(minor, locale), mono: true }]
         : [],
   );
-  const fareTotalText = formatMoney(receipt.amountMinor);
+  const fareTotalText = formatMoney(receipt.amountMinor, locale);
 
   // Row order and labels follow the operations plan's E-04 screen.
   const rows: PassengerCertificateRow[] = [
-    ...(fleetName ? [{ label: "車隊／派遣業者", value: fleetName }] : []),
-    { label: "車牌", value: plateNo, mono: true },
+    ...(fleetName
+      ? [
+          {
+            label: liveText(
+              locale,
+              "車隊／派遣業者",
+              "Fleet / dispatch operator",
+            ),
+            value: fleetName,
+          },
+        ]
+      : []),
+    { label: liveText(locale, "車牌", "Plate"), value: plateNo, mono: true },
     ...(driverName
       ? [
           {
-            label: "駕駛",
+            label: liveText(locale, "駕駛", "Driver"),
             value: driverName,
             mono: true,
             ...(driverRegistrationNo
-              ? { secondary: `執登證號 ${driverRegistrationNo}` }
+              ? {
+                  secondary: `${liveText(locale, "執登證號", "Driver registration")} ${driverRegistrationNo}`,
+                }
               : {}),
           },
         ]
       : []),
     {
-      label: "上車／下車時間",
-      value: formatTaipeiTimeRange(pickupAt, dropoffAt, " / "),
+      label: liveText(locale, "上車／下車時間", "Pickup / drop-off time"),
+      value: formatTaipeiTimeRange(pickupAt, dropoffAt, " / ", locale),
       mono: true,
     },
-    { label: "起訖地點", value: routeSummary },
     {
-      label: "行駛里程",
-      value: `${(distanceMeters / 1000).toFixed(1)} 公里`,
+      label: liveText(locale, "起訖地點", "Pickup / drop-off locations"),
+      value: routeSummary,
+    },
+    {
+      label: liveText(locale, "行駛里程", "Distance traveled"),
+      value:
+        locale === "en-US"
+          ? `${(distanceMeters / 1000).toFixed(1)} km`
+          : `${(distanceMeters / 1000).toFixed(1)} 公里`,
       mono: true,
     },
-    { label: "行駛時間", value: formatDuration(travelDurationSeconds) },
+    {
+      label: liveText(locale, "行駛時間", "Travel time"),
+      value: formatDuration(travelDurationSeconds, locale),
+    },
     ...(fareItems.length > 0
-      ? [{ label: "車資明細", value: "", items: fareItems }]
+      ? [
+          {
+            label: liveText(locale, "車資明細", "Fare breakdown"),
+            value: "",
+            items: fareItems,
+          },
+        ]
       : []),
-    { label: "通行費", value: formatMoney(tollMinor), mono: true },
-    { label: "車資合計", value: fareTotalText, mono: true, emphasis: true },
-    ...(paymentMethod
-      ? [{ label: "支付方式", value: paymentMethod, mono: true }]
-      : []),
-    { label: "客服電話", value: consumerServicePhone, mono: true },
     {
-      label: "主管機關申訴電話",
+      label: liveText(locale, "通行費", "Tolls"),
+      value: formatMoney(tollMinor, locale),
+      mono: true,
+    },
+    {
+      label: liveText(locale, "車資合計", "Total fare"),
+      value: fareTotalText,
+      mono: true,
+      emphasis: true,
+    },
+    ...(paymentMethod
+      ? [
+          {
+            label: liveText(locale, "支付方式", "Payment method"),
+            value: paymentMethod,
+            mono: true,
+          },
+        ]
+      : []),
+    {
+      label: liveText(locale, "客服電話", "Support phone"),
+      value: consumerServicePhone,
+      mono: true,
+    },
+    {
+      label: liveText(locale, "主管機關申訴電話", "Authority complaint phone"),
       value: authorityComplaintPhone,
       mono: true,
     },
@@ -848,7 +1015,7 @@ export function mapPassengerCertificate(
     receiptNo: receipt.receiptNo,
     rows,
     trip: {
-      timeRangeText: formatTaipeiTimeRange(pickupAt, dropoffAt, " – "),
+      timeRangeText: formatTaipeiTimeRange(pickupAt, dropoffAt, " – ", locale),
       plateNo,
       ...(driverName ? { driverName } : {}),
       fareTotalText,
@@ -958,12 +1125,12 @@ function statusLabel(status: PassengerRideAuthorityView["order"]["status"]) {
   return labels[status] ?? "行程狀態更新中";
 }
 
-function formatMoney(amountMinor: number) {
-  return `NT$ ${Math.round(amountMinor / 100).toLocaleString("zh-TW")}`;
+function formatMoney(amountMinor: number, locale: PassengerLocale) {
+  return `NT$ ${Math.round(amountMinor / 100).toLocaleString(locale)}`;
 }
 
-function formatDateTime(value: string) {
-  return new Intl.DateTimeFormat("zh-TW", {
+function formatDateTime(value: string, locale: PassengerLocale) {
+  return new Intl.DateTimeFormat(locale, {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(new Date(value));
@@ -979,27 +1146,36 @@ const taipeiDateTimeFormat = new Intl.DateTimeFormat("zh-TW", {
   hourCycle: "h23",
 });
 
-function taipeiParts(value: string) {
+function taipeiParts(value: string, locale: PassengerLocale) {
   const parts = taipeiDateTimeFormat.formatToParts(new Date(value));
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((item) => item.type === type)?.value ?? "";
   return {
-    date: `${part("year")}/${part("month")}/${part("day")}`,
+    date:
+      locale === "en-US"
+        ? `${part("month")}/${part("day")}/${part("year")}`
+        : `${part("year")}/${part("month")}/${part("day")}`,
     time: `${part("hour")}:${part("minute")}`,
   };
 }
 
 /** "2026/07/20 14:32 / 15:07" in Taiwan time; repeats the date only when it changes. */
-function formatTaipeiTimeRange(start: string, end: string, separator: string) {
-  const from = taipeiParts(start);
-  const to = taipeiParts(end);
+function formatTaipeiTimeRange(
+  start: string,
+  end: string,
+  separator: string,
+  locale: PassengerLocale,
+) {
+  const from = taipeiParts(start, locale);
+  const to = taipeiParts(end, locale);
   const until = from.date === to.date ? to.time : `${to.date} ${to.time}`;
   return `${from.date} ${from.time}${separator}${until}`;
 }
 
 /** Whole minutes, as the supplement's E-04 shows 行駛時間 (35 分鐘). */
-function formatDuration(seconds: number) {
-  return `${Math.max(1, Math.round(seconds / 60))} 分鐘`;
+function formatDuration(seconds: number, locale: PassengerLocale) {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  return locale === "en-US" ? `${minutes} min` : `${minutes} 分鐘`;
 }
 
 function readText(record: Record<string, unknown>, key: string) {
@@ -1033,6 +1209,7 @@ function readNonNegativeNumber(record: Record<string, unknown>, key: string) {
 export function createFareQuoteAnomalyFixture(
   token: string,
   errorCode: string = "P5_QUOTE_PROVIDER_UNAVAILABLE",
+  locale: PassengerLocale = "zh-TW",
 ): PassengerRideFixture {
   const dummyView: PassengerRideAuthorityView = {
     order: {
@@ -1063,24 +1240,38 @@ export function createFareQuoteAnomalyFixture(
     token,
     "ride",
     errorCode,
+    locale,
   );
 }
 
 export function retainFixtureQuoteAnomaly(
   fixture: PassengerRideFixture,
   errorCode: string = "P5_QUOTE_PROVIDER_UNAVAILABLE",
+  locale: PassengerLocale = "zh-TW",
 ): PassengerRideFixture {
   return {
     ...fixture,
     screenId: "A04",
     title: screenTitle("A04"),
     routeFareMode: "anomaly",
-    routeFareText: "目前無法取得正式報價",
-    routeFareHint: "正式報價完成前不會為您確認訂單",
+    routeFareText: liveText(
+      locale,
+      "目前無法取得正式報價",
+      "An official quote is currently unavailable",
+    ),
+    routeFareHint: liveText(
+      locale,
+      "正式報價完成前不會為您確認訂單",
+      "The order will not be confirmed before an official quote is available",
+    ),
     quoteAnomalyCode: errorCode,
     banner: {
       tone: "warning",
-      title: "請稍後重試或聯絡客服",
+      title: liveText(
+        locale,
+        "請稍後重試或聯絡客服",
+        "Try again later or contact support",
+      ),
       detail: errorCode.toLowerCase(),
     },
   };

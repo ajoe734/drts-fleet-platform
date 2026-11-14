@@ -1,3 +1,5 @@
+import { resolvePassengerLocale } from "../locale-config";
+import { localizePassengerText } from "../locale-presentation";
 import type {
   AuthProvider,
   CreatePassengerRideCommand,
@@ -621,14 +623,24 @@ export async function demoFetch(
       if (method === "GET" && action?.startsWith("receipt")) {
         const receipt = getDemoReceipt(id);
         if (action === "receipt/artifacts/html") {
+          const locale = resolvePassengerLocale(
+            typeof document === "undefined"
+              ? "zh-TW"
+              : document.documentElement.lang,
+          );
+          const display = (value: string) =>
+            localizePassengerText(value, locale);
+          const title =
+            locale === "en-US" ? "Simulated ride receipt" : "示意乘車證明";
+          const total = locale === "en-US" ? "Total" : "總額";
           const rows = receipt.lines
             .map(
               (line) =>
-                `<tr><td>${escapeHtml(line.label)}</td><td>${line.amount}</td></tr>`,
+                `<tr><td>${escapeHtml(display(line.label))}</td><td>${line.amount}</td></tr>`,
             )
             .join("");
           return new Response(
-            `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>示意乘車證明</title><h1>示意乘車證明 ${escapeHtml(receipt.orderNo)}</h1><p>${escapeHtml(receipt.notice)}</p><p>${escapeHtml(receipt.operator)} · ${escapeHtml(receipt.driverName)} · ${escapeHtml(receipt.vehiclePlate)}</p><p>${escapeHtml(receipt.pickup)} → ${escapeHtml(receipt.destination)}</p><table>${rows}</table><p>總額 TWD ${receipt.amount} · ${escapeHtml(receipt.paymentMethod)}</p></html>`,
+            `<!doctype html><html lang="${locale === "en-US" ? "en-US" : "zh-Hant"}"><meta charset="utf-8"><title>${title}</title><h1>${title} ${escapeHtml(receipt.orderNo)}</h1><p>${escapeHtml(display(receipt.notice))}</p><p>${escapeHtml(receipt.operator)} · ${escapeHtml(receipt.driverName)} · ${escapeHtml(receipt.vehiclePlate)}</p><p>${escapeHtml(receipt.pickup)} → ${escapeHtml(receipt.destination)}</p><table>${rows}</table><p>${total} TWD ${receipt.amount} · ${escapeHtml(display(receipt.paymentMethod))}</p></html>`,
             { headers: { "Content-Type": "text/html; charset=utf-8" } },
           );
         }

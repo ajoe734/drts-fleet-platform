@@ -1,4 +1,8 @@
 "use client";
+import type { PassengerLocale } from "../../lib/locale-config";
+import { getPassengerMessages } from "../../lib/translations";
+import { localizePassengerText } from "../../lib/locale-presentation";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import { passengerFetch } from "../../lib/runtime-fetch";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
@@ -31,7 +35,6 @@ import {
   PlanScreen,
   useFramedDevice,
 } from "./plan-screen";
-import { BOOK_T as T } from "../../lib/booking/translations";
 import {
   useReviewDemo,
   useReviewDemoPending,
@@ -78,6 +81,9 @@ export function BookingScreen({
   paymentSlot,
   notice,
 }: BookingScreenProps) {
+  const { booking: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const router = useRouter();
   const review = useReviewDemo();
   const reviewPending = useReviewDemoPending();
@@ -570,9 +576,15 @@ export function BookingScreen({
     const rows: [string, ReactNode, boolean][] = [
       [T.sheetPickup, draft.origin?.address ?? "", false],
       [T.sheetDropoff, draft.destination?.address ?? "", false],
-      [T.time, scheduleLabel(draft.localTime), true],
+      [T.time, scheduleLabel(draft.localTime, new Date(), locale), true],
       ...(current.serviceSelection?.accessible
-        ? [["乘車需求", "輪椅需求", false] as [string, ReactNode, boolean]]
+        ? [
+            [
+              localizePassengerText("乘車需求", locale),
+              localizePassengerText("輪椅需求", locale),
+              false,
+            ] as [string, ReactNode, boolean],
+          ]
         : []),
       [
         T.estimatedFare,
@@ -712,7 +724,7 @@ export function BookingScreen({
               }}
             >
               <P5Icon name="check" size={15} style={{ color: P5.ok }} />
-              {row}
+              {localizePassengerText(row, locale)}
             </p>
           ))}
           <div style={{ textAlign: "right", marginTop: 8 }}>
@@ -1000,7 +1012,12 @@ export function BookingScreen({
 }
 
 /** 「今日 14:45」 style for the browser-local datetime-local draft value. */
-export function scheduleLabel(local: string, now = new Date()) {
+export function scheduleLabel(
+  local: string,
+  now = new Date(),
+  locale: PassengerLocale = "zh-TW",
+) {
+  const { booking: T } = getPassengerMessages(locale);
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(local);
   if (!match) return local.replace("T", " ");
   const [, year, month, day, hour, minute] = match;
@@ -1016,7 +1033,9 @@ export function scheduleLabel(local: string, now = new Date()) {
   const time = `${hour}:${minute}`;
   if (date === key(now)) return `${T.today} ${time}`;
   if (date === key(tomorrow)) return `${T.tomorrow} ${time}`;
-  return `${year}/${month}/${day} ${time}`;
+  return locale === "en-US"
+    ? `${month}/${day}/${year} ${time}`
+    : `${year}/${month}/${day} ${time}`;
 }
 
 /** Local wall-clock of an API instant (「18:23」, with the date if not today). */

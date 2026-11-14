@@ -1,5 +1,5 @@
 "use client";
-import { t } from "../../components/review-demo/translations";
+import { usePassengerMessages } from "../../lib/i18n";
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -16,6 +16,8 @@ const client = new PassengerClient({
 });
 
 export default function ReviewEntry() {
+  const { review: t } = usePassengerMessages();
+
   const enabled = useReviewDemo();
   const opsUrl = useReviewOpsUrl();
   const [target, setTarget] = useState("0900000001");

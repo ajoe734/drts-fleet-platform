@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import { passengerFetch } from "../../lib/runtime-fetch";
 import { useEffect, useRef, useState } from "react";
 import type { PassengerPaymentMethod } from "@drts/contracts";
@@ -17,9 +18,11 @@ import {
   UnpaidPaymentNotice,
   passengerCardLabel,
 } from "./payment-summary";
-import { PAY_T as T } from "../../lib/payment/translations";
 
 export function PaymentBookingHome() {
+  const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [actorId, setActorId] = useState<string>();
   const actor = useRef<string | undefined>(undefined);
   const [methods, setMethods] = useState<PassengerPaymentMethod[]>();
@@ -157,12 +160,21 @@ export function PaymentBookingHome() {
       </P5Btn>
     </div>
   );
+  const selectedMethod = methods?.find(
+    (method) => method.paymentMethodId === selection?.paymentMethodId,
+  );
+  const displaySelection =
+    selection && selectedMethod
+      ? { ...selection, label: passengerCardLabel(selectedMethod, locale) }
+      : selection;
   // The fees link, the unpaid notice and the 支付方式 picker all render inside
   // the booking screen's plan frame rather than above its header.
   return (
     <BookingScreen
       client={bookingClient}
-      {...(!unpaid && selection ? { paymentSelection: selection } : {})}
+      {...(!unpaid && displaySelection
+        ? { paymentSelection: displaySelection }
+        : {})}
       paymentSlot={slot}
       {...(unpaid ? { notice: <UnpaidPaymentNotice /> } : {})}
     />

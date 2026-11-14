@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { passengerFetch } from "../../lib/runtime-fetch";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
@@ -19,7 +20,7 @@ import {
 } from "../../../../packages/passenger-client/src/payment/state";
 import type { PassengerPaymentFieldsAvailability } from "@drts/passenger-client";
 import { AuthScreen, AuthAlert, P5Btn, P5Card, P5 } from "../auth/ui";
-import { PAY_T as T } from "../../lib/payment/translations";
+
 import { ECPAY_ACTION_ORIGINS } from "./ecpay-csp";
 import { EcpayHostedFields } from "./ecpay-hosted-fields";
 
@@ -41,13 +42,16 @@ export function PaymentMethodsScreen({
   hostedFieldsView: hostedFieldsViewProp,
   approvedActionOrigins,
 }: PaymentMethodsScreenProps) {
+  const { payment: T } = usePassengerMessages();
+
   const useManagedEcpay =
     fieldsProp === undefined &&
     hostedFieldsViewProp === undefined &&
     process.env.NEXT_PUBLIC_PAYMENT_FIELDS_PROVIDER === "ecpay";
   const [managedFields, setManagedFields] =
     useState<PassengerPaymentFieldsAvailability>({ status: "unavailable" });
-  const fields = fieldsProp ?? (useManagedEcpay ? managedFields : { status: "unavailable" });
+  const fields =
+    fieldsProp ?? (useManagedEcpay ? managedFields : { status: "unavailable" });
   const hostedFieldsView =
     hostedFieldsViewProp ??
     (useManagedEcpay ? (
@@ -404,8 +408,17 @@ export function PaymentMethodsScreen({
               ))
             )}
           </P5Card>
-          <div style={{ margin: "0 14px", display: "flex", flexDirection: "column", gap: 12 }}>
-            {atCardLimit && <AuthAlert kind="warn">{CARD_LIMIT_MESSAGE}</AuthAlert>}
+          <div
+            style={{
+              margin: "0 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            {atCardLimit && (
+              <AuthAlert kind="warn">{CARD_LIMIT_MESSAGE}</AuthAlert>
+            )}
             <P5Btn
               kind="primary"
               disabled={busy || pending || methods === undefined || atCardLimit}

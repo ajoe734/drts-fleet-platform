@@ -1,4 +1,6 @@
 "use client";
+import { localizePassengerText } from "../../lib/locale-presentation";
+import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
 import {
   useCallback,
   useEffect,
@@ -22,9 +24,8 @@ import {
 } from "@drts/ui-web";
 import { REALM_COLORS } from "@drts/ui-tokens";
 import { P5, P5Btn, P5Card } from "../auth/ui";
-import { BOOK_T as T } from "../../lib/booking/translations";
 import { DEMO_ADDRESSES, isDemoMode } from "../../lib/demo/store";
-import { DEMO_T } from "../../lib/demo/translations";
+
 import { PAX_REVIEW_STOPS } from "@drts/api-client";
 import { useReviewDemo, useTrialMode } from "../review-demo/review-context";
 import {
@@ -47,15 +48,13 @@ export interface BookingDraft {
   serviceSelection?: PassengerServiceSelection;
 }
 const realm = REALM_COLORS.passenger.light;
-const theme = {
+const baseTheme = {
   ...buildCanvasTheme({ surface: "platform", density: "comfy" }),
   accent: realm.fg,
   accentHi: realm.headerBg,
   accentBg: realm.bg,
   accentBorder: realm.bg,
-  surfaceName: T.realmName,
 };
-const labels = T.picker;
 
 export function BookingForm({
   client,
@@ -72,6 +71,15 @@ export function BookingForm({
   onQuote: () => void;
   busy: boolean;
 }) {
+  const { locale } = usePassengerLocale();
+
+  const { booking: T, demoLocal: DEMO_T } = usePassengerMessages();
+  const theme = useMemo(
+    () => ({ ...baseTheme, surfaceName: T.realmName }),
+    [T.realmName],
+  );
+  const labels = T.picker;
+
   // Optional provider health/evaluator operations are deliberately omitted.
   // Real search/resolve/reverse failures surface through the real shared picker.
   const router = useRouter();
@@ -115,7 +123,7 @@ export function BookingForm({
           onUnavailable={() => setMapFailed(true)}
         />
       ) : null,
-    [mapKey],
+    [mapKey, theme],
   );
   const mapSlot = mapKey ? { renderMap } : {};
   if (demo === null)
@@ -139,7 +147,10 @@ export function BookingForm({
       <>
         <p style={{ ...PLAN.muted, margin: "0 0 8px" }}>
           {review
-            ? "模擬新北選址；試算與建單仍呼叫真 API，費率與服務範圍由後端判定。"
+            ? localizePassengerText(
+                "模擬新北選址；試算與建單仍呼叫真 API，費率與服務範圍由後端判定。",
+                locale,
+              )
             : DEMO_T.addressHint}
         </p>
         <select
@@ -212,6 +223,7 @@ export function BookingForm({
               surface="passenger_entry"
               theme={theme}
               labels={labels}
+              locale={locale}
               value={draft.origin}
               onChange={(change) =>
                 patchDraft({
@@ -235,6 +247,7 @@ export function BookingForm({
             surface="passenger_entry"
             theme={theme}
             labels={labels}
+            locale={locale}
             value={draft.destination}
             onChange={(change) =>
               patchDraft({

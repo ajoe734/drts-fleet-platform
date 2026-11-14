@@ -1,9 +1,9 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { PASSENGER_SUPPORT_PHONE } from "@drts/passenger-client";
 import { P5Header, P5Phone } from "../p5-ui";
 import { P5 } from "../auth/ui";
-import { BOOK_T as T } from "../../lib/booking/translations";
 
 /** Public 費用與優惠說明 (E-19a) and 計費說明 (E-05) routes. */
 export const FEES_PATH = "/fees";
@@ -74,6 +74,8 @@ export const PLAN = {
 /** The plan's in-app footer. The global layout footer hides itself while an
  * element carrying data-pax-footer is on the page. */
 export function PlanFooter() {
+  const { booking: T } = usePassengerMessages();
+
   const quiet: CSSProperties = { color: "inherit", textDecoration: "none" };
   return (
     <div

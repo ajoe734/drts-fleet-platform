@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../../lib/locale-config";
+
 /** zh-TW review copy follows the Passenger app's existing translation resources. */
 export const t = {
   operationFailed:
@@ -86,3 +88,98 @@ export const t = {
   captureNotice:
     "結果隨本次演練 token 保存；每張訂單各自重試，不修改已建立訂單。",
 } as const;
+
+export const enUS: LocalizedResource<typeof t> = {
+  operationFailed:
+    "The action was not completed. Check the rehearsal configuration or try again later. No local mock order has been substituted.",
+  entryTitle: "Transport Bureau shared-order rehearsal",
+  sharedOrderIntro:
+    "Passenger, dispatcher and driver use the same order in the API and database. Each run creates three separate orders. Match the UUID shown in each window.",
+  simulationNotice:
+    "SMS, driver and vehicle qualifications, driver GPS, PSP and notifications are explicitly simulated. Fixed rehearsal locations are selected by default; ordinary addresses and your current location are also available. No vehicle is dispatched, no real charge or notification is made, and downloaded records are unofficial.",
+  disabled:
+    "Shared rehearsal is not enabled in this environment, or local demo mode is still active.",
+  enterShared: "Enter shared-backend rehearsal (keep local demo data)",
+  passengerAccount: "Passenger rehearsal account",
+  signedIn: "Signed-in passenger",
+  bindStep: "1. Link a rehearsal payment method",
+  bookStep:
+    "2. Select New Taipei pickup and destination locations and a future booking time, then quote and confirm",
+  historyStep: "3. Ride history and cancellations",
+  logout: "Sign out / switch passenger",
+  phoneRange: "Rehearsal phone number (0900000000–0900000099)",
+  phoneLabel: "Rehearsal phone number",
+  smsInboxNotice:
+    "This is a synthetic SMS inbox. No code is sent to a real person. Verification creates a real rehearsal account and session.",
+  consent: "I understand the simulation scope and agree to the",
+  termsLink: "rehearsal terms and privacy information",
+  requestSms: "Get simulated SMS",
+  smsCode: "Simulated SMS verification code: ",
+  ordinaryLoginHint:
+    "This environment uses simulated SMS. Enter 0900000000–0900000099 for the rehearsal; the verification code will appear on this page.",
+  ordinarySmsNotice:
+    "Simulated SMS inbox. No real SMS was sent. Enter the code below.",
+  ordinarySmsCodeLabel: "Simulated SMS verification code",
+  ordinaryConsentNotice:
+    "This consent covers the shared-rehearsal terms and privacy information. The rehearsal simulates the process and does not provide actual transport services.",
+  codeExpiry: " (valid for 5 minutes)",
+  login: "Verify and sign in to the rehearsal account",
+  requestAgain: "Get another code",
+  stepsTitle: "Three-window operating sequence",
+  driverWindow: "Open the real Driver rehearsal window",
+  opsWindow: "Open the authorized Ops window",
+  copyOrderStep:
+    "After confirming the passenger booking, copy the UUID from the ride URL.",
+  dispatchStep:
+    "In the signed-in Ops Dispatch page, find this UUID, create the dispatch and assign a qualified rehearsal driver and vehicle. Use the existing actions for reassignment or no available vehicle.",
+  driverStep:
+    "Sign in to Driver Web with a valid device registration code. Match the task UUID, then accept, depart, arrive, start and complete the ride in order. Enable and advance simulated locations so the tracker can accumulate distance.",
+  updatesStep:
+    "Keep the passenger ride page open to observe live status. Pause locations to observe stale data; disconnect and reconnect the network to observe recovery.",
+  journeysStep:
+    "Order one: successful payment and a five-star rating. Order two: select the failing payment method first, then complete the ride, retry payment under the existing policy and submit a low-rating case. Order three: cancel and read it back in history.",
+  localDemo: "Original local feature demo",
+  termsTitle: "Shared-rehearsal terms and privacy information",
+  termsVersion:
+    "Versions review-terms-v1 / review-privacy-v1. This entry is for review rehearsals and does not provide actual transport services.",
+  termsPersistence:
+    "Use synthetic contact information only. Rehearsal accounts, bookings, dispatches, driver tasks, simulated payments, ratings and internal cases are stored in the shared development database and accessed by authorized rehearsal staff. Refreshing does not delete them.",
+  termsSimulation:
+    "SMS, driver and vehicle qualifications, driver locations, payments and notifications are simulated. Choose fixed rehearsal locations, ordinary addresses or your browser's current location; map services follow this environment's configuration. No real dispatch, charge or notification occurs. Do not enter real card numbers, identification details, phone numbers or passenger personal data. Downloads are not reimbursement documents and do not establish an operating permit.",
+  backToReview: "Back to rehearsal entry",
+  recordFailed:
+    "Unable to read your shared-order rehearsal record. Sign in again and retry.",
+  recordTitle: "Rehearsal record · unofficial document",
+  recordOrderId: "Order UUID: ",
+  recordStatus: "Status: ",
+  recordPayment: "; payment: ",
+  notCharged: "Not charged",
+  recordAttempts: "; charge attempts: ",
+  downloadHtml: "Download rehearsal record as HTML",
+  backToRide: "Back to this ride",
+  bannerLabel: "Shared-order review rehearsal",
+  bannerTitle: "Shared-order review rehearsal · real backend data",
+  bannerSimulation:
+    "SMS, driver and vehicle qualifications, driver locations, payments and notifications are simulated. Location selection follows the booking page options. No real dispatch, charge or notification occurs. Downloads are unofficial records.",
+  leadTimeNotice:
+    "The rehearsal booking lead time is 1 minute. Choose a future time on the page and wait until that time to start. Fares use the applicable day or night rate.",
+  reviewNav: "Rehearsal controls",
+  bookingNav: "Book",
+  historyNav: "History",
+  paymentNav: "Rehearsal payment methods",
+  rideLabel: "Match this rehearsal order",
+  realOrderId: "Real order UUID: ",
+  rideNotice:
+    "Dispatcher and driver windows must show this same UUID. The simulated PSP writes its result to the real rehearsal payment record.",
+  retryFailed:
+    "Payment retry was not completed. Check your sign-in and payment configuration, then try again.",
+  retryPayment: "Retry rehearsal payment under the existing policy",
+  downloadRecord: "Download shared-order rehearsal record (unofficial)",
+  pspScenario: "Simulated PSP result (newly linked payment method)",
+  pspLabel: "Simulated PSP result",
+  captureSuccess: "Successful charge on ride completion",
+  captureRetry:
+    "First completion charge fails; payment retry succeeds under the policy",
+  captureNotice:
+    "The result is saved with this rehearsal token. Each order is retried independently; existing orders are not changed.",
+};
