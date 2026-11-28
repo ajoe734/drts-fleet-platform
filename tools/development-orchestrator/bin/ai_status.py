@@ -2025,12 +2025,16 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     task.pop("waiting_for", None)
     task.setdefault("candidate_lifecycle_version", 1)
+    # What a multi-blocker merged resume clears is kept in the log entry below,
+    # not only as a count.
+    resolved_open_blockers = [
+        {key: row.get(key) for key in ("created_at", "owner", "waiting_for")}
+        | {"message": str(row.get("message") or "")[:300]}
+        for row in state.get("blockers", [])
+        if isinstance(row, dict) and row.get("task_id") == task_id and row.get("status") == "open"
+    ]
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
-    resolved_open_blockers = sum(
-        1 for row in state.get("blockers", [])
-        if isinstance(row, dict) and row.get("task_id") == task_id and row.get("status") == "open"
-    )
     mark_blockers_resolved(state, task_id)
     if merged_acceptance:
         # The phase the merge would have entered had the task not been
@@ -2057,7 +2061,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
                 "candidate_generation": task.get("candidate_generation")} if resume_basis else {}),
             **({"merge_sha": task.get("merge_sha")} if merged_acceptance else {}),
             **({"resolved_open_blockers": resolved_open_blockers}
-               if merged_acceptance and resolved_open_blockers > 1 else {}),
+               if merged_acceptance and len(resolved_open_blockers) > 1 else {}),
         }
     )
 

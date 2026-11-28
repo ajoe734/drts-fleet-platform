@@ -1753,8 +1753,11 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
         self.assertEqual(after["tasks"][1:], self.helpers)
         logs = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([row["type"] for row in logs], ["blocked_task_resumed"])
-        self.assertEqual((logs[0]["resume_basis"], logs[0]["resume_status"], logs[0]["resolved_open_blockers"]),
-                         ("merged_runtime_acceptance_ready", "acceptance", 3))
+        self.assertEqual((logs[0]["resume_basis"], logs[0]["resume_status"]),
+                         ("merged_runtime_acceptance_ready", "acceptance"))
+        # The log keeps what was cleared, not only how many.
+        self.assertEqual([(row["created_at"], row["waiting_for"], row["message"]) for row in logs[0]["resolved_open_blockers"]],
+                         [(row["created_at"], row["waiting_for"], row["message"]) for row in state["blockers"][:3]])
         # The original roles then record the outstanding keys through the ordinary route.
         keys = self.task["required_acceptance"]
         self.execute("record-acceptance", "Reviewer records evidence", env={
@@ -1769,20 +1772,32 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
         only_first = self.fingerprint_of(self.state["blockers"], self.task["id"])[0]
         third = {"task_id": self.task["id"], "owner": "Claude", "waiting_for": "Codex", "status": "open",
                  "message": "Added after the observation", "created_at": "2026-10-30T00:00:00Z"}
+        undeclared = "allows at most one open blocker unless the Supervisor"
+        count_drift = "Open blocker count changed"
+        set_drift = "Open blockers changed after the Supervisor observation"
         cases = {
             # Without a declared count two or more stay rejected (the Chair route never declares one).
-            "no_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": None}, None),
-            "blank_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": ""}, None),
-            "count_too_low": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "1"}, None),
-            "count_too_high": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "3"}, None),
-            "count_not_a_number": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "all"}, None),
-            "fingerprint_of_one": ({"TASK_RESUME_BLOCKER_FINGERPRINT": only_first}, None),
-            "blocker_added_after_observation": ({}, "add"),
-            "blocker_edited_after_observation": ({}, "edit"),
-            "codex_actor": ({"AI_NAME": "Codex"}, None),
-            "helper": ({"TASK_RESUME_HELPER_ID": self.helpers[2]["id"]}, None),
+            "no_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": None}, None, undeclared),
+            "blank_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": ""}, None, undeclared),
+            "count_too_low": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "1"}, None, count_drift),
+            "count_too_high": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "3"}, None, count_drift),
+            "count_not_a_number": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "all"}, None, count_drift),
+            "fingerprint_of_one": ({"TASK_RESUME_BLOCKER_FINGERPRINT": only_first}, None, set_drift),
+            "blocker_added_after_observation": ({}, "add", set_drift),
+            "blocker_edited_after_observation": ({}, "edit", set_drift),
+            "blocker_resolved_after_observation": ({}, "resolve", count_drift),
+            "codex_actor": ({"AI_NAME": "Codex"}, None, "Only Supervisor"),
+            "helper": ({"TASK_RESUME_HELPER_ID": self.helpers[2]["id"]}, None, "cannot use a helper"),
+            # The other locked guards still apply with several open blockers.
+            "unmerged": ({}, {"merge_sha": None}, "independently reviewed"),
+            "ci_red": ({}, {"ci_status": "failure"}, "independently reviewed"),
+            "evidence_complete": ({}, {"acceptance_evidence": {key: "ref" for key in self.task["required_acceptance"]}},
+                                  "outstanding required acceptance"),
+            "pending_review_request": ({}, {"acceptance_review_request": {"state": "pending"}},
+                                       "acceptance review request"),
+            "open_helper": ({}, "open_helper", "unfinished unblock helper"),
         }
-        for kind, (env_changes, drift) in cases.items():
+        for kind, (env_changes, drift, expected) in cases.items():
             with self.subTest(kind=kind):
                 env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
                        "TASK_RESUME_OPEN_BLOCKER_COUNT": "2", **env_changes}
@@ -1793,11 +1808,37 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
                     env["TASK_RESUME_OPEN_BLOCKER_COUNT"] = "3"
                 if drift == "edit":
                     board["blockers"][1]["message"] = "Edited after the observation"
-                self.assert_rejected("resume-blocked", "acceptance", "Invalid multi-open resume", env=env, state=board)
+                if drift == "resolve":
+                    board["blockers"][1]["status"] = "resolved"
+                if drift == "open_helper":
+                    board["tasks"].append({**self.helpers[2], "id": "OPEN-HELPER", "status": "in_progress"})
+                if isinstance(drift, dict):
+                    board["tasks"][0].update(drift)
+                    board["tasks"][0] = {key: value for key, value in board["tasks"][0].items() if value is not None}
+                reason = self.assert_rejected("resume-blocked", "acceptance", "Invalid multi-open resume",
+                                              env=env, state=board)
+                self.assertIn(expected, reason)
         # A declared count must also match when zero or one blocker is open.
         env = {**self.env, "TASK_RESUME_OPEN_BLOCKER_COUNT": "2"}
         reason = self.assert_rejected("resume-blocked", "acceptance", "Count drift", env=env)
-        self.assertIn("Open blocker count changed", reason)
+        self.assertIn(count_drift, reason)
+
+    def test_declared_count_does_not_widen_candidate_ci_recovery(self) -> None:
+        from control_plane.domain.chair_policy import CANDIDATE_CI_RECOVERY_IDENTITY_KEYS
+        ci_task = {k: v for k, v in self.task.items() if k not in ("reviewed_sha", "merge_sha")}
+        ci_task.update(ci_status="success", pr_url="https://github.com/acme/fleet/pull/31",
+                       candidate_review_handoff={k: self.task[k] for k in (
+                           "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")})
+        state = self.multi_open_state(2); state["tasks"][0] = ci_task
+        fingerprint = self.fingerprint_of(state["blockers"], self.task["id"])[0]
+        reason = self.assert_rejected("resume-blocked", "in_progress", "Multi-open CI recovery", state=state, env={
+            **self.base_env, "AI_NAME": "Supervisor", "TASK_RESUME_BASIS": "candidate_ci_recovered",
+            "TASK_RESUME_CANDIDATE_IDENTITY_JSON": json.dumps({k: ci_task[k] for k in CANDIDATE_CI_RECOVERY_IDENTITY_KEYS}),
+            "TASK_RESUME_CHAIR_PR_URL": ci_task["pr_url"], "TASK_RESUME_DEPENDS_ON_JSON": "[]",
+            "TASK_RESUME_DEPENDENCY_DONE_STATUSES": '["done"]', "TASK_RESUME_OPEN_BLOCKER_COUNT": "2",
+            "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint, "CANDIDATE_HEAD_SHA": ci_task["candidate_sha"],
+            "CANDIDATE_BRANCH": ci_task["candidate_branch"], "PR_URL": ci_task["pr_url"], "CANDIDATE_CI_STATUS": "success"})
+        self.assertIn("Candidate CI recovery requires exactly one open blocker", reason)
 
     def test_stale_unmerged_red_gated_or_unauthorized_resume_has_no_side_effects(self) -> None:
         second = {"task_id": self.task["id"], "owner": "Claude", "waiting_for": "Codex", "status": "open",
