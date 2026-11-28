@@ -2027,6 +2027,10 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     task.setdefault("candidate_lifecycle_version", 1)
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
+    resolved_open_blockers = sum(
+        1 for row in state.get("blockers", [])
+        if isinstance(row, dict) and row.get("task_id") == task_id and row.get("status") == "open"
+    )
     mark_blockers_resolved(state, task_id)
     if merged_acceptance:
         # The phase the merge would have entered had the task not been
@@ -2052,6 +2056,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             **({"resume_basis": resume_basis, "candidate_sha": task.get("candidate_sha"),
                 "candidate_generation": task.get("candidate_generation")} if resume_basis else {}),
             **({"merge_sha": task.get("merge_sha")} if merged_acceptance else {}),
+            **({"resolved_open_blockers": resolved_open_blockers}
+               if merged_acceptance and resolved_open_blockers > 1 else {}),
         }
     )
 
@@ -2102,8 +2108,19 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
     # Zero or one: with zero nothing is resolved and historical blockers stay
     # untouched; the exact fingerprint below still binds the observation.
-    if open_count > 1:
-        raise SystemExit("Merged acceptance resume allows at most one open blocker")
+    # Two or more are admitted only when the Supervisor also states the open
+    # blocker count it read (TASK_RESUME_OPEN_BLOCKER_COUNT): an operator who
+    # holds runtime evidence that clears every one of them. The Chair route
+    # never sets it, and merged_acceptance_resume_context keeps the Chair at
+    # zero or one.
+    declared_count = os.environ.get("TASK_RESUME_OPEN_BLOCKER_COUNT", "").strip()
+    if declared_count and declared_count != str(open_count):
+        raise SystemExit("Open blocker count changed after the Supervisor observation")
+    if open_count > 1 and not declared_count:
+        raise SystemExit(
+            "Merged acceptance resume allows at most one open blocker unless the Supervisor "
+            "states the observed count in TASK_RESUME_OPEN_BLOCKER_COUNT"
+        )
     if os.environ.get("TASK_RESUME_BLOCKER_FINGERPRINT", "").strip() != fingerprint:
         raise SystemExit("Open blockers changed after the Supervisor observation")
 

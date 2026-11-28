@@ -1720,6 +1720,85 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
             "CANDIDATE_BRANCH": ci_task["candidate_branch"], "PR_URL": ci_task["pr_url"], "CANDIDATE_CI_STATUS": "success"})
         self.assertIn("Candidate CI recovery requires exactly one open blocker", reason)
 
+    def multi_open_state(self, count: int = 3) -> dict:
+        """The original open blocker, more open ones on the same task, and an unrelated sibling's."""
+        state = copy.deepcopy(self.state)
+        for index in range(1, count):
+            state["blockers"].append({"task_id": self.task["id"], "owner": "Claude", "waiting_for": "Codex",
+                                      "status": "open", "message": f"Later runtime blocker {index}",
+                                      "created_at": f"2026-10-2{7 + index}T00:00:00Z"})
+        state["blockers"].append({"task_id": "SIBLING-TASK", "owner": "Codex", "waiting_for": "Claude",
+                                  "status": "open", "message": "Unrelated sibling blocker",
+                                  "created_at": "2026-10-27T02:00:00Z"})
+        return state
+
+    def test_supervisor_declared_multi_open_merged_resume_resolves_exactly_the_observed_set(self) -> None:
+        state = self.multi_open_state(3)
+        fingerprint, count = self.fingerprint_of(state["blockers"], self.task["id"])
+        self.assertEqual(count, 3)
+        self.path.write_text(json.dumps(state))
+        env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint, "TASK_RESUME_OPEN_BLOCKER_COUNT": "3"}
+        self.execute("resume-blocked", "acceptance", "Runtime evidence clears every open blocker", env=env)
+        after = json.loads(self.path.read_text()); task = after["tasks"][0]
+        self.assertEqual(task["status"], "acceptance")
+        for key in ("owner", "reviewer", "candidate_sha", "candidate_generation", "candidate_branch",
+                    "reviewed_sha", "ci_sha", "ci_status", "merge_sha", "required_acceptance"):
+            self.assertEqual(task[key], state["tasks"][0][key])
+        self.assertNotIn("acceptance_evidence", task)
+        own = [row for row in after["blockers"] if row["task_id"] == self.task["id"]]
+        self.assertEqual([row["status"] for row in own], ["resolved"] * 3)
+        self.assertEqual([row["message"] for row in own], [row["message"] for row in state["blockers"][:3]])
+        # The sibling's open blocker is untouched.
+        self.assertEqual(after["blockers"][3], state["blockers"][3])
+        self.assertEqual(after["tasks"][1:], self.helpers)
+        logs = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([row["type"] for row in logs], ["blocked_task_resumed"])
+        self.assertEqual((logs[0]["resume_basis"], logs[0]["resume_status"], logs[0]["resolved_open_blockers"]),
+                         ("merged_runtime_acceptance_ready", "acceptance", 3))
+        # The original roles then record the outstanding keys through the ordinary route.
+        keys = self.task["required_acceptance"]
+        self.execute("record-acceptance", "Reviewer records evidence", env={
+            **self.base_env, "AI_NAME": "Claude2",
+            "ACCEPTANCE_EVIDENCE_JSON": json.dumps({key: f"audit.json#{index}" for index, key in enumerate(keys)})})
+        self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "done")
+
+    def test_multi_open_merged_resume_needs_the_exact_declared_count_and_fingerprint(self) -> None:
+        state = self.multi_open_state(2)
+        fingerprint, count = self.fingerprint_of(state["blockers"], self.task["id"])
+        self.assertEqual(count, 2)
+        only_first = self.fingerprint_of(self.state["blockers"], self.task["id"])[0]
+        third = {"task_id": self.task["id"], "owner": "Claude", "waiting_for": "Codex", "status": "open",
+                 "message": "Added after the observation", "created_at": "2026-10-30T00:00:00Z"}
+        cases = {
+            # Without a declared count two or more stay rejected (the Chair route never declares one).
+            "no_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": None}, None),
+            "blank_declared_count": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": ""}, None),
+            "count_too_low": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "1"}, None),
+            "count_too_high": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "3"}, None),
+            "count_not_a_number": ({"TASK_RESUME_OPEN_BLOCKER_COUNT": "all"}, None),
+            "fingerprint_of_one": ({"TASK_RESUME_BLOCKER_FINGERPRINT": only_first}, None),
+            "blocker_added_after_observation": ({}, "add"),
+            "blocker_edited_after_observation": ({}, "edit"),
+            "codex_actor": ({"AI_NAME": "Codex"}, None),
+            "helper": ({"TASK_RESUME_HELPER_ID": self.helpers[2]["id"]}, None),
+        }
+        for kind, (env_changes, drift) in cases.items():
+            with self.subTest(kind=kind):
+                env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
+                       "TASK_RESUME_OPEN_BLOCKER_COUNT": "2", **env_changes}
+                env = {key: value for key, value in env.items() if value is not None}
+                board = copy.deepcopy(state)
+                if drift == "add":
+                    board["blockers"].append(third)
+                    env["TASK_RESUME_OPEN_BLOCKER_COUNT"] = "3"
+                if drift == "edit":
+                    board["blockers"][1]["message"] = "Edited after the observation"
+                self.assert_rejected("resume-blocked", "acceptance", "Invalid multi-open resume", env=env, state=board)
+        # A declared count must also match when zero or one blocker is open.
+        env = {**self.env, "TASK_RESUME_OPEN_BLOCKER_COUNT": "2"}
+        reason = self.assert_rejected("resume-blocked", "acceptance", "Count drift", env=env)
+        self.assertIn("Open blocker count changed", reason)
+
     def test_stale_unmerged_red_gated_or_unauthorized_resume_has_no_side_effects(self) -> None:
         second = {"task_id": self.task["id"], "owner": "Claude", "waiting_for": "Codex", "status": "open",
                   "message": "Second protected blocker", "created_at": "2026-10-27T01:00:00Z"}
