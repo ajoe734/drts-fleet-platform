@@ -8635,6 +8635,10 @@ def apply_supervisor_merged_acceptance_resume(
             "TASK_RESUME_BLOCKER_FINGERPRINT": context["blocker_fingerprint"],
             "TASK_RESUME_DEPENDS_ON_JSON": json.dumps(list(task.get("depends_on") or [])),
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
+            # The Chair route never declares a multi-blocker count; blank any
+            # value inherited from the supervisor process so it cannot refuse
+            # (or widen) a zero-or-one resume.
+            "TASK_RESUME_OPEN_BLOCKER_COUNT": "",
         },
     )
     if not result.ok:
