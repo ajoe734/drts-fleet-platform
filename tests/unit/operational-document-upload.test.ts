@@ -17,6 +17,8 @@ import {
   OPERATIONAL_PNG_BYTES,
   OPERATIONAL_JPEG_BYTES,
   installOperationalBrowserHeaders,
+  finishOperationalBrowserRequests,
+  operationalBrowserResponseTimeout,
   fetchOperationalSurface,
   prepareOperationalFleetSession,
   type PreparedOperationalFleetSession,
@@ -1801,6 +1803,7 @@ describe("origin-bound operational application proof", () => {
     vi.stubEnv("DRTS_DEV_PLATFORM_ADMIN_ID_TOKEN", "admin-invocation-dummy");
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
@@ -1938,6 +1941,142 @@ describe("origin-bound operational application proof", () => {
     expect(page.route).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { stage: "headers", deadline: false },
+    { stage: "body", deadline: false },
+    { stage: "headers", deadline: true },
+    { stage: "body", deadline: true },
+  ])(
+    "settles native $stage I/O before page teardown (deadline=$deadline) without a late fulfill",
+    async ({ stage, deadline }) => {
+      vi.useFakeTimers();
+      let handler!: (route: Route) => Promise<void>;
+      const page = {
+        route: async (_pattern: string, callback: typeof handler) => {
+          handler = callback;
+        },
+        unroute: vi.fn(),
+      } as unknown as Page;
+      const events: unknown[] = [];
+      const relay = await installOperationalBrowserHeaders(page, fleetEnv);
+      relay!.recordPhases((phase) => events.push(phase));
+      expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(30_000);
+      let signal!: AbortSignal;
+      const nativeFetch = vi.fn(
+        async (_url: unknown, options?: RequestInit) => {
+          signal = options!.signal!;
+          const waitForAbort = () =>
+            new Promise<never>((_resolve, reject) =>
+              signal.addEventListener(
+                "abort",
+                () => reject(new Error("secret signed-url-cookie-identity")),
+                { once: true },
+              ),
+            );
+          if (stage === "headers") return waitForAbort();
+          return {
+            status: 201,
+            arrayBuffer: waitForAbort,
+          } as unknown as Response;
+        },
+      );
+      vi.stubGlobal("fetch", nativeFetch);
+      const route = {
+        request: () => ({
+          url: () => `${origin}/private-document-id/submit?signature=secret`,
+          method: () => "POST",
+          headers: () => ({}),
+          postDataBuffer: () => Buffer.from("document-contents"),
+        }),
+        fulfill: vi.fn(),
+        abort: vi.fn(),
+      };
+      const pending = handler(route as unknown as Route);
+      await vi.advanceTimersByTimeAsync(deadline ? 30_001 : 1);
+      const cleanup = finishOperationalBrowserRequests(page);
+      if (deadline)
+        await expect(cleanup).rejects.toThrow(
+          "Fleet operational browser transport failed",
+        );
+      else await cleanup;
+      await pending;
+      expect(signal.aborted).toBe(true);
+      expect(route.fulfill).not.toHaveBeenCalled();
+      expect(route.abort).toHaveBeenCalledExactlyOnceWith("failed");
+      expect(page.unroute).toHaveBeenCalledExactlyOnceWith("**/*", handler);
+      expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(10_000);
+      expect(events).toContainEqual(
+        expect.objectContaining({ phase: deadline ? "failed" : "cancelled" }),
+      );
+      expect(JSON.stringify(events)).not.toMatch(
+        /secret|signed-url|cookie|identity|private-document|signature|document-contents|dummy/,
+      );
+      for (const event of events)
+        expect(Object.keys(event as object).sort()).toEqual(
+          stage === "body" && (event as { phase: string }).phase !== "request"
+            ? [
+                "elapsedMs",
+                "kind",
+                "method",
+                "phase",
+                "requestSequence",
+                "status",
+              ]
+            : ["elapsedMs", "kind", "method", "phase", "requestSequence"],
+        );
+      await finishOperationalBrowserRequests(page);
+    },
+  );
+
+  it("joins a fulfill already in progress before allowing page teardown", async () => {
+    let handler!: (route: Route) => Promise<void>;
+    const page = {
+      route: async (_pattern: string, callback: typeof handler) => {
+        handler = callback;
+      },
+      unroute: vi.fn(),
+    } as unknown as Page;
+    await installOperationalBrowserHeaders(page, fleetEnv);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("delivered bytes")),
+    );
+    let started!: () => void;
+    const fulfilling = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let delivered!: () => void;
+    const route = {
+      request: () => ({
+        url: () => origin,
+        method: () => "GET",
+        headers: () => ({}),
+        postDataBuffer: () => null,
+      }),
+      fulfill: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            delivered = resolve;
+            started();
+          }),
+      ),
+      abort: vi.fn(),
+    };
+    const pending = handler(route as unknown as Route);
+    await fulfilling;
+    let finished = false;
+    const cleanup = finishOperationalBrowserRequests(page).then(() => {
+      finished = true;
+    });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    delivered();
+    await cleanup;
+    await pending;
+    expect(finished).toBe(true);
+    expect(route.abort).not.toHaveBeenCalled();
+  });
+
   it("keeps Admin browser identity without a Fleet application header or route interceptor", async () => {
     const setExtraHTTPHeaders = vi.fn();
     const page = {
@@ -1952,6 +2091,8 @@ describe("origin-bound operational application proof", () => {
       Authorization: "Bearer admin-invocation-dummy",
     });
     expect(page.route).not.toHaveBeenCalled();
+    expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(10_000);
+    await finishOperationalBrowserRequests(page);
   });
 
   it("keeps Fleet readback/download proof out of Playwright API calls while preserving the Admin request rail", async () => {
