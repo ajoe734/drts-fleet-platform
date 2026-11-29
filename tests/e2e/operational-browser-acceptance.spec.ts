@@ -1288,13 +1288,26 @@ for (const journey of manifest.journeys) {
               (response) => response.json() as Promise<unknown>,
             )
           : null;
+      const checkedResponsePromise = responsePromise.then((response) => {
+        // Reject HTTP/revision failures immediately, including operations that
+        // would otherwise wait for a navigation which a refused mutation cannot cause.
+        expect(
+          response.ok(),
+          `${journey.id}/${operation.name} response`,
+        ).toBeTruthy();
+        expectCandidateRevision(
+          response.headers(),
+          `${journey.id}/${operation.name} response`,
+        );
+        return response;
+      });
       // Mutations can navigate the page. Do not wait for that navigation before
       // reading JSON, otherwise Chromium may discard the response body.
       // Observe every rejection immediately, including JSON/navigation observers
       // when clicking fails. UI actionability retains its original 10s budget;
       // Fleet response delivery shares the relay's existing 30s I/O budget.
       const [response, responseBody] = await Promise.all([
-        responsePromise,
+        checkedResponsePromise,
         responseBodyPromise,
         resultIdLocationPromise,
         activeControl.click({
@@ -1302,15 +1315,6 @@ for (const journey of manifest.journeys) {
           timeout: interactionTimeoutMs,
         }),
       ]);
-      expect(
-        response.ok(),
-        `${journey.id}/${operation.name} response`,
-      ).toBeTruthy();
-      expectCandidateRevision(
-        response.headers(),
-        `${journey.id}/${operation.name} response`,
-      );
-
       const resultId = operation.resultIdQueryParam
         ? await resultIdLocationPromise!.then(() =>
             new URL(page.url()).searchParams.get(operation.resultIdQueryParam!),

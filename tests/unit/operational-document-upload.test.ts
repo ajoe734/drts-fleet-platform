@@ -2091,6 +2091,8 @@ describe("origin-bound operational application proof", () => {
       Authorization: "Bearer admin-invocation-dummy",
     });
     expect(page.route).not.toHaveBeenCalled();
+    expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(10_000);
+    await finishOperationalBrowserRequests(page);
   });
 
   it("keeps Fleet readback/download proof out of Playwright API calls while preserving the Admin request rail", async () => {

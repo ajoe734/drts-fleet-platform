@@ -42,6 +42,12 @@ and unpersisted state, and exercise a failed click, header/body cancellation,
 the existing 30-second I/O deadline and pending fulfill teardown. These are
 repository regressions, not browser, scanner, storage or hosted acceptance.
 
+Final affected repository regression: **295 passed**, zero skips. Scoped true-import
+typecheck and lint pass using existing installed lockfile dependency versions.
+The broader root typecheck exhausted its Node heap; the unchanged identity
+suite separately records **40 passed / 1 cold-import timeout** at its original
+5-second limit. Neither is represented as a full green repository check.
+
 Detailed old/new receipts and the finding-level table live in the original
 machine-local task artifact:
 `.local/completion-20261129/OPERATIONAL-UPLOAD-SUBMIT-RESPONSE-REGRESSION-20261129.md`.

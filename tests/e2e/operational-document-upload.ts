@@ -3541,6 +3541,10 @@ export async function installOperationalBrowserHeaders(
       relay.pending.add(pending);
       try {
         await pending;
+      } catch {
+        // Unexpected boundary/recording errors must also reach the owning test
+        // through the sanitized teardown result, never an orphaned handler.
+        relay.failures += 1;
       } finally {
         relay.pending.delete(pending);
       }
