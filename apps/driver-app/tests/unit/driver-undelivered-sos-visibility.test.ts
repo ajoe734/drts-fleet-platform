@@ -154,6 +154,7 @@ import {
   getSignedInDriverSosState,
   hasUndeliveredSosAfterSessionLost,
   hasUndeliveredSosOfSignedInDriver,
+  isDriverIdentityProvisioned,
   recoverDriverSessionFromApiError,
   registerDriverDevice,
 } from "../../lib/api-client";
@@ -522,6 +523,7 @@ describe("settings: 登出並撤銷裝置", () => {
     expect(h.replace).toHaveBeenCalledWith("/onboarding");
     expect(h.store.has(SOS_KEY)).toBe(false);
     expect(h.store.has("drts.driver.session")).toBe(false);
+    expect(isDriverIdentityProvisioned()).toBe(false);
   });
 
   it("also warns for an SOS saved without an owner", async () => {
