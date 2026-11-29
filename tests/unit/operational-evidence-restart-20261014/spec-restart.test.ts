@@ -7,6 +7,9 @@ const harness = vi.hoisted(() => ({
   callbacks: new Map<string, (fixtures: unknown) => Promise<void>>(),
   beforeAllCallbacks: [] as Array<() => void | Promise<void>>,
   flush: (): void | Promise<void> => {},
+  afterEachCallbacks: [] as Array<
+    (fixtures: { page: unknown }) => Promise<void>
+  >,
   workerIndex: 0,
 }));
 vi.mock("@playwright/test", async () => {
@@ -23,6 +26,9 @@ vi.mock("@playwright/test", async () => {
       },
       afterAll: (callback: () => void | Promise<void>) => {
         harness.flush = callback;
+      },
+      afterEach: (callback: (fixtures: { page: unknown }) => Promise<void>) => {
+        harness.afterEachCallbacks.push(callback);
       },
       info: () => ({
         workerIndex: harness.workerIndex,
@@ -76,10 +82,172 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+it("delivers a 10.342-second Fleet submit through the actual relay and caller before teardown and verifies readback", async () => {
+  vi.useFakeTimers();
+  const origin = "https://fleet.example.invalid";
+  const submission = {
+    submission_id: "controlled-submission",
+    status: "submitted",
+  };
+  writeFileSync(
+    join(directory, "invocation-manifest.json"),
+    JSON.stringify({
+      version: 2,
+      candidateSha: sha,
+      retiredSurfaces: [],
+      journeys: [
+        {
+          id: "fleet-submit-read-withdraw-resubmit",
+          surface: "fleet",
+          actorScope: "own-fleet",
+          baseUrlEnv: "DRTS_DEV_FLEET_PARTNER_PORTAL_BASE_URL",
+          route: "/supply/submissions/controlled-submission",
+          operations: [
+            {
+              kind: "request",
+              name: "submit",
+              control: "[data-drt-operation='fleet-submit']",
+              requestMethod: "POST",
+              requestUrlIncludes:
+                "/supply-submissions/controlled-submission/submit",
+              responseKind: "json",
+              resultIdPath: "data.submission.submission_id",
+              readback: {
+                url: "/control-plane-proxy/fleet-partner/supply-submissions/{resultId}",
+                idPath: "data.submission.submission_id",
+                statePath: "data.submission.status",
+                expectedState: "submitted",
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  vi.stubEnv("DRTS_DEV_FLEET_PARTNER_PORTAL_BASE_URL", origin);
+  vi.stubEnv(
+    "DRTS_DEV_FLEET_PARTNER_PORTAL_ID_TOKEN",
+    "controlled-invocation-proof",
+  );
+  vi.stubEnv(
+    "DRTS_OPERATIONAL_FLEET_SESSION_TOKEN",
+    "controlled-application-proof",
+  );
+  const nativeFetch = vi.fn(async (_url: unknown, options?: RequestInit) => {
+    if (options?.method === "POST")
+      await new Promise((resolve) => setTimeout(resolve, 10_342));
+    return new Response(JSON.stringify({ data: { submission } }), {
+      status: options?.method === "POST" ? 201 : 200,
+      headers: {
+        "content-type": "application/json",
+        "x-drts-candidate-sha": sha,
+      },
+    });
+  });
+  vi.stubGlobal("fetch", nativeFetch);
+  expect.extend({
+    toBeVisible: () => ({
+      pass: true,
+      message: () => "controlled visible boundary",
+    }),
+  });
+  harness.callbacks.clear();
+  harness.afterEachCallbacks.length = 0;
+  await import("../../e2e/operational-browser-acceptance.spec");
+  let handler: (route: unknown) => Promise<void>;
+  let deliver: (value: unknown) => void;
+  let predicate: (value: unknown) => boolean;
+  let bodyRead = false;
+  const url = `${origin}/control-plane-proxy/fleet-partner/supply-submissions/controlled-submission/submit`;
+  const control = {
+    first: () => control,
+    evaluate: async () => true,
+    click: async () => {
+      void handler({
+        request: () => ({
+          url: () => url,
+          method: () => "POST",
+          headers: () => ({}),
+          postDataBuffer: () => Buffer.from("{}"),
+        }),
+        fulfill: async (reply: {
+          status: number;
+          headers: Record<string, string>;
+          body: Buffer;
+        }) => {
+          const response = {
+            url: () => url,
+            request: () => ({ method: () => "POST" }),
+            ok: () => reply.status >= 200 && reply.status < 300,
+            headers: () => reply.headers,
+            json: async () => {
+              bodyRead = true;
+              return JSON.parse(reply.body.toString());
+            },
+          };
+          if (predicate(response)) deliver(response);
+        },
+        abort: vi.fn(),
+      });
+    },
+  };
+  const page = {
+    route: async (_pattern: string, callback: typeof handler) => {
+      handler = callback;
+    },
+    unroute: vi.fn(),
+    context: () => ({ request: {} }),
+    goto: async () => ({}),
+    locator: () => control,
+    waitForResponse: (
+      match: typeof predicate,
+      options: { timeout: number },
+    ) => {
+      predicate = match;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("controlled response waiter expired")),
+          options.timeout,
+        );
+        deliver = (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        };
+      });
+    },
+  };
+  const callback = harness.callbacks.get(
+    "fleet-submit-read-withdraw-resubmit executes its declared operational contract",
+  )!;
+  const outcome = callback({ page }).then(
+    () => null,
+    (error) => error as Error,
+  );
+  await vi.advanceTimersByTimeAsync(10_400);
+  expect(await outcome).toBeNull();
+  expect(bodyRead).toBe(true);
+  expect(nativeFetch).toHaveBeenCalledTimes(2);
+  for (const cleanup of harness.afterEachCallbacks) await cleanup({ page });
+  await harness.flush();
+  const evidence = JSON.parse(
+    readFileSync(join(directory, "operational-browser-evidence.json"), "utf8"),
+  );
+  expect(evidence.evidence).toContainEqual(
+    expect.objectContaining({
+      kind: "mutation-readback",
+      readbackState: "submitted",
+    }),
+  );
+  expect(JSON.stringify(evidence)).not.toMatch(
+    /controlled-(application|invocation)-proof/,
+  );
 });
 
 async function runWorker(index: number, label: string) {
