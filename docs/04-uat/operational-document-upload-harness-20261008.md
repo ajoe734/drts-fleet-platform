@@ -1,5 +1,57 @@
 # Operational Document Upload Harness 2026-10-08
 
+## Submit response regression follow-up — 2026-11-29
+
+Task `OPERATIONAL-UPLOAD-SUBMIT-RESPONSE-REGRESSION-20261129` repairs the
+current harness at `7da5cc83a77c6c6567d9170bdcf56238e30cd755`; the archived
+original task and its accepted history below remain unchanged. Owner Codex2,
+independent reviewer Claude. Existing hosted run **46140263725**, artifact
+**15263511292** shows the same submission's native **201 / submitted** response
+being fulfilled **369.397 ms after** the 10-second response observer ended,
+after teardown started. Browser network status `-1` does not establish an API
+denial or authoritative persistence. The old trace cannot distinguish time
+spent awaiting native headers from time reading the response body.
+
+Fleet browser response observers now use the native relay's existing **30-second**
+I/O budget. UI actionability stays at **10 seconds**, other surfaces retain
+their original response budgets, and suite timeouts/retries are unchanged.
+Click, response-body and optional navigation promises are observed together,
+so a failed click or response does not leave an unhandled sibling rejection.
+The existing revision, successful HTTP, result ID and authoritative readback
+assertions still determine success.
+
+An `afterEach` hook cancels native Fleet I/O, removes the exact installed
+interceptor and joins its handlers before Playwright disposes the page.
+Cancellation prevents a late native response from starting a fulfill;
+already-started delivery is joined. Real transport failures still fail that
+test, using a sanitized error. HTTP failures retain their actual status and
+fail the existing assertions. Native proof isolation, same-origin validation,
+manual redirects, decompressed bytes and multiple cookies are preserved.
+
+The existing journal receives only relay phase, per-page request sequence,
+allowlisted HTTP method, elapsed milliseconds and optional HTTP status. Phases
+distinguish native headers/body completion from fulfill/browser delivery. No
+URL, header, body, document ID or credential enters these new records.
+
+The socket-free regression invokes the actual registered journey callback,
+native relay, mutation assertions and readback. Its controlled external Page
+and fetch boundaries reproduce a 10.342-second response: the original source
+fails with an expired observer and unhandled body rejection; corrected source
+passes. Additional cases retain rejection of HTTP 403/503, a foreign revision
+and unpersisted state, and exercise a failed click, header/body cancellation,
+the existing 30-second I/O deadline and pending fulfill teardown. These are
+repository regressions, not browser, scanner, storage or hosted acceptance.
+
+Detailed old/new receipts and the finding-level table live in the original
+machine-local task artifact:
+`.local/completion-20261129/OPERATIONAL-UPLOAD-SUBMIT-RESPONSE-REGRESSION-20261129.md`.
+The required `operational_upload_submit_response_same_release_hosted` key
+remains outstanding. After exact-candidate independent review, CI and protected
+merge, the existing `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` controller must
+run the corrected harness at the same immutable definition/runtime release,
+including positive/negative checks and cleanup. This source repair starts no
+deployment or product/browser server on the VM.
+
 ## Current continuation — 2026-10-19, canonical Admin session and action-proof consumer
 
 The reviewer normally reopened the original HARNESS after actual G
