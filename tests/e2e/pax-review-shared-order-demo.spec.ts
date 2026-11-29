@@ -11,6 +11,7 @@ import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
+import { observeSharedOrderDriverTasks } from "./passenger-shared-order-observation";
 import {
   signInBookablePassenger,
   signInOnReviewPage,
@@ -1414,6 +1415,10 @@ function assertCompletedFacts(rows: any[], orderId: string) {
 test("three new PG orders travel through real Passenger, Ops and Driver UIs, including retry/case, cancellation and exception controls", async ({
   browser,
 }, info) => {
+  // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
+  // total. C cancelled successfully but its post-reload assertion was cut off.
+  // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
+  test.setTimeout(900_000);
   const publicPassenger =
     sharedDev && process.env.PAX_REVIEW_PUBLIC_PASSENGER === "true";
   const mountedDriverBase = sharedDev ? DRIVER : `${PAX}/review-driver`;
@@ -1798,92 +1803,137 @@ test("three new PG orders travel through real Passenger, Ops and Driver UIs, inc
       bookAndCheckPassengerRide(pax, firstMethod),
     );
     expect(new Set([normal, retry, cancelled]).size).toBe(3);
-    await step(
+    await test.step(
       "C no supply, redispatch and cancellation across roles",
-      async () => {
-        await ops.getByRole("button", { name: "暫停演練供給" }).click();
-        await createDispatch(ops, cancelled);
-        await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
-          "redispatch_required",
-        );
-        // This is a reservation outside its confirmation window. The real
-        // no-supply branch queues it for redispatch rather than escalating a
-        // realtime order. Verify that authority and the empty candidate list.
-        const queued = await ops.request.get(
-          `${OPS}/control-plane-proxy/orders/${cancelled}`,
-        );
-        expect(queued.status()).toBe(200);
-        expect(camel(await queued.json()).data).toMatchObject({
-          orderId: cancelled,
-          status: "redispatch_required",
-          dispatchSemantics: "reservation",
-          reservationHoldStatus: "redispatch_queue",
-        });
-        const queuedJob = await ops
-          .getByTestId("ops-review-job-id")
-          .innerText();
-        const noCandidates = await ops.request.get(
-          `${OPS}/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
-        );
-        expect(noCandidates.status()).toBe(200);
-        expect(camel(await noCandidates.json()).data.items).toEqual([]);
-        await ops.getByRole("button", { name: "恢復演練供給" }).click();
-        await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
-        const cancelledAssignment = await assign(ops);
-        activeDriver = { page: driver, base: DRIVER };
-        await registerDriver(ops, driver, DRIVER, step);
-        await driver.goto(`${DRIVER}/jobs`);
-        await driver
-          .getByTestId(`driver-job-task-${cancelledAssignment.taskId}`)
-          .click();
-        // Trip no longer prints internal IDs; its route card carries them.
-        const cancellationTrip = [
-          driver.getByTestId(`driver-trip-task-${cancelledAssignment.taskId}`),
-          driver.getByTestId(`driver-trip-order-${cancelled}`),
-        ];
-        for (const hook of cancellationTrip) await expect(hook).toBeVisible();
-        pax.on("dialog", (dialog) => void dialog.accept());
-        // The real cancel action reloads the Passenger page after committing.
-        // Observe that navigation before the independent reload/readback below.
-        const cancellationNavigation = pax.waitForEvent("framenavigated", {
-          predicate: (frame) => frame === pax.mainFrame(),
-        });
-        await pax
-          .getByRole("button", { name: "取消行程", exact: true })
-          .first()
-          .click();
-        await cancellationNavigation;
-        await pax.waitForLoadState("domcontentloaded");
-        await expect
-          .poll(async () => (await authority(pax, cancelled)).order.status)
-          .toBe("cancelled");
-        await pax.reload();
-        await expect(
-          pax.getByText("此行程已取消", { exact: false }).first(),
-        ).toBeVisible();
-        await opsRead(ops, cancelled);
-        await driver.reload();
-        for (const hook of cancellationTrip) await expect(hook).toBeVisible();
-        await expect(driver.getByText(/已取消|平台取消/).first()).toBeVisible();
-        for (const name of ["接受任務", "開始行程", "完成行程"]) {
-          for (const button of await driver
-            .getByRole("button", { name, exact: true })
-            .all())
-            await expect(button).toBeDisabled();
-        }
-        const cancelledFacts = await recordOrderEvidence(
-          cancelled,
-          "C-cancelled-history",
-          { pax, ops, driver },
-          info,
-        );
-        expect(cancelledFacts.length).toBeGreaterThan(0);
-        expect(
-          cancelledFacts.every(
-            (r) => r.payment_status !== "captured" && r.rating_id == null,
-          ),
-        ).toBe(true);
-      },
+      () =>
+        step(
+          "C no supply, redispatch and cancellation across roles",
+          async () => {
+            await ops.getByRole("button", { name: "暫停演練供給" }).click();
+            await createDispatch(ops, cancelled);
+            await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
+              "redispatch_required",
+            );
+            // This is a reservation outside its confirmation window. The real
+            // no-supply branch queues it for redispatch rather than escalating a
+            // realtime order. Verify that authority and the empty candidate list.
+            const queued = await ops.request.get(
+              `${OPS}/control-plane-proxy/orders/${cancelled}`,
+            );
+            expect(queued.status()).toBe(200);
+            expect(camel(await queued.json()).data).toMatchObject({
+              orderId: cancelled,
+              status: "redispatch_required",
+              dispatchSemantics: "reservation",
+              reservationHoldStatus: "redispatch_queue",
+            });
+            const queuedJob = await ops
+              .getByTestId("ops-review-job-id")
+              .innerText();
+            const noCandidates = await ops.request.get(
+              `${OPS}/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
+            );
+            expect(noCandidates.status()).toBe(200);
+            expect(camel(await noCandidates.json()).data.items).toEqual([]);
+            await ops.getByRole("button", { name: "恢復演練供給" }).click();
+            await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
+            const cancelledAssignment = await assign(ops);
+            activeDriver = { page: driver, base: DRIVER };
+            await registerDriver(ops, driver, DRIVER, step);
+            await step("C Driver reads assigned task in jobs", () =>
+              observeSharedOrderDriverTasks(
+                driver,
+                DRIVER,
+                {
+                  taskId: cancelledAssignment.taskId,
+                  orderId: cancelled,
+                  driverId: "pax-review-driver-a",
+                  status: "pending_acceptance",
+                },
+                () => driver.goto(`${DRIVER}/jobs`, { timeout: 30_000 }),
+              ),
+            );
+            await driver
+              .getByTestId(`driver-job-task-${cancelledAssignment.taskId}`)
+              .click();
+            // Trip no longer prints internal IDs; its route card carries them.
+            const cancellationTrip = [
+              driver.getByTestId(
+                `driver-trip-task-${cancelledAssignment.taskId}`,
+              ),
+              driver.getByTestId(`driver-trip-order-${cancelled}`),
+            ];
+            await step(
+              "C Driver shows assigned task and order before cancellation",
+              async () => {
+                for (const hook of cancellationTrip)
+                  await expect(hook).toBeVisible({ timeout: 30_000 });
+              },
+            );
+            pax.on("dialog", (dialog) => void dialog.accept());
+            // The real cancel action reloads the Passenger page after committing.
+            // Observe that navigation before the independent reload/readback below.
+            const cancellationNavigation = pax.waitForEvent("framenavigated", {
+              predicate: (frame) => frame === pax.mainFrame(),
+            });
+            await pax
+              .getByRole("button", { name: "取消行程", exact: true })
+              .first()
+              .click();
+            await cancellationNavigation;
+            await pax.waitForLoadState("domcontentloaded");
+            await expect
+              .poll(async () => (await authority(pax, cancelled)).order.status)
+              .toBe("cancelled");
+            await pax.reload();
+            await expect(
+              pax.getByText("此行程已取消", { exact: false }).first(),
+            ).toBeVisible();
+            await opsRead(ops, cancelled);
+            await step("C Driver reload reads the same cancelled task", () =>
+              observeSharedOrderDriverTasks(
+                driver,
+                DRIVER,
+                {
+                  taskId: cancelledAssignment.taskId,
+                  orderId: cancelled,
+                  driverId: "pax-review-driver-a",
+                  status: "cancelled",
+                },
+                () => driver.reload({ timeout: 30_000 }),
+              ),
+            );
+            await step(
+              "C Driver shows the same task and order after cancellation",
+              async () => {
+                for (const hook of cancellationTrip)
+                  await expect(hook).toBeVisible({ timeout: 30_000 });
+              },
+            );
+            await expect(
+              driver.getByText(/已取消|平台取消/).first(),
+            ).toBeVisible();
+            for (const name of ["接受任務", "開始行程", "完成行程"]) {
+              for (const button of await driver
+                .getByRole("button", { name, exact: true })
+                .all())
+                await expect(button).toBeDisabled();
+            }
+            const cancelledFacts = await recordOrderEvidence(
+              cancelled,
+              "C-cancelled-history",
+              { pax, ops, driver },
+              info,
+            );
+            expect(cancelledFacts.length).toBeGreaterThan(0);
+            expect(
+              cancelledFacts.every(
+                (r) => r.payment_status !== "captured" && r.rating_id == null,
+              ),
+            ).toBe(true);
+          },
+        ),
+      { timeout: 150_000 },
     );
     await step(
       "All three independent orders in refreshed Passenger history",
