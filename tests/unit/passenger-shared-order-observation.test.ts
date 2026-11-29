@@ -101,6 +101,61 @@ it("retains a full bounded cancellation and history budget at the hosted late C 
   expect(timeout).toBe(720_000); // Wheelchair remains under its original limit.
 });
 
+it("the real C phase wrapper retains a finite deadline and propagates a missing-task failure", async () => {
+  const source = readFileSync(
+    new URL("../e2e/pax-review-shared-order-demo.spec.ts", import.meta.url),
+    "utf8",
+  );
+  const parsed = ts.createSourceFile(
+    "journey.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let wrapper: ts.Expression | undefined;
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.name.getText(parsed) === "cancellationStep"
+    )
+      wrapper = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  if (!wrapper) throw new Error("Missing real bounded C phase wrapper");
+  const executable = ts.transpileModule(`(${wrapper.getText(parsed)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  let phaseTimeout: number | undefined;
+  const run = runInNewContext(
+    executable,
+    {
+      step: async (_name: string, action: () => Promise<unknown>) => action(),
+      test: {
+        step: async (
+          _name: string,
+          action: () => Promise<unknown>,
+          options: { timeout: number },
+        ) => {
+          phaseTimeout = options.timeout;
+          return action();
+        },
+      },
+    },
+    { timeout: 1000 },
+  ) as (name: string, action: () => Promise<unknown>) => Promise<unknown>;
+  const failure = new Error("Same cancelled task is not visible");
+  const history = vi.fn();
+  await expect(
+    run("C", async () => {
+      throw failure;
+    }).then(history),
+  ).rejects.toBe(failure);
+  expect(phaseTimeout).toBeGreaterThan(0);
+  expect(phaseTimeout).toBeLessThanOrEqual(150_000);
+  expect(history).not.toHaveBeenCalled();
+});
+
 function response(body: unknown, status = 200, path = "/api/driver/tasks") {
   return {
     status: () => status,
