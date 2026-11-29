@@ -2,8 +2,31 @@ import type { Page, Response } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { describe, expect, it, vi } from "vitest";
-import { observeSharedOrderDriverTasks } from "../e2e/passenger-shared-order-observation";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDriverBearerClient } from "@drts/api-client";
+import {
+  observeSharedOrderDriverTasks as currentObserver,
+  sharedOrderDriverSession,
+} from "../e2e/passenger-shared-order-observation";
+
+// Run identical behavioral cases against the published helper via git-show,
+// without resetting the worktree or mocking the observer under test.
+const observeSharedOrderDriverTasks: typeof currentObserver = process.env
+  .SHARED_ORDER_OBSERVER_SOURCE
+  ? runInNewContext(
+      ts.transpileModule(
+        readFileSync(process.env.SHARED_ORDER_OBSERVER_SOURCE, "utf8"),
+        {
+          compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            target: ts.ScriptTarget.ES2022,
+          },
+        },
+      ).outputText + "\nexports;",
+      { exports: {}, URL },
+    ).observeSharedOrderDriverTasks
+  : currentObserver;
+afterEach(() => vi.unstubAllGlobals());
 
 const base = "https://driver.example/review-driver";
 const assigned = {
@@ -156,17 +179,47 @@ it("the real C phase wrapper retains a finite deadline and propagates a missing-
   expect(history).not.toHaveBeenCalled();
 });
 
-function response(body: unknown, status = 200, path = "/api/driver/tasks") {
+type Read = Parameters<typeof currentObserver>[4];
+const session = {
+  driverId: assigned.driverId,
+  accessToken: "synthetic-driver-session",
+};
+const modes = ["ci", "shared"] as const;
+const screens = ["jobs", "trip"] as const;
+const readFor = (runtime: Read["runtime"], screen: Read["screen"]): Read => ({
+  runtime,
+  screen,
+  session,
+});
+function target(read: Read) {
+  const route = read.screen === "jobs" ? "task-views" : "tasks";
+  return read.runtime === "shared"
+    ? `https://driver.example/api/review-driver-api/api/driver/${route}`
+    : `http://127.0.0.1:3001/api/driver/${route}`;
+}
+function taskFor(read: Read, status = assigned.status as string) {
+  return read.screen === "jobs"
+    ? {
+        taskId: assigned.taskId,
+        orderId: assigned.orderId,
+        localStatus: status,
+      }
+    : { ...assigned, status };
+}
+function response(body: unknown, read: Read, status = 200, url = target(read)) {
   return {
     status: () => status,
-    url: () => `https://driver.example${path}`,
-    request: () => ({ method: () => "GET" }),
+    url: () => url,
+    request: () => ({
+      method: () => "GET",
+      headers: () => ({ authorization: `Bearer ${session.accessToken}` }),
+    }),
     json: vi.fn(async () => body),
   } as unknown as Response;
 }
 
-/** Mock only browser/network I/O. The real observer selects and validates the
- * response, including same-task/order/driver custody after cancellation.
+/** Mock only browser/network I/O. Reject immediately when the supplied traffic
+ * contains no matching response; never wait 30 seconds or open a socket.
  */
 function browserRead(result: Response, preceding: Response[] = []) {
   let deliver: () => void;
@@ -187,143 +240,506 @@ function browserRead(result: Response, preceding: Response[] = []) {
   };
 }
 
-describe("shared-order Driver navigation/reload observation", () => {
-  it.each(["pending_acceptance", "cancelled"] as const)(
-    "reads the assigned task in %s, alongside unrelated historical tasks",
-    async (status) => {
-      const expected = { ...assigned, status };
-      const io = browserRead(
-        response({ data: { items: [{ taskId: "old-task" }, expected] } }),
-      );
-      await observeSharedOrderDriverTasks(io.page, base, expected, io.navigate);
-      expect(io.navigate).toHaveBeenCalledOnce();
-    },
+function sourceExpression(
+  predicate: (node: ts.Node, source: ts.SourceFile) => boolean,
+) {
+  const source = ts.createSourceFile(
+    "journey.ts",
+    readFileSync(
+      new URL("../e2e/pax-review-shared-order-demo.spec.ts", import.meta.url),
+      "utf8",
+    ),
+    ts.ScriptTarget.Latest,
+    true,
   );
+  let found: ts.Node | undefined;
+  function visit(node: ts.Node) {
+    if (predicate(node, source)) found = node;
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  if (!found) throw new Error("Missing actual journey caller");
+  return ts.transpileModule(`(${found.getText(source)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+}
 
-  it("reads the actual mounted BFF snake-case response", async () => {
-    const io = browserRead(
-      response(
-        {
-          data: {
-            items: [
-              {
-                task_id: assigned.taskId,
-                order_id: assigned.orderId,
-                driver_id: assigned.driverId,
-                status: assigned.status,
-              },
-            ],
-          },
-        },
-        200,
-        "/api/review-driver-api/api/driver/tasks",
-      ),
+describe.each(modes)("%s Driver navigation/reload observation", (runtime) => {
+  describe.each(screens)("%s contract", (screen) => {
+    const read = readFor(runtime, screen);
+    it.each(["pending_acceptance", "cancelled"])(
+      "reads the uniquely assigned task in %s",
+      async (status) => {
+        const io = browserRead(
+          response(
+            {
+              data: { items: [{ taskId: "old-task" }, taskFor(read, status)] },
+            },
+            read,
+          ),
+        );
+        await observeSharedOrderDriverTasks(
+          io.page,
+          base,
+          { ...assigned, status: status as typeof assigned.status },
+          io.navigate,
+          read,
+        );
+        expect(io.navigate).toHaveBeenCalledOnce();
+      },
     );
-    await observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate);
-  });
 
-  it("ignores another service, task-order reads, and non-GET traffic", async () => {
-    const foreign = response({});
-    foreign.url = () => "https://other.example/api/driver/tasks";
-    const post = response({});
-    post.request = () =>
-      ({ method: () => "POST" }) as ReturnType<Response["request"]>;
-    const io = browserRead(response({ data: { items: [assigned] } }), [
-      foreign,
-      response({}, 200, "/api/driver/tasks/c-task/order"),
-      response({}, 200, "/unrelated/api/driver/tasks"),
-      post,
-    ]);
-    await observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate);
-  });
+    it("decodes the actual snake-case wire fields", async () => {
+      const item = Object.fromEntries(
+        Object.entries(taskFor(read)).map(([key, value]) => [
+          key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
+          value,
+        ]),
+      );
+      const io = browserRead(response({ data: { items: [item] } }, read));
+      await observeSharedOrderDriverTasks(
+        io.page,
+        base,
+        assigned,
+        io.navigate,
+        read,
+      );
+    });
 
-  it.each([
-    ["missing cancelled task", [], "assigned task once"],
-    ["wrong task", [{ ...assigned, taskId: "other" }], "assigned task once"],
-    ["duplicate task", [assigned, assigned], "assigned task once"],
-    ["wrong order", [{ ...assigned, orderId: "other" }], "orderId mismatch"],
-    ["wrong driver", [{ ...assigned, driverId: "other" }], "driverId mismatch"],
-    [
-      "stale state",
-      [{ ...assigned, status: "pending_acceptance" }],
-      "status mismatch",
-    ],
-  ])(
-    "fails closed for %s without retrying or running later assertions",
-    async (_name, items, message) => {
-      const io = browserRead(response({ data: { items } }));
-      const laterAssertions = vi.fn();
+    it.each([
+      ["missing task", [], "assigned task once"],
+      [
+        "wrong task",
+        [{ ...taskFor(read), taskId: "other" }],
+        "assigned task once",
+      ],
+      ["duplicate task", [taskFor(read), taskFor(read)], "assigned task once"],
+      [
+        "wrong order",
+        [{ ...taskFor(read), orderId: "other" }],
+        "orderId mismatch",
+      ],
+      [
+        "missing order",
+        [{ ...taskFor(read), orderId: undefined }],
+        "orderId mismatch",
+      ],
+      [
+        "foreign driver",
+        [{ ...taskFor(read), driverId: "other" }],
+        "driverId mismatch",
+      ],
+      [
+        "stale status",
+        [taskFor(read, "pending_acceptance")],
+        "status mismatch",
+      ],
+      [
+        "missing status",
+        [
+          {
+            taskId: assigned.taskId,
+            orderId: assigned.orderId,
+            driverId: assigned.driverId,
+          },
+        ],
+        "status mismatch",
+      ],
+    ])(
+      "rejects %s and prevents later assertions",
+      async (_name, items, message) => {
+        const io = browserRead(response({ data: { items } }, read));
+        const later = vi.fn();
+        await expect(
+          observeSharedOrderDriverTasks(
+            io.page,
+            base,
+            assigned,
+            io.navigate,
+            read,
+          ).then(later),
+        ).rejects.toThrow(message as string);
+        expect(io.navigate).toHaveBeenCalledOnce();
+        expect(later).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      "https://other.example/api/driver/tasks",
+      "http://127.0.0.1:3101/api/driver/tasks",
+      "http://127.0.0.1:3002/api/driver/tasks",
+      "https://driver.example/api/driver/tasks",
+      `${target(read)}/c-task/order`,
+      `${target(read)}?driverId=other`,
+      target({ ...read, screen: screen === "jobs" ? "trip" : "jobs" }),
+      target({ ...read, runtime: runtime === "ci" ? "shared" : "ci" }),
+    ])("rejects wrong origin/route/query %s", async (url) => {
+      const io = browserRead(
+        response({ data: { items: [taskFor(read)] } }, read, 200, url),
+      );
       await expect(
         observeSharedOrderDriverTasks(
           io.page,
           base,
           assigned,
           io.navigate,
-        ).then(laterAssertions),
-      ).rejects.toThrow(message as string);
-      expect(io.navigate).toHaveBeenCalledOnce();
-      expect(laterAssertions).not.toHaveBeenCalled();
-    },
-  );
+          read,
+        ),
+      ).rejects.toThrow("No matching browser response");
+    });
 
-  it.each([403, 500])(
-    "propagates HTTP %s without parsing its body",
-    async (status) => {
-      const result = response(
-        { private: "must not appear in diagnostics" },
-        status,
+    it("ignores unrelated and non-GET traffic before the real read", async () => {
+      const post = response({}, read);
+      post.request = () =>
+        ({ method: () => "POST" }) as ReturnType<Response["request"]>;
+      const io = browserRead(
+        response({ data: { items: [taskFor(read)] } }, read),
+        [response({}, read, 200, "https://other.example/unrelated"), post],
       );
-      const io = browserRead(result);
+      await observeSharedOrderDriverTasks(
+        io.page,
+        base,
+        assigned,
+        io.navigate,
+        read,
+      );
+    });
+
+    it.each([
+      {},
+      { authorization: "Bearer foreign-session" },
+      { authorization: `Bearer ${session.accessToken}`, "x-actor-id": "other" },
+    ])(
+      "rejects a foreign/missing request actor without exposing credentials",
+      async (headers) => {
+        const result = response({}, read);
+        result.request = () =>
+          ({ method: () => "GET", headers: () => headers }) as ReturnType<
+            Response["request"]
+          >;
+        const io = browserRead(result);
+        await expect(
+          observeSharedOrderDriverTasks(
+            io.page,
+            base,
+            assigned,
+            io.navigate,
+            read,
+          ),
+        ).rejects.toThrow(/^Driver task readback request identity mismatch$/);
+        expect(result.json).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects a registration session for another driver before navigation", async () => {
+      const io = browserRead(response({}, read));
       await expect(
-        observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate),
-      ).rejects.toThrow(`Driver task readback HTTP ${status}`);
-      expect(result.json).not.toHaveBeenCalled();
-    },
-  );
+        observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate, {
+          ...read,
+          session: { ...session, driverId: "other" },
+        }),
+      ).rejects.toThrow("session identity mismatch");
+      expect(io.navigate).not.toHaveBeenCalled();
+    });
 
-  it.each([null, {}, { data: {} }, { data: { items: {} } }])(
-    "rejects a malformed response %j",
-    async (body) => {
-      const io = browserRead(response(body));
-      await expect(
-        observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate),
-      ).rejects.toThrow("no items array");
-    },
-  );
+    it.each([403, 500])(
+      "propagates HTTP %s without parsing the body",
+      async (status) => {
+        const result = response(
+          { private: "must not be diagnosed" },
+          read,
+          status,
+        );
+        const io = browserRead(result);
+        await expect(
+          observeSharedOrderDriverTasks(
+            io.page,
+            base,
+            assigned,
+            io.navigate,
+            read,
+          ),
+        ).rejects.toThrow(`Driver task readback HTTP ${status}`);
+        expect(result.json).not.toHaveBeenCalled();
+      },
+    );
 
-  it("reports invalid JSON without including the parser's private text", async () => {
-    const result = response(null);
-    result.json = vi.fn().mockRejectedValue(new Error("private response text"));
-    const io = browserRead(result);
-    await expect(
-      observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate),
-    ).rejects.toThrow(/^Driver task readback is not JSON$/);
-  });
+    it.each([null, {}, { data: {} }, { data: { items: {} } }])(
+      "rejects malformed envelope %j",
+      async (body) => {
+        const io = browserRead(response(body, read));
+        await expect(
+          observeSharedOrderDriverTasks(
+            io.page,
+            base,
+            assigned,
+            io.navigate,
+            read,
+          ),
+        ).rejects.toThrow("no items array");
+      },
+    );
 
-  it("preserves navigation failure even when the response also fails", async () => {
-    const failure = new Error("navigation failed");
-    const page = {
-      waitForResponse: vi.fn().mockRejectedValue(failure),
-    } as unknown as Pick<Page, "waitForResponse">;
-    await expect(
-      observeSharedOrderDriverTasks(page, base, assigned, async () => {
-        throw failure;
-      }),
-    ).rejects.toBe(failure);
-  });
-
-  it("preserves the finite response timeout failure without retrying navigation", async () => {
-    const failure = new Error("Driver readback timed out");
-    const page = {
-      waitForResponse: vi.fn().mockRejectedValue(failure),
-    } as unknown as Pick<Page, "waitForResponse">;
-    const navigate = vi.fn(async () => undefined);
-    await expect(
-      observeSharedOrderDriverTasks(page, base, assigned, navigate),
-    ).rejects.toBe(failure);
-    expect(navigate).toHaveBeenCalledOnce();
-    expect(page.waitForResponse).toHaveBeenCalledWith(expect.any(Function), {
-      timeout: 30_000,
+    it("executes the real C observer call with the real SDK and configured API target", async () => {
+      // Actual spec expressions choose screen/runtime/session and perform their
+      // actual goto/reload. Only the page and fetch boundary are fixtures.
+      const executable = sourceExpression(
+        (node, source) =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(source) === "observeSharedOrderDriverTasks" &&
+          node.getText(source).includes(`screen: "${screen}"`),
+      );
+      const status = screen === "jobs" ? "pending_acceptance" : "cancelled";
+      let deliver: (result: Response) => void;
+      let match: (result: Response) => boolean;
+      const waitForResponse = vi.fn(
+        (predicate) =>
+          new Promise<Response>((resolve, reject) => {
+            match = predicate;
+            deliver = (result) =>
+              predicate(result)
+                ? resolve(result)
+                : reject(new Error("SDK request did not match observer"));
+          }),
+      );
+      const sdkBase =
+        runtime === "ci"
+          ? "http://127.0.0.1:3001"
+          : "https://driver.example/api/review-driver-api";
+      const client = createDriverBearerClient(sdkBase, session.accessToken);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          const body = { data: { items: [taskFor(read, status)] } };
+          const observed = response(body, read, 200, String(url));
+          observed.request = () =>
+            ({
+              method: () => init.method ?? "GET",
+              headers: () =>
+                Object.fromEntries(new Headers(init.headers).entries()),
+            }) as ReturnType<Response["request"]>;
+          expect(match(observed)).toBe(true);
+          deliver(observed);
+          return new globalThis.Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }),
+      );
+      const load = () =>
+        screen === "jobs"
+          ? client.listUnifiedDriverTasks()
+          : client.listDriverTasks();
+      const driver = {
+        waitForResponse,
+        goto: vi.fn(load),
+        reload: vi.fn(load),
+      };
+      await runInNewContext(
+        executable,
+        {
+          observeSharedOrderDriverTasks,
+          driver,
+          DRIVER: runtime === "ci" ? "http://127.0.0.1:3101" : base,
+          sharedDev: runtime === "shared",
+          cancelledAssignment: { taskId: assigned.taskId },
+          cancelled: assigned.orderId,
+          cancellationSession: session,
+        },
+        { timeout: 1000 },
+      );
+      expect(
+        screen === "jobs" ? driver.goto : driver.reload,
+      ).toHaveBeenCalledWith(
+        ...(screen === "jobs"
+          ? [
+              runtime === "ci" ? "http://127.0.0.1:3101/jobs" : `${base}/jobs`,
+              { timeout: 30_000 },
+            ]
+          : [{ timeout: 30_000 }]),
+      );
+      expect(waitForResponse).toHaveBeenCalledWith(expect.any(Function), {
+        timeout: 30_000,
+      });
     });
   });
 });
+
+it("Trip still requires the explicit legacy driver proof", async () => {
+  const read = readFor("shared", "trip");
+  const io = browserRead(
+    response(
+      {
+        data: {
+          items: [
+            {
+              taskId: assigned.taskId,
+              orderId: assigned.orderId,
+              status: assigned.status,
+            },
+          ],
+        },
+      },
+      read,
+    ),
+  );
+  await expect(
+    observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate, read),
+  ).rejects.toThrow("driverId mismatch");
+});
+
+it("reports invalid JSON without exposing the parser's private text", async () => {
+  const read = readFor("shared", "jobs");
+  const result = response(null, read);
+  result.json = vi.fn().mockRejectedValue(new Error("private response text"));
+  const io = browserRead(result);
+  await expect(
+    observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate, read),
+  ).rejects.toThrow(/^Driver task readback is not JSON$/);
+});
+
+it("propagates navigation failures", async () => {
+  const read = readFor("shared", "jobs");
+  const io = browserRead(response({}, read));
+  const failure = new Error("navigation failed");
+  await expect(
+    observeSharedOrderDriverTasks(
+      io.page,
+      base,
+      assigned,
+      async () => {
+        throw failure;
+      },
+      read,
+    ),
+  ).rejects.toBe(failure);
+});
+
+it("preserves the finite response timeout without retrying navigation", async () => {
+  const failure = new Error("Driver readback timed out");
+  const page = {
+    waitForResponse: vi.fn().mockRejectedValue(failure),
+  } as unknown as Pick<Page, "waitForResponse">;
+  const navigate = vi.fn(async () => undefined);
+  await expect(
+    observeSharedOrderDriverTasks(
+      page,
+      base,
+      assigned,
+      navigate,
+      readFor("shared", "jobs"),
+    ),
+  ).rejects.toBe(failure);
+  expect(navigate).toHaveBeenCalledOnce();
+});
+
+it.each(["camel", "snake"])(
+  "validates the actual %s registration envelope without inferring an absent identity",
+  (style) => {
+    const data =
+      style === "camel"
+        ? { ...session, tokenType: "Bearer" }
+        : {
+            driver_id: session.driverId,
+            access_token: session.accessToken,
+            token_type: "Bearer",
+          };
+    expect(sharedOrderDriverSession({ data }, session.driverId)).toEqual(
+      session,
+    );
+  },
+);
+it.each([
+  null,
+  {},
+  { data: {} },
+  { data: { ...session, driverId: "other", tokenType: "Bearer" } },
+  { data: { ...session, accessToken: "", tokenType: "Bearer" } },
+  { data: { ...session, tokenType: "Basic" } },
+])(
+  "rejects missing/foreign registration identity without printing its body",
+  (body) => {
+    expect(() => sharedOrderDriverSession(body, session.driverId)).toThrow(
+      /^Driver registration session identity mismatch$/,
+    );
+  },
+);
+
+it.each([false, true])(
+  "the actual UI registration caller binds its returned session, foreign=%s",
+  async (foreign) => {
+    const executable = sourceExpression(
+      (node) =>
+        ts.isFunctionDeclaration(node) && node.name?.text === "registerDriver",
+    );
+    const locator = {
+      selectOption: vi.fn(async () => undefined),
+      click: vi.fn(async () => undefined),
+      fill: vi.fn(async () => undefined),
+      count: async () => 0,
+      first: () => locator,
+    };
+    const registrationData = {
+      ...session,
+      driverId: foreign ? "other" : session.driverId,
+      tokenType: "Bearer",
+    };
+    const invite = {
+      status: () => 201,
+      json: async () => ({ data: { registrationCode: "synthetic-code" } }),
+    };
+    const registered = {
+      status: () => 201,
+      json: async () => ({ data: registrationData }),
+    };
+    const ops = {
+      getByLabel: () => locator,
+      getByRole: () => locator,
+      waitForResponse: async () => invite,
+    };
+    const driver = {
+      goto: vi.fn(async () => undefined),
+      getByLabel: () => locator,
+      getByRole: () => locator,
+      getByText: () => locator,
+      waitForResponse: async () => registered,
+    };
+    const steps: string[] = [];
+    const step = async (name: string, action: () => Promise<unknown>) => {
+      steps.push(name);
+      return action();
+    };
+    // Rendering assertions are the external boundary; numeric HTTP checks and
+    // the actual registration parser/caller execute normally.
+    const uiExpect = (value: unknown) =>
+      value !== locator && value !== driver
+        ? expect(value)
+        : {
+            toBeVisible: async () => undefined,
+            toHaveCount: async () => undefined,
+            toHaveValue: async () => undefined,
+            toHaveURL: async () => undefined,
+          };
+    const camel = sourceExpression(
+      (node, source) =>
+        ts.isArrowFunction(node) &&
+        ts.isVariableDeclaration(node.parent) &&
+        node.parent.name.getText(source) === "camel",
+    );
+    const register = runInNewContext(
+      `const camel = ${camel}\n${executable}`,
+      { expect: uiExpect, sharedOrderDriverSession },
+      { timeout: 1000 },
+    ) as (...args: unknown[]) => Promise<unknown>;
+    const result = register(ops, driver, base, step, session.driverId);
+    if (foreign) {
+      await expect(result).rejects.toThrow(
+        /^Driver registration session identity mismatch$/,
+      );
+      expect(steps).not.toContain("Driver open jobs after registration");
+    } else {
+      await expect(result).resolves.toEqual(session);
+      expect(steps).toContain("Driver open jobs after registration");
+    }
+  },
+);

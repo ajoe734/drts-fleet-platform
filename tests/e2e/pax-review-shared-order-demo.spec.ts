@@ -11,7 +11,10 @@ import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
-import { observeSharedOrderDriverTasks } from "./passenger-shared-order-observation";
+import {
+  observeSharedOrderDriverTasks,
+  sharedOrderDriverSession,
+} from "./passenger-shared-order-observation";
 import {
   signInBookablePassenger,
   signInOnReviewPage,
@@ -230,7 +233,7 @@ async function registerDriver(
     return code;
   });
   await step("Driver open onboarding", () => driver.goto(`${base}/onboarding`));
-  await step("Driver submit registration code", async () => {
+  const session = await step("Driver submit registration code", async () => {
     await expect(
       driver.getByLabel("裝置註冊碼", { exact: true }),
     ).toBeVisible();
@@ -254,16 +257,20 @@ async function registerDriver(
     await driver
       .getByRole("button", { name: "註冊此裝置", exact: true })
       .click();
-    expect((await registration).status()).toBeLessThan(300);
+    const registered = await registration;
+    expect(registered.status()).toBeLessThan(300);
+    const session = sharedOrderDriverSession(await registered.json(), driverId);
     await expect(driver.getByLabel("裝置註冊碼", { exact: true })).toHaveCount(
       0,
     );
+    return session;
   });
   await step("Driver open jobs after registration", async () => {
     await driver.getByText("任務", { exact: true }).first().click();
     await expect(driver).toHaveURL(/\/jobs$/);
     await ops.getByRole("button", { name: "隱藏註冊碼" }).click();
   });
+  return session;
 }
 
 /** The rehearsal phone comes from the run id (0900000000–0900000099) and each
@@ -1843,8 +1850,16 @@ test(threeRoleJourney, async ({ browser }, info) => {
         await ops.getByRole("button", { name: "恢復演練供給" }).click();
         await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
         const cancelledAssignment = await assign(ops);
+        expect(
+          (await authority(pax, cancelled)).assignment?.driver.driverId,
+        ).toBe("pax-review-driver-a");
         activeDriver = { page: driver, base: DRIVER };
-        await registerDriver(ops, driver, DRIVER, step);
+        const cancellationSession = await registerDriver(
+          ops,
+          driver,
+          DRIVER,
+          step,
+        );
         await step("C Driver reads assigned task in jobs", () =>
           observeSharedOrderDriverTasks(
             driver,
@@ -1856,6 +1871,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
               status: "pending_acceptance",
             },
             () => driver.goto(`${DRIVER}/jobs`, { timeout: 30_000 }),
+            {
+              screen: "jobs",
+              runtime: sharedDev ? "shared" : "ci",
+              session: cancellationSession,
+            },
           ),
         );
         await driver
@@ -1904,6 +1924,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
               status: "cancelled",
             },
             () => driver.reload({ timeout: 30_000 }),
+            {
+              screen: "trip",
+              runtime: sharedDev ? "shared" : "ci",
+              session: cancellationSession,
+            },
           ),
         );
         await step(
