@@ -46,6 +46,7 @@ from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
+    reviewed_noncanonical_acceptance_resume_identity,
 )
 from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_RECOVERED,
@@ -2079,10 +2080,13 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         raise SystemExit("Merged acceptance resume cannot use a helper or new candidate observations")
     if task.get("external_gate") or (task.get("task_class") == "release" and task.get("mutates_canonical") is False):
         raise SystemExit("Merged acceptance resume cannot resume an external release gate")
-    identity = merged_acceptance_resume_identity(task)
+    # A noncanonical task has nothing to merge; its reviewer's approval and the
+    # evidence already recorded in acceptance stand in for the merged candidate.
+    identity = merged_acceptance_resume_identity(task) or reviewed_noncanonical_acceptance_resume_identity(task)
     if identity is None:
         raise SystemExit(
-            "Merged acceptance resume requires an independently reviewed, same-SHA green and merged candidate"
+            "Merged acceptance resume requires an independently reviewed, same-SHA green and merged candidate "
+            "(or a reviewed noncanonical task that already recorded acceptance evidence)"
         )
     if not required_acceptance(task) or acceptance_complete(task):
         raise SystemExit("Merged acceptance resume requires outstanding required acceptance evidence")

@@ -1823,6 +1823,69 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
         reason = self.assert_rejected("resume-blocked", "acceptance", "Count drift", env=env)
         self.assertIn(count_drift, reason)
 
+    def noncanonical_state(self) -> tuple[dict, dict]:
+        """A reviewed validation task: nothing merged, one key already recorded in acceptance, two open blockers."""
+        state = self.multi_open_state(2)
+        task = state["tasks"][0]
+        task.update(task_class="validation", mutates_canonical=False, candidate_sha="not_applicable",
+                    candidate_branch="not_applicable", reviewed_sha="not_applicable", merge_sha="not_applicable",
+                    acceptance_evidence={self.task["required_acceptance"][0]: "audit.json#0"})
+        for key in ("ci_sha", "ci_status", "pr_url", "candidate_review_handoff"):
+            task.pop(key, None)
+        identity = {
+            "task_id": task["id"], "candidate_sha": "not_applicable", "candidate_generation": task["candidate_generation"],
+            "reviewed_sha": "not_applicable", "merge_sha": "not_applicable", "reviewer": task["reviewer"],
+            "owner": task["owner"], "mutates_canonical": False, "required_acceptance": list(task["required_acceptance"]),
+            "recorded_acceptance": [self.task["required_acceptance"][0]],
+        }
+        fingerprint = self.fingerprint_of(state["blockers"], task["id"])[0]
+        env = {**self.env, "TASK_RESUME_ACCEPTANCE_IDENTITY_JSON": json.dumps(identity),
+               "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint, "TASK_RESUME_OPEN_BLOCKER_COUNT": "2"}
+        return state, env
+
+    def test_reviewed_noncanonical_task_resumes_to_acceptance_for_the_supervisor_only(self) -> None:
+        from control_plane.domain.unblock_resolution import merged_acceptance_resume_identity
+        state, env = self.noncanonical_state()
+        # The Chair's identity (merged candidates only) still has no route for it.
+        self.assertIsNone(merged_acceptance_resume_identity(state["tasks"][0]))
+        self.path.write_text(json.dumps(state))
+        self.execute("resume-blocked", "acceptance", "Hosted evidence for the remaining validation key", env=env)
+        after = json.loads(self.path.read_text()); task = after["tasks"][0]
+        self.assertEqual(task["status"], "acceptance")
+        self.assertEqual((task["candidate_sha"], task["reviewed_sha"], task["merge_sha"]), ("not_applicable",) * 3)
+        self.assertEqual(task["acceptance_evidence"], state["tasks"][0]["acceptance_evidence"])
+        self.assertEqual([row["status"] for row in after["blockers"][:2]], ["resolved", "resolved"])
+        keys = self.task["required_acceptance"]
+        self.execute("record-acceptance", "Reviewer records the remaining keys", env={
+            **self.base_env, "AI_NAME": "Claude2",
+            "ACCEPTANCE_EVIDENCE_JSON": json.dumps({key: f"audit.json#{index}" for index, key in enumerate(keys) if index})})
+        self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "done")
+
+    def test_noncanonical_resume_keeps_its_guards(self) -> None:
+        cases = {
+            "never_reached_acceptance": {"acceptance_evidence": None},
+            "evidence_complete": {"acceptance_evidence": {key: "ref" for key in self.task["required_acceptance"]}},
+            "evidence_outside_required": {"acceptance_evidence": {"fifth_gate": "ref"}},
+            "canonical_task": {"mutates_canonical": True},
+            "merged_sha_on_noncanonical": {"merge_sha": "c" * 40},
+            "reviewed_sha_missing": {"reviewed_sha": None},
+            "self_review": {"reviewer": "Claude"},
+            "release_gate": {"task_class": "release"},
+            "external_gate": {"external_gate": True},
+            "generation_missing": {"candidate_generation": None},
+        }
+        for kind, changes in cases.items():
+            with self.subTest(kind=kind):
+                state, env = self.noncanonical_state()
+                state["tasks"][0].update(changes)
+                state["tasks"][0] = {k: v for k, v in state["tasks"][0].items() if v is not None}
+                self.assert_rejected("resume-blocked", "acceptance", "Invalid noncanonical resume", env=env, state=state)
+        # Identity drift (e.g. another key recorded after the observation) is refused too.
+        state, env = self.noncanonical_state()
+        state["tasks"][0]["acceptance_evidence"][self.task["required_acceptance"][1]] = "late.json"
+        reason = self.assert_rejected("resume-blocked", "acceptance", "Drifted noncanonical resume", env=env, state=state)
+        self.assertIn("identity changed", reason)
+
     def test_declared_count_does_not_widen_candidate_ci_recovery(self) -> None:
         from control_plane.domain.chair_policy import CANDIDATE_CI_RECOVERY_IDENTITY_KEYS
         ci_task = {k: v for k, v in self.task.items() if k not in ("reviewed_sha", "merge_sha")}
