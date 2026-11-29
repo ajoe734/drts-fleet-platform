@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 
 // Use ESLint's declared YAML dependency without adding a workflow dependency.
 const require = createRequire(import.meta.url);
-const { load } = createRequire(require.resolve("eslint/package.json"))("js-yaml");
+const { load } = createRequire(require.resolve("eslint/package.json"))(
+  "js-yaml",
+);
 type Step = { name?: string; run?: string; [key: string]: unknown };
 type Job = {
   steps: Step[];
