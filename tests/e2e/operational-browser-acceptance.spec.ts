@@ -24,6 +24,8 @@ import {
   operationalRequestHeaders,
   fetchOperationalSurface,
   installOperationalBrowserHeaders,
+  operationalBrowserResponseTimeout,
+  finishOperationalBrowserRequests,
   prepareOperationalFleetSession,
   type DocumentAcceptanceManifest,
   type FleetApplicationSetup,
@@ -830,6 +832,9 @@ function installEnvironmentVariables(
 }
 
 let fleetSession: PreparedOperationalFleetSession | undefined;
+test.afterEach(async ({ page }) => {
+  await finishOperationalBrowserRequests(page);
+});
 test.beforeAll(async () => {
   fleetSession = await prepareOperationalFleetSession(
     manifest.fleetApplicationSetup,
@@ -989,7 +994,8 @@ for (const journey of manifest.journeys) {
       runId: `${journey.id}-${Date.now().toString(36)}`,
     };
     installEnvironmentVariables(journey, variables);
-    await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
+    const io = await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
+    io?.recordPhases(record);
     await installBrowserSession(page, journey, origin, variables);
     const visit = journey.firstVisitRefusalEvidence
       ? await prepareFirstReferralVisit(
@@ -1250,10 +1256,14 @@ for (const journey of manifest.journeys) {
         continue;
       }
 
+      const responseTimeoutMs = operationalBrowserResponseTimeout(
+        page,
+        interactionTimeoutMs,
+      );
       const resultIdLocationPromise = operation.resultIdQueryParam
         ? page.waitForURL(
             (url) => url.searchParams.has(operation.resultIdQueryParam!),
-            { timeout: interactionTimeoutMs },
+            { timeout: responseTimeoutMs },
           )
         : null;
       const responsePromise = page.waitForResponse(
@@ -1268,7 +1278,7 @@ for (const journey of manifest.journeys) {
                 variables,
               ),
             ),
-        { timeout: interactionTimeoutMs },
+        { timeout: responseTimeoutMs },
       );
       // Begin reading before a mutation-triggered navigation can detach the
       // Chromium response body from its request identifier.
@@ -1278,27 +1288,38 @@ for (const journey of manifest.journeys) {
               (response) => response.json() as Promise<unknown>,
             )
           : null;
+      const checkedResponsePromise = responsePromise.then((response) => {
+        // Reject HTTP/revision failures immediately, including operations that
+        // would otherwise wait for a navigation which a refused mutation cannot cause.
+        expect(
+          response.ok(),
+          `${journey.id}/${operation.name} response`,
+        ).toBeTruthy();
+        expectCandidateRevision(
+          response.headers(),
+          `${journey.id}/${operation.name} response`,
+        );
+        return response;
+      });
       // Mutations can navigate the page. Do not wait for that navigation before
       // reading JSON, otherwise Chromium may discard the response body.
-      await activeControl.click({ noWaitAfter: true });
-      const response = await responsePromise;
-      expect(
-        response.ok(),
-        `${journey.id}/${operation.name} response`,
-      ).toBeTruthy();
-      expectCandidateRevision(
-        response.headers(),
-        `${journey.id}/${operation.name} response`,
-      );
-
+      // Observe every rejection immediately, including JSON/navigation observers
+      // when clicking fails. UI actionability retains its original 10s budget;
+      // Fleet response delivery shares the relay's existing 30s I/O budget.
+      const [response, responseBody] = await Promise.all([
+        checkedResponsePromise,
+        responseBodyPromise,
+        resultIdLocationPromise,
+        activeControl.click({
+          noWaitAfter: true,
+          timeout: interactionTimeoutMs,
+        }),
+      ]);
       const resultId = operation.resultIdQueryParam
         ? await resultIdLocationPromise!.then(() =>
             new URL(page.url()).searchParams.get(operation.resultIdQueryParam!),
           )
-        : valueAtPath(
-            await responseBodyPromise!,
-            operation.resultIdPath as string,
-          );
+        : valueAtPath(responseBody, operation.resultIdPath as string);
       expect(
         resultId,
         `${journey.id}/${operation.name} result ID`,
@@ -1342,7 +1363,8 @@ for (const journey of manifest.journeys) {
       runId: `${journey.id}-route-${Date.now().toString(36)}`,
     };
     installEnvironmentVariables(journey, variables);
-    await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
+    const io = await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
+    io?.recordPhases(record);
     await installBrowserSession(page, journey, origin, variables);
     await runSetup(
       { request: page.context().request, record },

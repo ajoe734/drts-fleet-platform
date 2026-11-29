@@ -75,3 +75,48 @@ def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | 
         "required_acceptance": list(required),
         "recorded_acceptance": sorted(str(key) for key in evidence),
     }
+
+
+NOT_APPLICABLE = "not_applicable"
+
+
+def reviewed_noncanonical_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Identity for a blocked noncanonical task that already reached acceptance.
+
+    A noncanonical (validation/document) task has no commit to merge: the
+    reviewer's approve records candidate, reviewed and merge SHA as
+    not_applicable and moves it to acceptance. Recorded acceptance evidence
+    proves it got there, since record-acceptance only runs in acceptance.
+    Only the Supervisor's board command uses this; the Chair's
+    merged_acceptance_resume_context does not.
+    """
+    if task.get("status") != "blocked" or task.get("mutates_canonical") is not False:
+        return None
+    if task.get("external_gate") or task.get("task_class") == "release":
+        return None
+    if any(task.get(key) != NOT_APPLICABLE for key in ("candidate_sha", "reviewed_sha", "merge_sha")):
+        return None
+    owner, reviewer = task.get("owner"), task.get("reviewer")
+    generation = task.get("candidate_generation")
+    if any(not isinstance(value, str) or not value.strip() for value in (task.get("id"), owner, reviewer, generation)):
+        return None
+    if owner == reviewer:
+        return None
+    required = task.get("required_acceptance")
+    evidence = task.get("acceptance_evidence") or {}
+    if not isinstance(required, list) or not required or not isinstance(evidence, dict) or not evidence:
+        return None
+    if not set(evidence) <= set(required) or set(required) <= set(evidence):
+        return None
+    return {
+        "task_id": task["id"],
+        "candidate_sha": NOT_APPLICABLE,
+        "candidate_generation": generation,
+        "reviewed_sha": NOT_APPLICABLE,
+        "merge_sha": NOT_APPLICABLE,
+        "reviewer": reviewer,
+        "owner": owner,
+        "mutates_canonical": False,
+        "required_acceptance": list(required),
+        "recorded_acceptance": sorted(str(key) for key in evidence),
+    }
