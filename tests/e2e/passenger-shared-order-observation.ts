@@ -76,7 +76,8 @@ export async function observeSharedOrderDriverTasks(
     ),
     Promise.resolve().then(navigate),
   ]);
-  const headers = response.request().headers();
+  // Playwright provisional headers may omit security-related headers.
+  const headers = await response.request().allHeaders();
   if (
     headers.authorization !== `Bearer ${read.session.accessToken}` ||
     (headers["x-actor-id"] !== undefined &&

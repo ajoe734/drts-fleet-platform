@@ -212,7 +212,9 @@ function response(body: unknown, read: Read, status = 200, url = target(read)) {
     url: () => url,
     request: () => ({
       method: () => "GET",
-      headers: () => ({ authorization: `Bearer ${session.accessToken}` }),
+      allHeaders: async () => ({
+        authorization: `Bearer ${session.accessToken}`,
+      }),
     }),
     json: vi.fn(async () => body),
   } as unknown as Response;
@@ -414,9 +416,10 @@ describe.each(modes)("%s Driver navigation/reload observation", (runtime) => {
       async (headers) => {
         const result = response({}, read);
         result.request = () =>
-          ({ method: () => "GET", headers: () => headers }) as ReturnType<
-            Response["request"]
-          >;
+          ({
+            method: () => "GET",
+            allHeaders: async () => headers,
+          }) as ReturnType<Response["request"]>;
         const io = browserRead(result);
         await expect(
           observeSharedOrderDriverTasks(
@@ -515,7 +518,7 @@ describe.each(modes)("%s Driver navigation/reload observation", (runtime) => {
           observed.request = () =>
             ({
               method: () => init.method ?? "GET",
-              headers: () =>
+              allHeaders: async () =>
                 Object.fromEntries(new Headers(init.headers).entries()),
             }) as ReturnType<Response["request"]>;
           expect(match(observed)).toBe(true);
