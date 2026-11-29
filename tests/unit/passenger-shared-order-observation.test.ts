@@ -1,4 +1,7 @@
 import type { Page, Response } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { observeSharedOrderDriverTasks } from "../e2e/passenger-shared-order-observation";
 
@@ -9,6 +12,94 @@ const assigned = {
   driverId: "pax-review-driver-a",
   status: "cancelled" as const,
 };
+
+it("retains a full bounded cancellation and history budget at the hosted late C entry", async () => {
+  // Execute the real spec's initialization, stopping at the first browser I/O.
+  // Strip imports only; no product code, test clock, or journey is simulated.
+  // An optional git-show source lets the identical probe test the old SHA.
+  const source = readFileSync(
+    process.env.SHARED_ORDER_OBSERVATION_SOURCE ??
+      new URL("../e2e/pax-review-shared-order-demo.spec.ts", import.meta.url),
+    "utf8",
+  );
+  const parsed = ts.createSourceFile(
+    "journey.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const script = ts.createPrinter().printFile(
+    ts.factory.updateSourceFile(
+      parsed,
+      parsed.statements.filter(
+        (statement) => !ts.isImportDeclaration(statement),
+      ),
+    ),
+  );
+  const compiled = ts.transpileModule(script, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  let timeout = 720_000; // Unchanged shared-order Playwright configuration.
+  const cases: Array<{
+    name: string;
+    execute: (...args: unknown[]) => Promise<unknown>;
+  }> = [];
+  const hooks: Array<(...args: unknown[]) => Promise<unknown>> = [];
+  const register = Object.assign(
+    (name: string, execute: (...args: unknown[]) => Promise<unknown>) =>
+      cases.push({ name, execute }),
+    {
+      beforeEach: (hook: (...args: unknown[]) => Promise<unknown>) =>
+        hooks.push(hook),
+    },
+  );
+  runInNewContext(
+    compiled,
+    {
+      exports: {},
+      process: { env: {} },
+      test: register,
+      createJourneyProgress: () => ({
+        step: async (_name: string, operation: () => Promise<unknown>) =>
+          operation(),
+      }),
+    },
+    { timeout: 1000 },
+  );
+  const boundary = new Error("Stop before browser I/O");
+  const info = {
+    title: cases[0]!.name,
+    outputPath: () => "unused-no-file-written",
+    setTimeout: (value: number) => {
+      timeout = value;
+    },
+  };
+  for (const hook of hooks) await hook({}, info);
+  await expect(
+    cases[0]!.execute(
+      {
+        browser: {
+          newContext: async () => {
+            throw boundary;
+          },
+        },
+      },
+      info,
+    ),
+  ).rejects.toBe(boundary);
+  // Run 46258465484: 12:03:24.920Z -> C at 12:14:39.776Z.
+  // Replay only elapsed-budget arithmetic, without advancing any runtime clock.
+  const cEntryElapsed =
+    Date.parse("2026-11-29T12:14:39.776Z") -
+    Date.parse("2026-11-29T12:03:24.920Z");
+  expect(timeout - cEntryElapsed).toBeGreaterThanOrEqual(150_000 + 30_000);
+  timeout = 720_000;
+  for (const hook of hooks) await hook({}, { ...info, title: cases[1]!.name });
+  expect(timeout).toBe(720_000); // Wheelchair remains under its original limit.
+});
 
 function response(body: unknown, status = 200, path = "/api/driver/tasks") {
   return {
@@ -85,6 +176,7 @@ describe("shared-order Driver navigation/reload observation", () => {
     const io = browserRead(response({ data: { items: [assigned] } }), [
       foreign,
       response({}, 200, "/api/driver/tasks/c-task/order"),
+      response({}, 200, "/unrelated/api/driver/tasks"),
       post,
     ]);
     await observeSharedOrderDriverTasks(io.page, base, assigned, io.navigate);

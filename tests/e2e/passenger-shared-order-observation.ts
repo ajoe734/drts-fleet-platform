@@ -30,13 +30,14 @@ export async function observeSharedOrderDriverTasks(
         const url = new URL(result.url());
         return (
           url.origin === origin &&
-          url.pathname.endsWith("/api/driver/tasks") &&
+          (url.pathname === "/api/driver/tasks" ||
+            url.pathname === "/api/review-driver-api/api/driver/tasks") &&
           result.request().method() === "GET"
         );
       },
       { timeout: 30_000 },
     ),
-    navigate(),
+    Promise.resolve().then(navigate),
   ]);
   if (response.status() !== 200)
     throw new Error(`Driver task readback HTTP ${response.status()}`);
