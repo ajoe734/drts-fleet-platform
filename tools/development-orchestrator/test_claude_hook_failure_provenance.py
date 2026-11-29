@@ -95,7 +95,7 @@ class ClaudeHookFailureProvenanceTests(unittest.TestCase):
                     self.assertEqual(detect_failure_signal_in_lines(lines), expected)
 
     def test_unknown_system_subtypes_keep_existing_error_detection(self):
-        for subtype in ("api_error", "future_provider_error", None):
+        for subtype in ("api_error", "future_provider_error", None, ["hook_response"], {"name": "hook_response"}):
             with self.subTest(subtype=subtype):
                 signal = detect_failure_signal_in_lines([json.dumps({
                     "type": "system", "subtype": subtype,

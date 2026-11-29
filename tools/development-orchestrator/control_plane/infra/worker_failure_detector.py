@@ -344,9 +344,9 @@ def _detect_json_worker_failure_signal(line: str) -> WorkerFailureSignal | None:
     payload_type = str(payload.get("type") or "").strip().lower()
     if payload_type in {"assistant", "user"}:
         return None
-    if payload_type == "system" and payload.get("subtype") in {
+    if payload_type == "system" and payload.get("subtype") in (
         "hook_started", "hook_progress", "hook_response",
-    }:
+    ):
         # Claude local hooks echo tool commands, permission reasons and stdout.
         # Even a failed hook is not evidence about the model's credentials.
         # Ignore only these known telemetry events; provider errors/results and
