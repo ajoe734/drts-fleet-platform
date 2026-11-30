@@ -1,0 +1,88 @@
+# R13 deployment wiring: planning resolution and remaining operator receipt
+
+- Helper: `BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025-UNBLOCK-PLANNING-DECISION`
+- Parent: `BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025`
+- Helper owner/reviewer: `Codex2` / `Codex`; parent owner/reviewer: `Claude2` / `Claude`.
+- Date: 2026-11-30. Inspected base: `3cc2583f7bd574a5f92fc4a6cd40b62bba9b02c6`.
+- Canonical write scope: this planning artifact only. State changes use the current release's `ai-status.sh`; the dispatched worker can mutate only its own task.
+
+## Decision: use existing contracts; route the remaining acceptance work
+
+There is no unspecified product choice preventing further R13 **shared-dev wiring** work. The wiring is already merged. The remaining blocker is the original operator's evidence reconciliation and external onboarding follow-through. This helper records the following interpretation of existing decisions; it does not decide production policy or grant acceptance credit.
+
+1. **Password and Google are both supported, with separate evidence.** [SD-DP-20261113-001 §2–3](../../../docs/01-decisions/SD-DP-20261113-001-portal-password-login.md) explicitly requires coexistence, including the agency portal. The November password journeys are real agency-session evidence for the operations they exercised. They cannot establish Google callback success, Google MFA claims, invitation email delivery or production readiness. Google remains required; this helper does not substitute passwords for it.
+2. **Use the actual Cloud Run origin without waiting for a custom domain decision.** The [accepted R13 design §3.2/§7.6/§8 D5](../../../docs/02-architecture/bureau-agency-readonly-20261024.md) and [deployment runbook §4.1.1](../../../docs/03-runbooks/smarttransport-tw-custom-domains.md) allow the resolved `status.url`; `agency.smarttransport.tw` remains a suggestion. Google still needs the precise `<selected-origin>/api/auth/agency/callback` registration and the invitation base must be `<selected-origin>/invite`.
+3. **Production agency MFA remains open at its existing decision location.** Route D2 to the user through the parent owner and Supervisor, with the question: “Must ordinary production agency roles also require MFA, and what trusted Google proof is available?” Preserve [R13 §8 D2](../../../docs/02-architecture/bureau-agency-readonly-20261024.md) and [the password decision §6](../../../docs/01-decisions/SD-DP-20261113-001-portal-password-login.md). Existing role-specific TOTP requirements continue. D2 does not prevent reconciling shared-dev evidence and is not silently answered by this helper.
+4. **Keep the parent's full third acceptance contract.** The original v6 task spec requires an immutable shared-dev deploy, actual Ready/revision/source SHA, portal read/export/download/access-audit verification, and explicit real versus pending/SIM boundaries. All five read projections and viewer/exporter controls remain required. Missing OAuth/account/SMTP prerequisites stay pending. Existing source credit is preserved.
+
+The scope cut applies to this helper: planning and routing only. It does not narrow the parent acceptance, change roles/exposure, add a publisher, or authorize another deployment. No new product task is needed for the already-recorded D2 question. Any newly discovered source defect must return through the parent's assigned reviewer and normal scope/candidate lifecycle.
+
+## What changed since the October manual unblock
+
+The [October manual unblock](BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025-UNBLOCK-MANUAL-UNBLOCK.md) correctly retained the third key when only public entry probes existed. Its assertion that no hosted signed-in agency harness exists is now historical: `.github/workflows/ci-integ.yml` has `shared-agency-acceptance`, calling `shared-dev-trip-record.mjs` and `shared-dev-locale.mjs`.
+
+The parent still has candidate `4e20bc6ba0ffef2115ae2ca5a11e910255be13cd`, reviewed at that SHA, CI success, and merge `a8bf713947fdc2fb1267559f0a62bcea676824cd` ([PR #3010](https://github.com/ajoe734/drts-fleet-platform/pull/3010)). The first two acceptance keys are recorded; the third is absent. Its current routing is `blocked`, `waiting_for=Codex`. This helper preserves those identities and that routing.
+
+Read-only verification on 2026-11-30 found:
+
+- Live repository variables: project `drts-dev-devcc-20260825`, region `us-central1`, `DEV_AGENCY_PORTAL_ALLOW_UNAUTHENTICATED=true`; no configured agency custom origin/service override was returned. These are configuration observations, not fresh endpoint/IAM verification.
+- [Run 46156855506](https://github.com/ajoe734/drts-fleet-platform/actions/runs/46156855506), [job 141015309691](https://github.com/ajoe734/drts-fleet-platform/actions/runs/46156855506/job/141015309691): terminal success. Definition and recorded runtime are `7da5cc83a77c6c6567d9170bdcf56238e30cd755`, `publish/v2026.11.28.0`. Official artifact `15268152500` is unexpired, 4,539 bytes, digest `sha256:7a4219d26e9a1e6c8ad1390f8dcc90693dedb780250309b2b215c9fb25b1966e`, matching the November 29 readback. This round checked metadata and existing files without downloading another archive.
+- Existing runtime-before/after files agree: API revision `drts-dev-api-00270-qll`, agency revision `drts-dev-agency-portal-web-00068-7qp`, both with the same recorded runtime SHA. Existing result files contain 12/12 trip checks and 32/32 locale checks marked pass. The trip harness uses the normal password form and verifies `/api/auth/session`, agency binding and role separation. The prior readback records a real exporter CSV of 834 bytes matching its manifest and viewer preview/create refusal.
+- [Supplemental run 46201283997](https://github.com/ajoe734/drts-fleet-platform/actions/runs/46201283997) is successful, but its workflow definition is **different**: `535fc8ab31b642af9c876112285038ddf170966d`, historical temporary branch `ops/dev-agency-routes-audit-20261128b`. Existing redacted projections report 72 signed-in route combinations and platform access-audit totals across two principals, including a download with a manifest hash. These local projections were not independently reconstructed from full logs in this round. Do not call them same-definition official primary artifacts or complete per-request audit proof.
+- The parent merge and dependency merges `ec8472eeba5812f04176f522d819d88e5b9064a7` / `e140b9dd2acb` are ancestors of both this base and the recorded November 28 runtime. Dependency task slices are no longer in the active board (`show` returned `Task not found`); ancestry is source evidence only and does not recreate dependency acceptance.
+
+## Parent next step and disposition
+
+**Retain `blocked`, `waiting_for=Codex` until the original designated operator supplies the receipt.** Helper completion must not automatically make this parent `todo` or clear its blockers. Store `resolved_parent_status=blocked`, `resolved_parent_waiting_for=Codex` and the concrete next action below as helper metadata before merge. The lifecycle stamps `resolved_parent_at` when the helper actually completes; this helper does not manufacture it.
+
+**Supervisor action required before approval/merge:** this worker attempted the metadata-only `assign` transaction as `Codex2`; it exited 1 with `Dispatched workers must use their assigned task lifecycle commands`. The subsequent parent `note` was not executed. The current release's `TaskBoardCommandExecutor._guard_worker_command` also rejects mutating a different task. Neither the parent note nor helper disposition metadata has been written by this worker. Do not clear dispatch fences or impersonate Supervisor to bypass this restriction.
+
+The parent owner `Claude2` coordinates with the existing operator `Codex`; Supervisor handles availability/routing through that existing lane. The actionable work is:
+
+1. Reconcile the existing November 28 primary run and redacted supplement against the unchanged third key. Produce a requirement-by-requirement receipt for deployment/Ready/origin/revision/SHA, all five projections, viewer/exporter separation, preview/create/status/download bytes and manifest, and platform access-audit readback. Tie audit rows to the agency, two principals, actions, request/time window, normalized filters, counts/outcomes and export manifest; preserve denied/error entries. Source ancestry and aggregate totals alone cannot fill missing fields.
+2. Verify or explicitly leave pending the actual Google callback registration/login, invited-account provenance and invitation SMTP delivery under the existing onboarding contract. Keep password-flow results labelled as password. Route production D2 through its existing canonical decision record; do not make the dev receipt wait on a fabricated production ruling.
+3. If the existing evidence is sufficient, the authorized parent/operator lane records the third acceptance key with exact evidence and limitations. If a check is missing, name that check and its required input in the parent. Only the existing operator may execute an applicable authorized hosted check; use an immutable definition and confirmed runtime with fences. Any need to change product source returns to `Claude` for the original review/reopen decision. Neither this helper nor a missing receipt is a reason to redeploy.
+
+No parent acceptance key, review, CI or merge credit is created by this planning helper. Historical cross-agency denial on runtime `8467935881` was not rerun on `7da5cc83` and must not be labelled as same-release validation. No local product, browser, preview, database or Docker server was started.
+
+Supervisor runs the following in its own authorized context, then reads both task slices back before allowing this helper to merge. Preserve current roles and candidate evidence. If either task has since changed, reconcile that change first rather than replaying stale ownership.
+
+```bash
+set -euo pipefail
+CLI=/home/lupin/workspace/drts-fleet-platform/.artifacts/releases/orchestrator-3d94cf013c41/tools/development-orchestrator/bin/ai-status.sh
+PARENT=BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025
+HELPER=${PARENT}-UNBLOCK-PLANNING-DECISION
+PARENT_NEXT='R13 planning: retain blocked/Codex and existing source credits. Claude2 coordinates original operator Codex to reconcile run46156855506/job141015309691/artifact15268152500 (definition/runtime7da5cc83;12 trip+32 locale checks) and separate supplement46201283997 against the unchanged third key: deploy/Ready/revision/SHA/origin, five projections, roles, export bytes+manifest and request-correlated platform access audit. Record Google callback/login, invited-account provenance and SMTP gaps explicitly; password does not prove Google. Production MFA D2 stays at its existing decision record; custom domain is optional. No new deployment/rail or acceptance credit from this helper. Evidence: .local/unblock-bureau-r13-planning-20261130/. Plan: support/unblock/BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025/BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025-UNBLOCK-PLANNING-DECISION.md.'
+METADATA=$(jq -cn --arg next "$PARENT_NEXT" \
+  '{resolved_parent_status:"blocked",resolved_parent_waiting_for:"Codex",resolved_parent_next:$next}')
+AI_NAME=Supervisor TASK_METADATA_JSON="$METADATA" "$CLI" assign "$HELPER" Codex2 Codex
+AI_NAME=Supervisor "$CLI" note "$PARENT" "$PARENT_NEXT"
+"$CLI" show "$HELPER"
+"$CLI" show "$PARENT"
+```
+
+## Finding and acceptance verification
+
+There is no prior candidate or review rejection for this new planning helper. Runtime defects are not being repaired here, so an old/new runtime reproduction is not applicable. The table separates this document's checks from parent evidence still requiring operator judgement.
+
+| Finding / acceptance                                          | Authority and implementation inspected                                                                                                                         | Result and evidence                                                                                                                | Remaining limit                                                                                       |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Resolve or route missing product/contract decision            | R13 design §3/§5/§7.6/§8; password decision §2/§6; v6 `requirements`, `acceptance_evidence_contract`, `original_operator_boundary`                             | Existing decisions resolve password coexistence and optional domain selection; D2 retains its explicit user-decision route         | Production MFA is not decided; Google/SMTP proof remains separate                                     |
+| Record decision / scope cut / explicit follow-up              | This artifact's decision and parent-next sections                                                                                                              | Helper limited to planning; original operator receives an exact evidence-reconciliation checklist                                  | Parent's three acceptance keys and full projection/audit obligations unchanged                        |
+| Preserve original source credit                               | Parent task slice and PR #3010; `git merge-base --is-ancestor` for parent/dependency merges against base and runtime                                           | GitHub metadata and six ancestry checks pass; first two parent keys already recorded                                               | Ancestry is not hosted acceptance; archived dependency status not inferred                            |
+| Assess existing signed-in evidence without granting third key | `ci-integ.yml:shared-agency-acceptance`; `shared-dev-trip-record.mjs` login/session checks; `packages/agency-auth/src/route-handlers.ts:agency/password-login` | Primary run/job/artifact metadata confirmed; existing 12+32 results and stable recorded revisions checked                          | This round did not run browser/OIDC/SMTP or inspect current Cloud Run revisions                       |
+| Preserve audit requirement                                    | `AgencyPortalService.run` / `recordFailure`; `AgencyAccessAuditService.assertAvailable` / `recordOrDeny`; design §5                                            | Production code awaits access logging before returning data; existing supplemental aggregate receipt remains separately identified | No new audit persistence/fail-closed test; per-request hosted reconciliation remains operator work    |
+| Update parent with concrete next step                         | Current-release CLI `note`; helper `assign` metadata; `TaskBoardCommandExecutor._guard_worker_command`                                                         | Exact operator action and runnable Supervisor command recorded above; metadata attempt rejected, parent note not executed          | Pending Supervisor write/readback before approval/merge; this acceptance item is not claimed complete |
+| Task-scoped commit / push / PR / reviewer handoff             | Final helper candidate containing only this artifact                                                                                                           | Exact local/remote/PR head equality and CLI handoff recorded in `delivery.json`                                                    | Review, CI and merge are not owner-certified; candidate is frozen at handoff                          |
+| Documentation checks                                          | `git diff --check`, scoped Prettier, local Markdown target/heading inspection                                                                                  | Commands, terminal results and inspected version recorded in `verification.json`                                                   | Product tests are not applicable to this planning-only change                                         |
+
+## Durable evidence
+
+Evidence directory: `/home/lupin/workspace/drts-fleet-platform/.local/unblock-bureau-r13-planning-20261130/`.
+
+- `sources.json`: existing source paths, SHA-256 and byte sizes; no existing evidence copied.
+- `readback.json`: timestamped GitHub metadata, selected live variables, primary result counts, revision comparison, six ancestry exit codes and explicit verification limits.
+- `verification.json`: completed documentation check commands/results; inspected base and planning artifact hash.
+- `delivery.json`: final commit/branch/PR head, ordinary push, rejected metadata transaction, untouched parent readback and helper lifecycle receipts. Supervisor's parent-note/disposition writes remain pending. The helper's canonical `candidate_sha` is the final commit containing this document; merge SHA is a separate lifecycle value.
+
+Original sources remain at `/home/lupin/workspace/drts-fleet-platform/.local/agency-hosted-20261128/` and `/home/lupin/workspace/drts-fleet-platform/.local/completion-20261129/round3/bureau-hosted-readback.json`. The v6 task spec remains at the parent's recorded `task_spec_ref`; its hash is included in `sources.json`. Raw identities, credentials, full logs and duplicate archives are excluded from this artifact.
