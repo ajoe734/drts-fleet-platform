@@ -14,13 +14,17 @@ const {
 
 const DEPLOYER = "release@drts-staging-fixture.iam.gserviceaccount.com";
 const PROJECT_NUMBER = "123456789012";
-const IAP_IDS = ["platform-admin-web", "ops-console-web", "bank-console-web"];
+const IAP_IDS = [
+  "platform-admin-web",
+  "ops-console-web",
+  "bank-console-web",
+  "channel-partner-portal-web",
+];
 const PUBLIC_IDS = [
   "fleet-partner-portal-web",
   "tenant-console-web",
   "referral-embed-web",
   "enterprise-dispatch-web",
-  "channel-partner-portal-web",
   "passenger-app-web",
   "agency-portal-web",
 ];
@@ -52,7 +56,8 @@ function fixture() {
   // computed IAP audiences, and optional authenticated smoke fixtures.
   vars.STAGING_GCP_PROJECT_NUMBER = PROJECT_NUMBER;
   vars.STAGING_IAP_CLIENT_ID = "staging-api-audience";
-  vars.STAGING_IAP_EXPECTED_AUDIENCE = `/projects/${PROJECT_NUMBER}/locations/us-central1/services/drts-staging-platform-admin-web`;
+  // Derived by the rail in staging; an explicit value must match exactly.
+  delete vars.STAGING_IAP_EXPECTED_AUDIENCE;
   delete vars.STAGING_BANK_IAP_AUDIENCE;
   delete vars.STAGING_AGENCY_PORTAL_ALLOW_UNAUTHENTICATED;
   delete vars.STAGING_RELEASE_SMOKE_CONFIG_JSON;

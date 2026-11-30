@@ -127,13 +127,31 @@ const OPTIONAL_SECRET_FIELDS = [
 // Release tiers share this builder and runtime contract. Each tier reads only
 // its own variable prefix; production stays the default when none is named.
 const TIERS = Object.freeze({ production: "PROD", staging: "STAGING" });
-// Staging phase 1 has no load balancer or custom domains. These employee
-// consoles use Cloud Run direct IAP, the other web hosts authenticate their
-// own users, and the api remains a private Cloud Run IAM target.
+// Staging phase 1 has no load balancer or custom domains. Hosts that rely on
+// an identity-aware front door use Cloud Run direct IAP: the employee
+// consoles, and the channel partner portal, whose BFF injects partner identity
+// without any user login of its own. The remaining web hosts authenticate
+// their own users (or are anonymous by design: passenger, referral), and the
+// api remains a private Cloud Run IAM target.
 const STAGING_IAP_IDS = Object.freeze([
   "platform-admin-web",
   "ops-console-web",
   "bank-console-web",
+  "channel-partner-portal-web",
+]);
+// Consoles that verify the IAP assertion themselves (control-plane-auth reads
+// IAP_EXPECTED_AUDIENCE/ISSUER and CONTROL_PLANE_IAP_ENABLED). The bank reads
+// BANK_IAP_AUDIENCE; the channel partner portal reads no IAP setting.
+const STAGING_IAP_ASSERTION_VERIFIERS = Object.freeze([
+  "platform-admin-web",
+  "ops-console-web",
+]);
+// IAP hosts whose BFF forwards x-goog-iap-jwt-assertion to the api. Without
+// IAP of its own, the staging api must accept each of their audiences.
+const STAGING_API_ASSERTION_FORWARDERS = Object.freeze([
+  "platform-admin-web",
+  "ops-console-web",
+  "channel-partner-portal-web",
 ]);
 function reject(name) {
   throw new Error(`Missing or invalid production configuration: ${name}`);
@@ -224,6 +242,13 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     reject(
       "STAGING_IAP_AUTHORIZED_EMAILS must be a GitHub environment secret, not a variable",
     );
+  // Staging must never address production resources, even by a copied value.
+  if (
+    staging &&
+    vars.PROD_GCP_PROJECT_ID !== undefined &&
+    vars.STAGING_GCP_PROJECT_ID?.trim() === vars.PROD_GCP_PROJECT_ID.trim()
+  )
+    reject("STAGING_GCP_PROJECT_ID (must differ from PROD_GCP_PROJECT_ID)");
   const need = (key) => {
     const value = vars[key]?.trim();
     if (
@@ -237,6 +262,18 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   const project = need(`${P}_GCP_PROJECT_ID`),
     region = need(`${P}_GCP_REGION`);
   const runtime = need(`${P}_GCP_RUNTIME_SERVICE_ACCOUNT`);
+  if (
+    staging &&
+    (project.startsWith("drts-prod") ||
+      /@drts-prod[a-z0-9-]*\.iam\.gserviceaccount\.com$/.test(runtime) ||
+      (vars.PROD_GCP_PROJECT_ID !== undefined &&
+        runtime.endsWith(
+          `@${vars.PROD_GCP_PROJECT_ID.trim()}.iam.gserviceaccount.com`,
+        )))
+  )
+    reject(
+      "STAGING_GCP_PROJECT_ID/STAGING_GCP_RUNTIME_SERVICE_ACCOUNT (production project)",
+    );
   if (
     !deployer ||
     deployer === runtime ||
@@ -262,13 +299,38 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   const prefix =
     vars[`${P}_SECRET_PREFIX`] || (staging ? "drts-staging" : "drts-prod");
   if (!/^[a-zA-Z0-9_-]+$/.test(prefix)) reject(`${P}_SECRET_PREFIX`);
+  if (staging && prefix.startsWith("drts-prod"))
+    reject("STAGING_SECRET_PREFIX (production secret prefix)");
   const apiOrigin = https(
     need(`${P}_CONTROL_PLANE_API_ORIGIN`),
     `${P}_CONTROL_PLANE_API_ORIGIN`,
     true,
   );
   const audience = need(`${P}_IAP_CLIENT_ID`);
-  const assertionAudience = need(`${P}_IAP_EXPECTED_AUDIENCE`);
+  const projectNumber = staging ? need("STAGING_GCP_PROJECT_NUMBER") : null;
+  if (staging && !/^[1-9][0-9]{5,19}$/.test(projectNumber))
+    reject("STAGING_GCP_PROJECT_NUMBER (digits only)");
+  // Cloud Run direct IAP signs this exact per-service resource audience.
+  const runIapAudience = (name) =>
+    `/projects/${projectNumber}/locations/${region}/services/${name}`;
+  // Production names its api assertion audience. Staging derives the list of
+  // every forwarding console's own audience; the api matches any one exactly.
+  const derivedAssertionAudience = staging
+    ? TOPOLOGY.filter(([id]) => STAGING_API_ASSERTION_FORWARDERS.includes(id))
+        .map(([, key]) => runIapAudience(need(`STAGING_GCP_${key}_SERVICE`)))
+        .join(",")
+    : null;
+  if (
+    staging &&
+    vars.STAGING_IAP_EXPECTED_AUDIENCE !== undefined &&
+    vars.STAGING_IAP_EXPECTED_AUDIENCE.trim() !== derivedAssertionAudience
+  )
+    reject(
+      "STAGING_IAP_EXPECTED_AUDIENCE (must be absent or equal the derived console audience list)",
+    );
+  const assertionAudience = staging
+    ? derivedAssertionAudience
+    : need(`${P}_IAP_EXPECTED_AUDIENCE`);
   if (assertionAudience === audience || assertionAudience === "*")
     reject(
       `${P}_IAP_EXPECTED_AUDIENCE (IAP assertion resource audience, separate from OAuth client ID)`,
@@ -277,12 +339,6 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   // Staging's private api has no IAP. Cloud Run IAM accepts the BFF ID token
   // only through an exact custom audience, which gcloud takes as a list.
   if (staging && audience.includes(",")) reject("STAGING_IAP_CLIENT_ID");
-  const projectNumber = staging ? need("STAGING_GCP_PROJECT_NUMBER") : null;
-  if (staging && !/^[1-9][0-9]{5,19}$/.test(projectNumber))
-    reject("STAGING_GCP_PROJECT_NUMBER (digits only)");
-  // Cloud Run direct IAP signs this exact per-service resource audience.
-  const runIapAudience = (name) =>
-    `/projects/${projectNumber}/locations/${region}/services/${name}`;
   const apiEnv = {
     NODE_ENV: "production",
     APP_ENV: environmentName,
@@ -572,7 +628,7 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
       env = apiEnv;
       secrets = secretNames;
     }
-    if (access === "iap")
+    if (staging && STAGING_IAP_ASSERTION_VERIFIERS.includes(id))
       Object.assign(env, {
         IAP_EXPECTED_AUDIENCE: runIapAudience(name),
         IAP_EXPECTED_ISSUER: "https://cloud.google.com/iap",
@@ -884,6 +940,8 @@ module.exports = {
   API_SECRETS,
   TIERS,
   STAGING_IAP_IDS,
+  STAGING_IAP_ASSERTION_VERIFIERS,
+  STAGING_API_ASSERTION_FORWARDERS,
   tierPrefix,
   railTier,
   railFiles,

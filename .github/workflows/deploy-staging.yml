@@ -5,9 +5,17 @@ name: Deploy — Staging
 # with RAIL_TIER=staging: the identical strict runtime contract
 # (NODE_ENV=production, DRTS_ENV/APP_ENV=staging, AUTH_MODE=production, real
 # OIDC), read from STAGING_* variables. Only the phase-1 front door differs:
-# run.app URLs with ingress all, Cloud Run direct IAP on the employee consoles,
-# app-authenticated public web hosts and a private Cloud Run IAM api.
+# run.app URLs with ingress all, Cloud Run direct IAP on the employee consoles
+# and the channel partner portal (accessors kept exactly equal to the
+# STAGING_IAP_AUTHORIZED_EMAILS secret), app-authenticated public web hosts and
+# a private Cloud Run IAM api that accepts each forwarding console's audience.
 # Partner Booking remains PAUSED; retired surfaces are excluded.
+#
+# Runbook: validate-config passes toJSON(vars) as step env, and this public
+# repository's Actions logs print step env. Never store PII (emails, phone
+# numbers), credentials or tokens in a GitHub variable; use an environment
+# secret (masked), as STAGING_IAP_AUTHORIZED_EMAILS is. The rail rejects that
+# list if it ever appears as a variable.
 on:
   workflow_dispatch:
     inputs:

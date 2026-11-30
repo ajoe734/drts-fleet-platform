@@ -100,6 +100,66 @@ function migrate(plan, images, cloud = sdk) {
     "--quiet",
   ]);
 }
+const IAP_ACCESSOR_ROLE = "roles/iap.httpsResourceAccessor";
+// Make the console's unconditional IAP accessor `user:` members exactly the
+// configured list: add the missing ones, then revoke the rest. Service agents,
+// groups, other roles and other member types are never touched. A conditional
+// accessor binding for a user cannot be reconciled safely, so it fails closed.
+// Commands and failures never echo a member (sdk prints only the verb).
+function reconcileIapAccessors(plan, service, accessors, cloud) {
+  const scope = [
+    "--resource-type=cloud-run",
+    `--service=${service.name}`,
+    "--region",
+    plan.region,
+    "--project",
+    plan.project,
+  ];
+  let policy;
+  try {
+    policy = JSON.parse(
+      cloud(["iap", "web", "get-iam-policy", ...scope, "--format=json"]),
+    );
+  } catch {
+    reject(`${service.id} IAP accessor policy read`);
+  }
+  const bindings = (policy?.bindings || []).filter(
+    (binding) => binding.role === IAP_ACCESSOR_ROLE,
+  );
+  const isUser = (member) =>
+    typeof member === "string" && member.startsWith("user:");
+  if (bindings.some((b) => b.condition && (b.members || []).some(isUser)))
+    reject(`${service.id} conditional IAP accessor binding`);
+  const key = (member) => member.toLowerCase();
+  const current = [
+    ...new Map(
+      bindings
+        .filter((binding) => !binding.condition)
+        .flatMap((binding) => binding.members || [])
+        .filter(isUser)
+        .map((member) => [key(member), member]),
+    ).values(),
+  ];
+  const wanted = new Set(accessors.map(key));
+  const present = new Set(current.map(key));
+  const change = (verb, member) =>
+    cloud([
+      "iap",
+      "web",
+      verb,
+      ...scope,
+      "--member",
+      member,
+      "--role",
+      IAP_ACCESSOR_ROLE,
+      "--condition=None",
+      "--quiet",
+    ]);
+  for (const member of accessors)
+    if (!present.has(key(member))) change("add-iam-policy-binding", member);
+  for (const member of current)
+    if (!wanted.has(key(member))) change("remove-iam-policy-binding", member);
+}
 function deploy(plan, images, cloud = sdk, { iapMembers } = {}) {
   const staging = plan.tier === "staging";
   // Validate staging IAP accessors before the first mutation; never log them.
@@ -126,23 +186,7 @@ function deploy(plan, images, cloud = sdk, { iapMembers } = {}) {
         "roles/run.invoker",
         "--quiet",
       ]);
-      for (const member of accessors)
-        cloud([
-          "iap",
-          "web",
-          "add-iam-policy-binding",
-          "--resource-type=cloud-run",
-          `--service=${service.name}`,
-          "--region",
-          plan.region,
-          "--project",
-          plan.project,
-          "--member",
-          member,
-          "--role",
-          "roles/iap.httpsResourceAccessor",
-          "--quiet",
-        ]);
+      reconcileIapAccessors(plan, service, accessors, cloud);
     }
     if (service.id !== "api") continue;
     // Preserve invoker and IAP gates, with failures visible instead of waived.

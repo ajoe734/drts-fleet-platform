@@ -37,6 +37,7 @@ const {
   IAP_EMAILS,
 } = require("./fixture.cjs");
 const prod = require("../sr-prod-full-surface-rail-20261012/fixture.cjs");
+const { productionOutputs } = require("./prod-outputs.cjs");
 
 const ids = TOPOLOGY.map(([id]: [string]) => id);
 const imagesFor = (plan: any) =>
@@ -218,7 +219,6 @@ describe("staging runtime identity is production-strict", () => {
   it.each([
     "STAGING_GCP_PROJECT_NUMBER",
     "STAGING_IAP_CLIENT_ID",
-    "STAGING_IAP_EXPECTED_AUDIENCE",
     "STAGING_PUBLIC_ENTRY_CONFIG_JSON",
     "STAGING_DRTS_FLEET_PARTNER_ID",
     "STAGING_DRTS_ENTERPRISE_DISPATCH_TENANT_ID",
@@ -243,6 +243,37 @@ describe("staging runtime identity is production-strict", () => {
     },
   );
 
+  it.each([
+    ["equal", "STAGING_GCP_PROJECT_ID", "drts-staging-fixture"],
+    ["prod-named project", "STAGING_GCP_PROJECT_ID", "drts-prod-shadow"],
+    [
+      "prod runtime",
+      "STAGING_GCP_RUNTIME_SERVICE_ACCOUNT",
+      "runtime@drts-prod-fixture.iam.gserviceaccount.com",
+    ],
+    ["prod secret prefix", "STAGING_SECRET_PREFIX", "drts-prod"],
+    ["prod-like secret prefix", "STAGING_SECRET_PREFIX", "drts-prod-copy"],
+  ])("rejects a production crossover (%s)", (label, key, value) => {
+    const f = fixture();
+    if (label === "equal") f.vars.PROD_GCP_PROJECT_ID = value;
+    else if (key === "STAGING_GCP_PROJECT_ID") {
+      f.vars.STAGING_GCP_PROJECT_ID = value;
+      f.vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT = `runtime@${value}.iam.gserviceaccount.com`;
+      f.vars.STAGING_GCP_CLOUDSQL_INSTANCE = `${value}:us-central1:database`;
+    } else f.vars[key] = value;
+    if (key === "STAGING_GCP_RUNTIME_SERVICE_ACCOUNT")
+      f.vars.PROD_GCP_PROJECT_ID = "drts-prod-fixture";
+    expect(() => buildPlan(f.vars, SHA, TAG, DEPLOYER, "staging")).toThrow(key);
+  });
+
+  it("accepts a distinct production project alongside staging variables", () => {
+    const f = fixture();
+    f.vars.PROD_GCP_PROJECT_ID = "drts-prod-fixture";
+    expect(() =>
+      buildPlan(f.vars, SHA, TAG, DEPLOYER, "staging"),
+    ).not.toThrow();
+  });
+
   it("rejects an api audience that would split into several custom audiences", () => {
     const f = fixture();
     f.vars.STAGING_IAP_CLIENT_ID = "one,two";
@@ -253,7 +284,7 @@ describe("staging runtime identity is production-strict", () => {
 });
 
 describe("staging network topology", () => {
-  it("deploys every service with ingress all, Cloud Run IAP only on the three consoles, a private api and public app-auth hosts", () => {
+  it("deploys every service with ingress all, Cloud Run IAP on the consoles and channel partner portal, a private api and public app-auth hosts", () => {
     const { plan } = stagingPlan();
     const images = imagesFor(plan);
     for (const service of plan.services) {
@@ -289,30 +320,78 @@ describe("staging network topology", () => {
         service.id === "api" ? "2" : "1",
       );
     }
-    expect(PUBLIC_IDS).toHaveLength(7);
+    expect(IAP_IDS).toHaveLength(4);
+    expect(PUBLIC_IDS).toHaveLength(6);
+    expect(
+      plan.services.find((s: any) => s.id === "channel-partner-portal-web")
+        .access,
+    ).toBe("iap");
   });
 
-  it("gives each console its computed Cloud Run IAP audience without per-console OAuth clients", () => {
+  it("gives each IAP host the computed Cloud Run IAP audience setting it actually reads, without per-console OAuth clients", () => {
     const { plan, vars } = stagingPlan();
     expect(Object.keys(vars).filter((k) => /_IAP_CLIENT_ID$/.test(k))).toEqual([
       "STAGING_IAP_CLIENT_ID",
     ]);
+    const audienceOf = (id: string) =>
+      `/projects/${PROJECT_NUMBER}/locations/us-central1/services/${
+        plan.services.find((s: any) => s.id === id).name
+      }`;
     for (const id of IAP_IDS) {
       const service = plan.services.find((s: any) => s.id === id);
-      const expected = `/projects/${PROJECT_NUMBER}/locations/us-central1/services/${service.name}`;
-      expect(service.env).toMatchObject({
-        IAP_EXPECTED_AUDIENCE: expected,
-        IAP_EXPECTED_ISSUER: "https://cloud.google.com/iap",
-        CONTROL_PLANE_IAP_ENABLED: "true",
-      });
       expect(service.transportAudience).toBeNull();
-      if (id === "bank-console-web")
-        expect(service.env.BANK_IAP_AUDIENCE).toBe(expected);
+      if (["platform-admin-web", "ops-console-web"].includes(id))
+        // control-plane-auth verifies the assertion in these BFFs.
+        expect(service.env).toMatchObject({
+          IAP_EXPECTED_AUDIENCE: audienceOf(id),
+          IAP_EXPECTED_ISSUER: "https://cloud.google.com/iap",
+          CONTROL_PLANE_IAP_ENABLED: "true",
+        });
+      else expect(service.env).not.toHaveProperty("IAP_EXPECTED_AUDIENCE");
     }
+    const bank = plan.services.find((s: any) => s.id === "bank-console-web");
+    expect(bank.env.BANK_IAP_AUDIENCE).toBe(audienceOf("bank-console-web"));
+    const channel = plan.services.find(
+      (s: any) => s.id === "channel-partner-portal-web",
+    );
+    expect(channel.env).not.toHaveProperty("CONTROL_PLANE_IAP_ENABLED");
     for (const service of plan.services.filter(
-      (s: any) => !IAP_IDS.includes(s.id),
+      (s: any) => !["platform-admin-web", "ops-console-web"].includes(s.id),
     ))
       expect(service.env).not.toHaveProperty("CONTROL_PLANE_IAP_ENABLED");
+  });
+
+  it("derives the api assertion audience list from every console that forwards its IAP assertion", () => {
+    const { plan } = stagingPlan();
+    const audienceOf = (id: string) =>
+      `/projects/${PROJECT_NUMBER}/locations/us-central1/services/${
+        plan.services.find((s: any) => s.id === id).name
+      }`;
+    const expected = [
+      "platform-admin-web",
+      "ops-console-web",
+      "channel-partner-portal-web",
+    ]
+      .map(audienceOf)
+      .join(",");
+    expect(plan.services[0].env.IAP_EXPECTED_AUDIENCE).toBe(expected);
+    // The bank BFF never forwards an assertion to the api.
+    expect(expected).not.toContain("bank-console-web");
+    const f = fixture();
+    f.vars.STAGING_IAP_EXPECTED_AUDIENCE = expected;
+    expect(() =>
+      buildPlan(f.vars, SHA, TAG, DEPLOYER, "staging"),
+    ).not.toThrow();
+    f.vars.STAGING_IAP_EXPECTED_AUDIENCE = audienceOf("platform-admin-web");
+    expect(() => buildPlan(f.vars, SHA, TAG, DEPLOYER, "staging")).toThrow(
+      "STAGING_IAP_EXPECTED_AUDIENCE",
+    );
+    // Production keeps its single required variable.
+    const p = prod.fixture();
+    delete p.vars.PROD_IAP_EXPECTED_AUDIENCE;
+    expect(() => buildPlan(p.vars, prod.SHA, prod.TAG, prod.DEPLOYER)).toThrow(
+      "PROD_IAP_EXPECTED_AUDIENCE",
+    );
   });
 
   it("rejects a stale STAGING_BANK_IAP_AUDIENCE but accepts the computed one", () => {
@@ -332,6 +411,7 @@ describe("staging network topology", () => {
     ["AGENCY_PORTAL", "false"],
     ["PASSENGER_APP", "no"],
     ["PLATFORM_ADMIN", "true"],
+    ["CHANNEL_PARTNER_PORTAL", "true"],
     ["API", "true"],
   ])(
     "rejects STAGING_%s_ALLOW_UNAUTHENTICATED=%s that contradicts the fixed exposure",
@@ -564,22 +644,38 @@ describe("staging IAP accessors", () => {
 });
 
 describe("staging deploy and IAM grants", () => {
-  it("deploys all eleven services, grants the IAP agent invoker and per-email IAP access on the three consoles, and skips the api IAP binding", () => {
-    const { plan } = stagingPlan();
+  const ACCESSOR = "roles/iap.httpsResourceAccessor";
+  const agent = `serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com`;
+  // Fake Cloud boundary: IAP policies per service, mutations recorded.
+  function fakeCloud(policies: Record<string, any> = {}) {
     const commands: string[][] = [];
-    deploy(
-      plan,
-      imagesFor(plan),
-      (args: string[]) => {
-        commands.push(args);
-        return "";
-      },
-      { iapMembers: IAP_EMAILS },
-    );
+    const cloud = (args: string[]) => {
+      commands.push(args);
+      if (args[0] === "iap" && args[2] === "get-iam-policy") {
+        const service = args
+          .find((a) => a.startsWith("--service="))!
+          .slice("--service=".length);
+        return JSON.stringify(policies[service] ?? {});
+      }
+      return "";
+    };
+    return { cloud, commands };
+  }
+  const changes = (commands: string[][], verb: string, name: string) =>
+    commands
+      .filter(
+        (a) =>
+          a[0] === "iap" && a[2] === verb && a.includes(`--service=${name}`),
+      )
+      .map((a) => argValue(a, "--member"));
+
+  it("deploys all eleven services, grants the IAP agent invoker and exactly the listed IAP accessors on the four IAP hosts, and skips the api IAP binding", () => {
+    const { plan } = stagingPlan();
+    const { cloud, commands } = fakeCloud();
+    deploy(plan, imagesFor(plan), cloud, { iapMembers: IAP_EMAILS });
     expect(commands.filter((a) => a[1] === "deploy").map((a) => a[2])).toEqual(
       plan.services.map((s: any) => s.name),
     );
-    const agent = `serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com`;
     const invoker = commands.filter(
       (a) => a[2] === "add-iam-policy-binding" && a[0] === "run",
     );
@@ -588,52 +684,127 @@ describe("staging deploy and IAM grants", () => {
       ["drts-staging-platform-admin-web", agent],
       ["drts-staging-ops-console-web", agent],
       ["drts-staging-bank-console-web", agent],
+      ["drts-staging-channel-partner-portal-web", agent],
     ]);
     expect(
       invoker.every((a) => argValue(a, "--role") === "roles/run.invoker"),
     ).toBe(true);
-    const iap = commands.filter((a) => a[0] === "iap");
-    expect(iap).toHaveLength(6);
     for (const id of IAP_IDS) {
       const name = plan.services.find((s: any) => s.id === id).name;
-      expect(
-        iap
-          .filter((a) => a.includes(`--service=${name}`))
-          .map((a) => argValue(a, "--member")),
-      ).toEqual(["user:staff-one@drts.invalid", "user:staff-two@drts.invalid"]);
+      expect(changes(commands, "add-iam-policy-binding", name)).toEqual([
+        "user:staff-one@drts.invalid",
+        "user:staff-two@drts.invalid",
+      ]);
+      expect(changes(commands, "remove-iam-policy-binding", name)).toEqual([]);
     }
+    const iapMutations = commands.filter(
+      (a) => a[0] === "iap" && a[2] !== "get-iam-policy",
+    );
+    expect(iapMutations).toHaveLength(8);
     expect(
-      iap.every(
+      iapMutations.every(
         (a) =>
           a.includes("--resource-type=cloud-run") &&
-          argValue(a, "--role") === "roles/iap.httpsResourceAccessor",
+          a.includes("--condition=None") &&
+          argValue(a, "--role") === ACCESSOR,
       ),
     ).toBe(true);
-    expect(iap.some((a) => a.includes("--service=drts-staging-api"))).toBe(
-      false,
-    );
-    // Each console's grants follow its own deploy.
+    expect(
+      commands.some(
+        (a) => a[0] === "iap" && a.includes("--service=drts-staging-api"),
+      ),
+    ).toBe(false);
+    // Each IAP host's grants follow its own deploy.
     const opsDeploy = commands.findIndex(
       (a) => a[2] === "drts-staging-ops-console-web",
     );
     expect(commands[opsDeploy + 1]![3]).toBe("drts-staging-ops-console-web");
   });
 
+  it("revokes accessors no longer listed and leaves agents, groups and other roles alone", () => {
+    const { plan } = stagingPlan();
+    const { cloud, commands } = fakeCloud({
+      "drts-staging-ops-console-web": {
+        bindings: [
+          {
+            role: ACCESSOR,
+            members: [
+              "user:STAFF-ONE@drts.invalid",
+              "user:former-staff@drts.invalid",
+              "group:ops-staff@drts.invalid",
+              agent,
+            ],
+          },
+          { role: "roles/iap.admin", members: ["user:owner@drts.invalid"] },
+          {
+            role: ACCESSOR,
+            members: [
+              "serviceAccount:probe@drts-staging-fixture.iam.gserviceaccount.com",
+            ],
+            condition: { expression: "true", title: "fixture" },
+          },
+        ],
+      },
+    });
+    deploy(plan, imagesFor(plan), cloud, { iapMembers: IAP_EMAILS });
+    const name = "drts-staging-ops-console-web";
+    expect(changes(commands, "add-iam-policy-binding", name)).toEqual([
+      "user:staff-two@drts.invalid",
+    ]);
+    expect(changes(commands, "remove-iam-policy-binding", name)).toEqual([
+      "user:former-staff@drts.invalid",
+    ]);
+    const touched = commands
+      .filter((a) => a[0] === "iap" && a[2] !== "get-iam-policy")
+      .map((a) => [argValue(a, "--member"), argValue(a, "--role")]);
+    for (const [member, role] of touched) {
+      expect(member).toMatch(/^user:/);
+      expect(role).toBe(ACCESSOR);
+    }
+  });
+
+  it("fails closed on a conditional user accessor binding without revealing members", () => {
+    const { plan } = stagingPlan();
+    const { cloud, commands } = fakeCloud({
+      "drts-staging-bank-console-web": {
+        bindings: [
+          {
+            role: ACCESSOR,
+            members: ["user:temporary@drts.invalid"],
+            condition: {
+              expression: "request.time < timestamp('2030-01-01T00:00:00Z')",
+            },
+          },
+        ],
+      },
+    });
+    let message = "";
+    try {
+      deploy(plan, imagesFor(plan), cloud, { iapMembers: IAP_EMAILS });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain(
+      "bank-console-web conditional IAP accessor binding",
+    );
+    expect(message).not.toContain("temporary");
+    expect(
+      commands.some(
+        (a) =>
+          a[0] === "iap" &&
+          a[2] !== "get-iam-policy" &&
+          a.includes("--service=drts-staging-bank-console-web"),
+      ),
+    ).toBe(false);
+  });
+
   it("refuses to mutate anything without valid accessors", () => {
     const { plan } = stagingPlan();
-    const commands: string[][] = [];
+    const { cloud, commands } = fakeCloud();
     for (const options of [{}, { iapMembers: "nobody" }])
-      expect(() =>
-        deploy(
-          plan,
-          imagesFor(plan),
-          (args: string[]) => {
-            commands.push(args);
-            return "";
-          },
-          options,
-        ),
-      ).toThrow("STAGING_IAP_AUTHORIZED_EMAILS");
+      expect(() => deploy(plan, imagesFor(plan), cloud, options)).toThrow(
+        "STAGING_IAP_AUTHORIZED_EMAILS",
+      );
     expect(commands).toEqual([]);
   });
 });
@@ -745,7 +916,7 @@ describe("staging verify", () => {
     expect(evidence.tier).toBe("staging");
     expect(evidence.sourceSha).toBe(SHA);
     expect(evidence.services.map((s: any) => s.service)).toEqual(ids);
-    expect(evidence.publicEntryPolicies).toHaveLength(7);
+    expect(evidence.publicEntryPolicies).toHaveLength(6);
     const kinds = Object.fromEntries(
       evidence.services.map((s: any) => [s.service, s.anonymous.kind]),
     );
@@ -927,6 +1098,7 @@ describe("staging verify", () => {
       "--audiences=platform-admin-web-programmatic-client",
       "--audiences=ops-console-web-programmatic-client",
       "--audiences=bank-console-web-programmatic-client",
+      "--audiences=channel-partner-portal-web-programmatic-client",
     ]);
     const tokened = probes
       .filter((p) => p.options.headers.Authorization)
@@ -950,6 +1122,19 @@ describe("staging verify", () => {
 });
 
 describe("production stays on its existing front door", () => {
+  it("reproduces the pre-staging origin/dev production outputs exactly", () => {
+    // prod-outputs.golden.json came from the same collector run against the
+    // origin/dev 99cbd71fd rail sources: frozen plans, cloud reads, every
+    // deploy/IAM/migrate command and 84 rejection messages, for the base,
+    // driver-onboarding and Google-maps/password-login fixtures.
+    const golden = JSON.parse(
+      readFileSync(path.join(__dirname, "prod-outputs.golden.json"), "utf8"),
+    );
+    const actual = productionOutputs(railDir);
+    expect(actual.rejections).toHaveLength(84);
+    expect(actual).toEqual(golden);
+  }, 60000);
+
   it("keeps production deploy arguments, environment and IAM calls unchanged", () => {
     const p = prod.fixture();
     const plan = preflight(p.vars, prod.SHA, prod.TAG, prod.DEPLOYER, p.cloud);
