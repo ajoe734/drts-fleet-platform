@@ -4,7 +4,7 @@
 - Parent：`PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123`，owner／reviewer：Codex2／Gemini2。
 - 本輪：2026-11-30 UTC；讀取基準及 fetch 後 origin/dev：`3cc2583f7bd574a5f92fc4a6cd40b62bba9b02c6`。
 - 範圍：本文件及 `PHASE1_OPEN_QUESTIONS.md` 對應條目；本輪 evidence root：`/home/lupin/workspace/drts-fleet-platform/.local/prod-inventory-audience-unblock-planning-20261130/`。
-- **交付狀態：規劃與精確 Supervisor 請求已備妥；parent next 與 helper blocked disposition 寫入遭 dispatch guard 拒絕。正式 CLI 讀回成功前，helper 保持 progress，不 handoff／合併。**
+- **交付狀態：規劃與精確 Supervisor 請求已備妥；parent next 與 helper blocked disposition 寫入遭 dispatch guard 拒絕。正式 CLI 讀回成功前，helper 等待 Supervisor，不 handoff／合併。**
 
 ## 判定與契約邊界
 
