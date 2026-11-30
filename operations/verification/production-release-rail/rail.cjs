@@ -146,12 +146,13 @@ const STAGING_IAP_ASSERTION_VERIFIERS = Object.freeze([
   "platform-admin-web",
   "ops-console-web",
 ]);
-// IAP hosts whose BFF forwards x-goog-iap-jwt-assertion to the api. Without
-// IAP of its own, the staging api must accept each of their audiences.
+// IAP hosts whose BFF forwards x-goog-iap-jwt-assertion to the api (the
+// control-plane-auth workforce consoles). Without IAP of its own, the staging
+// api must accept each of their audiences. The bank and channel partner BFFs
+// never forward an assertion: the api would treat it as a workforce login.
 const STAGING_API_ASSERTION_FORWARDERS = Object.freeze([
   "platform-admin-web",
   "ops-console-web",
-  "channel-partner-portal-web",
 ]);
 function reject(name) {
   throw new Error(`Missing or invalid production configuration: ${name}`);

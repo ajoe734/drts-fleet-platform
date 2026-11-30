@@ -146,17 +146,18 @@ describe("IAPSubjectAdapter with an audience list", () => {
     return null;
   }
 
-  it.each([PLATFORM, OPS, CHANNEL])(
+  it.each([PLATFORM, OPS])(
     "accepts the forwarded assertion of each listed console (%s)",
     async (aud) => {
-      const result = await resolve(aud, [PLATFORM, OPS, CHANNEL]);
+      const result = await resolve(aud, [PLATFORM, OPS]);
       expect(result.principal.email).toBe("ops@platform.drts");
       expect(result.membership.realm).toBe("ops");
     },
   );
 
   it.each([
-    ["an unlisted console", BANK, [PLATFORM, OPS, CHANNEL]],
+    ["an unlisted bank console", BANK, [PLATFORM, OPS]],
+    ["an unlisted channel partner portal", CHANNEL, [PLATFORM, OPS]],
     ["an empty list", OPS, []],
     ["a wildcard list", OPS, ["*", PLATFORM]],
   ])("rejects %s with IAP_AUDIENCE_MISMATCH", async (_label, aud, list) => {

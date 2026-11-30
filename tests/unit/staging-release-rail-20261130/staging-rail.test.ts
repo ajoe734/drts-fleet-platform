@@ -367,16 +367,13 @@ describe("staging network topology", () => {
       `/projects/${PROJECT_NUMBER}/locations/us-central1/services/${
         plan.services.find((s: any) => s.id === id).name
       }`;
-    const expected = [
-      "platform-admin-web",
-      "ops-console-web",
-      "channel-partner-portal-web",
-    ]
+    const expected = ["platform-admin-web", "ops-console-web"]
       .map(audienceOf)
       .join(",");
     expect(plan.services[0].env.IAP_EXPECTED_AUDIENCE).toBe(expected);
-    // The bank BFF never forwards an assertion to the api.
+    // The bank and channel partner BFFs never forward an assertion to the api.
     expect(expected).not.toContain("bank-console-web");
+    expect(expected).not.toContain("channel-partner-portal-web");
     const f = fixture();
     f.vars.STAGING_IAP_EXPECTED_AUDIENCE = expected;
     expect(() =>
