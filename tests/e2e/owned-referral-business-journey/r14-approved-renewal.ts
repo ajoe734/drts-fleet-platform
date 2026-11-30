@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Page, Request, Response, Route } from "@playwright/test";
 import type {
+  SupplyDispatchBlockReason,
   SupplyDocumentType,
   SupplyRenewalSubmissionType,
 } from "@drts/contracts";
@@ -272,6 +273,9 @@ export type R14StageBProjection = Readonly<{
     vehicleContractStatus: "expired";
     vehicleBlockedReasons: readonly string[];
     vehicleReadinessReasons: readonly string[];
+    expiredAffiliationId: string;
+    affiliationSourceSubmissionId: string;
+    affiliationBasisDocumentId: string;
     absentFromNormalDispatchCandidates: true;
     driverAuthRefusal: "DRIVER_CERT_INVALID";
     dispatchJobId: string;
@@ -295,6 +299,7 @@ export type R14StageBProjection = Readonly<{
     presentInNormalDispatchCandidates: true;
     driverSessionRestored: true;
     initialHeartbeatAccepted: true;
+    renewedAffiliationId: string;
   }>;
 }>;
 
@@ -1007,6 +1012,8 @@ const ALLOWED_EXPIRED_DRIVER_READINESS_REASONS = new Set([
   "DRIVER_LICENSE_EXPIRED",
   "DRIVER_REGISTRATION_EXPIRED",
 ]);
+const ALLOWED_EXPIRED_VEHICLE_REGISTRY_REASONS: ReadonlySet<string> =
+  new Set<SupplyDispatchBlockReason>(["contract_expired", "insurance_expired"]);
 const ALLOWED_EXPIRED_VEHICLE_READINESS_REASONS = new Set([
   "INSURANCE_EXPIRED",
   "CONTRACT_INACTIVE",
@@ -1143,10 +1150,10 @@ export async function runR14StageBRenewalLifecycle(
       vehicleInsuranceBefore.lifecycleStatus === "expired" &&
       vehicleOffboardingBefore.status === "none" &&
       vehicleDispatchBefore.eligible === false &&
-      vehicleBlockedBefore.includes("insurance_invalid") &&
-      vehicleBlockedBefore.includes("contract_inactive") &&
+      vehicleBlockedBefore.includes("insurance_expired") &&
+      vehicleBlockedBefore.includes("contract_expired") &&
       vehicleBlockedBefore.every((r) =>
-        ["insurance_invalid", "contract_inactive"].includes(r),
+        ALLOWED_EXPIRED_VEHICLE_REGISTRY_REASONS.has(r),
       ),
     "r14-stage-b:vehicle-pre-renewal-registry-state-invalid",
   );
@@ -1169,6 +1176,65 @@ export async function runR14StageBRenewalLifecycle(
       priorPolicyBefore.endAt === target.policyEndAt &&
       priorPolicyBefore.supersededByPolicyId == null,
     "r14-stage-b:prior-contract-or-policy-provenance-mismatch",
+  );
+
+  // Read CURRENT persisted affiliation rows through the same fleet-scoped
+  // renewal-target API used by the UI. Creation audit is not row-existence
+  // evidence. Fail closed on absent, revoked, ambiguous or unrelated history.
+  const priorAffiliations = Array.isArray(targetVehicleItem.affiliations)
+    ? records(targetVehicleItem.affiliations)
+    : [];
+  const priorAffiliation = priorAffiliations[0];
+  const basisFacts = target.documents.filter(
+    (d) => d.documentType === "fleet_participation_contract",
+  );
+  const basisFact = basisFacts[0];
+  const basisDocuments = records(priorVehicleSubDetail.documents).filter(
+    (d) =>
+      d.documentType === "fleet_participation_contract" ||
+      d.documentType === "vehicle_management_contract" ||
+      d.documentType === "driver_management_contract",
+  );
+  const basisDocument = basisDocuments[0];
+  const provenExpiredAffiliation = Boolean(
+    priorAffiliations.length === 1 &&
+    priorAffiliation &&
+    typeof priorAffiliation.affiliationId === "string" &&
+    SAFE_ID_RE.test(priorAffiliation.affiliationId) &&
+    priorAffiliation.vehicleId === target.vehicleId &&
+    priorAffiliation.fleetPartnerId === expected.fleetPartnerId &&
+    priorAffiliation.sourceSubmissionId === target.vehicleSubmissionId &&
+    priorAffiliation.status === "active" &&
+    priorAffiliation.affiliationType === "contracted_under" &&
+    basisFacts.length === 1 &&
+    basisDocuments.length === 1 &&
+    basisFact &&
+    basisDocument &&
+    basisDocument.documentId === basisFact.documentId &&
+    basisDocument.documentType === "fleet_participation_contract" &&
+    basisDocument.fleetPartnerId === expected.fleetPartnerId &&
+    basisDocument.submissionId === target.vehicleSubmissionId &&
+    basisDocument.reviewStatus === "approved" &&
+    basisDocument.checksumSha256 === basisFact.sha256 &&
+    basisDocument.fileSize === basisFact.bytes &&
+    basisDocument.effectiveFrom === basisFact.effectiveFrom &&
+    basisDocument.effectiveUntil === target.approvedUtcDate &&
+    priorAffiliation.effectiveFrom ===
+      `${basisFact.effectiveFrom}T00:00:00.000Z` &&
+    priorAffiliation.effectiveUntil === target.contractEndAt &&
+    String(priorAffiliation.effectiveFrom) <=
+      target.approvals.vehicle.approvedAt &&
+    target.contractEndAt < `${expected.currentUtcDate}T00:00:00.000Z` &&
+    priorContractBefore?.partnerId === expected.fleetPartnerId &&
+    priorContractBefore.partnerType === "fleet_partner" &&
+    priorContractBefore.contractType === "fleet_participation_contract" &&
+    priorContractBefore.startAt === priorAffiliation.effectiveFrom &&
+    priorContractBefore.status === "active" &&
+    priorContractBefore.lifecycleStatus === "expired",
+  );
+  requireFact(
+    provenExpiredAffiliation && priorAffiliation && basisFact,
+    "r14-stage-b:vehicle-affiliation-expiry-provenance-invalid",
   );
 
   const driverReadinessReasonsBefore = Array.isArray(
@@ -1196,8 +1262,10 @@ export async function runR14StageBRenewalLifecycle(
       vehicleReadinessBefore.state === "not_ready" &&
       vehicleReadinessReasonsBefore.includes("INSURANCE_EXPIRED") &&
       vehicleReadinessReasonsBefore.includes("CONTRACT_INACTIVE") &&
-      vehicleReadinessReasonsBefore.every((r) =>
-        ALLOWED_EXPIRED_VEHICLE_READINESS_REASONS.has(r),
+      vehicleReadinessReasonsBefore.every(
+        (r) =>
+          ALLOWED_EXPIRED_VEHICLE_READINESS_REASONS.has(r) ||
+          (r === "VEHICLE_AFFILIATION_MISSING" && provenExpiredAffiliation),
       ),
     "r14-stage-b:vehicle-pre-renewal-readiness-reasons-invalid",
   );
@@ -1501,6 +1569,7 @@ export async function runR14StageBRenewalLifecycle(
     vehicleReadinessAfter,
     contractSubAfter,
     insuranceSubAfter,
+    renewalTargetsAfter,
   ] = await Promise.all([
     ports.readRegistryDriver(target.driverId),
     ports.readRegistryVehicle(target.vehicleId),
@@ -1510,6 +1579,7 @@ export async function runR14StageBRenewalLifecycle(
     ports.readVehicleReadiness(target.vehicleId),
     ports.readFleetSubmission(contractUpdate.submissionId),
     ports.readFleetSubmission(insuranceUpdate.submissionId),
+    ports.readRenewalTargets(),
   ]);
 
   const renewedContractId = text(
@@ -1527,6 +1597,55 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   const expectedRenewedEndIso = `${ports.renewedEffectiveUntil}T23:59:59.000Z`;
+  const vehicleTargetAfter = records(renewalTargetsAfter.vehicles).find(
+    (v) =>
+      v.vehicleId === target.vehicleId &&
+      v.fleetPartnerId === expected.fleetPartnerId,
+  );
+  const affiliationsAfter = records(
+    vehicleTargetAfter?.affiliations,
+    "r14-stage-b:renewed-affiliation-provenance-invalid",
+  );
+  const renewedAffiliations = affiliationsAfter.filter(
+    (a) => a.sourceSubmissionId === contractUpdate.submissionId,
+  );
+  const renewedAffiliation = renewedAffiliations[0];
+  requireFact(
+    renewalTargetsAfter.fleetPartnerId === expected.fleetPartnerId &&
+      affiliationsAfter.filter(
+        (a) =>
+          a.affiliationId === priorAffiliation.affiliationId &&
+          a.sourceSubmissionId === target.vehicleSubmissionId &&
+          a.vehicleId === target.vehicleId &&
+          a.fleetPartnerId === expected.fleetPartnerId &&
+          a.affiliationType === priorAffiliation.affiliationType &&
+          a.status === priorAffiliation.status &&
+          a.effectiveFrom === priorAffiliation.effectiveFrom &&
+          a.effectiveUntil === priorAffiliation.effectiveUntil,
+      ).length === 1 &&
+      renewedAffiliations.length === 1 &&
+      renewedAffiliation &&
+      typeof renewedAffiliation.affiliationId === "string" &&
+      SAFE_ID_RE.test(renewedAffiliation.affiliationId) &&
+      renewedAffiliation.affiliationId !== priorAffiliation.affiliationId &&
+      renewedAffiliation.vehicleId === target.vehicleId &&
+      renewedAffiliation.fleetPartnerId === expected.fleetPartnerId &&
+      renewedAffiliation.status === "active" &&
+      renewedAffiliation.affiliationType === "contracted_under" &&
+      renewedAffiliation.effectiveFrom ===
+        `${ports.renewedEffectiveFrom}T00:00:00.000Z` &&
+      renewedAffiliation.effectiveUntil === expectedRenewedEndIso &&
+      affiliationsAfter.filter(
+        (a) =>
+          a.status === "active" &&
+          String(a.effectiveFrom) <=
+            `${expected.currentUtcDate}T00:00:00.000Z` &&
+          (a.effectiveUntil == null ||
+            String(a.effectiveUntil) >=
+              `${expected.currentUtcDate}T00:00:00.000Z`),
+      ).length === 1,
+    "r14-stage-b:renewed-affiliation-provenance-invalid",
+  );
   const priorContractAfter = contractsAfter.find(
     (c) => c.contractId === target.canonicalContractId,
   );
@@ -1692,6 +1811,9 @@ export async function runR14StageBRenewalLifecycle(
       vehicleContractStatus: "expired",
       vehicleBlockedReasons: vehicleBlockedBefore,
       vehicleReadinessReasons: vehicleReadinessReasonsBefore,
+      expiredAffiliationId: String(priorAffiliation.affiliationId),
+      affiliationSourceSubmissionId: target.vehicleSubmissionId,
+      affiliationBasisDocumentId: basisFact.documentId,
       absentFromNormalDispatchCandidates: true,
       driverAuthRefusal: "DRIVER_CERT_INVALID",
       dispatchJobId: ports.dispatchJobId,
@@ -1715,6 +1837,7 @@ export async function runR14StageBRenewalLifecycle(
       presentInNormalDispatchCandidates: true,
       driverSessionRestored: true,
       initialHeartbeatAccepted: true,
+      renewedAffiliationId: String(renewedAffiliation.affiliationId),
     },
   };
 }
