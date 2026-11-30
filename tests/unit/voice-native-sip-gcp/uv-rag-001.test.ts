@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -8,6 +11,7 @@ import {
   searchCandidatesLexical,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-lexical-search";
 import {
+  PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT,
   retrievePassengerKnowledge,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import type {
@@ -335,6 +339,70 @@ describe("UV-RAG-001 retrieval pipeline output shape", () => {
     );
   });
 
+  it("review F1: returns status=conflict (never grounded) when two independently approved versions of the SAME document both match, keeping both versions in evidence", () => {
+    const v1 = buildCandidate(
+      { documentId: "doc-cancellation-policy", version: 1 },
+      {
+        chunkId: "chunk-cancel-v1-0",
+        heading: "取消政策",
+        body: "乘客可於司機抵達前兩分鐘免費取消叫車。",
+        aliases: ["取消政策"],
+      },
+    );
+    const v2 = buildCandidate(
+      { documentId: "doc-cancellation-policy", version: 2 },
+      {
+        chunkId: "chunk-cancel-v2-0",
+        heading: "取消政策",
+        body: "乘客可於司機抵達前五分鐘免費取消叫車，逾時將收取取消費。",
+        aliases: ["取消政策"],
+      },
+    );
+
+    const result = retrievePassengerKnowledge("取消政策", [v1, v2], SCOPE);
+
+    expect(result.status).toBe("conflict");
+    if (result.status !== "conflict") throw new Error("expected conflict");
+    expect(result.conflictingDocumentIds).toEqual(["doc-cancellation-policy"]);
+    expect(new Set(result.evidence.map((item) => item.version))).toEqual(new Set([1, 2]));
+  });
+
+  it("review F2: conflict evidence reserves a slot for every conflicting source/version before filling the rest of the budget by score", () => {
+    const makeChunk = (ordinal: number) =>
+      buildCandidate(
+        { documentId: "doc-cancellation-policy-v1" },
+        {
+          chunkId: `chunk-cancel-v1-${ordinal}`,
+          ordinal,
+          heading: "取消政策",
+          body: "乘客可於司機抵達前兩分鐘免費取消叫車。",
+          aliases: ["取消政策"],
+        },
+      );
+    const first5 = [0, 1, 2, 3, 4].map(makeChunk);
+    const opposing = buildCandidate(
+      { documentId: "doc-cancellation-policy-v2" },
+      {
+        chunkId: "chunk-cancel-v2-0",
+        heading: "取消政策",
+        body: "乘客可於司機抵達前五分鐘免費取消叫車，逾時將收取取消費。",
+        aliases: ["取消政策"],
+      },
+    );
+
+    const result = retrievePassengerKnowledge("取消政策", [...first5, opposing], SCOPE);
+
+    expect(result.status).toBe("conflict");
+    if (result.status !== "conflict") throw new Error("expected conflict");
+    expect(result.evidence).toHaveLength(PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT);
+    expect(result.evidence.some((item) => item.documentId === "doc-cancellation-policy-v1")).toBe(
+      true,
+    );
+    expect(result.evidence.some((item) => item.documentId === "doc-cancellation-policy-v2")).toBe(
+      true,
+    );
+  });
+
   it("stays grounded (no false conflict) when a second document only matches far more weakly than the top one, while still surfacing both sources with their own scores", () => {
     const strong = buildCandidate(
       { documentId: "doc-strong" },
@@ -373,5 +441,74 @@ describe("UV-RAG-001 retrieval pipeline output shape", () => {
       (item) => item.documentId === weak.document.documentId,
     )!;
     expect(strongEvidence.score).toBeGreaterThan(weakEvidence.score);
+  });
+});
+
+/**
+ * Review F3 static regression guard. The dynamic two-connection Postgres
+ * race (a long-lived ambient transaction's `retired` row getting a
+ * transaction-start `occurred_at` earlier than a concurrently-committed
+ * `approved` row) cannot be executed on this VM (no product Postgres) --
+ * that validation is required_acceptance for authorized hosted CI, per the
+ * review. This guard instead pins the exact source lines the fix touched,
+ * so a future edit cannot silently reintroduce `occurred_at`-ordered
+ * recency or drop the per-version serialization lock without this test
+ * failing.
+ */
+describe("UV-RAG-001 review F3: governance transition ordering/serialization", () => {
+  const repoRoot = join(__dirname, "../../..");
+
+  it("derives document_version_status recency from sequence, not occurred_at", () => {
+    const migration = readFileSync(
+      join(repoRoot, "infra/migrations/V0145__passenger_knowledge_corpus.sql"),
+      "utf8",
+    );
+
+    expect(migration).toContain("occurred_at timestamptz NOT NULL DEFAULT clock_timestamp()");
+    expect(migration).not.toMatch(/occurred_at timestamptz NOT NULL DEFAULT now\(\)/);
+    expect(migration).toContain(
+      "ON passenger_knowledge.document_audit (document_id, version, sequence DESC);",
+    );
+    expect(migration).toContain("ORDER BY document_id, version, sequence DESC;");
+    expect(migration).not.toMatch(/ORDER BY document_id, version, occurred_at DESC/);
+  });
+
+  it("orders the repository's latest-approval lookup by sequence, not occurred_at", () => {
+    const repository = readFileSync(
+      join(
+        repoRoot,
+        "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts",
+      ),
+      "utf8",
+    );
+
+    expect(repository).toContain("ORDER BY da.sequence DESC");
+    expect(repository).not.toMatch(/ORDER BY da\.occurred_at DESC/);
+  });
+
+  it("locks the (document_id, version) row before reading status in recordAuditTransition, serializing concurrent transitions", () => {
+    const repository = readFileSync(
+      join(
+        repoRoot,
+        "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts",
+      ),
+      "utf8",
+    );
+
+    const transitionBody = repository.slice(
+      repository.indexOf("private async recordAuditTransition"),
+      repository.indexOf("async approveDocumentVersion"),
+    );
+
+    const lockIndex = transitionBody.indexOf(
+      "FROM passenger_knowledge.document_version\n         WHERE document_id = $1 AND version = $2 FOR UPDATE",
+    );
+    const statusCheckIndex = transitionBody.indexOf(
+      "FROM passenger_knowledge.document_version_status",
+    );
+
+    expect(lockIndex).toBeGreaterThan(-1);
+    expect(statusCheckIndex).toBeGreaterThan(-1);
+    expect(lockIndex).toBeLessThan(statusCheckIndex);
   });
 });

@@ -59,6 +59,14 @@ CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_document_version_scope
 SELECT voice._make_append_only('passenger_knowledge.document_version');
 
 -- 2. document_audit (append-only approval/retraction evidence) -------------
+-- `occurred_at` uses `clock_timestamp()`, not `now()`: `now()`/
+-- `transaction_timestamp()` is frozen to the enclosing transaction's start
+-- for its whole duration, including nested `DatabaseService.withTransaction`
+-- calls that reuse an already-open ambient transaction via SAVEPOINT
+-- (apps/api/src/common/db/database.service.ts). A long-lived caller that
+-- opens a transaction, waits, then appends a 'retired' row would otherwise
+-- stamp that row with a transaction-start time earlier than a concurrent,
+-- already-committed 'approved' row it is meant to supersede.
 CREATE TABLE IF NOT EXISTS passenger_knowledge.document_audit (
   audit_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   document_id uuid NOT NULL,
@@ -66,20 +74,27 @@ CREATE TABLE IF NOT EXISTS passenger_knowledge.document_audit (
   action varchar(20) NOT NULL CHECK (action IN ('submitted', 'approved', 'rejected', 'retired')),
   actor varchar(100) NOT NULL,
   reason text,
-  occurred_at timestamptz NOT NULL DEFAULT now(),
+  occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   sequence bigserial NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (document_id, version) REFERENCES passenger_knowledge.document_version (document_id, version)
 );
 
+-- `sequence` (bigserial) is the authority for "most recent transition", not
+-- `occurred_at`: `nextval()` always advances at actual statement-execution
+-- time regardless of the calling transaction's own start time, so it stays
+-- correctly ordered even when a transition is appended from a long-lived
+-- ambient transaction. `occurred_at` is retained for display/audit only.
 CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_document_audit_version
-  ON passenger_knowledge.document_audit (document_id, version, occurred_at DESC, sequence DESC);
+  ON passenger_knowledge.document_audit (document_id, version, sequence DESC);
 
 SELECT voice._make_append_only('passenger_knowledge.document_audit');
 
 -- A version's current governance status is whatever its most recent audit
 -- row says; a version with no audit row yet has no status (not yet
--- submitted) and so can never match 'approved' in the view below.
+-- submitted) and so can never match 'approved' in the view below. Ordered
+-- by `sequence DESC` (see column comment above) as the sole authority for
+-- recency -- `occurred_at` must not be used to pick the latest row.
 CREATE OR REPLACE VIEW passenger_knowledge.document_version_status AS
 SELECT DISTINCT ON (document_id, version)
   document_id,
@@ -94,7 +109,7 @@ SELECT DISTINCT ON (document_id, version)
   reason AS last_reason,
   occurred_at AS status_changed_at
 FROM passenger_knowledge.document_audit
-ORDER BY document_id, version, occurred_at DESC, sequence DESC;
+ORDER BY document_id, version, sequence DESC;
 
 -- 3. chunk (append-only retrievable units of a document version) ----------
 CREATE TABLE IF NOT EXISTS passenger_knowledge.chunk (

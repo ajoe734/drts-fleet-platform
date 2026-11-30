@@ -182,7 +182,7 @@ export class PassengerKnowledgeRepository {
          WHERE da.document_id = dv.document_id
            AND da.version = dv.version
            AND da.action = 'approved'
-         ORDER BY da.occurred_at DESC, da.sequence DESC
+         ORDER BY da.sequence DESC
          LIMIT 1
        ) approval ON true
        WHERE dvs.approval_status = 'approved'
@@ -287,6 +287,21 @@ export class PassengerKnowledgeRepository {
     const db = this.requireDatabase();
 
     await db.withTransaction(async (client: PoolClient) => {
+      // Review F3 fix: lock this (document_id, version)'s row before
+      // reading its status, so two concurrent governance transitions on the
+      // same version (e.g. one actor approving while another retires) are
+      // serialized rather than both reading the same pre-transition status
+      // under READ COMMITTED and both believing their expected-status check
+      // passed. `document_version` is append-only (no UPDATE/DELETE), so
+      // this lock never conflicts with the append-only trigger -- it only
+      // blocks a concurrent `FOR UPDATE` on the same row until the holder's
+      // transaction (including this status check + audit insert) commits.
+      await client.query(
+        `SELECT 1 FROM passenger_knowledge.document_version
+         WHERE document_id = $1 AND version = $2 FOR UPDATE`,
+        [documentId, version],
+      );
+
       const statusResult = await client.query<{ approval_status: string }>(
         `SELECT approval_status
          FROM passenger_knowledge.document_version_status

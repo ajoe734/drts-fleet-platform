@@ -42,6 +42,42 @@ function toEvidence(hit: PassengerKnowledgeLexicalHit): PassengerKnowledgeEviden
 }
 
 /**
+ * Review F2 fix: once a set of conflicting (documentId, version) sources is
+ * known, every one of them must keep at least one evidence slot before the
+ * remaining budget is filled by score -- otherwise several equally-scoring
+ * chunks from one source can crowd a conflicting source's only chunk out of
+ * `PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT` entirely. `hits` is already sorted by
+ * score desc, so each source's first (best) hit is reserved in score order,
+ * then every remaining hit (duplicates of an already-reserved source) fills
+ * out the rest of the budget in the same score order.
+ */
+function buildConflictEvidence(
+  hits: readonly PassengerKnowledgeLexicalHit[],
+  conflictingDocumentIds: ReadonlySet<string>,
+): PassengerKnowledgeEvidence[] {
+  const relevant = hits.filter((hit) =>
+    conflictingDocumentIds.has(hit.candidate.document.documentId),
+  );
+
+  const seenSourceKeys = new Set<string>();
+  const reserved: PassengerKnowledgeLexicalHit[] = [];
+  const rest: PassengerKnowledgeLexicalHit[] = [];
+  for (const hit of relevant) {
+    const sourceKey = `${hit.candidate.document.documentId}:${hit.candidate.document.version}`;
+    if (seenSourceKeys.has(sourceKey)) {
+      rest.push(hit);
+    } else {
+      seenSourceKeys.add(sourceKey);
+      reserved.push(hit);
+    }
+  }
+
+  return [...reserved, ...rest]
+    .slice(0, PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT)
+    .map(toEvidence);
+}
+
+/**
  * Pure retrieval pipeline (SD §4 steps 2-7) over a candidate set that is
  * already fetched from the repository. Exported standalone so unit tests
  * exercise the exact function the service below calls, with no Postgres.
@@ -64,6 +100,22 @@ export function retrievePassengerKnowledge(
   const topHit = hits[0]!;
   const topDocumentId = topHit.candidate.document.documentId;
   const conflictingDocumentIds = new Set<string>();
+
+  // Review F1 fix: governance allows more than one version of the same
+  // document to be independently approved and simultaneously effective
+  // (approving v2 does not retire v1 -- see V0145's append-only audit
+  // model). If the top document's own matching chunks span more than one
+  // version, that is itself an opposing-current-versions conflict and must
+  // never be reported grounded, regardless of score margin.
+  const topDocumentVersions = new Set(
+    hits
+      .filter((hit) => hit.candidate.document.documentId === topDocumentId)
+      .map((hit) => hit.candidate.document.version),
+  );
+  if (topDocumentVersions.size > 1) {
+    conflictingDocumentIds.add(topDocumentId);
+  }
+
   for (const hit of hits) {
     const documentId = hit.candidate.document.documentId;
     if (
@@ -76,10 +128,7 @@ export function retrievePassengerKnowledge(
 
   if (conflictingDocumentIds.size > 0) {
     conflictingDocumentIds.add(topDocumentId);
-    const evidence = hits
-      .filter((hit) => conflictingDocumentIds.has(hit.candidate.document.documentId))
-      .slice(0, PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT)
-      .map(toEvidence);
+    const evidence = buildConflictEvidence(hits, conflictingDocumentIds);
     return {
       status: "conflict",
       conflictingDocumentIds: Array.from(conflictingDocumentIds),
