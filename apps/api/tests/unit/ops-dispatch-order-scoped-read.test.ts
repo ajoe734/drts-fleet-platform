@@ -115,12 +115,41 @@ describe("ordinary dispatch exact-order reads", () => {
     await expect(
       controller.listDrivers(undefined, selected.driverId),
     ).rejects.toThrow("registry storage unavailable");
+    const cold = { ...selected, driverId: "committed-after-startup" };
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes("phase1_driver_matching_suppressions"))
+        throw new Error("matching suppression storage unavailable");
+      return { rows: [{ record: cold }] };
+    });
+    await expect(
+      controller.listDrivers(undefined, cold.driverId),
+    ).rejects.toThrow("matching suppression storage unavailable");
+    query.mockImplementation(async (sql: string) => ({
+      rows: sql.includes("phase1_registry_drivers") ? [{ record: cold }] : [],
+    }));
+    expect(
+      service.listDrivers().some((driver) => driver.driverId === cold.driverId),
+    ).toBe(false);
+    expect(
+      (await controller.listDrivers(undefined, cold.driverId)).data.items,
+    ).toMatchObject([{ driverId: cold.driverId, name: cold.name }]);
+    expect(() =>
+      controller.listDrivers(undefined, [cold.driverId] as never),
+    ).toThrow("driverIds must be a comma-separated string");
     query.mockResolvedValue({ rows: [] });
     // Existing unfiltered synchronous callers and HTTP clients keep their contract.
     expect(Array.isArray(service.listDrivers())).toBe(true);
     expect((await controller.listDrivers()).data.items).toHaveLength(
       startup.length,
     );
+    vi.spyOn(repository, "isEnabled").mockReturnValue(false);
+    expect(
+      (await controller.listDrivers(undefined, startup[0]!.driverId)).data
+        .items,
+    ).toMatchObject([{ driverId: startup[0]!.driverId }]);
+    expect(
+      (await controller.listDrivers(undefined, "unknown-driver")).data.items,
+    ).toEqual([]);
   });
   it("passes an exact order predicate and parameters to both authority tables", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [] });

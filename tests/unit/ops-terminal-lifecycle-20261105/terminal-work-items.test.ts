@@ -167,10 +167,17 @@ function harness(rows: Snapshot[]) {
         (url.pathname === "/api/orders" ||
           url.pathname === "/api/dispatch/tasks") &&
         url.search === "?recentDays=30";
+      const scopedDriverRead =
+        url.pathname === "/api/regulatory-registry/drivers" &&
+        url.searchParams.has("driverIds") &&
+        url.searchParams
+          .get("driverIds")!
+          .split(",")
+          .every((id) => rows.some((row) => row.task?.driverId === id));
       if (
         url.origin !== ORIGIN ||
         method !== "GET" ||
-        (url.search && !workingList && !scopedOrderRead)
+        (url.search && !workingList && !scopedOrderRead && !scopedDriverRead)
       ) {
         const detail = `${method} ${url.href}`;
         unexpectedRequests.push(detail);

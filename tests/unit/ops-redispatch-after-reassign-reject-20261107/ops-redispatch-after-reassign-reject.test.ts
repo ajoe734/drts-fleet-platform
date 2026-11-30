@@ -9,6 +9,7 @@ import type {
   DispatchJobRecord,
   DispatchTraceLogRecord,
   DriverTaskRecord,
+  DriverRegistryRecord,
   OwnedOrderRecord,
 } from "@drts/contracts";
 import * as contracts from "../../../packages/contracts/src/index";
@@ -35,6 +36,7 @@ type Snapshot = {
   tasks: DriverTaskRecord[];
   candidates: DispatchCandidate[];
   trace: DispatchTraceLogRecord[];
+  drivers?: DriverRegistryRecord[];
 };
 
 // Real backend transitions create every order/task status and timestamp. The
@@ -89,6 +91,10 @@ async function fixture() {
 
 const documents: JSDOM[] = [];
 const unexpected: string[] = [];
+// Reuse the compiled real UI modules within this file; each render still gets
+// fresh HTTP snapshots. Recompiling the entire app three times per scenario
+// previously exhausted the default test deadline without exercising slow I/O.
+let uiLoad: ReturnType<typeof createUiModuleLoader> | undefined;
 type ElementProps = {
   children?: React.ReactNode;
   enabled?: boolean;
@@ -106,7 +112,11 @@ function findElements(
   ];
 }
 
-async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
+async function actualPage(
+  snapshot: Snapshot,
+  failDispatchRead = false,
+  failRegistryRead = false,
+) {
   vi.stubEnv("DRTS_ENV", "test");
   vi.stubEnv("DRTS_API_URL", ORIGIN);
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -117,7 +127,6 @@ async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
   const lists = new Map<string, unknown[]>([
     [`/api/dispatch/tasks?orderId=${snapshot.order.orderId}`, snapshot.jobs],
     [`/api/driver/tasks?orderId=${snapshot.order.orderId}`, snapshot.tasks],
-    ["/api/regulatory-registry/drivers", []],
     ...snapshot.jobs.map((job): [string, unknown[]] => [
       `/api/dispatch/tasks/${job.dispatchJobId}/candidates`,
       snapshot.candidates,
@@ -140,7 +149,11 @@ async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
         unexpected.push(`${method} ${url.href}`);
         throw new Error(`Unexpected unit transport: ${method} ${url.href}`);
       }
-      if (failDispatchRead && url.pathname === "/api/dispatch/tasks")
+      if (
+        (failDispatchRead && url.pathname === "/api/dispatch/tasks") ||
+        (failRegistryRead &&
+          url.pathname === "/api/regulatory-registry/drivers")
+      )
         return Response.json(
           {
             success: false,
@@ -153,6 +166,11 @@ async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
           },
           { status: 503 },
         );
+      if (
+        url.pathname === "/api/regulatory-registry/drivers" &&
+        url.searchParams.has("driverIds")
+      )
+        return apiWireResponse(toApiListData(snapshot.drivers ?? []));
       const items = lists.get(url.pathname + url.search);
       if (items) return apiWireResponse(toApiListData(items));
       if (
@@ -197,7 +215,7 @@ async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
     },
   };
   const appRoot = resolve("apps/ops-console-web");
-  const load = createUiModuleLoader(appRoot, modules);
+  const load = (uiLoad ??= createUiModuleLoader(appRoot, modules));
   modules["@/components/ops-assistant"] = load(
     resolve(appRoot, "components/ops-assistant/index.ts"),
   );
@@ -236,7 +254,12 @@ async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
   expect(requestPaths).toContain(
     `/api/orders/${snapshot.order.orderId}/dispatch-trace`,
   );
-  return { document: dom.window.document, refresh: refreshers[0]! };
+  expect(requestPaths).not.toContain("/api/regulatory-registry/drivers");
+  return {
+    document: dom.window.document,
+    refresh: refreshers[0]!,
+    requestPaths,
+  };
 }
 
 function completedStep(document: Document) {
@@ -613,7 +636,13 @@ it.each([false, true])(
     };
     const before = await read();
     expect(before.jobs).toHaveLength(0);
-    const beforePage = (await actualPage(before)).document;
+    const beforeRead = await actualPage(before);
+    const beforePage = beforeRead.document;
+    expect(
+      beforeRead.requestPaths.some((path) =>
+        path.includes("regulatory-registry/drivers"),
+      ),
+    ).toBe(false);
     expect(
       beforePage.querySelector('[data-drt-operation="ops-dispatch-create"]'),
     ).not.toBeNull();
@@ -645,7 +674,13 @@ it.each([false, true])(
     expect(after.jobs).toHaveLength(1);
     expect(after.order.orderId).toBe(before.order.orderId);
     expect(after.order.orderNo).toBe(before.order.orderNo);
-    const afterPage = (await actualPage(after)).document;
+    const afterRead = await actualPage(after);
+    const afterPage = afterRead.document;
+    expect(
+      afterRead.requestPaths.filter((path) =>
+        path.includes("regulatory-registry/drivers"),
+      ),
+    ).toEqual(["/api/regulatory-registry/drivers?driverIds=ordinary-driver"]);
     expect(
       afterPage.querySelector('[data-drt-operation="ops-dispatch-create"]'),
     ).toBeNull();
@@ -653,5 +688,57 @@ it.each([false, true])(
       afterPage.querySelector('[data-drt-operation="ops-dispatch-assign"]'),
     ).not.toBeNull();
     expect(afterPage.body.textContent).toContain(command.dispatchJobId);
+    const registryFailed = (await actualPage(after, false, true)).document;
+    expect(
+      registryFailed.querySelector(
+        '[data-drt-operation="ops-dispatch-create"]',
+      ),
+    ).toBeNull();
+    expect(
+      registryFailed.querySelector(
+        '[data-drt-operation="ops-dispatch-assign"]',
+      ),
+    ).toBeNull();
+    expect(registryFailed.body.textContent).toContain(command.dispatchJobId);
+    await service.assignDispatch({
+      dispatchJobId: command.dispatchJobId,
+      driverId: "ordinary-driver",
+      vehicleId: "ordinary-vehicle",
+    });
+    const assigned = await read();
+    expect(assigned.tasks).toHaveLength(1);
+    // The current assignee is still read and named when not in the candidate
+    // result. This is an HTTP fixture, not a registry eligibility assertion.
+    const named = await actualPage({
+      ...assigned,
+      candidates: [],
+      drivers: [
+        {
+          driverId: "ordinary-driver",
+          name: "Current persisted assignee",
+          supportedServiceBuckets: ["business_dispatch"],
+          workState: "reserved",
+          licensesValid: true,
+          lifecycleStatus: "active",
+          eligibilityBlockedReasons: ["work_state_reserved"],
+          dispatchEligible: false,
+          createdAt: at(0),
+          updatedAt: at(60),
+          activatedAt: at(0),
+          suspendedAt: null,
+          retiredAt: null,
+          profileUpdatedAt: null,
+          deviceBindings: [],
+        },
+      ],
+    });
+    expect(
+      named.requestPaths.filter((path) =>
+        path.includes("regulatory-registry/drivers"),
+      ),
+    ).toEqual(["/api/regulatory-registry/drivers?driverIds=ordinary-driver"]);
+    expect(named.document.body.textContent).toContain(
+      "Current persisted assignee",
+    );
   },
 );
