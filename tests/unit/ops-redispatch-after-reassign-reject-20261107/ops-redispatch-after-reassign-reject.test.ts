@@ -115,8 +115,8 @@ async function actualPage(snapshot: Snapshot) {
   const requestPaths: string[] = [];
   const authorityBeforePage = JSON.stringify(snapshot);
   const lists = new Map<string, unknown[]>([
-    ["/api/dispatch/tasks", snapshot.jobs],
-    ["/api/driver/tasks", snapshot.tasks],
+    [`/api/dispatch/tasks?orderId=${snapshot.order.orderId}`, snapshot.jobs],
+    [`/api/driver/tasks?orderId=${snapshot.order.orderId}`, snapshot.tasks],
     ["/api/regulatory-registry/drivers", []],
     [
       `/api/dispatch/tasks/${snapshot.jobs[0]!.dispatchJobId}/candidates`,
@@ -135,14 +135,17 @@ async function actualPage(snapshot: Snapshot) {
             : input.url,
       );
       const method = init?.method ?? "GET";
-      requestPaths.push(url.pathname);
-      if (url.origin !== ORIGIN || method !== "GET" || url.search) {
+      requestPaths.push(url.pathname + url.search);
+      if (url.origin !== ORIGIN || method !== "GET") {
         unexpected.push(`${method} ${url.href}`);
         throw new Error(`Unexpected unit transport: ${method} ${url.href}`);
       }
-      const items = lists.get(url.pathname);
+      const items = lists.get(url.pathname + url.search);
       if (items) return apiWireResponse(toApiListData(items));
-      if (url.pathname === `/api/orders/${snapshot.order.orderId}`)
+      if (
+        url.pathname === `/api/orders/${snapshot.order.orderId}` &&
+        !url.search
+      )
         return apiWireResponse(snapshot.order);
       unexpected.push(`${method} ${url.href}`);
       throw new Error(`Unexpected unit path: ${url.pathname}`);
@@ -208,8 +211,10 @@ async function actualPage(snapshot: Snapshot) {
   const orderPath = `/api/orders/${snapshot.order.orderId}`;
   expect(requestPaths.filter((path) => path === orderPath)).toHaveLength(1);
   expect(requestPaths).not.toContain("/api/orders");
-  for (const path of ["/api/dispatch/tasks", "/api/driver/tasks"])
-    expect(requestPaths).toContain(path);
+  for (const path of ["/api/dispatch/tasks", "/api/driver/tasks"]) {
+    expect(requestPaths).toContain(`${path}?orderId=${snapshot.order.orderId}`);
+    expect(requestPaths).not.toContain(path);
+  }
   expect(requestPaths).toContain(
     `/api/dispatch/tasks/${snapshot.jobs[0]!.dispatchJobId}/candidates`,
   );
