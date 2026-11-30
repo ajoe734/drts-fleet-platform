@@ -28,11 +28,11 @@ Staging has no load balancer or custom domain yet. Phase 2 moves it to the
 production topology (global HTTPS LB and per-surface serverless NEGs behind
 IAP); see the runbook §7.
 
-| Surface                                                                                                                         | Exposure                                                                                                                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api`                                                                                                                           | private (`--no-allow-unauthenticated`). Only the runtime identity is `roles/run.invoker`. The web BFFs mint ID tokens with audience `STAGING_IAP_CLIENT_ID`                            |
-| platform-admin, ops-console, bank-console                                                                                       | Cloud Run IAP (`--iap`). The IAP service agent is invoker. People in `STAGING_IAP_AUTHORIZED_EMAILS` get `roles/iap.httpsResourceAccessor`. Each service verifies its own IAP audience |
-| tenant-console, enterprise-dispatch, agency-portal, fleet-partner-portal, channel-partner-portal, passenger-app, referral-embed | public (`--allow-unauthenticated`); the apps authenticate users themselves                                                                                                             |
+| Surface                                                                                                 | Exposure                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api`                                                                                                   | private (`--no-allow-unauthenticated`). Only the runtime identity is `roles/run.invoker`. The web BFFs mint ID tokens with audience `STAGING_IAP_CLIENT_ID`                                                                                                                                               |
+| platform-admin, ops-console, bank-console, channel-partner-portal                                       | Cloud Run IAP (`--iap`). The IAP service agent is invoker. Exactly the people in the staging environment secret `STAGING_IAP_AUTHORIZED_EMAILS` hold `roles/iap.httpsResourceAccessor` (removals revoke). Each service verifies its own IAP audience; the api accepts the list of these console audiences |
+| tenant-console, enterprise-dispatch, agency-portal, fleet-partner-portal, passenger-app, referral-embed | public (`--allow-unauthenticated`). The first four sign users in themselves; passenger and referral entry are designed to be anonymous                                                                                                                                                                    |
 
 ## Identities
 
@@ -68,6 +68,10 @@ IAP); see the runbook §7.
 - **Google sign-in**: until a staging OAuth client exists, staging reuses the dev
   client. That client has no staging redirect URIs, so Google sign-in fails
   there. Password + TOTP sign-in works.
+
+Never store personal data (emails) in GitHub _variables_: `deploy-staging.yml`
+passes all variables to the rail as step environment, which the public Actions
+log prints. Email lists live in environment secrets.
 
 The older per-service YAML files in this directory (`api-service.yaml`, …) are
 historical references from the pre-rail staging workflow. The rail does not

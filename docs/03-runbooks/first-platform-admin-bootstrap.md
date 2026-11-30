@@ -11,18 +11,25 @@
 
 ## 安全設計
 
-- **只建第一位。** 只要已經有任何一位啟用中的平台管理員（superadmin 或 platform_admin），工具就拒絕執行。
-- **同一個 Email 可重跑。** 已建立過時回報 `already_active`，不會重複建立帳號，也不會重複寫稽核紀錄。
+- **只建第一位。** 只要已經有任何人持有 IAP 登入會承認的平台管理角色（superadmin、platform_admin、admin、security_admin），而且帳號、平台權限、角色都在有效期內，工具就拒絕執行。
+- **同一個 Email 可重跑。** 已經是管理員時回報 `already_active` 和他目前的角色，不會再寫入帳號資料。
+- **同時執行也安全。** 檢查與寫入在同一把資料庫 advisory lock 內完成，兩次執行不會同時通過檢查。
 - **與後台相同的資料格式。** 帳號資料由平台管理後台「新增人員」共用的同一組函式產生（`platform-admin-workforce-records.ts`），IAP 登入時走正常的「已建立人員」查找流程。
-- **不重新啟用被停權的帳號。** 同一個 Email 若屬於鎖定、停權、停用或刪除中的帳號，工具拒絕執行。
-- **每次執行都留稽核紀錄。** 寫入 `admin.audit_logs`，動作為 `bootstrap_first_platform_admin`，執行者為 `system:first-platform-admin-bootstrap`，內容包含原因、GitHub 執行連結與遮罩後的 Email。
+- **不重新啟用被停權的帳號。** 同一個 Email 的帳號或平台權限若是鎖定、停權、停用或刪除中，工具拒絕執行。
+- **每次成功執行都留稽核紀錄。**
+  - 寫入 `admin.audit_logs`，動作為 `bootstrap_first_platform_admin`，執行者為 `system:first-platform-admin-bootstrap`。
+  - 內容包含結果（`created`／`already_active`）、原因、GitHub 執行連結與遮罩後的 Email。
+  - 每個 GitHub 執行各一筆；同一次執行重試不會重複寫入。
+  - 被拒絕的執行不寫稽核紀錄，拒絕原因記在 GitHub 執行紀錄裡。
 - **Email 不經過 GitHub。** 本 repo 與 Actions 日誌是公開的，所以 Email 放在 Secret Manager，由工具在雲端讀取。workflow 的輸入與輸出都只有遮罩後的 Email（例如 `a…@example.com`）。
 - **需要核准。** workflow 在目標的 GitHub environment（`staging` 或 `production`）下執行，沿用該環境的必要審核者與分支限制。
 
 ## 前置條件
 
-1. 目標環境已經用正式 rail 部署過，且 API 映像包含本工具（`deploy-staging` 或 `deploy-prod` 部署了含 STAGING-ADMIN-BOOTSTRAP-20261130 的 `prod/v*`）。
-2. 第一位管理員的 Google 帳號，已在目標環境的 IAP 存取名單中（stg：`STAGING_IAP_AUTHORIZED_EMAILS`）。
+1. 目標環境已經用正式 rail 部署過（stg 是 STAGING-RELEASE-RAIL-20261130 之後的 `deploy-staging`），且部署的 `prod/v*` 包含本工具（STAGING-ADMIN-BOOTSTRAP-20261130）。
+   - API 必須由單一版本承接 100% 流量。
+   - 映像必須以 digest 固定，資料庫密鑰必須鎖定版本。
+2. 第一位管理員的 Google 帳號，已在目標環境的 IAP 存取名單中（stg：staging 環境密鑰 `STAGING_IAP_AUTHORIZED_EMAILS`）。
 3. 部署身分可讀取 Cloud Logging（`roles/logging.viewer`），workflow 才能顯示結果；沒有這個權限時，工具仍會執行，只是結果要到 Console 查看。
 
 ## 步驟
@@ -48,10 +55,11 @@ gh workflow run bootstrap-first-platform-admin.yml --ref dev \
 
 ajoe734 在執行頁面按 **Review deployments** 核准後，workflow 依序：
 
-1. 讀取目標環境目前部署的 API 映像，必須是 digest。
-2. 確認 `<prefix>-db-url` 與 `<prefix>-bootstrap-admin-email` 存在。
-3. 用該映像建立或更新 Cloud Run job `drts-bootstrap-first-platform-admin`，並以執行身分執行一次。
-4. 顯示工具輸出的一行 JSON，內容是遮罩後的 Email、principal／membership／role binding ID 與稽核 ID。
+1. 找出目前承接流量的 API 版本，讀取它的映像 digest，以及它掛載的資料庫密鑰版本。
+2. 確認 `<prefix>-bootstrap-admin-email` 存在。
+3. 用同一個映像與密鑰版本建立 Cloud Run job `drts-bootstrap-first-platform-admin`，以執行身分執行一次。
+4. 顯示這一次執行輸出的一行 JSON，內容是遮罩後的 Email、principal／membership／role binding ID、角色與稽核 ID。
+5. 刪除這個一次性 job 的定義。
 
 ### 3. 登入確認
 
@@ -70,4 +78,4 @@ ajoe734 在執行頁面按 **Review deployments** 核准後，workflow 依序：
 ## 事後
 
 - 確認登入成功後，可以刪除 `<prefix>-bootstrap-admin-email` 這個密鑰。
-- job 定義可以保留，它不含 Email，也不會自動執行。
+- job 定義在 workflow 結束時已刪除，不會留下可以手動執行、但不經核准的工作。

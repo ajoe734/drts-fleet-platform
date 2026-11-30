@@ -60,6 +60,8 @@ class FakeStores {
     findPrincipalById: async (id: string) => this.principals.get(id) ?? null,
     findPrincipalsByEmail: async (email: string) =>
       [...this.principals.values()].filter((p) => p.email === email),
+    findMembershipsByPrincipalId: async (id: string) =>
+      [...this.memberships.values()].filter((m) => m.principalId === id),
     findRoleBindingsByMembershipId: async (id: string) =>
       [...this.bindings.values()].filter((b) => b.membershipId === id),
     upsertWorkforceIdentity: async (
@@ -178,7 +180,7 @@ describe("first platform admin bootstrap", () => {
     expect(stores.audits).toHaveLength(1);
     const audit = stores.audits[0]!;
     expect(audit).toMatchObject({
-      auditId: bootstrapAuditId(principal.principalId),
+      auditId: bootstrapAuditId(principal.principalId, "123456789"),
       actorType: "system",
       actorId: "system:first-platform-admin-bootstrap",
       actionName: "bootstrap_first_platform_admin",
@@ -194,31 +196,92 @@ describe("first platform admin bootstrap", () => {
     expect(JSON.stringify(result)).not.toContain(EMAIL);
   });
 
-  it("is idempotent for the same email: no second write, same audit row", async () => {
+  it("is idempotent for the same email: a retry of the same run writes nothing new", async () => {
     const stores = new FakeStores();
     const first = await bootstrapFirstPlatformAdmin(input(), stores, clock);
-    const second = await bootstrapFirstPlatformAdmin(
+    const retry = await bootstrapFirstPlatformAdmin(
       input({ reason: "Retry after an interrupted run" }),
       stores,
       clock,
     );
-    expect(second.outcome).toBe("already_active");
-    expect(second.principalId).toBe(first.principalId);
-    expect(second.auditId).toBe(first.auditId);
+    expect(retry.outcome).toBe("already_active");
+    expect(retry.principalId).toBe(first.principalId);
+    expect(retry.auditId).toBe(first.auditId);
     expect(stores.upserts).toBe(1);
     expect(stores.audits).toHaveLength(1);
   });
 
-  it("refuses when another active platform administrator exists", async () => {
+  it("records a later run for the same email as its own audit row, without writing the identity again", async () => {
     const stores = new FakeStores();
-    stores.seedAdmin("someone.else@ops.drts.invalid", {
+    const first = await bootstrapFirstPlatformAdmin(input(), stores, clock);
+    const later = await bootstrapFirstPlatformAdmin(
+      input({ evidenceRef: `${RUN}0/attempts/2` }),
+      stores,
+      clock,
+    );
+    expect(later.outcome).toBe("already_active");
+    expect(later.auditId).not.toBe(first.auditId);
+    expect(stores.upserts).toBe(1);
+    expect(stores.audits.map((a) => a.requestId)).toEqual([
+      "github-run-123456789",
+      "github-run-1234567890-2",
+    ]);
+    expect(stores.audits[1]!.newValuesSummary).toMatchObject({
+      outcome: "already_active",
+    });
+  });
+
+  it("reports the role the existing administrator actually holds", async () => {
+    const stores = new FakeStores();
+    stores.seedAdmin(EMAIL, { roleCode: "platform_admin" });
+    const result = await bootstrapFirstPlatformAdmin(input(), stores, clock);
+    expect(result).toMatchObject({
+      outcome: "already_active",
       roleCode: "platform_admin",
     });
-    await expect(
-      bootstrapFirstPlatformAdmin(input(), stores, clock),
-    ).rejects.toMatchObject({ code: "FIRST_ADMIN_ALREADY_EXISTS" });
     expect(stores.upserts).toBe(0);
-    expect(stores.audits).toHaveLength(0);
+  });
+
+  it.each(["superadmin", "platform_admin", "admin", "security_admin"])(
+    "refuses when another active platform administrator holds %s",
+    async (roleCode) => {
+      const stores = new FakeStores();
+      stores.seedAdmin("someone.else@ops.drts.invalid", { roleCode });
+      await expect(
+        bootstrapFirstPlatformAdmin(input(), stores, clock),
+      ).rejects.toMatchObject({ code: "FIRST_ADMIN_ALREADY_EXISTS" });
+      expect(stores.upserts).toBe(0);
+      expect(stores.audits).toHaveLength(0);
+    },
+  );
+
+  it("runs the check and the write inside the store's exclusive lock", async () => {
+    const stores = new FakeStores();
+    const events: string[] = [];
+    const original = stores.identity.listMembershipsByScope;
+    stores.identity.listMembershipsByScope = async (...args) => {
+      events.push("check");
+      return original(...args);
+    };
+    const result = await bootstrapFirstPlatformAdmin(
+      input(),
+      {
+        identity: stores.identity,
+        audit: stores.audit,
+        withExclusiveLock: async (work) => {
+          events.push("lock");
+          try {
+            return await work();
+          } finally {
+            events.push("unlock");
+          }
+        },
+      },
+      clock,
+    );
+    expect(result.outcome).toBe("created");
+    expect(events).toEqual(["lock", "check", "unlock"]);
+    expect(stores.upserts).toBe(1);
   });
 
   it("ignores accounts that cannot log in: seeded migration_pending, suspended, expired, non-admin role and non-control-plane scope", async () => {
@@ -244,6 +307,16 @@ describe("first platform admin bootstrap", () => {
       bootstrapFirstPlatformAdmin(input(), stores, clock),
     ).rejects.toMatchObject({ code: "PRINCIPAL_NOT_ELIGIBLE" });
     expect(stores.upserts).toBe(0);
+  });
+
+  it("does not reactivate a suspended platform membership of an otherwise active principal", async () => {
+    const stores = new FakeStores();
+    stores.seedAdmin(EMAIL, { membershipStatus: "suspended" });
+    await expect(
+      bootstrapFirstPlatformAdmin(input(), stores, clock),
+    ).rejects.toMatchObject({ code: "PRINCIPAL_NOT_ELIGIBLE" });
+    expect(stores.upserts).toBe(0);
+    expect(stores.audits).toHaveLength(0);
   });
 
   it("fails without an audit row if the store does not persist an active identity", async () => {
@@ -311,9 +384,10 @@ describe("first platform admin bootstrap input", () => {
     expect(maskEmail(EMAIL)).toBe("f…@ops.drts.invalid");
   });
 
-  it("derives a stable RFC 4122-shaped audit id", () => {
-    const id = bootstrapAuditId("principal_platform_user_abc");
-    expect(id).toBe(bootstrapAuditId("principal_platform_user_abc"));
+  it("derives a stable RFC 4122-shaped audit id per principal and run", () => {
+    const id = bootstrapAuditId("principal_platform_user_abc", "42");
+    expect(id).toBe(bootstrapAuditId("principal_platform_user_abc", "42"));
+    expect(id).not.toBe(bootstrapAuditId("principal_platform_user_abc", "43"));
     expect(id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );

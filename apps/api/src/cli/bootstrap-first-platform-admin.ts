@@ -20,6 +20,8 @@ import {
  * Output is one JSON line with a masked email. Exit codes: 0 ok, 2 refused or
  * invalid, 1 unexpected failure.
  */
+const BOOTSTRAP_LOCK_KEY = "drts:first-platform-admin-bootstrap";
+
 async function main(): Promise<number> {
   const input = readFirstPlatformAdminBootstrapInput(process.env);
   if (!process.env.DATABASE_URL) {
@@ -33,6 +35,26 @@ async function main(): Promise<number> {
     const result = await bootstrapFirstPlatformAdmin(input, {
       identity: new IdentityRepository(database),
       audit: new AuditLogRepository(database),
+      // Session-level advisory lock on a dedicated connection: a second
+      // bootstrap (another job execution, or a manual one) waits here until
+      // this run's check-and-write has finished.
+      withExclusiveLock: async (work) => {
+        const client = await database.connect();
+        try {
+          await client.query("SELECT pg_advisory_lock(hashtext($1))", [
+            BOOTSTRAP_LOCK_KEY,
+          ]);
+          try {
+            return await work();
+          } finally {
+            await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
+              BOOTSTRAP_LOCK_KEY,
+            ]);
+          }
+        } finally {
+          client.release();
+        }
+      },
     });
     process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
     return 0;

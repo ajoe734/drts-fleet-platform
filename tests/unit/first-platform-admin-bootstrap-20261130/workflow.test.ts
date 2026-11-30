@@ -79,16 +79,32 @@ describe("bootstrap-first-platform-admin workflow", () => {
     expect(cfg).toContain('"$REASON" == *"~"*');
   });
 
-  it("runs the CLI from the deployed API image pinned by digest, with the runtime identity", () => {
-    expect(
-      step("Resolve the deployed API image and required secrets").run,
-    ).toContain("@sha256:[a-f0-9]{64}$");
+  it("runs the CLI from the serving API revision's digest and database secret version, with the runtime identity", () => {
+    const resolve = step(
+      "Resolve the serving API revision, its image and database secret",
+    ).run!;
+    expect(resolve).toContain('t.get("percent",0)==100');
+    expect(resolve).toContain("@sha256:[a-f0-9]{64}$");
+    expect(resolve).toContain("-db-url:[1-9][0-9]*$");
     const run = step("Run the bootstrap job").run!;
     expect(run).toContain('--image "$IMAGE"');
     expect(run).toContain("--args dist/cli/bootstrap-first-platform-admin.js");
     expect(run).toContain('--service-account "$RUNTIME_SA"');
+    expect(run).toContain("DATABASE_URL=${DB_SECRET}");
     expect(run).toContain("BOOTSTRAP_EVIDENCE_REF=${RUN_URL}");
     expect(run).toContain("--max-retries 0");
+    expect(run).toContain("--async");
+  });
+
+  it("reads this execution's own JSON result and removes the job definition afterwards", () => {
+    const show = step("Show the job result (masked email only)");
+    expect(show.run).toContain(
+      'run.googleapis.com/execution_name\\"=\\"${EXECUTION}',
+    );
+    expect(show.run).toContain('["jsonPayload"]');
+    const remove = step("Remove the one-off job definition");
+    expect(remove.if).toContain("always()");
+    expect(remove.run).toContain('gcloud run jobs delete "$JOB_NAME"');
   });
 
   it("refuses to print job output that still contains an address", () => {

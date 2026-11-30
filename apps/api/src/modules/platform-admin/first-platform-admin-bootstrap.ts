@@ -17,29 +17,43 @@ import {
 /**
  * First platform administrator bootstrap for a fresh strict environment
  * (staging / production). Strict environments reject demo identities and
- * bootstrap headers, so the first workforce account cannot be created through
- * Platform Admin user management, which itself needs an administrator.
+ * bootstrap headers, and Platform Admin user management itself needs an
+ * administrator, so the first workforce account cannot be created there.
  *
  * Guarantees:
- * - First-admin only. If any active platform administrator exists, it
- *   refuses; later accounts go through Platform Admin user management.
- * - Idempotent for the same email. A re-run reports `already_active` and
- *   writes the same deterministic audit row only if it is missing, so an
- *   interrupted run can be completed without a second identity or audit row.
+ * - First-admin only. If any principal holds an active platform
+ *   administrator role that IAP login honours (superadmin, platform_admin,
+ *   admin, security_admin), it refuses. Later accounts go through Platform
+ *   Admin user management.
+ * - The check and the write run under one exclusive lock when the store
+ *   provides one (the CLI uses a PostgreSQL advisory lock), so two concurrent
+ *   runs cannot both pass the check.
+ * - Never reactivates a locked, suspended, disabled or deleted principal or
+ *   platform membership for the email.
+ * - Idempotent for the same email: if that email already is the active
+ *   administrator, nothing is written except this run's audit row.
+ * - Every successful run writes one audit row keyed by principal and GitHub
+ *   run, so a retry of the same run does not duplicate it and a later run is
+ *   recorded separately. Refusals write no row; the GitHub run log records
+ *   the refusal code. The email itself is never written to the audit row or
+ *   to output; only a masked form is.
  * - Records come from the same builders Platform Admin user management uses,
  *   so IAP login finds them through the normal provisioned-principal lookup.
- * - Every run is audited with the reason and the GitHub run that executed it.
- *   The email itself is never written to the audit row or to output; only a
- *   masked form is.
  */
 
 export const FIRST_ADMIN_ROLE_CODE = "superadmin" as const;
-const ADMIN_ROLE_CODES = new Set(["superadmin", "platform_admin"]);
+/** Platform-realm roles that IAP login accepts with administrative scopes. */
+export const PLATFORM_ADMINISTRATOR_ROLE_CODES: ReadonlySet<string> = new Set([
+  "superadmin",
+  "platform_admin",
+  "admin",
+  "security_admin",
+]);
 const BOOTSTRAP_ACTOR_ID = "system:first-platform-admin-bootstrap";
 const EVIDENCE_REF =
-  /^https:\/\/github\.com\/ajoe734\/drts-fleet-platform\/actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+)?$/;
+  /^https:\/\/github\.com\/ajoe734\/drts-fleet-platform\/actions\/runs\/([0-9]+)(?:\/attempts\/([0-9]+))?$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const INELIGIBLE_STATUSES = new Set([
+const INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
   "locked",
   "suspended",
   "disabled",
@@ -60,6 +74,9 @@ export interface FirstPlatformAdminIdentityStore {
   findPrincipalsByEmail(
     email: string,
   ): Promise<CanonicalIdentityPrincipalRecord[]>;
+  findMembershipsByPrincipalId(
+    principalId: string,
+  ): Promise<CanonicalIdentityMembershipRecord[]>;
   findRoleBindingsByMembershipId(
     membershipId: string,
   ): Promise<CanonicalIdentityRoleBindingRecord[]>;
@@ -78,6 +95,13 @@ export interface FirstPlatformAdminAuditStore {
   append(record: AuditLogRecord): Promise<void>;
 }
 
+export interface FirstPlatformAdminBootstrapStores {
+  identity: FirstPlatformAdminIdentityStore;
+  audit: FirstPlatformAdminAuditStore;
+  /** Runs `work` while holding an exclusive bootstrap lock. */
+  withExclusiveLock?: <T>(work: () => Promise<T>) => Promise<T>;
+}
+
 export interface FirstPlatformAdminBootstrapInput {
   email: string;
   displayName: string;
@@ -93,7 +117,7 @@ export interface FirstPlatformAdminBootstrapResult {
   principalId: string;
   membershipId: string;
   roleBindingId: string;
-  roleCode: typeof FIRST_ADMIN_ROLE_CODE;
+  roleCode: string;
   auditId: string;
 }
 
@@ -154,10 +178,21 @@ export function readFirstPlatformAdminBootstrapInput(
   return { email, displayName, reason, evidenceRef, environment };
 }
 
-/** Deterministic RFC 4122-shaped id so a re-run writes the same audit row. */
-export function bootstrapAuditId(principalId: string): string {
+function runKey(evidenceRef: string): string {
+  const match = EVIDENCE_REF.exec(evidenceRef);
+  if (!match) {
+    invalid("BOOTSTRAP_EVIDENCE_REF must be a GitHub Actions run URL");
+  }
+  return match[2] ? `${match[1]}-${match[2]}` : match[1]!;
+}
+
+/**
+ * Deterministic RFC 4122-shaped id per (principal, GitHub run): a retry of
+ * the same run writes the same row, a later run writes its own.
+ */
+export function bootstrapAuditId(principalId: string, runId: string): string {
   const hex = createHash("sha256")
-    .update(`first-platform-admin-bootstrap:${principalId}`)
+    .update(`first-platform-admin-bootstrap:${principalId}:${runId}`)
     .digest("hex");
   const variant = ((parseInt(hex.slice(16, 17), 16) & 0x3) | 0x8).toString(16);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
@@ -176,11 +211,11 @@ function isBindingActive(
   );
 }
 
-async function findActivePlatformAdmins(
+async function findActivePlatformAdministrators(
   store: FirstPlatformAdminIdentityStore,
   now: Date,
 ) {
-  const admins: Array<{
+  const administrators: Array<{
     principal: CanonicalIdentityPrincipalRecord;
     membership: CanonicalIdentityMembershipRecord;
     roleBinding: CanonicalIdentityRoleBindingRecord;
@@ -202,23 +237,60 @@ async function findActivePlatformAdmins(
     );
     const roleBinding = bindings.find(
       (binding) =>
-        ADMIN_ROLE_CODES.has(binding.roleCode) && isBindingActive(binding, now),
+        PLATFORM_ADMINISTRATOR_ROLE_CODES.has(binding.roleCode) &&
+        isBindingActive(binding, now),
     );
     if (roleBinding) {
-      admins.push({ principal, membership, roleBinding });
+      administrators.push({ principal, membership, roleBinding });
     }
   }
-  return admins;
+  return administrators;
+}
+
+async function assertEmailEligible(
+  store: FirstPlatformAdminIdentityStore,
+  email: string,
+) {
+  for (const principal of await store.findPrincipalsByEmail(email)) {
+    if (INELIGIBLE_STATUSES.has(principal.status)) {
+      throw new FirstPlatformAdminBootstrapError(
+        "PRINCIPAL_NOT_ELIGIBLE",
+        "This email belongs to a locked, suspended, disabled or deleted principal; bootstrap does not reactivate it.",
+      );
+    }
+    const memberships = await store.findMembershipsByPrincipalId(
+      principal.principalId,
+    );
+    if (
+      memberships.some(
+        (membership) =>
+          membership.scopeRef === CONTROL_PLANE_SCOPE_REF &&
+          membership.realm === "platform" &&
+          INELIGIBLE_STATUSES.has(membership.status),
+      )
+    ) {
+      throw new FirstPlatformAdminBootstrapError(
+        "PRINCIPAL_NOT_ELIGIBLE",
+        "This email's platform membership is locked, suspended, disabled or deleted; bootstrap does not reactivate it.",
+      );
+    }
+  }
 }
 
 function auditRecord(
   input: FirstPlatformAdminBootstrapInput,
-  ids: { principalId: string; membershipId: string; roleBindingId: string },
+  outcome: FirstPlatformAdminBootstrapResult["outcome"],
+  ids: {
+    principalId: string;
+    membershipId: string;
+    roleBindingId: string;
+    roleCode: string;
+  },
   createdAt: string,
 ): AuditLogRecord {
-  const runId = /\/runs\/([0-9]+)/.exec(input.evidenceRef)![1]!;
+  const run = runKey(input.evidenceRef);
   return {
-    auditId: bootstrapAuditId(ids.principalId),
+    auditId: bootstrapAuditId(ids.principalId, run),
     actorId: BOOTSTRAP_ACTOR_ID,
     actorType: "system",
     tenantId: null,
@@ -228,62 +300,57 @@ function auditRecord(
     resourceId: ids.principalId,
     newValuesSummary: {
       ...ids,
+      outcome,
       realm: "platform",
-      roleCode: FIRST_ADMIN_ROLE_CODE,
       maskedEmail: maskEmail(input.email),
       environment: input.environment,
       reason: input.reason,
       evidenceRef: input.evidenceRef,
     },
-    requestId: `github-run-${runId}`,
+    requestId: `github-run-${run}`,
     createdAt,
   };
 }
 
-export async function bootstrapFirstPlatformAdmin(
+async function bootstrapUnderLock(
   input: FirstPlatformAdminBootstrapInput,
-  stores: {
-    identity: FirstPlatformAdminIdentityStore;
-    audit: FirstPlatformAdminAuditStore;
-  },
-  clock: () => Date = () => new Date(),
+  stores: FirstPlatformAdminBootstrapStores,
+  now: Date,
 ): Promise<FirstPlatformAdminBootstrapResult> {
-  const now = clock();
   const nowIso = now.toISOString();
-  const admins = await findActivePlatformAdmins(stores.identity, now);
+  const administrators = await findActivePlatformAdministrators(
+    stores.identity,
+    now,
+  );
 
-  const same = admins.find((admin) => admin.principal.email === input.email);
+  const same = administrators.find(
+    (administrator) => administrator.principal.email === input.email,
+  );
   if (same) {
     const ids = {
       principalId: same.principal.principalId,
       membershipId: same.membership.membershipId,
       roleBindingId: same.roleBinding.roleBindingId,
+      roleCode: same.roleBinding.roleCode,
     };
-    const audit = auditRecord(input, ids, nowIso);
+    const audit = auditRecord(input, "already_active", ids, nowIso);
     await stores.audit.append(audit);
     return {
       outcome: "already_active",
       environment: input.environment,
       maskedEmail: maskEmail(input.email),
       ...ids,
-      roleCode: FIRST_ADMIN_ROLE_CODE,
       auditId: audit.auditId,
     };
   }
-  if (admins.length > 0) {
+  if (administrators.length > 0) {
     throw new FirstPlatformAdminBootstrapError(
       "FIRST_ADMIN_ALREADY_EXISTS",
       "An active platform administrator already exists; add further accounts through Platform Admin user management.",
     );
   }
 
-  const existing = await stores.identity.findPrincipalsByEmail(input.email);
-  if (existing.some((principal) => INELIGIBLE_STATUSES.has(principal.status))) {
-    throw new FirstPlatformAdminBootstrapError(
-      "PRINCIPAL_NOT_ELIGIBLE",
-      "This email belongs to a locked, suspended, disabled or deleted principal; it is not reactivated by bootstrap.",
-    );
-  }
+  await assertEmailEligible(stores.identity, input.email);
 
   const principal = buildPlatformAdminPrincipalRecord({
     email: input.email,
@@ -332,15 +399,24 @@ export async function bootstrapFirstPlatformAdmin(
     principalId: persisted.principal.principalId,
     membershipId: persisted.membership.membershipId,
     roleBindingId: persistedBinding.roleBindingId,
+    roleCode: persistedBinding.roleCode,
   };
-  const audit = auditRecord(input, ids, nowIso);
+  const audit = auditRecord(input, "created", ids, nowIso);
   await stores.audit.append(audit);
   return {
     outcome: "created",
     environment: input.environment,
     maskedEmail: maskEmail(input.email),
     ...ids,
-    roleCode: FIRST_ADMIN_ROLE_CODE,
     auditId: audit.auditId,
   };
+}
+
+export async function bootstrapFirstPlatformAdmin(
+  input: FirstPlatformAdminBootstrapInput,
+  stores: FirstPlatformAdminBootstrapStores,
+  clock: () => Date = () => new Date(),
+): Promise<FirstPlatformAdminBootstrapResult> {
+  const work = () => bootstrapUnderLock(input, stores, clock());
+  return stores.withExclusiveLock ? stores.withExclusiveLock(work) : work();
 }

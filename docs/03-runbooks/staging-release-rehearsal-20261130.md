@@ -103,7 +103,10 @@ gh workflow run deploy-staging.yml --ref dev -f tag=prod/v2026.11.27.0
 
 進入方式：
 
-- **平台管理、營運後台、銀行後台**：Cloud Run IAP，只有 `STAGING_IAP_AUTHORIZED_EMAILS` 列出的公司帳號能進入；進入後還需要系統內的平台／營運權限。
+- **平台管理、營運後台、銀行後台、渠道夥伴入口**：Cloud Run IAP。
+  - 只有 staging 環境密鑰 `STAGING_IAP_AUTHORIZED_EMAILS` 列出的公司帳號能進入。名單移除的人，下次部署時會被撤銷存取。
+  - 進入後還需要系統內對應的權限。
+  - 渠道夥伴入口本身沒有使用者登入，所以必須放在 IAP 後面。
 - **租戶後台、企業派車、機關入口、車行入口**：帳號密碼加驗證器 App。
   - Google 登入要等 §7 的 stg 登入用戶端建好。目前 stg 暫用 dev 的 Google 用戶端，回呼網址尚未登記 stg，所以 Google 登入會失敗。
 - **乘客 App、推薦入口**：公開。乘客登入需要簡訊、Email 或社群登入，第一階段都未開放，所以乘客登入暫不可用。
@@ -118,6 +121,8 @@ gh workflow run deploy-staging.yml --ref dev -f tag=prod/v2026.11.27.0
 - **地圖**：mock。
 
 資料規則：stg 只放測試資料，不匯入真實乘客、司機或客戶個資；不得把正式環境資料複製到 stg。
+
+設定規則：任何個人資料（例如 Email）都不能放在 GitHub「變數」，只能放在環境密鑰。部署流程會把所有變數傳給 rail，而公開的 Actions 日誌會印出這些變數。
 
 ## 5. stg 驗收與簽核
 
