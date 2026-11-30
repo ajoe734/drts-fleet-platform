@@ -2,12 +2,12 @@ import { VOICE_SPOKEN_REPLY_RULES } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
   OPENAI_REALTIME_DOCS_REF,
-  OPENAI_REALTIME_MODEL_ID,
-  OPENAI_REALTIME_PROTOCOL_VERSION,
+  OPENAI_REALTIME_GA_MODEL_ID,
+  toOpenAiRealtimeGaAudioFormat,
   type NativeVoiceProfile,
-  type RealtimeClientEvent,
-  type RealtimeServerEvent,
-  type RealtimeSessionConfig,
+  type OpenAiRealtimeGaClientEvent,
+  type OpenAiRealtimeGaServerEvent,
+  type OpenAiRealtimeGaSessionConfig,
 } from "./types";
 import { DRTS_REALTIME_TOOLS, parseRealtimeFunctionCall, RealtimeSharedGateBridge } from "./shared-gate-bridge";
 import type {
@@ -22,11 +22,17 @@ import type { VoiceConfirmationController } from "../../dialogue/confirmation/co
 
 /**
  * OpenAI Realtime wire-protocol implementation of the provider-neutral
- * `NativeAudioDuplexSession` contract (UV-NATIVE-001, SD §14). Protocol
- * shapes and documentation citations live in `./types.ts`
- * (`OPENAI_REALTIME_DOCS_REF`/`-SIP_REF`/`-COSTS_REF`); tool-catalog mapping
- * and barge-in fencing are reused unchanged from `./shared-gate-bridge.ts`
- * (UV-EXEC-026) rather than duplicated here.
+ * `NativeAudioDuplexSession` contract (UV-NATIVE-001, SD §14), over the
+ * current (GA) Realtime protocol (`OpenAiRealtimeGaClientEvent`/
+ * `OpenAiRealtimeGaServerEvent`, `./types.ts`) -- see that module's doc
+ * comment for exactly which event names/fields changed from the retired
+ * beta protocol (per `OPENAI_REALTIME_DEPRECATIONS_REF`, confirmed in this
+ * task's review at `.local/uv-native-001-verify/review-ccca10ed/review.md`
+ * R1, 2026-11-30) still used by `native-voice-adapter.ts`'s unrelated
+ * UV-EXEC-026 fixture adapter. Tool-catalog mapping and barge-in fencing are
+ * reused unchanged from `./shared-gate-bridge.ts` (UV-EXEC-026) rather than
+ * duplicated here; those event shapes (function call, response.done, error,
+ * transcription, cancel, truncate) did not change between protocols.
  *
  * Only a `NativeVoiceTransportFactory` is accepted -- never a concrete
  * transport constructed in this module. Every test in
@@ -65,8 +71,8 @@ export interface OpenAiRealtimeDuplexSessionOptions {
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
   candidateId: "openai_realtime",
   provider: "openai",
-  modelId: OPENAI_REALTIME_MODEL_ID,
-  protocolVersion: OPENAI_REALTIME_PROTOCOL_VERSION,
+  modelId: OPENAI_REALTIME_GA_MODEL_ID,
+  protocolVersion: "ga",
   inputAudioFormat: "g711_ulaw",
   outputAudioFormat: "g711_ulaw",
   sampleRateHz: 8000,
@@ -104,21 +110,33 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   private readonly seenEventIds: string[] = [];
   private readonly seenEventIdSet = new Set<string>();
 
+  /** The established (open, promoted) transport -- `undefined` until a
+   * `NativeVoiceTransportFactory`-created transport has actually fired
+   * "open" and been adopted. Every message/response-lifecycle handler below
+   * fences on `this.transport === <the transport that delivered the event>`
+   * so a superseded, closed or never-promoted transport cannot drive
+   * session state (review-ccca10ed/review.md R3/R4/R5c). */
   private transport: NativeVoiceTransportLike | undefined;
+  /** The transport for an in-flight `connect()`/`reconnect()` attempt that
+   * has not yet fired "open" (or been abandoned). Tracked separately from
+   * `transport` so `terminate()`/`reconnect()` can close it even though it
+   * was never promoted, instead of leaking it (R3a/R3d). */
+  private pendingTransport: NativeVoiceTransportLike | undefined;
+  /** The in-flight open attempt's promise, shared by concurrent `connect()`
+   * callers instead of each starting its own transport (R3c). */
+  private pendingOpen: Promise<void> | undefined;
   private connectGeneration = 0;
   private clientEventSeq = 0;
   private audioSequence = 0;
-  private sessionConfig: RealtimeSessionConfig;
+  private sessionConfig: OpenAiRealtimeGaSessionConfig;
   private sessionId: string | undefined;
   private sessionReady = false;
   private activeResponseId: string | null = null;
-  /** Every response id this session has ever adopted as active, whether
-   * still in flight or already concluded. Distinguishes "no `response_id`
-   * has ever been seen yet" (the first sighting of a brand-new id is
-   * adopted rather than treated as stale -- see `checkActiveResponse`) from
-   * "the previously active response already concluded" (a later event
-   * naming that same, now-closed id is correctly stale even though
-   * `activeResponseId` is back to `null`). */
+  /** Every response id this session has adopted as active via an actually
+   * received `response.created` -- never via inference from some other
+   * response-scoped event (see `checkActiveResponse`, R5b). Used to fence a
+   * replayed/duplicated `response.created` for an id that has already
+   * concluded from reactivating it over the real current response (R5a). */
   private readonly knownResponseIds = new Set<string>();
   private terminated = false;
 
@@ -131,38 +149,53 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   ) {
     this.bridge = new RealtimeSharedGateBridge(options.fence, options.confirmationController);
     this.sessionConfig = {
-      modalities: ["text", "audio"],
-      voice: profile.voice,
-      input_audio_format: profile.inputAudioFormat,
-      output_audio_format: profile.outputAudioFormat,
-      turn_detection: profile.turnDetection,
-      tools: DRTS_REALTIME_TOOLS,
+      output_modalities: ["text", "audio"],
       instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
+      tools: DRTS_REALTIME_TOOLS,
+      audio: {
+        input: {
+          format: toOpenAiRealtimeGaAudioFormat(profile.inputAudioFormat),
+          turn_detection: profile.turnDetection,
+        },
+        output: {
+          format: toOpenAiRealtimeGaAudioFormat(profile.outputAudioFormat),
+          voice: profile.voice,
+        },
+      },
     };
   }
 
   get supportsInputTranscript(): boolean {
-    return this.sessionConfig.input_audio_transcription != null;
+    return this.sessionConfig.audio?.input?.transcription != null;
   }
 
-  /** Opt-in: enables the optional `input_audio_transcription` capability
-   * (SD §14) before `connect()`. Mirrors the OpenAI Realtime
-   * `session.input_audio_transcription` field exactly (./types.ts). */
+  /** Opt-in: enables the optional `audio.input.transcription` capability
+   * (SD §14) before `connect()`. Mirrors the current GA Realtime
+   * `session.audio.input.transcription` field (./types.ts). */
   configureInputTranscription(model: string | null): void {
-    if (this.transport) {
+    if (this.transport || this.pendingTransport) {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_SESSION_ALREADY_CONNECTED",
         "Input transcription must be configured before connect().",
       );
     }
+    const input = this.sessionConfig.audio?.input ?? {
+      format: toOpenAiRealtimeGaAudioFormat(this.profile.inputAudioFormat),
+      turn_detection: this.profile.turnDetection,
+    };
     this.sessionConfig = {
       ...this.sessionConfig,
-      input_audio_transcription: model === null ? null : { model },
+      audio: {
+        ...this.sessionConfig.audio,
+        input: {
+          ...input,
+          transcription: model === null ? null : { model },
+        },
+      },
     };
   }
 
-  async connect(): Promise<void> {
-    this.assertNotTerminated();
+  private assertCanConnect(): void {
     if (this.profile.accountCapabilityVerified) {
       throw new VoiceMediaProviderError(
         "voice_fixture_forbidden",
@@ -177,70 +210,181 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         "An authorization token is required to establish a Realtime session.",
       );
     }
+  }
+
+  async connect(): Promise<void> {
+    this.assertNotTerminated();
+    this.assertCanConnect();
     if (this.transport) return;
-    await this.openTransport(++this.connectGeneration);
+    if (this.pendingOpen) return this.pendingOpen;
+    const generation = ++this.connectGeneration;
+    const attempt = this.openTransport(generation);
+    this.pendingOpen = attempt;
+    this.clearPendingOpenWhenSettled(attempt);
+    return attempt;
   }
 
   async reconnect(): Promise<void> {
     this.assertNotTerminated();
+    this.assertCanConnect();
+    // Bump the generation *before* touching any existing transport: both the
+    // abandoned pending transport's "close" and the established previous
+    // transport's "close" listeners close over the old generation --
+    // bumping first makes each see itself as already-superseded (so neither
+    // leaks, double-closes, nor emits a spurious "ended"/rejection for what
+    // is actually a clean reconnect; R3d).
+    const generation = ++this.connectGeneration;
+    this.cancelPendingTransport();
     const previous = this.transport;
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
-    // Bump the generation *before* closing the previous transport: `close()`
-    // may fire its "close" listener synchronously, and that listener closes
-    // over the old generation -- bumping first makes it see itself as
-    // already-superseded (so it does not also emit a spurious
-    // "closed_by_provider" `ended` for what is actually a clean reconnect).
-    const generation = ++this.connectGeneration;
     if (previous) {
       try {
         previous.close(1000, "reconnecting");
       } catch {
         // Best effort only; the abandoned transport's own events are fenced
-        // by `connectGeneration` regardless of whether close() succeeds.
+        // by transport identity regardless of whether close() succeeds.
       }
     }
-    await this.openTransport(generation);
+    const attempt = this.openTransport(generation);
+    this.pendingOpen = attempt;
+    this.clearPendingOpenWhenSettled(attempt);
+    await attempt;
     if (generation !== this.connectGeneration || this.terminated) return;
     this.emit({ kind: "reconnected", attempt: generation });
   }
 
-  private async openTransport(generation: number): Promise<void> {
-    const transport = this.transportFactory(this.url, this.buildHeaders());
+  /** Clears `pendingOpen` once `attempt` settles, without leaving an
+   * unconsumed (and therefore "unhandled rejection"-flagged) derived promise
+   * behind -- `attempt` itself is still independently observed by its real
+   * consumer (the `connect()`/`reconnect()` caller), so swallowing the
+   * rejection here only affects this bookkeeping continuation. */
+  private clearPendingOpenWhenSettled(attempt: Promise<void>): void {
+    attempt.then(
+      () => {
+        if (this.pendingOpen === attempt) this.pendingOpen = undefined;
+      },
+      () => {
+        if (this.pendingOpen === attempt) this.pendingOpen = undefined;
+      },
+    );
+  }
 
-    const opened = new Promise<void>((resolve, reject) => {
-      transport.addEventListener("open", () => resolve());
+  /** Closes and forgets an in-flight (not-yet-open) connection attempt, if
+   * any, so `terminate()`/`reconnect()` never leak it (R3a/R3d). */
+  private cancelPendingTransport(): void {
+    const pending = this.pendingTransport;
+    if (!pending) return;
+    this.pendingTransport = undefined;
+    try {
+      pending.close(1000, "superseded");
+    } catch {
+      // Best effort; the pending attempt's own listeners already treat
+      // themselves as superseded once this clears `pendingTransport`.
+    }
+  }
+
+  private openTransport(generation: number): Promise<void> {
+    const transport = this.transportFactory(this.url, this.buildHeaders());
+    this.pendingTransport = transport;
+    const isCurrent = () => generation === this.connectGeneration && !this.terminated;
+    const clearIfStillPending = () => {
+      if (this.pendingTransport === transport) this.pendingTransport = undefined;
+    };
+
+    return new Promise<void>((resolve, reject) => {
+      transport.addEventListener("open", () => {
+        clearIfStillPending();
+        if (!isCurrent()) {
+          // Superseded (reconnect/terminate) or cancelled before it ever
+          // opened; do not adopt it -- just close the now-redundant socket
+          // and let the caller's generation check see nothing changed.
+          try {
+            transport.close(1000, "superseded");
+          } catch {
+            // Already closing/closed; nothing left to do.
+          }
+          resolve();
+          return;
+        }
+        this.transport = transport;
+        this.sendClientEvent({ type: "session.update", session: this.sessionConfig });
+        resolve();
+      });
+
       transport.addEventListener("error", (event) => {
-        reject(
-          new NativeVoiceSessionError(
-            "NATIVE_VOICE_TRANSPORT_ERROR",
-            typeof event.data === "string" ? event.data : "Native voice transport error.",
-          ),
-        );
+        const wasEstablished = this.transport === transport;
+        const wasPending = this.pendingTransport === transport;
+        clearIfStillPending();
+        const message = typeof event.data === "string" ? event.data : "Native voice transport error.";
+        if (wasEstablished) {
+          this.failEstablishedTransport(transport, message);
+          return;
+        }
+        if (wasPending && isCurrent()) {
+          reject(new NativeVoiceSessionError("NATIVE_VOICE_TRANSPORT_ERROR", message));
+        }
+      });
+
+      transport.addEventListener("close", () => {
+        const wasPending = this.pendingTransport === transport;
+        clearIfStillPending();
+        if (this.transport === transport) {
+          this.transport = undefined;
+          this.sessionReady = false;
+          this.emit({ kind: "ended", reason: "closed_by_provider" });
+          return;
+        }
+        if (wasPending && isCurrent()) {
+          // Closed before it ever opened, with nobody else (terminate()/
+          // reconnect()) already having superseded or cancelled it -- the
+          // pending connect()/reconnect() promise must settle promptly
+          // rather than hang (R3b).
+          reject(
+            new NativeVoiceSessionError(
+              "NATIVE_VOICE_TRANSPORT_CLOSED",
+              "Transport closed before the connection finished opening.",
+            ),
+          );
+        }
+        // Otherwise: an already-superseded/cancelled/terminated pending
+        // transport closing -- its own cancellation path already settled or
+        // deliberately abandoned this attempt; nothing left to settle.
+      });
+
+      transport.addEventListener("message", (event) => {
+        if (this.terminated) return;
+        // Only the currently established transport may drive session
+        // state; a pending, superseded, or already-closed transport's late
+        // message must never reach a consumer (R4/R5c).
+        if (this.transport !== transport) return;
+        this.handleRawMessage(event.data);
       });
     });
-    transport.addEventListener("message", (event) => {
-      if (generation !== this.connectGeneration || this.terminated) return;
-      this.handleRawMessage(event.data);
-    });
-    transport.addEventListener("close", () => {
-      if (generation !== this.connectGeneration || this.terminated) return;
-      this.transport = undefined;
-      this.sessionReady = false;
-      this.emit({ kind: "ended", reason: "closed_by_provider" });
-    });
+  }
 
-    await opened;
-    if (generation !== this.connectGeneration || this.terminated) return;
-    this.transport = transport;
-    this.sendClientEvent({ type: "session.update", session: this.sessionConfig });
+  /** An established transport failing after it was already open: emit an
+   * observable failure and fence it off, instead of silently swallowing the
+   * error and leaving `isConnected()` true (R4). */
+  private failEstablishedTransport(transport: NativeVoiceTransportLike, message: string): void {
+    if (this.transport !== transport) return;
+    this.transport = undefined;
+    this.sessionReady = false;
+    try {
+      transport.close(1000, "transport_error");
+    } catch {
+      // Already failing; nothing left to do with this transport.
+    }
+    this.emit({ kind: "error", code: "voice_native_transport_error", message });
+    this.emit({ kind: "ended", reason: "transport_error" });
   }
 
   private buildHeaders(): Record<string, string> {
+    // GA Realtime sessions need only bearer auth; the retired
+    // `OpenAI-Beta: realtime=v1` header is never sent (review-ccca10ed R1).
     return {
       Authorization: `Bearer ${this.authorizationToken}`,
-      "OpenAI-Beta": `realtime=${this.profile.protocolVersion}`,
     };
   }
 
@@ -264,10 +408,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     this.sendClientEvent({
       type: "response.create",
       response: {
-        modalities: ["text", "audio"],
+        output_modalities: ["text", "audio"],
         instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
-        voice: this.profile.voice,
-        output_audio_format: this.profile.outputAudioFormat,
         tools: DRTS_REALTIME_TOOLS,
       },
     });
@@ -311,6 +453,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     this.transport = undefined;
     this.sessionReady = false;
     this.activeResponseId = null;
+    this.cancelPendingTransport();
     if (transport) {
       try {
         transport.close(1000, "terminated");
@@ -344,14 +487,14 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     }
   }
 
-  private sendClientEvent(event: RealtimeClientEvent): void {
+  private sendClientEvent(event: OpenAiRealtimeGaClientEvent): void {
     if (!this.transport) {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_SESSION_NOT_CONNECTED",
         "Cannot send a Realtime client event before connect() has completed.",
       );
     }
-    const withId: RealtimeClientEvent = event.event_id
+    const withId: OpenAiRealtimeGaClientEvent = event.event_id
       ? event
       : { ...event, event_id: `cevt_${++this.clientEventSeq}` };
     this.transport.send(JSON.stringify(withId));
@@ -374,9 +517,9 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
 
   private handleRawMessage(data: unknown): void {
     if (typeof data !== "string") return;
-    let event: RealtimeServerEvent;
+    let event: OpenAiRealtimeGaServerEvent;
     try {
-      event = JSON.parse(data) as RealtimeServerEvent;
+      event = JSON.parse(data) as OpenAiRealtimeGaServerEvent;
     } catch {
       this.emit({ kind: "error", code: "voice_native_malformed_event", message: "Received malformed JSON from the Realtime transport." });
       return;
@@ -394,19 +537,12 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
 
   /** `true` keeps processing; `false` means the event named a response id
    * that is not (or no longer) the active response, and a
-   * `stale_response_ignored` diagnostic has already been emitted. */
-  private checkActiveResponse(event: RealtimeServerEvent & { response_id: string }): boolean {
+   * `stale_response_ignored` diagnostic has already been emitted. Unlike
+   * the pre-review version, this never adopts an unknown response id as
+   * active on first sighting -- a response-scoped event with no preceding
+   * `response.created` is always stale (R5b). */
+  private checkActiveResponse(event: OpenAiRealtimeGaServerEvent & { response_id: string }): boolean {
     if (event.response_id === this.activeResponseId) return true;
-    if (this.activeResponseId === null && !this.knownResponseIds.has(event.response_id)) {
-      // The first response-scoped event this session has ever seen for this
-      // id, with no preceding `response.created` -- adopt it as active
-      // rather than treat it as stale. A later event for an id that has
-      // already concluded (and is therefore already in `knownResponseIds`)
-      // is never re-adopted this way.
-      this.activeResponseId = event.response_id;
-      this.knownResponseIds.add(event.response_id);
-      return true;
-    }
     this.emit({
       kind: "diagnostic",
       code: "stale_response_ignored",
@@ -415,7 +551,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     return false;
   }
 
-  private handleServerEvent(event: RealtimeServerEvent): void {
+  private handleServerEvent(event: OpenAiRealtimeGaServerEvent): void {
     switch (event.type) {
       case "session.created": {
         this.sessionId = event.session.id;
@@ -428,12 +564,24 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       case "response.created": {
-        this.activeResponseId = event.response.id;
-        this.knownResponseIds.add(event.response.id);
-        this.emit({ kind: "response_started", responseId: event.response.id });
+        const responseId = event.response.id;
+        if (this.knownResponseIds.has(responseId)) {
+          // A duplicated/replayed start for a response id that has already
+          // concluded (or is already active) -- never reactivate it over
+          // the real current response (R5a).
+          this.emit({
+            kind: "diagnostic",
+            code: "stale_response_ignored",
+            detail: { responseId, activeResponseId: this.activeResponseId, type: event.type },
+          });
+          return;
+        }
+        this.activeResponseId = responseId;
+        this.knownResponseIds.add(responseId);
+        this.emit({ kind: "response_started", responseId });
         return;
       }
-      case "response.audio.delta": {
+      case "response.output_audio.delta": {
         if (!this.checkActiveResponse(event)) return;
         this.emit({
           kind: "audio_output",
@@ -446,7 +594,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         });
         return;
       }
-      case "response.audio.done": {
+      case "response.output_audio.done": {
         if (!this.checkActiveResponse(event)) return;
         this.emit({
           kind: "audio_output_done",

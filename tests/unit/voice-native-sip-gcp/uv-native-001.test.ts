@@ -1,6 +1,4 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   OpenAiRealtimeDuplexSession,
   NativeVoiceSessionError,
@@ -14,7 +12,7 @@ import type {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import type {
   NativeVoiceProfile,
-  RealtimeServerEvent,
+  OpenAiRealtimeGaServerEvent,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/types";
 import { VoiceMediaProviderError } from "../../../apps/voice-media-worker/src/media-provider";
 import {
@@ -25,24 +23,24 @@ import { VoiceConfirmationController } from "../../../apps/voice-media-worker/sr
 
 /**
  * UV-NATIVE-001: covers the provider-neutral duplex contract
- * (`duplex-transport.ts`) and its OpenAI Realtime implementation
+ * (`duplex-transport.ts`) and its OpenAI Realtime GA implementation
  * (`openai-realtime-duplex-session.ts`) with an in-memory, locally agreed
  * transport double -- never a live network connection (no verified OpenAI
  * account/credentials exist anywhere in this repo, gated at
- * UV-EXEC-027/028). Protocol shapes are cross-checked against the fixture
- * trace UV-EXEC-026 already recorded from the cited official docs
- * (`tests/fixtures/unattended-voice/native-voice-fixtures.json`) instead of
- * live re-verification, which this worker's environment cannot perform (no
- * outbound web access is available to this task's execution context).
+ * UV-EXEC-027/028). Event shapes below are the current (GA) protocol per
+ * `OpenAiRealtimeGaServerEvent`/`OpenAiRealtimeGaClientEvent`
+ * (`../../../apps/voice-media-worker/src/providers/native-voice/types.ts`),
+ * which this task's review (`.local/uv-native-001-verify/review-ccca10ed/
+ * review.md`, R1, 2026-11-30) confirmed against
+ * `https://developers.openai.com/api/reference/resources/realtime` and
+ * `https://developers.openai.com/api/docs/deprecations`. The retired beta
+ * event shapes (`response.audio.*`, flat `modalities`/`input_audio_format`)
+ * remain covered separately by `tests/unit/uv-exec-026.test.ts` against the
+ * unrelated, untouched `OpenAiRealtimeFixtureAdapter` -- this file does not
+ * replay that legacy fixture trace against the new GA session (R1's
+ * explicit correction boundary: "do not let compatibility with that
+ * fixture define the new adapter's protocol").
  */
-
-const fixturesPath = join(
-  __dirname,
-  "../../fixtures/unattended-voice/native-voice-fixtures.json",
-);
-const nativeVoiceFixtures = JSON.parse(readFileSync(fixturesPath, "utf8")) as {
-  wire_events_trace: RealtimeServerEvent[];
-};
 
 /** Buffers a fired event until a listener for its type is registered (same
  * idiom as `tests/unit/audit-voice-runtime-20261002/twm-network-client.test.ts`'s
@@ -103,8 +101,14 @@ class FakeNativeVoiceTransport implements NativeVoiceTransportLike {
   }
 
   /** Test-only helper: delivers a server event as a "message". */
-  serverEvent(event: RealtimeServerEvent): void {
+  serverEvent(event: OpenAiRealtimeGaServerEvent): void {
     this.fire("message", { data: JSON.stringify(event) });
+  }
+
+  /** Test-only helper: fires a transport-level "error" (not a protocol
+   * `error` server event). */
+  transportError(message: string): void {
+    this.fire("error", { data: message });
   }
 
   fire(type: string, event: NativeVoiceTransportEvent): void {
@@ -123,15 +127,16 @@ class FakeNativeVoiceTransport implements NativeVoiceTransportLike {
   }
 }
 
-/** Fixture-mode profile (`accountCapabilityVerified: false`, matching
- * UV-EXEC-026's documented posture) for every test below unless a test
- * overrides it to exercise the production fail-closed guard. */
+/** Fixture-mode profile (`accountCapabilityVerified: false`) for every test
+ * below unless a test overrides it to exercise the production fail-closed
+ * guard. */
 const FIXTURE_PROFILE: NativeVoiceProfile = {
   ...DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
 };
 
 function buildSession(options?: {
   profile?: NativeVoiceProfile;
+  token?: string;
   fence?: VoiceMediaOutputFence;
   confirmationController?: VoiceConfirmationController;
 }): {
@@ -148,7 +153,7 @@ function buildSession(options?: {
   const session = new OpenAiRealtimeDuplexSession(
     factory,
     "wss://api.openai.test/v1/realtime?model=test",
-    "test-token-123",
+    options?.token ?? "test-token-123",
     options?.profile ?? FIXTURE_PROFILE,
     {
       ...(options?.fence !== undefined ? { fence: options.fence } : {}),
@@ -189,12 +194,15 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
     expect(sent[0]).toMatchObject({
       type: "session.update",
       session: {
-        input_audio_format: "g711_ulaw",
-        output_audio_format: "g711_ulaw",
-        turn_detection: { type: "server_vad" },
+        audio: {
+          input: { format: { type: "audio/pcmu" }, turn_detection: { type: "server_vad" } },
+          output: { format: { type: "audio/pcmu" } },
+        },
       },
     });
     expect(transport.headers.Authorization).toBe("Bearer test-token-123");
+    // The retired beta header must never be sent on the GA session (R1).
+    expect(transport.headers["OpenAI-Beta"]).toBeUndefined();
     expect(built.events).toContainEqual({ kind: "session_ready", sessionId: "sess_1" });
   });
 
@@ -208,20 +216,9 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
   });
 
   it("rejects connect() with an empty authorization token", async () => {
-    const transports: FakeNativeVoiceTransport[] = [];
-    const factory: NativeVoiceTransportFactory = (url, headers) => {
-      const transport = new FakeNativeVoiceTransport(url, headers);
-      transports.push(transport);
-      return transport;
-    };
-    const session = new OpenAiRealtimeDuplexSession(
-      factory,
-      "wss://api.openai.test/v1/realtime?model=test",
-      "   ",
-      FIXTURE_PROFILE,
-    );
-    await expect(session.connect()).rejects.toBeInstanceOf(NativeVoiceSessionError);
-    expect(transports).toHaveLength(0);
+    const built = buildSession({ token: "   " });
+    await expect(built.session.connect()).rejects.toBeInstanceOf(NativeVoiceSessionError);
+    expect(built.transports).toHaveLength(0);
   });
 
   describe("duplex audio output, ordering and completion", () => {
@@ -237,7 +234,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
 
       transport.serverEvent({
         event_id: "evt_audio_1",
-        type: "response.audio.delta",
+        type: "response.output_audio.delta",
         response_id: "resp_1",
         item_id: "item_out_1",
         output_index: 0,
@@ -246,7 +243,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       });
       transport.serverEvent({
         event_id: "evt_audio_2",
-        type: "response.audio.delta",
+        type: "response.output_audio.delta",
         response_id: "resp_1",
         item_id: "item_out_1",
         output_index: 0,
@@ -255,7 +252,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       });
       transport.serverEvent({
         event_id: "evt_audio_done",
-        type: "response.audio.done",
+        type: "response.output_audio.done",
         response_id: "resp_1",
         item_id: "item_out_1",
         output_index: 0,
@@ -327,6 +324,82 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
         outputTokens: 45,
       });
     });
+
+    it("replays a full synthetic GA turn (speech VAD, tool call, audio, usage) with one response.created", async () => {
+      const built = buildSession();
+      const transport = await connectAndReady(built);
+      built.session.requestResponse();
+      transport.serverEvent({
+        event_id: "evt_resp_created",
+        type: "response.created",
+        response: { id: "resp_trace_1", status: "in_progress" },
+      });
+      transport.serverEvent({
+        event_id: "evt_speech_started",
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: 0,
+        item_id: "item_in_trace_1",
+      });
+      transport.serverEvent({
+        event_id: "evt_speech_stopped",
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: 900,
+        item_id: "item_in_trace_1",
+      });
+      transport.serverEvent({
+        event_id: "evt_fn_trace_1",
+        type: "response.function_call_arguments.done",
+        response_id: "resp_trace_1",
+        item_id: "item_fn_trace_1",
+        output_index: 0,
+        call_id: "call_geo_trace_1",
+        name: "resolve_location",
+        arguments: JSON.stringify({ query: "台北車站" }),
+      });
+      transport.serverEvent({
+        event_id: "evt_audio_trace_1",
+        type: "response.output_audio.delta",
+        response_id: "resp_trace_1",
+        item_id: "item_out_trace_1",
+        output_index: 0,
+        content_index: 0,
+        delta: Buffer.from([7, 8]).toString("base64"),
+      });
+      transport.serverEvent({
+        event_id: "evt_audio_done_trace_1",
+        type: "response.output_audio.done",
+        response_id: "resp_trace_1",
+        item_id: "item_out_trace_1",
+        output_index: 0,
+        content_index: 0,
+      });
+      transport.serverEvent({
+        event_id: "evt_resp_done_trace_1",
+        type: "response.done",
+        response: {
+          id: "resp_trace_1",
+          status: "completed",
+          output: [],
+          usage: { total_tokens: 165, input_tokens: 120, output_tokens: 45 },
+        },
+      });
+
+      expect(built.events).toContainEqual(
+        expect.objectContaining({
+          kind: "tool_proposal",
+          proposal: { name: "resolve_location", args: { query: "台北車站" } },
+        }),
+      );
+      expect(built.events).toContainEqual(
+        expect.objectContaining({
+          kind: "usage",
+          totalTokens: 165,
+          inputTokens: 120,
+          outputTokens: 45,
+        }),
+      );
+      expect(built.events.filter((e) => e.kind === "audio_output")).toHaveLength(1);
+    });
   });
 
   describe("optional input transcript capability", () => {
@@ -352,7 +425,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
 
       const sent = transport.sentClientEvents();
       expect(sent[0]).toMatchObject({
-        session: { input_audio_transcription: { model: "whisper-1" } },
+        session: { audio: { input: { transcription: { model: "whisper-1" } } } },
       });
 
       transport.serverEvent({
@@ -419,30 +492,6 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
         callId: "call_geo_001",
         proposal: { name: "resolve_location", args: { query: "台北車站" } },
       });
-    });
-
-    it("replays the UV-EXEC-026 fixture trace and produces the same tool proposal and usage", async () => {
-      const built = buildSession();
-      const transport = await connectAndReady(built);
-      built.session.requestResponse();
-      for (const event of nativeVoiceFixtures.wire_events_trace) {
-        transport.serverEvent(event);
-      }
-
-      expect(built.events).toContainEqual(
-        expect.objectContaining({
-          kind: "tool_proposal",
-          proposal: { name: "resolve_location", args: { query: "台北車站" } },
-        }),
-      );
-      expect(built.events).toContainEqual(
-        expect.objectContaining({
-          kind: "usage",
-          totalTokens: 165,
-          inputTokens: 120,
-          outputTokens: 45,
-        }),
-      );
     });
 
     it("negative fixture: an unrecognized tool name fails closed with an error event, never a thrown exception or forwarded proposal", async () => {
@@ -660,7 +709,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       // A late/duplicated audio chunk for the now-superseded response.
       transport.serverEvent({
         event_id: "evt_audio_stale",
-        type: "response.audio.delta",
+        type: "response.output_audio.delta",
         response_id: "resp_1",
         item_id: "item_out_1",
         output_index: 0,
@@ -722,6 +771,78 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
         status: "completed",
       });
     });
+
+    it("does not adopt a response-scoped event as active without a preceding response.created", async () => {
+      const built = buildSession();
+      const transport = await connectAndReady(built);
+      transport.serverEvent({
+        event_id: "evt_fn_out_of_order",
+        type: "response.function_call_arguments.done",
+        response_id: "resp_never_started",
+        item_id: "item_fn_1",
+        output_index: 0,
+        call_id: "call_1",
+        name: "resolve_location",
+        arguments: "{}",
+      });
+      expect(built.events.some((e) => e.kind === "tool_proposal")).toBe(false);
+      expect(built.events).toContainEqual(
+        expect.objectContaining({
+          kind: "diagnostic",
+          code: "stale_response_ignored",
+          detail: expect.objectContaining({ responseId: "resp_never_started" }),
+        }),
+      );
+    });
+
+    it("ignores a replayed response.created for an already-concluded response id, keeping the current response active", async () => {
+      const built = buildSession();
+      const transport = await connectAndReady(built);
+      transport.serverEvent({
+        event_id: "evt_created_old",
+        type: "response.created",
+        response: { id: "resp_old", status: "in_progress" },
+      });
+      transport.serverEvent({
+        event_id: "evt_done_old",
+        type: "response.done",
+        response: { id: "resp_old", status: "completed", output: [] },
+      });
+      transport.serverEvent({
+        event_id: "evt_created_current",
+        type: "response.created",
+        response: { id: "resp_current", status: "in_progress" },
+      });
+      // A replay of the old response's start, under a brand-new event_id,
+      // must not reactivate it over the current response.
+      transport.serverEvent({
+        event_id: "evt_created_old_replayed",
+        type: "response.created",
+        response: { id: "resp_old", status: "in_progress" },
+      });
+      transport.serverEvent({
+        event_id: "evt_fn_old_replayed",
+        type: "response.function_call_arguments.done",
+        response_id: "resp_old",
+        item_id: "item_fn_old",
+        output_index: 0,
+        call_id: "call_old",
+        name: "resolve_location",
+        arguments: "{}",
+      });
+      transport.serverEvent({
+        event_id: "evt_done_current",
+        type: "response.done",
+        response: { id: "resp_current", status: "completed", output: [] },
+      });
+
+      expect(built.events.filter((e) => e.kind === "tool_proposal")).toHaveLength(0);
+      expect(
+        built.events.some(
+          (e) => e.kind === "response_terminal" && e.responseId === "resp_current",
+        ),
+      ).toBe(true);
+    });
   });
 
   describe("reconnection", () => {
@@ -757,6 +878,108 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
         session: { id: "sess_2" },
       });
       expect(built.events).toContainEqual({ kind: "session_ready", sessionId: "sess_2" });
+    });
+
+    it("preserves the verified-account fail-closed guard on reconnect() and never constructs a transport", async () => {
+      const built = buildSession({
+        profile: { ...FIXTURE_PROFILE, accountCapabilityVerified: true },
+      });
+      await expect(built.session.connect()).rejects.toMatchObject({ code: "voice_fixture_forbidden" });
+      await expect(built.session.reconnect()).rejects.toMatchObject({ code: "voice_fixture_forbidden" });
+      expect(built.transports).toHaveLength(0);
+    });
+
+    it("preserves the empty-token fail-closed guard on reconnect() and never constructs a transport", async () => {
+      const built = buildSession({ token: "" });
+      await expect(built.session.connect()).rejects.toBeInstanceOf(NativeVoiceSessionError);
+      await expect(built.session.reconnect()).rejects.toBeInstanceOf(NativeVoiceSessionError);
+      expect(built.transports).toHaveLength(0);
+    });
+  });
+
+  describe("pending connection ownership and cancellation", () => {
+    it("terminate() during connect() closes the connecting transport and settles connect with a single ended event", async () => {
+      const built = buildSession();
+      const connectPromise = built.session.connect();
+      const transport = built.transports[0]!;
+      built.session.terminate();
+      // A late "open" callback racing the terminate() above must not
+      // resurrect the already-closed transport's state.
+      transport.fire("open", {});
+      await connectPromise.catch(() => {});
+      expect(transport.readyState).toBe(FakeNativeVoiceTransport.CLOSED);
+      expect(built.events.filter((e) => e.kind === "ended")).toHaveLength(1);
+    });
+
+    it("rejects the pending connect() promptly when the transport closes before it ever opens", async () => {
+      const built = buildSession();
+      const connectPromise = built.session.connect();
+      built.transports[0]!.close();
+      const outcome = await Promise.race([
+        connectPromise.then(() => "resolved" as const, () => "rejected" as const),
+        new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 40)),
+      ]);
+      expect(outcome).toBe("rejected");
+    });
+
+    it("concurrent connect() calls share a single in-flight transport", async () => {
+      const built = buildSession();
+      const p1 = built.session.connect();
+      const p2 = built.session.connect();
+      for (const transport of built.transports) transport.open();
+      await Promise.all([p1, p2]);
+      expect(built.transports).toHaveLength(1);
+    });
+
+    it("reconnect() while connect() is still pending closes the abandoned connecting transport", async () => {
+      const built = buildSession();
+      const p1 = built.session.connect();
+      const first = built.transports[0]!;
+      const p2 = built.session.reconnect();
+      const second = built.transports[1]!;
+      // reconnect() has already closed `first` (it was still pending); a
+      // late open callback racing that close must not resurrect it.
+      first.fire("open", {});
+      second.open();
+      await Promise.all([p1, p2]);
+      expect(first.readyState).toBe(FakeNativeVoiceTransport.CLOSED);
+      expect(built.transports).toHaveLength(2);
+    });
+  });
+
+  describe("established transport failure", () => {
+    it("an established transport error is observable and leaves the session disconnected", async () => {
+      const built = buildSession();
+      const transport = await connectAndReady(built);
+      const eventsBefore = built.events.length;
+      transport.transportError("synthetic transport failure");
+      expect(
+        built.events.slice(eventsBefore).some((e) => e.kind === "error" || e.kind === "ended"),
+      ).toBe(true);
+      expect(built.session.isConnected()).toBe(false);
+    });
+
+    it("fences a late message delivered after the established transport already closed", async () => {
+      const built = buildSession();
+      const transport = await connectAndReady(built);
+      built.session.requestResponse();
+      transport.serverEvent({
+        event_id: "evt_resp_created",
+        type: "response.created",
+        response: { id: "resp_1", status: "in_progress" },
+      });
+      transport.close();
+      transport.serverEvent({
+        event_id: "evt_fn_late",
+        type: "response.function_call_arguments.done",
+        response_id: "resp_1",
+        item_id: "item_fn_late",
+        output_index: 0,
+        call_id: "call_late",
+        name: "resolve_location",
+        arguments: "{}",
+      });
+      expect(built.events.filter((e) => e.kind === "tool_proposal")).toHaveLength(0);
     });
   });
 
