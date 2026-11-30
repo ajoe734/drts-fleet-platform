@@ -123,7 +123,9 @@
       "summary_zh": "在現有 provider abstraction 旁加入可注入 transport 的 native audio session，不把必須有 transcript 的 propose 合約充當 duplex；實作 OpenAI Realtime 事件 adapter，沿用 fixture 的測試價值並隔離能力宣告。",
       "write_scopes": [
         "apps/voice-media-worker/src/providers/",
-        "tests/unit/voice-native-sip-gcp/uv-native-001.test.ts"
+        "tests/unit/voice-native-sip-gcp/uv-native-001.test.ts",
+        "apps/voice-media-worker/package.json",
+        "pnpm-lock.yaml"
       ],
       "artifacts": [
         "供應商無關的音訊、會話與事件合約",
@@ -133,6 +135,7 @@
       "acceptance": [
         "用本地記憶體商定的 transport 覆蓋 session/duplex audio、可選 transcript、tool proposals、usage、排序、cancel、truncate、重連及終止。",
         "驗證重播、重複事件及舊 response id；以官方文件核對當前協定與音訊格式，僅用合成事件測試。",
+        "需要具授權標頭的 WebSocket 時先沿用 repo 既有 transport 或同版本依賴；如需宣告依賴，只更新 voice-media-worker 與其 lockfile 項目。",
         "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-001.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
       ],
       "test_commands": [
@@ -246,7 +249,8 @@
       "workstream": "pbx",
       "priority": "P0",
       "depends_on": [
-        "UV-PBX-001"
+        "UV-PBX-001",
+        "UV-NATIVE-001"
       ],
       "aligns_with": [
         "UV-EXEC-007",
@@ -260,7 +264,9 @@
         "apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts",
         "apps/api/src/modules/voice-booking/voice-booking.module.ts",
         "apps/api/src/modules/voice-booking/voice-booking.controller.ts",
-        "tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts"
+        "tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts",
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/"
       ],
       "artifacts": [
         "ARI lifecycle/雙向 WebSocket media 契約",
@@ -464,7 +470,8 @@
         "apps/voice-media-worker/src/handoff/",
         "apps/voice-media-worker/src/pbx/",
         "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
-        "tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts"
+        "tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts",
+        "infra/gcp/voice-pbx/"
       ],
       "artifacts": [
         "ARI bridge/agent-leg 轉接 adapter 與失敗處理",
