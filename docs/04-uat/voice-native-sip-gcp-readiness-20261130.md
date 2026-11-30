@@ -58,9 +58,11 @@
 
 ## 3. GCP 唯讀盤點
 
-### 3.1 現行 shared dev（已核對，機器真值）
+### 3.1 現行 shared dev 部署目標設定值（GitHub 變數，已核對）
 
-| 項目 | 值 | 來源命令 |
+以下為 GitHub Actions 部署變數的設定值，代表目前部署管線指向的目標；這些值與實際執行中的 Cloud Run revision、Cloud SQL 執行狀態是否完全一致，因 §3.3 的 `gcloud` reauth 失敗而未能唯讀核對，不應等同於機器真值的雲端資源現況。
+
+| 項目 | 值（設定值） | 來源命令 |
 | --- | --- | --- |
 | DEV_GCP_PROJECT_ID | `drts-dev-devcc-20260825` | `gh variable get DEV_GCP_PROJECT_ID` |
 | DEV_GCP_REGION | `us-central1` | `gh variable get DEV_GCP_REGION` |
@@ -68,11 +70,11 @@
 | DEV_GCP_CLOUDSQL_INSTANCE | `drts-dev-devcc-20260825:us-central1:drts-dev-db` | `gh variable list` |
 | DEV_GCP_RUNTIME_SERVICE_ACCOUNT | `drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com` | `gh variable list` |
 
-Cloud Run API 與 Cloud SQL 目前同在 `us-central1`；兩者區域一致，但該區域與台灣電信商的地理 RTT 未實測，§7（UV-ADR-20261130-001）要求「依工具 RTT、錄音位置及資料政策共同決定，不先假設 asia-east1 最佳」同樣適用於沿用 `us-central1`——本盤點只記錄現況，不代表已完成語音延遲下的區域決策。歷史上曾存在的 `nodal-alloy-503700-s3` 為已停用的舊專案，不是現行 shared dev 目標。
+依上述設定值，Cloud Run API 與 Cloud SQL 目前同在 `us-central1`；兩者區域一致，但該區域與台灣電信商的地理 RTT 未實測，§7（UV-ADR-20261130-001）要求「依工具 RTT、錄音位置及資料政策共同決定，不先假設 asia-east1 最佳」同樣適用於沿用 `us-central1`——本盤點只記錄部署設定現況，不代表已完成語音延遲下的區域決策，也不代表已唯讀核對實際雲端資源。歷史上曾存在的 `nodal-alloy-503700-s3` 為已停用的舊專案，不是現行 shared dev 目標。
 
-### 3.2 GCE 專用 PBX 網段（尚不存在）
+### 3.2 GCE 專用 PBX 網段（存在性未知，未能唯讀驗證）
 
-截至本次盤點，現行 `gh variable list` 未列出任何 GCE VM、static IP 或 Asterisk 相關資源變數；`docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md` §2 的建議資源名稱（`drts-voice-pbx-test-01` 等）均為尚未建立的規劃值。本任務未建立、也未嘗試建立任何 GCE 資源。
+截至本次盤點，現行 `gh variable list` 未列出任何 GCE VM、static IP 或 Asterisk 相關資源變數；這只代表部署管線尚未把此類資源登錄為 GitHub 變數，不是 GCP 專案內實際資源的唯讀核對結果——§3.3 的 `gcloud compute instances/networks/addresses list` 因 reauth 失敗未能執行，無法確認是否已存在同名或其他 GCE 資源。`docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md` §2 的建議資源名稱（`drts-voice-pbx-test-01` 等）是尚未部署的規劃值；是否已有對應或其他 GCE 資源目前**未知**，不得假設不存在，也不得假設已存在。本任務未建立、也未嘗試建立任何 GCE 資源。
 
 ### 3.3 IAM／進一步唯讀查詢的缺口
 
@@ -89,7 +91,7 @@ Cloud Run API 與 Cloud SQL 目前同在 `us-central1`；兩者區域一致，�
 | Carrier | §1 全部 14 項 | 無法設定防火牆 CIDR、PJSIP endpoint、dialplan 或費用估算 | 電信商書面 SIP handoff 文件 |
 | GCP 區域 | Cloud Run/Cloud SQL 現為 `us-central1`，語音延遲未實測 | 可能需要改變部署區域或接受既有延遲 | 針對台灣電信商的實測 RTT／PoC |
 | GCP IAM／資源 | `gcloud` 唯讀查詢因 reauth 失敗未能執行 | 無法核對既有 Cloud Run revision、Cloud SQL 版本、VPC/防火牆現況 | 具互動能力或預授權的憑證來源，於授權環境重跑 §3.3 命令 |
-| GCE 專用網段 | 尚無任何 GCE VM／static IP／firewall | 無法進行 Asterisk 安裝或 Carrier 對接 | 部署授權 + §1 的 Carrier CIDR |
+| GCE 專用網段 | 是否已存在 GCE VM／static IP／firewall **未知**（`gh variable list` 無登錄變數僅代表未部署於部署管線，§3.3 的 `gcloud` 唯讀查詢因 reauth 失敗未能執行，不得假設不存在或已存在） | 無法進行 Asterisk 安裝或 Carrier 對接 | 部署授權 + §1 的 Carrier CIDR + 具互動能力或預授權憑證重跑 §3.3 的 `gcloud` 唯讀查詢 |
 | Asterisk 版本 | 僅建議 pin「Asterisk 22 受維護 patch release」，未核對實際可用 build 模組 | 無法確認 `chan_websocket`/ARI ExternalMedia 模組是否存在於目標映像 | 在授權環境安裝後以 `asterisk -V` 與模組清單核對 |
 | PBX sizing | 2 vCPU/8 GiB 僅試點假設 | 無法保證真實並發容量 | 真實並發／transcoding／錄音壓測 |
 | 原生 provider | OpenAI Realtime 現有 adapter 為 fixture，非 live | 無法評估台客語實測表現 | Provider API key、費用上限與 `UV-EXEC-026`／`UV-NATIVE-001` 落地 |
@@ -142,6 +144,26 @@ exit code: 1
 ```
 
 未執行、也不授權在本 VM 執行：任何 Carrier 聯絡、`gcloud auth login`（需互動帳密，不在腳本中代輸入）、GCP 資源建立／變更命令、Asterisk／Docker Compose／產品開發或測試伺服器啟動。
+
+### 5.1 退修修正記錄（Codex2 reopen，REVIEWED_SHA=`d7970d17e8a8571f8cb11a629e0ad3dbd6ad9a5a`）
+
+- F1（GCP 未驗證不能寫成不存在）：§3.1 標題與段落改標為「部署目標設定值（GitHub 變數）」並註明未經 `gcloud` 唯讀核對；§3.2 標題與正文改為「存在性未知，未能唯讀驗證」，區分「`gh variable list` 無登錄」（部署管線未登錄）與「GCP 專案內實際資源是否存在」（因 §3.3 reauth 失敗未能查證）；§4 的「GCE 專用網段」列同步改為「未知」並保留不得假設不存在／已存在的措辭。
+- F2（SD transcript 旁路規則）：修正落在 `docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md`（本文件唯讀引用），不在本文件 write_scopes 內改動盤點內容。
+- 驗證命令（本輪於 worker worktree `claude/uv-design-001` 內執行）：
+  ```text
+  $ git diff --check
+  (no output)
+  exit code: 0
+
+  $ timeout 45 gh variable get DEV_GCP_PROJECT_ID
+  drts-dev-devcc-20260825
+  exit code: 0
+
+  $ timeout 45 gh variable get DEV_GCP_REGION
+  us-central1
+  exit code: 0
+  ```
+  兩項設定值與 §3.1 表格一致，與上一輪審查時相同，未變動。
 
 ## 6. 與驗收項目對照
 

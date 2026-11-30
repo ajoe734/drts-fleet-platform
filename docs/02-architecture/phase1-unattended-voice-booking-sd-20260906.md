@@ -13,7 +13,7 @@
 ## 1. 設計目標與不可違反的規則
 
 1. 一般成功路徑沒有真人逐筆審核。乘客對 AI 的明確確認，是提交交易的必要條件；AI 的自述或內部推理不算確認。
-2. ASR 聽、文字 LLM 理解及提出工具請求、TTS 說；TWM 不是一個已包含完整對話及派車能力的單一模型。
+2. TWM 備援路線（§3.1 0.3 修訂、§11.1–11.5）沿用 ASR 聽、文字 LLM 理解及提出工具請求、TTS 說的串接，ASR 逐字稿是文字 LLM 理解與提出工具請求的必經控制輸入。原生 speech-to-speech 路徑（§3.1 0.3 修訂）由單一原生引擎內部完成聽／理解／說，不強制此串接；若該 provider 提供可選 transcript side-channel，該逐字稿僅供字幕、客服輔助、搜尋與稽核旁路使用，不是控制輸入。兩條路徑都不得繞過受限工具閘道（§6.3）、草稿、確認（§6.2）與建單 gate（§7）；TWM 不是一個已包含完整對話及派車能力的單一模型，原生 provider 同樣不得自行判定業務結果。
 3. 訂單、派遣、取消、費用與 ETA 的真值由既有領域模組提供。LLM 不直接寫資料庫，也不能替代領域驗證。
 4. 無供應商 confidence 欄位時使用 `null`，不得把 `final=1`、LLM 自評或文字流暢度轉成辨識可信分數。
 5. 新建訂單只對已確認且仍有效的草稿版本執行一次。斷線、重試、雙 worker、真人接手都不能造成第二張單。
@@ -46,7 +46,7 @@
 
 ### 3.1 參考架構
 
-**0.3 修訂**：依 UV-ADR-20261130-001，雙向原生 speech-to-speech 是主要 live path；不再要求每輪對話必須經過「ASR 完整轉文字 → 文字 LLM → TTS」串行處理。第一 live candidate 為 OpenAI Realtime，Gemini Live 為後續公平比較候選；兩者皆受本文件既有工具、草稿、確認與建單 gate 約束，不得繞過。「TWM ASR＋文字 LLM＋TWM TTS」（§11.1–11.5）改列為備援／語言覆蓋路線：於原生 provider 不支援特定語言、故障或對照評測時使用，採購與語言覆蓋結果仍由整條無人叫車評測決定，不因原生路徑優先就停止驗證。逐字稿（無論來自原生 provider 的可選 transcript side-channel，或 TWM ASR）僅作字幕、客服輔助、搜尋與稽核旁路資料，不是業務確認或建單的控制路徑；§6.2 的回讀確認仍須走版本化模板與 durable checkpoint，不得以原生自由生成語音替代受控回讀文字。
+**0.3 修訂**：依 UV-ADR-20261130-001，雙向原生 speech-to-speech 是主要 live path；不再要求每輪對話必須經過「ASR 完整轉文字 → 文字 LLM → TTS」串行處理。第一 live candidate 為 OpenAI Realtime，Gemini Live 為後續公平比較候選；兩者皆受本文件既有工具、草稿、確認與建單 gate 約束，不得繞過。「TWM ASR＋文字 LLM＋TWM TTS」（§11.1–11.5）改列為備援／語言覆蓋路線：於原生 provider 不支援特定語言、故障或對照評測時使用，採購與語言覆蓋結果仍由整條無人叫車評測決定，不因原生路徑優先就停止驗證。**原生路徑**若提供可選 transcript side-channel，該逐字稿僅作字幕、客服輔助、搜尋與稽核旁路資料，不是業務確認或建單的控制路徑，原生引擎本身的語音理解與工具請求不經此逐字稿。**TWM 備援路徑**維持既有串接（[call-turn-coordinator](../../apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts) 將 `asr.segment.final` 的逐字稿帶入 `VoiceDialogueRequest.transcript`；[voice-dialogue-provider](../../apps/voice-media-worker/src/dialogue/voice-dialogue-provider.ts) 以該逐字稿驗證 slot）：此時 ASR 逐字稿是文字 LLM 理解與提出工具請求的必經控制輸入，不是可忽略的旁路證據，對應 §1 第 2 條。無論哪條路徑，逐字稿都不取代 §6.2 的回讀確認——§6.2 仍須走版本化模板與 durable checkpoint，不得以原生自由生成語音替代受控回讀文字；§7 的交易鎖定順序與 action key 規則同樣不因路徑放寬。
 
 ```mermaid
 flowchart LR
@@ -85,6 +85,8 @@ flowchart LR
 | Owned-mobility        | 建單、訂單狀態、派遣、取消與 transaction receipt                | ASR/TTS 連線                        |
 | Callcenter/evidence   | callId、錄音、真人交接、callback、證據權限                      | 模型可自行覆寫的證據                |
 | Ops console           | 少數例外承接、通話摘要、操作及監督                              | 逐筆批准 AI 正常訂單                |
+
+**0.3 標示**：原生 speech-to-speech 路徑由單一原生引擎內部完成上表「ASR adapter」與部分「Dialogue orchestrator」職責，不對外切分成獨立 ASR adapter 步驟；TWM 備援路徑才依本表切分，其 ASR adapter 輸出的逐字稿是 Dialogue orchestrator 與工具請求的必經控制輸入（見 §3.1 0.3 修訂），不是可忽略的旁路。
 
 ### 3.3 供應商替換與電話接入選擇
 
