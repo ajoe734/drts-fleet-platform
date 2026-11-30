@@ -1,0 +1,30 @@
+# DRTS Voice PBX pilot — GCE instance plan (offline render template)
+# Static validation only; rendering this file does not create, modify, or
+# overwrite any GCP resource. Capacity is a pilot sizing assumption, not a
+# commitment (see README.md).
+instance:
+  name: {{INSTANCE_NAME}}
+  project: {{PROJECT_ID}}
+  zone: {{ZONE}}
+  machineType: {{MACHINE_TYPE}}
+  bootDiskSizeGb: {{BOOT_DISK_SIZE_GB}}
+  image: ubuntu-2404-lts-amd64
+  guestAccelerators: []
+  shieldedInstanceConfig:
+    enableSecureBoot: true
+    enableVtpm: true
+    enableIntegrityMonitoring: true
+  metadata:
+    enable-oslogin: "TRUE"
+  networkInterfaces:
+    - accessConfigs:
+        - natIP: {{STATIC_IP_ADDRESS}}
+          name: {{STATIC_IP_NAME}}
+  serviceAccount:
+    email: {{SERVICE_ACCOUNT_EMAIL}}
+    scopes:
+      - https://www.googleapis.com/auth/cloud-platform
+pilotSizingAssumptions:
+  gpuCount: {{GPU_COUNT}}
+  singleZonePilotOnly: true
+  capacityDecidedBy: load-test-not-this-template

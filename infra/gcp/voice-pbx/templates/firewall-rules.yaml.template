@@ -1,0 +1,24 @@
+# DRTS Voice PBX pilot — firewall plan (offline render template)
+# Static validation only; rendering this file does not create, modify, or
+# overwrite any GCP firewall rule.
+rules:
+  - name: allow-carrier-sip-signaling
+    direction: INGRESS
+    sourceRanges: {{CARRIER_SIGNALING_CIDR_YAML_LIST}}
+    allowed:
+      - protocol: {{SIGNALING_PROTOCOL}}
+        ports: ["{{SIGNALING_PORT}}"]
+  - name: allow-carrier-rtp-media
+    direction: INGRESS
+    sourceRanges: {{CARRIER_MEDIA_CIDR_YAML_LIST}}
+    allowed:
+      - protocol: udp
+        ports: ["{{RTP_PORT_RANGE}}"]
+  - name: allow-iap-admin-ssh
+    direction: INGRESS
+    sourceRanges: {{ADMIN_ACCESS_CIDR_YAML_LIST}}
+    allowed:
+      - protocol: tcp
+        ports: ["22"]
+denyByDefault: true
+ariAndWebsocketExposedToInternet: false

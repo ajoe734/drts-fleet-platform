@@ -1,0 +1,39 @@
+; DRTS Voice PBX pilot — PJSIP configuration (offline render template)
+; Rendered by infra/gcp/voice-pbx/lib/render.ts after fail-closed validation.
+; Values are synthetic/placeholder until Carrier handoff spec and GCP
+; provisioning are authorized per
+; docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md.
+
+[transport-carrier]
+type = transport
+protocol = {{SIGNALING_TRANSPORT}}
+bind = 0.0.0.0:{{SIGNALING_PORT}}
+external_signaling_address = {{EXTERNAL_SIGNALING_ADDRESS}}
+external_media_address = {{EXTERNAL_MEDIA_ADDRESS}}
+local_net = {{LOCAL_NET}}
+
+[carrier-identify]
+type = identify
+endpoint = carrier-trunk
+match = {{CARRIER_SIGNALING_CIDR_LIST}}
+
+[carrier-aor]
+type = aor
+contact = {{CARRIER_CONTACT_URI}}
+qualify_frequency = {{OPTIONS_QUALIFY_SECONDS}}
+
+{{AUTH_SECTION}}
+[carrier-trunk]
+type = endpoint
+transport = transport-carrier
+context = from-carrier-trunk
+disallow = all
+allow = {{CODEC_ALLOW_LIST}}
+dtmf_mode = {{DTMF_MODE}}
+direct_media = no
+force_rport = yes
+rewrite_contact = yes
+rtp_symmetric = yes
+media_encryption = {{MEDIA_ENCRYPTION}}
+aors = carrier-aor
+{{ENDPOINT_AUTH_FIELD}}
