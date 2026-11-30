@@ -4,6 +4,28 @@ These questions are intentionally isolated here so the repo does not silently in
 
 ## Open Items
 
+### Q-PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123 — planning settled; authorized production evidence pending
+
+父卡已合併 collector／agency input，沒有缺少的新產品選擇或 scope cut。
+原 inventory execution 卡的 done 僅接受 partial report，不滿足父卡實際
+backend id／audience、唯一 backend→NEG→observed API／bank service 及
+agency metadata 的 required_acceptance。正式 run46259948343 attempt1
+仍有 backend／NEG 403、API／bank IMAGE_CONTRACT、選定 agency service404；
+五項原 finding 及原 candidate／review／CI／merge 證據保留。
+
+Supervisor 協調原發布盤點 lane Pi 與既有 SR-LIVE-ENTRY-001 owner Codex，
+取得確切讀取授權差額或等效已核實 metadata、真正 agency 選定來源及
+IMAGE_CONTRACT 最小安全定位；SR-ACCEPT-001 owner Claude 保留正式缺口及
+目前 CI 修復 next。新證據到位後，原 owner Codex2／reviewer Gemini2
+恢復原驗收。無差額不重派、不同身份不擅自重試、不改 IAM／DNS／OAuth、
+不重開已完成的 partial 執行卡、不猜服務名稱。
+
+父卡保持 blocked／Pi。本輪正式 CLI 對 parent note 及 helper metadata
+寫入均被 dispatch guard 拒絕；genuine Supervisor 須先寫入精確 parent next
+與 helper resolved_parent_status blocked、resolved_parent_waiting_for Pi、
+相同 resolved_parent_next 並讀回，才可 helper handoff／merge。
+詳見[判定、逐 finding 證據、接辦路由與精確 Supervisor 請求](support/unblock/PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123/PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123-UNBLOCK-PLANNING-DECISION.md)。
+
 ### Q-DRV-ONB-013-20261122 — planning settled; Supervisor scope recorded; parent repair pending
 
 DRV-ONB-013 的實際 blocker 是 V0140–V0142 尚未登記於共用 schema
