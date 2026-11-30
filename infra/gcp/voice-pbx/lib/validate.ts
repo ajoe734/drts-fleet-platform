@@ -13,6 +13,9 @@ import {
   MIN_RTP_PORT,
   RFC1918_BLOCKS,
   SECRET_MANAGER_REF_PATTERN,
+  SIP_USER_TOKEN_PATTERN,
+  SUBNETWORK_RESOURCE_PATTERN,
+  VPC_NETWORK_RESOURCE_PATTERN,
   WILDCARD_CIDRS,
 } from "./constants";
 import type { VoicePbxPilotConfig } from "./types";
@@ -348,6 +351,10 @@ export function validateVoicePbxPilotConfig(
       errors.push(
         "carrier.registerUsername must be set when authMode is register",
       );
+    } else if (!SIP_USER_TOKEN_PATTERN.test(carrier.registerUsername)) {
+      errors.push(
+        `carrier.registerUsername "${carrier.registerUsername}" must contain only letters, digits, ".", "_", or "-": it is rendered as a literal Asterisk dialplan extension for the registered Contact user, and any other character would corrupt extensions.conf`,
+      );
     }
     if (!isNonEmptyString(carrier?.registrarUri)) {
       errors.push(
@@ -408,6 +415,28 @@ export function validateVoicePbxPilotConfig(
     );
   } else if (gce.staticIpAddress === "0.0.0.0") {
     errors.push("gce.staticIpAddress must not be 0.0.0.0");
+  } else {
+    // The reserved external IP (rendered as the GCE instance's NAT IP) must
+    // be the same address PJSIP tells the carrier to reach for signaling
+    // and media; otherwise the deployed instance's actual reachable
+    // address would silently diverge from what pjsip.conf advertises, and
+    // the carrier's RTP/signaling would never arrive at this instance.
+    if (
+      isNonEmptyString(carrier?.externalSignalingAddress) &&
+      gce.staticIpAddress !== carrier.externalSignalingAddress
+    ) {
+      errors.push(
+        `gce.staticIpAddress ("${gce.staticIpAddress}") must match carrier.externalSignalingAddress ("${carrier.externalSignalingAddress}") — the reserved external IP is the address this GCE instance actually answers on, so it must be the same address advertised to the carrier for signaling`,
+      );
+    }
+    if (
+      isNonEmptyString(carrier?.externalMediaAddress) &&
+      gce.staticIpAddress !== carrier.externalMediaAddress
+    ) {
+      errors.push(
+        `gce.staticIpAddress ("${gce.staticIpAddress}") must match carrier.externalMediaAddress ("${carrier.externalMediaAddress}") — the reserved external IP is the address this GCE instance actually answers on, so it must be the same address advertised to the carrier for media`,
+      );
+    }
   }
   pushIfMissing(errors, gce?.staticIpName, "gce.staticIpName must be set");
   pushIfMissing(errors, gce?.projectId, "gce.projectId must be set");
@@ -419,6 +448,37 @@ export function validateVoicePbxPilotConfig(
   // --- GCE: dedicated pilot network (never the implicit default VPC) ---
   pushIfMissing(errors, gce?.vpcNetwork, "gce.vpcNetwork must be set");
   pushIfMissing(errors, gce?.subnetwork, "gce.subnetwork must be set");
+  if (isNonEmptyString(gce?.vpcNetwork)) {
+    const vpcMatch = VPC_NETWORK_RESOURCE_PATTERN.exec(gce.vpcNetwork);
+    if (!vpcMatch) {
+      errors.push(
+        `gce.vpcNetwork must be a full GCP network resource path ("projects/<project>/global/networks/<name>"), got "${gce.vpcNetwork}"`,
+      );
+    } else if (vpcMatch.groups!.project !== gce.projectId) {
+      errors.push(
+        `gce.vpcNetwork project "${vpcMatch.groups!.project}" must match gce.projectId "${gce.projectId}"`,
+      );
+    }
+  }
+  if (isNonEmptyString(gce?.subnetwork)) {
+    const subnetMatch = SUBNETWORK_RESOURCE_PATTERN.exec(gce.subnetwork);
+    if (!subnetMatch) {
+      errors.push(
+        `gce.subnetwork must be a full GCP subnetwork resource path ("projects/<project>/regions/<region>/subnetworks/<name>"), got "${gce.subnetwork}"`,
+      );
+    } else {
+      if (subnetMatch.groups!.project !== gce.projectId) {
+        errors.push(
+          `gce.subnetwork project "${subnetMatch.groups!.project}" must match gce.projectId "${gce.projectId}"`,
+        );
+      }
+      if (subnetMatch.groups!.region !== gce.region) {
+        errors.push(
+          `gce.subnetwork region "${subnetMatch.groups!.region}" must match gce.region "${gce.region}" (a subnetwork in the wrong region is a dangling reference even though the path is well-formed)`,
+        );
+      }
+    }
+  }
 
   // --- GCE: DNS record (both fields required together, or neither) ---
   const hasDnsRecordName = isNonEmptyString(gce?.dnsRecordName);

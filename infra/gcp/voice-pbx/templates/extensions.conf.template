@@ -7,3 +7,4 @@ exten => _X.,1,NoOp(DRTS inbound carrier call -> Stasis {{STASIS_APP_NAME}})
  same => n,Answer()
  same => n,Stasis({{STASIS_APP_NAME}},${EXTEN},${CALLERID(num)})
  same => n,Hangup()
+{{CONTACT_EXTENSION_DIALPLAN}}

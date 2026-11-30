@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   ALLOWED_CODECS,
+  ASTERISK_PINNED_VERSION,
+  ASTERISK_REQUIRED_MODULES,
   IAP_ADMIN_CIDR,
+  assertAsteriskPinIsCompatible,
   isPrivateOrLocalAddress,
   isValidCidr,
   isWildcardCidr,
@@ -11,6 +14,19 @@ import {
 } from "../../../infra/gcp/voice-pbx/lib/index";
 import { invalidVoicePbxPilotConfigs } from "../../../infra/gcp/voice-pbx/fixtures/invalid-pilot-configs";
 import { validVoicePbxPilotConfig } from "../../../infra/gcp/voice-pbx/fixtures/valid-pilot-config";
+
+function cloneValidConfig(): typeof validVoicePbxPilotConfig {
+  return structuredClone(validVoicePbxPilotConfig);
+}
+
+function ipAuthModeConfig(): typeof validVoicePbxPilotConfig {
+  const config = cloneValidConfig();
+  config.carrier.authMode = "ip-auth";
+  delete config.carrier.registerUsername;
+  delete config.carrier.registrarUri;
+  delete config.secrets.sipDigestPassword;
+  return config;
+}
 
 describe("UV-PBX-001 fail-closed CIDR/address helpers", () => {
   it("rejects the IPv4 and IPv6 wildcard CIDRs", () => {
@@ -94,12 +110,73 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(pjsip).not.toContain("client_uri = sip:drts-pilot-test@192.0.2.10");
   });
 
+  it("answers carrier-issued challenges on outbound requests via outbound_auth, never via inbound auth (F3b)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const pjsip = result.files["pjsip.conf"];
+
+    // Registration auth and endpoint auth are independent: the
+    // registration's own outbound_auth only covers the REGISTER
+    // transaction; the endpoint itself needs its own outbound_auth to
+    // answer a challenge the carrier issues against this PBX's outbound
+    // call-signaling requests (e.g. an outbound INVITE).
+    expect(pjsip).toContain("outbound_auth = carrier-auth");
+    // `auth = carrier-auth` would instead require the carrier to
+    // authenticate every INBOUND request using this PBX's own REGISTER
+    // credentials, which is a different (and unintended) policy.
+    expect(pjsip).not.toMatch(/^auth = carrier-auth$/m);
+  });
+
+  it("renders no digest challenge in either direction for ip-auth mode", () => {
+    const result = renderVoicePbxPilot(ipAuthModeConfig());
+    if (!result.ok) throw new Error("expected ok render result");
+    const pjsip = result.files["pjsip.conf"];
+
+    expect(pjsip).not.toContain("outbound_auth = carrier-auth");
+    expect(pjsip).not.toMatch(/^auth = carrier-auth$/m);
+    expect(pjsip).not.toContain("[carrier-registration]");
+  });
+
   it("renders extensions.conf routing inbound calls into the Stasis app", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
     expect(result.files["extensions.conf"]).toContain(
       "Stasis(drts-voice,${EXTEN},${CALLERID(num)})",
     );
+  });
+
+  it("routes an inbound call to the registered (alphabetic) Contact user into Stasis, not just numeric DIDs (F7)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const extensions = result.files["extensions.conf"];
+
+    // Numeric DID path (digit-only _X. pattern).
+    expect(extensions).toContain("exten => _X.,1,");
+    // Literal route for the registered Contact user, which the digit-only
+    // pattern above can never match since it is alphabetic.
+    expect(extensions).toContain("exten => drts-pilot-test,1,");
+    expect(extensions).toContain(
+      "exten => drts-pilot-test,1,NoOp(DRTS inbound carrier call on registered Contact user -> Stasis drts-voice)",
+    );
+    // The literal contact-user route must itself reach Stasis, not just
+    // the numeric DID route elsewhere in the file.
+    expect(extensions).toContain(
+      [
+        "exten => drts-pilot-test,1,NoOp(DRTS inbound carrier call on registered Contact user -> Stasis drts-voice)",
+        " same => n,Answer()",
+        " same => n,Stasis(drts-voice,${EXTEN},${CALLERID(num)})",
+        " same => n,Hangup()",
+      ].join("\n"),
+    );
+  });
+
+  it("omits the registered-Contact-user route in ip-auth mode (no Contact to route on)", () => {
+    const result = renderVoicePbxPilot(ipAuthModeConfig());
+    if (!result.ok) throw new Error("expected ok render result");
+    expect(result.files["extensions.conf"]).not.toContain(
+      "registered Contact user",
+    );
+    expect(result.files["extensions.conf"]).toContain("exten => _X.,1,");
   });
 
   it("binds ARI/chan_websocket to a private address only, never publicly", () => {
@@ -171,15 +248,48 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(plan).toContain("rrdatas: [192.0.2.10]");
   });
 
-  it("renders a pinned Asterisk version/module manifest (F5)", () => {
+  it("renders a pinned, maintained Asterisk version with the media/Stasis/websocket-channel module set (F5)", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
     const manifest = result.files["asterisk-build-manifest.yaml"];
-    expect(manifest).toContain("pinnedVersion: 20.11.1");
+    expect(manifest).toContain(`pinnedVersion: ${ASTERISK_PINNED_VERSION}`);
     expect(manifest).toContain("res_pjsip.so");
     expect(manifest).toContain("res_stasis.so");
     expect(manifest).toContain("res_http_websocket.so");
+    // chan_websocket.so is the actual WebSocket media channel driver;
+    // res_http_websocket.so above is only the underlying transport and
+    // does not provide it on its own.
+    expect(manifest).toContain("chan_websocket.so");
+    expect(manifest).toContain("app_stasis.so");
+    expect(manifest).toContain("res_rtp_asterisk.so");
+    expect(manifest).toContain("res_ari_bridges.so");
     expect(manifest).toContain("installFromUnpinnedLatest: false");
+  });
+
+  it("pins an Asterisk version that actually supports every required module (F5)", () => {
+    // chan_websocket.so requires >= 20.16.0 or >= 22.6.0; the real pinned
+    // constants must satisfy this (module load already asserted it once —
+    // this re-checks it explicitly against the exported values).
+    expect(() =>
+      assertAsteriskPinIsCompatible(
+        ASTERISK_PINNED_VERSION,
+        ASTERISK_REQUIRED_MODULES,
+      ),
+    ).not.toThrow();
+
+    // An older pin that still claims to ship chan_websocket.so must fail
+    // closed instead of silently rendering an unsatisfiable manifest.
+    expect(() =>
+      assertAsteriskPinIsCompatible("20.11.1", ["chan_websocket.so"]),
+    ).toThrow(/does not support chan_websocket\.so/);
+    expect(() =>
+      assertAsteriskPinIsCompatible("22.5.9", ["chan_websocket.so"]),
+    ).toThrow(/does not support chan_websocket\.so/);
+
+    // A pin that never claims chan_websocket.so has nothing to check.
+    expect(() =>
+      assertAsteriskPinIsCompatible("20.11.1", ["res_pjsip.so"]),
+    ).not.toThrow();
   });
 
   it("renders an explicit media contract documenting codec/ptime/DTMF (F5)", () => {

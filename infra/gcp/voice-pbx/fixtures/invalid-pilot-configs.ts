@@ -298,6 +298,56 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     expectedErrorSubstring:
       "gce.dnsRecordName and gce.dnsManagedZone must be set together",
   },
+  {
+    name: "vpcNetwork is not a GCP network resource path",
+    config: { ...clone(), gce: { ...clone().gce, vpcNetwork: "garbage" } },
+    expectedErrorSubstring:
+      "gce.vpcNetwork must be a full GCP network resource path",
+  },
+  {
+    name: "subnetwork is not a GCP subnetwork resource path",
+    config: { ...clone(), gce: { ...clone().gce, subnetwork: "garbage" } },
+    expectedErrorSubstring:
+      "gce.subnetwork must be a full GCP subnetwork resource path",
+  },
+  {
+    name: "subnetwork region diverges from gce.region",
+    config: {
+      ...clone(),
+      gce: {
+        ...clone().gce,
+        subnetwork:
+          "projects/example-voice-pbx-pilot/regions/us-west1/subnetworks/drts-voice-pilot-subnet",
+      },
+    },
+    expectedErrorSubstring: "gce.subnetwork region",
+  },
+  {
+    name: "vpcNetwork project diverges from gce.projectId",
+    config: {
+      ...clone(),
+      gce: {
+        ...clone().gce,
+        vpcNetwork:
+          "projects/some-other-project/global/networks/drts-voice-pilot-vpc",
+      },
+    },
+    expectedErrorSubstring: "gce.vpcNetwork project",
+  },
+  {
+    name: "staticIpAddress diverges from carrier's advertised signaling address (F6)",
+    config: { ...clone(), gce: { ...clone().gce, staticIpAddress: "192.0.2.99" } },
+    expectedErrorSubstring: "must match carrier.externalSignalingAddress",
+  },
+  {
+    name: "registerUsername contains a character unsafe for a dialplan extension (F7)",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, registerUsername: "drts,pilot test" },
+    },
+    expectedErrorSubstring:
+      "must contain only letters, digits",
+  },
 ];
 
 function dnsRecordNameWithoutManagedZone(): VoicePbxPilotConfig {

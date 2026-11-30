@@ -51,6 +51,34 @@ export const RFC1918_BLOCKS: ReadonlyArray<{ network: string; prefix: number }> 
 export const SECRET_MANAGER_REF_PATTERN =
   /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/(latest|[1-9][0-9]*)$/;
 
+/**
+ * Full GCP network resource path, e.g.
+ * "projects/<project>/global/networks/<name>" — a bare name or a
+ * malformed string (such as "garbage") can never resolve to any real VPC,
+ * so it must fail validation rather than render a plan that silently
+ * references nothing.
+ */
+export const VPC_NETWORK_RESOURCE_PATTERN =
+  /^projects\/(?<project>[a-z][a-z0-9-]{4,28}[a-z0-9])\/global\/networks\/[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+
+/**
+ * Full GCP subnetwork resource path, e.g.
+ * "projects/<project>/regions/<region>/subnetworks/<name>". The captured
+ * project/region must also match gce.projectId/gce.region — a subnetwork
+ * resource path in the wrong region is a dangling reference even though
+ * the string itself is well-formed.
+ */
+export const SUBNETWORK_RESOURCE_PATTERN =
+  /^projects\/(?<project>[a-z][a-z0-9-]{4,28}[a-z0-9])\/regions\/(?<region>[a-z][a-z0-9-]*[a-z0-9])\/subnetworks\/[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+
+/**
+ * Safe characters for a SIP digest username that is also rendered as a
+ * literal Asterisk dialplan extension (see render.ts's contact-extension
+ * route for F7) — anything outside this set (e.g. a comma or space) would
+ * corrupt the generated extensions.conf syntax.
+ */
+export const SIP_USER_TOKEN_PATTERN = /^[A-Za-z0-9._-]+$/;
+
 export const LOCAL_BIND_ADDRESSES: ReadonlySet<string> = new Set([
   "127.0.0.1",
   "localhost",
@@ -79,10 +107,16 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * Pinned Asterisk release and required module set for this pilot. A fixed,
  * named version keeps the deploy reproducible instead of tracking whatever
  * "latest" happens to resolve to at build time (runbook §2).
+ *
+ * chan_websocket.so (the WebSocket *channel* driver the runbook's
+ * chan_websocket configuration depends on) is only available starting
+ * Asterisk 20.16.0 / 22.6.0 — res_http_websocket.so is merely the
+ * underlying HTTP/WebSocket transport (used by ARI's event stream too) and
+ * does not by itself provide that channel driver.
+ * https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/
  */
-export const ASTERISK_PINNED_VERSION = "20.11.1";
-export const ASTERISK_PINNED_PACKAGE =
-  "asterisk-20.11.1-cert2-GCP-pilot.tar.gz";
+export const ASTERISK_PINNED_VERSION = "22.6.0";
+export const ASTERISK_PINNED_PACKAGE = "asterisk-22.6.0-GCP-pilot.tar.gz";
 export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_pjsip.so",
   "res_pjsip_session.so",
@@ -90,9 +124,86 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_pjsip_authenticator_digest.so",
   "res_pjsip_dtmf_info.so",
   "res_stasis.so",
+  "app_stasis.so",
   "res_ari.so",
   "res_ari_applications.so",
   "res_ari_channels.so",
+  "res_ari_bridges.so",
   "res_http_websocket.so",
+  "chan_websocket.so",
+  "res_rtp_asterisk.so",
   "chan_pjsip.so",
 ];
+
+/**
+ * Modules that chan_websocket.so's minimum-version requirement below
+ * depends on being present; kept separate from ASTERISK_REQUIRED_MODULES
+ * above so a future edit to that list can't silently drop the invariant
+ * this file asserts at load time.
+ */
+const MODULES_REQUIRING_WEBSOCKET_CHANNEL_MIN_VERSION: ReadonlyArray<string> =
+  ["chan_websocket.so"];
+
+/** Minimum Asterisk version, per major branch, that ships chan_websocket.so. */
+const CHAN_WEBSOCKET_MIN_VERSION_BY_MAJOR: ReadonlyMap<
+  number,
+  readonly [number, number, number]
+> = new Map([
+  [20, [20, 16, 0]],
+  [22, [22, 6, 0]],
+]);
+
+function parseAsteriskVersion(
+  version: string,
+): readonly [number, number, number] {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) {
+    throw new Error(
+      `ASTERISK_PINNED_VERSION is not a parseable "major.minor.patch" version: "${version}"`,
+    );
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function isVersionAtLeast(
+  version: readonly [number, number, number],
+  min: readonly [number, number, number],
+): boolean {
+  for (let i = 0; i < 3; i += 1) {
+    if (version[i] > min[i]) return true;
+    if (version[i] < min[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Offline (no network, no gcloud) invariant check: the pinned Asterisk
+ * version actually supports every module this pilot requires. In
+ * particular, chan_websocket.so was only introduced in Asterisk
+ * 20.16.0/22.6.0 — pinning an older build while still listing it as a
+ * required module would render a manifest that can never be satisfied.
+ * Exported so the test suite can exercise both the passing and failing
+ * cases without mutating the real pinned constants.
+ */
+export function assertAsteriskPinIsCompatible(
+  version: string,
+  modules: readonly string[],
+): void {
+  const parsed = parseAsteriskVersion(version);
+  const [major] = parsed;
+  const needsWebsocketChannel = MODULES_REQUIRING_WEBSOCKET_CHANNEL_MIN_VERSION.some(
+    (module) => modules.includes(module),
+  );
+  if (!needsWebsocketChannel) return;
+  const min = CHAN_WEBSOCKET_MIN_VERSION_BY_MAJOR.get(major);
+  if (!min || !isVersionAtLeast(parsed, min)) {
+    const supported = [...CHAN_WEBSOCKET_MIN_VERSION_BY_MAJOR.values()]
+      .map((v) => v.join("."))
+      .join(" or ");
+    throw new Error(
+      `Asterisk version "${version}" does not support chan_websocket.so (minimum ${supported}); see docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/`,
+    );
+  }
+}
+
+assertAsteriskPinIsCompatible(ASTERISK_PINNED_VERSION, ASTERISK_REQUIRED_MODULES);

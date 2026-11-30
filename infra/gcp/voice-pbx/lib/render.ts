@@ -47,7 +47,7 @@ function renderAuthSection(config: VoicePbxPilotConfig): {
   if (carrier.authMode !== "register") {
     return {
       authSection:
-        "; ip-auth: endpoint selection relies on the [carrier-identify] CIDR match above.\n",
+        "; ip-auth: endpoint selection relies on the [carrier-identify] CIDR match above; no digest challenge in either direction.\n",
       endpointAuthField: "",
     };
   }
@@ -73,7 +73,46 @@ function renderAuthSection(config: VoicePbxPilotConfig): {
     `contact_user = ${carrier.registerUsername}`,
     "",
   ].join("\n");
-  return { authSection, endpointAuthField: "auth = carrier-auth" };
+  // The endpoint field must be `outbound_auth`, not `auth`: `auth` on a
+  // res_pjsip endpoint configures how *this* Asterisk challenges requests
+  // arriving FROM that endpoint (i.e. it would require the carrier to
+  // re-authenticate every inbound call using this PBX's own REGISTER
+  // credentials — a different, unintended policy). `outbound_auth`
+  // configures how this PBX answers a 401/407 challenge the carrier issues
+  // against requests THIS PBX sends out (e.g. an outbound INVITE), reusing
+  // the same registration credentials. The registration's own
+  // outbound_auth above only covers the REGISTER transaction itself, not
+  // subsequent call-signaling requests on the trunk — the two are
+  // independent and both need to be modeled.
+  // https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Module_Configuration/res_pjsip/
+  return { authSection, endpointAuthField: "outbound_auth = carrier-auth" };
+}
+
+/**
+ * The carrier may route an inbound call to the exact Contact "user" this
+ * PBX registered (carrier.registerUsername) rather than to a numeric DID —
+ * some carriers echo the registered Contact as the Request-URI user for
+ * calls destined to this specific trunk instance. That user is often
+ * alphabetic (e.g. a pilot label), and extensions.conf's digit-only `_X.`
+ * pattern never matches it, so without an explicit literal route those
+ * calls would hit "no matching extension" and never reach Stasis (F7).
+ * This is rendered separately from the numeric DID route so the two can
+ * vary independently; it is empty in ip-auth mode, where there is no
+ * registered Contact to route on.
+ */
+function renderContactExtensionDialplan(config: VoicePbxPilotConfig): string {
+  const { carrier, stasisAppName } = config;
+  if (carrier.authMode !== "register") {
+    return "";
+  }
+  const contactUser = carrier.registerUsername!;
+  return [
+    "",
+    `exten => ${contactUser},1,NoOp(DRTS inbound carrier call on registered Contact user -> Stasis ${stasisAppName})`,
+    " same => n,Answer()",
+    ` same => n,Stasis(${stasisAppName},\${EXTEN},\${CALLERID(num)})`,
+    " same => n,Hangup()",
+  ].join("\n");
 }
 
 function renderTlsTransportFields(config: VoicePbxPilotConfig): string {
@@ -116,6 +155,7 @@ export function renderPjsipConf(config: VoicePbxPilotConfig): string {
 export function renderExtensionsConf(config: VoicePbxPilotConfig): string {
   return substitute(readTemplate("extensions.conf.template"), {
     STASIS_APP_NAME: config.stasisAppName,
+    CONTACT_EXTENSION_DIALPLAN: renderContactExtensionDialplan(config),
   });
 }
 
