@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as ts from "typescript";
 import type { Page } from "@playwright/test";
+import type { SupplyDispatchBlockReason } from "@drts/contracts";
 import { describe, expect, it } from "vitest";
 import {
   Evidence,
@@ -405,10 +406,9 @@ function createStageBPorts(): R14StageBPorts & {
     }),
     readRegistryVehicle: async (id) => {
       const allVehicleReady = state.contractRenewed && state.insuranceRenewed;
-      const blockedReasons = [
-        ...(state.contractRenewed ? [] : ["contract_inactive"]),
-        ...(state.insuranceRenewed ? [] : ["insurance_invalid"]),
-      ];
+      const blockedReasons: SupplyDispatchBlockReason[] = [];
+      if (!state.contractRenewed) blockedReasons.push("contract_expired");
+      if (!state.insuranceRenewed) blockedReasons.push("insurance_expired");
       return {
         vehicleId: id,
         plateNo,
@@ -890,6 +890,81 @@ describe("R14 Stage B controlled helper ports", () => {
       "initial-driver-heartbeat",
     ]);
   });
+
+  it.each([
+    "manual_hold",
+    "contract_missing",
+    "contract_draft",
+    "contract_terminated",
+    "insurance_missing",
+    "insurance_pending",
+    "insurance_cancelled",
+    "exclusivity_missing",
+    "exclusivity_pending_review",
+    "exclusivity_expired",
+    "exclusivity_revoked",
+    "exclusivity_rejected",
+    "exclusivity_operator_unbound",
+    "exclusivity_other_operator",
+    "offboarding_pending_debranding",
+  ] satisfies SupplyDispatchBlockReason[])(
+    "rejects Registry %s alongside both expiry reasons before renewal writes",
+    async (reason) => {
+      const ports = createStageBPorts();
+      const vehicle = await ports.readRegistryVehicle(vehicleId);
+      object(object(vehicle.supplyLifecycle).dispatch).blockedReasons = [
+        "contract_expired",
+        "insurance_expired",
+        reason,
+      ];
+      ports.readRegistryVehicle = async () => vehicle;
+      await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+        "r14-stage-b:vehicle-pre-renewal-registry-state-invalid",
+      );
+      expect(ports.actions).toEqual(["restore-available"]);
+      expect(ports.state.submissions.size).toBe(2);
+      expect(ports.state.driverBound).toBe(false);
+    },
+  );
+
+  it.each([
+    ["exclusivity not approved", "vehicle", "exclusivityApproved", false],
+    ["insurance not expired", "vehicle", "insuranceStatus", "valid"],
+    ["contract not expired", "contract", "lifecycleStatus", "active"],
+    ["policy not expired", "insurance", "lifecycleStatus", "active"],
+    ["offboarding completed", "offboarding", "status", "completed"],
+    ["dispatch already eligible", "dispatch", "eligible", true],
+    ["missing reasons", "dispatch", "blockedReasons", undefined],
+    [
+      "unknown reason",
+      "dispatch",
+      "blockedReasons",
+      ["contract_expired", "insurance_expired", "unknown_hold"],
+    ],
+    [
+      "legacy reasons",
+      "dispatch",
+      "blockedReasons",
+      ["contract_inactive", "insurance_invalid"],
+    ],
+  ])(
+    "retains %s rejection before renewal writes",
+    async (_label, section, field, value) => {
+      const ports = createStageBPorts();
+      const vehicle = await ports.readRegistryVehicle(vehicleId);
+      const container =
+        section === "vehicle"
+          ? vehicle
+          : object(object(vehicle.supplyLifecycle)[String(section)]);
+      container[String(field)] = value;
+      ports.readRegistryVehicle = async () => vehicle;
+      await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+        "r14-stage-b:vehicle-pre-renewal-registry-state-invalid",
+      );
+      expect(ports.actions).toEqual(["restore-available"]);
+      expect(ports.state.submissions.size).toBe(2);
+    },
+  );
 
   it("checks expiry and candidate absence before auth refusal, then all canonical/readiness reads before binding", async () => {
     const ports = createStageBPorts();
