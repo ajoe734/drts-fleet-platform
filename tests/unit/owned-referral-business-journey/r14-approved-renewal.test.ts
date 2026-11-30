@@ -940,6 +940,25 @@ describe("R14 Stage B controlled helper ports", () => {
     ]);
   });
 
+  it("requires current affiliation rows even when a readiness double omits the affiliation reason", async () => {
+    const ports = createStageBPorts();
+    const targets = await ports.readRenewalTargets();
+    delete records(targets.vehicles)[0]!.affiliations;
+    ports.readRenewalTargets = async () => targets;
+    const readiness = await ports.readVehicleReadiness(vehicleId);
+    readiness.reasonCodes = records(targets.vehicles)[0]!.reasonCodes = [
+      "CONTRACT_INACTIVE",
+      "INSURANCE_EXPIRED",
+      "VEHICLE_DOCUMENT_MISSING",
+    ];
+    ports.readVehicleReadiness = async () => readiness;
+    await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+      /vehicle-affiliation-expiry-provenance-invalid/,
+    );
+    expect(ports.actions).toEqual(["restore-available"]);
+    expect(ports.state.submissions.size).toBe(2);
+  });
+
   it.each([
     "missing",
     "revoked",

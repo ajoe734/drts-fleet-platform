@@ -371,6 +371,7 @@ describe("R14 joined affiliation expiry and three renewals", () => {
     "rejected-basis",
     "foreign-basis",
     "wrong-digest",
+    "wrong-size",
     "management-basis",
   ])(
     "rejects %s current persisted provenance before any renewal",
@@ -411,6 +412,7 @@ describe("R14 joined affiliation expiry and three renewals", () => {
       if (failure === "rejected-basis") basis.reviewStatus = "rejected";
       if (failure === "foreign-basis") basis.fleetPartnerId = "fleet-foreign";
       if (failure === "wrong-digest") basis.checksumSha256 = "f".repeat(64);
+      if (failure === "wrong-size") basis.fileSize += 1;
       if (failure === "management-basis")
         state.documents.push({
           ...basis,

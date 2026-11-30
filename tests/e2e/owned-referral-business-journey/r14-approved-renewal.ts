@@ -1216,6 +1216,7 @@ export async function runR14StageBRenewalLifecycle(
     basisDocument.submissionId === target.vehicleSubmissionId &&
     basisDocument.reviewStatus === "approved" &&
     basisDocument.checksumSha256 === basisFact.sha256 &&
+    basisDocument.fileSize === basisFact.bytes &&
     basisDocument.effectiveFrom === basisFact.effectiveFrom &&
     basisDocument.effectiveUntil === target.approvedUtcDate &&
     priorAffiliation.effectiveFrom ===
@@ -1596,12 +1597,14 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   const expectedRenewedEndIso = `${ports.renewedEffectiveUntil}T23:59:59.000Z`;
+  const vehicleTargetAfter = records(renewalTargetsAfter.vehicles).find(
+    (v) =>
+      v.vehicleId === target.vehicleId &&
+      v.fleetPartnerId === expected.fleetPartnerId,
+  );
   const affiliationsAfter = records(
-    records(renewalTargetsAfter.vehicles).find(
-      (v) =>
-        v.vehicleId === target.vehicleId &&
-        v.fleetPartnerId === expected.fleetPartnerId,
-    )?.affiliations,
+    vehicleTargetAfter?.affiliations,
+    "r14-stage-b:renewed-affiliation-provenance-invalid",
   );
   const renewedAffiliations = affiliationsAfter.filter(
     (a) => a.sourceSubmissionId === contractUpdate.submissionId,
@@ -1615,6 +1618,7 @@ export async function runR14StageBRenewalLifecycle(
           a.sourceSubmissionId === target.vehicleSubmissionId &&
           a.vehicleId === target.vehicleId &&
           a.fleetPartnerId === expected.fleetPartnerId &&
+          a.affiliationType === priorAffiliation.affiliationType &&
           a.status === priorAffiliation.status &&
           a.effectiveFrom === priorAffiliation.effectiveFrom &&
           a.effectiveUntil === priorAffiliation.effectiveUntil,
