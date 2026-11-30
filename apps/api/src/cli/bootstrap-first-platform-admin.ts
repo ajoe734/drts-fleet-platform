@@ -40,6 +40,7 @@ async function main(): Promise<number> {
       // this run's check-and-write has finished.
       withExclusiveLock: async (work) => {
         const client = await database.connect();
+        let releaseError: Error | undefined;
         try {
           await client.query("SELECT pg_advisory_lock(hashtext($1))", [
             BOOTSTRAP_LOCK_KEY,
@@ -47,12 +48,19 @@ async function main(): Promise<number> {
           try {
             return await work();
           } finally {
-            await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
-              BOOTSTRAP_LOCK_KEY,
-            ]);
+            try {
+              await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
+                BOOTSTRAP_LOCK_KEY,
+              ]);
+            } catch (error) {
+              // Destroy the connection rather than return it to the pool
+              // still holding the lock; closing the session releases it.
+              releaseError =
+                error instanceof Error ? error : new Error("unlock failed");
+            }
           }
         } finally {
-          client.release();
+          client.release(releaseError);
         }
       },
     });

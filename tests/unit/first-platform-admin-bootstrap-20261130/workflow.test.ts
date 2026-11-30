@@ -94,6 +94,10 @@ describe("bootstrap-first-platform-admin workflow", () => {
     expect(run).toContain("BOOTSTRAP_EVIDENCE_REF=${RUN_URL}");
     expect(run).toContain("--max-retries 0");
     expect(run).toContain("--async");
+    // Zero counts are omitted from execution status; positional value()
+    // output would shift a lone failedCount into the succeeded slot.
+    expect(run).not.toContain("value(status.succeededCount");
+    expect(run).toContain('int(s.get("failedCount") or 0)>0');
   });
 
   it("reads this execution's own JSON result and removes the job definition afterwards", () => {

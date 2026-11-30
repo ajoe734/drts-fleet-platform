@@ -206,12 +206,17 @@ jobs:
           echo "execution=$execution" >> "$GITHUB_OUTPUT"
           echo "Execution: $execution"
           for _ in $(seq 1 60); do
-            read -r succeeded failed <<<"$(gcloud run jobs executions describe "$execution" --project "$PROJECT_ID" --region "$REGION" --format='value(status.succeededCount,status.failedCount)')"
-            if [[ "${succeeded:-0}" -ge 1 ]]; then
+            # Zero counts are omitted from the execution status, so parse JSON
+            # instead of positional value() output.
+            state="$(gcloud run jobs executions describe "$execution" --project "$PROJECT_ID" --region "$REGION" --format=json \
+              | python3 -c 'import json,sys
+          s=json.load(sys.stdin).get("status",{})
+          print("failed" if int(s.get("failedCount") or 0)>0 else "succeeded" if int(s.get("succeededCount") or 0)>0 else "running")')"
+            if [[ "$state" == "succeeded" ]]; then
               echo "status=succeeded" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            if [[ "${failed:-0}" -ge 1 ]]; then
+            if [[ "$state" == "failed" ]]; then
               echo "status=failed" >> "$GITHUB_OUTPUT"
               echo "::error::The bootstrap job failed; its result (masked) is in the next step."
               exit 1
