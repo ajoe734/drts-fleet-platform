@@ -87,7 +87,7 @@ AI_NAME=Supervisor "$CLI" note "$PARENT" "$(jq -r '.parent_next' "$REQUEST")"
 
 ### 2026-11-30 05:21Z 續接差額
 
-重讀正式單卡 slice 後修正上列 SR-ACCEPT-001 路由；原 parent 仍 blocked／Pi，candidate／generation／review／merge 及五份來源 size／hash 未變。parent next 與 helper 三項 disposition 仍未持久化；本 worker 不重試已拒絕的跨卡 note／assign，也不移除 dispatch fence。等待 genuine Supervisor 的兩項正式寫入是本 helper 的具體 blocker，透過指定 release CLI 記錄 blocked／waiting_for Supervisor；成功 readback 後才由原 owner 續作 ready／handoff。
+重讀正式單卡 slice 後修正上列 SR-ACCEPT-001 路由；原 parent 仍 blocked／Pi，candidate／generation／review／merge 及五份來源 size／hash 未變。parent next 與 helper 三項 disposition 仍未持久化；本 worker 不重試已拒絕的跨卡 note／assign，也不移除 dispatch fence。等待 genuine Supervisor 的兩項正式寫入是本 helper 的具體 blocker。`blocker` 的 waiting-for 不接受未登記的 Supervisor（exit 1：Unknown agent: Supervisor，task 未變）；改以真實 Codex2 身分呼叫允許的 own-task `system-block` 記錄 blocked，next 明列 Supervisor 協調請求，不另造 waiting_for lane。成功 readback 後才由原 owner 續作 ready／handoff。
 
 原 prepared SHA `d3e25749fd59657c02887a57ed6c4e7cd80c236d` 的 CI run46357451062 已 completed／success（19 success、1 skipped），integration trunk run46357451080 亦 completed／success（含 skips）。這些是原 SHA 的 hosted 結果，不適用於本次追加路由修正的新 SHA，亦不構成 production audience／agency acceptance。本次只執行相稱的文件檢查；命令、退出碼、新 SHA、普通 push／PR equality 與狀態讀回另存 `continuation-20261130T052147Z.json`，不覆寫原 `checks.json`／`publication.json`。
 
