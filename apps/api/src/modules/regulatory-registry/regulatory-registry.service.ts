@@ -993,6 +993,31 @@ export class RegulatoryRegistryService
     );
   }
 
+  async listDriversByIdsForRead(driverIds: string[]) {
+    const ids = [...new Set(driverIds.map((id) => id.trim()).filter(Boolean))];
+    const repository = this.regulatoryRegistryRepository;
+    if (!repository?.isEnabled()) {
+      const selected = new Set(ids);
+      return this.drivers
+        .filter((driver) => selected.has(driver.driverId))
+        .map((driver) => this.cloneDriver(this.decorateDriver(driver)));
+    }
+    const rows = await Promise.all(
+      ids.map(async (driverId) => {
+        await this.driverMasterWrites.get(driverId);
+        const driver = await repository.lockDriver(driverId);
+        if (!driver) return null;
+        await this.prepareMatchingSuppressions(driverId);
+        // Decorate the committed row directly. Missing/error must never revive
+        // a driver from this process's startup snapshot.
+        return this.cloneDriver(this.decorateDriver(driver));
+      }),
+    );
+    return rows.filter(
+      (driver): driver is DriverRegistryRecord => driver !== null,
+    );
+  }
+
   listSupplyPairs() {
     return this.supplyPairs.map((pair) => ({ ...pair }));
   }

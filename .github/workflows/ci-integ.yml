@@ -2085,20 +2085,28 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "DRTS_GOOGLE_WORKLOAD_IDENTITY_TOKEN=${ID_TOKEN}" >> "$GITHUB_ENV"
 
-      - name: Prepare the normal airport same-order journeys
+      # Keep costly Prepare operations in separate Actions records so the
+      # Jobs API identifies the last started phase even if runner logs are lost.
+      - name: Create the normal airport journey database
         run: |
           PGPASSWORD=postgres psql \
             postgresql://postgres:postgres@localhost:5432/postgres \
             -v ON_ERROR_STOP=1 \
             -c 'DROP DATABASE IF EXISTS drts_route_suite;' \
             -c 'CREATE DATABASE drts_route_suite;'
-          pnpm db:migrate
-          pnpm db:seed
+      - name: Migrate the normal airport journey database
+        run: pnpm db:migrate
+      - name: Seed the normal airport journey database
+        run: pnpm db:seed
+      - name: Install Chromium and system dependencies for normal airport journeys
+        run: |
           mkdir -p .artifacts/pax-review-airport-shared-order
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
           pnpm exec playwright install --with-deps chromium
+      - name: Export and mount Driver Web for normal airport journeys
+        run: |
           # Build the exact production Driver mount plus the existing standalone
           # Driver Web surface. Neither export starts a dev server on this VM.
           EXPO_PUBLIC_API_URL=/api/review-driver-api \
@@ -2106,14 +2114,21 @@ jobs:
             pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
           mkdir -p apps/passenger-app-web/public/review-driver
           cp -R apps/driver-app/dist/. apps/passenger-app-web/public/review-driver/
-          pnpm --filter @drts/passenger-app-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web... build
+      - name: Build Passenger Web for normal airport journeys
+        run: pnpm --filter @drts/passenger-app-web... build
+      - name: Build Partner Booking Web for normal airport journeys
+        run: DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web... build
+      - name: Build Tenant Console Web for normal airport journeys
+        run: DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web... build
+      - name: Export standalone Driver Web for normal airport journeys
+        run: |
           EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
             EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
             pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
-          pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
-          pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
+      - name: Typecheck Driver tests for normal airport journeys
+        run: pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
+      - name: Run Driver unit tests for normal airport journeys
+        run: pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
       # GITHUB_ENV is applied only to subsequent Actions steps, not the
       # shell that just ran the seed. Keep setup fresh and visible to Playwright.
       - name: Seed normal tenant sessions immediately before shared-order acceptance
