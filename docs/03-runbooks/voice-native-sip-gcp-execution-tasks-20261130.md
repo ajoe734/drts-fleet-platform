@@ -82,13 +82,13 @@
 
 ## 任務登錄與 worker 執行
 
-先在 GitHub 確認 PR #3502 的設計文件已合併至 `dev`。派工清單、runbook 與獨立 dispatcher 也必須有已合併至 `dev` 的完整提交 SHA。兩者就緒後，在 supervisor 的正式狀態根目錄執行下列命令，將 `spec_sha` 設為派工規格的合併提交。dispatcher 以正式任務板交易登錄並檢查既有任務 ID、依賴、任務規格 hash 與來源提交。
+先在 GitHub 確認 PR #3502 的設計文件已合併至 `dev`。派工清單、runbook 與獨立 dispatcher 也必須有已合併至 `dev` 的完整提交 SHA。兩者就緒後，從已含派工規格的隔離 worktree 執行下列命令。將 `spec_sha` 設為派工規格的合併提交，將 `status_root` 設為 supervisor 的正式狀態根目錄，保持該根目錄的 checkout 與本地變更原狀。dispatcher 以正式任務板交易登錄並檢查既有任務 ID、依賴、任務規格 hash 與來源提交。
 
 ```bash
 git fetch origin dev refs/pull/3502/head
 python3 tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py --dry-run
-python3 tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py --apply --source-ref "$spec_sha"
-python3 tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py --verify --source-ref "$spec_sha"
+python3 tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py --apply --source-ref "$spec_sha" --status-root "$status_root"
+python3 tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py --verify --source-ref "$spec_sha" --status-root "$status_root"
 ```
 
 - VM 上僅執行 supervisor、auto worker、Git worktree、離線組態與 repo 級受 timeout 約束的型別、lint、單元及合約測試。產品開發伺服器、預覽、瀏覽器測試伺服器、產品資料庫、Asterisk 與 Docker Compose 需使用授權環境。需要執行環境的工作依實際條件記錄 blocker。
