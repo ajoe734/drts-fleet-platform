@@ -218,7 +218,7 @@ function expiredAuthRefusal() {
   };
 }
 
-function createStageBPorts(): R14StageBPorts & {
+export function createStageBPorts(): R14StageBPorts & {
   actions: string[];
   state: {
     driverWorkState: string;
@@ -275,7 +275,12 @@ function createStageBPorts(): R14StageBPorts & {
     vehicleDraft: null,
     documents: target.documents
       .filter((d) => d.submissionId === driverSubmissionId)
-      .map((d) => ({ ...d, checksumSha256: d.sha256, fileSize: d.bytes })),
+      .map((d) => ({
+        ...d,
+        fleetPartnerId,
+        checksumSha256: d.sha256,
+        fileSize: d.bytes,
+      })),
     reviewEvents: [],
   });
   submissions.set(vehicleSubmissionId, {
@@ -300,7 +305,12 @@ function createStageBPorts(): R14StageBPorts & {
     },
     documents: target.documents
       .filter((d) => d.submissionId === vehicleSubmissionId)
-      .map((d) => ({ ...d, checksumSha256: d.sha256, fileSize: d.bytes })),
+      .map((d) => ({
+        ...d,
+        fleetPartnerId,
+        checksumSha256: d.sha256,
+        fileSize: d.bytes,
+      })),
     reviewEvents: [],
   });
 
@@ -440,6 +450,10 @@ function createStageBPorts(): R14StageBPorts & {
       {
         contractId: priorContractId,
         vehicleId,
+        partnerId: fleetPartnerId,
+        partnerType: "fleet_partner",
+        contractType: "fleet_participation_contract",
+        startAt: `${target.documents.find((d) => d.documentType === "fleet_participation_contract")!.effectiveFrom}T00:00:00.000Z`,
         sourceSubmissionId: vehicleSubmissionId,
         status: state.contractRenewed ? "terminated" : "active",
         lifecycleStatus: "expired",
@@ -511,11 +525,41 @@ function createStageBPorts(): R14StageBPorts & {
           vehicleId,
           fleetPartnerId,
           plateNo,
+          affiliations: [
+            {
+              affiliationId: "aff_original_unit",
+              vehicleId,
+              fleetPartnerId,
+              affiliationType: "contracted_under",
+              status: "active",
+              sourceSubmissionId: vehicleSubmissionId,
+              effectiveFrom: `${target.documents.find((d) => d.documentType === "fleet_participation_contract")!.effectiveFrom}T00:00:00.000Z`,
+              effectiveUntil: target.contractEndAt,
+            },
+            ...(state.contractRenewed
+              ? [
+                  {
+                    affiliationId: "aff_renewed_unit",
+                    vehicleId,
+                    fleetPartnerId,
+                    affiliationType: "contracted_under",
+                    status: "active",
+                    sourceSubmissionId: "sub_renewal_contract_update",
+                    effectiveFrom: `${renewedFrom}T00:00:00.000Z`,
+                    effectiveUntil: `${renewedUntil}T23:59:59.000Z`,
+                  },
+                ]
+              : []),
+          ],
           ready: state.contractRenewed && state.insuranceRenewed,
           reasonCodes: [
             ...(state.contractRenewed
               ? []
-              : ["CONTRACT_INACTIVE", "VEHICLE_DOCUMENT_MISSING"]),
+              : [
+                  "CONTRACT_INACTIVE",
+                  "VEHICLE_DOCUMENT_MISSING",
+                  "VEHICLE_AFFILIATION_MISSING",
+                ]),
             ...(state.insuranceRenewed ? [] : ["INSURANCE_EXPIRED"]),
           ],
         },
@@ -533,7 +577,11 @@ function createStageBPorts(): R14StageBPorts & {
       const reasons = [
         ...(state.contractRenewed
           ? []
-          : ["CONTRACT_INACTIVE", "VEHICLE_DOCUMENT_MISSING"]),
+          : [
+              "CONTRACT_INACTIVE",
+              "VEHICLE_DOCUMENT_MISSING",
+              "VEHICLE_AFFILIATION_MISSING",
+            ]),
         ...(state.insuranceRenewed ? [] : ["INSURANCE_EXPIRED"]),
       ];
       return {
@@ -859,6 +907,7 @@ describe("R14 Stage B controlled helper ports", () => {
       presentInNormalDispatchCandidates: true,
       driverSessionRestored: true,
       initialHeartbeatAccepted: true,
+      renewedAffiliationId: "aff_renewed_unit",
     });
     expect(ports.actions).toEqual([
       "restore-available",
@@ -890,6 +939,69 @@ describe("R14 Stage B controlled helper ports", () => {
       "initial-driver-heartbeat",
     ]);
   });
+
+  it("requires current affiliation rows even when a readiness double omits the affiliation reason", async () => {
+    const ports = createStageBPorts();
+    const targets = await ports.readRenewalTargets();
+    delete records(targets.vehicles)[0]!.affiliations;
+    ports.readRenewalTargets = async () => targets;
+    const readiness = await ports.readVehicleReadiness(vehicleId);
+    readiness.reasonCodes = records(targets.vehicles)[0]!.reasonCodes = [
+      "CONTRACT_INACTIVE",
+      "INSURANCE_EXPIRED",
+      "VEHICLE_DOCUMENT_MISSING",
+    ];
+    ports.readVehicleReadiness = async () => readiness;
+    await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+      /vehicle-affiliation-expiry-provenance-invalid/,
+    );
+    expect(ports.actions).toEqual(["restore-available"]);
+    expect(ports.state.submissions.size).toBe(2);
+  });
+
+  it.each([
+    "missing",
+    "revoked",
+    "foreign-fleet",
+    "wrong-source",
+    "wrong-date",
+    "ambiguous",
+    "lost-history",
+  ])(
+    "rejects %s renewed affiliation before restoring driver authority",
+    async (failure) => {
+      const ports = createStageBPorts();
+      const read = ports.readRenewalTargets;
+      ports.readRenewalTargets = async () => {
+        const result = await read();
+        if (!ports.state.insuranceRenewed) return result;
+        const vehicle = records(result.vehicles)[0]!;
+        const rows = records(vehicle.affiliations);
+        vehicle.affiliations = rows;
+        const renewed = rows.find(
+          (a) => a.sourceSubmissionId === "sub_renewal_contract_update",
+        )!;
+        if (failure === "missing")
+          vehicle.affiliations = rows.filter((a) => a !== renewed);
+        if (failure === "revoked") renewed.status = "inactive";
+        if (failure === "foreign-fleet")
+          renewed.fleetPartnerId = "fleet-foreign";
+        if (failure === "wrong-source")
+          renewed.sourceSubmissionId = vehicleSubmissionId;
+        if (failure === "wrong-date")
+          renewed.effectiveUntil = `${stageADate}T23:59:59.000Z`;
+        if (failure === "ambiguous")
+          rows.push({ ...renewed, affiliationId: "aff-duplicate" });
+        if (failure === "lost-history") vehicle.affiliations = [renewed];
+        return result;
+      };
+      await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+        /renewed-affiliation-provenance-invalid/,
+      );
+      expect(ports.state.driverBound).toBe(false);
+      expect(ports.state.heartbeatSent).toBe(false);
+    },
+  );
 
   it.each([
     "manual_hold",

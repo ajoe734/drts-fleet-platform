@@ -235,6 +235,7 @@ async function createRegistryFixture() {
     }),
     restoreDriverAvailable: vi.fn(async () => {}),
     readFleetSubmission: async (id) => ({
+      documents: documents.filter((d) => d.submissionId === id),
       submission:
         id === driverSubmissionId
           ? {
@@ -249,7 +250,13 @@ async function createRegistryFixture() {
       fleetPartnerId,
       drivers: [{ driverId, fleetPartnerId, ready: false }],
       vehicles: [
-        { vehicleId, fleetPartnerId, plateNo: target.plateNo, ready: false },
+        {
+          vehicleId,
+          fleetPartnerId,
+          plateNo: target.plateNo,
+          ready: false,
+          affiliations: [provisioned.vehicleAffiliation],
+        },
       ],
     }),
     readRegistryDriver: async () => ({
