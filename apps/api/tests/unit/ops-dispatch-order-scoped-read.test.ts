@@ -4,6 +4,9 @@ import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-
 import { ApiClient } from "../../../../packages/api-client/src/index";
 import { deepToSnakeCase } from "../../src/common/snake-case.interceptor";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import { RegulatoryRegistryController } from "../../src/modules/regulatory-registry/regulatory-registry.controller";
+import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
+import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
 import {
   buildOwnedMobilityServiceForTest,
   createTestPassengerOrder,
@@ -15,6 +18,109 @@ describe("ordinary dispatch exact-order reads", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+  it("reads only persisted selected drivers through SDK/controller/repository, retaining compliance decoration", async () => {
+    const query = vi.fn();
+    const repository = new RegulatoryRegistryRepository({
+      isEnabled: () => true,
+      query,
+    } as never);
+    const service = new RegulatoryRegistryService(
+      {} as never,
+      {} as never,
+      { findProfileForDriver: () => null } as never,
+      repository,
+    );
+    const startup = service.listDrivers();
+    const selected = {
+      ...startup[0]!,
+      name: "Committed selected driver",
+      licensesValid: false,
+    };
+    query.mockImplementation(async (sql: string, values: string[]) => ({
+      rows: sql.includes("phase1_registry_drivers")
+        ? values[0] === selected.driverId
+          ? [{ record: selected }]
+          : []
+        : [
+            {
+              driver_id: selected.driverId,
+              record: {
+                active: true,
+                liftedAt: null,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            },
+          ],
+    }));
+    const controller = new RegulatoryRegistryController(service);
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      paths.push(url.pathname + url.search);
+      return Response.json(
+        deepToSnakeCase(
+          await controller.listDrivers(
+            undefined,
+            url.searchParams.get("driverIds") ?? undefined,
+          ),
+        ),
+      );
+    });
+    const client = new ApiClient({
+      baseUrl: "https://ordinary-scoped.example.test",
+    });
+    const rows = await client.listDrivers({
+      driverIds: [selected.driverId, selected.driverId, "missing-driver"],
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      driverId: selected.driverId,
+      name: selected.name,
+      licensesValid: false,
+      dispatchEligible: false,
+      eligibilityBlockedReasons: expect.arrayContaining([
+        "licenses_invalid",
+        "incident_matching_suppression",
+      ]),
+    });
+    expect(
+      new URL(
+        paths[0]!,
+        "https://ordinary-scoped.example.test",
+      ).searchParams.get("driverIds"),
+    ).toBe(`${selected.driverId},missing-driver`);
+    expect(
+      query.mock.calls.filter(([sql]) =>
+        sql.includes("phase1_registry_drivers"),
+      ),
+    ).toHaveLength(2);
+    for (const [sql, values] of query.mock.calls) {
+      expect(sql).toMatch(/WHERE driver_id = \$1/);
+      expect(sql).not.toContain("FOR UPDATE");
+      expect([selected.driverId, "missing-driver"]).toContain(values[0]);
+    }
+    query.mockClear();
+    expect(await client.listDrivers({ driverIds: [] })).toEqual([]);
+    expect((await controller.listDrivers(undefined, "")).data.items).toEqual(
+      [],
+    );
+    expect(query).not.toHaveBeenCalled();
+    // Removing the selected row cannot revive its startup snapshot.
+    query.mockResolvedValue({ rows: [] });
+    expect(
+      (await controller.listDrivers(undefined, selected.driverId)).data.items,
+    ).toEqual([]);
+    query.mockRejectedValueOnce(new Error("registry storage unavailable"));
+    await expect(
+      controller.listDrivers(undefined, selected.driverId),
+    ).rejects.toThrow("registry storage unavailable");
+    query.mockResolvedValue({ rows: [] });
+    // Existing unfiltered synchronous callers and HTTP clients keep their contract.
+    expect(Array.isArray(service.listDrivers())).toBe(true);
+    expect((await controller.listDrivers()).data.items).toHaveLength(
+      startup.length,
+    );
   });
   it("passes an exact order predicate and parameters to both authority tables", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [] });

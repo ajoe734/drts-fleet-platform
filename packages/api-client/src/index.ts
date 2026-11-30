@@ -4823,9 +4823,18 @@ export class ApiClient {
     );
   }
 
-  async listDrivers(): Promise<DriverRegistryRecord[]> {
+  async listDrivers(filters?: {
+    driverIds: string[];
+  }): Promise<DriverRegistryRecord[]> {
+    const driverIds = filters
+      ? [...new Set(filters.driverIds.map((id) => id.trim()).filter(Boolean))]
+      : undefined;
+    if (driverIds?.length === 0) return [];
+    const query = driverIds
+      ? `?${new URLSearchParams({ driverIds: driverIds.join(",") })}`
+      : "";
     return this.getList<DriverRegistryRecord>(
-      "/api/regulatory-registry/drivers",
+      `/api/regulatory-registry/drivers${query}`,
     );
   }
 
