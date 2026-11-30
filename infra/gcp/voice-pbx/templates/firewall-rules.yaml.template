@@ -1,21 +1,32 @@
 # DRTS Voice PBX pilot — firewall plan (offline render template)
 # Static validation only; rendering this file does not create, modify, or
 # overwrite any GCP firewall rule.
+# Every rule is bound to network + targetServiceAccounts: without a target
+# binding a GCP firewall rule applies to every instance on the VPC, not
+# just the voice gateway, so the source-range restrictions above would be
+# meaningless for any other workload sharing this network.
+network: {{VPC_NETWORK}}
 rules:
   - name: allow-carrier-sip-signaling
     direction: INGRESS
+    network: {{VPC_NETWORK}}
+    targetServiceAccounts: {{SERVICE_ACCOUNT_EMAIL_YAML_LIST}}
     sourceRanges: {{CARRIER_SIGNALING_CIDR_YAML_LIST}}
     allowed:
       - protocol: {{SIGNALING_PROTOCOL}}
         ports: ["{{SIGNALING_PORT}}"]
   - name: allow-carrier-rtp-media
     direction: INGRESS
+    network: {{VPC_NETWORK}}
+    targetServiceAccounts: {{SERVICE_ACCOUNT_EMAIL_YAML_LIST}}
     sourceRanges: {{CARRIER_MEDIA_CIDR_YAML_LIST}}
     allowed:
       - protocol: udp
         ports: ["{{RTP_PORT_RANGE}}"]
   - name: allow-iap-admin-ssh
     direction: INGRESS
+    network: {{VPC_NETWORK}}
+    targetServiceAccounts: {{SERVICE_ACCOUNT_EMAIL_YAML_LIST}}
     sourceRanges: {{ADMIN_ACCESS_CIDR_YAML_LIST}}
     allowed:
       - protocol: tcp

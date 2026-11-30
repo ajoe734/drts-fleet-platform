@@ -67,6 +67,33 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(pjsip).not.toMatch(/password = projects\//);
   });
 
+  it("renders the TLS transport's certificate/key/trust configuration (F4)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const pjsip = result.files["pjsip.conf"];
+
+    expect(pjsip).toContain("cert_file = /etc/asterisk/keys/carrier-cert.pem");
+    expect(pjsip).toContain(
+      "priv_key_file = /etc/asterisk/keys/carrier-key.pem",
+    );
+    expect(pjsip).toContain(
+      "ca_list_file = /etc/asterisk/keys/carrier-ca-bundle.pem",
+    );
+    expect(pjsip).toContain("verify_server = yes");
+  });
+
+  it("targets the outbound REGISTER at the carrier's registrar, never at this PBX itself (F3)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const pjsip = result.files["pjsip.conf"];
+
+    expect(pjsip).toContain("server_uri = sip:203.0.113.5:5061");
+    expect(pjsip).toContain("client_uri = sip:drts-pilot-test@203.0.113.5");
+    // The PBX's own public IP must never appear as the REGISTER target.
+    expect(pjsip).not.toContain("server_uri = sip:192.0.2.10");
+    expect(pjsip).not.toContain("client_uri = sip:drts-pilot-test@192.0.2.10");
+  });
+
   it("renders extensions.conf routing inbound calls into the Stasis app", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
@@ -95,7 +122,7 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     );
   });
 
-  it("renders the GCE plan with a fixed IP, no GPU, and pilot sizing assumptions", () => {
+  it("renders the GCE plan with a fixed IP, dedicated VPC/subnet, no GPU, and pilot sizing assumptions", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
     const instance = result.files["gce-instance.yaml"];
@@ -104,9 +131,15 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(instance).toContain("gpuCount: 0");
     expect(instance).toContain("guestAccelerators: []");
     expect(instance).toContain("singleZonePilotOnly: true");
+    expect(instance).toContain(
+      "network: projects/example-voice-pbx-pilot/global/networks/drts-voice-pilot-vpc",
+    );
+    expect(instance).toContain(
+      "subnetwork: projects/example-voice-pbx-pilot/regions/us-central1/subnetworks/drts-voice-pilot-subnet",
+    );
   });
 
-  it("restricts the firewall plan to carrier CIDRs and the IAP admin range", () => {
+  it("restricts the firewall plan to carrier CIDRs, the IAP admin range, and the voice gateway service account (F6)", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
     const firewall = result.files["firewall-rules.yaml"];
@@ -115,6 +148,49 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(firewall).toContain(`sourceRanges: ["${IAP_ADMIN_CIDR}"]`);
     expect(firewall).toContain("ariAndWebsocketExposedToInternet: false");
     expect(firewall).toContain("denyByDefault: true");
+    // Without a target binding, a GCP firewall rule applies to every
+    // instance on the VPC, not just the voice gateway.
+    expect(firewall).toContain(
+      'targetServiceAccounts: ["drts-voice-gateway@example-voice-pbx-pilot.iam.gserviceaccount.com"]',
+    );
+    expect(firewall).toContain(
+      "network: projects/example-voice-pbx-pilot/global/networks/drts-voice-pilot-vpc",
+    );
+  });
+
+  it("renders a reserved external IP and DNS plan tied to the GCE static IP (F6)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const plan = result.files["reserved-ip-and-dns.yaml"];
+    expect(plan).toContain("name: drts-voice-pbx-test-ip");
+    expect(plan).toContain("address: 192.0.2.10");
+    expect(plan).toContain("addressType: EXTERNAL");
+    expect(plan).toContain("present: true");
+    expect(plan).toContain("name: voice-pbx-pilot.internal.example.com.");
+    expect(plan).toContain("managedZone: drts-voice-pilot-zone");
+    expect(plan).toContain("rrdatas: [192.0.2.10]");
+  });
+
+  it("renders a pinned Asterisk version/module manifest (F5)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const manifest = result.files["asterisk-build-manifest.yaml"];
+    expect(manifest).toContain("pinnedVersion: 20.11.1");
+    expect(manifest).toContain("res_pjsip.so");
+    expect(manifest).toContain("res_stasis.so");
+    expect(manifest).toContain("res_http_websocket.so");
+    expect(manifest).toContain("installFromUnpinnedLatest: false");
+  });
+
+  it("renders an explicit media contract documenting codec/ptime/DTMF (F5)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const contract = result.files["media-contract.yaml"];
+    expect(contract).toContain('allowedCodecs: ["ulaw","alaw"]');
+    expect(contract).toContain("ptimeMs: 20");
+    expect(contract).toContain("dtmfMode: rfc4733");
+    expect(contract).toContain("mediaEncryption: sdes");
+    expect(contract).toContain('rtpPortRange: "20000-20999"');
   });
 
   it("renders a minimal, explicit service-account role plan with no default Editor role", () => {

@@ -1,5 +1,8 @@
 import {
   ALLOWED_CODECS,
+  ALLOWED_DTMF_MODES,
+  ALLOWED_PTIME_MS,
+  ALLOWED_SERVICE_ACCOUNT_ROLES,
   DISALLOWED_SERVICE_ACCOUNT_ROLES,
   IAP_ADMIN_CIDR,
   LOCAL_BIND_ADDRESSES,
@@ -8,6 +11,7 @@ import {
   MAX_RTP_PORT,
   MIN_PILOT_BOOT_DISK_GB,
   MIN_RTP_PORT,
+  RFC1918_BLOCKS,
   SECRET_MANAGER_REF_PATTERN,
   WILDCARD_CIDRS,
 } from "./constants";
@@ -38,6 +42,74 @@ export function isValidCidr(value: string): boolean {
 
 export function isWildcardCidr(value: string): boolean {
   return WILDCARD_CIDRS.has(value);
+}
+
+/** Extracts the host (no scheme, no userinfo, no port) from a "sip(s):[user@]host[:port]" URI. */
+export function extractSipHost(uri: string): string {
+  const withoutScheme = uri.replace(/^sips?:/i, "");
+  const atIndex = withoutScheme.indexOf("@");
+  const hostAndPort =
+    atIndex >= 0 ? withoutScheme.slice(atIndex + 1) : withoutScheme;
+  return hostAndPort.split(":")[0] ?? "";
+}
+
+interface ParsedCidr {
+  /** Network start address as an unsigned 32-bit integer. */
+  start: number;
+  /** Last address covered by the block (inclusive), as an unsigned 32-bit integer. */
+  end: number;
+  prefix: number;
+}
+
+function ipv4ToInt(ip: string): number {
+  return (
+    ip
+      .split(".")
+      .map(Number)
+      .reduce((acc, octet) => (acc << 8) + octet, 0) >>> 0
+  );
+}
+
+/**
+ * Parses an already-syntax-valid ("isValidCidr") CIDR into its address
+ * range. A prefix of /0 always yields the full 0.0.0.0-255.255.255.255
+ * range regardless of the IP part — "203.0.113.1/0" is exactly as
+ * unrestricted as "0.0.0.0/0", so callers must treat any zero-length
+ * prefix as a wildcard (see isZeroLengthPrefixCidr).
+ */
+export function parseCidrRange(value: string): ParsedCidr | null {
+  if (!isValidCidr(value)) return null;
+  const [ip, prefixStr] = value.split("/");
+  const prefix = Number(prefixStr);
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const start = (ipv4ToInt(ip) & mask) >>> 0;
+  const hostBits = 32 - prefix;
+  const size = hostBits >= 32 ? 0xffffffff : 2 ** hostBits - 1;
+  const end = (start + size) >>> 0;
+  return { start, end, prefix };
+}
+
+/** True for any syntactically valid CIDR whose prefix is /0 — covers every address, so it is a wildcard no matter which IP literal is written before the slash. */
+export function isZeroLengthPrefixCidr(value: string): boolean {
+  const parsed = parseCidrRange(value);
+  return parsed !== null && parsed.prefix === 0;
+}
+
+/**
+ * True only if the entire address range covered by `value` falls inside a
+ * single RFC1918 private block. Checking just the first IP octet (as the
+ * previous implementation did) lets a wide prefix like "10.0.0.0/7" pass
+ * because its network address looks private, even though that /7 actually
+ * spans into the public 11.0.0.0/8 block.
+ */
+export function isCidrFullyWithinPrivateRange(value: string): boolean {
+  const range = parseCidrRange(value);
+  if (!range) return false;
+  return RFC1918_BLOCKS.some((block) => {
+    const blockRange = parseCidrRange(`${block.network}/${block.prefix}`);
+    if (!blockRange) return false;
+    return range.start >= blockRange.start && range.end <= blockRange.end;
+  });
 }
 
 export function isPrivateOrLocalAddress(value: string): boolean {
@@ -82,6 +154,12 @@ function validateCidrList(
     }
     if (!isValidCidr(cidr)) {
       errors.push(`${label} contains an invalid CIDR "${cidr}"`);
+      continue;
+    }
+    if (isZeroLengthPrefixCidr(cidr)) {
+      errors.push(
+        `${label} entry "${cidr}" has a zero-length prefix, which covers every address just like a wildcard (fail closed)`,
+      );
     }
   }
 }
@@ -131,6 +209,15 @@ export function validateVoicePbxPilotConfig(
     errors.push(
       `websocketBindAddress must be localhost or a private RFC1918 address, got "${config.websocketBindAddress}" (chan_websocket must never be public)`,
     );
+  } else if (config.websocketBindAddress !== config.ariBindAddress) {
+    // Asterisk's res_http_websocket (chan_websocket) rides on the same
+    // built-in HTTP server as ARI (http.conf) — there is no independent
+    // bind address for it in real Asterisk. Treating this as a separate,
+    // independently valid field would validate a configuration that could
+    // never actually be rendered into a working Asterisk deployment.
+    errors.push(
+      `websocketBindAddress ("${config.websocketBindAddress}") must equal ariBindAddress ("${config.ariBindAddress}"); chan_websocket and ARI share the same Asterisk HTTP server bind address and are not independently configurable`,
+    );
   }
   if (
     !Number.isInteger(config.ariBindPort) ||
@@ -154,6 +241,52 @@ export function validateVoicePbxPilotConfig(
     errors.push(
       "carrier.nonTlsExceptionReason must document why signalingTransport is not tls (fail closed on undocumented exception)",
     );
+  }
+
+  // --- TLS material (required whenever signalingTransport === "tls") ---
+  if (carrier?.signalingTransport === "tls") {
+    const tls = carrier.tls;
+    if (!tls) {
+      errors.push(
+        "carrier.tls must be set when signalingTransport is tls (fail closed on missing certificate/key/trust configuration)",
+      );
+    } else {
+      pushIfMissing(
+        errors,
+        tls.certFile,
+        "carrier.tls.certFile must be set when signalingTransport is tls",
+      );
+      pushIfMissing(
+        errors,
+        tls.privKeyFile,
+        "carrier.tls.privKeyFile must be set when signalingTransport is tls",
+      );
+      pushIfMissing(
+        errors,
+        tls.caListFile,
+        "carrier.tls.caListFile must be set when signalingTransport is tls",
+      );
+      validateSecretRef(
+        errors,
+        tls.certSecretRef,
+        "carrier.tls.certSecretRef",
+        true,
+      );
+      validateSecretRef(
+        errors,
+        tls.privKeySecretRef,
+        "carrier.tls.privKeySecretRef",
+        true,
+      );
+      if (
+        tls.verifyServer !== true &&
+        !isNonEmptyString(tls.verifyServerExceptionReason)
+      ) {
+        errors.push(
+          "carrier.tls.verifyServerExceptionReason must document why verifyServer is not true (fail closed on undocumented exception)",
+        );
+      }
+    }
   }
 
   // --- media encryption (SRTP) ---
@@ -181,6 +314,20 @@ export function validateVoicePbxPilotConfig(
     }
   }
 
+  // --- ptime (negotiated packetization interval) ---
+  if (!carrier?.ptimeMs || !ALLOWED_PTIME_MS.has(carrier.ptimeMs)) {
+    errors.push(
+      `carrier.ptimeMs must be one of ${[...ALLOWED_PTIME_MS].join(", ")} ms, got ${carrier?.ptimeMs}`,
+    );
+  }
+
+  // --- DTMF mode ---
+  if (!carrier?.dtmfMode || !ALLOWED_DTMF_MODES.has(carrier.dtmfMode)) {
+    errors.push(
+      `carrier.dtmfMode must be one of ${[...ALLOWED_DTMF_MODES].join(", ")}, got "${carrier?.dtmfMode}"`,
+    );
+  }
+
   // --- RTP port range ---
   const { rtpPortRangeStart, rtpPortRangeEnd } = carrier ?? {};
   if (
@@ -196,13 +343,27 @@ export function validateVoicePbxPilotConfig(
   }
 
   // --- auth mode ---
-  if (
-    carrier?.authMode === "register" &&
-    !isNonEmptyString(carrier?.registerUsername)
-  ) {
-    errors.push(
-      "carrier.registerUsername must be set when authMode is register",
-    );
+  if (carrier?.authMode === "register") {
+    if (!isNonEmptyString(carrier?.registerUsername)) {
+      errors.push(
+        "carrier.registerUsername must be set when authMode is register",
+      );
+    }
+    if (!isNonEmptyString(carrier?.registrarUri)) {
+      errors.push(
+        "carrier.registrarUri must be set when authMode is register (the carrier's registrar/SBC URI that the outbound REGISTER targets)",
+      );
+    } else {
+      const registrarHost = extractSipHost(carrier.registrarUri);
+      if (
+        isNonEmptyString(carrier?.externalSignalingAddress) &&
+        registrarHost === carrier.externalSignalingAddress
+      ) {
+        errors.push(
+          `carrier.registrarUri ("${carrier.registrarUri}") must not point at this PBX's own externalSignalingAddress ("${carrier.externalSignalingAddress}") — REGISTER must target the carrier's registrar, not this PBX itself`,
+        );
+      }
+    }
   }
 
   // --- OPTIONS qualify ---
@@ -255,6 +416,23 @@ export function validateVoicePbxPilotConfig(
   pushIfMissing(errors, gce?.instanceName, "gce.instanceName must be set");
   pushIfMissing(errors, gce?.machineType, "gce.machineType must be set");
 
+  // --- GCE: dedicated pilot network (never the implicit default VPC) ---
+  pushIfMissing(errors, gce?.vpcNetwork, "gce.vpcNetwork must be set");
+  pushIfMissing(errors, gce?.subnetwork, "gce.subnetwork must be set");
+
+  // --- GCE: DNS record (both fields required together, or neither) ---
+  const hasDnsRecordName = isNonEmptyString(gce?.dnsRecordName);
+  const hasDnsManagedZone = isNonEmptyString(gce?.dnsManagedZone);
+  if (hasDnsRecordName !== hasDnsManagedZone) {
+    errors.push(
+      "gce.dnsRecordName and gce.dnsManagedZone must be set together or not at all (fail closed on a dangling DNS reference)",
+    );
+  } else if (hasDnsRecordName && !/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}\.?$/i.test(gce!.dnsRecordName!)) {
+    errors.push(
+      `gce.dnsRecordName must be a fully-qualified domain name, got "${gce?.dnsRecordName}"`,
+    );
+  }
+
   // --- GCE: pilot sizing assumptions ---
   if (
     !Number.isInteger(gce?.bootDiskSizeGb) ||
@@ -287,6 +465,13 @@ export function validateVoicePbxPilotConfig(
         errors.push(
           `gce.serviceAccountRoles must not include broad role "${role}" (minimal permissions only)`,
         );
+      } else if (!ALLOWED_SERVICE_ACCOUNT_ROLES.has(role)) {
+        // A denylist alone cannot reject a role it was never told about
+        // (e.g. roles/resourcemanager.projectIamAdmin); the allowlist is
+        // the actual fail-closed gate.
+        errors.push(
+          `gce.serviceAccountRoles contains "${role}", which is not an approved minimal-permission role (allowed: ${[...ALLOWED_SERVICE_ACCOUNT_ROLES].join(", ")})`,
+        );
       }
     }
   }
@@ -298,16 +483,38 @@ export function validateVoicePbxPilotConfig(
     );
   } else {
     for (const cidr of gce.adminAccessCidrs) {
+      if (!isNonEmptyString(cidr)) {
+        errors.push(
+          "gce.adminAccessCidrs contains an empty CIDR entry (fail closed)",
+        );
+        continue;
+      }
       if (isWildcardCidr(cidr)) {
         errors.push(
           `gce.adminAccessCidrs must not contain a wildcard CIDR "${cidr}" (admin must be private/IAP only)`,
         );
-      } else if (
-        cidr !== IAP_ADMIN_CIDR &&
-        !isPrivateOrLocalAddress(cidr.split("/")[0] ?? "")
-      ) {
+        continue;
+      }
+      if (cidr === IAP_ADMIN_CIDR) {
+        continue;
+      }
+      if (!isValidCidr(cidr)) {
+        errors.push(`gce.adminAccessCidrs contains an invalid CIDR "${cidr}"`);
+        continue;
+      }
+      if (isZeroLengthPrefixCidr(cidr)) {
         errors.push(
-          `gce.adminAccessCidrs entry "${cidr}" must be the IAP range (${IAP_ADMIN_CIDR}) or a private address`,
+          `gce.adminAccessCidrs entry "${cidr}" has a zero-length prefix, which covers every address just like a wildcard (fail closed)`,
+        );
+        continue;
+      }
+      // Checking only the first octet (e.g. "10.x") previously let a wide
+      // prefix like "10.0.0.0/7" pass even though that /7 actually spans
+      // into the public 11.0.0.0/8 block; require the whole range to be
+      // contained within a single RFC1918 block instead.
+      if (!isCidrFullyWithinPrivateRange(cidr)) {
+        errors.push(
+          `gce.adminAccessCidrs entry "${cidr}" must be the IAP range (${IAP_ADMIN_CIDR}) or fully contained within a single RFC1918 private block (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)`,
         );
       }
     }

@@ -172,10 +172,154 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     expectedErrorSubstring:
       "carrier.registerUsername must be set when authMode is register",
   },
+  {
+    name: "zero-length prefix carrier signaling CIDR",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, signalingCidrs: ["203.0.113.1/0"] },
+    },
+    expectedErrorSubstring: "carrier.signalingCidrs entry",
+  },
+  {
+    name: "zero-length prefix carrier media CIDR (non-canonical IP before the slash)",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, mediaCidrs: ["198.51.100.1/00"] },
+    },
+    expectedErrorSubstring: "carrier.mediaCidrs entry",
+  },
+  {
+    name: "zero-length prefix admin access CIDR",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, adminAccessCidrs: ["10.0.0.1/0"] },
+    },
+    expectedErrorSubstring: "zero-length prefix",
+  },
+  {
+    name: "admin access CIDR prefix spans outside a single RFC1918 block",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, adminAccessCidrs: ["10.0.0.0/7"] },
+    },
+    expectedErrorSubstring: "must be the IAP range",
+  },
+  {
+    name: "admin access CIDR has a malformed prefix",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, adminAccessCidrs: ["10.0.0.1/garbage"] },
+    },
+    expectedErrorSubstring: "gce.adminAccessCidrs contains an invalid CIDR",
+  },
+  {
+    name: "privileged service account role not on the allowlist",
+    config: {
+      ...clone(),
+      gce: {
+        ...clone().gce,
+        serviceAccountRoles: ["roles/resourcemanager.projectIamAdmin"],
+      },
+    },
+    expectedErrorSubstring: "not an approved minimal-permission role",
+  },
+  {
+    name: "register auth mode missing registrarUri",
+    config: registerAuthModeMissingRegistrarUri(),
+    expectedErrorSubstring:
+      "carrier.registrarUri must be set when authMode is register",
+  },
+  {
+    name: "register auth mode registrarUri points at this PBX's own address",
+    config: {
+      ...clone(),
+      carrier: {
+        ...clone().carrier,
+        registrarUri: "sip:192.0.2.10:5061",
+      },
+    },
+    expectedErrorSubstring: "must not point at this PBX's own",
+  },
+  {
+    name: "TLS transport missing certificate/key/trust configuration",
+    config: tlsTransportMissingTlsConfig(),
+    expectedErrorSubstring:
+      "carrier.tls must be set when signalingTransport is tls",
+  },
+  {
+    name: "TLS transport with an inline secret instead of a Secret Manager reference",
+    config: {
+      ...clone(),
+      carrier: {
+        ...clone().carrier,
+        tls: {
+          ...clone().carrier.tls!,
+          certSecretRef: "hunter2-not-a-secret-ref",
+        },
+      },
+    },
+    expectedErrorSubstring:
+      "carrier.tls.certSecretRef must be a Secret Manager resource reference",
+  },
+  {
+    name: "unapproved ptimeMs value",
+    config: { ...clone(), carrier: { ...clone().carrier, ptimeMs: 40 } },
+    expectedErrorSubstring: "carrier.ptimeMs must be one of",
+  },
+  {
+    name: "invalid DTMF mode",
+    config: {
+      ...clone(),
+      carrier: {
+        ...clone().carrier,
+        dtmfMode: "sip-info" as unknown as VoicePbxPilotConfig["carrier"]["dtmfMode"],
+      },
+    },
+    expectedErrorSubstring: "carrier.dtmfMode must be one of",
+  },
+  {
+    name: "websocketBindAddress diverges from ariBindAddress",
+    config: { ...clone(), websocketBindAddress: "10.0.0.5" },
+    expectedErrorSubstring: "must equal ariBindAddress",
+  },
+  {
+    name: "missing dedicated pilot VPC network",
+    config: { ...clone(), gce: { ...clone().gce, vpcNetwork: "" } },
+    expectedErrorSubstring: "gce.vpcNetwork must be set",
+  },
+  {
+    name: "missing dedicated pilot subnetwork",
+    config: { ...clone(), gce: { ...clone().gce, subnetwork: "" } },
+    expectedErrorSubstring: "gce.subnetwork must be set",
+  },
+  {
+    name: "DNS record name set without a managed zone",
+    config: dnsRecordNameWithoutManagedZone(),
+    expectedErrorSubstring:
+      "gce.dnsRecordName and gce.dnsManagedZone must be set together",
+  },
 ];
+
+function dnsRecordNameWithoutManagedZone(): VoicePbxPilotConfig {
+  const config = clone();
+  delete config.gce.dnsManagedZone;
+  return config;
+}
 
 function registerAuthModeMissingUsername(): VoicePbxPilotConfig {
   const config = clone();
   delete config.carrier.registerUsername;
+  return config;
+}
+
+function registerAuthModeMissingRegistrarUri(): VoicePbxPilotConfig {
+  const config = clone();
+  delete config.carrier.registrarUri;
+  return config;
+}
+
+function tlsTransportMissingTlsConfig(): VoicePbxPilotConfig {
+  const config = clone();
+  delete config.carrier.tls;
   return config;
 }

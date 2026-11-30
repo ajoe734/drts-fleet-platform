@@ -8,14 +8,19 @@
 ## 內容
 
 - `templates/*.template` — Asterisk（`pjsip.conf` / `extensions.conf` / `ari.conf` / `http.conf` /
-  `rtp.conf`）與 GCE 資源計畫（instance / firewall / service account / Secret Manager）範本，使用
+  `rtp.conf`）與 GCE 資源計畫（instance / firewall / service account / Secret Manager / reserved IP
+  與 DNS）範本，以及 Asterisk 版本/模組 pin 清單與媒體（codec/ptime/DTMF）契約範本，使用
   `{{TOKEN}}` 占位符。所有 CIDR、IP、project id 範例值皆取自 RFC 5737／RFC 3849 文件保留區段或明確
   標記為合成值，不代表任何已核准的真實電信商或 GCP 資源。
-- `lib/types.ts` — 試點設定的型別定義。
-- `lib/constants.ts` — 允許的 codec、服務帳號角色黑名單、IAP 管理網段、Secret Manager 參照格式等
+- `lib/types.ts` — 試點設定的型別定義，包含 TLS 憑證/金鑰/信任鏈設定、carrier 專屬 registrar URI、
+  ptime、以及 GCE VPC/subnetwork/DNS 欄位。
+- `lib/constants.ts` — 允許的 codec／ptime／DTMF、服務帳號角色允許清單（allowlist，非僅黑名單）、
+  RFC1918 私有網段定義、IAP 管理網段、Secret Manager 參照格式、Asterisk 版本/模組 pin 等
   fail-closed 門檻值。
-- `lib/validate.ts` — 在渲染前驗證設定；任何空值、萬用 CIDR（`0.0.0.0/0`）、公開 ARI/WebSocket
-  bind address、不在允許清單的 codec、非 Secret Manager 參照的秘密欄位、超出範圍的服務帳號角色
+- `lib/validate.ts` — 在渲染前驗證設定；任何空值、萬用或零長度前綴 CIDR（例如 `0.0.0.0/0` 或
+  `203.0.113.1/0`）、admin CIDR 未完整落在單一 RFC1918 區段內、公開 ARI/WebSocket bind address、
+  不在允許清單的 codec/ptime/DTMF、非 Secret Manager 參照的秘密欄位、不在允許清單的服務帳號角色、
+  register 模式缺少 registrar URI 或 registrar URI 指向本機位址、TLS 傳輸缺少憑證/金鑰/信任鏈設定
   等情況，回傳非空的錯誤清單並阻擋渲染（fail closed）。
 - `lib/render.ts` — 純字串樣板替換；只有在驗證通過後才會被呼叫。
 - `lib/index.ts` — `renderVoicePbxPilot(config)` 協調驗證與渲染，回傳

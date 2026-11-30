@@ -8,7 +8,7 @@
 type = transport
 protocol = {{SIGNALING_TRANSPORT}}
 bind = 0.0.0.0:{{SIGNALING_PORT}}
-external_signaling_address = {{EXTERNAL_SIGNALING_ADDRESS}}
+{{TLS_TRANSPORT_FIELDS}}external_signaling_address = {{EXTERNAL_SIGNALING_ADDRESS}}
 external_media_address = {{EXTERNAL_MEDIA_ADDRESS}}
 local_net = {{LOCAL_NET}}
 

@@ -1,10 +1,13 @@
 import {
   renderAriConf,
+  renderAsteriskBuildManifest,
   renderExtensionsConf,
   renderFirewallRulesPlan,
   renderGceInstancePlan,
   renderHttpConf,
+  renderMediaContractPlan,
   renderPjsipConf,
+  renderReservedIpAndDnsPlan,
   renderRtpConf,
   renderSecretManagerPlan,
   renderServiceAccountPlan,
@@ -41,6 +44,9 @@ export function renderVoicePbxPilot(
     "firewall-rules.yaml": renderFirewallRulesPlan(config),
     "service-account.yaml": renderServiceAccountPlan(config),
     "secret-manager-plan.yaml": renderSecretManagerPlan(config),
+    "reserved-ip-and-dns.yaml": renderReservedIpAndDnsPlan(config),
+    "asterisk-build-manifest.yaml": renderAsteriskBuildManifest(),
+    "media-contract.yaml": renderMediaContractPlan(config),
   };
 
   return { ok: true, errors: [], files };

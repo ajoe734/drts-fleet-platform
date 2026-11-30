@@ -17,7 +17,9 @@ instance:
   metadata:
     enable-oslogin: "TRUE"
   networkInterfaces:
-    - accessConfigs:
+    - network: {{VPC_NETWORK}}
+      subnetwork: {{SUBNETWORK}}
+      accessConfigs:
         - natIP: {{STATIC_IP_ADDRESS}}
           name: {{STATIC_IP_NAME}}
   serviceAccount:

@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import {
+  ASTERISK_PINNED_PACKAGE,
+  ASTERISK_PINNED_VERSION,
+  ASTERISK_REQUIRED_MODULES,
+} from "./constants";
+import { extractSipHost } from "./validate";
 import type { VoicePbxPilotConfig } from "./types";
 
 const TEMPLATES_DIR = join(__dirname, "..", "templates");
@@ -25,7 +31,7 @@ function toAsteriskList(values: string[]): string {
   return values.join(",");
 }
 
-function toYamlStringArray(values: string[]): string {
+function toYamlStringArray(values: readonly string[]): string {
   return JSON.stringify(values);
 }
 
@@ -45,6 +51,12 @@ function renderAuthSection(config: VoicePbxPilotConfig): {
       endpointAuthField: "",
     };
   }
+  // server_uri/client_uri must target the carrier's own registrar/SBC
+  // (carrier.registrarUri), never this PBX's own externalSignalingAddress —
+  // REGISTER is an outbound request to the carrier, not a loopback to
+  // ourselves. See docs.asterisk.org/.../Configuring-Outbound-Registrations.
+  const registrarUri = carrier.registrarUri!;
+  const registrarHost = extractSipHost(registrarUri);
   const authSection = [
     "[carrier-auth]",
     "type = auth",
@@ -56,12 +68,28 @@ function renderAuthSection(config: VoicePbxPilotConfig): {
     "type = registration",
     "transport = transport-carrier",
     "outbound_auth = carrier-auth",
-    `client_uri = sip:${carrier.registerUsername}@${carrier.externalSignalingAddress}`,
-    `server_uri = sip:${carrier.externalSignalingAddress}`,
+    `client_uri = sip:${carrier.registerUsername}@${registrarHost}`,
+    `server_uri = ${registrarUri}`,
     `contact_user = ${carrier.registerUsername}`,
     "",
   ].join("\n");
   return { authSection, endpointAuthField: "auth = carrier-auth" };
+}
+
+function renderTlsTransportFields(config: VoicePbxPilotConfig): string {
+  const { carrier } = config;
+  if (carrier.signalingTransport !== "tls") {
+    return "";
+  }
+  const tls = carrier.tls!;
+  return [
+    `cert_file = ${tls.certFile}`,
+    `priv_key_file = ${tls.privKeyFile}`,
+    `ca_list_file = ${tls.caListFile}`,
+    `verify_server = ${tls.verifyServer ? "yes" : "no"}`,
+    "method = tlsv1_2",
+    "",
+  ].join("\n");
 }
 
 export function renderPjsipConf(config: VoicePbxPilotConfig): string {
@@ -70,6 +98,7 @@ export function renderPjsipConf(config: VoicePbxPilotConfig): string {
   return substitute(readTemplate("pjsip.conf.template"), {
     SIGNALING_TRANSPORT: carrier.signalingTransport,
     SIGNALING_PORT: String(carrier.signalingPort),
+    TLS_TRANSPORT_FIELDS: renderTlsTransportFields(config),
     EXTERNAL_SIGNALING_ADDRESS: carrier.externalSignalingAddress,
     EXTERNAL_MEDIA_ADDRESS: carrier.externalMediaAddress,
     LOCAL_NET: carrier.localNet,
@@ -118,6 +147,8 @@ export function renderGceInstancePlan(config: VoicePbxPilotConfig): string {
     ZONE: gce.zone,
     MACHINE_TYPE: gce.machineType,
     BOOT_DISK_SIZE_GB: String(gce.bootDiskSizeGb),
+    VPC_NETWORK: gce.vpcNetwork,
+    SUBNETWORK: gce.subnetwork,
     STATIC_IP_ADDRESS: gce.staticIpAddress,
     STATIC_IP_NAME: gce.staticIpName,
     SERVICE_ACCOUNT_EMAIL: gce.serviceAccountEmail,
@@ -128,6 +159,10 @@ export function renderGceInstancePlan(config: VoicePbxPilotConfig): string {
 export function renderFirewallRulesPlan(config: VoicePbxPilotConfig): string {
   const { carrier, gce } = config;
   return substitute(readTemplate("firewall-rules.yaml.template"), {
+    VPC_NETWORK: gce.vpcNetwork,
+    SERVICE_ACCOUNT_EMAIL_YAML_LIST: toYamlStringArray([
+      gce.serviceAccountEmail,
+    ]),
     CARRIER_SIGNALING_CIDR_YAML_LIST: toYamlStringArray(carrier.signalingCidrs),
     SIGNALING_PROTOCOL: carrier.signalingTransport === "udp" ? "udp" : "tcp",
     SIGNALING_PORT: String(carrier.signalingPort),
@@ -137,6 +172,44 @@ export function renderFirewallRulesPlan(config: VoicePbxPilotConfig): string {
       carrier.rtpPortRangeEnd,
     ),
     ADMIN_ACCESS_CIDR_YAML_LIST: toYamlStringArray(gce.adminAccessCidrs),
+  });
+}
+
+export function renderReservedIpAndDnsPlan(config: VoicePbxPilotConfig): string {
+  const { gce } = config;
+  const hasDns = Boolean(gce.dnsRecordName && gce.dnsManagedZone);
+  return substitute(readTemplate("reserved-ip-and-dns.yaml.template"), {
+    STATIC_IP_NAME: gce.staticIpName,
+    STATIC_IP_ADDRESS: gce.staticIpAddress,
+    PROJECT_ID: gce.projectId,
+    REGION: gce.region,
+    DNS_RECORD_PRESENT: String(hasDns),
+    DNS_RECORD_NAME: gce.dnsRecordName ?? "null",
+    DNS_MANAGED_ZONE: gce.dnsManagedZone ?? "null",
+  });
+}
+
+export function renderAsteriskBuildManifest(): string {
+  return substitute(readTemplate("asterisk-build-manifest.yaml.template"), {
+    ASTERISK_PINNED_VERSION,
+    ASTERISK_PINNED_PACKAGE,
+    ASTERISK_REQUIRED_MODULES_YAML_LIST: toYamlStringArray(
+      ASTERISK_REQUIRED_MODULES,
+    ),
+  });
+}
+
+export function renderMediaContractPlan(config: VoicePbxPilotConfig): string {
+  const { carrier } = config;
+  return substitute(readTemplate("media-contract.yaml.template"), {
+    CODEC_ALLOW_YAML_LIST: toYamlStringArray(carrier.codecs),
+    PTIME_MS: String(carrier.ptimeMs),
+    DTMF_MODE: carrier.dtmfMode,
+    MEDIA_ENCRYPTION: carrier.mediaEncryption,
+    RTP_PORT_RANGE: toPortRange(
+      carrier.rtpPortRangeStart,
+      carrier.rtpPortRangeEnd,
+    ),
   });
 }
 
