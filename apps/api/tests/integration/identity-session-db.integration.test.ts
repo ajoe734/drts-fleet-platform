@@ -493,7 +493,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
       driverId,
     });
     const sessionA = await deviceService.register({
-      registrationCode: inviteA.registrationCode,
+      activationToken: inviteA.activationToken,
       deviceId: `pg-device-a-${randomUUID()}`,
       deviceLabel: "Primary Handset A",
     });
@@ -519,7 +519,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
       driverId,
     });
     const sessionB = await deviceService.register({
-      registrationCode: inviteB.registrationCode,
+      activationToken: inviteB.activationToken,
       deviceId: `pg-device-b-${randomUUID()}`,
       deviceLabel: "Replacement Handset B",
     });
@@ -674,11 +674,11 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
     const [regA, regB] = await Promise.all([
       serviceA.register({
-        registrationCode: inviteA.registrationCode,
+        activationToken: inviteA.activationToken,
         deviceId: `pg-conc-device-a-${randomUUID()}`,
       }),
       serviceB.register({
-        registrationCode: inviteB.registrationCode,
+        activationToken: inviteB.activationToken,
         deviceId: `pg-conc-device-b-${randomUUID()}`,
       }),
     ]);
@@ -813,11 +813,11 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
       const [regA, regB] = await Promise.all([
         serviceA.register({
-          registrationCode: inviteA.registrationCode,
+          activationToken: inviteA.activationToken,
           deviceId: `pg-pool1-device-a-${randomUUID()}`,
         }),
         serviceB.register({
-          registrationCode: inviteB.registrationCode,
+          activationToken: inviteB.activationToken,
           deviceId: `pg-pool1-device-b-${randomUUID()}`,
         }),
       ]);
@@ -890,7 +890,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
       await expect(
         serviceA.register({
-          registrationCode: inviteRollback.registrationCode,
+          activationToken: inviteRollback.activationToken,
           deviceId: `pg-pool1-device-rollback-${randomUUID()}`,
         }),
       ).rejects.toThrow("simulated pool1 refresh family failure");

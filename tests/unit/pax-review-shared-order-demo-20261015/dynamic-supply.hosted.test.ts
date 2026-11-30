@@ -277,7 +277,7 @@ describe.skipIf(!hostedPaymentEnabled)(
         driverId: fixture.driverId,
       });
       const registered = await b.sessions.register({
-        registrationCode: invitation.registrationCode,
+        activationToken: invitation.activationToken,
         deviceId: "pg-review-peer-device",
       });
       await b.profiles.prepareProfileAuthority(fixture.driverId);

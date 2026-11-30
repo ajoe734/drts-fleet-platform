@@ -117,7 +117,7 @@ describe("dynamic persisted driver authority across preexisting consumers", () =
     ).toBe(false);
     const invitation = await create(p);
     const registered = await p.b.session.register({
-      registrationCode: invitation.registrationCode,
+      activationToken: invitation.activationToken,
       deviceId: "review-peer-device",
     });
     expect(registered.driverId).toBe("pax-review-peer-driver");
@@ -142,7 +142,7 @@ describe("dynamic persisted driver authority across preexisting consumers", () =
     const invitation = await create(p, "suspended");
     await expect(
       p.b.session.register({
-        registrationCode: invitation.registrationCode,
+        activationToken: invitation.activationToken,
         deviceId: "review-suspended-device",
       }),
     ).rejects.toMatchObject({ code: "DRIVER_AUTH_SUSPENDED" });

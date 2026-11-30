@@ -935,7 +935,7 @@ export type RegisterDriverDeviceCommand = {
 } & (
   | {
       registrationCode: string;
-      registrationContact?: string;
+      registrationContact: string;
       activationToken?: never;
     }
   | {
@@ -1025,12 +1025,11 @@ export interface DriverDeviceBindingRecord {
 
 export interface IssueDriverDeviceInvitationCommand {
   driverId: string;
-  registrationCode?: string;
   expiresInHours?: number;
 }
 
 export interface RevokeDriverDeviceInvitationCommand {
-  registrationCode: string;
+  activationToken: string;
 }
 
 export interface TenantPartnerSummary {

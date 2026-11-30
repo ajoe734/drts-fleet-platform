@@ -226,30 +226,12 @@ export async function runNormalPartnerJourney(
     await step(
       "Issue real device invitation and register it in Driver UI",
       async () => {
-        const invitation = await fixture.fixture.call<{
-          registrationCode: string;
+        const { activationToken } = await fixture.fixture.call<{
+          activationToken: string;
         }>("auth/driver/device/invite", fixture.platform, "POST", {
           driverId: supply.driverId,
         });
-        expect(invitation.registrationCode).toBeTruthy();
-        await driver.goto(`${DRIVER}/onboarding`);
-        await expect(
-          driver.getByLabel("裝置註冊碼", { exact: true }),
-        ).toBeVisible();
-        const legacyMode = driver.getByRole("button", {
-          name: "使用舊版註冊碼",
-          exact: true,
-        });
-        if (await legacyMode.count()) await legacyMode.click();
-        await expect(
-          driver.getByLabel("登記手機號碼", { exact: true }),
-        ).toHaveCount(0);
-        await driver
-          .getByLabel("裝置註冊碼", { exact: true })
-          .fill(invitation.registrationCode);
-        await expect(
-          driver.getByLabel("裝置註冊碼", { exact: true }),
-        ).toHaveValue(invitation.registrationCode);
+        expect(activationToken).toBeTruthy();
         const [registered] = await Promise.all([
           driver.waitForResponse(
             (response) =>
@@ -257,14 +239,10 @@ export async function runNormalPartnerJourney(
                 "/auth/driver/device/register",
               ) && response.request().method() === "POST",
           ),
-          driver
-            .getByRole("button", { name: "註冊此裝置", exact: true })
-            .click(),
+          driver.goto(`${DRIVER}/driver-activate#token=${encodeURIComponent(activationToken)}`),
         ]);
         expect(registered.status()).toBe(201);
-        await expect(
-          driver.getByLabel("裝置註冊碼", { exact: true }),
-        ).toHaveCount(0);
+        await expect(driver).not.toHaveURL(/\/driver-activate/);
         await driver.getByText("任務", { exact: true }).first().click();
         await expect(driver).toHaveURL(/\/jobs$/);
         // Normal device-bound foreground producer sends actual ingestion requests.

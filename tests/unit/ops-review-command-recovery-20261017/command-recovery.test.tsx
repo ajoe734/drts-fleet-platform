@@ -215,7 +215,7 @@ function trialInvitationPage() {
         if (path === "/api/auth/driver/device/invite")
           return Response.json({
             success: true,
-            data: { registrationCode: "SIM-unit-single-use-registration" },
+            data: { activationToken: "SIM_unit_single_use_activation" },
           });
         if (
           /^\/api\/regulatory-registry\/drivers\/[^/]+\/work-state$/.test(path)
@@ -245,7 +245,7 @@ it.each(["pax-trial-driver-1", "pax-trial-driver-3"])(
     fireEvent.change(select, { target: { value: driverId } });
     expect((select as HTMLSelectElement).value).toBe(driverId);
     fireEvent.click(
-      screen.getByRole("button", { name: "發出既有司機裝置註冊碼" }),
+      screen.getByRole("button", { name: "發出司機裝置啟用連結" }),
     );
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]).toMatchObject({
@@ -255,8 +255,8 @@ it.each(["pax-trial-driver-1", "pax-trial-driver-3"])(
     expect(posts[0]!.key).toMatch(/^[0-9a-f-]{36}$/);
     await waitFor(() =>
       expect(
-        (screen.getByLabelText("演練裝置註冊碼") as HTMLInputElement).value,
-      ).toBe("SIM-unit-single-use-registration"),
+        (screen.getByLabelText("演練裝置啟用連結") as HTMLInputElement).value,
+      ).toBe(new URL("/review-driver/driver-activate#token=SIM_unit_single_use_activation", window.location.origin).href),
     );
   },
 );
@@ -283,7 +283,7 @@ it("keeps the original review driver default and exposes all three explicitly sy
       .getAttribute("href"),
   ).toBe("/review-driver/onboarding");
   fireEvent.click(
-    screen.getByRole("button", { name: "發出既有司機裝置註冊碼" }),
+    screen.getByRole("button", { name: "發出司機裝置啟用連結" }),
   );
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0]).toMatchObject({

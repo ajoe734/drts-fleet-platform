@@ -84,7 +84,7 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
     if (channel === "sms") {
       return this.sendSms(
         payload.recipient,
-        `DRTS 司機資格已核可。啟用 App ${message.link}\n手動驗證碼 ${payload.registrationCode}，限用一次，有效至 ${message.expiresAt}（台灣時間）。`,
+        `DRTS 司機資格已核可。啟用 App ${message.link}\n手動註冊請輸入車隊登記手機及六位數註冊碼 ${payload.registrationCode}，限用一次，有效至 ${message.expiresAt}（台灣時間）。`,
       );
     }
     return this.sendEmail(

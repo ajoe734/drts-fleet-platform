@@ -72,6 +72,7 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   "plaintextKey",
   "invitation",
   "registrationCode",
+  "activationToken",
   "cookie",
   "authorization",
   "x-drts-authorization",

@@ -1762,9 +1762,9 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         if (path === "/api/auth/driver/device/invite") {
           expect(body.driverId).toBe(driverId);
           stageBTrace.push("invite");
-          payload = { registrationCode: "synthetic-invitation" };
+          payload = { activationToken: "synthetic-invitation" };
         } else if (path === "/api/auth/driver/device/invite/revoke") {
-          expect(body.registrationCode).toBe("synthetic-invitation");
+          expect(body.activationToken).toBe("synthetic-invitation");
           stageBTrace.push("probe-invitation-revoked");
           if (failure === "probe-revoke")
             throw new Error("probe revoke transport failed");
