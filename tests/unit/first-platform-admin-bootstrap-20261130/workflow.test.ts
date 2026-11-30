@@ -1,0 +1,98 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+// Use ESLint's declared YAML dependency without adding a workflow dependency.
+const require = createRequire(import.meta.url);
+const { load } = createRequire(require.resolve("eslint/package.json"))(
+  "js-yaml",
+);
+
+type Step = {
+  name?: string;
+  if?: string;
+  uses?: string;
+  run?: string;
+  with?: Record<string, string>;
+  env?: Record<string, string>;
+};
+const workflowPath = path.resolve(
+  __dirname,
+  "../../../.github/workflows/bootstrap-first-platform-admin.yml",
+);
+const raw = readFileSync(workflowPath, "utf8");
+const workflow = load(raw) as {
+  on: { workflow_dispatch: { inputs: Record<string, { options?: string[] }> } };
+  jobs: {
+    bootstrap: {
+      environment: string;
+      env: Record<string, string>;
+      steps: Step[];
+    };
+  };
+};
+const job = workflow.jobs.bootstrap;
+const step = (name: string) => {
+  const found = job.steps.find((s) => s.name === name);
+  expect(found, name).toBeDefined();
+  return found!;
+};
+
+describe("bootstrap-first-platform-admin workflow", () => {
+  it("never takes the email as a workflow input (public repo and logs)", () => {
+    const inputs = workflow.on.workflow_dispatch.inputs;
+    expect(Object.keys(inputs).sort()).toEqual(["reason", "target"]);
+    expect(inputs.target!.options).toEqual(["staging", "production"]);
+    // The address only reaches the job from Secret Manager.
+    expect(raw).toContain(
+      "BOOTSTRAP_ADMIN_EMAIL=${SECRET_PREFIX}-bootstrap-admin-email:latest",
+    );
+    expect(raw).not.toMatch(/BOOTSTRAP_ADMIN_EMAIL=\$\{\{/);
+  });
+
+  it("runs under the target's GitHub environment so its reviewer gate applies", () => {
+    expect(job.environment).toBe("${{ inputs.target }}");
+  });
+
+  it("selects staging or production configuration explicitly, with no cross-target fallback", () => {
+    expect(raw).not.toMatch(/inputs\.target == '[a-z]+' && (vars|secrets)\./);
+    const cfg = step("Validate input and resolve target configuration").run!;
+    expect(cfg).toContain('project="$STAGING_PROJECT_ID"');
+    expect(cfg).toContain('project="$PROD_PROJECT_ID"');
+    expect(cfg).toContain("Missing ${TARGET} configuration");
+    const staging = step("Authenticate to staging");
+    const production = step("Authenticate to production");
+    expect(staging.if).toContain("inputs.target == 'staging'");
+    expect(staging.with!.workload_identity_provider).toContain(
+      "secrets.STAGING_WIF_PROVIDER",
+    );
+    expect(production.if).toContain("inputs.target == 'production'");
+    expect(production.with!.workload_identity_provider).toContain(
+      "secrets.PROD_WIF_PROVIDER",
+    );
+  });
+
+  it("rejects reasons that could carry an address or break the env delimiter", () => {
+    const cfg = step("Validate input and resolve target configuration").run!;
+    expect(cfg).toContain('"$REASON" == *"@"*');
+    expect(cfg).toContain('"$REASON" == *"~"*');
+  });
+
+  it("runs the CLI from the deployed API image pinned by digest, with the runtime identity", () => {
+    expect(
+      step("Resolve the deployed API image and required secrets").run,
+    ).toContain("@sha256:[a-f0-9]{64}$");
+    const run = step("Run the bootstrap job").run!;
+    expect(run).toContain('--image "$IMAGE"');
+    expect(run).toContain("--args dist/cli/bootstrap-first-platform-admin.js");
+    expect(run).toContain('--service-account "$RUNTIME_SA"');
+    expect(run).toContain("BOOTSTRAP_EVIDENCE_REF=${RUN_URL}");
+    expect(run).toContain("--max-retries 0");
+  });
+
+  it("refuses to print job output that still contains an address", () => {
+    const show = step("Show the job result (masked email only)").run!;
+    expect(show).toContain("refusing to print it");
+  });
+});
