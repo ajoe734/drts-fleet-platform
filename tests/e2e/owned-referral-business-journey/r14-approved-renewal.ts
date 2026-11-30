@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Page, Request, Response, Route } from "@playwright/test";
 import type {
+  SupplyDispatchBlockReason,
   SupplyDocumentType,
   SupplyRenewalSubmissionType,
 } from "@drts/contracts";
@@ -1007,6 +1008,8 @@ const ALLOWED_EXPIRED_DRIVER_READINESS_REASONS = new Set([
   "DRIVER_LICENSE_EXPIRED",
   "DRIVER_REGISTRATION_EXPIRED",
 ]);
+const ALLOWED_EXPIRED_VEHICLE_REGISTRY_REASONS: ReadonlySet<string> =
+  new Set<SupplyDispatchBlockReason>(["contract_expired", "insurance_expired"]);
 const ALLOWED_EXPIRED_VEHICLE_READINESS_REASONS = new Set([
   "INSURANCE_EXPIRED",
   "CONTRACT_INACTIVE",
@@ -1143,10 +1146,10 @@ export async function runR14StageBRenewalLifecycle(
       vehicleInsuranceBefore.lifecycleStatus === "expired" &&
       vehicleOffboardingBefore.status === "none" &&
       vehicleDispatchBefore.eligible === false &&
-      vehicleBlockedBefore.includes("insurance_invalid") &&
-      vehicleBlockedBefore.includes("contract_inactive") &&
+      vehicleBlockedBefore.includes("insurance_expired") &&
+      vehicleBlockedBefore.includes("contract_expired") &&
       vehicleBlockedBefore.every((r) =>
-        ["insurance_invalid", "contract_inactive"].includes(r),
+        ALLOWED_EXPIRED_VEHICLE_REGISTRY_REASONS.has(r),
       ),
     "r14-stage-b:vehicle-pre-renewal-registry-state-invalid",
   );

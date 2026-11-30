@@ -369,10 +369,16 @@ describe("R14 Stage B actual Registry DTO contract", () => {
         debrandingRequired: true,
       });
     if (failure.startsWith("missing-")) {
-      const vehicle = service.listVehicles().find((v) => v.vehicleId === vehicleId)!;
+      const vehicle = service
+        .listVehicles()
+        .find((v) => v.vehicleId === vehicleId)!;
       vehicle.supplyLifecycle.dispatch.blockedReasons =
-        vehicle.supplyLifecycle.dispatch.blockedReasons.filter((reason) =>
-          reason !== (failure === "missing-contract-expiry" ? "contract_expired" : "insurance_expired"),
+        vehicle.supplyLifecycle.dispatch.blockedReasons.filter(
+          (reason) =>
+            reason !==
+            (failure === "missing-contract-expiry"
+              ? "contract_expired"
+              : "insurance_expired"),
         );
       // Malformed boundary response: keep lifecycle expiry while omitting one
       // reason so the consumer must require both real reasons independently.
