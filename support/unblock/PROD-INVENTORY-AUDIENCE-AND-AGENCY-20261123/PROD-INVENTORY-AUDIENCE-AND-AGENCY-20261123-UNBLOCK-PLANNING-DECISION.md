@@ -43,7 +43,7 @@
 
 1. **Supervisor 協調原發布線。** Pi 保留原盤點／發布協調 lane；既有 SR-LIVE-ENTRY-001（Codex／Claude2，blocked）負責將確切 backendServices、regional networkEndpointGroups 的讀取差額與實際入口來源對齊。先查既有授權身份／已驗 metadata 是否可用；需要額外權限時列明缺少的具體資源與既有授權差額，交原維運流程處理。本 helper 不授權 IAM 寫入、切換身份或重試同 identity 403。
 2. **核實 agency 選定與 image 拒絕邊界。** 從原 topology／部署來源證明選定的 agency service，不能從 404 猜替代名。對 API／bank 的 IMAGE_CONTRACT，交出固定安全診斷下的最小可重現資料形狀與正式 validator 路徑；此 category 本身不能判定是現況部署或 collector 缺陷。若證實 source defect，由原 reviewer 決定 reopen；Supervisor 先核對 write_scopes／並行衝突，再由原 owner 修補，超出原 scope 時先記錄正確 producer。不得放寬契約、輸出 raw metadata／secret 或在本 helper 修改產品。
-3. **保留既有正式驗收工作。** SR-ACCEPT-001（Claude／Codex2，todo）繼續保留 audience／agency 與其他正式證據缺口；其目前 CI 修復 next 不由本 helper 覆蓋。registry、secret-version、public-entry-config、IAP／effective IAM、runtime provenance、restore 與完整角色旅程等原缺口仍由原任務處理，不以本規劃縮減。
+3. **保留既有正式驗收工作。** SR-ACCEPT-001（現任 Codex／Codex2，todo）繼續保留 audience／agency 與其他正式證據缺口；Chairman 已於 2026-11-30T05:03:36Z 將 owner 由 Claude 改派 Codex，reviewer 不變。其目前依賴／驗收交接 next 不由本 helper 覆蓋，未解除依賴或授權立即 dispatch。registry、secret-version、public-entry-config、IAP／effective IAM、runtime provenance、restore 與完整角色旅程等原缺口仍由原任務處理，不以本規劃縮減。
 4. **有新實證才恢復父卡驗收。** 新證據須有 project405416046689、實際 backend numeric id 字串、`/projects/<number>/global/backendServices/<id>` audience、唯一 backend／NEG／observed API／bank service，以及 agency Run／revision／policy metadata。原 owner 核對原 collector／serializer及證據版本、hash、run／attempt後交 Gemini2。僅來源真的變更或等效已驗證資料交回時才 dispatch；不重開 partial 執行卡、不另造 release ref、不以 dev metadata 冒 production。
 
 這些是原 parent 及既有任務的接辦路由，不宣稱新 producer 已建立或擴 scope 已批准。正式新工作若需登記，由 Supervisor 先寫入 machine truth。產品／部署／PG／browser／外部接受條件均未由本 helper 驗證；本 VM 未啟動產品、preview、browser test server 或 Docker。
@@ -57,13 +57,13 @@
 | note parent，寫入 1229 字 parent_next             | Dispatched worker cannot mutate a different task                   | parent next 尚未更新。                     |
 | assign helper Codex2 Codex，附 TASK_METADATA_JSON | Dispatched workers must use their assigned task lifecycle commands | helper 的 blocked disposition 尚未持久化。 |
 
-原始 argv、退出碼、stdout／stderr、前後 slices 與本輪來源 receipts 在 evidence root 的 `planning-evidence.json`。精確請求在 `supervisor-request.json`，包含前置候選／角色、1229 字 parent_next 及以下 helper metadata：
+原始 argv、退出碼、stdout／stderr、前後 slices 與本輪來源 receipts 在 evidence root 的 `planning-evidence.json`。初次請求 `supervisor-request.json` 保留不覆寫；最新精確請求為 `supervisor-request-20261130T052147Z.json`，修正現任 SR-ACCEPT-001 owner 並保留其 next，包含前置候選／角色、parent_next 及以下 helper metadata：
 
 ```json
 {
   "resolved_parent_status": "blocked",
   "resolved_parent_waiting_for": "Pi",
-  "resolved_parent_next": "<supervisor-request.json 的 parent_next 原文>"
+  "resolved_parent_next": "<supervisor-request-20261130T052147Z.json 的 parent_next 原文>"
 }
 ```
 
@@ -73,7 +73,7 @@ Pi 是目前 parent.waiting_for 及原發布盤點協調 lane；不是重開 Pi 
 
 ```bash
 CLI=/home/lupin/workspace/drts-fleet-platform/.artifacts/releases/orchestrator-3d94cf013c41/tools/development-orchestrator/bin/ai-status.sh
-REQUEST=/home/lupin/workspace/drts-fleet-platform/.local/prod-inventory-audience-unblock-planning-20261130/supervisor-request.json
+REQUEST=/home/lupin/workspace/drts-fleet-platform/.local/prod-inventory-audience-unblock-planning-20261130/supervisor-request-20261130T052147Z.json
 PARENT=PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123
 HELPER=PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123-UNBLOCK-PLANNING-DECISION
 TASK_METADATA_JSON=$(jq -c '.helper_metadata' "$REQUEST") \
@@ -84,6 +84,12 @@ AI_NAME=Supervisor "$CLI" note "$PARENT" "$(jq -r '.parent_next' "$REQUEST")"
 ```
 
 **上述寫入並讀回成功前，不 handoff／合併。** 成功後 owner 核對本機、普通 push 的遠端及 PR head 一致，使用完整 CANDIDATE_SHA／CANDIDATE_BRANCH／PR_URL 交指定 reviewer Codex。helper 的 merge 仍保持 parent blocked／Pi；只有剩餘 blocker 真正解決後，Supervisor 依新實證走原 lifecycle 恢復驗收。
+
+### 2026-11-30 05:21Z 續接差額
+
+重讀正式單卡 slice 後修正上列 SR-ACCEPT-001 路由；原 parent 仍 blocked／Pi，candidate／generation／review／merge 及五份來源 size／hash 未變。parent next 與 helper 三項 disposition 仍未持久化；本 worker 不重試已拒絕的跨卡 note／assign，也不移除 dispatch fence。等待 genuine Supervisor 的兩項正式寫入是本 helper 的具體 blocker，透過指定 release CLI 記錄 blocked／waiting_for Supervisor；成功 readback 後才由原 owner 續作 ready／handoff。
+
+原 prepared SHA `d3e25749fd59657c02887a57ed6c4e7cd80c236d` 的 CI run46357451062 已 completed／success（19 success、1 skipped），integration trunk run46357451080 亦 completed／success（含 skips）。這些是原 SHA 的 hosted 結果，不適用於本次追加路由修正的新 SHA，亦不構成 production audience／agency acceptance。本次只執行相稱的文件檢查；命令、退出碼、新 SHA、普通 push／PR equality 與狀態讀回另存 `continuation-20261130T052147Z.json`，不覆寫原 `checks.json`／`publication.json`。
 
 ## §0.7 驗收與驗證表
 

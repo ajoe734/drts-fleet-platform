@@ -15,8 +15,9 @@ agency metadata 的 required_acceptance。正式 run46259948343 attempt1
 
 Supervisor 協調原發布盤點 lane Pi 與既有 SR-LIVE-ENTRY-001 owner Codex，
 取得確切讀取授權差額或等效已核實 metadata、真正 agency 選定來源及
-IMAGE_CONTRACT 最小安全定位；SR-ACCEPT-001 owner Claude 保留正式缺口及
-目前 CI 修復 next。新證據到位後，原 owner Codex2／reviewer Gemini2
+IMAGE_CONTRACT 最小安全定位；SR-ACCEPT-001 現任 owner Codex 保留正式缺口及
+目前依賴／驗收交接 next（Chairman 已於 2026-11-30T05:03:36Z 改派，reviewer
+仍為 Codex2）。新證據到位後，原 owner Codex2／reviewer Gemini2
 恢復原驗收。無差額不重派、不同身份不擅自重試、不改 IAM／DNS／OAuth、
 不重開已完成的 partial 執行卡、不猜服務名稱。
 
