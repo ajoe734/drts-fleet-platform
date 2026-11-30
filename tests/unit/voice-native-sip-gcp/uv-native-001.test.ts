@@ -194,6 +194,12 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
     expect(sent[0]).toMatchObject({
       type: "session.update",
       session: {
+        // The GA `session.update` payload requires this discriminator and
+        // permits only a single output modality -- never both "text" and
+        // "audio" together (review-270f948b R1a/R1b,
+        // https://developers.openai.com/api/reference/resources/realtime).
+        type: "realtime",
+        output_modalities: ["audio"],
         audio: {
           input: { format: { type: "audio/pcmu" }, turn_detection: { type: "server_vad" } },
           output: { format: { type: "audio/pcmu" } },
@@ -204,6 +210,33 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
     // The retired beta header must never be sent on the GA session (R1).
     expect(transport.headers["OpenAI-Beta"]).toBeUndefined();
     expect(built.events).toContainEqual({ kind: "session_ready", sessionId: "sess_1" });
+  });
+
+  it("requests only the supported audio output modality on response.create (R1c)", async () => {
+    const built = buildSession();
+    const transport = await connectAndReady(built);
+    built.session.requestResponse();
+    const sent = transport.sentClientEvents();
+    expect(sent.at(-1)).toMatchObject({
+      type: "response.create",
+      response: { output_modalities: ["audio"] },
+    });
+  });
+
+  it("rejects connect() for a pcm16 profile whose declared sample rate does not match the GA-fixed 24000 Hz PCM wire rate (R7)", async () => {
+    const built = buildSession({
+      profile: { ...FIXTURE_PROFILE, inputAudioFormat: "pcm16", outputAudioFormat: "pcm16", sampleRateHz: 16000 },
+    });
+    await expect(built.session.connect()).rejects.toMatchObject({ code: "NATIVE_VOICE_UNSUPPORTED_PCM_RATE" });
+    expect(built.transports).toHaveLength(0);
+  });
+
+  it("accepts connect() for a pcm16 profile declared at the GA-fixed 24000 Hz PCM wire rate", async () => {
+    const built = buildSession({
+      profile: { ...FIXTURE_PROFILE, inputAudioFormat: "pcm16", outputAudioFormat: "pcm16", sampleRateHz: 24000 },
+    });
+    await connectAndReady(built);
+    expect(built.session.isConnected()).toBe(true);
   });
 
   it("fails closed instead of connecting when the profile claims a verified production account", async () => {
@@ -922,6 +955,42 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       expect(outcome).toBe("rejected");
     });
 
+    it("terminate() settles the pending connect() even when the transport never fires any event at all (R3e)", async () => {
+      const built = buildSession();
+      const connectPromise = built.session.connect();
+      built.session.terminate();
+      const outcome = await Promise.race([
+        connectPromise.then(() => "resolved" as const, () => "rejected" as const),
+        new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 40)),
+      ]);
+      expect(outcome).toBe("rejected");
+      expect(built.transports[0]!.readyState).toBe(FakeNativeVoiceTransport.CLOSED);
+    });
+
+    for (const failure of ["error", "close"] as const) {
+      it(`a pre-open transport ${failure} cannot later be promoted by a late "open" (R6)`, async () => {
+        const built = buildSession();
+        const connectPromise = built.session.connect();
+        const transport = built.transports[0]!;
+        if (failure === "error") transport.transportError("synthetic pre-open failure");
+        else transport.close();
+        await expect(connectPromise).rejects.toBeInstanceOf(NativeVoiceSessionError);
+        // The attempt already concluded; a late "open" (and a session.created
+        // racing it) must never promote this transport to established.
+        transport.fire("open", {});
+        transport.serverEvent({
+          event_id: "evt_late_session_created",
+          type: "session.created",
+          session: { id: "sess_abandoned" },
+        });
+        expect({
+          connected: built.session.isConnected(),
+          sent: transport.sentClientEvents().length,
+          readyEvents: built.events.filter((e) => e.kind === "session_ready").length,
+        }).toEqual({ connected: false, sent: 0, readyEvents: 0 });
+      });
+    }
+
     it("concurrent connect() calls share a single in-flight transport", async () => {
       const built = buildSession();
       const p1 = built.session.connect();
@@ -931,17 +1000,20 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       expect(built.transports).toHaveLength(1);
     });
 
-    it("reconnect() while connect() is still pending closes the abandoned connecting transport", async () => {
+    it("reconnect() while connect() is still pending settles and closes the abandoned connecting transport", async () => {
       const built = buildSession();
       const p1 = built.session.connect();
       const first = built.transports[0]!;
       const p2 = built.session.reconnect();
       const second = built.transports[1]!;
-      // reconnect() has already closed `first` (it was still pending); a
-      // late open callback racing that close must not resurrect it.
+      // reconnect() cancels and settles `first`'s connect() immediately --
+      // it must not be left pending forever waiting for an "open" that may
+      // never come. A late open callback racing that cancellation must not
+      // resurrect it either.
       first.fire("open", {});
       second.open();
-      await Promise.all([p1, p2]);
+      await expect(p1).rejects.toBeInstanceOf(NativeVoiceSessionError);
+      await p2;
       expect(first.readyState).toBe(FakeNativeVoiceTransport.CLOSED);
       expect(built.transports).toHaveLength(2);
     });

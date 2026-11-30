@@ -47,7 +47,10 @@ export interface NativeVoiceProfile {
   protocolVersion: typeof OPENAI_REALTIME_PROTOCOL_VERSION | "ga";
   inputAudioFormat: NativeVoiceAudioFormat;
   outputAudioFormat: NativeVoiceAudioFormat;
-  sampleRateHz: 8000 | 16000;
+  /** GA Realtime `audio/pcm` is fixed at 24000 Hz (no other rate is wire
+   * representable); 8000/16000 remain valid for the G.711 formats, which are
+   * fixed-rate and carry no `rate` field at all (review-270f948b R7). */
+  sampleRateHz: 8000 | 16000 | 24000;
   voice: "shimmer" | "alloy" | "echo" | "ash" | "coral" | "fable" | "onyx" | "nova" | "sage" | "verse";
   turnDetection: NativeVoiceTurnDetection;
   /** Account/billing capability is strictly gated at UV-EXEC-027/028. */
@@ -335,6 +338,13 @@ export type RealtimeServerEvent =
 
 export type OpenAiRealtimeGaAudioFormatType = "audio/pcmu" | "audio/pcma" | "audio/pcm";
 
+/** GA `session.update`/`response.create` accept exactly one output modality
+ * (never both `text` and `audio` together) per the official reference
+ * (`OPENAI_REALTIME_REFERENCE_REF`, confirmed in review-270f948b R1a-c,
+ * 2026-11-30); audio responses already carry an output transcript, so audio
+ * alone covers this session's needs. */
+export type OpenAiRealtimeGaOutputModalities = ["text"] | ["audio"];
+
 export interface OpenAiRealtimeGaAudioFormat {
   type: OpenAiRealtimeGaAudioFormatType;
   /** Only present for `audio/pcm`; `audio/pcmu`/`audio/pcma` are fixed-rate
@@ -369,7 +379,10 @@ export interface OpenAiRealtimeGaSessionAudioOutput {
 }
 
 export interface OpenAiRealtimeGaSessionConfig {
-  output_modalities?: ("text" | "audio")[];
+  /** Required realtime-session discriminator (review-270f948b R1a); the
+   * retired beta protocol's `session.update` carried no such field. */
+  type: "realtime";
+  output_modalities?: OpenAiRealtimeGaOutputModalities;
   instructions?: string;
   tools?: RealtimeToolDefinition[];
   tool_choice?: "auto" | "none" | "required" | { type: "function"; name: string };
@@ -391,7 +404,7 @@ export interface OpenAiRealtimeGaResponseCreateEvent {
   event_id?: string;
   type: "response.create";
   response?: {
-    output_modalities?: ("text" | "audio")[];
+    output_modalities?: OpenAiRealtimeGaOutputModalities;
     instructions?: string;
     tools?: RealtimeToolDefinition[];
     tool_choice?: string;

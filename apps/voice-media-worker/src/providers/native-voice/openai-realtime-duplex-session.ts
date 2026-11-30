@@ -117,11 +117,17 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
    * so a superseded, closed or never-promoted transport cannot drive
    * session state (review-ccca10ed/review.md R3/R4/R5c). */
   private transport: NativeVoiceTransportLike | undefined;
-  /** The transport for an in-flight `connect()`/`reconnect()` attempt that
-   * has not yet fired "open" (or been abandoned). Tracked separately from
-   * `transport` so `terminate()`/`reconnect()` can close it even though it
-   * was never promoted, instead of leaking it (R3a/R3d). */
-  private pendingTransport: NativeVoiceTransportLike | undefined;
+  /** The in-flight `connect()`/`reconnect()` attempt that has not yet fired
+   * "open" (or been abandoned), together with a `settle` callback that
+   * resolves/rejects that attempt's `openTransport()` promise directly --
+   * independently of whichever transport event (if any) eventually arrives.
+   * Tracked separately from `transport` so `terminate()`/`reconnect()` can
+   * close and *settle* it even though it was never promoted, instead of
+   * leaking it (R3a/R3d) or leaving its promise pending forever when no
+   * later transport event ever fires (R3e/R3f). Once `settle` has run once
+   * (cancelled, errored, closed, or opened) the attempt is terminal: a late
+   * "open" on the same transport must never promote it (R6). */
+  private pendingAttempt: { transport: NativeVoiceTransportLike; settle: (error?: Error) => void } | undefined;
   /** The in-flight open attempt's promise, shared by concurrent `connect()`
    * callers instead of each starting its own transport (R3c). */
   private pendingOpen: Promise<void> | undefined;
@@ -149,7 +155,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   ) {
     this.bridge = new RealtimeSharedGateBridge(options.fence, options.confirmationController);
     this.sessionConfig = {
-      output_modalities: ["text", "audio"],
+      type: "realtime",
+      output_modalities: ["audio"],
       instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
       tools: DRTS_REALTIME_TOOLS,
       audio: {
@@ -173,7 +180,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
    * (SD §14) before `connect()`. Mirrors the current GA Realtime
    * `session.audio.input.transcription` field (./types.ts). */
   configureInputTranscription(model: string | null): void {
-    if (this.transport || this.pendingTransport) {
+    if (this.transport || this.pendingAttempt) {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_SESSION_ALREADY_CONNECTED",
         "Input transcription must be configured before connect().",
@@ -208,6 +215,23 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_AUTHORIZATION_REQUIRED",
         "An authorization token is required to establish a Realtime session.",
+      );
+    }
+    // GA Realtime `audio/pcm` is wire-fixed at 24000 Hz (./types.ts
+    // `toOpenAiRealtimeGaAudioFormat`); a pcm16 profile declaring any other
+    // rate would silently mismatch its own audio timing on the wire rather
+    // than being resampled, so it is rejected up front instead
+    // (review-270f948b R7). G.711 (ulaw/alaw) is fixed-rate and unaffected.
+    if (this.profile.inputAudioFormat === "pcm16" && this.profile.sampleRateHz !== 24000) {
+      throw new NativeVoiceSessionError(
+        "NATIVE_VOICE_UNSUPPORTED_PCM_RATE",
+        `GA Realtime PCM input is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
+      );
+    }
+    if (this.profile.outputAudioFormat === "pcm16" && this.profile.sampleRateHz !== 24000) {
+      throw new NativeVoiceSessionError(
+        "NATIVE_VOICE_UNSUPPORTED_PCM_RATE",
+        `GA Realtime PCM output is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
       );
     }
   }
@@ -271,93 +295,115 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     );
   }
 
-  /** Closes and forgets an in-flight (not-yet-open) connection attempt, if
-   * any, so `terminate()`/`reconnect()` never leak it (R3a/R3d). */
+  /** Settles (rejects) and forgets an in-flight (not-yet-open) connection
+   * attempt, if any, so `terminate()`/`reconnect()` never leak it
+   * (R3a/R3d) -- and, critically, never leave its `connect()`/`reconnect()`
+   * caller's promise pending forever waiting for a transport event that may
+   * never come (R3e/R3f). Settlement happens here directly, independently
+   * of whatever the transport itself does when closed. */
   private cancelPendingTransport(): void {
-    const pending = this.pendingTransport;
+    const pending = this.pendingAttempt;
     if (!pending) return;
-    this.pendingTransport = undefined;
+    pending.settle(
+      new NativeVoiceSessionError(
+        "NATIVE_VOICE_TRANSPORT_SUPERSEDED",
+        "Connection attempt was cancelled before it finished opening.",
+      ),
+    );
     try {
-      pending.close(1000, "superseded");
+      pending.transport.close(1000, "superseded");
     } catch {
-      // Best effort; the pending attempt's own listeners already treat
-      // themselves as superseded once this clears `pendingTransport`.
+      // Best effort; the attempt's promise has already settled above.
     }
   }
 
   private openTransport(generation: number): Promise<void> {
     const transport = this.transportFactory(this.url, this.buildHeaders());
-    this.pendingTransport = transport;
     const isCurrent = () => generation === this.connectGeneration && !this.terminated;
-    const clearIfStillPending = () => {
-      if (this.pendingTransport === transport) this.pendingTransport = undefined;
-    };
+    let settled = false;
 
     return new Promise<void>((resolve, reject) => {
+      /** Resolves/rejects this attempt exactly once. Idempotent so that
+       * cancellation, an error, a close, and a (possibly later, possibly
+       * synchronous) transport event can never double-settle or race each
+       * other -- and so that once settled, a late "open" on this same
+       * transport can be recognized as terminal and refused promotion
+       * (R6), instead of relying on the generation/termination check alone. */
+      const settle = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (this.pendingAttempt?.transport === transport) this.pendingAttempt = undefined;
+        if (error) reject(error);
+        else resolve();
+      };
+      this.pendingAttempt = { transport, settle };
+
       transport.addEventListener("open", () => {
-        clearIfStillPending();
-        if (!isCurrent()) {
-          // Superseded (reconnect/terminate) or cancelled before it ever
-          // opened; do not adopt it -- just close the now-redundant socket
-          // and let the caller's generation check see nothing changed.
+        if (settled) {
+          // This attempt already concluded (cancelled/errored/closed)
+          // before this "open" arrived; it must never be promoted to the
+          // established transport, even though the socket itself is open
+          // (R6) -- discard it instead.
           try {
             transport.close(1000, "superseded");
           } catch {
             // Already closing/closed; nothing left to do.
           }
-          resolve();
+          return;
+        }
+        if (!isCurrent()) {
+          // Superseded (reconnect/terminate) before it ever opened, but
+          // not yet settled by cancelPendingTransport(); do not adopt it --
+          // just close the now-redundant socket.
+          try {
+            transport.close(1000, "superseded");
+          } catch {
+            // Already closing/closed; nothing left to do.
+          }
+          settle();
           return;
         }
         this.transport = transport;
+        settle();
         this.sendClientEvent({ type: "session.update", session: this.sessionConfig });
-        resolve();
       });
 
       transport.addEventListener("error", (event) => {
         const wasEstablished = this.transport === transport;
-        const wasPending = this.pendingTransport === transport;
-        clearIfStillPending();
         const message = typeof event.data === "string" ? event.data : "Native voice transport error.";
         if (wasEstablished) {
           this.failEstablishedTransport(transport, message);
           return;
         }
-        if (wasPending && isCurrent()) {
-          reject(new NativeVoiceSessionError("NATIVE_VOICE_TRANSPORT_ERROR", message));
-        }
+        settle(new NativeVoiceSessionError("NATIVE_VOICE_TRANSPORT_ERROR", message));
       });
 
       transport.addEventListener("close", () => {
-        const wasPending = this.pendingTransport === transport;
-        clearIfStillPending();
         if (this.transport === transport) {
           this.transport = undefined;
           this.sessionReady = false;
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
-        if (wasPending && isCurrent()) {
-          // Closed before it ever opened, with nobody else (terminate()/
-          // reconnect()) already having superseded or cancelled it -- the
-          // pending connect()/reconnect() promise must settle promptly
-          // rather than hang (R3b).
-          reject(
-            new NativeVoiceSessionError(
-              "NATIVE_VOICE_TRANSPORT_CLOSED",
-              "Transport closed before the connection finished opening.",
-            ),
-          );
-        }
-        // Otherwise: an already-superseded/cancelled/terminated pending
-        // transport closing -- its own cancellation path already settled or
-        // deliberately abandoned this attempt; nothing left to settle.
+        // Closed before (or instead of) ever opening. If this attempt is
+        // still unsettled, that means nobody else (terminate()/reconnect())
+        // has already cancelled/settled it -- the connect()/reconnect()
+        // promise must settle promptly rather than hang (R3b). If it was
+        // already settled (by cancellation, a prior error, or a promotion
+        // elsewhere), this is a no-op.
+        settle(
+          new NativeVoiceSessionError(
+            "NATIVE_VOICE_TRANSPORT_CLOSED",
+            "Transport closed before the connection finished opening.",
+          ),
+        );
       });
 
       transport.addEventListener("message", (event) => {
         if (this.terminated) return;
         // Only the currently established transport may drive session
         // state; a pending, superseded, or already-closed transport's late
-        // message must never reach a consumer (R4/R5c).
+        // message must never reach a consumer (R4/R5c/R6).
         if (this.transport !== transport) return;
         this.handleRawMessage(event.data);
       });
@@ -408,7 +454,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     this.sendClientEvent({
       type: "response.create",
       response: {
-        output_modalities: ["text", "audio"],
+        output_modalities: ["audio"],
         instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
         tools: DRTS_REALTIME_TOOLS,
       },
