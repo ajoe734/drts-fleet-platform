@@ -135,7 +135,9 @@ describe("ordinary dispatch exact-order reads", () => {
     ).toMatchObject([{ driverId: cold.driverId, name: cold.name }]);
     expect(() =>
       controller.listDrivers(undefined, [cold.driverId] as never),
-    ).toThrow("driverIds must be a comma-separated string");
+    ).toThrow(
+      expect.objectContaining({ status: 400, code: "INVALID_DRIVER_IDS" }),
+    );
     query.mockResolvedValue({ rows: [] });
     // Existing unfiltered synchronous callers and HTTP clients keep their contract.
     expect(Array.isArray(service.listDrivers())).toBe(true);
