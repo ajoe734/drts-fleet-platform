@@ -368,6 +368,16 @@ describe("R14 Stage B actual Registry DTO contract", () => {
         requestedBy: reviewerId,
         debrandingRequired: true,
       });
+    if (failure === "manual-hold" || failure === "offboarding") {
+      expect(
+        service.listVehicles().find((v) => v.vehicleId === vehicleId)!
+          .supplyLifecycle.dispatch.blockedReasons,
+      ).toContain(
+        failure === "manual-hold"
+          ? "manual_hold"
+          : "offboarding_pending_debranding",
+      );
+    }
     if (failure.startsWith("missing-")) {
       const vehicle = service
         .listVehicles()
@@ -402,4 +412,52 @@ describe("R14 Stage B actual Registry DTO contract", () => {
     expect(ports.approveAdminSupplyReview).not.toHaveBeenCalled();
     expect(ports.rebindDriverSession).not.toHaveBeenCalled();
   });
+
+  it.each([
+    "prior-fleet-owner",
+    "prior-contract-source",
+    "prior-policy-source",
+  ])(
+    "preserves %s provenance rejection with an otherwise valid Registry DTO",
+    async (failure) => {
+      const { ports } = await createRegistryFixture();
+      if (failure === "prior-fleet-owner") {
+        const read = ports.readFleetSubmission;
+        ports.readFleetSubmission = async (id) => {
+          const detail = await read(id);
+          return {
+            ...detail,
+            submission: {
+              ...(detail.submission as Record<string, unknown>),
+              fleetPartnerId: "fleet-foreign",
+            },
+          };
+        };
+      } else if (failure === "prior-contract-source") {
+        const read = ports.readRegistryContracts;
+        ports.readRegistryContracts = async (id) =>
+          (await read(id)).map((c) => ({
+            ...c,
+            sourceSubmissionId: "sub-foreign",
+          }));
+      } else {
+        const read = ports.readRegistryPolicies;
+        ports.readRegistryPolicies = async (id) =>
+          (await read(id)).map((p) => ({
+            ...p,
+            sourceSubmissionId: "sub-foreign",
+          }));
+      }
+      await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+        failure === "prior-fleet-owner"
+          ? "r14-stage-b:prior-approved-submissions-mismatch"
+          : "r14-stage-b:prior-contract-or-policy-provenance-mismatch",
+      );
+      expect(ports.readPreRenewalCandidates).not.toHaveBeenCalled();
+      expect(ports.probeExpiredDriverAuth).not.toHaveBeenCalled();
+      expect(ports.openFleetRenewalNew).not.toHaveBeenCalled();
+      expect(ports.createFleetRenewalDraft).not.toHaveBeenCalled();
+      expect(ports.approveAdminSupplyReview).not.toHaveBeenCalled();
+    },
+  );
 });
