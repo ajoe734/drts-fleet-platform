@@ -106,7 +106,7 @@ function findElements(
   ];
 }
 
-async function actualPage(snapshot: Snapshot) {
+async function actualPage(snapshot: Snapshot, failDispatchRead = false) {
   vi.stubEnv("DRTS_ENV", "test");
   vi.stubEnv("DRTS_API_URL", ORIGIN);
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -118,10 +118,10 @@ async function actualPage(snapshot: Snapshot) {
     [`/api/dispatch/tasks?orderId=${snapshot.order.orderId}`, snapshot.jobs],
     [`/api/driver/tasks?orderId=${snapshot.order.orderId}`, snapshot.tasks],
     ["/api/regulatory-registry/drivers", []],
-    [
-      `/api/dispatch/tasks/${snapshot.jobs[0]!.dispatchJobId}/candidates`,
+    ...snapshot.jobs.map((job): [string, unknown[]] => [
+      `/api/dispatch/tasks/${job.dispatchJobId}/candidates`,
       snapshot.candidates,
-    ],
+    ]),
     [`/api/orders/${snapshot.order.orderId}/dispatch-trace`, snapshot.trace],
   ]);
   vi.stubGlobal(
@@ -140,6 +140,19 @@ async function actualPage(snapshot: Snapshot) {
         unexpected.push(`${method} ${url.href}`);
         throw new Error(`Unexpected unit transport: ${method} ${url.href}`);
       }
+      if (failDispatchRead && url.pathname === "/api/dispatch/tasks")
+        return Response.json(
+          {
+            success: false,
+            error: {
+              code: "UNIT_STORAGE_UNAVAILABLE",
+              message: "Unit storage unavailable",
+              traceId: "ordinary-scoped-read",
+              retryable: true,
+            },
+          },
+          { status: 503 },
+        );
       const items = lists.get(url.pathname + url.search);
       if (items) return apiWireResponse(toApiListData(items));
       if (
@@ -215,9 +228,11 @@ async function actualPage(snapshot: Snapshot) {
     expect(requestPaths).toContain(`${path}?orderId=${snapshot.order.orderId}`);
     expect(requestPaths).not.toContain(path);
   }
-  expect(requestPaths).toContain(
-    `/api/dispatch/tasks/${snapshot.jobs[0]!.dispatchJobId}/candidates`,
-  );
+  if (!failDispatchRead)
+    for (const job of snapshot.jobs)
+      expect(requestPaths).toContain(
+        `/api/dispatch/tasks/${job.dispatchJobId}/candidates`,
+      );
   expect(requestPaths).toContain(
     `/api/orders/${snapshot.order.orderId}/dispatch-trace`,
   );
@@ -544,3 +559,99 @@ it("Ops ordinary enterprise detail does not present an unrelated program snapsho
     document.querySelector(`[data-ops-order-id="${f.booking.orderId}"]`),
   ).not.toBeNull();
 });
+
+// Same-order normal creation projection, including the pre-job and degraded
+// states missing from the original reassignment-only fixtures. HTTP and registry
+// collaborators are SIMs; the backend command, Page, SDK and render are real.
+it.each([false, true])(
+  "reads back the unique newly-created job and ordinary assign control (accessible=%s)",
+  async (accessible) => {
+    const { service, regulatoryRegistryService } =
+      buildOwnedMobilityServiceForTest({
+        candidates: [
+          {
+            driverId: "ordinary-driver",
+            vehicleId: "ordinary-vehicle",
+            etaMinutes: 3,
+            operatingArea: "north",
+            serviceBuckets: ["business_dispatch"],
+          },
+        ],
+      });
+    regulatoryRegistryService.getVehicleLicenseType.mockReturnValue(
+      "business_vehicle",
+    );
+    const created = await service.createTenantBooking(
+      {
+        businessDispatchSubtype: "enterprise_dispatch",
+        reservationWindowStart: at(60),
+        reservationWindowEnd: at(120),
+        pickup: { address: "Synthetic ordinary pickup" },
+        dropoff: { address: "Synthetic ordinary dropoff" },
+        passenger: { name: "Ordinary unit passenger", phone: "0900000000" },
+      },
+      "tenant-demo-001",
+    );
+    const read = async (): Promise<Snapshot> => {
+      const jobs = service
+        .listDispatchJobs()
+        .filter((job) => job.orderId === created.orderId);
+      const order = service.getOrder(created.orderId);
+      return {
+        order: accessible
+          ? { ...order, serviceSelection: { accessible: true } }
+          : order,
+        jobs,
+        tasks: service
+          .listDriverTasks()
+          .filter((task) => task.orderId === created.orderId),
+        candidates: jobs[0]
+          ? await service.listDispatchCandidates(jobs[0].dispatchJobId)
+          : [],
+        trace: service.listDispatchTrace(created.orderId),
+      };
+    };
+    const before = await read();
+    expect(before.jobs).toHaveLength(0);
+    const beforePage = (await actualPage(before)).document;
+    expect(
+      beforePage.querySelector('[data-drt-operation="ops-dispatch-create"]'),
+    ).not.toBeNull();
+    expect(
+      beforePage.querySelector('[data-drt-operation="ops-dispatch-assign"]'),
+    ).toBeNull();
+    const failed = (await actualPage(before, true)).document;
+    expect(
+      failed.querySelector('[data-drt-operation="ops-dispatch-create"]'),
+    ).toBeNull();
+    expect(
+      failed.querySelector('[data-drt-operation="ops-dispatch-assign"]'),
+    ).toBeNull();
+    vi.setSystemTime(new Date(at(60)));
+    const command = await service.dispatchOrder(
+      created.orderId,
+      { mode: "auto" },
+      undefined,
+      "ordinary-stable-command",
+    );
+    const replay = await service.dispatchOrder(
+      created.orderId,
+      { mode: "auto" },
+      undefined,
+      "ordinary-stable-command",
+    );
+    expect(replay.dispatchJobId).toBe(command.dispatchJobId);
+    const after = await read();
+    expect(after.jobs).toHaveLength(1);
+    expect(after.order.orderId).toBe(before.order.orderId);
+    expect(after.order.orderNo).toBe(before.order.orderNo);
+    const afterPage = (await actualPage(after)).document;
+    expect(
+      afterPage.querySelector('[data-drt-operation="ops-dispatch-create"]'),
+    ).toBeNull();
+    expect(
+      afterPage.querySelector('[data-drt-operation="ops-dispatch-assign"]'),
+    ).not.toBeNull();
+    expect(afterPage.body.textContent).toContain(command.dispatchJobId);
+  },
+);
