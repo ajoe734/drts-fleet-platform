@@ -19,7 +19,10 @@ import type {
 import { getServerOpsClient } from "@/lib/api-client.server";
 import { OpsDispatchAssignmentButton } from "@/components/ops-dispatch-assignment-button";
 import { OpsDispatchCreateButton } from "@/components/ops-dispatch-create-button";
-import { DispatchAutoRefresh } from "@/components/dispatch-auto-refresh";
+import {
+  DispatchAutoRefresh,
+  DispatchRefreshProvider,
+} from "@/components/dispatch-auto-refresh";
 import { formatOpsCodeLabel } from "@/lib/localized-labels";
 import { formatMinorCurrency } from "@/lib/ops-analytics";
 import { getServerLocale } from "@/lib/server-locale";
@@ -2249,7 +2252,7 @@ async function renderOwnedWorkspace({
   const fulfillmentItems = getOwnedFulfillmentItems(order, locale);
 
   return (
-    <>
+    <DispatchRefreshProvider key={order.orderId}>
       <DispatchAutoRefresh
         intervalMs={REFRESH_STALE_AFTER_MS}
         enabled={!terminal}
@@ -2543,7 +2546,7 @@ async function renderOwnedWorkspace({
           </Card>
         </div>
       </div>
-    </>
+    </DispatchRefreshProvider>
   );
 }
 
