@@ -97,6 +97,8 @@ AI_NAME=Supervisor "$CLI" note "$PARENT" "$(jq -r '.parent_next' "$REQUEST")"
 
 ### 原始證據 inventory（不複製舊檔）
 
+本輪出版沿指定 helper branch 與 [draft PR #3486](https://github.com/ajoe734/drts-fleet-platform/pull/3486)。已普通推送 anchor `626159fd8c118b3c73e5a3223dff0907483bd77a`；anchor 的 Prettier、正式 diff-scoped canonical consistency（0 findings）、diff、commit trailers、本文 bash syntax、五份來源 size／hash 及精確 disposition／next 一致性核對均已結束並通過，詳見 `checks-anchor.json`。最終文件 head 的同組檢查與本機／remote／PR equality 分別記錄於 `checks.json`、`publication.json`；以這兩份 receipt 的完整 SHA 為準。PR 保持 draft，尚無 locked helper candidate；hosted CI 與獨立 review 不以 anchor 的本機通過代替。Supervisor 成功落盤前，不將 PR 改 ready、不 handoff／合併。
+
 以下路徑均相對 canonical machine-truth root `/home/lupin/workspace/drts-fleet-platform`；本輪僅保存路徑、size、hash 及必要摘錄，未複製既有大檔或 repo。
 
 | 來源                                                                                                     |  bytes | SHA256                                                           |
