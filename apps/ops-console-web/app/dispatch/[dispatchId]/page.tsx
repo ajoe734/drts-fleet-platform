@@ -2074,8 +2074,14 @@ async function renderOwnedWorkspace({
 }) {
   const [dispatchJobsResult, driverTasksResult, driversResult] =
     await Promise.all([
-      load(() => client.listDispatchJobs(), [] as DispatchJobRecord[]),
-      load(() => client.listDriverTasks(), [] as DriverTaskRecord[]),
+      load(
+        () => client.listDispatchJobs({ orderId: order.orderId }),
+        [] as DispatchJobRecord[],
+      ),
+      load(
+        () => client.listDriverTasks({ orderId: order.orderId }),
+        [] as DriverTaskRecord[],
+      ),
       load(() => client.listDrivers(), [] as DriverRegistryRecord[]),
     ]);
 

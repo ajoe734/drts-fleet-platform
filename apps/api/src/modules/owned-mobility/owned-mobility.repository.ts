@@ -574,10 +574,11 @@ export class OwnedMobilityRepository {
     );
   }
 
-  async listDriverTasksForRead(): Promise<DriverTaskRecord[]> {
+  async listDriverTasksForRead(orderId?: string): Promise<DriverTaskRecord[]> {
     if (!this.isEnabled()) return [];
     const result = await this.databaseService!.query<JsonRecordRow>(
-      `SELECT record FROM ops.phase1_driver_tasks ORDER BY created_at DESC, task_id`,
+      `SELECT record FROM ops.phase1_driver_tasks ${orderId !== undefined ? "WHERE order_id = $1" : ""} ORDER BY created_at DESC, task_id`,
+      orderId !== undefined ? [orderId] : [],
     );
     return result.rows.map((row) =>
       this.parseRecord<DriverTaskRecord>(row.record, "ops.phase1_driver_tasks"),
@@ -602,21 +603,29 @@ export class OwnedMobilityRepository {
 
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
+    orderId?: string,
   ): Promise<DispatchJobRecord[]> {
     if (!this.isEnabled()) return [];
     // A job is in the window when its order is, so the dispatch board never
     // shows an order without its jobs or a job without its order.
-    const where = window
-      ? `WHERE order_id IN (
+    const where =
+      orderId !== undefined
+        ? "WHERE order_id = $1"
+        : window
+          ? `WHERE order_id IN (
            SELECT order_id FROM ops.phase1_owned_orders
            WHERE ${openOrRecentOrderPredicate("$1")}
          )`
-      : "";
+          : "";
     const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record FROM ops.phase1_dispatch_jobs
        ${where}
        ORDER BY created_at DESC, dispatch_job_id`,
-      window ? [window.createdSince.toISOString()] : [],
+      orderId !== undefined
+        ? [orderId]
+        : window
+          ? [window.createdSince.toISOString()]
+          : [],
     );
     return result.rows.map((row) =>
       this.parseRecord<DispatchJobRecord>(

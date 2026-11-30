@@ -1587,9 +1587,11 @@ export class ApiClient {
     );
   }
 
-  async listDispatchJobs(): Promise<DispatchJobRecord[]> {
+  async listDispatchJobs(filters?: {
+    orderId: string;
+  }): Promise<DispatchJobRecord[]> {
     const res = await this.get<ListEnvelope<DispatchJobRecord>>(
-      "/api/dispatch/tasks",
+      `/api/dispatch/tasks${filters ? `?orderId=${encodeURIComponent(filters.orderId)}` : ""}`,
     );
     return res.items ?? [];
   }
@@ -1641,8 +1643,12 @@ export class ApiClient {
 
   // ── Owned Mobility: Driver Tasks ──
 
-  async listDriverTasks(): Promise<DriverTaskRecord[]> {
-    return this.getList<DriverTaskRecord>("/api/driver/tasks");
+  async listDriverTasks(filters?: {
+    orderId: string;
+  }): Promise<DriverTaskRecord[]> {
+    return this.getList<DriverTaskRecord>(
+      `/api/driver/tasks${filters ? `?orderId=${encodeURIComponent(filters.orderId)}` : ""}`,
+    );
   }
 
   async listUnifiedDriverTasks(filters?: {
