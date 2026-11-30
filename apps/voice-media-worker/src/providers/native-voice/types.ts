@@ -161,6 +161,47 @@ export interface RealtimeSessionUpdatedEvent {
   session: RealtimeSessionConfig;
 }
 
+/**
+ * UV-NATIVE-001: server ack of `response.create`, carried before any
+ * `response.audio.delta`/`response.function_call_arguments.done`/
+ * `response.done` for that response. The duplex session contract
+ * (`../duplex-transport.ts`) uses this as the single authoritative point
+ * where a response id becomes "active" -- every later response-scoped event
+ * is checked against it so a stale or superseded response id is never
+ * mistaken for the live turn.
+ */
+export interface RealtimeResponseCreatedEvent {
+  event_id: string;
+  type: "response.created";
+  response: {
+    id: string;
+    status: "in_progress";
+  };
+}
+
+/** UV-NATIVE-001: optional input transcription (`session.input_audio_transcription`).
+ * Only sent when that session field is configured; the duplex session only
+ * surfaces this to callers when `supportsInputTranscript` is true. */
+export interface RealtimeInputAudioTranscriptionCompletedEvent {
+  event_id: string;
+  type: "conversation.item.input_audio_transcription.completed";
+  item_id: string;
+  content_index: number;
+  transcript: string;
+}
+
+export interface RealtimeInputAudioTranscriptionFailedEvent {
+  event_id: string;
+  type: "conversation.item.input_audio_transcription.failed";
+  item_id: string;
+  content_index: number;
+  error: {
+    type: string;
+    code?: string;
+    message: string;
+  };
+}
+
 export interface RealtimeSpeechStartedEvent {
   event_id: string;
   type: "input_audio_buffer.speech_started";
@@ -251,11 +292,14 @@ export interface RealtimeErrorEvent {
 export type RealtimeServerEvent =
   | RealtimeSessionCreatedEvent
   | RealtimeSessionUpdatedEvent
+  | RealtimeResponseCreatedEvent
   | RealtimeSpeechStartedEvent
   | RealtimeSpeechStoppedEvent
   | RealtimeAudioDeltaEvent
   | RealtimeAudioDoneEvent
   | RealtimeFunctionCallArgumentsDoneEvent
+  | RealtimeInputAudioTranscriptionCompletedEvent
+  | RealtimeInputAudioTranscriptionFailedEvent
   | RealtimeResponseDoneEvent
   | RealtimeErrorEvent;
 
