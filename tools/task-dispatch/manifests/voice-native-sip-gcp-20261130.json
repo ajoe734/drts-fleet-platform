@@ -1,0 +1,842 @@
+{
+  "wave_id": "UV-NATIVE-SIP-GCP-20261130",
+  "source_pr": 3502,
+  "source_head": "abcf338b646fece884647c396a51e9271786ce1e",
+  "source_refs": [
+    "docs/02-architecture/voice-native-sip-gcp-architecture-20261130.md",
+    "docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md",
+    "docs/03-runbooks/voice-native-sip-gcp-implementation-plan-20261130.md",
+    "docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md",
+    "docs/04-uat/voice-native-sip-gcp-architecture-review-20261130.md"
+  ],
+  "execution_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md",
+  "tasks": [
+    {
+      "id": "UV-DESIGN-001",
+      "title": "更新無人語音 SD v0.3、既有 UV 對照與 Carrier/GCP 盤點",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "architecture",
+      "priority": "P1",
+      "depends_on": [],
+      "aligns_with": [
+        "UV-EXEC-008",
+        "UV-EXEC-009",
+        "UV-EXEC-010",
+        "UV-EXEC-011",
+        "UV-EXEC-012",
+        "UV-EXEC-014",
+        "UV-EXEC-015",
+        "UV-EXEC-017",
+        "UV-EXEC-023",
+        "UV-EXEC-026",
+        "UV-EXEC-027",
+        "UV-EXEC-028",
+        "UV-EXEC-029"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-design-001",
+      "summary_zh": "以 PR #3502 已審查方向修訂 SD，標明 native audio 主路徑、逐字稿旁路、雲端責任和工具/交易權限。用附表將新任務對應到既有 UV-EXEC，準備 Carrier 問卷與 GCP 唯讀盤點。可用 gh variable get 核對現行 shared dev，API/SQL 區域、專用 PBX 網段或 IAM 無權限時記缺口。禁止聯絡 Carrier 或執行變更，外部 handoff 由 UV-LIVE-001 收證。",
+      "write_scopes": [
+        "docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md",
+        "docs/04-uat/voice-native-sip-gcp-readiness-20261130.md"
+      ],
+      "artifacts": [
+        "SD v0.3",
+        "Carrier 問卷、既有 UV 對照、唯讀盤點與未知項"
+      ],
+      "acceptance": [
+        "列 DID、IP-auth/REGISTER、TLS/SRTP、信令及媒體 CIDR、ptime、DTMF、CPS、轉接、secondary route、CDR 與費率；不以假設當作實際回覆。",
+        "區分 Cloud Run API 和 GCE 媒體面；沿用原 UV-EXEC-028/029 的外部門檻；不修改舊 manifest 或歷史狀態。",
+        "記錄實際命令、退出結果及相應證據：git diff --check；gh variable get DEV_GCP_PROJECT_ID；gh variable get DEV_GCP_REGION"
+      ],
+      "test_commands": [
+        "git diff --check",
+        "gh variable get DEV_GCP_PROJECT_ID",
+        "gh variable get DEV_GCP_REGION"
+      ],
+      "task_class": "documentation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "design_delta_and_readiness_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-design-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-DESIGN-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-PBX-001",
+      "title": "Asterisk PJSIP / Stasis 與 GCE IaC 基礎",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "pbx",
+      "priority": "P0",
+      "depends_on": [],
+      "aligns_with": [
+        "UV-EXEC-008",
+        "UV-EXEC-023"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-001",
+      "summary_zh": "交付鎖定受維護版本的 Asterisk、PJSIP trunk/dialplan/ARI/Stasis/chan_websocket 設定、雙向媒體的 codec/ptime/DTMF 對照和專用 GCE 試點 IaC。僅離線設定/渲染驗證，外部值使用明確未啟用的參數。",
+      "write_scopes": [
+        "infra/gcp/voice-pbx/",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-001.test.ts"
+      ],
+      "artifacts": [
+        "infra/gcp/voice-pbx/Asterisk 設定、離線渲染驗證及 GCE 資源模板",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-001.test.ts"
+      ],
+      "acceptance": [
+        "固定 IP、最小服務帳號權限、Secret Manager 參照、私有管理/IAP、限定 Carrier signaling/media CIDR 與 RTP 範圍；空值、萬用 CIDR、公開 ARI 或不相容 codec fail closed。",
+        "標明 TLS/SRTP、OPTIONS qualify、無 GPU 與試點 sizing 假設；IaC 靜態驗證不會建立或覆寫任何資源。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-001.test.ts；git diff --check"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-001.test.ts",
+        "git diff --check"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-PBX-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-NATIVE-001",
+      "title": "原生語音 duplex 合約與 OpenAI Realtime transport",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "provider",
+      "priority": "P0",
+      "depends_on": [],
+      "aligns_with": [
+        "UV-EXEC-011",
+        "UV-EXEC-012",
+        "UV-EXEC-026"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-001",
+      "summary_zh": "在現有 provider abstraction 旁加入可注入 transport 的 native audio session，不把必須有 transcript 的 propose 合約充當 duplex；實作 OpenAI Realtime 事件 adapter，沿用 fixture 的測試價值並隔離能力宣告。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/providers/",
+        "tests/unit/voice-native-sip-gcp/uv-native-001.test.ts"
+      ],
+      "artifacts": [
+        "供應商無關的音訊、會話與事件合約",
+        "OpenAI Realtime adapter 與協定 fixtures",
+        "tests/unit/voice-native-sip-gcp/uv-native-001.test.ts"
+      ],
+      "acceptance": [
+        "用本地記憶體商定的 transport 覆蓋 session/duplex audio、可選 transcript、tool proposals、usage、排序、cancel、truncate、重連及終止。",
+        "驗證重播、重複事件及舊 response id；以官方文件核對當前協定與音訊格式，僅用合成事件測試。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-001.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-001.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-NATIVE-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-REC-001",
+      "title": "私有 GCS 錄音 object store 與 immutable readback",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "recording",
+      "priority": "P1",
+      "depends_on": [],
+      "aligns_with": [
+        "UV-EXEC-010",
+        "UV-EXEC-023"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rec-001",
+      "summary_zh": "沿用 worker RecordingObjectStoreClient 端口，加入可注入 GCS transport 的 adapter 和配置，支援 private GCS object、generation precondition、hash/size manifest readback。保留 S3 行為與既有 recorder/journal。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/recording/gcs-object-store-client.ts",
+        "apps/voice-media-worker/src/recording/gcs-object-store-client.config.ts",
+        "apps/voice-media-worker/src/recording/object-store-client.ts",
+        "tests/unit/voice-native-sip-gcp/uv-rec-001.test.ts"
+      ],
+      "artifacts": [
+        "GCS adapter、generation/hash readback 與 fake transport fixture",
+        "tests/unit/voice-native-sip-gcp/uv-rec-001.test.ts"
+      ],
+      "acceptance": [
+        "條件建立、重試、同名不同 hash、世代競爭、損毀與拒絕存取的行為具證據；驗讀固定 object generation。",
+        "使用短效 workload identity 的注入式 client；禁止預設 public ACL、秘密落 repo/log，以及任何 live GCS 寫入。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rec-001.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rec-001.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rec-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-REC-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-RAG-001",
+      "title": "Passenger corpus 治理、範圍過濾與中文詞彙檢索",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "passenger-rag",
+      "priority": "P0",
+      "depends_on": [],
+      "aligns_with": [
+        "UV-EXEC-012",
+        "UV-EXEC-024"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-001",
+      "summary_zh": "新增獨立乘客語料與 migrations，支援文件/chunk 版本、來源與內容 hash、核准／撤回稽核、有效期及 tenant/line/service area/product/language。以 PostgreSQL full-text/lexical 加精確 alias 做可測 baseline。",
+      "write_scopes": [
+        "apps/api/src/modules/voice-passenger-knowledge/",
+        "infra/migrations/",
+        "tests/unit/voice-native-sip-gcp/uv-rag-001.test.ts"
+      ],
+      "artifacts": [
+        "語料 migration、版本/稽核 repository、硬性 scope filter 和詞彙檢索",
+        "tests/unit/voice-native-sip-gcp/uv-rag-001.test.ts"
+      ],
+      "acceptance": [
+        "先計算可信 scope 與有效日期再搜尋；證明 draft、retired、過期、缺 scope、錯 tenant/line、錯語言、後台語料均不進候選。",
+        "搜尋輸出可區分 grounded、缺資料、衝突且保留 source id/version；用合成政策與不啟動 PostgreSQL 的 unit/contract tests。需要 DB 的驗證交授權 CI。",
+        "於最新 origin/dev 驗證 migration 序號及既有 schema 後配置單一遞增編號。向量評估留給 holdout，未有量測不加入向量服務。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-001.test.ts；timeout 300s pnpm --filter @drts/api typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-001.test.ts",
+        "timeout 300s pnpm --filter @drts/api typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-RAG-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-PBX-002",
+      "title": "ARI / ExternalMedia 認證、通話綁定及雙向媒體",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "pbx",
+      "priority": "P0",
+      "depends_on": [
+        "UV-PBX-001"
+      ],
+      "aligns_with": [
+        "UV-EXEC-007",
+        "UV-EXEC-008",
+        "UV-EXEC-012"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-002",
+      "summary_zh": "實作 ARI 控制器、Stasis call/bridge lifecycle 和每通獨立 ExternalMedia/chan_websocket。從受信 PJSIP trunk/account + DID 建立 call session/capability，重用 VoiceLineScopeService、工作負載驗證、VoiceCallAuthorityVerifier 與 API，不以任意 SIP header、模型欄位或直寫 SQL 授權。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/pbx/",
+        "apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.module.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.controller.ts",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts"
+      ],
+      "artifacts": [
+        "ARI lifecycle/雙向 WebSocket media 契約",
+        "已接線的 scope/authority admission",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts"
+      ],
+      "acceptance": [
+        "用合成 ARI/WS frame 覆蓋 INVITE 對應、DTMF/codec/ptime、paired channel correlation、掛斷、重播與 bridge 清理。",
+        "跨租戶、假 DID/headers、未知 peer、重複或換序事件一律 fail closed；一般電話入口可達 admission，測試不用啟動 PBX、API 或 DB。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts；timeout 300s pnpm --filter @drts/api typecheck；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts",
+        "timeout 300s pnpm --filter @drts/api typecheck",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-002 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-PBX-002 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-NATIVE-002",
+      "title": "原生音訊主路徑與 PBX 播放 fence",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "provider",
+      "priority": "P0",
+      "depends_on": [
+        "UV-PBX-002",
+        "UV-NATIVE-001"
+      ],
+      "aligns_with": [
+        "UV-EXEC-008",
+        "UV-EXEC-009",
+        "UV-EXEC-011",
+        "UV-EXEC-012",
+        "UV-EXEC-026"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-002",
+      "summary_zh": "把已驗證 native session 接到 voice worker 正常通話選路，ASR/transcript 設為可選旁路。實作本機 generation advance、立即清 queue、PBX flush、provider cancel，以及支援時依可信 playback boundary truncate。以未接線／未授權時預設關閉的新 route 限定。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/",
+        "apps/voice-media-worker/src/media-session.ts",
+        "apps/voice-media-worker/src/media/",
+        "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "apps/voice-media-worker/src/dialogue/voice-dialogue-provider.ts",
+        "tests/unit/voice-native-sip-gcp/uv-native-002.test.ts"
+      ],
+      "artifacts": [
+        "native runtime composition",
+        "播放佇列、本機/PBX fence 與 generation 的事件證據",
+        "tests/unit/voice-native-sip-gcp/uv-native-002.test.ts"
+      ],
+      "acceptance": [
+        "正常入口在無 transcript 時仍能收發原生音訊及提出工具請求；既有 ASR/TTS 路徑仍可作 fallback。",
+        "斷言先阻止舊輸出及發送 PBX flush，後取消供應商回應；重複插話、late audio、斷線與不支援 truncate 均安全。",
+        "分開 generated/sent/played/recorded；媒體 marker 只證明該 PBX 邊界，無可信 offset 時不使用 sent duration 推算已播放。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-002.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-002.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-002 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-NATIVE-002 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-REC-002",
+      "title": "PBX 雙向錄音、checkpoint 與封存接線",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "recording",
+      "priority": "P1",
+      "depends_on": [
+        "UV-PBX-002",
+        "UV-REC-001",
+        "UV-NATIVE-002"
+      ],
+      "aligns_with": [
+        "UV-EXEC-010",
+        "UV-EXEC-014",
+        "UV-EXEC-015"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rec-002",
+      "summary_zh": "接可信 PBX 雙向音訊錄製來源與結束訊號至既有 recorder、segment sealing、GCS store 及 API checkpoint。維持 draft/confirm/booking 所需的 evidence chain，使用不可變 generation 與 readback 佐證封存。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/recording/",
+        "apps/voice-media-worker/src/server/",
+        "tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts"
+      ],
+      "artifacts": [
+        "PBX 已接線的雙向錄音和封存",
+        "checkpoint/manifest 及丟失、損毀或衝突測試",
+        "tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts"
+      ],
+      "acceptance": [
+        "雙方向可辨識、segment continuity、manifest hash/size/generation 與可信 close/readback 均被檢查；缺一路錄音、重播、掛斷或 GCS 不可用時證據標明失敗。",
+        "缺建單前 checkpoint 時保留既有拒絕行為；fixture 報告區分儲存、播放、乘客同意，不寫聲音/PII 到公開 artifacts。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rec-002 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-REC-002 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-NATIVE-003",
+      "title": "權威關鍵播報、版本確認與 durable receipt",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "provider",
+      "priority": "P0",
+      "depends_on": [
+        "UV-NATIVE-002",
+        "UV-REC-002"
+      ],
+      "aligns_with": [
+        "UV-EXEC-009",
+        "UV-EXEC-012",
+        "UV-EXEC-014",
+        "UV-EXEC-015"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-003",
+      "summary_zh": "把 native 音訊與既有 readback/confirmation/authorization/idempotency 收據路徑接上。地址、時間、人數、費率、資格與建單狀態要有 DRTS canonical data 和可驗證 checkpoint；有風險的音訊先緩衝或使用後端權威播報。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/dialogue/confirmation/",
+        "apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts",
+        "apps/voice-media-worker/src/dialogue/voice-session-binding.ts",
+        "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-result-delivery.ts",
+        "tests/unit/voice-native-sip-gcp/uv-native-003.test.ts"
+      ],
+      "artifacts": [
+        "正常 native 流程的 canonical readback/確認與 receipt 串接",
+        "tests/unit/voice-native-sip-gcp/uv-native-003.test.ts"
+      ],
+      "acceptance": [
+        "更正或 barge-in 讓舊 draft/readback/confirmation 無效，舊 token、斷線重送與並發不能再建單；逐字稿與 playback marker 不當作同意。",
+        "只有已讀回 durable receipt 可播已受理，建立、派遣中、接單、ETA 各依權威來源。未知結果先查既有 receipt，禁止盲目重送及模型直接 mutation。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-003.test.ts；timeout 300s pnpm --filter @drts/api typecheck；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-003.test.ts",
+        "timeout 300s pnpm --filter @drts/api typecheck",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-003 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-NATIVE-003 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-PBX-003",
+      "title": "Asterisk 真人 SIP 轉接與接通後控制權移交",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "pbx",
+      "priority": "P1",
+      "depends_on": [
+        "UV-PBX-002",
+        "UV-NATIVE-003"
+      ],
+      "aligns_with": [
+        "UV-EXEC-017"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-003",
+      "summary_zh": "將既有 VoiceHandoffService/worker handoff 接到 ARI 真實 leg 生命週期。驗證指定客服路由、已接聽事件、兩腿 bridge、busy/no-answer/callback，並防止 AI 與真人同時取得訂單控制權。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/handoff/",
+        "apps/voice-media-worker/src/pbx/",
+        "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts"
+      ],
+      "artifacts": [
+        "ARI bridge/agent-leg 轉接 adapter 與失敗處理",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts"
+      ],
+      "acceptance": [
+        "只有驗過的 agent answered 可移交；ringing、busy、no-answer、早期媒體、換序、重播及錯 call 不得移交。",
+        "合成兩腿和失敗測試涵蓋 retry、電話掛斷、callback 降級與釋放，保留正常 AI 建單路徑。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts；timeout 300s pnpm --filter @drts/api typecheck；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-003.test.ts",
+        "timeout 300s pnpm --filter @drts/api typecheck",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-003 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-PBX-003 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-PBX-004",
+      "title": "PBX readiness、可觀測性、drain、failover 與回退準備",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "operations",
+      "priority": "P1",
+      "depends_on": [
+        "UV-PBX-003",
+        "UV-REC-002",
+        "UV-RAG-003"
+      ],
+      "aligns_with": [
+        "UV-EXEC-023",
+        "UV-EXEC-029"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-004",
+      "summary_zh": "新增不會自動部署的操作/配置，定義 PBX/worker readiness、健康檢查、品質指標、alert、服務關閉、drain、跨 zone secondary route、備份復原及 rollback。維持全域 kill switch 能擋新 AI call/mutation，既有通話走已授權真人或 callback 降級。",
+      "write_scopes": [
+        "infra/gcp/voice-pbx/",
+        "apps/voice-media-worker/src/pbx/",
+        "apps/voice-media-worker/src/server/",
+        "infra/monitoring/",
+        "docs/03-runbooks/voice-pbx-operations-20261130.md",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-004.test.ts"
+      ],
+      "artifacts": [
+        "離線部署/回退資產及 health/drain/failover runbook",
+        "tests/unit/voice-native-sip-gcp/uv-pbx-004.test.ts"
+      ],
+      "acceptance": [
+        "以 fixture 驗 provider/PBX/storage 失敗、二次路由、drain 與 kill switch；日誌與 metrics 不含未必要 PII 或 secrets。",
+        "區分失活節點的既有通話與新呼入可切換的路徑；保留 immutable image/版本、回復驗證與客戶回撥流程。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-004.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck；git diff --check"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-004.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck",
+        "git diff --check"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-pbx-004 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-PBX-004 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-RAG-002",
+      "title": "驗證 call session scope 的唯讀 knowledge tool",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "passenger-rag",
+      "priority": "P1",
+      "depends_on": [
+        "UV-RAG-001",
+        "UV-PBX-002"
+      ],
+      "aligns_with": [
+        "UV-EXEC-007",
+        "UV-EXEC-012",
+        "UV-EXEC-024"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-002",
+      "summary_zh": "在 VoiceToolGateway 接 search_service_knowledge；以獨立 read-only capability 和嚴格 query-only schema 驗證提議。以經驗證 voice session/line binding/resource scope/route profile 取可信 scope，來源不明或不完整即拒絕。",
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-tool-gateway.service.ts",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.module.ts",
+        "apps/api/src/modules/voice-booking/voice-policy.service.ts",
+        "apps/api/src/modules/voice-passenger-knowledge/",
+        "packages/contracts/src/unattended-voice.ts",
+        "tests/unit/voice-native-sip-gcp/uv-rag-002.test.ts",
+        "packages/contracts/src/voice-dialogue.ts",
+        "apps/api/src/common/auth/voice-capability.service.ts"
+      ],
+      "artifacts": [
+        "具唯讀 capability 與 scoped evidence 的 knowledge search tool",
+        "tests/unit/voice-native-sip-gcp/uv-rag-002.test.ts"
+      ],
+      "acceptance": [
+        "回傳 bounded evidence id/version/hash/effective dates 與 grounded/no_answer/conflict/out_of_scope；audit 有 query、source versions、decision、correlation id，乘客輸出不帶內部 URI/核可人員。",
+        "測模型指定 tenant/line/orderId、過期 capability、混入多餘欄位、越權或試圖交易均被拒；訂單、ETA、實際費用或即時車況照原授權 DRTS 工具。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-002.test.ts；timeout 300s pnpm --filter @drts/api typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-002.test.ts",
+        "timeout 300s pnpm --filter @drts/api typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-002 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-RAG-002 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-RAG-003",
+      "title": "模型前意圖路由與播報前 evidence guard",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "passenger-rag",
+      "priority": "P1",
+      "depends_on": [
+        "UV-RAG-002",
+        "UV-NATIVE-003"
+      ],
+      "aligns_with": [
+        "UV-EXEC-012",
+        "UV-EXEC-014",
+        "UV-EXEC-017",
+        "UV-EXEC-024"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-003",
+      "summary_zh": "把既有 intent-routing/reply-guard 真正接到模型前及正常 native audio egress，支援短句導回、政策 evidence binding、敏感資訊拒絕、無答案/衝突與真人例外。低風險 greeting 可依分級串流；中高風險訊息需確認依據後播放。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/dialogue/intent-routing/",
+        "apps/voice-media-worker/src/dialogue/reply-guard.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-engine.ts",
+        "apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts",
+        "apps/voice-media-worker/src/server/",
+        "tests/unit/voice-native-sip-gcp/uv-rag-003.test.ts",
+        "packages/contracts/src/voice-dialogue.ts"
+      ],
+      "artifacts": [
+        "生效的 pre-model capability routing 和 pre-playback evidence gate",
+        "tests/unit/voice-native-sip-gcp/uv-rag-003.test.ts"
+      ],
+      "acceptance": [
+        "在正常入口讓 denied 音訊無法到 sink；拒絕越權、OTP/卡資料、injection、虛構價錢/ETA、過期/錯 scope evidence；政策衝突、安全例外及重複失敗轉真人。",
+        "區分政策知識與即時 DRTS facts；保留 confirmation fence，執行安全固定回覆或轉接時不把模型原音訊送出。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-003.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-003.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-003 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-RAG-003 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-RAG-004",
+      "title": "中文政策 holdout 與檢索品質量測",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "passenger-rag",
+      "priority": "P1",
+      "depends_on": [
+        "UV-RAG-003"
+      ],
+      "aligns_with": [
+        "UV-EXEC-024",
+        "UV-EXEC-025"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-004",
+      "summary_zh": "建立隔離的合成中文 Passenger RAG holdout，涵蓋同義詞、別名、跨租戶/line、政策版本衝突、過期、沒答案、prompt injection、語言與政策/即時資料界線。把檢索判分與語音模型判分分開。",
+      "write_scopes": [
+        "tests/fixtures/unattended-voice/passenger-rag-holdout.json",
+        "operations/verification/unattended-voice-rag-eval.mjs",
+        "docs/04-uat/unattended-voice-passenger-rag-holdout.md",
+        "tests/unit/voice-native-sip-gcp/uv-rag-004.test.ts"
+      ],
+      "artifacts": [
+        "合成政策 holdout、可重跑判分與 lexical/向量決策紀錄",
+        "tests/unit/voice-native-sip-gcp/uv-rag-004.test.ts"
+      ],
+      "acceptance": [
+        "報 grounded precision/recall、unsupported/out-of-scope 比率與零跨租戶/未授權交易/關鍵事實不符等閾值；不以模型自評當標籤。",
+        "同一 holdout 量測才可建議增補向量；fixture 只證明演算法與判分可重跑，實際語料核准及真實音訊另收證。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-004.test.ts；git diff --check"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-rag-004.test.ts",
+        "git diff --check"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-rag-004 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-RAG-004 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-NATIVE-004",
+      "title": "比較候選與可驗證的 hosted live-evidence runner",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "verification",
+      "priority": "P1",
+      "depends_on": [
+        "UV-NATIVE-003",
+        "UV-PBX-003",
+        "UV-RAG-004"
+      ],
+      "aligns_with": [
+        "UV-EXEC-025",
+        "UV-EXEC-026",
+        "UV-EXEC-028"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-004",
+      "summary_zh": "以同一 duplex 合約接 Gemini Live 候選，保留 provider-direct SIP 之隔離 PoC 比較路徑。補齊目前 live mode 必定拒絕的 eval runner 契約和授權檢查；沒有授權/完整 evidence 時拒絕執行，這張票只用 fixtures 驗收程式。",
+      "write_scopes": [
+        "apps/voice-media-worker/src/providers/",
+        "operations/verification/unattended-voice-eval.mjs",
+        "tests/fixtures/unattended-voice/native-voice-fixtures.json",
+        "tests/fixtures/unattended-voice/models-profiles.json",
+        "docs/04-uat/unattended-voice-candidate-adapter.md",
+        "tests/unit/voice-native-sip-gcp/uv-native-004.test.ts"
+      ],
+      "artifacts": [
+        "候選 adapter 和不會將 fixture 誤報 live 的證據 runner",
+        "tests/unit/voice-native-sip-gcp/uv-native-004.test.ts"
+      ],
+      "acceptance": [
+        "錄製或合成協定覆蓋 audio/tool/cancel/reconnect，禁止使用真實帳號或電話。使用相同 holdout、工具、業務政策比較欄位正確性、handoff、延遲、barge-in、斷線和成本欄位。",
+        "runner 需驗 immutable candidate SHA、環境、authority、evidence class、計費資料來源和敏感資料遮蔽，憑證本身不構成授權，fixture 沒有 live score。",
+        "記錄實際命令、退出結果及相應證據：timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-004.test.ts；timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-native-004.test.ts",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck"
+      ],
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "external_gate": false,
+      "initial_status": "backlog",
+      "required_acceptance": [
+        "reviewed_candidate_sha",
+        "bounded_repo_checks",
+        "negative_fixture_evidence"
+      ],
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-native-004 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-NATIVE-004 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。"
+    },
+    {
+      "id": "UV-LIVE-001",
+      "title": "收齊 Carrier、PBX 專用 GCP 與資料處理授權",
+      "owner": "Claude",
+      "reviewer": "Codex2",
+      "workstream": "external-readiness",
+      "priority": "P1",
+      "depends_on": [
+        "UV-DESIGN-001"
+      ],
+      "aligns_with": [
+        "UV-EXEC-027",
+        "UV-EXEC-028"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-live-001",
+      "summary_zh": "核對具權限者提供的書面 intake 與可查證的唯讀 readback，在受限 evidence 保存索引。歸檔時只放脫敏摘要；沒書面同意維持 blocked。",
+      "write_scopes": [
+        ".local/voice-native-sip-gcp-20261130/uv-live-001/"
+      ],
+      "artifacts": [
+        "Carrier 與專用測試環境的核准及證據索引"
+      ],
+      "acceptance": [
+        "具名 owner 提供書面 Carrier handoff、test DID、SIP/TLS/SRTP/DTMF/codec/CIDR、並發/轉接/備援，並確認 PBX/API/SQL/錄音區域與隔離測試資源。",
+        "明確核准 GCE/GCS/IAM/DNS、模型帳號/費用、客服測試分機、錄音告知/同意/保留/刪除/跨境、可測電話及測試時段。",
+        "記錄實際命令、退出結果及相應證據：授權後核對 Carrier 確認書、GCP read-only inventory 與 owner 核准的留存紀錄"
+      ],
+      "test_commands": [
+        "授權後核對 Carrier 確認書、GCP read-only inventory 與 owner 核准的留存紀錄"
+      ],
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "external_gate": true,
+      "initial_status": "blocked",
+      "required_acceptance": [
+        "carrier_handoff_ref",
+        "gcp_target_region_readback",
+        "voice_test_scope_approval_ref",
+        "provider_test_budget_approval_ref",
+        "recording_policy_approval_ref",
+        "agent_test_endpoint_approval_ref"
+      ],
+      "gate_reason": "缺 Carrier / test DID / 客服分機的書面 handoff、專用 GCP 測試環境與費用權限、provider 帳號/預算、錄音政策及隔離測試授權。不可自行聯絡或開通。",
+      "waiting_for": "Claude",
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-live-001 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-LIVE-001 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。 將脫敏 evidence refs 保存在正式狀態根目錄的 .local/voice-native-sip-gcp-20261130/uv-live-001/，依 canonical acceptance 流程提出審查。"
+    },
+    {
+      "id": "UV-LIVE-002",
+      "title": "經批准的 hosted PBX / GCS 試點安裝與接線證據",
+      "owner": "Claude",
+      "reviewer": "Codex",
+      "workstream": "external-validation",
+      "priority": "P1",
+      "depends_on": [
+        "UV-LIVE-001",
+        "UV-PBX-004",
+        "UV-NATIVE-004"
+      ],
+      "aligns_with": [
+        "UV-EXEC-023",
+        "UV-EXEC-028",
+        "UV-EXEC-029"
+      ],
+      "task_spec_ref": "docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-live-002",
+      "summary_zh": "在已核准的隔離 GCE test PBX 與私有 GCS 以 immutable artifact 執行試點安裝、回讀、rollback 演練和最小接線證據。把同一 candidate 的證據交原 UV-EXEC-028 PSTN/逐語言/容量驗收與 UV-EXEC-029 營運 gate 使用，保留其原 required acceptance。",
+      "write_scopes": [
+        ".local/voice-native-sip-gcp-20261130/uv-live-002/"
+      ],
+      "artifacts": [
+        "固定 SHA/digest、PBX/GCS/authority 接線與 rollback/drain 的授權操作證據"
+      ],
+      "acceptance": [
+        "具權限者先確認 target、授權及 pin SHA/digest；收 SIP handshake/RTP/SRTP/DTMF、原生 provider、flush/cancel、scope、GCS manifest generation/hash、接聽轉接與 fail-closed 的 hosted 證據。",
+        "在授權測試環境操作，這張票不開放 production、真實乘客建單或 pilot。原 028/029 負責完整語言/容量/費用、HA、值班、回撥與真實 UAT。",
+        "記錄實際命令、退出結果及相應證據：授權後在隔離 GCE 測試環境執行部署與 readback，由同 SHA hosted runner 產出證據與回退紀錄"
+      ],
+      "test_commands": [
+        "授權後在隔離 GCE 測試環境執行部署與 readback，由同 SHA hosted runner 產出證據與回退紀錄"
+      ],
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "external_gate": true,
+      "initial_status": "blocked",
+      "required_acceptance": [
+        "authorized_hosted_deployment_ref",
+        "same_sha_image_and_environment_readback",
+        "hosted_pbx_provider_media_evidence",
+        "immutable_gcs_manifest_readback",
+        "hosted_sip_handoff_and_rollback_evidence"
+      ],
+      "gate_reason": "需 UV-LIVE-001 書面核准、UV-PBX-004/UV-NATIVE-004 完成、具權限者批准以隔離 GCE/PBX/GCS/測試 DID 安裝。不可在此 VM 啟動產品或執行真實電話。",
+      "waiting_for": "Claude",
+      "prompt_zh": "依 docs/03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md#uv-live-002 和 tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json 的 UV-LIVE-002 規格執行。以 PR #3502 固定版本為設計參考，確認依賴已合入最新 origin/dev 後在隔離 worktree 工作，依允許路徑變更並記錄 candidate SHA、實際命令和結果、負向測試、回退及未滿足的外部條件。此 VM 只允許離線驗證、Git 與有 timeout 的 repo 級測試。禁止啟動產品或測試伺服器、Asterisk、產品資料庫及 Docker Compose。Repo 工程不得執行雲端變更、付費模型或電話動作；外部工作需具名授權並在核准的外部環境執行。 將脫敏 evidence refs 保存在正式狀態根目錄的 .local/voice-native-sip-gcp-20261130/uv-live-002/，依 canonical acceptance 流程提出審查。"
+    }
+  ]
+}
