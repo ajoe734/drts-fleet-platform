@@ -1181,7 +1181,9 @@ export async function runR14StageBRenewalLifecycle(
   // Read CURRENT persisted affiliation rows through the same fleet-scoped
   // renewal-target API used by the UI. Creation audit is not row-existence
   // evidence. Fail closed on absent, revoked, ambiguous or unrelated history.
-  const priorAffiliations = records(targetVehicleItem.affiliations);
+  const priorAffiliations = Array.isArray(targetVehicleItem.affiliations)
+    ? records(targetVehicleItem.affiliations)
+    : [];
   const priorAffiliation = priorAffiliations[0];
   const basisFacts = target.documents.filter(
     (d) => d.documentType === "fleet_participation_contract",
@@ -1230,7 +1232,7 @@ export async function runR14StageBRenewalLifecycle(
     priorContractBefore.lifecycleStatus === "expired",
   );
   requireFact(
-    provenExpiredAffiliation,
+    provenExpiredAffiliation && priorAffiliation && basisFact,
     "r14-stage-b:vehicle-affiliation-expiry-provenance-invalid",
   );
 
