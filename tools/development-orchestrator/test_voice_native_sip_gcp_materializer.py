@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 
-script = Path(__file__).with_name("dispatch-voice-native-sip-gcp-20261130.py")
+script = Path(__file__).resolve().parents[2] / "tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py"
 spec = importlib.util.spec_from_file_location("dispatch_voice_native_sip_gcp", script)
 dispatcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dispatcher)
