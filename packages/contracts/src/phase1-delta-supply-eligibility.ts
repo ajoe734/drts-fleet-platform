@@ -117,6 +117,9 @@ export interface FleetSupplyRenewalTargetDriver {
 export interface FleetSupplyRenewalTargetVehicle {
   vehicleId: string;
   fleetPartnerId: string;
+  /** Current persisted rows for this fleet and vehicle, including expired or
+   * inactive history. Absence never proves an affiliation still exists. */
+  affiliations?: VehicleFleetAffiliationRecord[];
   plateNo: string;
   licenseType: string;
   brand: string | null;

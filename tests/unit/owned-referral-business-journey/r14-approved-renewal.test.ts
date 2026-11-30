@@ -218,7 +218,7 @@ function expiredAuthRefusal() {
   };
 }
 
-function createStageBPorts(): R14StageBPorts & {
+export function createStageBPorts(): R14StageBPorts & {
   actions: string[];
   state: {
     driverWorkState: string;
