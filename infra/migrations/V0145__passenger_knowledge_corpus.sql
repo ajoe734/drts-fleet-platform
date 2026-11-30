@@ -1,0 +1,133 @@
+-- V0145__passenger_knowledge_corpus.sql
+-- UV-RAG-001: independent Passenger corpus with document/chunk versioning,
+-- source/content hashing, approval+retraction audit, effective dates and
+-- tenant/line/service-area/product/language scope (SD
+-- docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md §3/§4).
+--
+-- Design principle 6 ("Passenger corpus 與後台管理知識庫隔離") is enforced by
+-- giving this corpus its own schema, distinct from both the operational
+-- `voice.*` tables (UV-EXEC-002, V0086) and the file-based platform-admin
+-- assistant knowledge base
+-- (apps/api/src/modules/platform-admin-assistant/knowledge/). Nothing here
+-- reads or writes those.
+--
+-- Every content-bearing row is append-only (new content = new version, new
+-- audit row), reusing `voice._make_append_only` (V0086) rather than
+-- redefining the same guard. `document_version` never carries a mutable
+-- approval_status column -- the governance doc's "核准／撤回稽核" requirement
+-- means the audit trail IS the authority, not a column a writer can flip
+-- without leaving evidence. `document_version_status` derives the current
+-- status by reading the latest audit row per (document_id, version).
+
+CREATE SCHEMA IF NOT EXISTS passenger_knowledge;
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- 1. document_version (append-only; one row per authored version) ---------
+CREATE TABLE IF NOT EXISTS passenger_knowledge.document_version (
+  document_id uuid NOT NULL,
+  version integer NOT NULL,
+  source_uri text NOT NULL,
+  source_hash varchar(128) NOT NULL,
+  content_hash varchar(128) NOT NULL,
+  -- Scope is resolved from the trusted call session (brand/line/service
+  -- area/product), never from model/user input (SD §4 step 1). NULL in
+  -- line_id/service_area_id/product_code is a deliberate, content-owner-
+  -- authored "applies to all X within tenant" breadth, not a missing value;
+  -- tenant_id and language are always required.
+  tenant_id varchar(100) NOT NULL,
+  line_id varchar(100),
+  service_area_id uuid REFERENCES ops.service_area_boundaries (service_area_id),
+  product_code varchar(100),
+  language varchar(20) NOT NULL,
+  -- Fixed to 'passenger': this schema never carries back-office/admin
+  -- knowledge (SD principle 6). A future admin-visible corpus would be a
+  -- different schema, not a different value here.
+  visibility varchar(20) NOT NULL DEFAULT 'passenger' CHECK (visibility = 'passenger'),
+  title text NOT NULL,
+  effective_from timestamptz NOT NULL,
+  effective_to timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  created_by varchar(100) NOT NULL,
+  PRIMARY KEY (document_id, version),
+  CHECK (effective_to IS NULL OR effective_to > effective_from)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_document_version_scope
+  ON passenger_knowledge.document_version (tenant_id, language, effective_from, effective_to);
+
+SELECT voice._make_append_only('passenger_knowledge.document_version');
+
+-- 2. document_audit (append-only approval/retraction evidence) -------------
+CREATE TABLE IF NOT EXISTS passenger_knowledge.document_audit (
+  audit_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  document_id uuid NOT NULL,
+  version integer NOT NULL,
+  action varchar(20) NOT NULL CHECK (action IN ('submitted', 'approved', 'rejected', 'retired')),
+  actor varchar(100) NOT NULL,
+  reason text,
+  occurred_at timestamptz NOT NULL DEFAULT now(),
+  sequence bigserial NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (document_id, version) REFERENCES passenger_knowledge.document_version (document_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_document_audit_version
+  ON passenger_knowledge.document_audit (document_id, version, occurred_at DESC, sequence DESC);
+
+SELECT voice._make_append_only('passenger_knowledge.document_audit');
+
+-- A version's current governance status is whatever its most recent audit
+-- row says; a version with no audit row yet has no status (not yet
+-- submitted) and so can never match 'approved' in the view below.
+CREATE OR REPLACE VIEW passenger_knowledge.document_version_status AS
+SELECT DISTINCT ON (document_id, version)
+  document_id,
+  version,
+  action AS last_action,
+  CASE action
+    WHEN 'approved' THEN 'approved'
+    WHEN 'retired' THEN 'retired'
+    ELSE 'draft'
+  END AS approval_status,
+  actor AS last_actor,
+  reason AS last_reason,
+  occurred_at AS status_changed_at
+FROM passenger_knowledge.document_audit
+ORDER BY document_id, version, occurred_at DESC, sequence DESC;
+
+-- 3. chunk (append-only retrievable units of a document version) ----------
+CREATE TABLE IF NOT EXISTS passenger_knowledge.chunk (
+  chunk_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  document_id uuid NOT NULL,
+  version integer NOT NULL,
+  ordinal integer NOT NULL,
+  heading text,
+  body text NOT NULL,
+  -- Exact alias terms (Chinese proper nouns, addresses, service names) for
+  -- the precise-match tier of retrieval (SD §4 step 3), kept alongside the
+  -- lexical body rather than in a separate table since aliases are part of
+  -- this chunk's authored content and version with it.
+  aliases text[] NOT NULL DEFAULT '{}',
+  content_hash varchar(128) NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (document_id, version) REFERENCES passenger_knowledge.document_version (document_id, version),
+  UNIQUE (document_id, version, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_chunk_document_version
+  ON passenger_knowledge.chunk (document_id, version);
+
+-- Lexical/full-text candidate acceleration (SD §4 step 3: "初期先用
+-- PostgreSQL full-text/lexical ... 建立可測版本"). `simple` tsvector tokens
+-- on unsegmented Chinese text degrade to one token per CJK run, so the
+-- trigram index -- not a tsvector column -- is the useful SQL-side
+-- pre-filter here; relevance ranking itself is the pure, DB-free TS baseline
+-- in apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-lexical-search.ts,
+-- which is what this task's unit tests exercise. Whether to add pgvector or
+-- another vector service is a holdout-measurement decision (SD §4), not made
+-- by this migration.
+CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_chunk_body_trgm
+  ON passenger_knowledge.chunk USING gin (body gin_trgm_ops);
+
+SELECT voice._make_append_only('passenger_knowledge.chunk');

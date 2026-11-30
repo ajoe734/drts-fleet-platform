@@ -1,0 +1,113 @@
+import { Injectable } from "@nestjs/common";
+
+import { filterCandidatesInScope } from "./passenger-knowledge-scope-filter";
+import {
+  searchCandidatesLexical,
+  type PassengerKnowledgeLexicalHit,
+} from "./passenger-knowledge-lexical-search";
+import { PassengerKnowledgeRepository } from "./passenger-knowledge.repository";
+import type {
+  PassengerKnowledgeCandidate,
+  PassengerKnowledgeEvidence,
+  PassengerKnowledgeRetrievalResult,
+  PassengerKnowledgeScopeContext,
+} from "./passenger-knowledge.types";
+
+/** SD §4 step 5: how many ranked chunks to hand to the model as evidence. */
+export const PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT = 5;
+
+/**
+ * SD §4 step 4: if a second, independently-approved document scores within
+ * this margin of the top hit for the same in-scope query, the retrieval
+ * authors a KNOWLEDGE_CONFLICT instead of silently preferring one -- two
+ * approved sources this close for the same resolved scope is itself the
+ * governance failure the conflict status exists to surface, since this
+ * baseline has no semantic contradiction detector.
+ */
+export const PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN = 0.15;
+
+function toEvidence(hit: PassengerKnowledgeLexicalHit): PassengerKnowledgeEvidence {
+  const { candidate } = hit;
+  return {
+    documentId: candidate.document.documentId,
+    version: candidate.document.version,
+    chunkId: candidate.chunk.chunkId,
+    sourceHash: candidate.document.sourceHash,
+    effectiveFrom: candidate.document.effectiveFrom,
+    effectiveTo: candidate.document.effectiveTo,
+    text: candidate.chunk.body,
+    matchedTerms: hit.matchedTerms,
+    score: hit.score,
+  };
+}
+
+/**
+ * Pure retrieval pipeline (SD §4 steps 2-7) over a candidate set that is
+ * already fetched from the repository. Exported standalone so unit tests
+ * exercise the exact function the service below calls, with no Postgres.
+ */
+export function retrievePassengerKnowledge(
+  query: string,
+  candidates: readonly PassengerKnowledgeCandidate[],
+  scope: PassengerKnowledgeScopeContext,
+): PassengerKnowledgeRetrievalResult {
+  const inScope = filterCandidatesInScope(candidates, scope);
+  if (inScope.length === 0) {
+    return { status: "no_answer", reason: "no_candidates_in_scope" };
+  }
+
+  const hits = searchCandidatesLexical(query, inScope);
+  if (hits.length === 0) {
+    return { status: "no_answer", reason: "no_lexical_match" };
+  }
+
+  const topHit = hits[0]!;
+  const topDocumentId = topHit.candidate.document.documentId;
+  const conflictingDocumentIds = new Set<string>();
+  for (const hit of hits) {
+    const documentId = hit.candidate.document.documentId;
+    if (
+      documentId !== topDocumentId &&
+      topHit.score - hit.score <= PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN
+    ) {
+      conflictingDocumentIds.add(documentId);
+    }
+  }
+
+  if (conflictingDocumentIds.size > 0) {
+    conflictingDocumentIds.add(topDocumentId);
+    const evidence = hits
+      .filter((hit) => conflictingDocumentIds.has(hit.candidate.document.documentId))
+      .slice(0, PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT)
+      .map(toEvidence);
+    return {
+      status: "conflict",
+      conflictingDocumentIds: Array.from(conflictingDocumentIds),
+      evidence,
+    };
+  }
+
+  const evidence = hits.slice(0, PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT).map(toEvidence);
+  return { status: "grounded", evidence };
+}
+
+/**
+ * Nest-wired entry point: resolves scoped candidates from the repository
+ * (DB-backed, V0145 schema) and delegates ranking/decision-making to
+ * {@link retrievePassengerKnowledge}. Not exercised by this task's unit
+ * tests -- `findApprovedCandidates` needs a live Postgres connection, which
+ * this VM does not run; that path is verified by authorized CI per the
+ * task's required_acceptance.
+ */
+@Injectable()
+export class PassengerKnowledgeRetrievalService {
+  constructor(private readonly repository: PassengerKnowledgeRepository) {}
+
+  async search(
+    query: string,
+    scope: PassengerKnowledgeScopeContext,
+  ): Promise<PassengerKnowledgeRetrievalResult> {
+    const candidates = await this.repository.findApprovedCandidates(scope);
+    return retrievePassengerKnowledge(query, candidates, scope);
+  }
+}
