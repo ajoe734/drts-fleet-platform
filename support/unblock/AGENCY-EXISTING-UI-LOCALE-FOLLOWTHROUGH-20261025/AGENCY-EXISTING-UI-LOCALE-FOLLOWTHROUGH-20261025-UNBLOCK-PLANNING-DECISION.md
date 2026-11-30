@@ -119,4 +119,4 @@ helper metadata 須先記錄 `resolved_parent_status=blocked`、上述 `resolved
 
 `rework-supervisor-request.json` 的 `requested_next` 沿用 `status-transactions.json.requested_next` 並加入 F2；`metadata`／`assign_argv`／`assign_env_payload`／`parent_note_argv` 是給真正 Supervisor 的正常 CLI 請求，worker 沒有執行。Supervisor 須先 assign，再 note，然後執行只讀 `rework-status-readback.py --verify-resolution`，須四項 disposition／next 與 parent 保留欄位檢查全為 true、exit 0；比對涵蓋 roles、status／waiting_for、candidate／generation、review／CI／merge、keys、source barriers、dependency（含存在／缺席狀態）及其他 parent 欄位。不得改動原 keys 或建立新 acceptance key 取代路由。
 
-此 helper 首輪已退修，F2 文案已修、F1 仍待真正 Supervisor 落盤，母任務 hosted 第二把 key 仍 pending。已透過自己 task 的 `progress` 路由操作需求，之後以 `blocker` 明列 waiting_for=Supervisor；不以 draft、checkpoint、未執行請求或文字規劃冒充完成，不重送同一缺欄候選。
+此 helper 首輪已退修，F2 文案已修、F1 仍待真正 Supervisor 落盤，母任務 hosted 第二把 key 仍 pending。以自己 task 的 `blocker ... Supervisor` 落盤嘗試 exit 1：`Unknown agent: Supervisor`；沒有新增 agent 或改身分，改用合法 `progress` 明列 Supervisor 操作需求，維持 `in_progress`。收據見 `rework-blocker.json`。不以 draft、checkpoint、未執行請求或文字規劃冒充完成，不重送同一缺欄候選。
