@@ -1961,6 +1961,17 @@ already states (§7.5, `.github/workflows/deploy-dev.yml:690-695`).
 
 ### 13.2 Operator template: staging registry content (values 待填 by ops — not verified by this task)
 
+> **Superseded wiring (2026-11-30, `STAGING-RELEASE-RAIL-20261130`)**:
+> `deploy-staging.yml` is now a clone of `deploy-prod.yml` that runs the shared
+> production release rail with `RAIL_TIER=staging` (§13.5). Staging now follows
+> production: `IAP_CLIENT_ID_ENV` is `${{ vars.STAGING_IAP_CLIENT_ID }}` with
+> **no literal fallback**, and the rail's required-variable guard
+> (`STAGING_IAP_CLIENT_ID`) fails the deploy closed before any build,
+> migration or deployment when it is unset. The runtime identity is
+> `vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT` only (no dev/shared fallback
+> chain). The steps below are updated accordingly; old line references to the
+> retired inline workflow are historical.
+
 Supervisor's and this task's own credentials cannot read the staging GCP
 project (confirmed unreadable from this sandbox, same restriction noted in
 §7.2/§7.9.1 for dev's own project before ops populated it there). Every
@@ -1981,13 +1992,10 @@ wrong principals here.
   the opposite way §7.6 explains, since staging's `IAP_CLIENT_ID` is always
   populated, unlike dev's):
   1. `gcloud run services list --project=<staging project id> --region=<vars.STAGING_GCP_REGION> --format='table(metadata.name,spec.template.spec.serviceAccountName)'`
-     to confirm every staging Cloud Run service (`drts-api`,
-     `drts-platform-admin-web`, `drts-ops-console-web`,
-     `drts-tenant-console-web`) runs as the single shared identity
-     `deploy-staging.yml` resolves via `RUNTIME_SERVICE_ACCOUNT`
-     (`vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT`, falling back to
-     `vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT` / `vars.GCP_RUNTIME_SERVICE_ACCOUNT`,
-     `deploy-staging.yml:43-44`) — this is the only `serviceAccountEmail`
+     to confirm every staging Cloud Run service (all eleven rail services)
+     runs as the single shared identity the rail deploys with
+     (`vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT`, required, no fallback
+     chain since §13.5) — this is the only `serviceAccountEmail`
      the registry needs (Entry A) — 待填 the actual email. Do **not** add a
      second entry for the deployer identity
      (`secrets.STAGING_WIF_SERVICE_ACCOUNT`): `deploy-staging.yml`'s own
@@ -2001,14 +2009,13 @@ wrong principals here.
      token *is* checked by that adapter).
   2. **Audience — corrected per R1 (2026-10-02), do not use `status.url`**:
      every staging web-app Cloud Run deploy unconditionally sets
-     `DRTS_API_AUTH_AUDIENCE=${{ steps.control_plane.outputs.iap_client_id }}`
-     (`deploy-staging.yml:603,620,636`), and `iap_client_id` itself resolves
-     from `${IAP_CLIENT_ID_ENV:-<literal fallback>}` with a nonempty literal
-     fallback already committed in this repo
-     (`deploy-staging.yml:56,447,672,770`:
-     `1071409254673-nabnvfu9hr89s1acue6fcfoomn9g1v5k.apps.googleusercontent.com`)
-     — so `DRTS_API_AUTH_AUDIENCE` is always populated for every staging
-     proxy, and each app's control-plane-proxy route always mints its
+     `DRTS_API_AUTH_AUDIENCE` to `vars.STAGING_IAP_CLIENT_ID` (the rail's
+     shared `buildPlan`, same as production's `vars.PROD_IAP_CLIENT_ID`).
+     Since §13.5 staging has **no literal fallback**: the earlier committed
+     fallback client ID is retired, and an unset `vars.STAGING_IAP_CLIENT_ID`
+     fails the deploy closed in `validate-config` — so `DRTS_API_AUTH_AUDIENCE`
+     is always populated for every deployed staging proxy, and each app's
+     control-plane-proxy route always mints its
      outbound Google ID token with `aud = DRTS_API_AUTH_AUDIENCE`, never the
      API's own Cloud Run origin (confirmed in
      `apps/tenant-console-web/app/control-plane-proxy/[...path]/route.ts:197-204`,
@@ -2016,12 +2023,11 @@ wrong principals here.
      `apps/ops-console-web/app/control-plane-proxy/[...path]/route.ts:147-155`
      — the origin-fallback branch each of these three also has is dead code
      for every deployed staging caller). `allowedTokenAudiences` must
-     therefore be a single-element array containing
-     `vars.STAGING_IAP_CLIENT_ID` if that repository variable is set,
-     otherwise the literal fallback quoted above — this is a committed repo
-     value, not a guess, so it is not marked 待填, but ops must still check
-     whether `vars.STAGING_IAP_CLIENT_ID` is actually set before trusting
-     the fallback applies.
+     therefore be a single-element array containing the exact value of
+     `vars.STAGING_IAP_CLIENT_ID` — 待填, read the real variable value before
+     provisioning; there is no literal to fall back to (same as production,
+     §13.3). The staging api has no IAP; the rail deploys it with this value
+     as its Cloud Run custom audience so Cloud Run IAM accepts these tokens.
   3. Build the JSON array with **one** object (not one per caller — see
      step 1): `serviceAccountEmail` (step 1), `principalId`
      (operator-chosen, e.g. `staging-web-runtime`), `allowedTokenAudiences`
@@ -2036,9 +2042,9 @@ wrong principals here.
 ```
 drts-staging-workload-identity-google-service-principals = [
   {
-    "serviceAccountEmail": "<待填: resolve vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT (or its fallback chain, deploy-staging.yml:43-44) via gcloud run services list — step 1>",
+    "serviceAccountEmail": "<待填: resolve vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT (required, no fallback) via gcloud run services list — step 1>",
     "principalId": "<待填: an operator-chosen stable label, e.g. staging-web-runtime>",
-    "allowedTokenAudiences": ["<vars.STAGING_IAP_CLIENT_ID if set, otherwise the literal fallback \"1071409254673-nabnvfu9hr89s1acue6fcfoomn9g1v5k.apps.googleusercontent.com\" already committed at deploy-staging.yml:56 — step 2, not status.url>"],
+    "allowedTokenAudiences": ["<待填: the exact value of vars.STAGING_IAP_CLIENT_ID (deploy-staging.yml's IAP_CLIENT_ID_ENV, no literal fallback) — step 2, not status.url>"],
     "routeScopes": ["* *"]
   }
 ]
@@ -2078,7 +2084,7 @@ missing value.
   staging.
 
   **Audience — corrected per R1 (2026-10-02), do not use `status.url`**:
-  unlike staging, `vars.PROD_IAP_CLIENT_ID` has **no** literal fallback —
+  like staging since §13.5, `vars.PROD_IAP_CLIENT_ID` has **no** literal fallback —
   `deploy-prod.yml:57` reads it verbatim and `:113` fails the whole deploy
   closed (`missing+=("vars.PROD_IAP_CLIENT_ID")`) before anything else runs
   if it is unset. Both deployed proxies
@@ -2091,8 +2097,8 @@ missing value.
   `drts-api`'s Cloud Run origin. `allowedTokenAudiences` must be a
   single-element array containing the exact value of
   `vars.PROD_IAP_CLIENT_ID` — 待填, read the real repository variable value
-  before provisioning; there is no safe literal to fall back to here, unlike
-  staging's §13.2 step 2.
+  before provisioning; there is no safe literal to fall back to here (nor,
+  since §13.5, in staging's §13.2 step 2).
 
 ```
 drts-prod-workload-identity-google-service-principals = [
@@ -2127,6 +2133,27 @@ proxied request starts failing with no advance warning.
 No GCP secret or GitHub repository variable was created, read, or modified
 for this task. No deploy was dispatched. No local server, dev/preview
 server, or Docker container was started.
+
+### 13.5 `STAGING-RELEASE-RAIL-20261130`: staging follows production
+
+`deploy-staging.yml` was rebuilt as a clone of `deploy-prod.yml`'s job graph
+(resolve-tag → validate-config → build-push → migrate → deploy →
+health-check) that runs the same rail with `RAIL_TIER=staging` and
+`STAGING_*` inputs. For this registry that means:
+
+- `IAP_CLIENT_ID_ENV: ${{ vars.STAGING_IAP_CLIENT_ID }}` — no literal
+  fallback, the same rule as production. The rail's required-variable guard
+  rejects an unset `STAGING_IAP_CLIENT_ID` before any cloud mutation, so a
+  missing audience fails closed instead of silently selecting a stale value.
+- The `Resolve API secret mounts` guard is the production one, with the
+  `drts-staging` prefix: a missing
+  `drts-staging-workload-identity-google-service-principals` fails
+  `validate-config` before any build or deploy, and preflight freezes it to
+  an enabled numeric version (never `:latest`).
+- Preflight also requires the runtime principal entry
+  (`serviceAccountEmail` = `vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT`) to list
+  `vars.STAGING_IAP_CLIENT_ID` in `allowedTokenAudiences` and to scope the
+  same proxied routes as production.
 
 ## 14. SEC-INTERNAL-KEY-LIVE-MAP-PLATFORM-SESSION-WIF-20261002
 

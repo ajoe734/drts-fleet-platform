@@ -14,26 +14,35 @@ const DRIVER_ONBOARDING_SECRETS = Object.freeze({
   TWILIO_API_KEY_SECRET: "twilio-api-key-secret",
   TWILIO_FROM_NUMBER: "twilio-from-number",
 });
-function driverOnboardingEnabled(vars, reject) {
+// `P` is the release tier's variable prefix (PROD or STAGING).
+function driverOnboardingEnabled(vars, reject, P = "PROD") {
   const enabled = (
-    vars.PROD_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED || "false"
+    vars[`${P}_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED`] || "false"
   ).toLowerCase();
   if (!["true", "false"].includes(enabled))
-    reject("PROD_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED (true/false)");
+    reject(`${P}_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED (true/false)`);
   return enabled === "true";
 }
-function driverOnboardingConfig(vars, env, secrets, prefix, need, reject) {
-  const enabled = driverOnboardingEnabled(vars, reject);
+function driverOnboardingConfig(
+  vars,
+  env,
+  secrets,
+  prefix,
+  need,
+  reject,
+  P = "PROD",
+) {
+  const enabled = driverOnboardingEnabled(vars, reject, P);
   env.DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED = String(enabled);
   if (!enabled) return;
-  const fingerprints = need("PROD_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS")
+  const fingerprints = need(`${P}_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS`)
     .split(",")
     .map((fp) => fp.replace(/\s/g, "").toUpperCase());
   if (!fingerprints.every((fp) => /^(?:[A-F0-9]{2}:){31}[A-F0-9]{2}$/.test(fp)))
-    reject("PROD_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS");
-  const appId = need("PROD_DRIVER_ONBOARDING_IOS_APP_ID").replace(/\s/g, "");
+    reject(`${P}_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS`);
+  const appId = need(`${P}_DRIVER_ONBOARDING_IOS_APP_ID`).replace(/\s/g, "");
   if (!/^[A-Z0-9]{10}\.com\.cctechsupport\.drts\.driver$/.test(appId))
-    reject("PROD_DRIVER_ONBOARDING_IOS_APP_ID");
+    reject(`${P}_DRIVER_ONBOARDING_IOS_APP_ID`);
   env.DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS = fingerprints.join(",");
   env.DRIVER_ONBOARDING_IOS_APP_ID = appId;
   // Keep the operator's existing SMTP references and sending mode. Driver
@@ -45,9 +54,9 @@ function driverOnboardingConfig(vars, env, secrets, prefix, need, reject) {
     "REMOTE_SMTP_FROM_EMAIL",
     "NOTIFICATION_FROM_EMAIL",
   ])
-    need(`PROD_${key}`);
+    need(`${P}_${key}`);
   for (const key of ["REMOTE_SMTP_USERNAME", "REMOTE_SMTP_PASSWORD"])
-    need(`PROD_${key}_SECRET`);
+    need(`${P}_${key}_SECRET`);
   for (const [key, suffix] of Object.entries(DRIVER_ONBOARDING_SECRETS))
     secrets[key] ||= `${prefix}-${suffix}`;
 }

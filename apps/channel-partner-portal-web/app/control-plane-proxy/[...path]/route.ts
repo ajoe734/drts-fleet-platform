@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { CONTROL_PLANE_IAP_EMAIL_HEADER } from "@drts/control-plane-auth";
 
 import { buildReferralPortalBootstrapContext } from "@/lib/referral-bootstrap-identity";
 
@@ -22,6 +21,14 @@ const REQUEST_HEADER_BLOCKLIST = new Set([
   "x-forwarded-host",
   "x-forwarded-port",
   "x-forwarded-proto",
+  // The IAP front door's identity headers are for this host only. The api
+  // would treat a forwarded assertion as a workforce login and deny the
+  // partner-realm request; the email header is client-controllable. The
+  // partner bootstrap identity below is the only identity sent upstream.
+  "x-goog-authenticated-user-email",
+  "x-goog-authenticated-user-id",
+  "x-goog-authenticated-user-jwt",
+  "x-goog-iap-jwt-assertion",
   "x-partner-entry-slug",
   "x-partner-id",
   "x-partner-program-id",
@@ -113,11 +120,6 @@ async function applyUpstreamAuth(
   const { defaultHeaders } = buildReferralPortalBootstrapContext();
   for (const [key, value] of Object.entries(defaultHeaders)) {
     headers.set(key, value);
-  }
-
-  const iapEmail = request.headers.get(CONTROL_PLANE_IAP_EMAIL_HEADER);
-  if (iapEmail) {
-    headers.set(CONTROL_PLANE_IAP_EMAIL_HEADER, iapEmail);
   }
 
   const requestId = request.headers.get("x-request-id");
