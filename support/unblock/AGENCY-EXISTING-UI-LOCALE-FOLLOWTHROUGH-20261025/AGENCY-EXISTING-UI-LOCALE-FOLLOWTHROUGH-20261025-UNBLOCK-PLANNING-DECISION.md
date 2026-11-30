@@ -83,9 +83,17 @@ helper metadata 須先記錄 `resolved_parent_status=blocked`、上述 `resolved
 | ---------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Resolve or route missing decision              | 本文件「決策」與「差額表」       | 路由為既有 acceptance evidence reconciliation                           | `gh run view` 兩個 run；`gh api .../artifacts/15268152500/zip`；base SHA 如上         | 第二個 payload 只核對本機投影，非官方重建                             |
 | Record decision／scope cut／explicit follow-up | 本文件前三節                     | 保留原契約、keys 與所有未驗項；列 operator／原 reviewer 下一步          | `AI_COLLABORATION_GUIDE.md` §0.7；原 manual §3；原始 probe symbol                     | helper 不代替 acceptance 判定                                         |
-| Update parent concrete next step               | 本文件差額表、helper disposition | 由本 release CLI note／metadata 登錄，確切交易結果見下方交付收據        | `ai-status.sh`，release `orchestrator-3d94cf013c41`                                   | parent frozen source／keys 必須保持；guard 拒絕時只交 Supervisor 套用 |
+| Update parent concrete next step               | 本文件差額表、helper disposition | 已嘗試；dispatch guard 拒絕，parent next 與 helper disposition 尚未寫入 | `ai-status.sh`，release `orchestrator-3d94cf013c41`                                   | parent frozen source／keys 必須保持；guard 拒絕時只交 Supervisor 套用 |
 | Task-scoped commit／push／PR                   | 僅本檔的 task branch             | 以普通 push 發布並交 Codex2，候選 SHA／PR 以 machine truth handoff 為準 | `git diff --check`、Prettier、commit trailers，交付收據記錄退出碼與遠端／PR head 比對 | CI／review／merge 依 candidate lifecycle 待處理                       |
 
 本輪 durable delta（不複製原始檔）：`/home/lupin/workspace/drts-fleet-platform/.local/agency-locale-planning-20261130/readback.py` 與 `readback.json`。可重跑 `timeout 90s python3 .../readback.py`；最終執行 exit 0，含官方 zip hash、五個原始檔路徑／hash／size、32／12 checks、72 組投影與 stable revisions。探索時曾因投影混合行缺 `check` 發生 KeyError（exit 1），已以 `route` 篩選並驗證唯一組合後重跑成功；不是產品缺陷或產品測試。
 
-交付收據待發布後補登。此 helper 尚未 review／merge，母任務 hosted 第二把 key 仍 pending。
+### 交付收據與尚未完成的狀態路由
+
+- Anchor `5d85dd4dd3ac45620476b5b7b928f72c96ef7f49`（完整值以 `git rev-parse 5d85dd4dd` 及 handoff 收據核對），普通 push exit 0；draft [PR #3488](https://github.com/ajoe734/drts-fleet-platform/pull/3488)，base `dev`，head `codex/agency-existing-ui-locale-followthrough-20261025-unblock-planning-decision`。最終候選為本文件收據補登後的正式 closeout commit，由 CLI handoff 記錄完整 SHA；anchor 不是候選。
+- **Update parent concrete next step 尚未滿足**：本 release CLI 對 helper 同 owner／reviewer 的 `assign` metadata 回覆 `Dispatched workers must use their assigned task lifecycle commands`（exit 1）；parent `note` 回覆 `Dispatched worker cannot mutate a different task`（exit 1）。沒有改身分、清除 fence 或直接寫 machine-truth JSON。逐欄比對 parent status／roles／waiting_for／candidate／generation／review／CI／merge／keys／source barriers／dependency 均保持不變。
+- 自己 task 的 `progress` 已成功（exit 0）記錄拒絕原因與 Supervisor 操作需求。完整請求文字、退出碼與欄位比對在 `/home/lupin/workspace/drts-fleet-platform/.local/agency-locale-planning-20261130/status-transactions.json`；其中 `requested_next` 就是待 Supervisor 套用的 parent next。
+- **保持 draft，合併前必須處理**：Supervisor 經正常 CLI `assign` 將本 helper 的 `resolved_parent_status=blocked`、`resolved_parent_next=requested_next`、`resolved_parent_waiting_for=Codex` 落盤，再以 `note` 更新 parent next。這些是正常任務協調，無須新的產品決策或使用者授權。Codex2 應確認欄位已生效才推進候選合併；否則預設 helper resolution 可能錯誤將 parent 改為 todo。
+- 本輪文件檢查：`prettier --check <本檔>`、`git diff --check`、`check_commit_trailers.py --base 3cc2583f7bd574a5f92fc4a6cd40b62bba9b02c6 --head HEAD`，最終結果與 local／remote／PR exact-head 比對寫入同目錄 `delivery.json`。沒有啟動 unit／PG／browser 測試，因為變更只有文件與路由；hosted acceptance 本輪未重跑。
+
+此 helper 尚未 review／merge，母任務 hosted 第二把 key 仍 pending。Supervisor 路由寫入是本交接明列的未完成 acceptance，不以 draft PR 或文字規劃冒充完成。
