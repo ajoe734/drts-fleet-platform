@@ -697,6 +697,23 @@ export class VoicePbxAdmissionService {
     );
   }
 
+  /** Removes a CRM call row `ensureCrmCallRow` speculatively created for a
+   * `deriveCallId` output that turned out to never be the call_id any real
+   * `voice.session` row actually uses (see `createSessionAndAttachLedger`'s
+   * `voice.session` insert-race handling) -- it was never linked to any
+   * session (`linkCrmCallToSession` only ever runs against the row that
+   * DID win), so deleting it can never orphan a real session's own CRM
+   * link. */
+  private async deleteProvisionalCrmCallRow(
+    tx: VoiceQueryExecutor,
+    callId: string,
+  ): Promise<void> {
+    await tx.query(
+      `DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`,
+      [callId],
+    );
+  }
+
   /** Locks (or simply reads, if none exists yet) the admission ledger row
    * for this exact call. `FOR UPDATE` serializes concurrent admitters
    * against each other WHEN a row already exists; Postgres re-fetches the
@@ -851,9 +868,19 @@ export class VoicePbxAdmissionService {
         resolved,
         routeProfile,
       );
+      if (session.callId !== callId) {
+        // Lost a concurrent `voice.session` insert race against a row
+        // whose own `call_id` does not match what `deriveCallId` computes
+        // for this tuple right now (e.g. a session created under an
+        // earlier call-id derivation scheme). The provisional CRM row
+        // `ensureCrmCallRow` just speculatively created for OUR `callId`
+        // is now a dangling row nobody will ever reference -- remove it
+        // rather than leaving two CRM rows competing over one session.
+        await this.deleteProvisionalCrmCallRow(tx, callId);
+      }
       // `session.callId` -- never the locally derived `callId` -- in case
-      // `createOrReuseVoiceSession` itself lost a concurrent insert race
-      // and fell back to an already-existing row with its own call_id.
+      // `createOrReuseVoiceSession` itself lost that race and fell back
+      // to an already-existing row with its own call_id.
       await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
     }
 

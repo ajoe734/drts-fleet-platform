@@ -289,6 +289,12 @@ function createFakeVoiceDb() {
       return { rows: [], rowCount: record ? 1 : 0 };
     }
 
+    if (text.startsWith("DELETE FROM crm.phase1_call_sessions")) {
+      const [callId] = values as [string];
+      const existed = crmCalls.delete(callId);
+      return { rows: [], rowCount: existed ? 1 : 0 };
+    }
+
     if (text.startsWith("SELECT") && text.includes("FROM voice.call_admission")) {
       const [providerAccountId, providerCallId] = values as [string, string];
       const row = ledger.get(pairKey(providerAccountId, providerCallId));
@@ -872,6 +878,66 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const capabilityClaims = capabilityIssuer.verify(result.lineCapability.token);
     expect(capabilityClaims.routeProfileVersion).toBe(7);
     expect(capabilityClaims.leaseEpoch).toBe(3);
+  });
+
+  it("cleans up the provisional CRM row it speculatively created when a concurrent voice.session insert loses the race to an already-existing row created under a DIFFERENT call_id (e.g. an older call-id derivation scheme) -- never leaves two CRM rows competing over one session (Codex review c94a1144f follow-up)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const realQuery = db.query;
+    const winningSessionId = "33333333-3333-4333-8333-333333333333";
+    const winningCallId = "legacy-call-id-scheme-call-id";
+    let sessionInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.session") &&
+        !sessionInsertAttempted
+      ) {
+        sessionInsertAttempted = true;
+        // Simulates a concurrent admission for this exact tuple winning
+        // the voice.session insert first, under a call_id this process's
+        // own `deriveCallId` does not compute right now.
+        db.sessions.set("carrier-trunk:chan-concurrent", {
+          voice_session_id: winningSessionId,
+          call_id: winningCallId,
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-concurrent",
+          resource_scope_id: "22222222-2222-4222-8222-222222222222",
+          line_binding_id: "lb-1",
+          route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+          route_profile_version: DEFAULT_ROUTE_PROFILE_VERSION,
+          lease_epoch: 0,
+        });
+        db.crmCalls.set(winningCallId, {
+          callId: winningCallId,
+          voiceSessionId: winningSessionId,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-concurrent",
+    });
+
+    expect(result.sessionId).toBe(winningSessionId);
+    expect(sessionInsertAttempted).toBe(true);
+    // The provisional CRM row `ensureCrmCallRow` created for OUR
+    // `deriveCallId` output before discovering the conflict must be
+    // removed -- only the real winner's own call_id row survives.
+    expect(db.crmCalls.size).toBe(1);
+    expect(db.crmCalls.has(winningCallId)).toBe(true);
   });
 
   it("rejects a system workload that lacks the voice:capability:issue scope, without ever calling line-scope resolution", async () => {
