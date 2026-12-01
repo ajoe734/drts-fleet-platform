@@ -325,6 +325,35 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     );
   });
 
+  it("scopes each Secret Manager IAM binding to its own secret resource, not an unscoped project-wide grant (F6)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const secretPlan = result.files["secret-manager-plan.yaml"];
+    expect(secretPlan).toContain(
+      "- secret: projects/example-voice-pbx-pilot/secrets/drts-voice-ari-password",
+    );
+    expect(secretPlan).toContain(
+      "- secret: projects/example-voice-pbx-pilot/secrets/drts-voice-sip-digest",
+    );
+    expect(secretPlan).toContain(
+      "member: serviceAccount:drts-voice-gateway@example-voice-pbx-pilot.iam.gserviceaccount.com",
+    );
+    expect(secretPlan).toContain("role: roles/secretmanager.secretAccessor");
+    // Neither binding carries a /versions/... suffix: an IAM binding is
+    // scoped to the secret resource, not to one specific version of it.
+    expect(secretPlan).not.toMatch(/- secret: .*\/versions\//);
+  });
+
+  it("omits the sipDigestPassword IAM binding in ip-auth mode (no such secret to bind)", () => {
+    const result = renderVoicePbxPilot(ipAuthModeConfig());
+    if (!result.ok) throw new Error("expected ok render result");
+    const secretPlan = result.files["secret-manager-plan.yaml"];
+    expect(secretPlan).toContain(
+      "- secret: projects/example-voice-pbx-pilot/secrets/drts-voice-ari-password",
+    );
+    expect(secretPlan).not.toContain("drts-voice-sip-digest");
+  });
+
   it("only allows the Carrier-validated PCMU/PCMA codec pair", () => {
     expect(ALLOWED_CODECS).toEqual(new Set(["ulaw", "alaw"]));
   });

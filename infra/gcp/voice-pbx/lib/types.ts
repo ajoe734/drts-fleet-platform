@@ -1,6 +1,7 @@
 export type SignalingTransport = "tls" | "tcp" | "udp";
 export type AuthMode = "ip-auth" | "register";
 export type DtmfMode = "rfc4733" | "info";
+/** "dtls" is a documented future value; lib/validate.ts fails closed on it today because this pilot does not yet model/render DTLS certificate/key material (F8). Only "sdes" currently validates. */
 export type MediaEncryption = "sdes" | "dtls" | "no";
 
 /**

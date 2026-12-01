@@ -52,6 +52,27 @@ export const SECRET_MANAGER_REF_PATTERN =
   /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/(latest|[1-9][0-9]*)$/;
 
 /**
+ * GCP IAM service account email: "<name>@<project>.iam.gserviceaccount.com".
+ * The captured `project` group must also match gce.projectId — a service
+ * account from a different project can never actually be attached to this
+ * instance, even though the email string itself is well-formed (F6).
+ */
+export const SERVICE_ACCOUNT_EMAIL_PATTERN =
+  /^[a-z][a-z0-9-]{4,28}[a-z0-9]@(?<project>[a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$/;
+
+/**
+ * GCE machine type naming convention for predefined general-purpose,
+ * compute-optimized, and memory-optimized families, or
+ * "custom-<vCPUs>-<memoryMb>". Deliberately excludes every
+ * accelerator-optimized family (a2, a3, g2, ...): this pilot's gce.gpuCount
+ * is pinned to 0, and a machine type from one of those families can never
+ * actually be requested with zero attached GPUs, so allowing it here would
+ * validate a plan that GCE itself would reject at creation time (F6).
+ */
+export const GCE_MACHINE_TYPE_PATTERN =
+  /^(?:(?:e2|n1|n2|n2d|n4|c2|c2d|c3|c3d|c4|c4a|c4d|m1|m2|m3|m4|t2a|t2d)-(?:micro|small|medium|standard-\d{1,3}|highmem-\d{1,3}|highcpu-\d{1,3})|custom-\d{1,3}-\d{3,6})$/;
+
+/**
  * Full GCP network resource path, e.g.
  * "projects/<project>/global/networks/<name>" — a bare name or a
  * malformed string (such as "garbage") can never resolve to any real VPC,

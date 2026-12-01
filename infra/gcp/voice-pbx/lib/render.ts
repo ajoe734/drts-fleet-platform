@@ -261,10 +261,45 @@ export function renderServiceAccountPlan(config: VoicePbxPilotConfig): string {
   });
 }
 
+/** Strips the "/versions/<latest|N>" suffix off a Secret Manager secret version reference, leaving the secret *resource* path an IAM binding is actually scoped to. */
+function secretManagerResourcePath(secretRef: string): string {
+  return secretRef.replace(/\/versions\/(?:latest|[1-9][0-9]*)$/, "");
+}
+
+/**
+ * One IAM binding scoped to a single Secret Manager secret resource,
+ * granting only the voice gateway service account secretAccessor on that
+ * one secret — not the unscoped, project-wide role list in
+ * service-account.yaml, which cannot express which identity may read which
+ * specific secret (F6).
+ */
+function renderSecretIamBindingYaml(
+  secretRef: string,
+  serviceAccountEmail: string,
+): string {
+  return [
+    `  - secret: ${secretManagerResourcePath(secretRef)}`,
+    "    role: roles/secretmanager.secretAccessor",
+    `    member: serviceAccount:${serviceAccountEmail}`,
+  ].join("\n");
+}
+
 export function renderSecretManagerPlan(config: VoicePbxPilotConfig): string {
-  const { secrets } = config;
+  const { secrets, gce } = config;
+  const bindings = [
+    renderSecretIamBindingYaml(secrets.ariPassword, gce.serviceAccountEmail),
+  ];
+  if (secrets.sipDigestPassword) {
+    bindings.push(
+      renderSecretIamBindingYaml(
+        secrets.sipDigestPassword,
+        gce.serviceAccountEmail,
+      ),
+    );
+  }
   return substitute(readTemplate("secret-manager-plan.yaml.template"), {
     SECRET_REF_ARI_PASSWORD: secrets.ariPassword,
     SECRET_REF_SIP_DIGEST_PASSWORD: secrets.sipDigestPassword ?? "null",
+    SECRET_IAM_BINDINGS: bindings.join("\n"),
   });
 }

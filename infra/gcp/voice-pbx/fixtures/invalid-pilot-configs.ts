@@ -133,7 +133,15 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
       ...clone(),
       carrier: { ...clone().carrier, mediaEncryption: "no" },
     },
-    expectedErrorSubstring: "carrier.mediaEncryption must be sdes or dtls",
+    expectedErrorSubstring: "carrier.mediaEncryption must be sdes",
+  },
+  {
+    name: "DTLS media encryption is not supported by this pilot (F8)",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, mediaEncryption: "dtls" },
+    },
+    expectedErrorSubstring: "dtls is not supported by this pilot",
   },
   {
     name: "non-TLS transport without a documented exception",
@@ -338,6 +346,39 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     name: "staticIpAddress diverges from carrier's advertised signaling address (F6)",
     config: { ...clone(), gce: { ...clone().gce, staticIpAddress: "192.0.2.99" } },
     expectedErrorSubstring: "must match carrier.externalSignalingAddress",
+  },
+  {
+    name: "zone is in a different region than gce.region (F6)",
+    config: { ...clone(), gce: { ...clone().gce, zone: "europe-west1-b" } },
+    expectedErrorSubstring: "must be a zone within gce.region",
+  },
+  {
+    name: "machineType is not a recognized GCE machine type (F6)",
+    config: { ...clone(), gce: { ...clone().gce, machineType: "garbage" } },
+    expectedErrorSubstring: "is not a recognized GCE machine type",
+  },
+  {
+    name: "machineType is an accelerator-optimized family (F6)",
+    config: { ...clone(), gce: { ...clone().gce, machineType: "a2-highgpu-1g" } },
+    expectedErrorSubstring: "is not a recognized GCE machine type",
+  },
+  {
+    name: "serviceAccountEmail is not a GCP service account email (F6)",
+    config: { ...clone(), gce: { ...clone().gce, serviceAccountEmail: "garbage" } },
+    expectedErrorSubstring:
+      "must be a GCP IAM service account email",
+  },
+  {
+    name: "serviceAccountEmail project diverges from gce.projectId (F6)",
+    config: {
+      ...clone(),
+      gce: {
+        ...clone().gce,
+        serviceAccountEmail:
+          "drts-voice-gateway@some-other-project.iam.gserviceaccount.com",
+      },
+    },
+    expectedErrorSubstring: "gce.serviceAccountEmail project",
   },
   {
     name: "registerUsername contains a character unsafe for a dialplan extension (F7)",

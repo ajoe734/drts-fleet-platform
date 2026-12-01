@@ -4,6 +4,7 @@ import {
   ALLOWED_PTIME_MS,
   ALLOWED_SERVICE_ACCOUNT_ROLES,
   DISALLOWED_SERVICE_ACCOUNT_ROLES,
+  GCE_MACHINE_TYPE_PATTERN,
   IAP_ADMIN_CIDR,
   LOCAL_BIND_ADDRESSES,
   MAX_OPTIONS_QUALIFY_SECONDS,
@@ -13,6 +14,7 @@ import {
   MIN_RTP_PORT,
   RFC1918_BLOCKS,
   SECRET_MANAGER_REF_PATTERN,
+  SERVICE_ACCOUNT_EMAIL_PATTERN,
   SIP_USER_TOKEN_PATTERN,
   SUBNETWORK_RESOURCE_PATTERN,
   VPC_NETWORK_RESOURCE_PATTERN,
@@ -45,6 +47,10 @@ export function isValidCidr(value: string): boolean {
 
 export function isWildcardCidr(value: string): boolean {
   return WILDCARD_CIDRS.has(value);
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Extracts the host (no scheme, no userinfo, no port) from a "sip(s):[user@]host[:port]" URI. */
@@ -295,12 +301,18 @@ export function validateVoicePbxPilotConfig(
   }
 
   // --- media encryption (SRTP) ---
-  if (
-    carrier?.mediaEncryption === "no" ||
-    !isNonEmptyString(carrier?.mediaEncryption)
-  ) {
+  // Only SDES is modeled/rendered by this pilot. "dtls" is a real,
+  // documented MediaEncryption value, but Asterisk's media_encryption=dtls
+  // path requires a DTLS certificate/key (an ephemeral cert or an explicit
+  // certfile) — res_rtp_asterisk.c fails setup with neither configured
+  // (pinned 22.6.0 res/res_rtp_asterisk.c:2196-2205) — and this pilot does
+  // not yet model, validate, or render that certificate/key/peer policy.
+  // Fail closed on "dtls" rather than silently render a config that can
+  // never actually negotiate DTLS-SRTP (F8); "no" (unencrypted) is never
+  // allowed either.
+  if (carrier?.mediaEncryption !== "sdes") {
     errors.push(
-      "carrier.mediaEncryption must be sdes or dtls; media must not be unencrypted",
+      `carrier.mediaEncryption must be sdes, got "${carrier?.mediaEncryption}"; dtls is not supported by this pilot (no DTLS certificate/key modeling) and unencrypted media ("no") is never allowed`,
     );
   }
 
@@ -447,6 +459,32 @@ export function validateVoicePbxPilotConfig(
   pushIfMissing(errors, gce?.instanceName, "gce.instanceName must be set");
   pushIfMissing(errors, gce?.machineType, "gce.machineType must be set");
 
+  // --- GCE: zone must actually be a zone within region (no provider schema
+  // previously checked this, so a zone from an unrelated region silently
+  // rendered an instance that could never attach to its own regional
+  // subnetwork) ---
+  if (isNonEmptyString(gce?.zone) && isNonEmptyString(gce?.region)) {
+    const zoneWithinRegion = new RegExp(
+      `^${escapeRegExpLiteral(gce.region)}-[a-z]$`,
+    );
+    if (!zoneWithinRegion.test(gce.zone)) {
+      errors.push(
+        `gce.zone ("${gce.zone}") must be a zone within gce.region ("${gce.region}") — a GCE zone is always "<region>-<letter>"; an instance cannot be created in a zone from a different region than its regional subnetwork (F6)`,
+      );
+    }
+  }
+
+  // --- GCE: machine type must be a real, resolvable GCE machine type (an
+  // arbitrary string like "garbage" previously rendered successfully) ---
+  if (
+    isNonEmptyString(gce?.machineType) &&
+    !GCE_MACHINE_TYPE_PATTERN.test(gce.machineType)
+  ) {
+    errors.push(
+      `gce.machineType "${gce.machineType}" is not a recognized GCE machine type (allowed: general-purpose/compute-optimized/memory-optimized predefined families, or "custom-<vCPUs>-<memoryMb>"); accelerator-optimized families are excluded since gce.gpuCount must be 0 (F6)`,
+    );
+  }
+
   // --- GCE: dedicated pilot network (never the implicit default VPC) ---
   pushIfMissing(errors, gce?.vpcNetwork, "gce.vpcNetwork must be set");
   pushIfMissing(errors, gce?.subnetwork, "gce.subnetwork must be set");
@@ -517,6 +555,20 @@ export function validateVoicePbxPilotConfig(
     gce?.serviceAccountEmail,
     "gce.serviceAccountEmail must be set",
   );
+  if (isNonEmptyString(gce?.serviceAccountEmail)) {
+    const saMatch = SERVICE_ACCOUNT_EMAIL_PATTERN.exec(
+      gce.serviceAccountEmail,
+    );
+    if (!saMatch) {
+      errors.push(
+        `gce.serviceAccountEmail "${gce.serviceAccountEmail}" must be a GCP IAM service account email ("<name>@<project>.iam.gserviceaccount.com"), not an arbitrary string (F6)`,
+      );
+    } else if (saMatch.groups!.project !== gce.projectId) {
+      errors.push(
+        `gce.serviceAccountEmail project "${saMatch.groups!.project}" must match gce.projectId "${gce.projectId}" — a service account from another project can never be attached to this instance (F6)`,
+      );
+    }
+  }
   if (!gce?.serviceAccountRoles || gce.serviceAccountRoles.length === 0) {
     errors.push(
       "gce.serviceAccountRoles must be a non-empty, explicit role list (fail closed on empty value)",
