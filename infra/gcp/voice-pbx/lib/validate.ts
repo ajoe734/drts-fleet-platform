@@ -4,6 +4,7 @@ import {
   ALLOWED_PTIME_MS,
   ALLOWED_SERVICE_ACCOUNT_ROLES,
   DISALLOWED_SERVICE_ACCOUNT_ROLES,
+  GCE_RESOURCE_NAME_PATTERN,
   IAP_ADMIN_CIDR,
   LOCAL_BIND_ADDRESSES,
   MAX_OPTIONS_QUALIFY_SECONDS,
@@ -166,6 +167,31 @@ function validateCidrList(
         `${label} entry "${cidr}" has a zero-length prefix, which covers every address just like a wildcard (fail closed)`,
       );
     }
+  }
+}
+
+/**
+ * Validates a value that is substituted verbatim into a rendered GCE
+ * resource-name field (e.g. the instance name in gce-instance.yaml, the
+ * reserved address name in reserved-ip-and-dns.yaml). Presence alone is
+ * not enough: a provider-invalid name like "PBX_INVALID" would still
+ * render successfully and could never actually be created (see F6 —
+ * GCE names reject uppercase letters and underscores, and are capped at
+ * 63 RFC1035-label characters).
+ */
+function validateGceResourceName(
+  errors: string[],
+  value: string | undefined,
+  label: string,
+): void {
+  if (!isNonEmptyString(value)) {
+    errors.push(`${label} must be set`);
+    return;
+  }
+  if (!GCE_RESOURCE_NAME_PATTERN.test(value)) {
+    errors.push(
+      `${label} must be a valid GCE resource name (lowercase letters, digits, hyphens; must start with a letter and not end with a hyphen; 1-63 characters), got "${value}"`,
+    );
   }
 }
 
@@ -440,11 +466,11 @@ export function validateVoicePbxPilotConfig(
       );
     }
   }
-  pushIfMissing(errors, gce?.staticIpName, "gce.staticIpName must be set");
+  validateGceResourceName(errors, gce?.staticIpName, "gce.staticIpName");
   pushIfMissing(errors, gce?.projectId, "gce.projectId must be set");
   pushIfMissing(errors, gce?.region, "gce.region must be set");
   pushIfMissing(errors, gce?.zone, "gce.zone must be set");
-  pushIfMissing(errors, gce?.instanceName, "gce.instanceName must be set");
+  validateGceResourceName(errors, gce?.instanceName, "gce.instanceName");
   pushIfMissing(errors, gce?.machineType, "gce.machineType must be set");
 
   // --- GCE: dedicated pilot network (never the implicit default VPC) ---

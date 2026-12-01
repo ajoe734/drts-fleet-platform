@@ -348,6 +348,29 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     expectedErrorSubstring:
       "must contain only letters, digits",
   },
+  {
+    name: "staticIpName is not a valid GCE resource name (F6)",
+    config: { ...clone(), gce: { ...clone().gce, staticIpName: "PBX_INVALID" } },
+    expectedErrorSubstring: "gce.staticIpName must be a valid GCE resource name",
+  },
+  {
+    name: "instanceName is not a valid GCE resource name (F6)",
+    config: { ...clone(), gce: { ...clone().gce, instanceName: "PBX_INVALID" } },
+    expectedErrorSubstring: "gce.instanceName must be a valid GCE resource name",
+  },
+  {
+    name: "instanceName ends with a hyphen, which GCE resource names disallow (F6)",
+    config: { ...clone(), gce: { ...clone().gce, instanceName: "drts-voice-pbx-" } },
+    expectedErrorSubstring: "gce.instanceName must be a valid GCE resource name",
+  },
+  {
+    name: "instanceName exceeds the 63-character GCE resource-name limit (F6)",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, instanceName: `drts-${"a".repeat(60)}` },
+    },
+    expectedErrorSubstring: "gce.instanceName must be a valid GCE resource name",
+  },
 ];
 
 function dnsRecordNameWithoutManagedZone(): VoicePbxPilotConfig {

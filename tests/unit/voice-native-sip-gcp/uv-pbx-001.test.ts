@@ -216,6 +216,24 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     );
   });
 
+  it("accepts legal GCE resource names at their boundaries: single letter, trailing digit, hyphens, and exactly 63 characters (F6)", () => {
+    const singleLetter = cloneValidConfig();
+    singleLetter.gce.instanceName = "a";
+    singleLetter.gce.staticIpName = "a";
+    expect(renderVoicePbxPilot(singleLetter).ok).toBe(true);
+
+    const trailingDigit = cloneValidConfig();
+    trailingDigit.gce.instanceName = "drts-voice-pbx-test-01";
+    expect(renderVoicePbxPilot(trailingDigit).ok).toBe(true);
+
+    const maxLength = cloneValidConfig();
+    const name63 = `a${"b".repeat(61)}c`;
+    expect(name63).toHaveLength(63);
+    maxLength.gce.instanceName = name63;
+    maxLength.gce.staticIpName = name63;
+    expect(renderVoicePbxPilot(maxLength).ok).toBe(true);
+  });
+
   it("restricts the firewall plan to carrier CIDRs, the IAP admin range, and the voice gateway service account (F6)", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
