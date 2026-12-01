@@ -20,6 +20,7 @@ import {
   retrievePassengerKnowledge,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import {
+  PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT,
   PassengerKnowledgeRepository,
   type PassengerKnowledgeQueryExecutor,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
@@ -612,6 +613,69 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     expect(capturedValues[7]).toEqual(lexicalQueryBigrams("寵物政策"));
   });
 
+  it("review round 3: orders by alias-exact-hit then matched-bigram-count then (document_id, version, ordinal), and binds the default row LIMIT", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let capturedText = "";
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async (text) => {
+        capturedText = text;
+        return { rows: [] };
+      },
+    };
+
+    await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
+
+    const whereIndex = capturedText.indexOf("WHERE");
+    const orderByIndex = capturedText.indexOf("ORDER BY");
+    // The alias-exact-hit predicate appears once in WHERE and is repeated
+    // (as a ranking key) in ORDER BY; the later occurrence is the one under
+    // test here.
+    const aliasRankIndex = capturedText.lastIndexOf("strpos($7, btrim(lower(alias)))");
+    const bigramRankIndex = capturedText.indexOf("SELECT count(DISTINCT gram)");
+    const tiebreakIndex = capturedText.indexOf("dv.document_id, dv.version, c.ordinal\n       LIMIT");
+
+    expect(orderByIndex).toBeGreaterThan(whereIndex);
+    expect(aliasRankIndex).toBeGreaterThan(orderByIndex);
+    expect(bigramRankIndex).toBeGreaterThan(aliasRankIndex);
+    expect(tiebreakIndex).toBeGreaterThan(bigramRankIndex);
+    expect(capturedText).toContain(`LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`);
+  });
+
+  it("review round 3: a caller-supplied limit overrides the default and is bound as a literal LIMIT", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let capturedText = "";
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async (text) => {
+        capturedText = text;
+        return { rows: [] };
+      },
+    };
+
+    await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 7);
+
+    expect(capturedText).toContain("LIMIT 7");
+    expect(capturedText).not.toContain(`LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`);
+  });
+
+  it("review round 3: rejects a non-positive-integer limit before ever calling the executor", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let called = false;
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async () => {
+        called = true;
+        return { rows: [] };
+      },
+    };
+
+    await expect(repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 0)).rejects.toThrow(
+      /positive integer/,
+    );
+    await expect(
+      repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 1.5),
+    ).rejects.toThrow(/positive integer/);
+    expect(called).toBe(false);
+  });
+
   it("short-circuits to no rows for an empty/whitespace query without ever calling the executor", async () => {
     const repository = new PassengerKnowledgeRepository();
     let called = false;
@@ -774,6 +838,29 @@ describe("UV-RAG-001 review round 2: V0145 chunk seal guard (static)", () => {
     expect(migration).toContain(
       "CREATE TRIGGER trg_passenger_knowledge_chunk_seal\n  BEFORE INSERT ON passenger_knowledge.chunk",
     );
+  });
+
+  it("review round 3: the chunk-seal trigger locks the (document_id, version) row FOR UPDATE before its EXISTS check, the same lock recordAuditTransition takes", () => {
+    const migration = readFileSync(
+      join(repoRoot, "infra/migrations/V0145__passenger_knowledge_corpus.sql"),
+      "utf8",
+    );
+
+    const functionBody = migration.slice(
+      migration.indexOf("CREATE OR REPLACE FUNCTION passenger_knowledge._reject_chunk_after_seal()"),
+      migration.indexOf("DROP TRIGGER IF EXISTS trg_passenger_knowledge_chunk_seal"),
+    );
+
+    const lockIndex = functionBody.indexOf(
+      "FROM passenger_knowledge.document_version\n  WHERE document_id = NEW.document_id AND version = NEW.version\n  FOR UPDATE;",
+    );
+    const existsCheckIndex = functionBody.indexOf(
+      "FROM passenger_knowledge.document_audit da\n    WHERE da.document_id = NEW.document_id AND da.version = NEW.version",
+    );
+
+    expect(lockIndex).toBeGreaterThan(-1);
+    expect(existsCheckIndex).toBeGreaterThan(-1);
+    expect(lockIndex).toBeLessThan(existsCheckIndex);
   });
 
   it("submitDocumentVersion inserts every chunk before the version's own 'submitted' audit row, so the seal trigger never blocks a real submission", () => {
@@ -963,5 +1050,136 @@ describe.skipIf(
     } finally {
       probe.release();
     }
+  });
+
+  /**
+   * Review round 3: the finding-2 test above only proves sequential
+   * after-the-fact rejection (seal already committed, then a chunk insert
+   * is attempted). It cannot show the race the brief flags -- two
+   * transactions open *concurrently*, racing a chunk insert against the
+   * transaction that is about to seal the version, before either commits.
+   * This drives that race directly with two raw connections and a
+   * deliberately pre-seal (document_version exists, zero audit rows yet)
+   * state, bypassing the repository so the DB-level invariant is proven on
+   * its own, independent of which application code path reaches it.
+   */
+  it("review round 3: a concurrent chunk insert blocks on the sealing transaction's lock, then correctly rejects once it can see the committed seal", async () => {
+    const documentId = randomUUID();
+    const version = 1;
+
+    const setup = await pool.connect();
+    try {
+      await setup.query(
+        `INSERT INTO passenger_knowledge.document_version (
+           document_id, version, source_uri, source_hash, content_hash,
+           tenant_id, line_id, service_area_id, product_code, language,
+           title, effective_from, effective_to, created_by
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        [
+          documentId,
+          version,
+          `docs/uv-rag-001-race-${RUN}.md`,
+          `sha256:${RUN}-race-src`,
+          `sha256:${RUN}-race-content`,
+          `uv-rag-001-race-${RUN}`,
+          null,
+          null,
+          null,
+          "zh-TW",
+          "review round 3 seal race fixture",
+          "2026-01-01T00:00:00Z",
+          null,
+          actor,
+        ],
+      );
+    } finally {
+      setup.release();
+    }
+
+    const sealClient = await pool.connect();
+    const chunkClient = await pool.connect();
+    try {
+      await sealClient.query("BEGIN");
+      // Mirrors recordAuditTransition's own lock-then-write ordering.
+      await sealClient.query(
+        `SELECT 1 FROM passenger_knowledge.document_version WHERE document_id = $1 AND version = $2 FOR UPDATE`,
+        [documentId, version],
+      );
+      await sealClient.query(
+        `INSERT INTO passenger_knowledge.document_audit (document_id, version, action, actor) VALUES ($1, $2, 'submitted', $3)`,
+        [documentId, version, actor],
+      );
+      // The sealing audit row exists only inside sealClient's still-open,
+      // uncommitted transaction at this point.
+
+      await chunkClient.query("BEGIN");
+      const chunkInsert = chunkClient.query(
+        `INSERT INTO passenger_knowledge.chunk (
+           document_id, version, ordinal, heading, body, aliases, content_hash
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [documentId, version, 0, null, "chunk racing the concurrent seal", [], `sha256:${RUN}-race-chunk`],
+      );
+
+      let settled = false;
+      chunkInsert.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Must still be blocked: the fixed trigger's FOR UPDATE on the same
+      // document_version row is held by sealClient's open transaction. A
+      // plain EXISTS check with no shared lock would not block here at
+      // all, and would wrongly see "not sealed yet".
+      expect(settled).toBe(false);
+
+      await sealClient.query("COMMIT");
+
+      await expect(chunkInsert).rejects.toThrow(/already sealed/);
+    } finally {
+      await chunkClient.query("ROLLBACK").catch(() => {});
+      sealClient.release();
+      chunkClient.release();
+    }
+  });
+
+  /**
+   * Review round 3: proves the new `LIMIT` on `findApprovedCandidates`
+   * (default {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}, overridden
+   * here to a small value so the test doesn't need hundreds of fixture
+   * rows) still surfaces the strongest matches -- an alias-exact hit and
+   * the highest-bigram-overlap lexical hit -- ahead of a larger number of
+   * weak, single-gram "noise" matches, and that the total row count stays
+   * bounded even though more than the limit's worth of rows match the
+   * loose bigram predicate.
+   */
+  it("review round 3: the row LIMIT preserves the strongest matches under high cardinality instead of returning the whole matching set", async () => {
+    const query = "寵物搭乘注意事項說明";
+    const rowLimit = 5;
+
+    const aliasDoc = await approvedDocument(
+      "bound-alias",
+      ["注意事項"],
+      "詳情請洽客服中心，本頁無其他相關內容。",
+    );
+    const strongDoc = await approvedDocument(
+      "bound-strong",
+      [],
+      "寵物搭乘注意事項說明：請將寵物裝入專用籠內並固定於座位下方。",
+    );
+    const noiseDocs: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      noiseDocs.push(
+        await approvedDocument(`bound-noise-${i}`, [], `第 ${i} 號說明：其他與本次查詢大致無關的一般文字。`),
+      );
+    }
+
+    const candidates = await repository.findApprovedCandidates(scope, query, undefined, rowLimit);
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+
+    expect(candidates.length).toBeLessThanOrEqual(rowLimit);
+    expect(documentIds.has(aliasDoc)).toBe(true);
+    expect(documentIds.has(strongDoc)).toBe(true);
+    expect(noiseDocs.some((id) => documentIds.has(id))).toBe(true);
+    expect(noiseDocs.every((id) => documentIds.has(id))).toBe(false);
   });
 });

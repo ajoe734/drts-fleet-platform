@@ -166,6 +166,30 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
+  -- UV-RAG-001 concurrency fix: lock the (document_id, version) row before
+  -- the EXISTS check below -- the same row, same FOR UPDATE lock
+  -- `recordAuditTransition` already takes in passenger-knowledge.repository.ts
+  -- before it reads status and writes an approve/reject/retire audit row.
+  -- Without this, this trigger's EXISTS check and that audit insert are two
+  -- unrelated snapshots: under READ COMMITTED, each is taken fresh at that
+  -- statement's own start, so a chunk-insert transaction that starts
+  -- (and so snapshots) before a concurrent sealing transaction commits sees
+  -- "not sealed yet" and proceeds, even though its own commit lands after
+  -- the seal -- a version that is sealed by the time both are done gains a
+  -- chunk that was never validated against that state. Taking the identical
+  -- lock here makes the two writers mutually exclusive on this row: whoever
+  -- arrives first blocks the other until it commits (or rolls back), so by
+  -- the time this function's EXISTS check actually runs, it is guaranteed to
+  -- see the other writer's committed outcome, never a stale one. This is
+  -- the shared serialization boundary -- sealing is now an invariant the
+  -- lock enforces across both write paths, not a property of statement
+  -- ordering. `document_version` is append-only (no UPDATE/DELETE), so this
+  -- lock can only ever contend with another transaction's own FOR UPDATE on
+  -- the same row -- never with the append-only guard trigger.
+  PERFORM 1 FROM passenger_knowledge.document_version
+  WHERE document_id = NEW.document_id AND version = NEW.version
+  FOR UPDATE;
+
   IF EXISTS (
     SELECT 1 FROM passenger_knowledge.document_audit da
     WHERE da.document_id = NEW.document_id AND da.version = NEW.version

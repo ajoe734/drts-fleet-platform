@@ -106,6 +106,20 @@ function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
   };
 }
 
+/**
+ * UV-RAG-001 concurrency/bound fix: default cap on the rows
+ * `findApprovedCandidates` can return for a single query. The alias/bigram
+ * predicate is deliberately loose (any *one* shared 2-character gram), so a
+ * common gram alone could otherwise match every chunk in a tenant's entire
+ * approved, in-scope corpus and hand all of them to the JS scorer -- a
+ * resource bound, not a correctness one on its own, but an unbounded one.
+ * This default is generous relative to a single resolved scope (tenant +
+ * line + service area + product + language + effective window) in a
+ * governed, admin-curated corpus, and callers that need a smaller bound
+ * (e.g. tests) can override it.
+ */
+export const PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT = 200;
+
 export interface SubmitPassengerKnowledgeChunkInput {
   readonly ordinal: number;
   readonly heading: string | null;
@@ -203,15 +217,40 @@ export class PassengerKnowledgeRepository {
    * Ranking itself (alias-exact vs lexical, conflict-margin detection)
    * stays entirely in `passenger-knowledge-retrieval.service.ts`; this
    * query only narrows which rows reach it.
+   *
+   * Review round 3 fix: the predicate above still has no bound on how many
+   * rows it can return (only the per-row latest-approval LATERAL subquery
+   * carried a `LIMIT`) -- a common gram can match an entire corpus. The
+   * `ORDER BY` added below ranks rows by the *exact* criteria
+   * `searchCandidatesLexical` uses, in the same priority: an alias-exact
+   * hit (score 1, `findExactAliasMatch`) always outranks a lexical hit, and
+   * among lexical hits, more distinct matched bigrams means a strictly
+   * higher score for the *same* query (score = matched/total, and `total`
+   * -- the query's own gram count -- is identical across every row for one
+   * call). So this SQL ordering is a monotonic proxy for the JS score, and
+   * the `LIMIT` after it can only ever drop rows that score at or below
+   * every row it keeps: it can never discard a stronger match, nor a
+   * same-or-higher-scoring conflicting source, in favor of a weaker one.
+   * The `(document_id, version, ordinal)` tiebreak only orders rows already
+   * tied on both ranking criteria, so it never reorders a true ranking or
+   * widens/narrows tenant/scope -- the trust-scope predicate above is
+   * unchanged and still runs first. `limit` defaults to
+   * {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}; tests pass a smaller
+   * value so high-cardinality behavior is verifiable without seeding
+   * hundreds of fixture rows.
    */
   async findApprovedCandidates(
     scope: PassengerKnowledgeScopeContext,
     query: string,
     executor?: PassengerKnowledgeQueryExecutor,
+    limit: number = PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT,
   ): Promise<PassengerKnowledgeCandidate[]> {
     const normalizedQuery = normalizeLexicalQuery(query);
     if (normalizedQuery.length === 0) {
       return [];
+    }
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new Error("findApprovedCandidates: limit must be a positive integer");
     }
     const bigrams = lexicalQueryBigrams(query);
 
@@ -271,7 +310,23 @@ export class PassengerKnowledgeRepository {
              ) > 0
            )
          )
-       ORDER BY dv.document_id, dv.version, c.ordinal`,
+       ORDER BY
+         (
+           EXISTS (
+             SELECT 1 FROM unnest(c.aliases) AS alias
+             WHERE length(btrim(lower(alias))) > 0
+               AND strpos($7, btrim(lower(alias))) > 0
+           )
+         ) DESC,
+         (
+           SELECT count(DISTINCT gram)
+           FROM unnest($8::text[]) AS gram
+           WHERE position(
+             gram IN regexp_replace(lower(coalesce(c.heading, '') || ' ' || c.body), '\\s+', '', 'g')
+           ) > 0
+         ) DESC,
+         dv.document_id, dv.version, c.ordinal
+       LIMIT ${limit}`,
       [...PassengerKnowledgeRepository.scopeParams(scope), normalizedQuery, bigrams],
     );
 
