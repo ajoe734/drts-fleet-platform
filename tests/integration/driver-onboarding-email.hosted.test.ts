@@ -58,9 +58,12 @@ describe.skipIf(!hosted)(
   () => {
     afterEach(() => vi.unstubAllEnvs());
 
-    it.each(["link", "manual"] as const)(
-      "binds via the received %s and refuses reuse of the alternate proof",
-      async (first) => {
+    it.each([
+      ["link", "email"],
+      ["manual", "dual"],
+    ] as const)(
+      "binds via the received %s in %s mode and refuses reuse of the alternate proof",
+      async (first, channels) => {
         if (
           process.env.GITHUB_ACTIONS !== "true" ||
           process.env.DATABASE_URL !== ciDatabase
@@ -77,6 +80,7 @@ describe.skipIf(!hosted)(
           vi.stubEnv(key, randomBytes(32).toString("hex"));
         }
         vi.stubEnv("DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED", "true");
+        vi.stubEnv("DRIVER_ONBOARDING_CHANNELS", channels);
         const db = new DatabaseService();
         try {
           const { registry, profile, submissions } = services(db);
@@ -139,8 +143,11 @@ describe.skipIf(!hosted)(
             { channel: "email", status: "accepted" },
             {
               channel: "sms",
-              status: "failed",
-              reasonCode: "transport_unavailable",
+              status: channels === "email" ? "skipped" : "failed",
+              reasonCode:
+                channels === "email"
+                  ? "channel_disabled"
+                  : "transport_unavailable",
             },
           ]);
           // The received message is the only source of both proofs. Never print

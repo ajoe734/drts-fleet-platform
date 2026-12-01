@@ -4,7 +4,7 @@
 
 ## 不依賴簡訊的 Email 驗收
 
-`Driver onboarding — email receipt and one-time binding` 在 GitHub runner 上，以遷移後的 PostgreSQL 和隔離的 Mailpit 信箱跑兩筆首次核可。測試從 **SMTP 收到的郵件本文**取得連結與六位數碼，一筆先用 App 連結、一筆先用建檔手機及手動碼綁定，並確認同一邀請的另一種證明不能再綁第二台裝置。未設定 SMS 供應商時，簡訊記為 `failed`，不能阻止 Email 實收或綁定。
+`Driver onboarding — email receipt and one-time binding` 在 GitHub runner 上，以遷移後的 PostgreSQL 和隔離的 Mailpit 信箱跑兩筆首次核可。測試從 **SMTP 收到的郵件本文**取得連結與六位數碼，一筆先用 App 連結、一筆先用建檔手機及手動碼綁定，並確認同一邀請的另一種證明不能再綁第二台裝置。在 `email` 模式簡訊為 `skipped`；預設 `dual` 模式若無 SMS 供應商，簡訊為 `failed`。兩者均不阻止 Email 實收與綁定。
 
 這個檢查不需 Twilio、共享 dev 金鑰或個人收件資料，也不啟用共享環境。通過代表 CI 信箱實收、App 連結解析及後端綁定成立；外部信箱送達、簽署實機開啟 App 和簡訊實收仍分別保留驗收紀錄。
 
