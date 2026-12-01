@@ -363,21 +363,121 @@ class GitHubBusCommandTests(unittest.TestCase):
             ["repos/ajoe734/pantheon/pulls/4/reviews?per_page=100", "repos/ajoe734/pantheon/pulls/5/reviews?per_page=100"],
         )
 
-    def test_poll_issue_comments_asks_github_only_for_comments_since_the_previous_sync(self) -> None:
-        """16 open tasks' issue threads were re-read in full every sync, ~2s each, inside the tick."""
-        status = {"tasks": [{"id": "BLOCKED-001", "status": "blocked"}]}
-        bus_state = {
-            "processed_comment_ids": [],
-            "last_sync_at": "2026-09-22T05:30:00Z",
-            "tasks": {"BLOCKED-001": {"ops_issue": {"number": 8}}},
+    def test_incremental_issue_comments_route_all_pages_to_tracked_open_tasks(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {
+            "tasks": [
+                {"id": "LIVE-1", "status": "blocked"},
+                {"id": "DONE-1", "status": "done"},
+                {"id": "LIVE-2", "status": "acceptance"},
+            ]
         }
-        with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
-            github_bus.poll_issue_comments(self.config, bus_state, status, "ajoe734/pantheon")
+        bus_state = {
+            "processed_comment_ids": ["issue:14"],
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {
+                task: {"ops_issue": {"number": number}}
+                for task, number in [("LIVE-1", 8), ("DONE-1", 9), ("LIVE-2", 10)]
+            },
+        }
 
+        def comment(comment_id, issue, login="authorized", body="/status", source_repo=repo):
+            return {
+                "id": comment_id,
+                "issue_url": f"https://api.github.com/repos/{source_repo}/issues/{issue}",
+                "user": {"login": login},
+                "body": body,
+            }
+
+        comments = [
+            [
+                comment(11, 10),
+                comment(12, 7),
+                comment(13, 9),
+                comment(14, 8),
+                comment(15, 8, login="other"),
+            ],
+            [
+                comment(16, 8, body=f"{github_bus.COMMENT_MARKER} /status"),
+                comment(17, 8, source_repo="someone/else"),
+                comment(18, 8, source_repo=repo.upper()),
+                comment(19, 8),
+            ],
+        ]
+        config = {"github_bus": {"reviewers": {"Claude": ["authorized"]}}}
+        with (
+            mock.patch.object(github_bus, "gh_json", return_value=comments) as gh_json,
+            mock.patch.object(github_bus, "process_issue_command") as process,
+            mock.patch.object(github_bus, "utc_now", return_value="2026-09-22T05:32:00Z"),
+        ):
+            self.assertTrue(github_bus.poll_issue_comments(config, bus_state, status, repo))
+
+        gh_json.assert_called_once_with([
+            "api", "--paginate", "--slurp",
+            "repos/ajoe734/pantheon/issues/comments?per_page=100&since=2026-09-22T05:20:00Z",
+        ])
         self.assertEqual(
-            [call.args[0][1] for call in gh_json.call_args_list],
-            ["repos/ajoe734/pantheon/issues/8/comments?per_page=100&since=2026-09-22T05:20:00Z"],
+            [
+                (call.args[4], call.args[5]["id"], call.args[7], call.kwargs["processed_key"])
+                for call in process.call_args_list
+            ],
+            [
+                (8, "LIVE-1", "authorized", "issue:18"),
+                (8, "LIVE-1", "authorized", "issue:19"),
+                (10, "LIVE-2", "authorized", "issue:11"),
+            ],
         )
+        self.assertEqual(
+            set(bus_state["processed_comment_ids"]),
+            {"issue:11", "issue:14", "issue:15", "issue:16", "issue:18", "issue:19"},
+        )
+        self.assertEqual(bus_state["last_issue_comments_sync_at"], "2026-09-22T05:32:00Z")
+
+    def test_failed_issue_comment_fetch_keeps_the_last_comment_watermark(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {"tasks": [{"id": "LIVE-1", "status": "blocked"}]}
+        bus_state = {
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {"LIVE-1": {"ops_issue": {"number": 8}}},
+        }
+        with mock.patch.object(
+            github_bus, "gh_json", side_effect=github_bus.GitHubBusOffline("read timed out")
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.poll_issue_comments(self.config, bus_state, status, repo)
+
+        bus_state["last_sync_at"] = "2026-09-22T06:00:00Z"
+        self.assertEqual(github_bus.comment_poll_since(bus_state), "2026-09-22T05:20:00Z")
+
+    def test_issue_comment_reply_failure_does_not_reapply_the_board_command(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {"tasks": [{"id": "LIVE-1", "status": "blocked"}]}
+        bus_state = {
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {"LIVE-1": {"ops_issue": {"number": 8}}},
+        }
+        comments = [[
+            {
+                "id": 10,
+                "issue_url": f"https://api.github.com/repos/{repo}/issues/8",
+                "user": {"login": "authorized"},
+                "body": "/resume LIVE-1",
+            },
+        ]]
+        config = {"github_bus": {"reviewers": {"Claude": ["authorized"]}}}
+        with (
+            mock.patch.object(github_bus, "gh_json", return_value=comments),
+            mock.patch.object(github_bus, "apply_bus_command", return_value=(True, "resumed")) as apply,
+            mock.patch.object(github_bus, "post_issue_comment",
+                              side_effect=github_bus.GitHubBusOffline("reply timed out")) as reply,
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.poll_issue_comments(config, bus_state, status, repo)
+            self.assertFalse(github_bus.poll_issue_comments(config, bus_state, status, repo))
+
+        apply.assert_called_once()
+        reply.assert_called_once()
+        self.assertEqual(bus_state["processed_comment_ids"], ["issue:10"])
 
     def test_the_first_sync_reads_every_comment(self) -> None:
         status = {"tasks": [{"id": "BLOCKED-001", "status": "blocked"}]}
