@@ -1681,6 +1681,72 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     });
   });
 
+  async function runSupersededLateAdmissionFailure(
+    resolution: "port_rejection" | "incomplete_result",
+  ) {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    let starts = 0;
+    const admission: PbxAdmissionPort = {
+      admitCall: vi.fn(async () => {
+        starts += 1;
+        if (starts === 2) {
+          // The brand new StasisStart below reuses this same channel id
+          // and admits normally -- its admission must never be touched by
+          // the stale, now-superseded FIRST attempt's own late failure.
+          return {
+            sessionId: "session-new",
+            callAuthorityToken: "token-new",
+            lineCapability: FIXTURE_LINE_CAPABILITY,
+          };
+        }
+        await gate.promise;
+        if (resolution === "port_rejection") {
+          throw new Error("synthetic late admission rejection");
+        }
+        // "incomplete_result": resolves (does not throw) but is missing
+        // its required line capability.
+        return { sessionId: "session-old", callAuthorityToken: "token-old" };
+      }),
+    };
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    controller.on("call.admitted", admitted);
+
+    const old = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    expect(admitted).toHaveBeenCalledTimes(1);
+    const ariCallsBeforeLateFailure = ari.calls.length;
+
+    gate.resolve();
+    await old;
+
+    // Neither a late port rejection nor a late incomplete result for the
+    // stale FIRST attempt may issue any ARI action against whatever
+    // channel id it used to own -- that id now belongs to the NEW,
+    // already-admitted call.
+    expect(ari.calls.slice(ariCallsBeforeLateFailure)).toEqual([]);
+    expect(controller.calls.has("chan-1")).toBe(true);
+    expect(controller.calls.get("chan-1")?.sessionId).toBe("session-new");
+  }
+
+  it("preserves a brand new reservation on the same channel id when a stale, superseded admission attempt's own PORT REJECTION resolves late (Codex review c94a1144f, finding 2)", async () => {
+    await runSupersededLateAdmissionFailure("port_rejection");
+  });
+
+  it("preserves a brand new reservation on the same channel id when a stale, superseded admission attempt's own INCOMPLETE (missing line capability) result resolves late (Codex review c94a1144f, finding 2)", async () => {
+    await runSupersededLateAdmissionFailure("incomplete_result");
+  });
+
   describe("handleExternalMediaTextFrame (the chan_websocket WS transport, independent of ARI events)", () => {
     async function admittedControllerWithMediaConnection() {
       const ari = new FakeAriClient();

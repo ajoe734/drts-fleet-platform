@@ -233,13 +233,11 @@ export class StasisCallController extends EventEmitter {
         providerCallId: channelId,
       });
     } catch (err) {
-      this.calls.delete(channelId);
-      this.emit("call.rejected", {
+      await this.rejectAdmissionAttempt(
         channelId,
-        reason: "admission_denied",
-        error: err instanceof Error ? err.message : String(err),
-      });
-      await this.safeHangup(channelId);
+        call,
+        err instanceof Error ? err.message : String(err),
+      );
       return;
     }
 
@@ -250,13 +248,11 @@ export class StasisCallController extends EventEmitter {
       // because the admission call itself did not throw. The real port
       // (`pbx-admission-client.ts`) already throws on this; this is
       // defense in depth for any other `PbxAdmissionPort` implementation.
-      this.calls.delete(channelId);
-      this.emit("call.rejected", {
+      await this.rejectAdmissionAttempt(
         channelId,
-        reason: "admission_denied",
-        error: "admission response is missing a line capability",
-      });
-      await this.safeHangup(channelId);
+        call,
+        "admission response is missing a line capability",
+      );
       return;
     }
 
@@ -632,6 +628,31 @@ export class StasisCallController extends EventEmitter {
     } catch {
       // Already gone/unreachable -- cleanup must still proceed.
     }
+  }
+
+  /** Reports an admission failure (the port itself threw, or its response
+   * was structurally incomplete, e.g. missing a line capability) for
+   * exactly the reservation `call` identifies -- the first `await` inside
+   * `handleStasisStart`'s admission call is a window a hangup/StasisEnd
+   * for this exact channel id (tearing the reservation down) AND a brand
+   * new StasisStart reusing the same id (installing an unrelated new
+   * reservation) can both race ahead of. Identity, not mere existence: if
+   * `this.calls.get(channelId)` is no longer the SAME object this attempt
+   * reserved, whatever owns that slot now (nothing, or a different call)
+   * must never be deleted or have its channel hung up just because THIS
+   * stale attempt's own admission eventually failed. */
+  private async rejectAdmissionAttempt(
+    channelId: string,
+    call: CallState,
+    error: string,
+  ): Promise<void> {
+    if (this.calls.get(channelId) !== call) {
+      this.emit("call.rejected", { channelId, reason: "admission_superseded" });
+      return;
+    }
+    this.calls.delete(channelId);
+    this.emit("call.rejected", { channelId, reason: "admission_denied", error });
+    await this.safeHangup(channelId);
   }
 
   /** Returns `false` (never throws) on an ARI rejection -- the caller
