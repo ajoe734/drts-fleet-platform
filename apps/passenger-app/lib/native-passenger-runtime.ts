@@ -247,7 +247,8 @@ export class NativePassengerRuntime {
       account,
       identityVersion: this.state.identityVersion + 1,
       route: { kind: "home" },
-      message: pushMessage,
+      message: "",
+      pushMessage,
     });
     await this.startPush();
   }

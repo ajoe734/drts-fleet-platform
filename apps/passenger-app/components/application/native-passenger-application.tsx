@@ -10,6 +10,7 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  StyleSheet,
   Switch,
   Text,
   TextInput,
@@ -17,6 +18,8 @@ import {
 } from "react-native";
 import type { CreatePassengerComplaintCommand } from "@drts/contracts";
 import type { PassengerPaymentFieldsAvailability } from "@drts/passenger-client";
+import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
+import { PassengerScreenHeader } from "./passenger-screen-header";
 import { PassengerLoginScreen } from "../auth/passenger-login-screen";
 import { NativeBookingScreen } from "../booking/native-booking-screen";
 import { NativePaymentMethodsScreen } from "../payment/native-payment-methods-screen";
@@ -91,11 +94,12 @@ function Action({
       testID={id}
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
-      style={{ padding: 12, minHeight: 44 }}
+      style={[styles.action, disabled && styles.actionDisabled]}
     >
-      <Text>{label}</Text>
+      <Text style={styles.actionLabel}>{label}</Text>
     </Pressable>
   );
 }
@@ -235,6 +239,7 @@ function SupportForm({
 function ApplicationBody() {
   const { runtime, state } = useNativePassengerRuntime();
   const options = runtime.options;
+  const [paymentBack, setPaymentBack] = useState<"home" | "account">("account");
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState("");
   useEffect(() => {
@@ -260,7 +265,7 @@ function ApplicationBody() {
   }
   if (state.phase === "restoring")
     return (
-      <View testID="app-restoring">
+      <View testID="app-restoring" style={styles.screen}>
         <ActivityIndicator />
         <Text>正在恢復登入狀態…</Text>
       </View>
@@ -278,31 +283,21 @@ function ApplicationBody() {
     );
   if (state.phase === "signed_out")
     return (
-      <View testID="app-login">
-        {!!state.message && (
-          <Text testID="app-session-message">{state.message}</Text>
-        )}
-        {options.browser.status === "unavailable" && (
-          <Text>
-            系統瀏覽器尚未提供，第三方登入步驟略過；可使用已提供的其他登入方式。
-          </Text>
-        )}
+      <View testID="app-login" style={styles.screen}>
         <PassengerLoginScreen
           key={state.identityVersion}
           auth={runtime.auth}
           session={runtime.session}
           passenger={runtime.passenger}
-          browser={
-            options.browser.status === "ready"
-              ? options.browser.port
-              : {
-                  openAuthSession: async () => {
-                    throw new Error("browser_unavailable");
-                  },
-                }
-          }
+          {...(options.browser.status === "ready"
+            ? { browser: options.browser.port }
+            : {})}
           callbackUri={options.callbackUri}
           mode={options.mode}
+          sessionMessage={state.message}
+          {...(options.telephone
+            ? { onSupport: () => runtime.contactSupport() }
+            : {})}
           {...(options.demoOtpHint ? { demoOtpHint: options.demoOtpHint } : {})}
           onAuthenticated={(account) =>
             runtime.authenticate(account, state.identityVersion)
@@ -310,56 +305,31 @@ function ApplicationBody() {
         />
       </View>
     );
+  const backRoute =
+    state.route.kind === "payment"
+      ? paymentBack
+      : state.route.kind === "history"
+        ? "account"
+        : state.route.kind === "support"
+          ? "history"
+          : "home";
   return (
-    <View testID="native-passenger-application" style={{ flex: 1 }}>
+    <View testID="native-passenger-application" style={styles.screen}>
       {options.mode === "demo" && (
         <Text testID="app-demo-banner">
           模擬示意：外部服務與資料使用測試介面，未執行真實預約、付款或訊息送達。
         </Text>
       )}
-      <Text testID="app-push-status">{state.pushMessage}</Text>
-      {options.notifications?.status === "ready" &&
-        options.notifications.enabled && (
-          <Action
-            id="app-enable-notifications"
-            label="開啟或重試行程通知"
-            onPress={() => runtime.requestNotifications()}
-          />
-        )}
-      {options.notifications?.status !== "ready" && (
-        <Text testID="app-push-skipped">
-          {options.notifications?.status === "disabled"
-            ? "推播尚未啟用，已略過此步驟。"
-            : "推播送達服務尚未提供，已略過此外部步驟。"}
-        </Text>
-      )}
-      <Text testID="app-account-label">
-        {state.account?.displayName ?? "乘客"}
-      </Text>
-      <View
-        accessibilityLabel="主選單"
-        style={{ flexDirection: "row", flexWrap: "wrap" }}
-      >
-        {(["home", "history", "payment", "account"] as const).map((kind) => (
-          <Action
-            key={kind}
-            id={`app-nav-${kind}`}
-            label={
-              {
-                home: "預約叫車",
-                history: "乘車紀錄",
-                payment: "付款方式",
-                account: "我的帳戶",
-              }[kind]
-            }
-            onPress={() => runtime.navigate(kind)}
-          />
-        ))}
-      </View>
       {!!state.message && (
         <Text testID="app-message" accessibilityRole="alert">
           {state.message}
         </Text>
+      )}
+      {state.route.kind !== "home" && (
+        <PassengerScreenHeader
+          backTestID={`app-nav-${backRoute}`}
+          onBack={() => runtime.navigate(backRoute)}
+        />
       )}
       <View key={state.identityVersion} style={{ flex: 1 }}>
         {state.route.kind === "home" && (
@@ -372,7 +342,10 @@ function ApplicationBody() {
             newRequestId={() => options.newRequestId()}
             onCreated={(ride) => runtime.openRide(ride, state.identityVersion)}
             onAccount={() => runtime.navigate("account")}
-            onPaymentMethods={() => runtime.navigate("payment")}
+            onPaymentMethods={() => {
+              setPaymentBack("home");
+              runtime.navigate("payment");
+            }}
             onSessionUnavailable={() => runtime.sessionUnavailable()}
             onSupport={() => runtime.contactSupport()}
           />
@@ -405,6 +378,38 @@ function ApplicationBody() {
                 }
               : {})}
             mode={options.mode}
+            accountActions={
+              <View style={styles.accountActions}>
+                <Action
+                  id="app-nav-payment"
+                  label="付款方式"
+                  onPress={() => {
+                    setPaymentBack("account");
+                    runtime.navigate("payment");
+                  }}
+                />
+                <Action
+                  id="app-nav-history"
+                  label="行程紀錄"
+                  onPress={() => runtime.navigate("history")}
+                />
+                {options.notifications?.status === "ready" &&
+                  options.notifications.enabled && (
+                    <>
+                      <Action
+                        id="app-enable-notifications"
+                        label="設定行程通知"
+                        onPress={() => runtime.requestNotifications()}
+                      />
+                      {!!state.pushMessage && (
+                        <Text testID="app-push-status">
+                          {state.pushMessage}
+                        </Text>
+                      )}
+                    </>
+                  )}
+              </View>
+            }
             {...(options.policy ? { policy: options.policy } : {})}
             {...(options.demoOtpHint
               ? { demoOtpHint: options.demoOtpHint }
@@ -426,7 +431,7 @@ function ApplicationBody() {
           />
         )}
         {state.route.kind === "ride" && state.presentation && (
-          <View testID="app-ride">
+          <View testID="app-ride" style={styles.routeContent}>
             {!options.events && (
               <Text testID="app-events-skipped">
                 即時更新尚未提供，已略過此步驟；可重新讀取行程。
@@ -486,6 +491,23 @@ function ApplicationBody() {
     </View>
   );
 }
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: p5.bg },
+  accountActions: { gap: 8 },
+  routeContent: { flex: 1 },
+  action: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    minHeight: 44,
+    backgroundColor: p5.surface,
+    borderColor: p5.line,
+    borderWidth: 1,
+    borderRadius: 10,
+    justifyContent: "center",
+  },
+  actionDisabled: { opacity: 0.5 },
+  actionLabel: { color: p5.brand, fontWeight: "700", fontSize: 14 },
+});
 /** No Expo singleton/package assumptions: original App supplies concrete platform ports. */
 export function NativePassengerApplication({
   runtime,
