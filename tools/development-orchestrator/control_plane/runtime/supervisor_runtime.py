@@ -3690,16 +3690,18 @@ def chair_review_needs_immediate_attention(
     status: dict[str, Any] | None = None,
     approval_state: dict[str, Any] | None = None,
 ) -> bool:
-    # Failure streaks carry an awaiting_chair flag that the chair clears, so a
-    # streak that is still awaiting review is always new information.
-    if repeated_failure_records(state, status):
-        return True
+    watermark = chair_attention_watermark(state)
+    # A reviewed streak can remain open while its lane is quota-paused or no
+    # eligible replacement exists. Only newer failures bypass the cooldown.
+    for failure in repeated_failure_records(state, status):
+        failed_at = parse_runtime_timestamp(failure.get("last_failure_at"))
+        if watermark is None or (failed_at is not None and failed_at > watermark):
+            return True
     # Approvals and pauses both persist until something else resolves them, so
     # both are judged against the same watermark: only a signal recorded since
     # the chair last looked is new information. Pending approvals previously had
     # no watermark at all, which made their bypass permanent while one sat in
     # the queue.
-    watermark = chair_attention_watermark(state)
     for item in pending_approval_items(approval_state or {}):
         created_at = parse_runtime_timestamp(str(item.get("created_at") or ""))
         if watermark is None or created_at is None or created_at > watermark:
