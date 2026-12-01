@@ -512,16 +512,25 @@ export class VoicePbxAdmissionService {
    * the same call a safe no-op; this never overwrites an already-linked
    * row (e.g. one a human-agent takeover has since enriched).
    */
+  /** Returns `true` only when THIS call actually inserted the row (via
+   * `RETURNING call_id`) -- `false` when `ON CONFLICT DO NOTHING` found one
+   * already there. Callers that might later need to undo this exact
+   * insert (a losing `voice.session` race, see `createSessionAndAttachLedger`)
+   * must check this before ever deleting anything at `callId`: a `false`
+   * means some OTHER, unrelated write already owns that row (it predates
+   * this transaction, for whatever reason), and deleting it would destroy
+   * real CRM data this call never created. */
   private async ensureCrmCallRow(
     tx: VoiceQueryExecutor,
     callId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const now = new Date().toISOString();
-    await tx.query(
+    const result = await tx.query<{ call_id: string }>(
       `
         INSERT INTO crm.phase1_call_sessions (call_id, status, started_at, updated_at, record)
         VALUES ($1, 'active', now(), now(), $2::jsonb)
         ON CONFLICT (call_id) DO NOTHING
+        RETURNING call_id
       `,
       [
         callId,
@@ -549,6 +558,7 @@ export class VoicePbxAdmissionService {
         }),
       ],
     );
+    return Boolean(result.rows[0]);
   }
 
   /** Shared by both the "a session already exists for this call" fallback
@@ -860,7 +870,7 @@ export class VoicePbxAdmissionService {
     } else {
       const callId = this.deriveCallId(admission);
       const routeProfile = await this.ensureRouteProfile(tx);
-      await this.ensureCrmCallRow(tx, callId);
+      const createdCrmRow = await this.ensureCrmCallRow(tx, callId);
       session = await this.createOrReuseVoiceSession(
         tx,
         callId,
@@ -868,7 +878,7 @@ export class VoicePbxAdmissionService {
         resolved,
         routeProfile,
       );
-      if (session.callId !== callId) {
+      if (session.callId !== callId && createdCrmRow) {
         // Lost a concurrent `voice.session` insert race against a row
         // whose own `call_id` does not match what `deriveCallId` computes
         // for this tuple right now (e.g. a session created under an
@@ -876,6 +886,11 @@ export class VoicePbxAdmissionService {
         // `ensureCrmCallRow` just speculatively created for OUR `callId`
         // is now a dangling row nobody will ever reference -- remove it
         // rather than leaving two CRM rows competing over one session.
+        // Only when THIS call actually created it, though
+        // (`createdCrmRow`) -- if a row at `callId` already existed
+        // before this transaction started (for whatever unrelated
+        // reason), it is real data this call never owned and must never
+        // delete.
         await this.deleteProvisionalCrmCallRow(tx, callId);
       }
       // `session.callId` -- never the locally derived `callId` -- in case

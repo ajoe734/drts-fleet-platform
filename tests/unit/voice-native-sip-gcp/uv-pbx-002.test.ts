@@ -278,8 +278,11 @@ function createFakeVoiceDb() {
 
     if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
       const [callId, recordJson] = values as [string, string];
-      if (!crmCalls.has(callId)) crmCalls.set(callId, JSON.parse(recordJson));
-      return { rows: [], rowCount: 1 };
+      if (crmCalls.has(callId)) {
+        return { rows: [], rowCount: 0 };
+      }
+      crmCalls.set(callId, JSON.parse(recordJson));
+      return { rows: [{ call_id: callId }], rowCount: 1 };
     }
 
     if (text.startsWith("UPDATE crm.phase1_call_sessions")) {
@@ -937,6 +940,75 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     // `deriveCallId` output before discovering the conflict must be
     // removed -- only the real winner's own call_id row survives.
     expect(db.crmCalls.size).toBe(1);
+    expect(db.crmCalls.has(winningCallId)).toBe(true);
+  });
+
+  it("never deletes a pre-existing CRM row at the derived call_id that this transaction did not itself create, even when the voice.session insert then loses its own race to a different call_id (Codex review aa58eeac9ecd, finding 1 follow-up)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const derivedCallId = createHash("sha256")
+      .update("carrier-trunk\u0000chan-preexisting-crm")
+      .digest("hex");
+    // A CRM row at the EXACT call_id this admission will derive already
+    // exists before this transaction starts, for some unrelated reason --
+    // `ensureCrmCallRow`'s own INSERT therefore hits ON CONFLICT DO
+    // NOTHING, never creating it itself.
+    db.crmCalls.set(derivedCallId, {
+      callId: derivedCallId,
+      voiceSessionId: null,
+      preexisting: true,
+    });
+    const winningSessionId = "44444444-4444-4444-8444-444444444444";
+    const winningCallId = "legacy-call-id-scheme-call-id-2";
+    const realQuery = db.query;
+    let sessionInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.session") &&
+        !sessionInsertAttempted
+      ) {
+        sessionInsertAttempted = true;
+        db.sessions.set("carrier-trunk:chan-preexisting-crm", {
+          voice_session_id: winningSessionId,
+          call_id: winningCallId,
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-preexisting-crm",
+          resource_scope_id: "22222222-2222-4222-8222-222222222222",
+          line_binding_id: "lb-1",
+          route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+          route_profile_version: DEFAULT_ROUTE_PROFILE_VERSION,
+          lease_epoch: 0,
+        });
+        db.crmCalls.set(winningCallId, {
+          callId: winningCallId,
+          voiceSessionId: winningSessionId,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-preexisting-crm",
+    });
+
+    expect(result.sessionId).toBe(winningSessionId);
+    expect(sessionInsertAttempted).toBe(true);
+    // The pre-existing row this transaction never created must survive
+    // untouched, alongside the real winner's own CRM row.
+    expect(db.crmCalls.has(derivedCallId)).toBe(true);
+    expect((db.crmCalls.get(derivedCallId) as any)?.preexisting).toBe(true);
     expect(db.crmCalls.has(winningCallId)).toBe(true);
   });
 
