@@ -1412,10 +1412,9 @@ describe.skipIf(
    * Review round 3 (chair feedback): the same prior top-N cut could also
    * drop a lower-scoring *other version of the winning document itself* --
    * the exact row Review F1's "opposing current versions" conflict rule
-   * needs, regardless of that other version's own score. `v1`'s body
-   * shares only the query's first bigram with it (a score far outside the
-   * conflict margin), so only the "same document as the top row" clause,
-   * not the margin clause, can be keeping it.
+   * needs. `v1` matches two of nine query bigrams, above the lexical
+   * minimum but outside the conflict margin. The same-document rule
+   * is what preserves it.
    */
   it("review round 3: keeps a lower-scoring other version of the top-scoring document even though its own score falls outside the conflict margin", async () => {
     const documentId = randomUUID();
@@ -1440,7 +1439,7 @@ describe.skipIf(
         {
           ordinal: 0,
           heading: null,
-          body: `其他無關內容開頭 ${queryChars[0]}${queryChars[1]} 其餘文字與查詢無關。`,
+          body: `其他無關內容開頭 ${queryChars[0]}${queryChars[1]}${queryChars[2]} 其餘文字與查詢無關。`,
           aliases: [],
           contentHash: `sha256:${RUN}-bound-margin-v1-chunk`,
         },
