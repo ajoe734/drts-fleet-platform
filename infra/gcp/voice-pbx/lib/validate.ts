@@ -556,10 +556,22 @@ export function validateVoicePbxPilotConfig(
     errors.push(
       "gce.dnsRecordName and gce.dnsManagedZone must be set together or not at all (fail closed on a dangling DNS reference)",
     );
-  } else if (hasDnsRecordName && !/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}\.?$/i.test(gce!.dnsRecordName!)) {
-    errors.push(
-      `gce.dnsRecordName must be a fully-qualified domain name, got "${gce?.dnsRecordName}"`,
-    );
+  } else if (hasDnsRecordName && hasDnsManagedZone) {
+    if (!/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}\.?$/i.test(gce!.dnsRecordName!)) {
+      errors.push(
+        `gce.dnsRecordName must be a fully-qualified domain name, got "${gce?.dnsRecordName}"`,
+      );
+    }
+    // Cloud DNS managed zone names follow the same RFC1035-label schema as
+    // GCE resource names (1-63 chars, lowercase letter first, letter/digit
+    // last, lowercase letters/digits/hyphens only); a quoted-but-invalid
+    // name like "PBX_INVALID" would render into reserved-ip-and-dns.yaml
+    // successfully but could never reference a real Cloud DNS zone (F6).
+    if (!GCE_RESOURCE_NAME_PATTERN.test(gce!.dnsManagedZone!)) {
+      errors.push(
+        `gce.dnsManagedZone must be a valid Cloud DNS managed zone name (lowercase letters, digits, hyphens; must start with a letter and not end with a hyphen; 1-63 characters), got "${gce.dnsManagedZone}"`,
+      );
+    }
   }
 
   // --- GCE: pilot sizing assumptions ---

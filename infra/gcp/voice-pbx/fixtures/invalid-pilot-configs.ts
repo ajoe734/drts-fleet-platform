@@ -474,6 +474,37 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     },
     expectedErrorSubstring: "gce.instanceName must be a valid GCE resource name",
   },
+  {
+    // Cloud DNS managed zone names follow the same RFC1035-label schema as
+    // GCE resource names; an unquotable identifier like "PBX_INVALID" would
+    // previously render successfully into reserved-ip-and-dns.yaml without
+    // ever referencing a real Cloud DNS zone (F6 residual, reviewer repro).
+    name: "dnsManagedZone contains uppercase letters and an underscore, which Cloud DNS managed zone names reject (F6)",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, dnsManagedZone: "PBX_INVALID" },
+    },
+    expectedErrorSubstring:
+      "gce.dnsManagedZone must be a valid Cloud DNS managed zone name",
+  },
+  {
+    name: "dnsManagedZone contains a space and uppercase letters, which Cloud DNS managed zone names reject (F6)",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, dnsManagedZone: "Voice Pilot" },
+    },
+    expectedErrorSubstring:
+      "gce.dnsManagedZone must be a valid Cloud DNS managed zone name",
+  },
+  {
+    name: "dnsManagedZone exceeds the 63-character Cloud DNS managed-zone-name limit (F6)",
+    config: {
+      ...clone(),
+      gce: { ...clone().gce, dnsManagedZone: "a".repeat(64) },
+    },
+    expectedErrorSubstring:
+      "gce.dnsManagedZone must be a valid Cloud DNS managed zone name",
+  },
 ];
 
 function dnsRecordNameWithoutManagedZone(): VoicePbxPilotConfig {
