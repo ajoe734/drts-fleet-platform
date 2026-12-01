@@ -340,6 +340,13 @@ export class SupplySubmissionService implements OnModuleInit {
           return {
             vehicleId: vehicle.vehicleId,
             fleetPartnerId,
+            affiliations: this.vehicleAffiliations
+              .filter(
+                (row) =>
+                  row.fleetPartnerId === fleetPartnerId &&
+                  row.vehicleId === vehicle.vehicleId,
+              )
+              .map((row) => ({ ...row })),
             plateNo: vehicle.plateNo,
             licenseType:
               vehicle.licenseType ?? latestDraft?.licenseType ?? "taxi",

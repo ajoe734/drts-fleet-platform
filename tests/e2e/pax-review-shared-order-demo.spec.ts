@@ -12,6 +12,10 @@ import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import {
+  observeSharedOrderDriverTasks,
+  sharedOrderDriverSession,
+} from "./passenger-shared-order-observation";
+import {
   signInBookablePassenger,
   signInOnReviewPage,
 } from "./pax-review-shared-order/rehearsal-passenger";
@@ -229,7 +233,7 @@ async function registerDriver(
     return code;
   });
   await step("Driver open onboarding", () => driver.goto(`${base}/onboarding`));
-  await step("Driver submit registration code", async () => {
+  const session = await step("Driver submit registration code", async () => {
     await expect(
       driver.getByLabel("裝置註冊碼", { exact: true }),
     ).toBeVisible();
@@ -253,16 +257,20 @@ async function registerDriver(
     await driver
       .getByRole("button", { name: "註冊此裝置", exact: true })
       .click();
-    expect((await registration).status()).toBeLessThan(300);
+    const registered = await registration;
+    expect(registered.status()).toBeLessThan(300);
+    const session = sharedOrderDriverSession(await registered.json(), driverId);
     await expect(driver.getByLabel("裝置註冊碼", { exact: true })).toHaveCount(
       0,
     );
+    return session;
   });
   await step("Driver open jobs after registration", async () => {
     await driver.getByText("任務", { exact: true }).first().click();
     await expect(driver).toHaveURL(/\/jobs$/);
     await ops.getByRole("button", { name: "隱藏註冊碼" }).click();
   });
+  return session;
 }
 
 /** The rehearsal phone comes from the run id (0900000000–0900000099) and each
@@ -1411,14 +1419,26 @@ function assertCompletedFacts(rows: any[], orderId: string) {
   }
 }
 
-test("three new PG orders travel through real Passenger, Ops and Driver UIs, including retry/case, cancellation and exception controls", async ({
-  browser,
-}, info) => {
+const threeRoleJourney =
+  "three new PG orders travel through real Passenger, Ops and Driver UIs, including retry/case, cancellation and exception controls";
+
+// Playwright requires a destructured fixture argument even when only info is used.
+// eslint-disable-next-line no-empty-pattern
+test.beforeEach(async ({}, info) => {
+  // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
+  // total. C cancelled successfully but its post-reload assertion was cut off.
+  // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
+  if (info.title === threeRoleJourney) info.setTimeout(900_000);
+});
+
+test(threeRoleJourney, async ({ browser }, info) => {
   const publicPassenger =
     sharedDev && process.env.PAX_REVIEW_PUBLIC_PASSENGER === "true";
   const mountedDriverBase = sharedDev ? DRIVER : `${PAX}/review-driver`;
   const progress = createJourneyProgress(info.outputPath("safe-progress.json"));
   const step = progress.step;
+  const cancellationStep: JourneyStep = (name, operation) =>
+    step(name, () => test.step(name, operation, { timeout: 150_000 }));
   const contexts: BrowserContext[] = [];
   const newRole = async (role: "pax" | "ops" | "driver") => {
     const outerToken =
@@ -1798,7 +1818,7 @@ test("three new PG orders travel through real Passenger, Ops and Driver UIs, inc
       bookAndCheckPassengerRide(pax, firstMethod),
     );
     expect(new Set([normal, retry, cancelled]).size).toBe(3);
-    await step(
+    await cancellationStep(
       "C no supply, redispatch and cancellation across roles",
       async () => {
         await ops.getByRole("button", { name: "暫停演練供給" }).click();
@@ -1830,9 +1850,34 @@ test("three new PG orders travel through real Passenger, Ops and Driver UIs, inc
         await ops.getByRole("button", { name: "恢復演練供給" }).click();
         await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
         const cancelledAssignment = await assign(ops);
+        expect(
+          (await authority(pax, cancelled)).assignment?.driver.driverId,
+        ).toBe("pax-review-driver-a");
         activeDriver = { page: driver, base: DRIVER };
-        await registerDriver(ops, driver, DRIVER, step);
-        await driver.goto(`${DRIVER}/jobs`);
+        const cancellationSession = await registerDriver(
+          ops,
+          driver,
+          DRIVER,
+          step,
+        );
+        await step("C Driver reads assigned task in jobs", () =>
+          observeSharedOrderDriverTasks(
+            driver,
+            DRIVER,
+            {
+              taskId: cancelledAssignment.taskId,
+              orderId: cancelled,
+              driverId: "pax-review-driver-a",
+              status: "pending_acceptance",
+            },
+            () => driver.goto(`${DRIVER}/jobs`, { timeout: 30_000 }),
+            {
+              screen: "jobs",
+              runtime: sharedDev ? "shared" : "ci",
+              session: cancellationSession,
+            },
+          ),
+        );
         await driver
           .getByTestId(`driver-job-task-${cancelledAssignment.taskId}`)
           .click();
@@ -1841,7 +1886,13 @@ test("three new PG orders travel through real Passenger, Ops and Driver UIs, inc
           driver.getByTestId(`driver-trip-task-${cancelledAssignment.taskId}`),
           driver.getByTestId(`driver-trip-order-${cancelled}`),
         ];
-        for (const hook of cancellationTrip) await expect(hook).toBeVisible();
+        await step(
+          "C Driver shows assigned task and order before cancellation",
+          async () => {
+            for (const hook of cancellationTrip)
+              await expect(hook).toBeVisible({ timeout: 30_000 });
+          },
+        );
         pax.on("dialog", (dialog) => void dialog.accept());
         // The real cancel action reloads the Passenger page after committing.
         // Observe that navigation before the independent reload/readback below.
@@ -1862,8 +1913,31 @@ test("three new PG orders travel through real Passenger, Ops and Driver UIs, inc
           pax.getByText("此行程已取消", { exact: false }).first(),
         ).toBeVisible();
         await opsRead(ops, cancelled);
-        await driver.reload();
-        for (const hook of cancellationTrip) await expect(hook).toBeVisible();
+        await step("C Driver reload reads the same cancelled task", () =>
+          observeSharedOrderDriverTasks(
+            driver,
+            DRIVER,
+            {
+              taskId: cancelledAssignment.taskId,
+              orderId: cancelled,
+              driverId: "pax-review-driver-a",
+              status: "cancelled",
+            },
+            () => driver.reload({ timeout: 30_000 }),
+            {
+              screen: "trip",
+              runtime: sharedDev ? "shared" : "ci",
+              session: cancellationSession,
+            },
+          ),
+        );
+        await step(
+          "C Driver shows the same task and order after cancellation",
+          async () => {
+            for (const hook of cancellationTrip)
+              await expect(hook).toBeVisible({ timeout: 30_000 });
+          },
+        );
         await expect(driver.getByText(/已取消|平台取消/).first()).toBeVisible();
         for (const name of ["接受任務", "開始行程", "完成行程"]) {
           for (const button of await driver

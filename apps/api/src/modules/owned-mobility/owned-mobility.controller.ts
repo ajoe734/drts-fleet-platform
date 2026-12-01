@@ -986,11 +986,13 @@ export class OwnedMobilityController {
   async listDispatchJobs(
     @Headers("x-request-id") requestId?: string,
     @Query("recentDays") recentDays?: string,
+    @Query("orderId") orderId?: string,
   ) {
     return toApiSuccessEnvelope(
       {
         items: await this.ownedMobilityService.listDispatchJobsForRead(
           parseRecentDaysWindow(recentDays),
+          orderId,
         ),
       },
       requestId,
@@ -1109,6 +1111,7 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
+    @Query("orderId") orderId?: string,
   ) {
     if (identity?.realm === "driver" || identity?.actorType === "driver_user") {
       const actorId = identity.actorId;
@@ -1125,7 +1128,8 @@ export class OwnedMobilityController {
         );
       }
       const driverId = normalizeDriverId(actorId) ?? requestedDriverId;
-      const allTasks = await this.ownedMobilityService.listDriverTasksForRead();
+      const allTasks =
+        await this.ownedMobilityService.listDriverTasksForRead(orderId);
       const items = driverId
         ? allTasks.filter((t) => isDriverIdentityMatching(t.driverId, driverId))
         : allTasks;
@@ -1133,7 +1137,7 @@ export class OwnedMobilityController {
     }
     return toApiSuccessEnvelope(
       {
-        items: await this.ownedMobilityService.listDriverTasksForRead(),
+        items: await this.ownedMobilityService.listDriverTasksForRead(orderId),
       },
       requestId,
     );

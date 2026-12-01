@@ -159,15 +159,25 @@ function harness(rows: Snapshot[]) {
       const method = init?.method ?? "GET";
       requestPaths.push(url.pathname);
       // The dashboard and dispatch board read their working lists with the
-      // open-or-recent window; no other read may carry a query string.
+      // open-or-recent window; a detail read is restricted to one known order.
+      const scopedOrderRead =
+        ["/api/dispatch/tasks", "/api/driver/tasks"].includes(url.pathname) &&
+        rows.some((row) => url.search === `?orderId=${row.order.orderId}`);
       const workingList =
         (url.pathname === "/api/orders" ||
           url.pathname === "/api/dispatch/tasks") &&
         url.search === "?recentDays=30";
+      const scopedDriverRead =
+        url.pathname === "/api/regulatory-registry/drivers" &&
+        url.searchParams.has("driverIds") &&
+        url.searchParams
+          .get("driverIds")!
+          .split(",")
+          .every((id) => rows.some((row) => row.task?.driverId === id));
       if (
         url.origin !== ORIGIN ||
         method !== "GET" ||
-        (url.search && !workingList)
+        (url.search && !workingList && !scopedOrderRead && !scopedDriverRead)
       ) {
         const detail = `${method} ${url.href}`;
         unexpectedRequests.push(detail);
@@ -209,7 +219,18 @@ function harness(rows: Snapshot[]) {
         );
       }
       const items = lists.get(url.pathname);
-      if (items) return apiWireResponse(toApiListData(items));
+      if (items)
+        return apiWireResponse(
+          toApiListData(
+            scopedOrderRead
+              ? items.filter(
+                  (item) =>
+                    (item as { orderId?: string }).orderId ===
+                    url.searchParams.get("orderId"),
+                )
+              : items,
+          ),
+        );
       const order = rows.find(
         (row) => url.pathname === `/api/orders/${row.order.orderId}`,
       );

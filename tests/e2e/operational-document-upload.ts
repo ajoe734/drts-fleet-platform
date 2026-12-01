@@ -3,6 +3,7 @@ import {
   type APIRequestContext,
   type APIResponse,
   type Page,
+  type Route,
 } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeApiResponse } from "./system-remediation/sr-live-map-001/wire-response";
@@ -3459,6 +3460,61 @@ export async function fetchOperationalSurface(
   }
 }
 
+// Fleet's native relay already had this I/O budget. Browser response observation
+// must cover the same interval, rather than expiring at the UI-control deadline.
+const fleetBrowserResponseTimeoutMs = 30_000;
+type FleetBrowserPhase = {
+  kind: "fleet-browser-relay";
+  requestSequence: number;
+  method: string;
+  phase:
+    | "request"
+    | "headers"
+    | "body"
+    | "fulfill"
+    | "delivered"
+    | "cancelled"
+    | "failed";
+  elapsedMs: number;
+  status?: number;
+};
+type FleetBrowserRelay = {
+  shutdown: AbortController;
+  pending: Set<Promise<void>>;
+  failures: number;
+  handler: (route: Route) => Promise<void>;
+};
+const fleetBrowserRelays = new WeakMap<Page, FleetBrowserRelay>();
+
+export function operationalBrowserResponseTimeout(
+  page: Page,
+  uiTimeoutMs: number,
+) {
+  return fleetBrowserRelays.has(page)
+    ? fleetBrowserResponseTimeoutMs
+    : uiTimeoutMs;
+}
+
+/** Run in afterEach, before Playwright destroys the page or worker. Cancel the
+ * native I/O and join every handler, so a failed observer cannot leave a late
+ * fulfill running against a closed page. Transport failures remain failures.
+ */
+export async function finishOperationalBrowserRequests(page: Page) {
+  const relay = fleetBrowserRelays.get(page);
+  if (!relay) return;
+  relay.shutdown.abort();
+  try {
+    await page.unroute("**/*", relay.handler);
+  } catch {
+    relay.failures += 1;
+  } finally {
+    await Promise.allSettled([...relay.pending]);
+    fleetBrowserRelays.delete(page);
+  }
+  if (relay.failures)
+    throw new Error("Fleet operational browser transport failed");
+}
+
 export async function installOperationalBrowserHeaders(
   page: Page,
   baseUrlEnv: string,
@@ -3475,7 +3531,27 @@ export async function installOperationalBrowserHeaders(
   const origin = new URL(requiredOrigin(baseUrlEnv)).origin;
   // Fail before navigating or mutating when lawful application proof is absent.
   const proof = operationalRequestHeaders(baseUrlEnv, origin);
-  await page.route("**/*", async (route) => {
+  let recordPhase: ((phase: FleetBrowserPhase) => void) | undefined;
+  const relay: FleetBrowserRelay = {
+    shutdown: new AbortController(),
+    pending: new Set(),
+    failures: 0,
+    handler: async (route) => {
+      const pending = forward(route);
+      relay.pending.add(pending);
+      try {
+        await pending;
+      } catch {
+        // Unexpected boundary/recording errors must also reach the owning test
+        // through the sanitized teardown result, never an orphaned handler.
+        relay.failures += 1;
+      } finally {
+        relay.pending.delete(pending);
+      }
+    },
+  };
+  let sequence = 0;
+  async function forward(route: Route) {
     const request = route.request();
     if (new URL(request.url()).origin !== origin) {
       await route.continue();
@@ -3489,16 +3565,42 @@ export async function installOperationalBrowserHeaders(
     }
     // Native fetch keeps application proof out of Playwright API request traces.
     // Do not follow redirects: the browser starts the next request without proof.
+    const requestSequence = ++sequence;
+    const started = Date.now();
+    const method = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/.test(
+      request.method(),
+    )
+      ? request.method()
+      : "OTHER";
+    let status: number | undefined;
+    const emit = (phase: FleetBrowserPhase["phase"]) =>
+      recordPhase?.({
+        kind: "fleet-browser-relay",
+        requestSequence,
+        method,
+        phase,
+        elapsedMs: Date.now() - started,
+        ...(status !== undefined ? { status } : {}),
+      });
+    const timeout = new AbortController();
+    const timer = setTimeout(
+      () => timeout.abort(),
+      fleetBrowserResponseTimeoutMs,
+    );
     try {
+      emit("request");
       const body = request.postDataBuffer();
       const response = await fetch(request.url(), {
         method: request.method(),
         headers,
         ...(body ? { body: new Uint8Array(body) } : {}),
         redirect: "manual",
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.any([timeout.signal, relay.shutdown.signal]),
       });
+      status = response.status;
+      emit("headers");
       const bytes = Buffer.from(await response.arrayBuffer());
+      emit("body");
       const responseHeaders = Object.fromEntries(response.headers.entries());
       // Native fetch has decoded the body. Preserve those bytes and let the
       // browser receive their actual length instead of compressed wire metadata.
@@ -3507,16 +3609,41 @@ export async function installOperationalBrowserHeaders(
       delete responseHeaders["transfer-encoding"];
       const cookies = response.headers.getSetCookie();
       if (cookies.length) responseHeaders["set-cookie"] = cookies.join("\n");
+      // Also guard a response that completed concurrently with cancellation.
+      if (relay.shutdown.signal.aborted || timeout.signal.aborted)
+        throw new Error("Cancelled");
+      emit("fulfill");
       await route.fulfill({
         status: response.status,
         headers: responseHeaders,
         body: bytes,
       });
+      emit("delivered");
     } catch {
       // Never forward transport errors that might include request credentials.
-      throw new Error("Fleet operational browser transport failed");
+      if (relay.shutdown.signal.aborted) emit("cancelled");
+      else {
+        relay.failures += 1;
+        emit("failed");
+      }
+      // Settle the browser request without throwing an unobserved route-handler
+      // rejection. afterEach reports any transport failure on this same test.
+      try {
+        await route.abort("failed");
+      } catch {
+        /* The page may already be gone. */
+      }
+    } finally {
+      clearTimeout(timer);
     }
-  });
+  }
+  fleetBrowserRelays.set(page, relay);
+  await page.route("**/*", relay.handler);
+  return {
+    recordPhases: (record: (phase: FleetBrowserPhase) => void) => {
+      recordPhase = record;
+    },
+  };
 }
 
 export function valueAtPath(value: unknown, dotPath: string): unknown {

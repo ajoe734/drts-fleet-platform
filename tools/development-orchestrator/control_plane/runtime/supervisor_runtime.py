@@ -65,6 +65,7 @@ from control_plane.domain.resource_admission import decide as resource_admission
 from control_plane.domain.lane_health import pause_matches_lane
 from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
 )
@@ -3689,16 +3690,18 @@ def chair_review_needs_immediate_attention(
     status: dict[str, Any] | None = None,
     approval_state: dict[str, Any] | None = None,
 ) -> bool:
-    # Failure streaks carry an awaiting_chair flag that the chair clears, so a
-    # streak that is still awaiting review is always new information.
-    if repeated_failure_records(state, status):
-        return True
+    watermark = chair_attention_watermark(state)
+    # A reviewed streak can remain open while its lane is quota-paused or no
+    # eligible replacement exists. Only newer failures bypass the cooldown.
+    for failure in repeated_failure_records(state, status):
+        failed_at = parse_runtime_timestamp(failure.get("last_failure_at"))
+        if watermark is None or (failed_at is not None and failed_at > watermark):
+            return True
     # Approvals and pauses both persist until something else resolves them, so
     # both are judged against the same watermark: only a signal recorded since
     # the chair last looked is new information. Pending approvals previously had
     # no watermark at all, which made their bypass permanent while one sat in
     # the queue.
-    watermark = chair_attention_watermark(state)
     for item in pending_approval_items(approval_state or {}):
         created_at = parse_runtime_timestamp(str(item.get("created_at") or ""))
         if watermark is None or created_at is None or created_at > watermark:
@@ -8500,8 +8503,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # outstanding required keys, no live acceptance-review request, no open helper.
     if not set(identity["required_acceptance"]) - set(identity["recorded_acceptance"]):
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
+    if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         return None
     task_id = str(task.get("id") or "")
     if any(
@@ -8635,6 +8637,10 @@ def apply_supervisor_merged_acceptance_resume(
             "TASK_RESUME_BLOCKER_FINGERPRINT": context["blocker_fingerprint"],
             "TASK_RESUME_DEPENDS_ON_JSON": json.dumps(list(task.get("depends_on") or [])),
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
+            # The Chair route never declares a multi-blocker count; blank any
+            # value inherited from the supervisor process so it cannot refuse
+            # (or widen) a zero-or-one resume.
+            "TASK_RESUME_OPEN_BLOCKER_COUNT": "",
         },
     )
     if not result.ok:

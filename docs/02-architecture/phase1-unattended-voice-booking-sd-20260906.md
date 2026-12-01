@@ -1,18 +1,19 @@
 # 第一階段無人語音叫車 — 系統設計（SD）
 
-- 文件代號：`UV-SD-001`；版本：`0.2`；日期：2026-09-06。
+- 文件代號：`UV-SD-001`；版本：`0.3`；日期：2026-11-30（前版 0.2：2026-09-06）。
 - 產品方向：使用者已確認「AI 獨立完成主要叫車流程，少數無法完成的例外交真人」。
 - 文件狀態：兩輪盤點後已獲授權任務化執行；[執行決策](../01-decisions/SD-DP-20260906-013-unattended-voice-execution.md)界定工程基線與外部開通門檻。功能、供應商及正式環境仍須驗收。
 - 配對需求：[無人語音叫車 SA](phase1-unattended-voice-booking-sa-20260906.md)。功能範圍、需求編號、業務驗收以 SA 為準；本文件擁有新增的技術狀態、資料、介面與處理規則。
 - 兩輪盤點：[可行性與情境審查紀錄](phase1-unattended-voice-booking-two-pass-audit-20260906.md)；版本 0.2 修正前版未充分展開的整合前提。
 - 原始碼盤點基準：`88cf38048c6b6bb565fd2c11d8a9db2706919fca`；只作程式現況依據，不當作部署證明。
+- **0.3 修訂（2026-11-30，UV-DESIGN-001）**：依 PR #3502 已審查方向（條件同意設計方向，未核准正式 provisioning），以 [原生語音、SIP 與 GCP 目標架構 UV-ADR-20261130-001](voice-native-sip-gcp-architecture-20261130.md)、[架構審查 UV-REVIEW-20261130-001](../04-uat/voice-native-sip-gcp-architecture-review-20261130.md) 及[實作拆解 UV-PLAN-20261130-004](../03-runbooks/voice-native-sip-gcp-implementation-plan-20261130.md) 修正本文件：雙向原生 speech-to-speech（第一 live candidate OpenAI Realtime）取代 §3.1／§3.3 原先以 TWM ASR＋文字 LLM＋TTS 為參考基線的排序，成為主要 live path；§11 的 TWM adapter 改列為備援／語言覆蓋路線。逐字稿（ASR transcript）在原生路徑中降為可選旁路證據，不是每輪必經的控制鏈，§6.2 的回讀確認 gate 不變。新增 §3.4a 標明 Cloud Run API（業務面）與 GCE Asterisk／Gateway（PBX／媒體面）責任分工。工具允許清單（§6.3）與交易權限（§7）不因供應商改變而放寬，原生 provider 的工具提案仍須通過同一 server-side 驗證；本次不新增工具、不修改 §7 的鎖定順序或 action key 規則。新增 UV-PBX-\*／UV-NATIVE-\*／UV-REC-\*／UV-RAG-\* 任務對齊既有 `UV-EXEC-008/009/010/011/012/014/015/017/023/026/027/028/029`，對齊表與 Carrier／GCP 唯讀盤點見[原生語音 SIP／GCP 準備度](../04-uat/voice-native-sip-gcp-readiness-20261130.md)；外部驗收門檻沿用原 `UV-EXEC-028/029`，本次修訂不放寬或新增替代門檻。本修訂不變更 §5～§10、§12～§16 既有狀態機、鎖定順序、資料表或驗收矩陣；未列出的章節維持 0.2 版文字。
 
-- 執行入口：[任務、依賴與驗收追溯](../03-runbooks/unattended-voice-booking-execution-tasks-20260906.md)。
+- 執行入口：[任務、依賴與驗收追溯](../03-runbooks/unattended-voice-booking-execution-tasks-20260906.md)；原生語音／SIP／GCP 波次：[執行任務](../03-runbooks/voice-native-sip-gcp-execution-tasks-20261130.md)。
 
 ## 1. 設計目標與不可違反的規則
 
 1. 一般成功路徑沒有真人逐筆審核。乘客對 AI 的明確確認，是提交交易的必要條件；AI 的自述或內部推理不算確認。
-2. ASR 聽、文字 LLM 理解及提出工具請求、TTS 說；TWM 不是一個已包含完整對話及派車能力的單一模型。
+2. TWM 備援路線（§3.1 0.3 修訂、§11.1–11.5）沿用 ASR 聽、文字 LLM 理解及提出工具請求、TTS 說的串接，ASR 逐字稿是文字 LLM 理解與提出工具請求的必經控制輸入。原生 speech-to-speech 路徑（§3.1 0.3 修訂）由單一原生引擎內部完成聽／理解／說，不強制此串接；若該 provider 提供可選 transcript side-channel，該逐字稿僅供字幕、客服輔助、搜尋與稽核旁路使用，不是控制輸入。兩條路徑都不得繞過受限工具閘道（§6.3）、草稿、確認（§6.2）與建單 gate（§7）；TWM 不是一個已包含完整對話及派車能力的單一模型，原生 provider 同樣不得自行判定業務結果。
 3. 訂單、派遣、取消、費用與 ETA 的真值由既有領域模組提供。LLM 不直接寫資料庫，也不能替代領域驗證。
 4. 無供應商 confidence 欄位時使用 `null`，不得把 `final=1`、LLM 自評或文字流暢度轉成辨識可信分數。
 5. 新建訂單只對已確認且仍有效的草稿版本執行一次。斷線、重試、雙 worker、真人接手都不能造成第二張單。
@@ -45,7 +46,7 @@
 
 ### 3.1 參考架構
 
-本版先以「TWM ASR＋文字 LLM＋TWM TTS」定義可替換的串接基線；採購結果仍由整條無人叫車評測決定。OpenAI Realtime／Gemini Live 是同一組業務工具與交易規則下的替代對話引擎，不得繞過確認與建單 gate。
+**0.3 修訂**：依 UV-ADR-20261130-001，雙向原生 speech-to-speech 是主要 live path；不再要求每輪對話必須經過「ASR 完整轉文字 → 文字 LLM → TTS」串行處理。第一 live candidate 為 OpenAI Realtime，Gemini Live 為後續公平比較候選；兩者皆受本文件既有工具、草稿、確認與建單 gate 約束，不得繞過。「TWM ASR＋文字 LLM＋TWM TTS」（§11.1–11.5）改列為備援／語言覆蓋路線：於原生 provider 不支援特定語言、故障或對照評測時使用，採購與語言覆蓋結果仍由整條無人叫車評測決定，不因原生路徑優先就停止驗證。**原生路徑**若提供可選 transcript side-channel，該逐字稿僅作字幕、客服輔助、搜尋與稽核旁路資料，不是業務確認或建單的控制路徑，原生引擎本身的語音理解與工具請求不經此逐字稿。**TWM 備援路徑**維持既有串接（[call-turn-coordinator](../../apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts) 將 `asr.segment.final` 的逐字稿帶入 `VoiceDialogueRequest.transcript`；[voice-dialogue-provider](../../apps/voice-media-worker/src/dialogue/voice-dialogue-provider.ts) 以該逐字稿驗證 slot）：此時 ASR 逐字稿是文字 LLM 理解與提出工具請求的必經控制輸入，不是可忽略的旁路證據，對應 §1 第 2 條。無論哪條路徑，逐字稿都不取代 §6.2 的回讀確認——§6.2 仍須走版本化模板與 durable checkpoint，不得以原生自由生成語音替代受控回讀文字；§7 的交易鎖定順序與 action key 規則同樣不因路徑放寬。
 
 ```mermaid
 flowchart LR
@@ -85,18 +86,20 @@ flowchart LR
 | Callcenter/evidence   | callId、錄音、真人交接、callback、證據權限                      | 模型可自行覆寫的證據                |
 | Ops console           | 少數例外承接、通話摘要、操作及監督                              | 逐筆批准 AI 正常訂單                |
 
+**0.3 標示**：原生 speech-to-speech 路徑由單一原生引擎內部完成上表「ASR adapter」與部分「Dialogue orchestrator」職責，不對外切分成獨立 ASR adapter 步驟；TWM 備援路徑才依本表切分，其 ASR adapter 輸出的逐字稿是 Dialogue orchestrator 與工具請求的必經控制輸入（見 §3.1 0.3 修訂），不是可忽略的旁路。
+
 ### 3.3 供應商替換與電話接入選擇
 
-| 路線             | 共用部分                                   | 特有工作                                                          | 決策狀態               |
-| ---------------- | ------------------------------------------ | ----------------------------------------------------------------- | ---------------------- |
-| TWM＋文字 LLM    | 工具、草稿、確認、錄音、交接、metrics      | TWM token/ticket、音訊及模型 adapter；停頓／插話協調              | 本版參考路線；未決標   |
-| OpenAI Realtime  | 相同交易 gate 與工具；SIP 或 media adapter | session、工具事件、音訊取消／對話截斷；台客語實測                 | 對照候選               |
-| Gemini Live      | 相同交易 gate 與工具                       | PCM 重採樣、播放 buffer 清除、模型版本與 preview 條件             | 對照候選               |
-| LiveKit／Pipecat | 可承接媒體與對話編排                       | 自訂 TWM adapter、CTI／部署；本專案 TypeScript 基線需評估框架語言 | 框架候選，不當語音模型 |
-| Vapi             | 平台媒體／工具／轉接能力                   | custom transcriber 與 TTS 協定轉換；驗證控制權及資料保存          | 可組合候選，另計平台費 |
-| Retell           | 託管語音代理對照                           | 先確認任意 TWM ASR/TTS 介面及轉接模式                             | 未確認可替換性         |
+| 路線             | 共用部分                                   | 特有工作                                                          | 決策狀態（0.3）                                   |
+| ---------------- | ------------------------------------------ | ----------------------------------------------------------------- | -------------------------------------------------- |
+| OpenAI Realtime  | 相同交易 gate 與工具；SIP 或 media adapter | session、工具事件、音訊取消／對話截斷；台客語實測                 | **主要 live candidate**（UV-ADR-20261130-001）     |
+| Gemini Live      | 相同交易 gate 與工具                       | PCM 重採樣、播放 buffer 清除、模型版本與 preview 條件             | 後續公平比較候選                                   |
+| TWM＋文字 LLM    | 工具、草稿、確認、錄音、交接、metrics      | TWM token/ticket、音訊及模型 adapter；停頓／插話協調              | 備援／語言覆蓋路線；不再是本版參考基線             |
+| LiveKit／Pipecat | 可承接媒體與對話編排                       | 自訂 adapter、CTI／部署；本專案 TypeScript 基線需評估框架語言     | 框架候選，不當語音模型                             |
+| Vapi             | 平台媒體／工具／轉接能力                   | custom transcriber 與 TTS 協定轉換；驗證控制權及資料保存          | 可組合候選，另計平台費                             |
+| Retell           | 託管語音代理對照                           | 先確認任意 ASR/TTS 介面及轉接模式                                 | 未確認可替換性                                     |
 
-選定平台前必須能保存本文件的 `draftVersion`、`confirmationId`、`actionKey`、`leaseEpoch` 與機器授權邊界；平台不提供必要控制時，不以功能展示取代交易約束。
+選定平台前必須能保存本文件的 `draftVersion`、`confirmationId`、`actionKey`、`leaseEpoch` 與機器授權邊界；平台不提供必要控制時，不以功能展示取代交易約束。原生 provider 的工具提案（session/tool proposal）仍經 §6.3 允許清單與伺服器驗證，不因決策狀態改變而放寬交易權限。
 
 ### 3.4 部署與背景執行的具體前提
 
@@ -112,11 +115,24 @@ flowchart LR
 
 部署工作包需新增 worker image／啟動命令、secret 權限、media ingress、健康／ready 探針、drain、timeout、CPU／容量、監控與費用；上述配置是待建，未進行實際雲端配置驗證。Cloud Run 與其他常駐容器平台的最終配置須按電話商媒體協定確認。
 
+### 3.4a Cloud Run 業務面與 GCE PBX／媒體面分工（0.3 新增）
+
+依 UV-ADR-20261130-001 §7，本節把上列 `voice-media-worker` 的雲端落點具體化為兩個不同部署單元，取代「以單一 Cloud Run WebSocket 服務同時承接 SIP/RTP」的假設：
+
+| 單元 | 託管位置 | 責任 | 不得承擔 |
+| --- | --- | --- | --- |
+| DRTS API（業務面） | Cloud Run（沿用現有 `apps/api` 部署） | 身分、line scope、地址／資格、草稿、確認、receipt、派遣、Passenger RAG 查詢 | 直接接收 Carrier SIP/RTP；依模型自述判定交易成功 |
+| Voice Gateway + Asterisk（PBX／媒體面） | Compute Engine 專用 VM（初期與 Asterisk 同機） | SIP dialog、RTP/SRTP、DTMF、bridge、真人轉接、本機 WebSocket media、原生 provider session 的音訊收送 | 直接 SQL 寫業務表；取代 DRTS API 的交易真值 |
+
+Cloud Run 不直接終結 SIP/RTP；GCE 不持有訂單真值，mutation 一律經 §4.2 的短效 capability 呼叫 DRTS API。兩個單元是否同機、是否跨 zone、GCE sizing（試點 2 vCPU/8 GiB 僅為壓測前假設）均依 UV-PBX-001／UV-EXEC-023 的唯讀盤點與後續壓測決定，本節不視為已完成部署。
+
 ### 3.5 既有 LLM 能力的沿用邊界
 
 [共用 LlmGateway](../../apps/api/src/common/llm-gateway/llm-gateway.service.ts)已有 provider 設定、一般文字 completion、錯誤及 usage 結構；目前 chat request／response 沒有 streaming、tool-call 或 cancellation 契約。[Ops Assistant gateway](../../apps/api/src/modules/assistant/assistant-llm-gateway.service.ts)則含規則選工具與固定回覆分塊，不能當成已完成的語音對話引擎。
 
 本功能新增 typed `VoiceDialogueProvider`：輸入 session/turn/epoch、受限工具 schema 與已驗證 context；輸出分開的文字／工具提案／usage／終態。需要 request deadline、AbortSignal、結構化輸出驗證、工具迴圈上限與取消後丟棄舊 epoch 結果。可以沿用共用 gateway 的 provider transport／secret pattern，但不得共用 ops 的假串流、默認 mock fallback、固定 token 費率或文字助理的速率上限。正式 voice profile 禁用 mock，模型與獨立預算版本化；供應商 SDK 的具體串流與工具能力必須 adapter test 驗證。
+
+**0.3 修訂**：`VoiceDialogueProvider` 的主要 transport 改為雙向原生音訊 session（session create/close、音訊 frame、tool proposal、response cancel、conversation truncate、事件序號、usage、錯誤、reconnect；對齊 UV-ADR-20261130-001 §4）；逐字稿只在 provider 提供時作為選用 side-channel 輸出欄位，Dialogue orchestrator／Tool gateway 不得等待或依賴它才處理工具提案或草稿更新。§11.1–11.5 的 TWM ASR／TTS adapter 轉為同一介面下的備援 transport，供語言覆蓋、對照評測與原生路徑故障時切換；切換須走既有 model session 的 EOS/drain 與新 epoch 規則（§5.3、§11.4），不得混用兩路徑的未完成 turn。
 
 ## 4. 可信來電與執行身分
 
@@ -270,6 +286,8 @@ Executor 以服務身分讀同交易封存的 command proof（principal/scope、
 | `cancel_bound_booking`             | gated mutation | 功能旗標、passenger proof、取消規則、orderVersion、回讀確認 | 正式取消結果或拒絕原因；預設不啟用既有未知授權路徑 |
 
 不得提供 `execute_http`、SQL、任意 shell、任意 URL fetch、任意 driver assignment 或價格 override 工具。工具輸入／輸出分別做 Zod 驗證；使用者口述、轉寫、檢索及第三方工具內容全部視為資料，不得改寫系統授權。
+
+**0.3 修訂**：本表對原生語音 provider（OpenAI Realtime／Gemini Live）與 TWM 文字 LLM 路徑一律適用；原生 provider 的 tool call／function call 事件先正規化為同一 typed 工具提案，再經本表的 server 必查與回模型資料限制，不因 session 走原生音訊就新增工具、放寬 scope 或略過草稿／確認 gate。交易權限（受理、建單、取消、派遣）仍只由 §7 的 durable command／receipt 流程持有，原生 provider 不取得可直接變更訂單結果的憑證。
 
 ### 6.4 地址、服務區與乘車需求的領域映射
 
@@ -596,6 +614,8 @@ Timeout 必須是具體 offer 的 command，攜 `targetJobId`、round、assignme
 音訊 offset 由 media bridge 產生；供應商不提供逐字時間戳時不可假造 word timestamps。字幕文字不可直接插進系統指令；後端為每種事件限制大小與來源。
 
 ## 11. 語音與模型 Adapter
+
+**0.3 修訂**：依 §3.1／§3.5，本章節的 TWM ASR／TTS adapter（§11.1–11.5）為備援／語言覆蓋與對照評測路線，不再是主要 live path。主要 live path 是原生雙向音訊 provider（第一候選 OpenAI Realtime），其 session create/close、音訊 frame、tool proposal、cancel／truncate、事件序號、usage、錯誤與 reconnect 契約依 UV-ADR-20261130-001 §4 定義，實作與對照測試細節由 `UV-NATIVE-001`（原生音訊介面與 transport）、`UV-NATIVE-002`（barge-in／truncate 接線）及既有 `UV-EXEC-026`（候選 adapter）交付，本文件不重複展開其逐欄位協定；兩條路徑共用 §5～§7 的狀態機、鎖定順序與工具閘道。原生 provider 若提供逐字稿，視為 §11.4 所稱的旁路證據，不得取代本章既定的 generated／sent／played／recorded 分類。
 
 ### 11.1 TWM ASR 串流流程
 
