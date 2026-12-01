@@ -7,6 +7,7 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
 
 import {
+  LEXICAL_MIN_SCORE,
   lexicalQueryBigrams,
   normalizeLexicalQuery,
 } from "./passenger-knowledge-lexical-search";
@@ -107,22 +108,13 @@ function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
   };
 }
 
-/**
- * UV-RAG-001 review round 3 fix: backstop cap on the rows
- * `findApprovedCandidates` can return for a single query, enforced *after*
- * the margin-of-the-true-top-score filter in the SQL below -- see that
- * method's doc comment for why a plain "top N by score" cut is unsafe here
- * (it can drop an equally-ranked conflicting source or a lower-scoring
- * other version of the top document that a correct conflict decision
- * needs). Because the margin filter already excludes everything that
- * cannot affect a grounded/conflict decision, this backstop only matters
- * for a corpus genuinely pathological enough that this many rows tie
- * within scoring margin of the top match for one query in one resolved
- * scope -- a corpus-governance problem, not a retrieval one -- so it is set
- * generously rather than tuned for the common case. Callers that need a
- * smaller bound (e.g. tests proving the margin filter itself) can override
- * it.
- */
+// The whitespace used by JavaScript trim() and the lexical scorer's /\s/.
+// Pass it explicitly so the SQL prefilter uses the same characters in every database locale.
+const LEXICAL_WHITESPACE_CHARACTERS =
+  "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/** Maximum number of evidence candidates returned to the retrieval service. */
+
 export const PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT = 2000;
 
 export interface SubmitPassengerKnowledgeChunkInput {
@@ -245,13 +237,25 @@ export class PassengerKnowledgeRepository {
    * top score (so no cross-document conflict candidate is ever missed,
    * no matter how many rows tie there) or belongs to the same document as
    * the top row (so every other version of the winning document is always
-   * present for the F1 check, whatever its own score). Nothing dropped by
-   * this filter can ever reach the grounded-evidence top
-   * {@link PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT} or a conflict decision, since
-   * both only ever involve rows this filter keeps. `limit` is a backstop
-   * only (see {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}'s own doc
-   * comment) -- it cannot fire on any case the margin/same-document filter
-   * itself would decide correctly.
+   * present for the F1 check, whatever its own score).
+   *
+   * Rank each document/version separately, then return each group's best
+   * match before any additional chunks. The global score and alias tie
+   * order keeps the winner first. If any other eligible group exists, the
+   * next leading row establishes a conflict with that winner: it matches
+   * another version of the same document or is within the conflict margin.
+   * A limit of at least two therefore preserves the conflict decision even
+   * when the number of groups exceeds the evidence window. The lexical
+   * minimum applies before rows can participate in this selection.
+
+   * Review round 4 fix (F5): `top_score`'s own tie-break now matches
+   * `searchCandidatesLexical`'s (`alias_hit DESC` before `document_id`), so
+   * when an alias-exact hit and a perfect lexical hit from two different
+   * documents tie at score 1, SQL picks the same document as the real
+   * scorer does. Before this fix, SQL could pick the *other* document as
+   * "top", so the same-document-as-top clause protected the wrong
+   * document and could drop a lower-scoring other version of the document
+   * production ranking actually keeps.
    */
   async findApprovedCandidates(
     scope: PassengerKnowledgeScopeContext,
@@ -263,8 +267,8 @@ export class PassengerKnowledgeRepository {
     if (normalizedQuery.length === 0) {
       return [];
     }
-    if (!Number.isInteger(limit) || limit <= 0) {
-      throw new Error("findApprovedCandidates: limit must be a positive integer");
+    if (!Number.isSafeInteger(limit) || limit < 2) {
+      throw new Error("findApprovedCandidates: limit must be an integer of at least two");
     }
     const bigrams = lexicalQueryBigrams(query);
     // Matches `searchCandidatesLexical`'s own denominator exactly: that
@@ -304,14 +308,13 @@ export class PassengerKnowledgeRepository {
            c.content_hash AS chunk_content_hash,
            EXISTS (
              SELECT 1 FROM unnest(c.aliases) AS alias
-             WHERE length(btrim(lower(alias))) > 0
-               AND strpos($7, btrim(lower(alias))) > 0
+             WHERE strpos($7, NULLIF(btrim(lower(alias), $12), '')) > 0
            ) AS alias_hit,
            (
              SELECT count(DISTINCT gram)
              FROM unnest($8::text[]) AS gram
              WHERE position(
-               gram IN regexp_replace(lower(coalesce(c.heading, '') || ' ' || c.body), '\\s+', '', 'g')
+               gram IN translate(lower(coalesce(c.heading, '') || ' ' || c.body), $12, '')
              ) > 0
            ) AS bigram_hit_count
          FROM passenger_knowledge.document_version dv
@@ -339,41 +342,52 @@ export class PassengerKnowledgeRepository {
        top_score AS (
          SELECT document_id, match_score
          FROM scored
-         ORDER BY match_score DESC, document_id, version, ordinal
+         ORDER BY match_score DESC, alias_hit DESC, document_id, version, ordinal
          LIMIT 1
+       ),
+       eligible AS (
+         SELECT scored.*,
+           ROW_NUMBER() OVER (
+             PARTITION BY scored.document_id, scored.version
+             ORDER BY scored.match_score DESC, scored.alias_hit DESC, scored.ordinal
+           ) AS group_priority
+         FROM scored
+         CROSS JOIN top_score
+         WHERE scored.match_score >= $11
+           AND (
+             top_score.match_score - scored.match_score <= $10
+             OR scored.document_id = top_score.document_id
+           )
        )
        SELECT
-         scored.document_id,
-         scored.version,
-         scored.source_uri,
-         scored.source_hash,
-         scored.content_hash,
-         scored.tenant_id,
-         scored.line_id,
-         scored.service_area_id,
-         scored.product_code,
-         scored.language,
-         scored.visibility,
-         scored.title,
-         scored.effective_from,
-         scored.effective_to,
-         scored.created_at,
-         scored.created_by,
-         scored.approval_status,
-         scored.approved_by,
-         scored.approved_at,
-         scored.last_reviewed_at,
-         scored.chunk_id,
-         scored.ordinal,
-         scored.heading,
-         scored.body,
-         scored.aliases,
-         scored.chunk_content_hash
-       FROM scored
-       CROSS JOIN top_score
-       WHERE scored.match_score >= top_score.match_score - $10
-          OR scored.document_id = top_score.document_id
-       ORDER BY scored.document_id, scored.version, scored.ordinal
+         document_id,
+         version,
+         source_uri,
+         source_hash,
+         content_hash,
+         tenant_id,
+         line_id,
+         service_area_id,
+         product_code,
+         language,
+         visibility,
+         title,
+         effective_from,
+         effective_to,
+         created_at,
+         created_by,
+         approval_status,
+         approved_by,
+         approved_at,
+         last_reviewed_at,
+         chunk_id,
+         ordinal,
+         heading,
+         body,
+         aliases,
+         chunk_content_hash
+       FROM eligible
+       ORDER BY group_priority, match_score DESC, alias_hit DESC, document_id, version, ordinal
        LIMIT ${limit}`,
       [
         ...PassengerKnowledgeRepository.scopeParams(scope),
@@ -381,6 +395,8 @@ export class PassengerKnowledgeRepository {
         bigrams,
         distinctBigramCount,
         PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN,
+        LEXICAL_MIN_SCORE,
+        LEXICAL_WHITESPACE_CHARACTERS,
       ],
     );
 

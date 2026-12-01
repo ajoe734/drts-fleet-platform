@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
+import type { QueryResultRow } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { DatabaseService } from "../../../apps/api/src/common/db";
@@ -11,6 +12,7 @@ import {
   isCandidateInScope,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-scope-filter";
 import {
+  LEXICAL_MIN_SCORE,
   lexicalQueryBigrams,
   searchCandidatesLexical,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-lexical-search";
@@ -41,6 +43,15 @@ const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
 const { Pool } = require("pg") as typeof import("pg");
+
+function mockQueryRows(
+  rowsForQuery: (text: string, values?: readonly unknown[]) => QueryResultRow[],
+): PassengerKnowledgeQueryExecutor["query"] {
+  return async <Row extends QueryResultRow>(
+    text: string,
+    values?: readonly unknown[],
+  ) => ({ rows: rowsForQuery(text, values) as Row[] });
+}
 
 /** Shared random tag so concurrent CI shards' fixtures never collide. */
 const RUN = randomUUID().slice(0, 8);
@@ -608,7 +619,9 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     const scopeMatchesIndex = capturedText.indexOf("scope_matches AS (");
     const scopeIndex = capturedText.indexOf("dv.tenant_id = $1");
     const scopeMatchesCloseIndex = capturedText.indexOf("),\n       scored AS (");
-    const aliasIndex = capturedText.indexOf("strpos($7, btrim(lower(alias)))");
+    const aliasIndex = capturedText.indexOf(
+      "strpos($7, NULLIF(btrim(lower(alias), $12), ''))",
+    );
     const bigramIndex = capturedText.indexOf("unnest($8::text[])");
 
     expect(scopeIndex).toBeGreaterThan(scopeMatchesIndex);
@@ -635,6 +648,13 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     expect(capturedValues[7]).toEqual(lexicalQueryBigrams("寵物政策"));
     expect(capturedValues[8]).toBe(new Set(lexicalQueryBigrams("寵物政策")).size);
     expect(capturedValues[9]).toBe(PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN);
+    expect(capturedValues[10]).toBe(LEXICAL_MIN_SCORE);
+    const whitespace = capturedValues[11] as string;
+    expect(whitespace).toHaveLength(25);
+    expect(whitespace).toMatch(/^\s+$/u);
+    expect(whitespace).toContain("\ufeff");
+    expect(whitespace).toContain("\u00a0");
+    expect(capturedText).toContain("translate(lower(coalesce(c.heading, '') || ' ' || c.body), $12, '')");
   });
 
   it("review round 3: finds the single true top score over the whole matching population, then keeps every row within the conflict margin of it or sharing its document_id, before the backstop LIMIT", async () => {
@@ -652,10 +672,10 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     const scoredIndex = capturedText.indexOf("scored AS (");
     const topScoreIndex = capturedText.indexOf("top_score AS (");
     const topScoreLimitOneIndex = capturedText.indexOf(
-      "ORDER BY match_score DESC, document_id, version, ordinal\n         LIMIT 1",
+      "ORDER BY match_score DESC, alias_hit DESC, document_id, version, ordinal\n         LIMIT 1",
     );
     const marginFilterIndex = capturedText.indexOf(
-      "WHERE scored.match_score >= top_score.match_score - $10\n          OR scored.document_id = top_score.document_id",
+      "top_score.match_score - scored.match_score <= $10\n             OR scored.document_id = top_score.document_id",
     );
     const backstopLimitIndex = capturedText.lastIndexOf(
       `LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`,
@@ -665,6 +685,33 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     expect(topScoreLimitOneIndex).toBeGreaterThan(topScoreIndex);
     expect(marginFilterIndex).toBeGreaterThan(topScoreLimitOneIndex);
     expect(backstopLimitIndex).toBeGreaterThan(marginFilterIndex);
+  });
+
+  it("applies the lexical minimum and sorts the strongest document/version witnesses before filling the row bound", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let capturedText = "";
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async (text) => {
+        capturedText = text;
+        return { rows: [] };
+      },
+    };
+
+    await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 2);
+
+    const eligibleIndex = capturedText.indexOf("eligible AS (");
+    const groupPriorityIndex = capturedText.indexOf(
+      "PARTITION BY scored.document_id, scored.version",
+    );
+    const minimumIndex = capturedText.indexOf("WHERE scored.match_score >= $11");
+    const finalOrderIndex = capturedText.indexOf(
+      "ORDER BY group_priority, match_score DESC, alias_hit DESC, document_id, version, ordinal",
+    );
+
+    expect(groupPriorityIndex).toBeGreaterThan(eligibleIndex);
+    expect(minimumIndex).toBeGreaterThan(groupPriorityIndex);
+    expect(finalOrderIndex).toBeGreaterThan(minimumIndex);
+    expect(capturedText.lastIndexOf("LIMIT 2")).toBeGreaterThan(finalOrderIndex);
   });
 
   it("review round 3: a caller-supplied limit overrides the default and is bound as a literal LIMIT", async () => {
@@ -683,7 +730,7 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     expect(capturedText).not.toContain(`LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`);
   });
 
-  it("review round 3: rejects a non-positive-integer limit before ever calling the executor", async () => {
+  it("rejects a limit too small to carry both conflict witnesses before calling the executor", async () => {
     const repository = new PassengerKnowledgeRepository();
     let called = false;
     const executor: PassengerKnowledgeQueryExecutor = {
@@ -694,11 +741,14 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     };
 
     await expect(repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 0)).rejects.toThrow(
-      /positive integer/,
+      /integer of at least two/,
     );
     await expect(
+      repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 1),
+    ).rejects.toThrow(/integer of at least two/);
+    await expect(
       repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor, 1.5),
-    ).rejects.toThrow(/positive integer/);
+    ).rejects.toThrow(/integer of at least two/);
     expect(called).toBe(false);
   });
 
@@ -723,41 +773,39 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     const createdAt = new Date("2026-01-01T00:00:00.000Z");
     const approvedAt = new Date("2026-01-02T03:04:05.000Z");
     const executor: PassengerKnowledgeQueryExecutor = {
-      query: async () => ({
-        rows: [
-          {
-            document_id: "doc-1",
-            version: 1,
-            source_uri: "docs/x.md",
-            source_hash: "sha256:a",
-            content_hash: "sha256:b",
-            tenant_id: BOUND_SCOPE.tenantId,
-            line_id: null,
-            service_area_id: null,
-            product_code: null,
-            language: BOUND_SCOPE.language,
-            visibility: "passenger",
-            title: "t",
-            // Simulates the real `pg` driver, which parses `timestamptz`
-            // columns into `Date` instances, not strings -- the exact gap
-            // review round 2 flagged.
-            effective_from: effectiveFrom,
-            effective_to: null,
-            created_at: createdAt,
-            created_by: "author-1",
-            approval_status: "approved",
-            approved_by: "reviewer-1",
-            approved_at: approvedAt,
-            last_reviewed_at: null,
-            chunk_id: "chunk-1",
-            ordinal: 0,
-            heading: null,
-            body: "寵物政策",
-            aliases: ["寵物政策"],
-            chunk_content_hash: "sha256:c",
-          },
-        ],
-      }),
+      query: mockQueryRows(() => [
+        {
+          document_id: "doc-1",
+          version: 1,
+          source_uri: "docs/x.md",
+          source_hash: "sha256:a",
+          content_hash: "sha256:b",
+          tenant_id: BOUND_SCOPE.tenantId,
+          line_id: null,
+          service_area_id: null,
+          product_code: null,
+          language: BOUND_SCOPE.language,
+          visibility: "passenger",
+          title: "t",
+          // Simulates the real `pg` driver, which parses `timestamptz`
+          // columns into `Date` instances, not strings -- the exact gap
+          // review round 2 flagged.
+          effective_from: effectiveFrom,
+          effective_to: null,
+          created_at: createdAt,
+          created_by: "author-1",
+          approval_status: "approved",
+          approved_by: "reviewer-1",
+          approved_at: approvedAt,
+          last_reviewed_at: null,
+          chunk_id: "chunk-1",
+          ordinal: 0,
+          heading: null,
+          body: "寵物政策",
+          aliases: ["寵物政策"],
+          chunk_content_hash: "sha256:c",
+        },
+      ]),
     };
 
     const candidates = await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
@@ -777,11 +825,11 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     let capturedText = "";
     let capturedValues: readonly unknown[] = [];
     const executor: PassengerKnowledgeQueryExecutor = {
-      query: async (text, values) => {
+      query: mockQueryRows((text, values) => {
         capturedText = text;
         capturedValues = values ?? [];
-        return { rows: [{ candidate_exists: true }] };
-      },
+        return [{ candidate_exists: true }];
+      }),
     };
 
     const result = await repository.hasApprovedCandidatesInScope(BOUND_SCOPE, executor);
@@ -988,6 +1036,95 @@ describe.skipIf(
     await pool?.end();
   });
 
+  it("retires an approved version from an older ambient transaction", async () => {
+    const documentId = randomUUID();
+    const query = "舊交易撤回政策";
+    const retirementScope: PassengerKnowledgeScopeContext = {
+      ...scope,
+      tenantId: "uv-rag-001-retirement-" + RUN,
+    };
+    const { version } = await repository.submitDocumentVersion({
+      documentId,
+      sourceUri: "docs/uv-rag-001-retirement-" + RUN + ".md",
+      sourceHash: "sha256:retirement-source-" + RUN,
+      contentHash: "sha256:retirement-document-" + RUN,
+      tenantId: retirementScope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: retirementScope.language,
+      title: "Ambient transaction retirement fixture",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [{
+        ordinal: 0,
+        heading: null,
+        body: query,
+        aliases: [query],
+        contentHash: "sha256:retirement-chunk-" + RUN,
+      }],
+    });
+
+    const retirementDb = new DatabaseService(pool);
+    const approvalDb = new DatabaseService(pool);
+    const retirementRepo = new PassengerKnowledgeRepository(retirementDb);
+    const approvalRepo = new PassengerKnowledgeRepository(approvalDb);
+
+    await retirementDb.withTransaction(async (retiringClient) => {
+      await retiringClient.query("SET LOCAL statement_timeout = '5s'");
+      const retirement = (await retiringClient.query<{ pid: number; started_at: string }>(
+        "SELECT pg_backend_pid() AS pid, transaction_timestamp()::text AS started_at",
+      )).rows[0]!;
+
+      const approvalPid = await approvalDb.withTransaction(async (approvingClient) => {
+        await approvingClient.query("SET LOCAL statement_timeout = '5s'");
+        const { rows } = await approvingClient.query<{ pid: number }>(
+          "SELECT pg_backend_pid() AS pid",
+        );
+        await approvalRepo.approveDocumentVersion(documentId, version, actor);
+        return rows[0]!.pid;
+      });
+      expect(approvalPid).not.toBe(retirement.pid);
+
+      // Approval has committed on a different connection. Retirement still
+      // runs in the earlier transaction through DatabaseService's savepoint.
+      const visible = await retirementRepo.findApprovedCandidates(retirementScope, query);
+      expect(visible.map((candidate) => candidate.document.documentId)).toEqual([documentId]);
+      await retirementRepo.retireDocumentVersion(documentId, version, actor);
+
+      const { rows } = await retiringClient.query<{
+        approval_after_transaction_start: boolean;
+        retirement_after_approval: boolean;
+        retirement_sequence_after_approval: boolean;
+        approval_status: string;
+      }>(
+        "SELECT approved.occurred_at > $3::timestamptz AS approval_after_transaction_start, " +
+          "retired.occurred_at > approved.occurred_at AS retirement_after_approval, " +
+          "retired.sequence > approved.sequence AS retirement_sequence_after_approval, " +
+          "status.approval_status " +
+        "FROM passenger_knowledge.document_audit approved " +
+        "JOIN passenger_knowledge.document_audit retired USING (document_id, version) " +
+        "JOIN passenger_knowledge.document_version_status status USING (document_id, version) " +
+        "WHERE document_id = $1 AND version = $2 " +
+          "AND approved.action = 'approved' AND retired.action = 'retired'",
+        [documentId, version, retirement.started_at],
+      );
+      expect(rows).toEqual([{
+        approval_after_transaction_start: true,
+        retirement_after_approval: true,
+        retirement_sequence_after_approval: true,
+        approval_status: "retired",
+      }]);
+    });
+
+    const result = await new PassengerKnowledgeRetrievalService(retirementRepo).search(
+      query,
+      retirementScope,
+    );
+    expect(result).toEqual({ status: "no_answer", reason: "no_candidates_in_scope" });
+  }, 30_000);
+
   it("finding 1: matches by exact alias regardless of body overlap, keeps both authoritative conflicting sources, and excludes an unrelated row", async () => {
     const aliasDocA = await approvedDocument(
       "alias-a",
@@ -1159,6 +1296,11 @@ describe.skipIf(
     await entered.promise; // the real lock is held and the real audit row is inserted, uncommitted
 
     const chunkClient = await pool.connect();
+    const chunkPidResult = await chunkClient.query<{ pid: number }>(
+      "SELECT pg_backend_pid() AS pid",
+    );
+    const chunkBackendPid = chunkPidResult.rows[0]!.pid;
+    let committedHold = false;
     try {
       await chunkClient.query("BEGIN");
       const chunkInsert = chunkClient.query(
@@ -1168,24 +1310,50 @@ describe.skipIf(
         [documentId, version, 0, null, "chunk racing the real approve write path", [], `sha256:${RUN}-race-chunk`],
       );
 
-      let settled = false;
-      chunkInsert.then(
-        () => (settled = true),
-        () => (settled = true),
-      );
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      // Must still be blocked: the fixed trigger's FOR UPDATE on the same
-      // document_version row is held by the real approve transaction,
-      // which is open but not yet committed. A plain EXISTS check with no
-      // shared lock would not block here at all, and would wrongly see
-      // "not sealed yet".
-      expect(settled).toBe(false);
+      // Review round 4 fix (F7): instead of inferring "still blocked" from
+      // elapsed wall-clock time (which a delayed query that starts *after*
+      // `holdCommit.resolve()` could also satisfy, letting a broken,
+      // unlocked guard appear to pass), poll a second connection's
+      // `pg_blocking_pids` for the chunk insert's own backend PID until
+      // Postgres itself reports another backend is holding it. This can
+      // only be true while the real approve transaction's row lock is
+      // actually held and the chunk insert is actually waiting on it.
+      const watcher = await pool.connect();
+      let blocked = false;
+      try {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const blocking = await watcher.query<{ blocking_pids: number[] }>(
+            "SELECT pg_blocking_pids($1) AS blocking_pids",
+            [chunkBackendPid],
+          );
+          if ((blocking.rows[0]?.blocking_pids.length ?? 0) > 0) {
+            blocked = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      } finally {
+        watcher.release();
+      }
+      expect(blocked).toBe(true);
 
       holdCommit.resolve();
+      committedHold = true;
       await approvePromise;
 
       await expect(chunkInsert).rejects.toThrow(/already sealed/);
     } finally {
+      // Review round 4 fix (F7): if an assertion above threw before
+      // `holdCommit.resolve()` ran, the real approve transaction would
+      // otherwise stay open (holding its row lock) past this test,
+      // potentially blocking later tests/fixtures sharing the same pool.
+      // Always release it and let the approve call finish before
+      // rolling back/releasing the chunk connection.
+      if (!committedHold) {
+        holdCommit.resolve();
+      }
+      await approvePromise.catch(() => {});
       await chunkClient.query("ROLLBACK").catch(() => {});
       chunkClient.release();
     }
@@ -1300,5 +1468,190 @@ describe.skipIf(
 
     expect(versionsSeen.has(v1.version)).toBe(true);
     expect(versionsSeen.has(v2.version)).toBe(true);
+  });
+
+  /**
+   * Review round 4 fix (F4): reproduces the predecessor's exact failure
+   * mode against a real, migrated Postgres with a small `limit` override
+   * instead of thousands of rows -- `ORDER BY document_id, version,
+   * ordinal LIMIT limit` kept rows from whichever (document_id, version)
+   * sorted first, discarding the other source/version entirely once its
+   * rows did not fit. Document A alone has more alias-exact chunks than
+   * `limit`; document B has a single opposing alias-exact chunk. Both are
+   * their own group, so the fixed query must return at least one row for
+   * each regardless of how small `limit` is.
+   */
+  it("review round 4 (F4): a limit smaller than the total eligible row count never drops an entire opposing document/version group", async () => {
+    const query = "喵嗷嗚哩噗嘶哞呱吱咻";
+    const docA = randomUUID();
+    const { version: versionA } = await repository.submitDocumentVersion({
+      documentId: docA,
+      sourceUri: `docs/uv-rag-001-cap-a-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-cap-a-src`,
+      contentHash: `sha256:${RUN}-cap-a-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: "review round 4 cap fixture (document A)",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: Array.from({ length: 5 }, (_, ordinal) => ({
+        ordinal,
+        heading: null,
+        body: `文件 A 第 ${ordinal} 段，與查詢無關的內容填充。`,
+        aliases: [query],
+        contentHash: `sha256:${RUN}-cap-a-chunk-${ordinal}`,
+      })),
+    });
+    await repository.approveDocumentVersion(docA, versionA, actor);
+
+    const docB = await approvedDocument("cap-b", [query], "文件 B 唯一一段，與查詢無關的內容填充。");
+
+    const smallLimit = 2;
+    const candidates = await repository.findApprovedCandidates(scope, query, undefined, smallLimit);
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+
+    expect(candidates.length).toBeLessThanOrEqual(smallLimit);
+    expect(documentIds.has(docA)).toBe(true);
+    expect(documentIds.has(docB)).toBe(true);
+  });
+
+  /**
+   * Review round 4 fix (F5): against a real Postgres, an alias-exact hit
+   * and a perfect lexical hit from two different documents tie at score 1.
+   * `top_score`'s tie-break must pick the same document production ranking
+   * does (alias-exact first), or the "same document as top" clause
+   * protects the wrong document and drops a lower-scoring other version of
+   * the document production ranking actually keeps.
+   */
+  it("reports a conflict when qualifying source groups outnumber the evidence window", async () => {
+    const query = "班次界限見證";
+    for (const suffix of ["a", "b", "c"]) {
+      await approvedDocument("group-overflow-" + suffix, [query], "需向客服確認");
+    }
+
+    const window = await repository.findApprovedCandidates(scope, query, undefined, 2);
+    expect(window).toHaveLength(2);
+    expect(new Set(window.map((row) => row.document.documentId)).size).toBe(2);
+    expect(retrievePassengerKnowledge(query, window, scope).status).toBe("conflict");
+  });
+
+  it("review round 4 (F5): preserves a lower-scoring other version of the document SQL's top-score tie-break identifies, matching production's alias-exact priority", async () => {
+    const query = "噹叮鈴鐺鏘鏗鐘鼓鑔鈲";
+    const lexicalDoc = await approvedDocument(
+      "tie-lexical",
+      [],
+      `${query} 完整命中但此文件沒有別名。`,
+    );
+
+    const aliasDocId = randomUUID();
+    const { version: aliasV1 } = await repository.submitDocumentVersion({
+      documentId: aliasDocId,
+      sourceUri: `docs/uv-rag-001-tie-alias-v1-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-tie-alias-v1-src`,
+      contentHash: `sha256:${RUN}-tie-alias-v1-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: "review round 4 tie fixture (alias v1)",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [
+        {
+          ordinal: 0,
+          heading: null,
+          body: "與查詢字詞完全無關的內容。",
+          aliases: [query],
+          contentHash: `sha256:${RUN}-tie-alias-v1-chunk`,
+        },
+      ],
+    });
+    await repository.approveDocumentVersion(aliasDocId, aliasV1, actor);
+
+    const { version: aliasV2 } = await repository.submitDocumentVersion({
+      documentId: aliasDocId,
+      sourceUri: `docs/uv-rag-001-tie-alias-v2-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-tie-alias-v2-src`,
+      contentHash: `sha256:${RUN}-tie-alias-v2-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: "review round 4 tie fixture (weak v2)",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [
+        {
+          ordinal: 0,
+          heading: null,
+          body: `其他內容開頭 ${query[0]}${query[1]}，其餘與查詢無關。`,
+          aliases: [],
+          contentHash: `sha256:${RUN}-tie-alias-v2-chunk`,
+        },
+      ],
+    });
+    await repository.approveDocumentVersion(aliasDocId, aliasV2, actor);
+
+    const candidates = await repository.findApprovedCandidates(scope, query);
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+    const aliasDocVersionsSeen = new Set(
+      candidates
+        .filter((candidate) => candidate.document.documentId === aliasDocId)
+        .map((candidate) => candidate.document.version),
+    );
+
+    expect(documentIds.has(lexicalDoc)).toBe(true);
+    expect(aliasDocVersionsSeen.has(aliasV1)).toBe(true);
+    expect(aliasDocVersionsSeen.has(aliasV2)).toBe(true);
+  });
+
+  /**
+   * Review round 4 fix (F6): against a real Postgres, an alias stored with
+   * leading/trailing tab characters must still exact-match a query for the
+   * trimmed alias text, the same way `searchCandidatesLexical`'s JS
+   * `.trim()` already does. The chunk body shares no bigram with the query
+   * at all, so only a correct alias match (not bigram overlap) can surface
+   * this row.
+   */
+  it.each([
+    { source: "alias", query: "喳喓歆", body: "內容與別名沒有重疊的詞", aliases: ["\ufeff喳喓歆\u00a0"] },
+    { source: "lexical", query: "緲噯", body: "緲\ufeff\u00a0噯", aliases: [] },
+  ])("keeps a full $source match when corpus whitespace differs from the database locale", async ({
+    source,
+    query,
+    body,
+    aliases,
+  }) => {
+    const documentId = await approvedDocument("whitespace-" + source, aliases, body);
+    const service = new PassengerKnowledgeRetrievalService(repository);
+
+    const result = await service.search(query, scope);
+
+    expect(result).toMatchObject({
+      status: "grounded",
+      evidence: [expect.objectContaining({ documentId, version: 1, score: 1 })],
+    });
+  });
+
+  it("review round 4 (F6): an alias padded with tabs/newlines is matched the same way production's JS trim() matches it", async () => {
+    const query = "喳嗶叮咚";
+    const docId = await approvedDocument(
+      "tab-alias",
+      [`\t\n${query}\t\n`],
+      "此段內容與查詢字詞完全沒有重疊的別名測試文字。",
+    );
+
+    const candidates = await repository.findApprovedCandidates(scope, query);
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+
+    expect(documentIds.has(docId)).toBe(true);
   });
 });
