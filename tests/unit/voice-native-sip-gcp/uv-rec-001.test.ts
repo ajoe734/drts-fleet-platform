@@ -36,7 +36,7 @@ interface RecordedCall {
 }
 
 interface StoredGeneration {
-  body: Uint8Array;
+  body: Uint8Array<ArrayBuffer>;
   metadata: Record<string, string>;
   updatedAt: Date;
 }
@@ -127,7 +127,7 @@ class FakeGcsStorage {
   private handlePut(
     objectKey: string,
     headers: Headers,
-    body: Uint8Array,
+    body: Uint8Array<ArrayBuffer>,
   ): Response {
     const ifGenerationMatch = headers.get("x-goog-if-generation-match");
     const liveGeneration = this.live.get(objectKey);
