@@ -6617,8 +6617,12 @@ export class OwnedMobilityService
     return this.dispatchJobs.map((job) => this.buildDispatchJobSnapshot(job));
   }
 
-  async listDispatchJobsForRead(window?: OpenOrRecentWindow) {
+  async listDispatchJobsForRead(window?: OpenOrRecentWindow, orderId?: string) {
     if (!this.ownedMobilityRepository?.isEnabled()) {
+      if (orderId !== undefined)
+        return this.dispatchJobs
+          .filter((job) => job.orderId === orderId)
+          .map((job) => this.buildDispatchJobSnapshot(job));
       if (!window) return this.listDispatchJobs();
       const inWindow = new Set(
         this.orders
@@ -6629,8 +6633,10 @@ export class OwnedMobilityService
         .filter((job) => inWindow.has(job.orderId))
         .map((job) => this.buildDispatchJobSnapshot(job));
     }
-    const jobs =
-      await this.ownedMobilityRepository.listDispatchJobsForRead(window);
+    const jobs = await this.ownedMobilityRepository.listDispatchJobsForRead(
+      window,
+      orderId,
+    );
     const orders = new Map(
       (
         await this.listOrdersForRead([
@@ -8154,10 +8160,13 @@ export class OwnedMobilityService
     });
   }
 
-  async listDriverTasksForRead() {
+  async listDriverTasksForRead(orderId?: string) {
     if (!this.ownedMobilityRepository?.isEnabled())
-      return this.listDriverTasks();
-    const tasks = await this.ownedMobilityRepository.listDriverTasksForRead();
+      return this.listDriverTasks().filter(
+        (task) => orderId === undefined || task.orderId === orderId,
+      );
+    const tasks =
+      await this.ownedMobilityRepository.listDriverTasksForRead(orderId);
     const orders = new Map(
       (
         await this.listOrdersForRead([

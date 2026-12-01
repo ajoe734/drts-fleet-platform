@@ -83,6 +83,7 @@ import {
   isOrdinaryLoginMfaRequired,
 } from "../../config/auth-startup-config";
 import { extractIapJwtAssertion } from "@drts/control-plane-auth";
+import { resolveIapExpectedAudience } from "../../common/auth/iap-expected-audience";
 import { DatabaseService } from "../../common/db/database.service";
 import {
   PasswordHashingService,
@@ -2690,10 +2691,7 @@ export class AuthController {
     }
 
     if (rawAssertion && this.iapSubjectAdapter) {
-      const expectedAudience =
-        process.env.IAP_EXPECTED_AUDIENCE ||
-        process.env.IAP_AUDIENCE ||
-        process.env.JWT_AUDIENCE;
+      const expectedAudience = resolveIapExpectedAudience(process.env);
       const expectedIssuer = process.env.IAP_EXPECTED_ISSUER;
       const jwtSecretOrPublicKey =
         process.env.IAP_JWT_SECRET_OR_PUBLIC_KEY || process.env.IAP_JWT_SECRET;

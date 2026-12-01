@@ -69,9 +69,13 @@ You get a stable dev VM, a small list of meaningful tags, and a clear "which ver
                                               tag prod/v2026.05.18.0
                                                        │
                                                        ▼
-                                  Operator picks tag, dispatches deploy:
-                                    gh workflow run deploy-staging.yml -f source_ref=<any>
-                                    production deployment (select workflow branch and product tag in Gate 4)
+                                  Operator dispatches the staging rehearsal (Gate 3.5):
+                                    gh workflow run deploy-staging.yml --ref dev -f tag=prod/v<date>
+                                    (staging environment: required reviewer approves)
+                                                       │ green rail + signed-off stg acceptance issue
+                                                       ▼
+                                  Production deployment of the SAME prod/v tag
+                                    (select workflow branch and product tag in Gate 4)
 
   hotfix/<id> ──► PR direct to main (3 gates + admin bypass if needed) ──► merges + tagged
               └─► cherry-pick into dev
@@ -109,7 +113,7 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 | `deploy-dev.yml`                        | push to `publish/v*`; workflow_dispatch                   | deploy to dev GCP (this is what makes dev VM roll)                                                            |
 | `hourly-promote.yml` (promote job)      | cron `15 * * * *`; green dev deploy; workflow_dispatch    | open auto-PR `publish/v<date> → main`, auto-merge                                                             |
 | `hourly-promote.yml` (tag-on-merge job) | push to main                                              | tag `prod/v<date>` if main's tree matches a publish snapshot                                                  |
-| `deploy-staging.yml`                    | workflow_dispatch only                                    | operator picks any ref → staging                                                                              |
+| `deploy-staging.yml`                    | workflow_dispatch only, required `prod/v<date>` tag input | same release rail as prod with `RAIL_TIER=staging` → staging rehearsal (required reviewer)                    |
 | `deploy-prod.yml`                       | workflow_dispatch only, required `prod/v<date>` tag input | operator picks a prod tag → production deploy + protected health verification                                 |
 
 ---
@@ -135,11 +139,19 @@ The `prod/v<date>` tag is created when `hourly-promote.yml` successfully merges 
 - main does not already contain this publish's content (idempotency)
 - auto-PR opens, `hourly-promote.yml` ensures the static branch-strategy labels exist, and 3 named CI checks must pass
 
+### Gate 3.5: staging rehearsal (manual, required reviewer)
+
+- only a `prod/v<date>` tag can be deployed to staging; `deploy-staging.yml` resolves it to one SHA and runs the production release rail with `RAIL_TIER=staging` (strict `NODE_ENV=production`, `DRTS_ENV=staging`)
+- the `staging` GitHub environment requires reviewer approval and only accepts workflow refs from `dev` or `main`
+- the tag may go to production only after a green `deploy-staging` run of that same tag and a signed-off `stg 驗收 prod/v<date>` issue; a `regression:v<date>` issue blocks it
+- runbook, sign-off checklist and rollback: [`docs/03-runbooks/staging-release-rehearsal-20261130.md`](../03-runbooks/staging-release-rehearsal-20261130.md)
+
 ### Gate 4: prod deploy (manual)
 
 - the operator selects the reviewed `release/*` workflow branch and immutable `prod/v*` tag using the [production runbook](../03-runbooks/prod-deploy-rollback-runbook-20260519.md#select-the-production-workflow-branch), then dispatches with the command in §8
 - tag shape validation: `^prod/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$`
 - tag-existence validation against origin
+- precondition: the same tag passed Gate 3.5 (green `deploy-staging` run + signed-off stg acceptance issue)
 - production environment can be configured with required-reviewer for double gate
 
 ### Hotfix path
@@ -271,8 +283,8 @@ gh workflow run hourly-promote.yml
 # Deploy the approved product tag with the workflow branch selected in Gate 4
 gh workflow run deploy-prod.yml --ref "${PROD_WORKFLOW_REF:?}" -f tag="${PROD_TAG:?}"
 
-# Deploy current main HEAD to staging (no tag needed)
-gh workflow run deploy-staging.yml -f source_ref=main
+# Rehearse a production candidate on staging (Gate 3.5; needs reviewer approval)
+gh workflow run deploy-staging.yml --ref dev -f tag="${PROD_TAG:?}"
 
 # Block promotion of a bad publish (humans / testers do this from the dev VM)
 gh issue create --title "regression in v2026.05.18.0: bookings page blank" --label "regression:v2026.05.18.0"
@@ -459,7 +471,7 @@ git switch -c <lane>/<task-id-kebab> origin/dev
 - `.github/workflows/nightly-publish.yml` — 03:00 UTC cut publish snapshot
 - `.github/workflows/hourly-promote.yml` — :15 hourly promote + tag-on-merge
 - `.github/workflows/deploy-dev.yml` — push-to-publish auto deploy
-- `.github/workflows/deploy-staging.yml` — operator manual
+- `.github/workflows/deploy-staging.yml` — operator manual, requires `prod/v<date>` tag; production rail with `RAIL_TIER=staging`
 - `.github/workflows/deploy-prod.yml` — operator manual, requires `prod/v<date>` tag
 - `tools/ci/git/check_commit_trailers.py` + `check_staged_generated_files.py` — shared by husky + CI
 - `tools/local-development/bootstrap-branches.sh` + `apply-branch-protection.sh` + `triage-branches.sh`

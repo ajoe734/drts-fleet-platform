@@ -65,6 +65,7 @@ from control_plane.domain.resource_admission import decide as resource_admission
 from control_plane.domain.lane_health import pause_matches_lane
 from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
 )
@@ -8500,8 +8501,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # outstanding required keys, no live acceptance-review request, no open helper.
     if not set(identity["required_acceptance"]) - set(identity["recorded_acceptance"]):
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
+    if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         return None
     task_id = str(task.get("id") or "")
     if any(
