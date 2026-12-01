@@ -5199,6 +5199,23 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
         self.assertIsNone(supervisor.merged_acceptance_resume_context(self.board, ci_task))
         self.assertIsNotNone(supervisor.candidate_ci_recovery_context(self.board, ci_task))
 
+    def test_context_mirrors_the_board_on_reopened_review_history(self) -> None:
+        # Shown to the Chair only when the board would admit it: a reopened request for an
+        # earlier, replaced candidate is history; one for this candidate, or without identity, is not.
+        this = {key: self.task[key] for key in ("candidate_sha", "candidate_generation", "merge_sha")}
+        cases = {
+            "earlier_candidate": ({**this, "state": "reopened", "candidate_sha": "b" * 40,
+                                   "candidate_generation": "earlier-generation"}, True),
+            "this_candidate": ({**this, "state": "reopened"}, False),
+            "without_identity": ({"state": "reopened"}, False),
+            "pending_earlier_candidate": ({**this, "state": "pending", "candidate_sha": "b" * 40}, False),
+        }
+        for kind, (request, shown) in cases.items():
+            with self.subTest(kind=kind):
+                task = {**self.task, "acceptance_review_request": request}
+                context = supervisor.merged_acceptance_resume_context(self.board, task)
+                self.assertEqual(context is not None, shown)
+
     def chair_action(self, board: dict | None = None, **changes) -> dict:
         from control_plane.domain.chair_policy import open_blocker_fingerprint
 
