@@ -5809,6 +5809,8 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
   });
 
   it("creates on-demand and scheduled multi-taxi orders with canonical runtime context", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       serviceProductOverrides: {
         serviceProductType: "taxi_reservation",
@@ -5849,7 +5851,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         pickup: { address: "台北車站" },
         dropoff: { address: "桃園機場" },
         passenger: { name: "預約乘客", phone: "0911000000" },
-        requestedPickupAt: "2026-12-01T10:00:00.000Z",
+        requestedPickupAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
         timingMode: "scheduled",
         paymentMethodTokenRef: null,
       },
