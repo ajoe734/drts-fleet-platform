@@ -1,3 +1,4 @@
+import { applyFixtureBookingTime } from "../helpers/booking-time";
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -557,7 +558,7 @@ describe("Configured native passenger map through the actual booking application
       { latitude: origin.lat, longitude: origin.lng },
       { latitude: destination.lat, longitude: destination.lng },
     ]);
-    await enter(tree, "booking-time", LOCAL_TIME);
+    await applyFixtureBookingTime(tree, LOCAL_TIME);
     await press(tree, "booking-quote");
     expectQuote(f, origin, destination);
     await press(tree, "booking-confirm-checkbox");
@@ -608,7 +609,7 @@ describe("Configured native passenger map through the actual booking application
     await pick(tree, PICK);
     await press(tree, "booking-map-select-destination");
     await pick(tree, DROP);
-    await enter(tree, "booking-time", LOCAL_TIME);
+    await applyFixtureBookingTime(tree, LOCAL_TIME);
     await press(tree, "booking-quote");
     expectQuote(f, resolved(PICK), resolved(DROP));
     await press(tree, "booking-modify");
@@ -657,7 +658,7 @@ describe("Configured native passenger map through the actual booking application
       ).toBeGreaterThan(0);
       expect(f.matching("/api/geo/reverse")).toHaveLength(0);
       expect(f.matching("/api/geo/resolve")).toHaveLength(0);
-      await enter(tree, "booking-time", LOCAL_TIME);
+      await applyFixtureBookingTime(tree, LOCAL_TIME);
       expect(
         tree.root.findByProps({ testID: "booking-quote" }).props.disabled,
       ).toBe(true);
