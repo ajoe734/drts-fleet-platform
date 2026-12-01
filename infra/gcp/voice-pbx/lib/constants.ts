@@ -25,9 +25,15 @@ export const DISALLOWED_SERVICE_ACCOUNT_ROLES: ReadonlySet<string> = new Set([
  * The only roles the voice gateway service account may ever hold. Any role
  * not in this set is rejected (fail closed), regardless of whether it also
  * appears in DISALLOWED_SERVICE_ACCOUNT_ROLES above.
+ *
+ * roles/secretmanager.secretAccessor is deliberately excluded: granting it
+ * here would bind it project-wide, which is strictly broader than — and
+ * redundant with — the per-secret secretAccessor bindings already rendered
+ * in secret-manager-plan.yaml (render.ts renderSecretIamBindingYaml, F6).
+ * Allowing it in this list would silently reintroduce the unscoped grant
+ * F6 removed.
  */
 export const ALLOWED_SERVICE_ACCOUNT_ROLES: ReadonlySet<string> = new Set([
-  "roles/secretmanager.secretAccessor",
   "roles/logging.logWriter",
   "roles/monitoring.metricWriter",
 ]);

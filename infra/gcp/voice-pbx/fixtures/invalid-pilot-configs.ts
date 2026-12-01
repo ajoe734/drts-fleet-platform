@@ -232,6 +232,21 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     expectedErrorSubstring: "not an approved minimal-permission role",
   },
   {
+    // roles/secretmanager.secretAccessor must fail closed here: it is
+    // granted only per-secret (render.ts renderSecretIamBindingYaml), and
+    // a project-wide grant would be strictly broader than, and redundant
+    // with, that scoped binding (F6).
+    name: "project-wide secretAccessor is not an approved service account role",
+    config: {
+      ...clone(),
+      gce: {
+        ...clone().gce,
+        serviceAccountRoles: ["roles/secretmanager.secretAccessor"],
+      },
+    },
+    expectedErrorSubstring: "not an approved minimal-permission role",
+  },
+  {
     name: "register auth mode missing registrarUri",
     config: registerAuthModeMissingRegistrarUri(),
     expectedErrorSubstring:

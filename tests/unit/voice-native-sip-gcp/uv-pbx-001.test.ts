@@ -311,6 +311,11 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(serviceAccount).toContain("keyFileInRepoOrImage: false");
     expect(serviceAccount).not.toContain("roles/editor");
     expect(serviceAccount).not.toContain("roles/owner");
+    // secretAccessor must never appear in the project-wide service-account
+    // role list: it is granted only per-secret in secret-manager-plan.yaml
+    // (see the F6 scoping test below), and allowing it here would silently
+    // reintroduce the unscoped grant that per-secret binding replaced.
+    expect(serviceAccount).not.toContain("secretmanager.secretAccessor");
   });
 
   it("renders the secret manager plan with resource references, never secret material", () => {

@@ -59,7 +59,6 @@ export const validVoicePbxPilotConfig: VoicePbxPilotConfig = {
     serviceAccountEmail:
       "drts-voice-gateway@example-voice-pbx-pilot.iam.gserviceaccount.com",
     serviceAccountRoles: [
-      "roles/secretmanager.secretAccessor",
       "roles/logging.logWriter",
       "roles/monitoring.metricWriter",
     ],
