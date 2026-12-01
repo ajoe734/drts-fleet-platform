@@ -1220,6 +1220,41 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["statusCheckRollup"] = [self.check(2, "Change scope")]
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
 
+    def test_same_pr_workflow_without_checks_keeps_ci_running(self):
+        observation = self.observation()
+        observation.update(
+            number=1916,
+            statusCheckRollup=[self.check(1, "Remote acceptance")],
+            workflowRuns=[
+                self.run_record(1),
+                self.run_record(2, workflow_id=8, status="pending", conclusion=None),
+            ],
+        )
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+        observation["workflowRuns"][1].update(status="completed", conclusion="success")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+        observation["workflowRuns"][1].update(conclusion="failure")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_unseen_run_for_another_pr_branch_head_or_event_is_ignored(self):
+        for updates in (
+            {"pull_requests": [{"number": 1917}]},
+            {"head_branch": "claude/other"},
+            {"head_sha": "b" * 40},
+            {"event": "workflow_dispatch"},
+        ):
+            with self.subTest(updates=updates):
+                observation = self.observation()
+                observation.update(
+                    number=1916,
+                    statusCheckRollup=[self.check(1, "Remote acceptance")],
+                    workflowRuns=[
+                        self.run_record(1),
+                        self.run_record(2, workflow_id=8, status="pending", conclusion=None, **updates),
+                    ],
+                )
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+
     def test_latest_workflow_failure_is_not_masked(self):
         observation = self.observation()
         observation["workflowRuns"][1] = self.run_record(2, conclusion="failure")

@@ -791,6 +791,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     )
     if not isinstance(data, dict):
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
+    data["number"] = number
     checks = data.get("statusCheckRollup") or []
     if str(data.get("state") or "").upper() == "OPEN" and isinstance(checks, list) and any(
         isinstance(check, dict) and action_run_id(check) is not None for check in checks
@@ -859,20 +860,35 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
-    # A rerun may have been created before any of its CheckRuns appear.
-    # Include equivalent newer runs from the head-specific API response too.
+    # Newly queued workflows and reruns can exist before their CheckRuns appear.
+    observed_workflow_ids = {context[0] for context in latest}
+    pr_number = observation.get("number")
     for run_id, run in by_id.items():
         if run_id in observed_ids or run.get("head_sha") != observation.get("headRefOid"):
             continue
-        if run.get("workflow_id") not in {context[0] for context in latest}:
-            continue
         prs = run.get("pull_requests")
+        is_pr_run = (
+            isinstance(pr_number, int)
+            and run.get("event") == "pull_request"
+            and run.get("head_branch") == observation.get("headRefName")
+            and isinstance(prs, list)
+            and any(isinstance(pr, dict) and pr.get("number") == pr_number for pr in prs)
+        )
+        if not is_pr_run and run.get("workflow_id") not in observed_workflow_ids:
+            continue
         created = _parse_iso(run.get("created_at"))
-        if not created or not isinstance(prs, list) or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
+        if (
+            not created
+            or not run.get("workflow_id")
+            or not isinstance(prs, list)
+            or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
+        ):
             raise ValueError("Incomplete newer workflow context")
         context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
         previous = latest.get(context)
-        if previous is not None and (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is None and not is_pr_run:
+            continue
+        if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
     retained = [
         check for check in checks
