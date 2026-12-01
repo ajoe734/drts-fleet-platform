@@ -242,6 +242,10 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(plan).toContain("name: drts-voice-pbx-test-ip");
     expect(plan).toContain("address: 192.0.2.10");
     expect(plan).toContain("addressType: EXTERNAL");
+    // GCE_ENDPOINT (and every other compute addresses --purpose value) is
+    // valid only for INTERNAL addresses; an EXTERNAL reserved address must
+    // not carry it, or the plan cannot be applied as specified.
+    expect(plan).not.toContain("purpose:");
     expect(plan).toContain("present: true");
     expect(plan).toContain("name: voice-pbx-pilot.internal.example.com.");
     expect(plan).toContain("managedZone: drts-voice-pilot-zone");

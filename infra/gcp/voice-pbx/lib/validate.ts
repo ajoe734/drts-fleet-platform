@@ -412,10 +412,11 @@ export function validateVoicePbxPilotConfig(
   pushIfMissing(errors, carrier?.contactUri, "carrier.contactUri must be set");
   if (
     !Number.isInteger(carrier?.signalingPort) ||
-    carrier!.signalingPort <= 0
+    carrier!.signalingPort <= 0 ||
+    carrier!.signalingPort > 65535
   ) {
     errors.push(
-      `carrier.signalingPort must be a positive integer, got ${carrier?.signalingPort}`,
+      `carrier.signalingPort must be a valid TCP/UDP port (1-65535), got ${carrier?.signalingPort}`,
     );
   }
 

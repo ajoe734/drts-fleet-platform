@@ -426,6 +426,24 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
     expectedErrorSubstring:
       "must contain only letters, digits",
   },
+  {
+    name: "signalingPort exceeds the valid TCP/UDP port range (F6)",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, signalingPort: 65536 },
+    },
+    expectedErrorSubstring:
+      "carrier.signalingPort must be a valid TCP/UDP port (1-65535)",
+  },
+  {
+    name: "signalingPort is far outside the valid TCP/UDP port range (F6)",
+    config: {
+      ...clone(),
+      carrier: { ...clone().carrier, signalingPort: 70000 },
+    },
+    expectedErrorSubstring:
+      "carrier.signalingPort must be a valid TCP/UDP port (1-65535)",
+  },
 ];
 
 function dnsRecordNameWithoutManagedZone(): VoicePbxPilotConfig {
