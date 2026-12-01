@@ -46,6 +46,18 @@ function positiveIntegerValue(
  * dependency by its caller (outside this task's `write_scopes`), never
  * read from this static env-based config -- so no GCS secret can ever be
  * set, or land in a log, via these environment variables.
+ *
+ * Deliberately never resolves `apiBaseUrl` from the environment either:
+ * `GcsObjectStoreClientConfig.apiBaseUrl` exists only so a test can
+ * construct that config object directly and point a bearer-token-bearing
+ * request at an in-process fake transport. If this resolver read an
+ * `apiBaseUrl`-shaped variable from `env`, any process environment that
+ * can set env vars for this worker (a misconfigured deploy, a compromised
+ * sidecar, an operator typo) could silently redirect every production
+ * workload-identity bearer token this client ever sends to an untrusted
+ * endpoint instead of the real GCS XML API host. There is intentionally no
+ * escape hatch here: production always resolves to
+ * `GcsObjectStoreClient`'s own hardcoded default host.
  */
 export function resolveVoiceRecordingGcsStorageConfig(
   env: Env = process.env,
@@ -60,10 +72,8 @@ export function resolveVoiceRecordingGcsStorageConfig(
     );
   }
 
-  const apiBaseUrl = value(env, "VOICE_RECORDING_GCS_API_BASE_URL");
   return {
     bucket: required(env, "VOICE_RECORDING_GCS_BUCKET"),
-    ...(apiBaseUrl ? { apiBaseUrl } : {}),
     maxAttempts: positiveIntegerValue(
       env,
       "VOICE_RECORDING_GCS_MAX_ATTEMPTS",

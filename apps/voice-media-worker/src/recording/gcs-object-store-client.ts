@@ -33,8 +33,13 @@ export interface GcsAccessTokenSource {
 
 export interface GcsObjectStoreClientConfig {
   bucket: string;
-  /** Override for tests/private-endpoint routing only; production always
-   * targets the real GCS XML API host above. */
+  /** Override for direct, in-test construction of this config object only
+   * (routing a fake-transport test's bearer-token-bearing requests at an
+   * in-process double) -- never resolved from environment variables or any
+   * other runtime/operator-controlled input. `./gcs-object-store-
+   * client.config.ts`'s `resolveVoiceRecordingGcsStorageConfig` (the only
+   * production config path) deliberately never sets this field, so
+   * production always targets the real GCS XML API host above. */
   apiBaseUrl?: string;
   /** Bounded retry count for transient (network/5xx) failures only -- a
    * 403/404/412 is never retried, since those are deterministic outcomes a
@@ -67,7 +72,7 @@ export interface GcsObjectStoreClientDependencies {
 export class GcsObjectStoreGenerationConflictError extends Error {
   constructor(key: string) {
     super(
-      `GCS object store generation conflict for key '${key}': an object already exists at this key with content that does not match what was just written.`,
+      `GCS object store generation conflict for key '${key}': an object already exists at this key with content or recording metadata that does not match what was just written.`,
     );
     this.name = "GcsObjectStoreGenerationConflictError";
   }
@@ -146,6 +151,18 @@ function md5Base64(bytes: Uint8Array): string {
   return createHash("md5").update(bytes).digest("base64");
 }
 
+/** Exact key/value equality, not a subset/superset check in either
+ * direction -- a dropped or an extra recording-metadata field on either
+ * side is itself a mismatch `reconcilePutConflict` must fail closed on. */
+function metadataEquals(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== Object.keys(b).length) return false;
+  return aKeys.every((key) => a[key] === b[key]);
+}
+
 /**
  * `ObjectStoreClient` (`./object-store-client.ts`) backed by a real,
  * private GCS bucket, reached through the GCS XML API with a caller-
@@ -164,11 +181,14 @@ function md5Base64(bytes: Uint8Array): string {
  * here, two writers racing on the exact same key must reconcile instead of
  * each silently becoming its own "current" version with no way to tell
  * which is canonical. A `412` from that precondition means the key already
- * has a live object; this client then reads it back and compares bytes:
- * identical content is treated as this call's own write having already
- * landed (an idempotent retry, not a failure), while different content
- * fails closed with `GcsObjectStoreGenerationConflictError` -- a genuine
- * collision, never silently resolved either way.
+ * has a live object; this client then reads it back, verifies its own
+ * hash is internally consistent, and compares both bytes and recording
+ * metadata: an identical, hash-verified match on both is treated as this
+ * call's own write having already landed (an idempotent retry, not a
+ * failure), while any mismatch -- different bytes, different metadata, or
+ * a corrupted readback -- fails closed with
+ * `GcsObjectStoreGenerationConflictError` (or a corruption error) -- a
+ * genuine collision, never silently resolved either way.
  *
  * Every successful write is verified by an immediate readback, same
  * discipline as `S3ObjectStoreClient`: the exact bytes just sent are
@@ -213,7 +233,7 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
       throw new GcsObjectStoreAccessDeniedError(key, "PUT");
     }
     if (response.status === 412) {
-      return this.reconcilePutConflict(key, bytes);
+      return this.reconcilePutConflict(key, bytes, metadata);
     }
     if (!response.ok) {
       throw new Error(
@@ -312,10 +332,20 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
    * `generation` query parameter -- the live/current object, whichever
    * generation that is) and reconciles against what this call attempted to
    * write. See class doc for the idempotent-retry vs. genuine-collision
-   * split. */
+   * split.
+   *
+   * Never attests durability on bytes alone: the readback's own
+   * `x-goog-hash` is cross-checked against the bytes actually received
+   * first (same corruption discipline `getObjectVersion` already applies),
+   * and the live object's recording metadata must exactly match what this
+   * call attempted to write, not just its bytes -- identical audio bytes
+   * recorded under a different `recordingId`/`checksum`/timing metadata
+   * are not this call's own write having landed, and reporting that as a
+   * successful idempotent retry would silently misattribute evidence. */
   private async reconcilePutConflict(
     key: string,
     bytes: Uint8Array,
+    metadata: Readonly<Record<string, string>>,
   ): Promise<ObjectStorePutResult> {
     const token = await this.accessTokenSource.getAccessToken();
     const response = await this.send(
@@ -341,14 +371,25 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
       );
     }
     const existingBody = new Uint8Array(await response.arrayBuffer());
+    const existingHash = parseGoogHash(response.headers.get("x-goog-hash"));
+    if (existingHash.md5 && existingHash.md5 !== md5Base64(existingBody)) {
+      throw new Error(
+        `GCS object store conflict readback for key '${key}' generation '${existingGeneration}' returned bytes whose md5 does not match the store's own x-goog-hash header (corruption detected) -- never attested as a durable idempotent retry.`,
+      );
+    }
     if (Buffer.compare(Buffer.from(existingBody), Buffer.from(bytes)) !== 0) {
+      throw new GcsObjectStoreGenerationConflictError(key);
+    }
+    const existingMetadata = decodeMetadataHeaders(response.headers);
+    if (!metadataEquals(existingMetadata, metadata)) {
       throw new GcsObjectStoreGenerationConflictError(key);
     }
 
     // Idempotent retry / resolved generation race: the key already durably
-    // holds these exact bytes (this call's own write landed first, or a
-    // concurrent duplicate of it did) -- the same successful outcome this
-    // method would have returned had its own PUT not lost the race.
+    // holds these exact bytes and recording metadata (this call's own
+    // write landed first, or a concurrent duplicate of it did) -- the same
+    // successful outcome this method would have returned had its own PUT
+    // not lost the race.
     const lastModified = response.headers.get("last-modified");
     if (!lastModified) {
       throw new Error(

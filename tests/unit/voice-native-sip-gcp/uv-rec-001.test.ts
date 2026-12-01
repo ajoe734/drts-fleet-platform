@@ -344,6 +344,35 @@ describe("GcsObjectStoreClient", () => {
     expect(second.storedAt).toBe(first.storedAt);
   });
 
+  it("fails closed on a same-key, same-content generation race when the live object's recording metadata does not match this call's own write (never attests durability for someone else's recording identity)", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeClient(storage);
+    const bytes = new TextEncoder().encode("identical payload");
+
+    await client.putObjectVersion("voice-recording/key", bytes, {
+      recordingId: "rec-1",
+    });
+
+    await expect(
+      client.putObjectVersion("voice-recording/key", bytes, {
+        recordingId: "rec-2",
+      }),
+    ).rejects.toThrow(GcsObjectStoreGenerationConflictError);
+  });
+
+  it("fails closed on a same-key, same-content generation race when the conflict readback's own x-goog-hash does not match the bytes it served (never attests durability on a corrupted reconciliation read)", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeClient(storage);
+    const bytes = new TextEncoder().encode("identical payload");
+
+    await client.putObjectVersion("voice-recording/key", bytes, {});
+    storage.corruptNextReadHash();
+
+    await expect(
+      client.putObjectVersion("voice-recording/key", bytes, {}),
+    ).rejects.toThrow(/corruption detected/);
+  });
+
   it("fails closed on a same-key, different-content collision (true generation conflict)", async () => {
     const storage = new FakeGcsStorage();
     const client = makeClient(storage);
@@ -498,20 +527,32 @@ describe("resolveVoiceRecordingGcsStorageConfig", () => {
     });
   });
 
-  it("resolves overrides for api base url, max attempts, and retry delay", () => {
+  it("resolves overrides for max attempts and retry delay", () => {
     expect(
       resolveVoiceRecordingGcsStorageConfig({
         VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
         VOICE_RECORDING_GCS_BUCKET: "voice-recordings",
-        VOICE_RECORDING_GCS_API_BASE_URL: "https://private.googleapis.com",
         VOICE_RECORDING_GCS_MAX_ATTEMPTS: "5",
         VOICE_RECORDING_GCS_RETRY_DELAY_MS: "200",
       }),
     ).toEqual({
       bucket: "voice-recordings",
-      apiBaseUrl: "https://private.googleapis.com",
       maxAttempts: 5,
       retryDelayMs: 200,
+    });
+  });
+
+  it("never resolves apiBaseUrl from the environment -- production bearer-token requests stay confined to the real GCS host even if an operator or a compromised process sets this variable", () => {
+    const resolved = resolveVoiceRecordingGcsStorageConfig({
+      VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
+      VOICE_RECORDING_GCS_BUCKET: "voice-recordings",
+      VOICE_RECORDING_GCS_API_BASE_URL: "https://attacker.example.invalid",
+    });
+    expect(resolved).not.toHaveProperty("apiBaseUrl");
+    expect(resolved).toEqual({
+      bucket: "voice-recordings",
+      maxAttempts: 3,
+      retryDelayMs: 50,
     });
   });
 
