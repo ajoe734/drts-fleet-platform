@@ -217,21 +217,37 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         "An authorization token is required to establish a Realtime session.",
       );
     }
-    // GA Realtime `audio/pcm` is wire-fixed at 24000 Hz (./types.ts
-    // `toOpenAiRealtimeGaAudioFormat`); a pcm16 profile declaring any other
-    // rate would silently mismatch its own audio timing on the wire rather
-    // than being resampled, so it is rejected up front instead
-    // (review-270f948b R7). G.711 (ulaw/alaw) is fixed-rate and unaffected.
-    if (this.profile.inputAudioFormat === "pcm16" && this.profile.sampleRateHz !== 24000) {
+    // GA Realtime `audio/pcm` is wire-fixed at 24000 Hz and the G.711
+    // formats (`audio/pcmu`/`audio/pcma`, ./types.ts
+    // `toOpenAiRealtimeGaAudioFormat`) are wire-fixed at 8000 Hz; this
+    // profile carries a single `sampleRateHz` for both directions, so each
+    // direction's actual format is checked against that one declared rate
+    // rather than assuming either format. A format declaring any other rate
+    // would silently mismatch its own audio timing/companding on the wire
+    // rather than being resampled, so it is rejected up front instead of
+    // constructing a transport (review-270f948b R7 for pcm16;
+    // review-db1a34fc R8 for G.711 and for mixed input/output formats whose
+    // required rates conflict -- a conflicting pair can never both satisfy
+    // the single shared `sampleRateHz`, so this also rejects every mixed
+    // combination without a separate check).
+    this.assertAudioDirectionRateSupported("input", this.profile.inputAudioFormat);
+    this.assertAudioDirectionRateSupported("output", this.profile.outputAudioFormat);
+  }
+
+  private assertAudioDirectionRateSupported(
+    direction: "input" | "output",
+    format: NativeVoiceProfile["inputAudioFormat"],
+  ): void {
+    if (format === "pcm16" && this.profile.sampleRateHz !== 24000) {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_UNSUPPORTED_PCM_RATE",
-        `GA Realtime PCM input is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
+        `GA Realtime PCM ${direction} is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
       );
     }
-    if (this.profile.outputAudioFormat === "pcm16" && this.profile.sampleRateHz !== 24000) {
+    if ((format === "g711_ulaw" || format === "g711_alaw") && this.profile.sampleRateHz !== 8000) {
       throw new NativeVoiceSessionError(
-        "NATIVE_VOICE_UNSUPPORTED_PCM_RATE",
-        `GA Realtime PCM output is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
+        "NATIVE_VOICE_UNSUPPORTED_G711_RATE",
+        `GA Realtime G.711 ${direction} is fixed at 8000 Hz; profile declares ${format} at ${this.profile.sampleRateHz} Hz.`,
       );
     }
   }

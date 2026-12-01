@@ -47,9 +47,13 @@ export interface NativeVoiceProfile {
   protocolVersion: typeof OPENAI_REALTIME_PROTOCOL_VERSION | "ga";
   inputAudioFormat: NativeVoiceAudioFormat;
   outputAudioFormat: NativeVoiceAudioFormat;
-  /** GA Realtime `audio/pcm` is fixed at 24000 Hz (no other rate is wire
-   * representable); 8000/16000 remain valid for the G.711 formats, which are
-   * fixed-rate and carry no `rate` field at all (review-270f948b R7). */
+  /** GA Realtime `audio/pcm` is wire-fixed at 24000 Hz and the G.711 formats
+   * (`g711_ulaw`/`g711_alaw`) are wire-fixed at 8000 Hz (fixed-rate, carry no
+   * `rate` field at all) -- `16000` is kept in this field's declared type for
+   * other candidates/profiles, but `OpenAiRealtimeDuplexSession.assertCanConnect()`
+   * rejects it, and any format/rate combination that does not match its
+   * format's single wire-fixed rate, for `openai_realtime` (review-270f948b
+   * R7, review-db1a34fc R8). */
   sampleRateHz: 8000 | 16000 | 24000;
   voice: "shimmer" | "alloy" | "echo" | "ash" | "coral" | "fable" | "onyx" | "nova" | "sage" | "verse";
   turnDetection: NativeVoiceTurnDetection;
