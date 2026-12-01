@@ -1342,9 +1342,7 @@ it("normal Trip ignores an old waypoint response after changing to another selec
   Object.assign(h.owned, order(next), { partnerBookingDetails: undefined });
   ports.selectedTaskId = next.taskId;
   await renderer.act(async () => ports.navigate?.("trip"));
-  await waitForState(() =>
-    expect(text(trip(mounted))).toContain("task-B · order-task-B"),
-  );
+  await waitForState(() => expectTripShows(mounted, next));
   ports.alerts.mockClear();
   await renderer.act(async () => {
     release();
