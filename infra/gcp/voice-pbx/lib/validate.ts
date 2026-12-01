@@ -456,6 +456,14 @@ export function validateVoicePbxPilotConfig(
     );
   } else if (gce.staticIpAddress === "0.0.0.0") {
     errors.push("gce.staticIpAddress must not be 0.0.0.0");
+  } else if (
+    isPrivateOrLocalAddress(gce.staticIpAddress) ||
+    gce.staticIpAddress.startsWith("127.") ||
+    gce.staticIpAddress.startsWith("169.254.")
+  ) {
+    errors.push(
+      "gce.staticIpAddress must not use a private, loopback, or link-local address for the EXTERNAL pilot",
+    );
   } else {
     // The reserved external IP (rendered as the GCE instance's NAT IP) must
     // be the same address PJSIP tells the carrier to reach for signaling

@@ -57,6 +57,24 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(validateVoicePbxPilotConfig(validVoicePbxPilotConfig)).toEqual([]);
   });
 
+  it.each(["127.0.0.1", "10.128.0.10", "169.254.1.1"])(
+    "rejects %s as the fixed external address even if SIP and RTP advertise it",
+    (address) => {
+      const config = cloneValidConfig();
+      config.gce.staticIpAddress = address;
+      config.carrier.externalSignalingAddress = address;
+      config.carrier.externalMediaAddress = address;
+
+      const result = renderVoicePbxPilot(config);
+
+      expect(result.ok).toBe(false);
+      expect(result.files).toBeNull();
+      expect(result.errors).toEqual([
+        "gce.staticIpAddress must not use a private, loopback, or link-local address for the EXTERNAL pilot",
+      ]);
+    },
+  );
+
   it("renders every Asterisk + GCE artifact without leaving unresolved tokens", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     expect(result.ok).toBe(true);
@@ -315,6 +333,33 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(manifest).toContain("res_rtp_asterisk.so");
     expect(manifest).toContain("res_ari_bridges.so");
     expect(manifest).toContain("installFromUnpinnedLatest: false");
+  });
+
+  it("includes the pinned modules needed for ARI events, ExternalMedia and encrypted SIP audio", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+
+    const manifest = result.files["asterisk-build-manifest.yaml"];
+    if (!manifest) throw new Error("expected rendered Asterisk manifest");
+    const prefix = "requiredModules:";
+    const modulesLine = manifest.split("\n")
+      .map((line) => line.trimStart())
+      .find((line) => line.startsWith(prefix));
+    if (!modulesLine) throw new Error("expected requiredModules in Asterisk manifest");
+    const modules = JSON.parse(modulesLine.slice(prefix.length));
+    expect(modules).toEqual(expect.arrayContaining([
+      "bridge_simple.so",
+      "bridge_softmix.so",
+      "res_ari_events.so",
+      "res_ari_model.so",
+      "res_pjsip_sdp_rtp.so",
+      "res_srtp.so",
+      "res_websocket_client.so",
+      "res_pjsip_endpoint_identifier_ip.so",
+      "res_pjsip_outbound_authenticator_digest.so",
+      "pbx_config.so",
+    ]));
+    expect(new Set(modules).size).toBe(modules.length);
   });
 
   it("pins an Asterisk version that actually supports every required module (F5)", () => {

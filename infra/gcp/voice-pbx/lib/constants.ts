@@ -167,6 +167,10 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * named version keeps the deploy reproducible instead of tracking whatever
  * "latest" happens to resolve to at build time (runbook §2).
  *
+ * The list includes the loadable dependencies declared by the pinned
+ * Asterisk modules plus the ARI event stream, PJSIP audio SDP handler,
+ * SRTP, carrier authentication, dialplan loading, and media bridges used by the pilot.
+ *
  * chan_websocket.so (the WebSocket *channel* driver the runbook's
  * chan_websocket configuration depends on) is only available starting
  * Asterisk 20.16.0 / 22.6.0 — res_http_websocket.so is merely the
@@ -192,6 +196,25 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "chan_websocket.so",
   "res_rtp_asterisk.so",
   "chan_pjsip.so",
+  "bridge_simple.so",
+  "bridge_softmix.so",
+  "pbx_config.so",
+  "res_ari_events.so",
+  "res_ari_model.so",
+  "res_pjproject.so",
+  "res_pjsip_endpoint_identifier_ip.so",
+  "res_pjsip_outbound_authenticator_digest.so",
+  "res_pjsip_pubsub.so",
+  "res_pjsip_sdp_rtp.so",
+  "res_sorcery_astdb.so",
+  "res_sorcery_config.so",
+  "res_sorcery_memory.so",
+  "res_srtp.so",
+  "res_stasis_answer.so",
+  "res_stasis_playback.so",
+  "res_stasis_recording.so",
+  "res_stasis_snoop.so",
+  "res_websocket_client.so",
 ];
 
 /**
