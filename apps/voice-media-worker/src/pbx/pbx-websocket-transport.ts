@@ -7,9 +7,9 @@
  * abstraction across two otherwise-unrelated providers.
  */
 export interface PbxWebSocketEvent {
-  data?: string | ArrayBuffer | Buffer;
-  code?: number;
-  reason?: string;
+  data?: string | ArrayBuffer | Buffer | Uint8Array | undefined;
+  code?: number | undefined;
+  reason?: string | undefined;
 }
 
 export interface PbxWebSocketLike {

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
@@ -1171,7 +1173,7 @@ const CONTROLLER_OPTIONS = {
  * `VoicePbxAdmissionService.admitCall` actually minted. Its absence is
  * covered separately below ("never answers/bridges a carrier leg whose
  * admission response is missing its required line capability"). */
-const FIXTURE_LINE_CAPABILITY = {
+const FIXTURE_LINE_CAPABILITY: VoiceCapabilityTokenEnvelope = {
   token: "fixture-line-capability-token",
   tokenType: "Bearer" as const,
   expiresIn: 120,
@@ -1185,7 +1187,7 @@ const FIXTURE_LINE_CAPABILITY = {
     resourceScopeId: "22222222-2222-4222-8222-222222222222",
     routeProfileVersion: 1,
     leaseEpoch: 0,
-    scopes: ["session_execute"] as const,
+    scopes: ["session_execute"],
   },
 };
 
@@ -1807,8 +1809,13 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     // channel id it used to own -- that id now belongs to the NEW,
     // already-admitted call.
     expect(ari.calls.slice(ariCallsBeforeLateFailure)).toEqual([]);
-    expect(controller.calls.has("chan-1")).toBe(true);
-    expect(controller.calls.get("chan-1")?.sessionId).toBe("session-new");
+    const internalCalls = (
+      controller as unknown as {
+        calls: Map<string, { sessionId?: string }>;
+      }
+    ).calls;
+    expect(internalCalls.has("chan-1")).toBe(true);
+    expect(internalCalls.get("chan-1")?.sessionId).toBe("session-new");
   }
 
   it("preserves a brand new reservation on the same channel id when a stale, superseded admission attempt's own PORT REJECTION resolves late (Codex review c94a1144f, finding 2)", async () => {
@@ -2085,7 +2092,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => received.push(event),
+      (event) => { received.push(event); },
       (error) => errors.push(error),
     );
     client.connect();
@@ -2105,7 +2112,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => received.push(event),
+      (event) => { received.push(event); },
       (error) => errors.push(error),
     );
     client.connect();
@@ -2128,7 +2135,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => received.push(event),
+      (event) => { received.push(event); },
       (error) => errors.push(error),
     );
     client.connect();
