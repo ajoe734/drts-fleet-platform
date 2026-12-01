@@ -419,6 +419,12 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         if (this.transport === transport) {
           this.transport = undefined;
           this.sessionReady = false;
+          // A closed connection's active response cannot survive into
+          // whatever connect() builds next -- the replacement transport has
+          // its own fresh server session with no response of its own yet
+          // (R10, review-ccca10ed/round6-987f79ad.md). `knownResponseIds`
+          // (the replay fence) is intentionally left intact.
+          this.activeResponseId = null;
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
@@ -454,6 +460,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     if (this.transport !== transport) return;
     this.transport = undefined;
     this.sessionReady = false;
+    // Same connection-local invalidation as the "close" path above (R10):
+    // an established-transport error must not let its response survive
+    // into the next connect()'s fresh session either.
+    this.activeResponseId = null;
     try {
       transport.close(1000, "transport_error");
     } catch {

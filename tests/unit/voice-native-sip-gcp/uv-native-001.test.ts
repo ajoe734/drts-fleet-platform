@@ -1107,6 +1107,114 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
     });
   });
 
+  describe("a fresh connect() must not inherit the old active response after an established failure (R10)", () => {
+    for (const failure of ["provider close", "established error"] as const) {
+      it(`${failure} followed by connect() rejects cancellation of the old response id and ignores its late events`, async () => {
+        const built = buildSession();
+        const first = await connectAndReady(built);
+        built.session.requestResponse();
+        first.serverEvent({
+          event_id: "evt_resp_created_old",
+          type: "response.created",
+          response: { id: "resp_old", status: "in_progress" },
+        });
+
+        // Fail the established transport without a terminal response.done
+        // -- the exact gap this review's minimal reproduction targets.
+        if (failure === "provider close") first.close();
+        else first.transportError("synthetic established failure");
+
+        // connect() (not reconnect()) builds a brand-new session with no
+        // response of its own yet.
+        const connectPromise = built.session.connect();
+        const second = built.transports[built.transports.length - 1]!;
+        expect(second).not.toBe(first);
+        second.open();
+        await connectPromise;
+        second.serverEvent({
+          event_id: "evt_session_created_fresh",
+          type: "session.created",
+          session: { type: "realtime", id: "sess_fresh" },
+        });
+
+        const sentBefore = second.sent.length;
+        expect(() => built.session.cancelResponse()).toThrow(NativeVoiceSessionError);
+        expect(() => built.session.cancelResponse("resp_old")).toThrow(NativeVoiceSessionError);
+        // Neither cancellation attempt may put a `response.cancel` frame
+        // for the stale id on the replacement socket.
+        expect(second.sent).toHaveLength(sentBefore);
+        expect(
+          second
+            .sentClientEvents()
+            .some((frame) => frame["type"] === "response.cancel"),
+        ).toBe(false);
+
+        const eventsBeforeStale = built.events.length;
+        second.serverEvent({
+          event_id: "evt_old_audio_on_fresh_socket",
+          type: "response.output_audio.delta",
+          response_id: "resp_old",
+          item_id: "item_old",
+          output_index: 0,
+          content_index: 0,
+          delta: Buffer.from("stale").toString("base64"),
+        });
+        second.serverEvent({
+          event_id: "evt_old_tool_on_fresh_socket",
+          type: "response.function_call_arguments.done",
+          response_id: "resp_old",
+          item_id: "item_old",
+          output_index: 0,
+          call_id: "call_old",
+          name: "resolve_location",
+          arguments: "{}",
+        });
+        const newEvents = built.events.slice(eventsBeforeStale);
+        expect(newEvents.some((e) => e.kind === "audio_output" || e.kind === "tool_proposal")).toBe(
+          false,
+        );
+        expect(newEvents.filter((e) => e.kind === "diagnostic" && e.code === "stale_response_ignored")).toHaveLength(
+          2,
+        );
+      });
+    }
+
+    it("explicit reconnect() still clears the old active response (control) and the fresh connection accepts its own new response", async () => {
+      const built = buildSession();
+      const first = await connectAndReady(built);
+      built.session.requestResponse();
+      first.serverEvent({
+        event_id: "evt_resp_created_old",
+        type: "response.created",
+        response: { id: "resp_old", status: "in_progress" },
+      });
+
+      const reconnectPromise = built.session.reconnect();
+      const second = built.transports[built.transports.length - 1]!;
+      second.open();
+      await reconnectPromise;
+      second.serverEvent({
+        event_id: "evt_session_created_fresh",
+        type: "session.created",
+        session: { type: "realtime", id: "sess_fresh" },
+      });
+
+      expect(() => built.session.cancelResponse()).toThrow(NativeVoiceSessionError);
+
+      built.session.requestResponse();
+      second.serverEvent({
+        event_id: "evt_resp_created_new",
+        type: "response.created",
+        response: { id: "resp_new", status: "in_progress" },
+      });
+      built.session.cancelResponse();
+      expect(second.sentClientEvents().at(-1)).toMatchObject({
+        type: "response.cancel",
+        response_id: "resp_new",
+      });
+    });
+  });
+
   describe("termination", () => {
     it("closes the transport, emits ended, and rejects further mutating calls", async () => {
       const built = buildSession();
