@@ -97,6 +97,12 @@ type VoiceCallAdmissionLedgerRow = {
  * epoch that call was actually pinned to, not whatever is configured now. */
 interface AdmittedSessionIdentity {
   sessionId: string;
+  /** `voice.session.call_id`, the row's own already-fixed FK to
+   * `crm.phase1_call_sessions` -- reusing an existing session must always
+   * carry this value forward verbatim (never a freshly `deriveCallId`'d
+   * one), or a second, unlinked CRM call row ends up fighting the real
+   * one over the same session. */
+  callId: string;
   resourceScopeId: string;
   lineBindingId: string;
   routeProfileVersion: number;
@@ -561,13 +567,14 @@ export class VoicePbxAdmissionService {
   ): Promise<AdmittedSessionIdentity | null> {
     const result = await tx.query<{
       voice_session_id: string;
+      call_id: string;
       resource_scope_id: string;
       line_binding_id: string;
       route_profile_version: number;
       lease_epoch: number;
     }>(
       `
-        SELECT voice_session_id, resource_scope_id, line_binding_id,
+        SELECT voice_session_id, call_id, resource_scope_id, line_binding_id,
                route_profile_version, lease_epoch
         FROM voice.session
         WHERE provider_account_id = $1 AND provider_call_id = $2
@@ -578,6 +585,7 @@ export class VoicePbxAdmissionService {
     return row
       ? {
           sessionId: row.voice_session_id,
+          callId: row.call_id,
           resourceScopeId: row.resource_scope_id,
           lineBindingId: row.line_binding_id,
           routeProfileVersion: row.route_profile_version,
@@ -634,6 +642,7 @@ export class VoicePbxAdmissionService {
       // it.
       return {
         sessionId: insertedRow.voice_session_id,
+        callId,
         resourceScopeId: resolved.resourceScope.scopeId,
         lineBindingId: resolved.lineBinding.lineBindingId,
         routeProfileVersion: routeProfile.version,
@@ -795,6 +804,16 @@ export class VoicePbxAdmissionService {
    * rows this same transaction already wrote, so a stale local session
    * can never outlive the ledger decision that actually governs this
    * call.
+   *
+   * Both `mode`s can reach here for a call whose `voice.session` row
+   * ALREADY exists even though the ledger has no link to it yet -- e.g. a
+   * ledger row written before this service's own session-persistence path
+   * existed, or an earlier request that lost a session-insert race. That
+   * existing row's own `call_id`/route profile/lease are read back and
+   * reused EXACTLY as they are (never re-derived) before anything else
+   * runs: deriving a fresh `call_id` and `ensureCrmCallRow`-ing it first
+   * would otherwise link a second, unrelated CRM call row to this session
+   * while `voice.session.call_id` itself never moves off its real value.
    */
   private async createSessionAndAttachLedger(
     tx: VoiceQueryExecutor,
@@ -802,17 +821,41 @@ export class VoicePbxAdmissionService {
     resolved: ResolvedVoiceLineScope,
     mode: "update" | "insert",
   ): Promise<AdmittedSessionIdentity> {
-    const callId = this.deriveCallId(admission);
-    const routeProfile = await this.ensureRouteProfile(tx);
-    await this.ensureCrmCallRow(tx, callId);
-    const session = await this.createOrReuseVoiceSession(
+    const existingSession = await this.findVoiceSessionByProviderCall(
       tx,
-      callId,
-      admission,
-      resolved,
-      routeProfile,
+      admission.providerAccountId,
+      admission.providerCallId,
     );
-    await this.linkCrmCallToSession(tx, callId, session.sessionId);
+    let session: AdmittedSessionIdentity;
+    if (existingSession) {
+      if (
+        existingSession.resourceScopeId !== resolved.resourceScope.scopeId ||
+        existingSession.lineBindingId !== resolved.lineBinding.lineBindingId
+      ) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_PBX_SESSION_SCOPE_MISMATCH",
+          "An existing voice session for this call no longer matches the currently resolved line/tenant scope.",
+        );
+      }
+      session = existingSession;
+      await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
+    } else {
+      const callId = this.deriveCallId(admission);
+      const routeProfile = await this.ensureRouteProfile(tx);
+      await this.ensureCrmCallRow(tx, callId);
+      session = await this.createOrReuseVoiceSession(
+        tx,
+        callId,
+        admission,
+        resolved,
+        routeProfile,
+      );
+      // `session.callId` -- never the locally derived `callId` -- in case
+      // `createOrReuseVoiceSession` itself lost a concurrent insert race
+      // and fell back to an already-existing row with its own call_id.
+      await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
+    }
 
     if (mode === "update") {
       await tx.query(

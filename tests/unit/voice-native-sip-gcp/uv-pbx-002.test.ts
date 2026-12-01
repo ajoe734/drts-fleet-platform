@@ -810,6 +810,70 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(db.sessions.size).toBe(0);
   });
 
+  it("recovers an older ledger row (admitted, no session link yet) by reusing its ALREADY-EXISTING voice.session row's own call_id/route profile/lease exactly as they are -- never derives or links a second CRM call to the same session (Codex review 778541e446c8, finding 1)", async () => {
+    const db = createFakeVoiceDb();
+    const existingSessionId = "11111111-1111-4111-8111-111111111111";
+    const legacyCallId = "legacy-crm-call-pre-ledger-link";
+    // A `voice.session` row already exists for this call (e.g. created by
+    // an earlier candidate before this service linked the ledger to it),
+    // pinned to a route profile version/lease epoch that must survive
+    // untouched -- never silently reset to whatever is configured now.
+    db.sessions.set("carrier-trunk:chan-legacy", {
+      voice_session_id: existingSessionId,
+      call_id: legacyCallId,
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-legacy",
+      resource_scope_id: "22222222-2222-4222-8222-222222222222",
+      line_binding_id: "lb-1",
+      route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+      route_profile_version: 7,
+      lease_epoch: 3,
+    });
+    db.crmCalls.set(legacyCallId, { callId: legacyCallId, voiceSessionId: null });
+    db.ledger.set("carrier-trunk:chan-legacy", {
+      admission_id: "admission-legacy",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-legacy",
+      line_binding_id: "lb-1",
+      brand_id: "brand-1",
+      outcome: "admitted",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-legacy",
+    });
+
+    expect(result.sessionId).toBe(existingSessionId);
+    // Never derived a fresh call_id and inserted a second, competing CRM
+    // call row for this session -- only the original row is touched.
+    expect(db.crmCalls.size).toBe(1);
+    expect((db.crmCalls.get(legacyCallId) as any)?.voiceSessionId).toBe(
+      existingSessionId,
+    );
+    expect(db.ledger.get("carrier-trunk:chan-legacy")?.voice_session_id).toBe(
+      existingSessionId,
+    );
+
+    // The already-pinned route profile version/lease epoch must survive
+    // unchanged in the capability this call leaves admission holding.
+    const capabilityClaims = capabilityIssuer.verify(result.lineCapability.token);
+    expect(capabilityClaims.routeProfileVersion).toBe(7);
+    expect(capabilityClaims.leaseEpoch).toBe(3);
+  });
+
   it("rejects a system workload that lacks the voice:capability:issue scope, without ever calling line-scope resolution", async () => {
     const repository = fakeRepository({
       bindings: [LINE_BINDING],
@@ -963,12 +1027,37 @@ const CONTROLLER_OPTIONS = {
   negotiatedFormat: "ulaw",
 };
 
+/** A normal-shaped `voice-tool-gateway` line capability envelope -- these
+ * ARI/bridge lifecycle tests care about Stasis/ExternalMedia behavior, not
+ * capability issuance itself, so a fixed fixture stands in for whatever
+ * `VoicePbxAdmissionService.admitCall` actually minted. Its absence is
+ * covered separately below ("never answers/bridges a carrier leg whose
+ * admission response is missing its required line capability"). */
+const FIXTURE_LINE_CAPABILITY = {
+  token: "fixture-line-capability-token",
+  tokenType: "Bearer" as const,
+  expiresIn: 120,
+  claims: {
+    iss: "fixture-issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: 2100000000,
+    iat: 1700000000,
+    servicePrincipalId: "fixture-admitter",
+    voiceSessionId: "session-1",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
+    routeProfileVersion: 1,
+    leaseEpoch: 0,
+    scopes: ["session_execute"] as const,
+  },
+};
+
 describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycle)", () => {
   it("routes a normal inbound carrier entry point through to admission, answer, bridge, and ExternalMedia creation", async () => {
     const ari = new FakeAriClient();
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const admitted = vi.fn();
@@ -998,6 +1087,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const attached = vi.fn();
@@ -1023,6 +1113,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const dtmf = vi.fn();
@@ -1060,6 +1151,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const ended = vi.fn();
@@ -1151,11 +1243,40 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     );
   });
 
+  it("fails closed when a successful admission response is missing its line capability: never answers the carrier leg, creates a bridge, or allocates ExternalMedia (Codex review 778541e446c8, finding 2)", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      // Deliberately no `lineCapability` -- e.g. an API build mid-rollout
+      // that still returns a structurally successful admission response.
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    const admitted = vi.fn();
+    controller.on("call.rejected", rejected);
+    controller.on("call.admitted", admitted);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+
+    expect(ari.hungUp).toEqual(["chan-1"]);
+    expect(ari.calls.some((c) => c.startsWith("answer:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createBridge"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia"))).toBe(
+      false,
+    );
+    expect(admitted).not.toHaveBeenCalled();
+    expect(rejected).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: "chan-1", reason: "admission_denied" }),
+    );
+  });
+
   it("fails closed on a duplicate/replayed StasisStart for the same channel id: admission is called exactly once", async () => {
     const ari = new FakeAriClient();
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const replayed = vi.fn();
@@ -1174,6 +1295,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const rejected = vi.fn();
@@ -1204,6 +1326,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const rejected = vi.fn();
@@ -1231,6 +1354,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const replayed = vi.fn();
@@ -1255,6 +1379,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const attached = vi.fn();
@@ -1293,6 +1418,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const rejected = vi.fn();
@@ -1327,6 +1453,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const attached = vi.fn();
@@ -1354,6 +1481,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const rejected = vi.fn();
@@ -1402,6 +1530,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     const attached = vi.fn();
@@ -1465,7 +1594,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       application: "drts-voice",
       channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
     });
-    gate.resolve({ sessionId: "session-1", callAuthorityToken: "token-1" });
+    gate.resolve({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    });
     await started;
 
     expect(
@@ -1488,6 +1621,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       const admission = fakeAdmissionPort(() => ({
         sessionId: "session-1",
         callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
       }));
       const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
       await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
@@ -1549,6 +1683,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       const admission = fakeAdmissionPort(() => ({
         sessionId: "session-1",
         callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
       }));
       const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
       const result = controller.handleExternalMediaTextFrame(
@@ -1826,6 +1961,7 @@ describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transpo
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
     await controller.handleEvent(
@@ -1924,6 +2060,7 @@ describe("UV-PBX-002: PbxGateway (admission, media correlation, audio relay and 
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
     const ariSockets: FakePbxWebSocket[] = [];
     const mediaSockets: FakePbxWebSocket[] = [];

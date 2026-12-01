@@ -243,6 +243,23 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
+    if (!admission.lineCapability) {
+      // A `PbxAdmissionPort` that resolves (rather than throws) but still
+      // did not come back with the real voice-tool-gateway line
+      // capability -- never answered, bridged, or given media just
+      // because the admission call itself did not throw. The real port
+      // (`pbx-admission-client.ts`) already throws on this; this is
+      // defense in depth for any other `PbxAdmissionPort` implementation.
+      this.calls.delete(channelId);
+      this.emit("call.rejected", {
+        channelId,
+        reason: "admission_denied",
+        error: "admission response is missing a line capability",
+      });
+      await this.safeHangup(channelId);
+      return;
+    }
+
     // The admission call above was the first `await` since this call was
     // reserved -- while it was in flight, a hangup/StasisEnd for this exact
     // channel id could have already ended it (see `endCall`/`teardownCall`,
