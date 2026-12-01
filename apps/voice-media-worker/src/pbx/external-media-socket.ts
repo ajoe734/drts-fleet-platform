@@ -1,0 +1,146 @@
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketLike,
+} from "./pbx-websocket-transport";
+import { buildHangupCommand } from "./external-media-protocol";
+import type {
+  ExternalMediaTextFrameResult,
+  StasisCallController,
+} from "./stasis-call-controller";
+
+export interface ExternalMediaSocketCallbacks {
+  /** Fired once this leg's `MEDIA_START` greeting is parsed, validated
+   * against the carrier media contract, and confirmed paired by
+   * `StasisCallController` -- only after this fires is the session ready
+   * to receive outbound audio via `sendAudio`. */
+  onReady?: (sessionId: string) => void;
+  /** Inbound (carrier -> worker) audio frame. Never fired before
+   * `onReady`. */
+  onInboundAudio?: (sessionId: string, chunk: Uint8Array) => void;
+  onClosed?: (reason: string) => void;
+}
+
+/** Bounded backpressure queue for outbound audio while Asterisk's own
+ * `MEDIA_XOFF` is asserted. Favors recent audio over stale, already-late
+ * audio: once full, the OLDEST queued frame is dropped to make room for
+ * the newest, rather than growing without bound under sustained XOFF. */
+const MAX_QUEUED_AUDIO_FRAMES = 200;
+
+/**
+ * Owns one call's outbound chan_websocket connection to Asterisk
+ * (`connection_type: "server"`, per `StasisCallController`'s own doc --
+ * this worker is the one dialing out once it learns the connection id ARI
+ * handed back). Speaks the pinned Asterisk 22.6.0 plain-text/binary
+ * protocol (`./external-media-protocol.ts`) and respects the
+ * `MEDIA_XOFF`/`MEDIA_XON` backpressure contract for every frame this
+ * worker itself sends -- `StasisCallController.handleExternalMediaTextFrame`
+ * remains the single source of truth for whether a text frame is
+ * recognized/authorized; this class only reacts to its verdicts and owns
+ * the actual socket and audio queue.
+ */
+export class ExternalMediaSocket {
+  private ready = false;
+  private sessionId: string | undefined;
+  private paused = false;
+  private readonly queue: Uint8Array[] = [];
+  private closed = false;
+
+  constructor(
+    private readonly connectionId: string,
+    private readonly socket: PbxWebSocketLike,
+    private readonly controller: StasisCallController,
+    private readonly callbacks: ExternalMediaSocketCallbacks = {},
+  ) {
+    this.socket.addEventListener("message", (event) =>
+      this.handleMessage(event),
+    );
+    this.socket.addEventListener("close", () => {
+      this.closed = true;
+      this.callbacks.onClosed?.("socket_closed");
+    });
+    this.socket.addEventListener("error", () => {
+      this.callbacks.onClosed?.("socket_error");
+    });
+  }
+
+  private handleMessage(event: PbxWebSocketEvent): void {
+    const data = event.data;
+    if (data === undefined) return;
+    if (typeof data === "string") {
+      this.handleTextFrame(data);
+      return;
+    }
+    if (!this.ready || !this.sessionId) {
+      // Binary audio arriving before this leg's own MEDIA_START is
+      // confirmed is never forwarded -- there is no verified session to
+      // attribute it to yet.
+      return;
+    }
+    const chunk =
+      data instanceof Buffer ? new Uint8Array(data) : new Uint8Array(data);
+    this.callbacks.onInboundAudio?.(this.sessionId, chunk);
+  }
+
+  private handleTextFrame(text: string): void {
+    const result: ExternalMediaTextFrameResult =
+      this.controller.handleExternalMediaTextFrame(this.connectionId, text);
+    switch (result.kind) {
+      case "media_start":
+        this.ready = true;
+        this.sessionId = result.sessionId;
+        this.callbacks.onReady?.(result.sessionId);
+        this.flushQueue();
+        return;
+      case "xoff":
+        this.paused = true;
+        return;
+      case "xon":
+        this.paused = false;
+        this.flushQueue();
+        return;
+      case "rejected":
+        // Fail closed: an unrecognized/invalid/replayed text frame on
+        // this connection closes it rather than guessing its meaning.
+        this.close();
+        return;
+    }
+  }
+
+  /** Queues (rather than drops) outbound audio before this leg's own
+   * `MEDIA_START` handshake has confirmed it is ready, and while
+   * `MEDIA_XOFF` is asserted -- flushing in order once ready (and once
+   * `MEDIA_XON` arrives, if paused). Sending audio to Asterisk before it
+   * has told us this connection is attached to a real channel is
+   * meaningless at best; queuing (never dropping outright) is what
+   * tolerates a caller that starts producing audio before this leg's own
+   * handshake has necessarily completed. */
+  sendAudio(chunk: Uint8Array): void {
+    if (this.closed) return;
+    if (!this.ready || this.paused) {
+      this.queue.push(chunk);
+      while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
+        this.queue.shift();
+      }
+      return;
+    }
+    this.socket.send(chunk);
+  }
+
+  private flushQueue(): void {
+    while (this.queue.length > 0 && this.ready && !this.paused) {
+      const chunk = this.queue.shift();
+      if (chunk) this.socket.send(chunk);
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.socket.send(buildHangupCommand());
+    } catch {
+      // Best-effort -- the underlying close() below is authoritative.
+    }
+    this.socket.close(1000, "pbx_media_closed");
+  }
+}

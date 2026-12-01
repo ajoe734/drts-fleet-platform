@@ -10,6 +10,8 @@ import type {
   RecordingContinuationJournal,
 } from "./recording/recording-continuation";
 import type { VoiceCallAuthorityVerifier } from "./server/call-authority";
+import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
+import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
@@ -134,11 +136,37 @@ async function main(
     recordingContinuation,
   );
 
+  // UV-PBX-002: the real production `VoiceCallAuthorityVerifier` --
+  // delegates to apps/api's `VoicePbxAdmissionService` over the network
+  // (see ./pbx/pbx-call-authority-verifier.ts), authenticated with this
+  // worker's own workload identity token (`createVoiceApiClient`), since
+  // this worker holds no signing-key material of its own. `undefined`
+  // whenever `VOICE_API_BASE_URL` is not configured, same
+  // fail-closed-unless-configured convention every other provider
+  // composition in this file already follows.
+  const callAuthorityVerifier =
+    options.callAuthorityVerifier ?? createPbxCallAuthorityVerifierFromEnv();
+
+  // UV-PBX-002: the real ARI/Stasis/ExternalMedia entry point -- connects
+  // Asterisk's ARI event stream to `StasisCallController`, issues the
+  // matching ARI REST actions, and dials out each call's own
+  // ExternalMedia WebSocket once its correlation is confirmed.
+  // `undefined` whenever the ARI host/credentials or the admission API
+  // client are not configured (every environment this worker runs in
+  // today) -- this worker simply never receives any PBX traffic until
+  // the pilot GCE/Asterisk host is actually provisioned and pointed at
+  // it (UV-LIVE-002), same posture as every other unconfigured provider
+  // seam here.
+  const pbxGateway = createPbxGatewayFromEnv();
+  pbxGateway?.on("ari_stream.error", (error: Error) => {
+    console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
+  });
+
   const server = new MediaWorkerServer({
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
-    callAuthorityVerifier: options.callAuthorityVerifier,
+    callAuthorityVerifier,
     voiceRuntimeProductionCapable: composition.productionCapable,
     voiceRuntimeNotCapableReason: composition.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
@@ -171,9 +199,13 @@ async function main(
         "(see ./dialogue/dialogue-provider-composition.ts).",
     );
   }
-  if (!options.callAuthorityVerifier)
+  if (!callAuthorityVerifier)
     console.warn(
       "[voice-media-worker] No call-authority verifier is configured; admission and finalization remain unavailable until the external call/line authority is supplied.",
+    );
+  if (!pbxGateway)
+    console.warn(
+      "[voice-media-worker] No PBX/ARI gateway is configured; this worker will never receive ARI events or ExternalMedia connections until VOICE_PBX_ARI_HTTP_BASE_URL/VOICE_PBX_ARI_WS_BASE_URL/VOICE_PBX_ARI_USERNAME/VOICE_PBX_ARI_PASSWORD/VOICE_PBX_STASIS_APP_NAME/VOICE_PBX_CARRIER_ENDPOINT_NAME/VOICE_PBX_NEGOTIATED_FORMAT and VOICE_API_BASE_URL are all configured.",
     );
   console.warn(
     "[voice-media-worker] Bound dialogue turns use the first-party API for durable snapshots, ordered control events, location, qualification and immutable readback. " +
@@ -188,6 +220,7 @@ async function main(
       `[voice-media-worker] Received ${signal}, starting graceful drain...`,
     );
     try {
+      pbxGateway?.stop();
       const result = await server.drain();
       console.log(
         `[voice-media-worker] Drain complete. Drained ${result.drainedSessions} sessions (timedOut: ${result.timedOut}). Exiting.`,
@@ -203,6 +236,7 @@ async function main(
   process.on("SIGINT", () => void handleShutdown("SIGINT"));
 
   const port = await server.start();
+  pbxGateway?.start();
   console.log(
     `[voice-media-worker] Started on port ${port} (version: 0.1.0, env: ${process.env.NODE_ENV ?? "development"})`,
   );

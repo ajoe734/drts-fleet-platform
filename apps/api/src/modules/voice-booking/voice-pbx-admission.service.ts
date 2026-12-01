@@ -1,0 +1,1140 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import { Injectable, Logger } from "@nestjs/common";
+import * as jwt from "jsonwebtoken";
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
+import { ApiRequestError } from "../../common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../common/auth";
+import {
+  VOICE_CAPABILITY_ISSUE_SCOPE,
+  VoiceCapabilityService,
+} from "../../common/auth/voice-capability.service";
+import {
+  JwtKeyAlgorithmMismatchError,
+  JwtKeyRetiredError,
+  JwtUnknownKeyError,
+  SigningKeyRing,
+} from "../../common/auth/signing-key-ring";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
+import {
+  VoiceLineScopeService,
+  type ResolvedVoiceLineScope,
+  type TrustedCallAdmission,
+} from "./voice-line-scope.service";
+
+export interface PbxTrustedCallAdmission extends TrustedCallAdmission {
+  /** The stable identity of the call ATTEMPT itself (Asterisk's own
+   * channel id for the inbound carrier leg) -- distinct from
+   * `providerAccountId`/`dnis`, which only identify the trunk/line a call
+   * reached, not which specific call this is. Required so a retried
+   * admission request for the exact same call (an ARI controller restart,
+   * a timed-out HTTP call retried) resolves to the SAME durable admission
+   * record/session id instead of minting an unrelated new one. */
+  providerCallId: string;
+}
+
+/**
+ * UV-PBX-002 / SD §4.1 step 2 + §4.3: the real call-authority issuer the
+ * ARI controller (apps/voice-media-worker/src/pbx/stasis-call-controller.ts)
+ * uses to turn a trusted PJSIP trunk/account + DID admission fact into a
+ * token `MediaWorkerServer.POST /sessions`'s `VoiceCallAuthorityVerifier`
+ * boundary (apps/voice-media-worker/src/server/call-authority.ts) accepts.
+ *
+ * The token audience/claims shape is deliberately distinct from both
+ * `JwtIdentityPayload` (control-plane auth) and `VoiceCapabilityTokenClaims`
+ * (`voice-tool-gateway`, SD §4.2 stage 2) -- this is a THIRD, narrower
+ * trust boundary (admission/finalize authority for exactly one media-worker
+ * session), reusing only the signing infrastructure (`SigningKeyRing`), not
+ * those schemas.
+ */
+export const VOICE_PBX_CALL_AUTHORITY_AUDIENCE =
+  "voice-pbx-call-authority" as const;
+const DEFAULT_ISSUER = "drts_voice_pbx_admission_issuer";
+/** Generous enough to outlive a long call; `MediaWorkerServer` itself fences
+ * replay/reuse of the token via its own per-session grant/epoch machinery
+ * (`VoiceMediaSessionAuthority`) -- this TTL only bounds how long an
+ * UNCONSUMED token stays presentable at all. */
+const DEFAULT_TOKEN_TTL_SECONDS = 600;
+
+/**
+ * The server-side-configured "approved published route profile" admitCall
+ * pins every new session to (SD §9.1/§15.2 item 5: route profile version is
+ * immutable once pinned to a session). Deliberately never derived from
+ * `VoiceLineBindingRecord.operatingProfileId` -- that is an opaque
+ * carrier/ops label on the trunk/DID binding, not a `voice.route_profile`
+ * primary key. Overridable via env for an operator to point at a different
+ * approved version without a code change -- `ensureRouteProfile` below only
+ * ever READS this exact (id, version) pair; it never publishes one itself
+ * (SD §9.1: a route profile is an already-published, immutable version --
+ * publishing a new one is a separate, deliberate operator action, out of
+ * this admission path's authority). A deployment that has never durably
+ * published this (id, version) into `voice.route_profile` fails every new
+ * admission closed rather than silently minting an empty placeholder.
+ */
+const DEFAULT_ROUTE_PROFILE_ID = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_ROUTE_PROFILE_VERSION = 1;
+
+type VoiceCallAdmissionLedgerRow = {
+  admission_id: string;
+  provider_account_id: string;
+  provider_call_id: string;
+  line_binding_id: string | null;
+  brand_id: string | null;
+  outcome: "admitted" | "overflow" | "failed";
+  voice_session_id: string | null;
+};
+
+/** The full identity/scope facts of an admitted `voice.session` row that
+ * both this service's own admit/finalize JWT (`epoch`) and the real
+ * `voice-tool-gateway` line capability (`routeProfileVersion`/`leaseEpoch`,
+ * minted via the existing `VoiceCapabilityService.issue`) must be bound
+ * to -- never guessed from the admission request or this process's current
+ * config, since a resend of an already-admitted call must keep the version/
+ * epoch that call was actually pinned to, not whatever is configured now. */
+interface AdmittedSessionIdentity {
+  sessionId: string;
+  /** `voice.session.call_id`, the row's own already-fixed FK to
+   * `crm.phase1_call_sessions` -- reusing an existing session must always
+   * carry this value forward verbatim (never a freshly `deriveCallId`'d
+   * one), or a second, unlinked CRM call row ends up fighting the real
+   * one over the same session. */
+  callId: string;
+  resourceScopeId: string;
+  lineBindingId: string;
+  routeProfileVersion: number;
+  leaseEpoch: number;
+}
+
+export type VoicePbxCallAuthorityOperation = "admit" | "finalize";
+
+export interface VoicePbxRecordingScope {
+  brandId: string;
+  callId: string;
+  recordingId: string;
+  legId: string;
+}
+
+export interface VoicePbxCallAuthorityTokenClaims {
+  iss: string;
+  aud: typeof VOICE_PBX_CALL_AUTHORITY_AUDIENCE;
+  exp: number;
+  iat: number;
+  principalId: string;
+  sessionId: string;
+  epoch: number;
+  operation: VoicePbxCallAuthorityOperation;
+  scope?: VoicePbxRecordingScope | undefined;
+}
+
+/** Structurally the same shape `apps/voice-media-worker/src/server/
+ * call-authority.ts`'s `VoiceCallAuthorityClaims` expects -- kept as a
+ * separate local type (rather than importing across the app boundary) since
+ * this service has no dependency on the voice-media-worker package. */
+export interface VoicePbxCallAuthorityClaims {
+  principalId: string;
+  sessionId: string;
+  epoch: number;
+  scope?: VoicePbxRecordingScope | undefined;
+}
+
+export interface VoicePbxCallAdmissionResult {
+  sessionId: string;
+  callAuthorityToken: string;
+  epoch: number;
+  expiresIn: number;
+  lineBindingId: string;
+  brandId: string;
+  /** The same `voice-tool-gateway` capability every other authenticated
+   * workload call site mints via `VoiceCapabilityService.issue`/
+   * `VoiceCapabilityGuard` -- bound to this call's real, canonical
+   * `voice.session` row (`sessionId`), its current `resourceScopeId`,
+   * `routeProfileVersion`, and `leaseEpoch`. A normal PBX call must reach
+   * admission with a capability the existing issuer/guard pair actually
+   * verifies, not just the narrower admit/finalize `callAuthorityToken`
+   * this service mints for its own media-worker-session boundary. */
+  lineCapability: VoiceCapabilityTokenEnvelope;
+}
+
+function rejected(
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): ApiRequestError {
+  return new ApiRequestError(401, code, message, details);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+const RECORDING_SCOPE_KEYS: ReadonlySet<string> = new Set([
+  "brandId",
+  "callId",
+  "recordingId",
+  "legId",
+]);
+
+/** `undefined` means "no scope was present at all" (a valid, not-recording
+ * -eligible token); `null` means "a scope-shaped value was present but is
+ * malformed/forged" -- the two must never be conflated, or a forged partial
+ * scope could silently become "no scope required." */
+function parseRecordingScope(
+  input: unknown,
+): VoicePbxRecordingScope | undefined | null {
+  if (input === undefined) return undefined;
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return null;
+  }
+  const record = input as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length !== RECORDING_SCOPE_KEYS.size ||
+    !keys.every((key) => RECORDING_SCOPE_KEYS.has(key))
+  ) {
+    return null;
+  }
+  if (
+    !isNonEmptyString(record.brandId) ||
+    !isNonEmptyString(record.callId) ||
+    !isNonEmptyString(record.recordingId) ||
+    !isNonEmptyString(record.legId)
+  ) {
+    return null;
+  }
+  return {
+    brandId: record.brandId,
+    callId: record.callId,
+    recordingId: record.recordingId,
+    legId: record.legId,
+  };
+}
+
+const CLAIM_KEYS: ReadonlySet<string> = new Set([
+  "iss",
+  "aud",
+  "exp",
+  "iat",
+  "principalId",
+  "sessionId",
+  "epoch",
+  "operation",
+  "scope",
+]);
+
+/**
+ * Manually validates a decoded JWT payload against the exact claims shape
+ * this issuer mints -- deliberately not a schema library (this app has no
+ * `zod` dependency of its own; the existing `VoiceCapabilityService`
+ * pattern this mirrors only ever consumes pre-built schemas already
+ * exported by `@drts/contracts`, which this narrower, local token type has
+ * no reason to extend). Rejects any payload carrying a field this issuer
+ * never mints (the manual equivalent of a strict schema's "no unknown
+ * keys") so an injected/forged extra claim fails closed instead of being
+ * silently carried through.
+ */
+function parseCallAuthorityTokenClaims(
+  payload: unknown,
+): VoicePbxCallAuthorityTokenClaims | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (!keys.every((key) => CLAIM_KEYS.has(key))) return null;
+  if (!isNonEmptyString(record.iss)) return null;
+  if (record.aud !== VOICE_PBX_CALL_AUTHORITY_AUDIENCE) return null;
+  if (typeof record.exp !== "number") return null;
+  if (typeof record.iat !== "number") return null;
+  if (!isNonEmptyString(record.principalId)) return null;
+  if (!isNonEmptyString(record.sessionId)) return null;
+  if (
+    typeof record.epoch !== "number" ||
+    !Number.isInteger(record.epoch) ||
+    record.epoch <= 0
+  ) {
+    return null;
+  }
+  if (record.operation !== "admit" && record.operation !== "finalize") {
+    return null;
+  }
+  const scope = parseRecordingScope(record.scope);
+  if (scope === null) return null;
+
+  return {
+    iss: record.iss,
+    aud: VOICE_PBX_CALL_AUTHORITY_AUDIENCE,
+    exp: record.exp,
+    iat: record.iat,
+    principalId: record.principalId,
+    sessionId: record.sessionId,
+    epoch: record.epoch,
+    operation: record.operation,
+    ...(scope !== undefined ? { scope } : {}),
+  };
+}
+
+/**
+ * Issues and verifies the call-authority token that binds an ARI-admitted
+ * PBX call to exactly one `MediaWorkerServer` session. `admitCall` is the
+ * ONLY path that mints one, and it does so strictly from
+ * `VoiceLineScopeService.resolveLineScope` (SD §4.3's fail-closed trunk/DID
+ * -> brand/scope resolution) -- never from a caller-declared ANI, header,
+ * or model field. `verifyCallAuthorityToken` is the production
+ * implementation of the previously-unimplemented `VoiceCallAuthorityVerifier`
+ * boundary (apps/voice-media-worker has no DB/signing-key access of its
+ * own, so it resolves a presented token through this service over the
+ * network rather than verifying offline -- see
+ * apps/voice-media-worker/src/pbx/pbx-call-authority-verifier.ts).
+ */
+@Injectable()
+export class VoicePbxAdmissionService {
+  private readonly logger = new Logger(VoicePbxAdmissionService.name);
+
+  constructor(
+    private readonly lineScope: VoiceLineScopeService,
+    private readonly repository: VoiceBookingRepository,
+    private readonly capabilityIssuer: VoiceCapabilityService,
+  ) {}
+
+  private getIssuer(): string {
+    return process.env.VOICE_PBX_ADMISSION_ISSUER?.trim() || DEFAULT_ISSUER;
+  }
+
+  /**
+   * `identity` must already be an authenticated `actorType=system` workload
+   * principal holding `voice:capability:issue` (the same scope every
+   * other worker-to-API bootstrap route here already requires) -- the ARI
+   * controller's own workload identity, verified by the standard stage-1
+   * guard before this is ever called. This method never accepts a
+   * client-declared actor, and an authenticated-but-unscoped workload is
+   * rejected just as closed as an unauthenticated one: holding a valid
+   * identity token is not by itself evidence of entitlement to mint call
+   * authority. `admission` must likewise already be resolved by the
+   * caller from Asterisk's own verified channel identity (the matched
+   * PJSIP endpoint name, the Stasis `EXTEN` dialplan argument, and the
+   * channel's own id as `providerCallId`), never from a caller-presented
+   * SIP header or request field: there is nothing in
+   * `PbxTrustedCallAdmission` for a spoofed/hidden ANI, cross-tenant
+   * header, or unknown peer to influence, and
+   * `VoiceLineScopeService.resolveLineScope` fails closed (never guesses)
+   * on zero or more than one match.
+   *
+   * Durably idempotent on `(providerAccountId, providerCallId)`: a retried
+   * admission request for the exact same call, from ANY service instance,
+   * always resolves to the SAME `voice.session` row and therefore the SAME
+   * session id this method returns, never a fresh/unrelated one. The
+   * minted `sessionId` is the real `voice.session_id` -- the canonical
+   * session `VoiceSessionService`/`VoiceCapabilityService` and every other
+   * reader of `voice.session` already resolve against -- never the
+   * `voice.call_admission` ledger row's own `admissionId` (that id has no
+   * meaning outside this ledger and is rejected by `VoiceSessionService`
+   * as `VOICE_SESSION_NOT_OWNER` the moment anything tries to read a real
+   * session by it). All of the admission ledger read/validate, CRM call
+   * row, `voice.session` row, durable route-profile row, and CRM-to-session
+   * link writes happen in one transaction (`admitWithinTransaction`), so a
+   * crash partway through never leaves the ledger pointing at a session
+   * that was never actually committed, or vice versa.
+   *
+   * Fails closed, never minting a token, when an existing ledger row for
+   * this exact call says anything other than `admitted` (e.g. a prior
+   * `overflow`/`failed` outcome recorded by the kill-switch/queue-admission
+   * path) or was recorded under a different line/tenant scope than the one
+   * `VoiceLineScopeService.resolveLineScope` resolves right now -- a stale
+   * or mismatched ledger record must never be reinterpreted as authority
+   * to admit.
+   */
+  async admitCall(
+    identity: BootstrapRequestIdentity | null | undefined,
+    admission: PbxTrustedCallAdmission,
+  ): Promise<VoicePbxCallAdmissionResult> {
+    if (!identity || identity.actorType !== "system") {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_INVALID_ACTOR",
+        "PBX call admission may only be requested by an authenticated workload service principal (actorType=system).",
+      );
+    }
+    if (!identity.scopes?.includes(VOICE_CAPABILITY_ISSUE_SCOPE)) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_INVALID_ACTOR",
+        `Workload principal is missing the '${VOICE_CAPABILITY_ISSUE_SCOPE}' scope required to request PBX call admission.`,
+      );
+    }
+    const principalId = identity.principalId ?? identity.actorId;
+    if (!principalId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_INVALID_ACTOR",
+        "Workload principal has no resolvable principalId/actorId to bind this call's authority to.",
+      );
+    }
+
+    const resolved = await this.lineScope.resolveLineScope(admission);
+
+    const session = await this.repository.withTransaction((tx) =>
+      this.admitWithinTransaction(tx, admission, resolved),
+    );
+
+    // Every call id resolves to exactly one `voice.session` row (the
+    // unique index on `(provider_account_id, provider_call_id)` enforces
+    // that); a fixed epoch of 1 is always correct here -- there is no
+    // earlier call for this exact session id whose authority a later
+    // admission could ever need to supersede (unlike
+    // `VoiceMediaSessionAuthority`'s general session-id-reuse fencing,
+    // which this still composes with on the media-worker side).
+    const epoch = 1;
+    const ttlSeconds = Number(
+      process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS ??
+        DEFAULT_TOKEN_TTL_SECONDS,
+    );
+
+    const token = this.signToken({
+      principalId,
+      sessionId: session.sessionId,
+      epoch,
+      operation: "admit",
+      ttlSeconds,
+    });
+
+    // SD §4.2 stage 2, reused unmodified: a normal PBX call must leave
+    // admission holding the same `voice-tool-gateway` capability every
+    // other authenticated workload call site mints via
+    // `VoiceCapabilityService.issue`, bound to this call's real canonical
+    // session/scope/route-version/lease -- never a bespoke PBX-only
+    // substitute `VoiceCapabilityGuard` would not accept.
+    const lineCapability = this.capabilityIssuer.issue(identity, {
+      voiceSessionId: session.sessionId,
+      resourceScopeId: session.resourceScopeId,
+      routeProfileVersion: session.routeProfileVersion,
+      leaseEpoch: session.leaseEpoch,
+      scopes: ["session_execute"] as const,
+    });
+
+    this.logger.log(
+      `PBX call admitted: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} dnis=${admission.dnis} -> sessionId=${session.sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
+    );
+
+    return {
+      sessionId: session.sessionId,
+      callAuthorityToken: token,
+      epoch,
+      expiresIn: ttlSeconds,
+      lineBindingId: resolved.lineBinding.lineBindingId,
+      brandId: resolved.resourceScope.brandId,
+      lineCapability,
+    };
+  }
+
+  private getRouteProfileId(): string {
+    return (
+      process.env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() ||
+      DEFAULT_ROUTE_PROFILE_ID
+    );
+  }
+
+  private getRouteProfileVersion(): number {
+    const parsed = Number(process.env.VOICE_PBX_ROUTE_PROFILE_VERSION);
+    return Number.isInteger(parsed) && parsed > 0
+      ? parsed
+      : DEFAULT_ROUTE_PROFILE_VERSION;
+  }
+
+  /** `crm.phase1_call_sessions.call_id` is a single global namespace (its
+   * own PK), unlike `voice.call_admission`/`voice.session`'s pairwise
+   * unique index on `(providerAccountId, providerCallId)` -- a plain
+   * concatenation truncated to fit the column would let two legally
+   * distinct provider tuples collapse onto the same CRM call row the
+   * instant `providerCallId` alone is long enough to push the account
+   * prefix past the truncation point. Hashing the WHOLE tuple instead
+   * keeps every legally distinct `(providerAccountId, providerCallId)`
+   * pair on its own CRM row regardless of either field's length, while
+   * staying deterministic (a retried admission for the exact same call
+   * must derive the exact same `call_id` every time). */
+  private deriveCallId(admission: PbxTrustedCallAdmission): string {
+    return createHash("sha256")
+      .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
+      .digest("hex");
+  }
+
+  /**
+   * Reads back the exact (profileId, version) pair `getRouteProfileId`/
+   * `getRouteProfileVersion` name -- NEVER publishes one. `voice.route_profile`
+   * is an append-only table of already-published, immutable versions (SD
+   * §9.1); deciding what counts as "approved" and publishing it durably is
+   * a separate, deliberate operator action (outside this admission path's
+   * authority), not something a call admission request gets to conjure up
+   * on demand with an empty model/default-language placeholder the moment
+   * the configured version happens not to exist yet. A deployment whose
+   * configured (profileId, version) was never actually published fails
+   * every NEW admission closed here; an already-admitted call's own
+   * previously-pinned version is never re-validated against this (SD
+   * §15.2 item 5: immutable once pinned to a session).
+   */
+  private async ensureRouteProfile(
+    tx: VoiceQueryExecutor,
+  ): Promise<{ profileId: string; version: number }> {
+    const profileId = this.getRouteProfileId();
+    const version = this.getRouteProfileVersion();
+    const result = await tx.query<{ profile_id: string; version: number }>(
+      `
+        SELECT profile_id, version FROM voice.route_profile
+        WHERE profile_id = $1 AND version = $2
+      `,
+      [profileId, version],
+    );
+    if (!result.rows[0]) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED",
+        `Configured route profile (profileId=${profileId}, version=${version}) is not a durably published voice.route_profile version; refusing to admit a new call.`,
+      );
+    }
+    return { profileId, version };
+  }
+
+  /**
+   * `voice.session.call_id` has a hard FK to `crm.phase1_call_sessions
+   * (call_id)`, so that row must exist before the `voice.session` insert
+   * below -- deliberately WITHOUT `record.voiceSessionId` populated yet
+   * (that FK-closing link is written by `linkCrmCallToSession` only after
+   * the `voice.session` row this call_id will point to actually exists;
+   * see `V0088__voice_runtime_identity_linkage.sql`'s
+   * `fk_phase1_call_sessions_voice_session`). `callerPhone` is the
+   * established "genuinely not yet known" sentinel (same literal
+   * `CallcenterService.linkOrderToCallSession` defaults to) -- there is no
+   * caller-asserted ANI anywhere in `PbxTrustedCallAdmission` for this to
+   * read instead. `ON CONFLICT DO NOTHING` makes a retried admission for
+   * the same call a safe no-op; this never overwrites an already-linked
+   * row (e.g. one a human-agent takeover has since enriched).
+   */
+  /** Returns `true` only when THIS call actually inserted the row (via
+   * `RETURNING call_id`) -- `false` when `ON CONFLICT DO NOTHING` found one
+   * already there. Callers that might later need to undo this exact
+   * insert (a losing `voice.session` race, see `createSessionAndAttachLedger`)
+   * must check this before ever deleting anything at `callId`: a `false`
+   * means some OTHER, unrelated write already owns that row (it predates
+   * this transaction, for whatever reason), and deleting it would destroy
+   * real CRM data this call never created. */
+  private async ensureCrmCallRow(
+    tx: VoiceQueryExecutor,
+    callId: string,
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    const result = await tx.query<{ call_id: string }>(
+      `
+        INSERT INTO crm.phase1_call_sessions (call_id, status, started_at, updated_at, record)
+        VALUES ($1, 'active', now(), now(), $2::jsonb)
+        ON CONFLICT (call_id) DO NOTHING
+        RETURNING call_id
+      `,
+      [
+        callId,
+        JSON.stringify({
+          callId,
+          callType: "booking",
+          callerPhone: "unknown",
+          agentId: null,
+          agentIdentityAnnounced: false,
+          agentIdentityAnnouncedAt: null,
+          status: "active",
+          startedAt: now,
+          endedAt: null,
+          recordingId: null,
+          providerRecordingRef: null,
+          recordingUrl: null,
+          linkedOrderId: null,
+          linkedCaseNo: null,
+          lastEtaQuotedMinutes: null,
+          lastEtaQuotedAt: null,
+          callbackTask: null,
+          recordingState: "pending",
+          flags: ["recording_pending"],
+          sourceChannel: "voice_agent",
+        }),
+      ],
+    );
+    return Boolean(result.rows[0]);
+  }
+
+  /** Shared by both the "a session already exists for this call" fallback
+   * below `createOrReuseVoiceSession` hits on an insert conflict, and the
+   * "the ledger already names a session" branch of
+   * `admitWithinTransaction` -- a single read of the one row either path
+   * needs to validate against the currently-resolved scope, and (for the
+   * capability this call must leave admission holding) the row's own
+   * currently-pinned `routeProfileVersion`/`leaseEpoch` -- never assumed
+   * from this process's current config or a fixed default, since a resent
+   * call must keep whatever it was actually pinned to. */
+  private async findVoiceSessionByProviderCall(
+    tx: VoiceQueryExecutor,
+    providerAccountId: string,
+    providerCallId: string,
+  ): Promise<AdmittedSessionIdentity | null> {
+    const result = await tx.query<{
+      voice_session_id: string;
+      call_id: string;
+      resource_scope_id: string;
+      line_binding_id: string;
+      route_profile_version: number;
+      lease_epoch: number;
+    }>(
+      `
+        SELECT voice_session_id, call_id, resource_scope_id, line_binding_id,
+               route_profile_version, lease_epoch
+        FROM voice.session
+        WHERE provider_account_id = $1 AND provider_call_id = $2
+      `,
+      [providerAccountId, providerCallId],
+    );
+    const row = result.rows[0];
+    return row
+      ? {
+          sessionId: row.voice_session_id,
+          callId: row.call_id,
+          resourceScopeId: row.resource_scope_id,
+          lineBindingId: row.line_binding_id,
+          routeProfileVersion: row.route_profile_version,
+          leaseEpoch: row.lease_epoch,
+        }
+      : null;
+  }
+
+  /**
+   * Mints the real, durable `voice.session` row for a new call --
+   * previously no production write path created one at all (SD §4.1 step
+   * 2's own session persistence). `ON CONFLICT (provider_account_id,
+   * provider_call_id) DO NOTHING` + fallback read-back is the same
+   * idempotency convention `VoiceBookingRepository.insertCallAdmission`
+   * already uses for its own ledger; a concurrent retry that loses the
+   * insert race still resolves to the SAME session id, never a second row
+   * for the same call. The fallback-read case also re-validates the
+   * existing row's scope/line binding against what is resolved RIGHT NOW,
+   * so a stale session from a superseded trunk/DID mapping is rejected
+   * rather than silently reused.
+   */
+  private async createOrReuseVoiceSession(
+    tx: VoiceQueryExecutor,
+    callId: string,
+    admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
+    routeProfile: { profileId: string; version: number },
+  ): Promise<AdmittedSessionIdentity> {
+    const candidateSessionId = randomUUID();
+    const inserted = await tx.query<{ voice_session_id: string }>(
+      `
+        INSERT INTO voice.session (
+          voice_session_id, call_id, provider_account_id, provider_call_id,
+          resource_scope_id, line_binding_id, route_profile_id, route_profile_version
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        ON CONFLICT (provider_account_id, provider_call_id) DO NOTHING
+        RETURNING voice_session_id
+      `,
+      [
+        candidateSessionId,
+        callId,
+        admission.providerAccountId,
+        admission.providerCallId,
+        resolved.resourceScope.scopeId,
+        resolved.lineBinding.lineBindingId,
+        routeProfile.profileId,
+        routeProfile.version,
+      ],
+    );
+    const insertedRow = inserted.rows[0];
+    if (insertedRow) {
+      // A freshly inserted row always starts at the schema's own
+      // `lease_epoch` default (0, V0086) -- no second read needed to know
+      // it.
+      return {
+        sessionId: insertedRow.voice_session_id,
+        callId,
+        resourceScopeId: resolved.resourceScope.scopeId,
+        lineBindingId: resolved.lineBinding.lineBindingId,
+        routeProfileVersion: routeProfile.version,
+        leaseEpoch: 0,
+      };
+    }
+
+    const existing = await this.findVoiceSessionByProviderCall(
+      tx,
+      admission.providerAccountId,
+      admission.providerCallId,
+    );
+    if (!existing) {
+      throw new Error(
+        "voice.session insert conflicted but no existing row could be located",
+      );
+    }
+    if (
+      existing.resourceScopeId !== resolved.resourceScope.scopeId ||
+      existing.lineBindingId !== resolved.lineBinding.lineBindingId
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_SESSION_SCOPE_MISMATCH",
+        "An existing voice session for this call no longer matches the currently resolved line/tenant scope.",
+      );
+    }
+    return existing;
+  }
+
+  /**
+   * `voice.session` must exist before this writes `record.voiceSessionId`
+   * (the generated `crm.phase1_call_sessions.voice_session_id` column has
+   * a hard FK to it) -- callers must call this strictly after
+   * `createOrReuseVoiceSession` has returned, never before. The `IS
+   * DISTINCT FROM` guard makes a retried admission a no-op write instead
+   * of unconditionally touching a row that is already correctly linked.
+   */
+  private async linkCrmCallToSession(
+    tx: VoiceQueryExecutor,
+    callId: string,
+    sessionId: string,
+  ): Promise<void> {
+    await tx.query(
+      `
+        UPDATE crm.phase1_call_sessions
+        SET record = record || jsonb_build_object('voiceSessionId', $2::text)
+        WHERE call_id = $1
+          AND record ->> 'voiceSessionId' IS DISTINCT FROM $2
+      `,
+      [callId, sessionId],
+    );
+  }
+
+  /** Removes a CRM call row `ensureCrmCallRow` speculatively created for a
+   * `deriveCallId` output that turned out to never be the call_id any real
+   * `voice.session` row actually uses (see `createSessionAndAttachLedger`'s
+   * `voice.session` insert-race handling) -- it was never linked to any
+   * session (`linkCrmCallToSession` only ever runs against the row that
+   * DID win), so deleting it can never orphan a real session's own CRM
+   * link. */
+  private async deleteProvisionalCrmCallRow(
+    tx: VoiceQueryExecutor,
+    callId: string,
+  ): Promise<void> {
+    await tx.query(
+      `DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`,
+      [callId],
+    );
+  }
+
+  /** Locks (or simply reads, if none exists yet) the admission ledger row
+   * for this exact call. `FOR UPDATE` serializes concurrent admitters
+   * against each other WHEN a row already exists; Postgres re-fetches the
+   * latest committed row once a concurrent admitter's lock is granted, so
+   * a racing retry never acts on a stale pre-lock snapshot. It cannot lock
+   * a row that does not exist yet -- `createSessionAndAttachLedger` below
+   * closes that specific gap itself by validating whichever row actually
+   * wins its own ledger insert. */
+  private async lockLedgerRow(
+    tx: VoiceQueryExecutor,
+    admission: PbxTrustedCallAdmission,
+  ): Promise<VoiceCallAdmissionLedgerRow | null> {
+    const result = await tx.query<VoiceCallAdmissionLedgerRow>(
+      `
+        SELECT admission_id, provider_account_id, provider_call_id,
+               line_binding_id, brand_id, outcome, voice_session_id
+        FROM voice.call_admission
+        WHERE provider_account_id = $1 AND provider_call_id = $2
+        FOR UPDATE
+      `,
+      [admission.providerAccountId, admission.providerCallId],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  /** - A ledger row recording anything other than `admitted` (e.g. a prior
+   *   kill-switch/queue `overflow` or `failed` outcome) fails closed --
+   *   that call was never actually admitted, and a retry (or a late
+   *   writer that wins a race against this call's own ledger insert) must
+   *   never reinterpret the record as authority to mint a token.
+   * - A ledger row admitted under a DIFFERENT line binding/brand than
+   *   `resolved` names right now (the trunk/DID mapping changed between
+   *   the original admission and this retry) fails closed rather than
+   *   trusting the old scope. */
+  private assertLedgerAdmitted(
+    ledgerRow: VoiceCallAdmissionLedgerRow,
+    resolved: ResolvedVoiceLineScope,
+  ): void {
+    if (ledgerRow.outcome !== "admitted") {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_ADMISSION_NOT_ADMITTED",
+        `Call admission ledger already recorded outcome '${ledgerRow.outcome}' for this call; refusing to mint call authority.`,
+        { outcome: ledgerRow.outcome },
+      );
+    }
+    if (
+      ledgerRow.line_binding_id !== resolved.lineBinding.lineBindingId ||
+      ledgerRow.brand_id !== resolved.resourceScope.brandId
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_ADMISSION_SCOPE_MISMATCH",
+        "Call admission ledger scope does not match the currently resolved line/tenant scope; refusing to mint call authority.",
+      );
+    }
+  }
+
+  /** A ledger row that already names a `voice.session` is validated
+   * against that session's own identity/scope (defense in depth against a
+   * corrupted or cross-call ledger link) -- no new writes needed. */
+  private async validateLinkedSession(
+    tx: VoiceQueryExecutor,
+    admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
+    linkedSessionId: string,
+  ): Promise<AdmittedSessionIdentity> {
+    const sessionRow = await this.findVoiceSessionByProviderCall(
+      tx,
+      admission.providerAccountId,
+      admission.providerCallId,
+    );
+    if (
+      !sessionRow ||
+      sessionRow.sessionId !== linkedSessionId ||
+      sessionRow.resourceScopeId !== resolved.resourceScope.scopeId ||
+      sessionRow.lineBindingId !== resolved.lineBinding.lineBindingId
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_SESSION_LEDGER_MISMATCH",
+        "Call admission ledger references a session that no longer matches this call's identity/scope.",
+      );
+    }
+    return sessionRow;
+  }
+
+  /**
+   * Creates/reuses the real `voice.session` row for a call with no linked
+   * session yet, links the ledger (and the CRM call record) to it, and
+   * returns its full identity. `mode: "update"` is for a ledger row that
+   * already exists (`admitted`, no session yet) -- a plain `UPDATE`.
+   * `mode: "insert"` is for no ledger row at all: it attempts the ledger
+   * insert itself, but that insert can lose a race against some OTHER
+   * writer (e.g. `VoicePolicyService`'s own kill-switch/queue-admission
+   * path, which writes this exact ledger table directly, outside this
+   * transaction) that commits a row for this exact call in the window
+   * between `lockLedgerRow` finding nothing and this insert running --
+   * `FOR UPDATE` cannot lock a row that does not exist yet. `ON CONFLICT
+   * ... RETURNING` makes that loss observable (`rows[0]` absent) rather
+   * than silently swallowed: on a lost race this re-locks and validates
+   * whichever row actually won (the same `assertLedgerAdmitted` check the
+   * row-already-existed branch above uses) BEFORE trusting it -- a losing
+   * overflow/failed winner throws, rolling back the `voice.session`/CRM
+   * rows this same transaction already wrote, so a stale local session
+   * can never outlive the ledger decision that actually governs this
+   * call.
+   *
+   * Both `mode`s can reach here for a call whose `voice.session` row
+   * ALREADY exists even though the ledger has no link to it yet -- e.g. a
+   * ledger row written before this service's own session-persistence path
+   * existed, or an earlier request that lost a session-insert race. That
+   * existing row's own `call_id`/route profile/lease are read back and
+   * reused EXACTLY as they are (never re-derived) before anything else
+   * runs: deriving a fresh `call_id` and `ensureCrmCallRow`-ing it first
+   * would otherwise link a second, unrelated CRM call row to this session
+   * while `voice.session.call_id` itself never moves off its real value.
+   */
+  private async createSessionAndAttachLedger(
+    tx: VoiceQueryExecutor,
+    admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
+    mode: "update" | "insert",
+  ): Promise<AdmittedSessionIdentity> {
+    const existingSession = await this.findVoiceSessionByProviderCall(
+      tx,
+      admission.providerAccountId,
+      admission.providerCallId,
+    );
+    let session: AdmittedSessionIdentity;
+    if (existingSession) {
+      if (
+        existingSession.resourceScopeId !== resolved.resourceScope.scopeId ||
+        existingSession.lineBindingId !== resolved.lineBinding.lineBindingId
+      ) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_PBX_SESSION_SCOPE_MISMATCH",
+          "An existing voice session for this call no longer matches the currently resolved line/tenant scope.",
+        );
+      }
+      session = existingSession;
+      await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
+    } else {
+      const callId = this.deriveCallId(admission);
+      const routeProfile = await this.ensureRouteProfile(tx);
+      const createdCrmRow = await this.ensureCrmCallRow(tx, callId);
+      session = await this.createOrReuseVoiceSession(
+        tx,
+        callId,
+        admission,
+        resolved,
+        routeProfile,
+      );
+      if (session.callId !== callId && createdCrmRow) {
+        // Lost a concurrent `voice.session` insert race against a row
+        // whose own `call_id` does not match what `deriveCallId` computes
+        // for this tuple right now (e.g. a session created under an
+        // earlier call-id derivation scheme). The provisional CRM row
+        // `ensureCrmCallRow` just speculatively created for OUR `callId`
+        // is now a dangling row nobody will ever reference -- remove it
+        // rather than leaving two CRM rows competing over one session.
+        // Only when THIS call actually created it, though
+        // (`createdCrmRow`) -- if a row at `callId` already existed
+        // before this transaction started (for whatever unrelated
+        // reason), it is real data this call never owned and must never
+        // delete.
+        await this.deleteProvisionalCrmCallRow(tx, callId);
+      }
+      // `session.callId` -- never the locally derived `callId` -- in case
+      // `createOrReuseVoiceSession` itself lost that race and fell back
+      // to an already-existing row with its own call_id.
+      await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
+    }
+
+    if (mode === "update") {
+      await tx.query(
+        `
+          UPDATE voice.call_admission SET voice_session_id = $3
+          WHERE provider_account_id = $1 AND provider_call_id = $2
+        `,
+        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+      );
+      return session;
+    }
+
+    const inserted = await tx.query<{ admission_id: string }>(
+      `
+        INSERT INTO voice.call_admission (
+          admission_id, provider_account_id, provider_call_id, received_at,
+          line_binding_id, brand_id, outcome, voice_session_id
+        ) VALUES ($1,$2,$3,now(),$4,$5,'admitted',$6)
+        ON CONFLICT (provider_account_id, provider_call_id) DO NOTHING
+        RETURNING admission_id
+      `,
+      [
+        randomUUID(),
+        admission.providerAccountId,
+        admission.providerCallId,
+        resolved.lineBinding.lineBindingId,
+        resolved.resourceScope.brandId,
+        session.sessionId,
+      ],
+    );
+    if (inserted.rows[0]) {
+      return session;
+    }
+
+    // Lost the race: some other writer committed a ledger row for this
+    // exact call between this method's own `lockLedgerRow` (which found
+    // nothing) and the insert attempt just above. Re-lock and validate
+    // whichever row actually won before trusting the session/CRM rows
+    // this same transaction already wrote.
+    const winningRow = await this.lockLedgerRow(tx, admission);
+    if (!winningRow) {
+      throw new Error(
+        "voice.call_admission insert conflicted but no existing row could be located",
+      );
+    }
+    this.assertLedgerAdmitted(winningRow, resolved);
+    if (
+      winningRow.voice_session_id &&
+      winningRow.voice_session_id !== session.sessionId
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_SESSION_LEDGER_MISMATCH",
+        "Call admission ledger references a session that no longer matches this call's identity/scope.",
+      );
+    }
+    if (!winningRow.voice_session_id) {
+      await tx.query(
+        `
+          UPDATE voice.call_admission SET voice_session_id = $3
+          WHERE provider_account_id = $1 AND provider_call_id = $2
+        `,
+        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+      );
+    }
+    return session;
+  }
+
+  /**
+   * The single transaction `admitCall` runs every durable write/validate
+   * through: locks the admission ledger row for this exact call (if one
+   * exists already), validates it, and either returns the session it
+   * already names or creates/attaches one -- see `lockLedgerRow`,
+   * `assertLedgerAdmitted`, `validateLinkedSession`, and
+   * `createSessionAndAttachLedger` for exactly what each step fails
+   * closed on.
+   */
+  private async admitWithinTransaction(
+    tx: VoiceQueryExecutor,
+    admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
+  ): Promise<AdmittedSessionIdentity> {
+    const ledgerRow = await this.lockLedgerRow(tx, admission);
+    if (!ledgerRow) {
+      return this.createSessionAndAttachLedger(tx, admission, resolved, "insert");
+    }
+
+    this.assertLedgerAdmitted(ledgerRow, resolved);
+    if (ledgerRow.voice_session_id) {
+      return this.validateLinkedSession(
+        tx,
+        admission,
+        resolved,
+        ledgerRow.voice_session_id,
+      );
+    }
+    return this.createSessionAndAttachLedger(tx, admission, resolved, "update");
+  }
+
+  private signToken(params: {
+    principalId: string;
+    sessionId: string;
+    epoch: number;
+    operation: VoicePbxCallAuthorityOperation;
+    ttlSeconds: number;
+    scope?: VoicePbxCallAuthorityClaims["scope"];
+  }): string {
+    const issuedAtSeconds = Math.floor(Date.now() / 1000);
+    const claims: VoicePbxCallAuthorityTokenClaims = {
+      iss: this.getIssuer(),
+      aud: VOICE_PBX_CALL_AUTHORITY_AUDIENCE,
+      exp: issuedAtSeconds + params.ttlSeconds,
+      iat: issuedAtSeconds,
+      principalId: params.principalId,
+      sessionId: params.sessionId,
+      epoch: params.epoch,
+      operation: params.operation,
+      ...(params.scope ? { scope: params.scope } : {}),
+    };
+
+    const activeKey = new SigningKeyRing().getActiveSigningKey();
+    return jwt.sign(claims, activeKey.signKey, {
+      algorithm: activeKey.algorithm,
+      keyid: activeKey.kid,
+    });
+  }
+
+  /**
+   * Checks signature, issuer, `aud`, and expiry, re-parses the payload
+   * against the strict claims schema (so an injected/forged extra field
+   * fails closed instead of being silently carried through), and THEN
+   * checks the token was actually granted for `operation` -- a genuine,
+   * unexpired, correctly-signed token minted for a different operation
+   * (e.g. an admission-only token presented for `finalize`) is rejected
+   * here even though every other check passes, per
+   * `VoiceCallAuthorityVerifier.verifySessionAuthority`'s own contract.
+   */
+  verifyCallAuthorityToken(
+    token: string,
+    operation: VoicePbxCallAuthorityOperation,
+  ): VoicePbxCallAuthorityClaims {
+    if (!token || typeof token !== "string") {
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "Missing PBX call-authority token.",
+      );
+    }
+
+    let decoded: { header?: { alg?: string; kid?: string } } | null;
+    try {
+      decoded = jwt.decode(token, { complete: true }) as {
+        header?: { alg?: string; kid?: string };
+      } | null;
+    } catch {
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "PBX call-authority token is malformed.",
+      );
+    }
+
+    const algorithm = decoded?.header?.alg?.toUpperCase();
+    if (!algorithm || algorithm === "NONE") {
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "PBX call-authority token has an unacceptable algorithm.",
+      );
+    }
+
+    let verifyKeyInfo;
+    try {
+      verifyKeyInfo = new SigningKeyRing().resolveVerifyKey(
+        decoded?.header?.kid,
+        algorithm,
+      );
+    } catch (err) {
+      if (
+        err instanceof JwtKeyRetiredError ||
+        err instanceof JwtUnknownKeyError ||
+        err instanceof JwtKeyAlgorithmMismatchError
+      ) {
+        throw rejected(
+          "VOICE_PBX_CALL_AUTHORITY_INVALID",
+          "PBX call-authority token signing key is not valid.",
+          { reason: err.name },
+        );
+      }
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "PBX call-authority token signing key could not be resolved.",
+      );
+    }
+
+    let payload: jwt.JwtPayload;
+    try {
+      payload = jwt.verify(token, verifyKeyInfo.verifyKey, {
+        algorithms: [verifyKeyInfo.algorithm],
+        audience: VOICE_PBX_CALL_AUTHORITY_AUDIENCE,
+        issuer: this.getIssuer(),
+      }) as jwt.JwtPayload;
+    } catch (err) {
+      if (err instanceof jwt.TokenExpiredError) {
+        throw new ApiRequestError(
+          401,
+          "VOICE_PBX_CALL_AUTHORITY_EXPIRED",
+          "PBX call-authority token has expired.",
+        );
+      }
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "PBX call-authority token signature/claims are invalid.",
+      );
+    }
+
+    const parsed = parseCallAuthorityTokenClaims(payload);
+    if (!parsed) {
+      this.logger.warn(
+        "PBX call-authority token failed strict claims validation.",
+      );
+      throw rejected(
+        "VOICE_PBX_CALL_AUTHORITY_INVALID",
+        "PBX call-authority token payload does not match the expected shape.",
+      );
+    }
+
+    if (parsed.operation !== operation) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_CALL_AUTHORITY_OPERATION_MISMATCH",
+        `PBX call-authority token was not granted for operation '${operation}'.`,
+      );
+    }
+
+    return {
+      principalId: parsed.principalId,
+      sessionId: parsed.sessionId,
+      epoch: parsed.epoch,
+      scope: parsed.scope,
+    };
+  }
+}
