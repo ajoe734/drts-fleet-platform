@@ -120,3 +120,33 @@ def reviewed_noncanonical_acceptance_resume_identity(task: dict[str, Any]) -> di
         "required_acceptance": list(required),
         "recorded_acceptance": sorted(str(key) for key in evidence),
     }
+
+
+# The candidate fields a resolved acceptance review request names. They are
+# copied from acceptance_review_snapshot when the request is made.
+_REVIEWED_CANDIDATE_KEYS = ("candidate_sha", "candidate_generation", "merge_sha")
+
+
+def acceptance_review_request_blocks_resume(request: Any, identity: dict[str, Any]) -> bool:
+    """Whether an acceptance review request still stands in the way of a resume.
+
+    A pending request routes the decision to the reviewer and always blocks. A
+    declined one never does. A reopened one blocks only while it names the
+    candidate being resumed: clear_candidate_evidence keeps a reopened request
+    as history when a new candidate replaces the reopened one, so a later,
+    independently reviewed and merged candidate is not bound by it. A request
+    without a complete candidate identity keeps blocking.
+    """
+    if request is None:
+        return False
+    if not isinstance(request, dict):
+        return True
+    state = request.get("state")
+    if state == "declined":
+        return False
+    if state != "reopened":
+        return True
+    named = [request.get(key) for key in _REVIEWED_CANDIDATE_KEYS]
+    if any(not isinstance(value, str) or not value.strip() for value in named):
+        return True
+    return named == [identity.get(key) for key in _REVIEWED_CANDIDATE_KEYS]
