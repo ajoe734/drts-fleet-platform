@@ -567,6 +567,28 @@ describe("mounted Native push integration", () => {
     await act(() => r.unmount());
     expect(push.unsub).toHaveBeenCalledTimes(3);
   });
+  it("a tapped notice whose ride cannot be read says so on the screen the passenger is on", async () => {
+    const push = notificationPorts();
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/push-devices") && options?.method === "POST")
+        return success({ deviceId: "fixture-device" });
+      if (url.endsWith("/rides/missing")) return fault(503, "unavailable");
+      return undefined;
+    });
+    const { r } = await mount(f, { notifications: push.ports });
+    await press(r, "app-nav-account");
+    await press(r, "app-enable-notifications");
+    await press(r, "app-nav-home");
+    expect(present(r, "booking-reservation-only")).toBe(true);
+    await act(async () => {
+      push.click({ ride_ref: "missing" });
+      await flush();
+    });
+    expect(present(r, "app-ride")).toBe(false);
+    // The exact copy depends on where the push client gave up; what matters
+    // here is that the passenger sees it outside the account page.
+    expect(text(r, "app-push-notice")).toMatch(/\S/);
+  });
 });
 async function enter(r: any, id: string, value: string) {
   await act(() => {
