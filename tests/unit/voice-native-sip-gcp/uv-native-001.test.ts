@@ -179,7 +179,7 @@ async function connectAndReady(
   transport.serverEvent({
     event_id: "evt_session_created_1",
     type: "session.created",
-    session: { id: "sess_1" },
+    session: { type: "realtime", id: "sess_1" },
   });
   return transport;
 }
@@ -901,14 +901,14 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       first.serverEvent({
         event_id: "evt_from_old_transport",
         type: "session.updated",
-        session: {},
+        session: { type: "realtime" },
       });
       expect(built.events).toHaveLength(eventsBeforeStaleMessage);
 
       second.serverEvent({
         event_id: "evt_session_created_2",
         type: "session.created",
-        session: { id: "sess_2" },
+        session: { type: "realtime", id: "sess_2" },
       });
       expect(built.events).toContainEqual({ kind: "session_ready", sessionId: "sess_2" });
     });
@@ -981,7 +981,7 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
         transport.serverEvent({
           event_id: "evt_late_session_created",
           type: "session.created",
-          session: { id: "sess_abandoned" },
+          session: { type: "realtime", id: "sess_abandoned" },
         });
         expect({
           connected: built.session.isConnected(),
