@@ -8,6 +8,7 @@ overrides:
   "@modelcontextprotocol/sdk@<1.32.1": 1.32.1
   "@hono/node-server@>=1.19.10 <2.1.6": 2.1.6
   hono@<4.13.16: 4.13.16
+  glob@>=13.0.0 <13.0.7: 13.0.7
   js-yaml@3.15.2>argparse: 2.0.1
   ip-address@<10.7.4: 10.7.4
   proxy-addr@<2.0.8: 2.0.8
@@ -9328,10 +9329,10 @@ packages:
       }
     engines: { node: ">=10.13.0" }
 
-  glob@13.0.6:
+  glob@13.0.7:
     resolution:
       {
-        integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==,
+        integrity: sha512-wfsFgXQ8A3SEI9XGf7Nl3Y9l7ffSrGh7SUCT7vU/2CzYPep9kjxAn1S40F9OPKxAMGCVl7HtNlJhrCJUeUq83g==,
       }
     engines: { node: 18 || 20 || >=22 }
 
@@ -15797,7 +15798,7 @@ snapshots:
       expo-server: 1.0.7
       freeport-async: 2.0.0
       getenv: 2.0.0
-      glob: 13.0.6
+      glob: 13.0.7
       lan-network: 0.2.1
       minimatch: 9.0.9
       node-forge: 1.4.3
@@ -15848,7 +15849,7 @@ snapshots:
       chalk: 4.1.2
       debug: 4.4.3
       getenv: 2.0.0
-      glob: 13.0.6
+      glob: 13.0.7
       resolve-from: 5.0.0
       semver: 7.8.5
       slash: 3.0.0
@@ -15868,7 +15869,7 @@ snapshots:
       "@expo/json-file": 10.2.0
       deepmerge: 4.3.1(patch_hash=6241e75cd0ebdeefbe93564d0f9a0da153bc6608add12970bd3c390910e7e4f4)
       getenv: 2.0.0
-      glob: 13.0.6
+      glob: 13.0.7
       require-from-string: 2.0.2
       resolve-from: 5.0.0
       resolve-workspace-root: 2.0.1
@@ -15916,7 +15917,7 @@ snapshots:
       chalk: 4.1.2
       debug: 4.4.3
       getenv: 2.0.0
-      glob: 13.0.6
+      glob: 13.0.7
       ignore: 5.3.2
       minimatch: 10.2.6
       p-limit: 3.1.0
@@ -15969,7 +15970,7 @@ snapshots:
       dotenv: 16.4.7
       dotenv-expand: 11.0.7
       getenv: 2.0.0
-      glob: 13.0.6
+      glob: 13.0.7
       hermes-parser: 0.29.1
       jsc-safe-url: 0.2.4
       lightningcss: 1.33.0
@@ -16682,7 +16683,7 @@ snapshots:
 
   "@joshwooding/vite-plugin-react-docgen-typescript@0.7.0(typescript@6.0.3)(vite@8.0.11(@types/node@26.6.4)(esbuild@0.27.7)(jiti@2.7.0)(terser@5.51.2)(tsx@4.21.0)(yaml@2.9.1))":
     dependencies:
-      glob: 13.0.6
+      glob: 13.0.7
       react-docgen-typescript: 2.4.0(typescript@6.0.3)
       vite: 8.0.11(@types/node@26.6.4)(esbuild@0.27.7)(jiti@2.7.0)(terser@5.51.2)(tsx@4.21.0)(yaml@2.9.1)
     optionalDependencies:
@@ -20234,7 +20235,7 @@ snapshots:
     dependencies:
       is-glob: 4.0.3
 
-  glob@13.0.6:
+  glob@13.0.7:
     dependencies:
       minimatch: 10.2.6
       minipass: 7.1.3
