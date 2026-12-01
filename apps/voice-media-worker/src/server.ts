@@ -10,6 +10,7 @@ import type {
   RecordingContinuationJournal,
 } from "./recording/recording-continuation";
 import type { VoiceCallAuthorityVerifier } from "./server/call-authority";
+import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
@@ -134,11 +135,21 @@ async function main(
     recordingContinuation,
   );
 
+  // UV-PBX-002: the real production `VoiceCallAuthorityVerifier` --
+  // delegates to apps/api's `VoicePbxAdmissionService` over the network
+  // (see ./pbx/pbx-call-authority-verifier.ts) since this worker holds no
+  // signing-key material of its own. `undefined` whenever
+  // `VOICE_PBX_ADMISSION_API_BASE_URL`/`VOICE_PBX_ADMISSION_API_KEY` are not
+  // configured, same fail-closed-unless-configured convention every other
+  // provider composition in this file already follows.
+  const callAuthorityVerifier =
+    options.callAuthorityVerifier ?? createPbxCallAuthorityVerifierFromEnv();
+
   const server = new MediaWorkerServer({
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
-    callAuthorityVerifier: options.callAuthorityVerifier,
+    callAuthorityVerifier,
     voiceRuntimeProductionCapable: composition.productionCapable,
     voiceRuntimeNotCapableReason: composition.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
@@ -171,7 +182,7 @@ async function main(
         "(see ./dialogue/dialogue-provider-composition.ts).",
     );
   }
-  if (!options.callAuthorityVerifier)
+  if (!callAuthorityVerifier)
     console.warn(
       "[voice-media-worker] No call-authority verifier is configured; admission and finalization remain unavailable until the external call/line authority is supplied.",
     );
