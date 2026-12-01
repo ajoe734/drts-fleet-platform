@@ -1,6 +1,7 @@
 {
   "expo": {
-    "name": "DRTS Driver App",
+    "name": "智行司機",
+    "icon": "./assets/icon.png",
     "slug": "drts-driver-app",
     "scheme": "drts-driver",
     "version": "0.1.0",
@@ -61,7 +62,11 @@
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_LOCATION"
       ],
-      "softwareKeyboardLayoutMode": "pan"
+      "softwareKeyboardLayoutMode": "pan",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#131B35"
+      }
     },
     "extra": {
       "apiBaseUrl": "https://api.smarttransport.tw"
