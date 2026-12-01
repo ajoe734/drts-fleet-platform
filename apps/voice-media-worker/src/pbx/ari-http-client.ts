@@ -1,0 +1,126 @@
+import type { AriChannel } from "./ari-events";
+import type { AriClient, CreateExternalMediaChannelParams } from "./ari-client";
+
+export class AriHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "AriHttpError";
+  }
+}
+
+export interface AriHttpClientConfig {
+  /** e.g. `http://<pbx-host>:8088` -- the Asterisk HTTP server's base URL
+   * (ARI is mounted at `/ari` on it). */
+  baseUrl: string;
+  ariUsername: string;
+  ariPassword: string;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Real ARI REST client (https://docs.asterisk.org/Asterisk_20_Documentation/API_Documentation/Asterisk_REST_Interface/).
+ * Every method here maps 1:1 to a documented ARI route; this file adds no
+ * business logic of its own -- `StasisCallController` is the only caller,
+ * and owns every admission/correlation/fail-closed decision. Basic auth
+ * matches `[ari_username]` in `infra/gcp/voice-pbx/templates/ari.conf.template`.
+ */
+export class AriHttpClient implements AriClient {
+  constructor(private readonly config: AriHttpClientConfig) {}
+
+  private authHeader(): string {
+    const credentials = Buffer.from(
+      `${this.config.ariUsername}:${this.config.ariPassword}`,
+    ).toString("base64");
+    return `Basic ${credentials}`;
+  }
+
+  private async call(
+    method: string,
+    path: string,
+    query?: Record<string, string | undefined>,
+  ): Promise<unknown> {
+    const url = new URL(`/ari${path}`, this.config.baseUrl);
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value !== undefined) url.searchParams.set(key, value);
+    }
+    const fetchImpl = this.config.fetchImpl ?? fetch;
+    const response = await fetchImpl(url, {
+      method,
+      headers: { authorization: this.authHeader() },
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new AriHttpError(
+        response.status,
+        `ARI ${method} ${path} failed with HTTP ${response.status}${body ? `: ${body}` : ""}`,
+      );
+    }
+    if (response.status === 204) return undefined;
+    return response.json().catch(() => undefined);
+  }
+
+  async answerChannel(channelId: string): Promise<void> {
+    await this.call("POST", `/channels/${encodeURIComponent(channelId)}/answer`);
+  }
+
+  async hangupChannel(channelId: string, reason?: string): Promise<void> {
+    await this.call("DELETE", `/channels/${encodeURIComponent(channelId)}`, {
+      reason,
+    });
+  }
+
+  async createBridge(bridgeId: string): Promise<{ id: string }> {
+    const result = (await this.call("POST", "/bridges", {
+      bridgeId,
+      type: "mixing",
+    })) as { id?: string } | undefined;
+    return { id: result?.id ?? bridgeId };
+  }
+
+  async addChannelToBridge(bridgeId: string, channelId: string): Promise<void> {
+    await this.call(
+      "POST",
+      `/bridges/${encodeURIComponent(bridgeId)}/addChannel`,
+      { channel: channelId },
+    );
+  }
+
+  async removeChannelFromBridge(
+    bridgeId: string,
+    channelId: string,
+  ): Promise<void> {
+    await this.call(
+      "POST",
+      `/bridges/${encodeURIComponent(bridgeId)}/removeChannel`,
+      { channel: channelId },
+    );
+  }
+
+  async destroyBridge(bridgeId: string): Promise<void> {
+    await this.call("DELETE", `/bridges/${encodeURIComponent(bridgeId)}`);
+  }
+
+  async createExternalMediaChannel(
+    params: CreateExternalMediaChannelParams,
+  ): Promise<AriChannel> {
+    const result = (await this.call("POST", "/channels/externalMedia", {
+      app: params.app,
+      format: params.format,
+      encapsulation: params.encapsulation,
+      transport: params.transport,
+      connection_type: params.connectionType,
+      data: params.data,
+      channelId: params.channelId,
+    })) as AriChannel | undefined;
+    if (!result?.id || !result.name) {
+      throw new AriHttpError(
+        502,
+        "ARI externalMedia response did not include a channel id/name",
+      );
+    }
+    return result;
+  }
+}

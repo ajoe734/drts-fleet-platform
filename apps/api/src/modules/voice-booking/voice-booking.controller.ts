@@ -355,25 +355,30 @@ export class VoiceBookingController {
    * (apps/voice-media-worker/src/pbx/stasis-call-controller.ts) hands to
    * `MediaWorkerServer`'s `POST /sessions`
    * (apps/voice-media-worker/src/server/media-worker-server.ts).
-   * `providerAccountId`/`dnis` are never caller-declared SIP headers or
-   * body-asserted identity -- the ARI controller derives them from
-   * Asterisk's own verified channel identity (the matched PJSIP endpoint
-   * name and the Stasis `EXTEN` dialplan argument) before this is ever
-   * called, and `VoicePbxAdmissionService.admitCall` resolves the rest
-   * exclusively through `VoiceLineScopeService.resolveLineScope` (fails
-   * closed on an unknown/cross-tenant/ambiguous trunk+DID pair). Gated by
-   * the same stage-1 workload identity every other worker-to-API bootstrap
-   * route here uses (`RequireRealms("system")`); a dedicated IAM scope for
-   * this specific route would belong in packages/contracts, which is
-   * outside this task's write_scopes, so this deliberately does not also
-   * require `voice:capability:issue` -- that scope's own name/purpose
-   * (minting voice-tool-gateway capability tokens) is unrelated.
+   * `providerAccountId`/`dnis`/`providerCallId` are never caller-declared
+   * SIP headers or body-asserted identity -- the ARI controller derives
+   * them from Asterisk's own verified channel identity (the matched
+   * PJSIP endpoint name, the Stasis `EXTEN` dialplan argument, and the
+   * channel's own id) before this is ever called, and
+   * `VoicePbxAdmissionService.admitCall` resolves the rest exclusively
+   * through `VoiceLineScopeService.resolveLineScope` (fails closed on an
+   * unknown/cross-tenant/ambiguous trunk+DID pair) plus its own durable
+   * per-call idempotency ledger. Gated the same way `issueCapability`
+   * above is (`RequireRealms("system")` + `voice:capability:issue`):
+   * reusing this existing scope rather than defining a dedicated one is
+   * deliberate -- a new IAM scope constant would belong in
+   * packages/contracts, outside this task's write_scopes -- but
+   * `admitCall` itself still re-checks it explicitly rather than relying
+   * on the guard alone, the same defense-in-depth convention
+   * `VoiceCapabilityService.issue` already follows.
    */
   @Post("pbx/admissions")
   @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
   async admitPbxCall(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
-    @Body() body: { providerAccountId: string; dnis: string },
+    @Body()
+    body: { providerAccountId: string; dnis: string; providerCallId: string },
     @Headers("x-request-id") requestId?: string,
   ) {
     const service = this.requireVoiceApplicationDependency(
@@ -383,6 +388,7 @@ export class VoiceBookingController {
     const result = await service.admitCall(identity, {
       providerAccountId: body.providerAccountId,
       dnis: body.dnis,
+      providerCallId: body.providerCallId,
     });
     return toApiSuccessEnvelope(result, requestId);
   }
@@ -400,6 +406,7 @@ export class VoiceBookingController {
    */
   @Post("pbx/call-authority/verify")
   @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
   verifyPbxCallAuthority(
     @Body() body: { token: string; operation: VoicePbxCallAuthorityOperation },
     @Headers("x-request-id") requestId?: string,

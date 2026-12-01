@@ -52,6 +52,7 @@ export interface AriStasisEndEvent {
 
 export interface AriChannelHangupRequestEvent {
   type: "ChannelHangupRequest";
+  application: string;
   channel: AriChannel;
   cause?: number;
   soft?: boolean;
@@ -59,6 +60,7 @@ export interface AriChannelHangupRequestEvent {
 
 export interface AriChannelDtmfReceivedEvent {
   type: "ChannelDtmfReceived";
+  application: string;
   channel: AriChannel;
   digit: string;
   duration_ms?: number;

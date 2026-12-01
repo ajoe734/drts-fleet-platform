@@ -4,6 +4,7 @@ import {
   type VoiceCallAuthorityOperation,
   type VoiceCallAuthorityVerifier,
 } from "../server/call-authority";
+import { createVoiceApiClient } from "../server/voice-api-client-factory";
 
 /**
  * Resolves and validates one call-authority token by delegating to
@@ -49,43 +50,27 @@ export class PbxCallAuthorityVerifier implements VoiceCallAuthorityVerifier {
 
 /**
  * The real network wiring for `main()` (apps/voice-media-worker/src/server.ts):
- * calls apps/api's verify route using the same shared operations key
- * convention every other worker-to-API call in this app already uses.
- * Returns `undefined` (not a verifier) when unconfigured, matching the
- * established fail-closed-unless-configured convention
- * `composeVoiceMediaProviders`/`createVoiceApiClient` already use --
+ * reuses `createVoiceApiClient` (`./server/voice-api-client-factory.ts`) --
+ * the SAME first-party worker/API HTTP client, authenticated with this
+ * worker's own Google-signed workload identity token, every other
+ * worker-to-API call in this app already uses. There is no separate
+ * static shared secret for this boundary: `RequireRealms("system")` on
+ * apps/api's side verifies that exact workload identity, not a bearer
+ * value this worker could mint on its own. Returns `undefined` (not a
+ * verifier) when unconfigured (`VOICE_API_BASE_URL` unset), matching the
+ * established fail-closed-unless-configured convention every other
+ * provider composition in this file already follows --
  * `MediaWorkerServer` already refuses `/sessions`/`/recording/finalize`
  * outright when no verifier is composed at all.
  */
 export function createPbxCallAuthorityVerifierFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): PbxCallAuthorityVerifier | undefined {
-  const baseUrl = env.VOICE_PBX_ADMISSION_API_BASE_URL?.trim();
-  const internalKey = env.VOICE_PBX_ADMISSION_API_KEY?.trim();
-  if (!baseUrl || !internalKey) return undefined;
+  const apiClient = createVoiceApiClient(env);
+  if (!apiClient) return undefined;
 
   return new PbxCallAuthorityVerifier(async (token, operation) => {
-    const response = await fetch(
-      `${baseUrl.replace(/\/$/, "")}/callcenter/voice/pbx/call-authority/verify`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${internalKey}`,
-        },
-        body: JSON.stringify({ token, operation }),
-      },
-    );
-    if (!response.ok) {
-      throw new VoiceCallAuthorityError(
-        "VOICE_PBX_CALL_AUTHORITY_DENIED",
-        `PBX call-authority verification failed with HTTP ${response.status}`,
-      );
-    }
-    const body = (await response.json()) as {
-      data?: { claims?: VoiceCallAuthorityClaims };
-    };
-    const claims = body.data?.claims;
+    const claims = await apiClient.verifyPbxCallAuthority(token, operation);
     if (!claims?.sessionId || !claims.principalId) {
       throw new VoiceCallAuthorityError(
         "VOICE_PBX_CALL_AUTHORITY_DENIED",

@@ -25,6 +25,13 @@ import {
 export interface PbxTrustedCallAdmission {
   providerAccountId: string;
   dnis: string;
+  /** The stable identity of this call attempt itself -- the inbound ARI
+   * channel's own id. Distinct from `providerAccountId`/`dnis`, which
+   * only identify the trunk/line reached, not which specific call this
+   * is; the admission webhook uses it to durably dedupe a retried
+   * admission request for the exact same call onto the same session
+   * rather than minting an unrelated new one. */
+  providerCallId: string;
 }
 
 export interface PbxCallAdmission {
@@ -51,6 +58,7 @@ type CallPhase =
   | "admitting"
   | "bridging"
   | "awaiting_media"
+  | "attaching"
   | "media_attached"
   | "ended";
 
@@ -65,6 +73,15 @@ interface CallState {
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
   mediaStartConsumed?: boolean;
+  /** ExternalMedia `StasisStart` channel ids that arrived claiming this
+   * call's sessionId correlator before `createExternalMediaChannel`'s own
+   * response resolved -- parked, unconfirmed, until that response's own
+   * returned channel id either confirms exactly one of them or refutes
+   * all of them. A SET, not a single slot: an unrelated/bogus early event
+   * must never be able to displace a genuinely-early legitimate one (or
+   * vice versa) just by arriving in some order -- every candidate that
+   * showed up before the response is checked against it individually. */
+  pendingExternalMediaChannelIds?: Set<string> | undefined;
 }
 
 export interface StasisCallControllerOptions {
@@ -102,6 +119,18 @@ export class StasisCallController extends EventEmitter {
   private readonly calls = new Map<string, CallState>();
   private readonly externalMediaChannelToCall = new Map<string, string>();
   private readonly connectionIdToCall = new Map<string, string>();
+  /** Keyed by the Stasis `data` correlator (the admitted call's own
+   * sessionId, known the instant admission succeeds) -- the PRIMARY
+   * ExternalMedia pairing key, registered BEFORE `createExternalMediaChannel`
+   * is even called. Asterisk's ARI subscribes the new channel to Stasis and
+   * starts it asynchronously before returning the HTTP response
+   * (res/ari/resource_channels.c, pinned 22.6.0), so that leg's own
+   * `StasisStart` can race ahead of -- and arrive strictly before -- this
+   * controller's own `await` on the create call ever resolves. Correlating
+   * by channel id (only knowable from that response) would reject every
+   * such legitimately-early event as "unpaired"; the sessionId correlator
+   * has no such ordering dependency. */
+  private readonly sessionIdToCall = new Map<string, string>();
 
   constructor(
     private readonly ariClient: AriClient,
@@ -188,6 +217,7 @@ export class StasisCallController extends EventEmitter {
       admission = await this.admissionPort.admitCall({
         providerAccountId: this.options.carrierEndpointName,
         dnis,
+        providerCallId: channelId,
       });
     } catch (err) {
       this.calls.delete(channelId);
@@ -197,6 +227,23 @@ export class StasisCallController extends EventEmitter {
         error: err instanceof Error ? err.message : String(err),
       });
       await this.safeHangup(channelId);
+      return;
+    }
+
+    // The admission call above was the first `await` since this call was
+    // reserved -- while it was in flight, a hangup/StasisEnd for this exact
+    // channel id could have already ended it (see `endCall`/`teardownCall`,
+    // which delete it from `this.calls`). Identity, not mere existence: a
+    // reused channel id could in principle belong to a different call by
+    // now, so this checks the SAME object this attempt itself reserved, not
+    // just that some entry still exists for the id. A late-arriving
+    // admission for an already-ended call must never answer, bridge, or
+    // allocate ExternalMedia, and must never report `call.admitted`.
+    if (this.calls.get(channelId) !== call) {
+      this.emit("call.rejected", {
+        channelId,
+        reason: "admission_superseded",
+      });
       return;
     }
 
@@ -211,6 +258,14 @@ export class StasisCallController extends EventEmitter {
       await this.ariClient.addChannelToBridge(bridgeId, channelId);
       call.bridgeId = bridgeId;
 
+      // Registered BEFORE calling `createExternalMediaChannel` (see
+      // `sessionIdToCall`'s own doc) so a legitimately-early ExternalMedia
+      // `StasisStart` -- one that arrives while the create call below is
+      // still in flight -- already has a live pairing target the instant
+      // it is dispatched, instead of racing this controller's own await.
+      call.phase = "awaiting_media";
+      this.sessionIdToCall.set(admission.sessionId, channelId);
+
       const externalMediaChannel =
         await this.ariClient.createExternalMediaChannel({
           app: this.options.stasisAppName,
@@ -221,6 +276,15 @@ export class StasisCallController extends EventEmitter {
           data: admission.sessionId,
         });
 
+      if (this.calls.get(channelId) !== call) {
+        // The call ended (or the early-arriving leg above already failed
+        // and tore it down) while this create call was still in flight --
+        // the channel ARI just created for us is now an orphan; hang it up
+        // rather than registering bookkeeping nothing will ever consult.
+        await this.safeHangup(externalMediaChannel.id);
+        return;
+      }
+
       const connectionId =
         externalMediaChannel.channelvars?.[MEDIA_WEBSOCKET_CONNECTION_ID_VAR];
       if (!connectionId) {
@@ -229,11 +293,56 @@ export class StasisCallController extends EventEmitter {
         );
       }
 
+      // A `StasisStart` claiming this call's sessionId correlator can
+      // legitimately arrive before THIS response does (see
+      // `sessionIdToCall`'s doc) -- `handleExternalMediaStasisStart` never
+      // trusts such an early event's channel id outright (it cannot yet
+      // be verified against anything authoritative) and instead parks it
+      // here as a candidate. Only this response -- the one actually
+      // returned by ARI for the channel it created -- can confirm or
+      // refute each candidate; a channel id that merely claims the right
+      // sessionId first is not evidence it is the real one.
+      const pendingChannelIds = call.pendingExternalMediaChannelIds;
+      call.pendingExternalMediaChannelIds = undefined;
+
       call.externalMediaChannelId = externalMediaChannel.id;
       call.externalMediaConnectionId = connectionId;
-      call.phase = "awaiting_media";
       this.externalMediaChannelToCall.set(externalMediaChannel.id, channelId);
       this.connectionIdToCall.set(connectionId, channelId);
+      this.emit("media.connection_ready", {
+        channelId,
+        sessionId: admission.sessionId,
+        connectionId,
+        format: this.options.negotiatedFormat,
+      });
+
+      let confirmedEarlyEvent = false;
+      for (const pendingChannelId of pendingChannelIds ?? []) {
+        if (pendingChannelId === externalMediaChannel.id) {
+          // Confirmed: this early event's channel id matches the one ARI
+          // actually created. It already told us this leg is ready to
+          // bridge -- no separate `StasisStart` for it will repeat.
+          confirmedEarlyEvent = true;
+        } else {
+          // Refuted: a channel id that was never the real one for this
+          // call, despite presenting the right sessionId correlator
+          // first -- rejected on its own, never allowed to displace (or
+          // be displaced by) the confirmed candidate above.
+          this.emit("call.rejected", {
+            channelId: pendingChannelId,
+            reason: "stale_external_media_correlation",
+          });
+          await this.safeHangup(pendingChannelId);
+        }
+      }
+      if (confirmedEarlyEvent) {
+        call.phase = "attaching";
+        await this.attachExternalMediaChannel(
+          call,
+          channelId,
+          externalMediaChannel.id,
+        );
+      }
     } catch (err) {
       this.emit("call.rejected", {
         channelId,
@@ -252,15 +361,44 @@ export class StasisCallController extends EventEmitter {
   ): Promise<void> {
     const emChannelId = event.channel.id;
     const sessionId = event.args[0];
-    const inboundChannelId = this.externalMediaChannelToCall.get(emChannelId);
+
+    // If this exact channel id is already a KNOWN real media leg for some
+    // call (either from an earlier StasisStart, or from
+    // `createExternalMediaChannel`'s own response having already
+    // resolved), the event's claimed sessionId correlator must match that
+    // call's own -- a real/known channel presenting a foreign sessionId is
+    // always a spoofed/stale correlator, never a legitimate pairing.
+    const knownOwnerChannelId = this.externalMediaChannelToCall.get(emChannelId);
+    if (knownOwnerChannelId) {
+      const owningCall = this.calls.get(knownOwnerChannelId);
+      if (!owningCall || owningCall.sessionId !== sessionId) {
+        this.emit("call.rejected", {
+          channelId: emChannelId,
+          reason: "stale_external_media_correlation",
+        });
+        await this.safeHangup(emChannelId);
+        return;
+      }
+    }
+
+    // Primary correlation is the Stasis `data` correlator (this call's own
+    // sessionId) -- registered the instant admission succeeds, with no
+    // ordering dependency on `createExternalMediaChannel`'s own response
+    // (see `sessionIdToCall`'s doc: this event can legitimately arrive
+    // before that response does).
+    const inboundChannelId =
+      knownOwnerChannelId ??
+      (sessionId ? this.sessionIdToCall.get(sessionId) : undefined);
     const call = inboundChannelId
       ? this.calls.get(inboundChannelId)
       : undefined;
 
-    if (!inboundChannelId || !call) {
-      // Unpaired: an ExternalMedia leg's StasisStart for a channel id this
-      // controller never created (or whose call has since ended) -- reject
-      // without touching any other call's bridge.
+    if (!inboundChannelId || !call || call.sessionId !== sessionId) {
+      // Unpaired: an ExternalMedia leg's StasisStart whose `data`
+      // correlator does not resolve to any call THIS controller actually
+      // admitted under that exact sessionId, and whose channel id is not
+      // one this controller recognizes either -- reject without touching
+      // any other call's bridge.
       this.emit("call.rejected", {
         channelId: emChannelId,
         reason: "unpaired_external_media",
@@ -269,23 +407,24 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    if (
-      call.phase === "media_attached" &&
-      call.externalMediaChannelId === emChannelId
-    ) {
-      // Idempotent redelivery of an already-consumed pairing.
-      this.emit("call.replay_ignored", { channelId: emChannelId });
+    if (!knownOwnerChannelId && !call.externalMediaChannelId) {
+      // The authoritative channel id for this call is not known yet (its
+      // `createExternalMediaChannel` response has not resolved) -- this
+      // event's own channel id cannot be verified against anything real
+      // yet. Park it rather than trusting it outright; only that
+      // response's own returned channel id can confirm or refute it (see
+      // that continuation's own doc). Collected in a SET: an unrelated
+      // early event must never displace (or be displaced by) a different
+      // one that also arrived early -- every candidate is checked
+      // independently once the response resolves.
+      (call.pendingExternalMediaChannelIds ??= new Set()).add(emChannelId);
       return;
     }
 
-    if (
-      call.phase !== "awaiting_media" ||
-      call.externalMediaChannelId !== emChannelId ||
-      call.sessionId !== sessionId
-    ) {
-      // Stale/cross-tenant correlation: the Stasis `data` correlator must
-      // match the sessionId THIS call was actually admitted under, and the
-      // pairing must still be in the exact state that created it.
+    if (call.externalMediaChannelId && call.externalMediaChannelId !== emChannelId) {
+      // This call's real media channel id is already known, and it is NOT
+      // this one -- a different/foreign channel is presenting this call's
+      // own (otherwise valid) sessionId correlator.
       this.emit("call.rejected", {
         channelId: emChannelId,
         reason: "stale_external_media_correlation",
@@ -294,7 +433,68 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    await this.safeAddToBridge(call.bridgeId!, emChannelId);
+    if (call.phase === "media_attached" || call.phase === "attaching") {
+      // Idempotent redelivery of the exact pairing already consumed, or
+      // of the exact pairing whose own bridge-attach is still in flight
+      // (a concurrently-delivered duplicate of the identical event,
+      // arriving before the first delivery's own `addChannelToBridge`
+      // call has resolved) -- the channel-id checks above already ruled
+      // out an impostor reaching here, so this is never acted on twice.
+      this.emit("call.replay_ignored", { channelId: emChannelId });
+      return;
+    }
+
+    if (call.phase !== "awaiting_media") {
+      // The call exists but is no longer in the state that could ever
+      // accept a media pairing (e.g. already ending/ended).
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "stale_external_media_correlation",
+      });
+      await this.safeHangup(emChannelId);
+      return;
+    }
+
+    // Marked synchronously, before the first `await` below, so a
+    // concurrently-delivered duplicate of this exact event (reaching this
+    // method again before this attach attempt's own `addChannelToBridge`
+    // resolves) sees "attaching" above instead of racing a second
+    // `addChannelToBridge` call for the same channel.
+    call.phase = "attaching";
+    call.externalMediaChannelId = emChannelId;
+    this.externalMediaChannelToCall.set(emChannelId, inboundChannelId);
+
+    await this.attachExternalMediaChannel(call, inboundChannelId, emChannelId);
+  }
+
+  /** The single place that actually bridges a verified ExternalMedia leg
+   * and marks the call as having live media -- called either once this
+   * leg's own `StasisStart` is confirmed paired, or once a parked early
+   * candidate is confirmed by `createExternalMediaChannel`'s own
+   * response. Callers are responsible for having already set
+   * `call.phase = "attaching"` and registered `externalMediaChannelId`/
+   * `externalMediaChannelToCall` synchronously, before their own first
+   * `await`, so a concurrent duplicate delivery is caught before this is
+   * ever called twice for the same channel. */
+  private async attachExternalMediaChannel(
+    call: CallState,
+    inboundChannelId: string,
+    emChannelId: string,
+  ): Promise<void> {
+    const attached = await this.tryAddToBridge(call.bridgeId!, emChannelId);
+    if (!attached) {
+      // ARI itself refused to bridge this leg -- the call cannot have
+      // bidirectional media; tear the whole call down (bridge + both legs)
+      // rather than leaving a half-admitted call with no media path, or an
+      // orphaned media channel outside any bridge.
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "bridge_attach_failed",
+      });
+      await this.teardownCall(call);
+      return;
+    }
+
     call.phase = "media_attached";
     this.emit("call.media_attached", {
       channelId: inboundChannelId,
@@ -359,6 +559,9 @@ export class StasisCallController extends EventEmitter {
 
   private async teardownCall(call: CallState): Promise<void> {
     this.calls.delete(call.channelId);
+    if (call.sessionId) {
+      this.sessionIdToCall.delete(call.sessionId);
+    }
     if (call.externalMediaChannelId) {
       this.externalMediaChannelToCall.delete(call.externalMediaChannelId);
     }
@@ -379,6 +582,14 @@ export class StasisCallController extends EventEmitter {
     if (call.externalMediaChannelId) {
       await this.safeHangup(call.externalMediaChannelId);
     }
+    for (const pendingChannelId of call.pendingExternalMediaChannelIds ?? []) {
+      if (pendingChannelId === call.externalMediaChannelId) continue;
+      // An unconfirmed early candidate that never got resolved (the
+      // `createExternalMediaChannel` response that would have confirmed
+      // or refuted it never arrived before this call ended) -- never
+      // leave it dangling outside any bridge.
+      await this.safeHangup(pendingChannelId);
+    }
     await this.safeHangup(call.channelId);
   }
 
@@ -390,18 +601,18 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  private async safeAddToBridge(
+  /** Returns `false` (never throws) on an ARI rejection -- the caller
+   * decides what "failed to attach" means for the surrounding call; this
+   * helper only reports whether it happened. */
+  private async tryAddToBridge(
     bridgeId: string,
     channelId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.ariClient.addChannelToBridge(bridgeId, channelId);
-    } catch (err) {
-      this.emit("call.rejected", {
-        channelId,
-        reason: "bridge_attach_failed",
-        error: err instanceof Error ? err.message : String(err),
-      });
+      return true;
+    } catch {
+      return false;
     }
   }
 

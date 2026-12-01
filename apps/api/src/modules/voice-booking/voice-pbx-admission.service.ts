@@ -1,20 +1,31 @@
-import { randomUUID } from "node:crypto";
-
 import { Injectable, Logger } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
 
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
+import { VOICE_CAPABILITY_ISSUE_SCOPE } from "../../common/auth/voice-capability.service";
 import {
   JwtKeyAlgorithmMismatchError,
   JwtKeyRetiredError,
   JwtUnknownKeyError,
   SigningKeyRing,
 } from "../../common/auth/signing-key-ring";
+import { VoiceBookingRepository } from "./voice-booking.repository";
 import {
   VoiceLineScopeService,
   type TrustedCallAdmission,
 } from "./voice-line-scope.service";
+
+export interface PbxTrustedCallAdmission extends TrustedCallAdmission {
+  /** The stable identity of the call ATTEMPT itself (Asterisk's own
+   * channel id for the inbound carrier leg) -- distinct from
+   * `providerAccountId`/`dnis`, which only identify the trunk/line a call
+   * reached, not which specific call this is. Required so a retried
+   * admission request for the exact same call (an ARI controller restart,
+   * a timed-out HTTP call retried) resolves to the SAME durable admission
+   * record/session id instead of minting an unrelated new one. */
+  providerCallId: string;
+}
 
 /**
  * UV-PBX-002 / SD §4.1 step 2 + §4.3: the real call-authority issuer the
@@ -215,7 +226,10 @@ function parseCallAuthorityTokenClaims(
 export class VoicePbxAdmissionService {
   private readonly logger = new Logger(VoicePbxAdmissionService.name);
 
-  constructor(private readonly lineScope: VoiceLineScopeService) {}
+  constructor(
+    private readonly lineScope: VoiceLineScopeService,
+    private readonly repository: VoiceBookingRepository,
+  ) {}
 
   private getIssuer(): string {
     return process.env.VOICE_PBX_ADMISSION_ISSUER?.trim() || DEFAULT_ISSUER;
@@ -223,26 +237,53 @@ export class VoicePbxAdmissionService {
 
   /**
    * `identity` must already be an authenticated `actorType=system` workload
-   * principal (the ARI controller's own workload identity, verified by the
-   * standard stage-1 guard before this is ever called) -- this method never
-   * accepts a client-declared actor. `admission` must likewise already be
-   * resolved by the caller from Asterisk's own verified channel identity
-   * (the matched PJSIP endpoint name and the Stasis `EXTEN` dialplan
-   * argument), never from a caller-presented SIP header or request field:
-   * there is nothing in `TrustedCallAdmission` for a spoofed/hidden ANI,
-   * cross-tenant header, or unknown peer to influence, and
+   * principal holding `voice:capability:issue` (the same scope every
+   * other worker-to-API bootstrap route here already requires) -- the ARI
+   * controller's own workload identity, verified by the standard stage-1
+   * guard before this is ever called. This method never accepts a
+   * client-declared actor, and an authenticated-but-unscoped workload is
+   * rejected just as closed as an unauthenticated one: holding a valid
+   * identity token is not by itself evidence of entitlement to mint call
+   * authority. `admission` must likewise already be resolved by the
+   * caller from Asterisk's own verified channel identity (the matched
+   * PJSIP endpoint name, the Stasis `EXTEN` dialplan argument, and the
+   * channel's own id as `providerCallId`), never from a caller-presented
+   * SIP header or request field: there is nothing in
+   * `PbxTrustedCallAdmission` for a spoofed/hidden ANI, cross-tenant
+   * header, or unknown peer to influence, and
    * `VoiceLineScopeService.resolveLineScope` fails closed (never guesses)
    * on zero or more than one match.
+   *
+   * Durably idempotent on `(providerAccountId, providerCallId)` via
+   * `VoiceBookingRepository.insertCallAdmission`'s own unique index
+   * (`uq_voice_call_admission_provider`) -- a retried admission request
+   * for the exact same call, from ANY service instance, always resolves
+   * to the SAME ledger row and therefore the SAME session id this method
+   * returns, never a fresh/unrelated one. The minted `sessionId` is this
+   * ledger row's own `admissionId`, not a `voice.session` row id: no
+   * production path creates `voice.session` rows yet (SD §4.1 step 2's
+   * own real session persistence remains a separate, still-missing piece
+   * -- apps/api has no application-code write path to `voice.session` at
+   * all today), so `voice.call_admission.voice_session_id` is left
+   * unset here rather than populated with a value that would violate its
+   * own foreign key.
    */
   async admitCall(
     identity: BootstrapRequestIdentity | null | undefined,
-    admission: TrustedCallAdmission,
+    admission: PbxTrustedCallAdmission,
   ): Promise<VoicePbxCallAdmissionResult> {
     if (!identity || identity.actorType !== "system") {
       throw new ApiRequestError(
         403,
         "VOICE_PBX_INVALID_ACTOR",
         "PBX call admission may only be requested by an authenticated workload service principal (actorType=system).",
+      );
+    }
+    if (!identity.scopes?.includes(VOICE_CAPABILITY_ISSUE_SCOPE)) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_INVALID_ACTOR",
+        `Workload principal is missing the '${VOICE_CAPABILITY_ISSUE_SCOPE}' scope required to request PBX call admission.`,
       );
     }
     const principalId = identity.principalId ?? identity.actorId;
@@ -256,13 +297,22 @@ export class VoicePbxAdmissionService {
 
     const resolved = await this.lineScope.resolveLineScope(admission);
 
-    // Every admitted call gets a freshly generated session id that is
-    // never reused -- there is no earlier call for this exact id whose
-    // authority a later admission could ever need to supersede, so a fixed
-    // epoch of 1 is always correct here (unlike
+    const admissionRecord = await this.repository.insertCallAdmission({
+      providerAccountId: admission.providerAccountId,
+      providerCallId: admission.providerCallId,
+      receivedAt: new Date().toISOString(),
+      lineBindingId: resolved.lineBinding.lineBindingId,
+      brandId: resolved.resourceScope.brandId,
+      outcome: "admitted",
+    });
+    const sessionId = admissionRecord.admissionId;
+
+    // Every call id is admitted at most once (the ledger's own unique
+    // index enforces that); a fixed epoch of 1 is always correct here --
+    // there is no earlier call for this exact session id whose authority
+    // a later admission could ever need to supersede (unlike
     // `VoiceMediaSessionAuthority`'s general session-id-reuse fencing,
     // which this still composes with on the media-worker side).
-    const sessionId = randomUUID();
     const epoch = 1;
     const ttlSeconds = Number(
       process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS ??
@@ -278,7 +328,7 @@ export class VoicePbxAdmissionService {
     });
 
     this.logger.log(
-      `PBX call admitted: providerAccountId=${admission.providerAccountId} dnis=${admission.dnis} -> sessionId=${sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
+      `PBX call admitted: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} dnis=${admission.dnis} -> sessionId=${sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
     );
 
     return {

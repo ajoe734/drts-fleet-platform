@@ -397,6 +397,82 @@ export class VoiceApiClient {
     );
   }
 
+  /**
+   * UV-PBX-002: the real network half of `PbxAdmissionPort`
+   * (apps/voice-media-worker/src/pbx/stasis-call-controller.ts) --
+   * exchanges this worker's own stage-1 workload identity for apps/api's
+   * `VoicePbxAdmissionService.admitCall` result (SD §4.1 step 2's
+   * previously-missing provider webhook). `admission` carries only the
+   * facts the ARI controller itself derived from Asterisk's own verified
+   * channel identity (the matched PJSIP endpoint, the Stasis `EXTEN`
+   * argument, and the channel's own id as `providerCallId`) -- this
+   * client adds no authority of its own beyond the workload identity
+   * token every other call here already uses.
+   */
+  async admitPbxCall(
+    admission: {
+      providerAccountId: string;
+      dnis: string;
+      providerCallId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    sessionId: string;
+    callAuthorityToken: string;
+    epoch: number;
+    expiresIn: number;
+    lineBindingId: string;
+    brandId: string;
+  }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      "/callcenter/voice/pbx/admissions",
+      admission,
+      signal,
+    );
+  }
+
+  /**
+   * The verification half of the same boundary -- backs
+   * `apps/voice-media-worker/src/pbx/pbx-call-authority-verifier.ts`'s
+   * production `VoiceCallAuthorityVerifier`, since this worker holds no
+   * signing-key material of its own and must resolve a presented
+   * call-authority token through apps/api instead of verifying it
+   * offline.
+   */
+  async verifyPbxCallAuthority(
+    token: string,
+    operation: "admit" | "finalize",
+    signal?: AbortSignal,
+  ): Promise<{
+    principalId: string;
+    sessionId: string;
+    epoch: number;
+    scope: { brandId: string; callId: string; recordingId: string; legId: string } | undefined;
+  }> {
+    const result = await this.requestWithWorkloadIdentity<{
+      claims: {
+        principalId: string;
+        sessionId: string;
+        epoch: number;
+        scope:
+          | {
+              brandId: string;
+              callId: string;
+              recordingId: string;
+              legId: string;
+            }
+          | undefined;
+      };
+    }>(
+      "POST",
+      "/callcenter/voice/pbx/call-authority/verify",
+      { token, operation },
+      signal,
+    );
+    return result.claims;
+  }
+
   async getSession(
     voiceSessionId: string,
     signal?: AbortSignal,

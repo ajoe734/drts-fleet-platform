@@ -45,3 +45,20 @@ export {
   PbxCallAuthorityVerifier,
   createPbxCallAuthorityVerifierFromEnv,
 } from "./pbx-call-authority-verifier";
+export { createPbxAdmissionPortFromEnv } from "./pbx-admission-client";
+export {
+  type PbxWebSocketEvent,
+  type PbxWebSocketFactory,
+  type PbxWebSocketLike,
+  createNativePbxWebSocketFactory,
+} from "./pbx-websocket-transport";
+export { AriHttpClient, AriHttpError } from "./ari-http-client";
+export {
+  AriEventStreamClient,
+  type AriEventStreamConfig,
+} from "./ari-event-stream";
+export {
+  ExternalMediaSocket,
+  type ExternalMediaSocketCallbacks,
+} from "./external-media-socket";
+export { PbxGateway, createPbxGatewayFromEnv, type PbxGatewayConfig } from "./pbx-gateway";
