@@ -1,10 +1,10 @@
 import {
   ALLOWED_CODECS,
   ALLOWED_DTMF_MODES,
+  ALLOWED_PILOT_MACHINE_TYPES,
   ALLOWED_PTIME_MS,
   ALLOWED_SERVICE_ACCOUNT_ROLES,
   DISALLOWED_SERVICE_ACCOUNT_ROLES,
-  GCE_MACHINE_TYPE_PATTERN,
   IAP_ADMIN_CIDR,
   LOCAL_BIND_ADDRESSES,
   MAX_OPTIONS_QUALIFY_SECONDS,
@@ -474,14 +474,16 @@ export function validateVoicePbxPilotConfig(
     }
   }
 
-  // --- GCE: machine type must be a real, resolvable GCE machine type (an
-  // arbitrary string like "garbage" previously rendered successfully) ---
+  // --- GCE: machine type must be on the explicit pilot allowlist (a regex
+  // like "family-standard-\d+" previously accepted impossible vCPU counts
+  // such as e2-standard-0/n2-standard-999, and Arm-only families like t2a
+  // that can never pair with this template's fixed amd64 image) (F6) ---
   if (
     isNonEmptyString(gce?.machineType) &&
-    !GCE_MACHINE_TYPE_PATTERN.test(gce.machineType)
+    !ALLOWED_PILOT_MACHINE_TYPES.has(gce.machineType)
   ) {
     errors.push(
-      `gce.machineType "${gce.machineType}" is not a recognized GCE machine type (allowed: general-purpose/compute-optimized/memory-optimized predefined families, or "custom-<vCPUs>-<memoryMb>"); accelerator-optimized families are excluded since gce.gpuCount must be 0 (F6)`,
+      `gce.machineType "${gce.machineType}" is not an approved pilot machine type (allowed: ${[...ALLOWED_PILOT_MACHINE_TYPES].join(", ")}); every entry is a real x86/amd64 predefined type compatible with this template's fixed amd64 image and the pilot's no-GPU sizing assumption (F6)`,
     );
   }
 

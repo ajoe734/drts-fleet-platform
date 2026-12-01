@@ -284,8 +284,33 @@ function renderSecretIamBindingYaml(
   ].join("\n");
 }
 
+/**
+ * Maps carrier.tls's two Secret Manager refs to the filesystem destination
+ * pjsip.conf's transport-carrier section reads them from (see
+ * renderTlsTransportFields), so the deploy-time secret materializer knows
+ * which secret to write to which path. Empty when signalingTransport is not
+ * tls, since there is no TLS material to materialize in that case (F4/F6).
+ */
+function renderTlsSecretMaterializationYaml(
+  config: VoicePbxPilotConfig,
+): string {
+  const { carrier } = config;
+  if (carrier.signalingTransport !== "tls") {
+    return "  null";
+  }
+  const tls = carrier.tls!;
+  return [
+    "  cert:",
+    `    secret: ${secretManagerResourcePath(tls.certSecretRef)}`,
+    `    destination: ${tls.certFile}`,
+    "  privKey:",
+    `    secret: ${secretManagerResourcePath(tls.privKeySecretRef)}`,
+    `    destination: ${tls.privKeyFile}`,
+  ].join("\n");
+}
+
 export function renderSecretManagerPlan(config: VoicePbxPilotConfig): string {
-  const { secrets, gce } = config;
+  const { secrets, gce, carrier } = config;
   const bindings = [
     renderSecretIamBindingYaml(secrets.ariPassword, gce.serviceAccountEmail),
   ];
@@ -297,9 +322,22 @@ export function renderSecretManagerPlan(config: VoicePbxPilotConfig): string {
       ),
     );
   }
+  if (carrier.signalingTransport === "tls") {
+    const tls = carrier.tls!;
+    bindings.push(
+      renderSecretIamBindingYaml(tls.certSecretRef, gce.serviceAccountEmail),
+    );
+    bindings.push(
+      renderSecretIamBindingYaml(
+        tls.privKeySecretRef,
+        gce.serviceAccountEmail,
+      ),
+    );
+  }
   return substitute(readTemplate("secret-manager-plan.yaml.template"), {
     SECRET_REF_ARI_PASSWORD: secrets.ariPassword,
     SECRET_REF_SIP_DIGEST_PASSWORD: secrets.sipDigestPassword ?? "null",
+    TLS_SECRET_MATERIALIZATION: renderTlsSecretMaterializationYaml(config),
     SECRET_IAM_BINDINGS: bindings.join("\n"),
   });
 }

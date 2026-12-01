@@ -370,12 +370,34 @@ export const invalidVoicePbxPilotConfigs: InvalidPilotFixture[] = [
   {
     name: "machineType is not a recognized GCE machine type (F6)",
     config: { ...clone(), gce: { ...clone().gce, machineType: "garbage" } },
-    expectedErrorSubstring: "is not a recognized GCE machine type",
+    expectedErrorSubstring: "is not an approved pilot machine type",
   },
   {
     name: "machineType is an accelerator-optimized family (F6)",
     config: { ...clone(), gce: { ...clone().gce, machineType: "a2-highgpu-1g" } },
-    expectedErrorSubstring: "is not a recognized GCE machine type",
+    expectedErrorSubstring: "is not an approved pilot machine type",
+  },
+  {
+    // Matches the regex's family-standard-\d{1,3} shape but no GCE
+    // predefined machine type is ever sold with 0 vCPUs (reviewer repro).
+    name: "machineType has a nonexistent zero vCPU count (F6)",
+    config: { ...clone(), gce: { ...clone().gce, machineType: "e2-standard-0" } },
+    expectedErrorSubstring: "is not an approved pilot machine type",
+  },
+  {
+    // Matches the same shape but no GCE predefined machine type is ever
+    // sold with 999 vCPUs (reviewer repro).
+    name: "machineType has a nonexistent, oversized vCPU count (F6)",
+    config: { ...clone(), gce: { ...clone().gce, machineType: "n2-standard-999" } },
+    expectedErrorSubstring: "is not an approved pilot machine type",
+  },
+  {
+    // t2a is Ampere Altra Arm64; gce-instance.yaml.template always renders
+    // image: ubuntu-2404-lts-amd64, so this pairing could never actually be
+    // created even though the type string itself is real (reviewer repro).
+    name: "machineType is an Arm family incompatible with the fixed amd64 image (F6)",
+    config: { ...clone(), gce: { ...clone().gce, machineType: "t2a-standard-2" } },
+    expectedErrorSubstring: "is not an approved pilot machine type",
   },
   {
     name: "serviceAccountEmail is not a GCP service account email (F6)",

@@ -67,16 +67,36 @@ export const SERVICE_ACCOUNT_EMAIL_PATTERN =
   /^[a-z][a-z0-9-]{4,28}[a-z0-9]@(?<project>[a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$/;
 
 /**
- * GCE machine type naming convention for predefined general-purpose,
- * compute-optimized, and memory-optimized families, or
- * "custom-<vCPUs>-<memoryMb>". Deliberately excludes every
- * accelerator-optimized family (a2, a3, g2, ...): this pilot's gce.gpuCount
- * is pinned to 0, and a machine type from one of those families can never
- * actually be requested with zero attached GPUs, so allowing it here would
- * validate a plan that GCE itself would reject at creation time (F6).
+ * Explicit, offline allowlist of real GCE predefined machine types approved
+ * for this pilot's sizing assumption (no GPU, modest boot disk — see
+ * MIN/MAX_PILOT_BOOT_DISK_GB). A regex like "family-standard-\d+" previously
+ * matched impossible sizes (e2-standard-0, n2-standard-999 — no such vCPU
+ * count is ever sold) and Arm-only families (t2a-*), which can never be
+ * paired with this template's fixed `image: ubuntu-2404-lts-amd64` in
+ * gce-instance.yaml.template — GCE itself would reject that combination at
+ * creation time (F6). Every entry below is a real x86/amd64 predefined type
+ * at or below the pilot's modest capacity assumption; accelerator-optimized
+ * families (a2, a3, g2, ...) are excluded since gce.gpuCount must be 0, and
+ * memory-optimized families (m1, m2, ...) are excluded as oversized for a
+ * pilot. An offline allowlist suffices here since adding a genuinely new
+ * approved pilot size is a deliberate, reviewed change, not a runtime value.
+ * https://docs.cloud.google.com/compute/docs/general-purpose-machines
+ * https://docs.cloud.google.com/compute/docs/instances/arm-on-compute
  */
-export const GCE_MACHINE_TYPE_PATTERN =
-  /^(?:(?:e2|n1|n2|n2d|n4|c2|c2d|c3|c3d|c4|c4a|c4d|m1|m2|m3|m4|t2a|t2d)-(?:micro|small|medium|standard-\d{1,3}|highmem-\d{1,3}|highcpu-\d{1,3})|custom-\d{1,3}-\d{3,6})$/;
+export const ALLOWED_PILOT_MACHINE_TYPES: ReadonlySet<string> = new Set([
+  "e2-micro",
+  "e2-small",
+  "e2-medium",
+  "e2-standard-2",
+  "e2-standard-4",
+  "e2-standard-8",
+  "n2-standard-2",
+  "n2-standard-4",
+  "n2-standard-8",
+  "n1-standard-1",
+  "n1-standard-2",
+  "n1-standard-4",
+]);
 
 /**
  * Full GCP network resource path, e.g.

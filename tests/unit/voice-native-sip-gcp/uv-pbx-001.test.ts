@@ -330,6 +330,92 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     );
   });
 
+  it("materializes carrier.tls's cert/privKey Secret Manager refs to their pjsip.conf destinations (F4/F6)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const secretPlan = result.files["secret-manager-plan.yaml"];
+    expect(secretPlan).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert",
+    );
+    expect(secretPlan).toContain(
+      "destination: /etc/asterisk/keys/carrier-cert.pem",
+    );
+    expect(secretPlan).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key",
+    );
+    expect(secretPlan).toContain(
+      "destination: /etc/asterisk/keys/carrier-key.pem",
+    );
+  });
+
+  it("grants per-secret IAM bindings for the TLS cert/privKey secrets too, not just the password secrets (F4/F6)", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const secretPlan = result.files["secret-manager-plan.yaml"];
+    expect(secretPlan).toContain(
+      "- secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert\n    role: roles/secretmanager.secretAccessor\n    member: serviceAccount:drts-voice-gateway@example-voice-pbx-pilot.iam.gserviceaccount.com",
+    );
+    expect(secretPlan).toContain(
+      "- secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key\n    role: roles/secretmanager.secretAccessor\n    member: serviceAccount:drts-voice-gateway@example-voice-pbx-pilot.iam.gserviceaccount.com",
+    );
+    // TLS bindings must never carry a /versions/... suffix, same invariant
+    // as the password-secret bindings above.
+    expect(secretPlan).not.toMatch(/- secret: .*tls-(?:cert|key)\/versions\//);
+  });
+
+  it("changes the rendered secret-manager-plan output when carrier.tls's secret refs change — they are not discarded (F4/F6)", () => {
+    const baseline = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!baseline.ok) throw new Error("expected ok render result");
+
+    const alternate = cloneValidConfig();
+    alternate.carrier.tls!.certSecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert-alt/versions/latest";
+    alternate.carrier.tls!.privKeySecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key-alt/versions/latest";
+    const changed = renderVoicePbxPilot(alternate);
+    if (!changed.ok) throw new Error("expected ok render result");
+
+    expect(changed.files["secret-manager-plan.yaml"]).not.toEqual(
+      baseline.files["secret-manager-plan.yaml"],
+    );
+    expect(changed.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert-alt",
+    );
+    expect(changed.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key-alt",
+    );
+    // Every other rendered artifact is untouched by a Secret Manager
+    // reference change — only the plan that actually links secrets changes.
+    expect(changed.files["pjsip.conf"]).toEqual(baseline.files["pjsip.conf"]);
+  });
+
+  it("renders TLS secret materialization/bindings independently of authMode — TLS+ip-auth is not an unsupported combination (F4/F6)", () => {
+    const result = renderVoicePbxPilot(ipAuthModeConfig());
+    if (!result.ok) throw new Error("expected ok render result");
+    const secretPlan = result.files["secret-manager-plan.yaml"];
+    expect(secretPlan).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert",
+    );
+    expect(secretPlan).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key",
+    );
+    // ip-auth mode has no registered Contact, so no SIP digest secret.
+    expect(secretPlan).not.toContain("drts-voice-sip-digest");
+  });
+
+  it("materializes nothing for TLS in non-TLS transport mode (no certSecretRef/privKeySecretRef to link)", () => {
+    const config = cloneValidConfig();
+    config.carrier.signalingTransport = "udp";
+    config.carrier.nonTlsExceptionReason = "pilot bench test over plain UDP";
+    delete config.carrier.tls;
+    const result = renderVoicePbxPilot(config);
+    if (!result.ok) throw new Error("expected ok render result");
+    expect(result.files["secret-manager-plan.yaml"]).toContain("tls:\n  null");
+    expect(result.files["secret-manager-plan.yaml"]).not.toContain(
+      "drts-voice-tls",
+    );
+  });
+
   it("scopes each Secret Manager IAM binding to its own secret resource, not an unscoped project-wide grant (F6)", () => {
     const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
     if (!result.ok) throw new Error("expected ok render result");
