@@ -71,6 +71,9 @@ export function createNativePassengerBootstrap(
       baseUrl: config.baseUrl,
       callbackUri: config.callbackUri,
       mode: "configured",
+      ...(config.rehearsalLoginOrigin
+        ? { rehearsalLoginOrigin: config.rehearsalLoginOrigin }
+        : {}),
       bookingMap: createNativePassengerBookingMap(),
       ...(renderRideMap ? { renderRideMap } : {}),
       renderPaymentFields: (props) => <NativeEcpayHostedFields {...props} />,

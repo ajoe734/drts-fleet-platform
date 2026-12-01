@@ -37,6 +37,7 @@ export interface PassengerLoginScreenProps {
   mode: "configured" | "demo";
   /** Synthetic fixture hint, visible only in explicit demo mode. */
   demoOtpHint?: string;
+  rehearsalLoginOrigin?: string;
   sessionMessage?: string;
   onSupport?: () => void | Promise<void>;
   onAuthenticated(account: PassengerAccount): void | Promise<void>;
@@ -344,6 +345,55 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     setError(null);
     setInfo(null);
   }
+  const rehearsalOrigin = props.rehearsalLoginOrigin
+    ?.trim()
+    .replace(/\/+$/, "");
+  async function quickRehearsalLogin() {
+    if (busy || demo || !rehearsalOrigin) return;
+    setBusy("request");
+    setError(null);
+    setInfo(null);
+    try {
+      const candidatePhone = `09000000${String(Math.floor(10 + Math.random() * 89))}`;
+      const res = await fetch(
+        `${rehearsalOrigin}/api/passenger-app/review-demo/otp`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: rehearsalOrigin,
+          },
+          body: JSON.stringify({ target: candidatePhone }),
+        },
+      );
+      const payload = (await res.json()) as {
+        data?: { challenge?: string; code?: string };
+      };
+      const otpChallenge = payload?.data?.challenge;
+      const otpCode = payload?.data?.code;
+      if (!res.ok || !otpChallenge || !otpCode) {
+        setError("測試帳號驗證碼暫時無法取得，請稍後再試。");
+        return;
+      }
+      setBusy("verify");
+      const result = await session.verifyOtp({
+        target: candidatePhone,
+        provider: "phone",
+        challenge: otpChallenge,
+        code: otpCode,
+      });
+      if (result.result !== "logged_in") {
+        setError("尚未完成登入，請重新嘗試。");
+        return;
+      }
+      setNeedsAccount(true);
+      await readAccount();
+    } catch (cause) {
+      setError(failureMessage(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
   const submittedTarget =
     provider === "phone" ? target.replace(/[\s-]/g, "") : target.trim();
   const validTarget =
@@ -584,6 +634,14 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
                     onPress={() => oauth(item)}
                   />
                 ))}
+                {!demo && rehearsalOrigin && (
+                  <Action
+                    id="auth-quick-rehearsal-login"
+                    label="測試帳號一鍵登入（共用測試環境）"
+                    disabled={busy !== null}
+                    onPress={quickRehearsalLogin}
+                  />
+                )}
               </View>
             )
           )}

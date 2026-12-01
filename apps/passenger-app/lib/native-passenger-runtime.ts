@@ -97,6 +97,7 @@ export interface NativePassengerRuntimeOptions {
   newRequestId(): string;
   now?: () => number;
   demoOtpHint?: string;
+  rehearsalLoginOrigin?: string;
   policy?: PassengerAccountScreenProps["policy"];
   renderRideMap?: NativeP5ScreenProps["renderMap"];
   events?: {

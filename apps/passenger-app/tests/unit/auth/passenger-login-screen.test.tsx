@@ -480,4 +480,28 @@ describe("Native login rendered actions with real shared clients and injected ex
     expect(me).toBe(2);
     expect(present(r, "auth-error")).toBe(false);
   });
+
+  it("hides rehearsal quick-login by default and exposes it only when rehearsalLoginOrigin is configured", async () => {
+    const f = fixture(["phone", "email"]);
+    const defaultRender = await mount(f, "configured");
+    expect(present(defaultRender, "auth-quick-rehearsal-login")).toBe(false);
+
+    let configuredRender: any;
+    await act(async () => {
+      configuredRender = create(
+        <PassengerLoginScreen
+          auth={f.auth}
+          session={f.session}
+          passenger={f.passenger}
+          browser={f.browser}
+          callbackUri={callbackUri}
+          mode="configured"
+          rehearsalLoginOrigin="https://rehearsal.example.invalid/"
+          onAuthenticated={f.onAuthenticated}
+        />,
+      );
+      renderers.push(configuredRender);
+    });
+    expect(present(configuredRender, "auth-quick-rehearsal-login")).toBe(true);
+  });
 });

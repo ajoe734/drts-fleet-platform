@@ -299,6 +299,9 @@ function ApplicationBody() {
             ? { onSupport: () => runtime.contactSupport() }
             : {})}
           {...(options.demoOtpHint ? { demoOtpHint: options.demoOtpHint } : {})}
+          {...(options.rehearsalLoginOrigin
+            ? { rehearsalLoginOrigin: options.rehearsalLoginOrigin }
+            : {})}
           onAuthenticated={(account) =>
             runtime.authenticate(account, state.identityVersion)
           }
