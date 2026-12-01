@@ -1,5 +1,7 @@
 import { EventEmitter } from "node:events";
 
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
 import type { AriClient } from "./ari-client";
 import type {
   AriChannelDtmfReceivedEvent,
@@ -37,6 +39,16 @@ export interface PbxTrustedCallAdmission {
 export interface PbxCallAdmission {
   sessionId: string;
   callAuthorityToken: string;
+  /** The real `voice-tool-gateway` line capability apps/api's
+   * `VoicePbxAdmissionService.admitCall` mints for this call's canonical
+   * session via the existing `VoiceCapabilityService.issue` -- distinct
+   * from `callAuthorityToken` (this controller's own narrower
+   * admit/finalize media-worker-session boundary). The real
+   * `PbxAdmissionPort` (`pbx-admission-client.ts`) always populates this;
+   * optional only so synthetic test doubles exercising this controller's
+   * own ARI/bridge lifecycle (unrelated to capability issuance) are not
+   * forced to fabricate one. */
+  lineCapability?: VoiceCapabilityTokenEnvelope;
 }
 
 /** Port to the real admission webhook
@@ -69,6 +81,7 @@ interface CallState {
   phase: CallPhase;
   sessionId?: string;
   callAuthorityToken?: string;
+  lineCapability?: VoiceCapabilityTokenEnvelope;
   bridgeId?: string;
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
@@ -249,6 +262,9 @@ export class StasisCallController extends EventEmitter {
 
     call.sessionId = admission.sessionId;
     call.callAuthorityToken = admission.callAuthorityToken;
+    if (admission.lineCapability) {
+      call.lineCapability = admission.lineCapability;
+    }
     call.phase = "bridging";
 
     try {

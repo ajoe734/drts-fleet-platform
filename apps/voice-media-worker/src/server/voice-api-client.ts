@@ -423,6 +423,12 @@ export class VoiceApiClient {
     expiresIn: number;
     lineBindingId: string;
     brandId: string;
+    /** The real `voice-tool-gateway` capability apps/api's
+     * `VoicePbxAdmissionService.admitCall` mints via the existing
+     * `VoiceCapabilityService.issue`, bound to this call's canonical
+     * session/scope/route-version/lease -- the same envelope shape
+     * `issueCapability` above already returns. */
+    lineCapability: VoiceCapabilityTokenEnvelope;
   }> {
     return this.requestWithWorkloadIdentity(
       "POST",

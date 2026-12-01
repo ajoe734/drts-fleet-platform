@@ -21,6 +21,7 @@ export function createPbxAdmissionPortFromEnv(
       return {
         sessionId: result.sessionId,
         callAuthorityToken: result.callAuthorityToken,
+        lineCapability: result.lineCapability,
       };
     },
   };

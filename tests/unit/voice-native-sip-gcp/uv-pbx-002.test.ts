@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
+
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
 import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type {
   VoiceBookingRepository,
@@ -226,7 +229,18 @@ type FakeSessionRow = {
   line_binding_id: string;
   route_profile_id: string;
   route_profile_version: number;
+  lease_epoch: number;
 };
+
+/** The same (profileId, version) pair `VoicePbxAdmissionService`'s own
+ * `DEFAULT_ROUTE_PROFILE_ID`/`DEFAULT_ROUTE_PROFILE_VERSION` fall back to
+ * when no env override is set -- `createFakeVoiceDb` pre-seeds exactly
+ * this pair as "already durably published" so every test below that does
+ * not care about route-profile publication specifically keeps working
+ * unchanged; `ensureRouteProfile` now only ever READS this table (SD
+ * §9.1), it never auto-publishes a missing version. */
+const DEFAULT_ROUTE_PROFILE_ID = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_ROUTE_PROFILE_VERSION = 1;
 
 /**
  * An in-memory double of the exact tables/queries
@@ -241,6 +255,10 @@ type FakeSessionRow = {
  */
 function createFakeVoiceDb() {
   const routeProfiles = new Map<string, { profileId: string; version: number }>();
+  routeProfiles.set(
+    `${DEFAULT_ROUTE_PROFILE_ID}:${DEFAULT_ROUTE_PROFILE_VERSION}`,
+    { profileId: DEFAULT_ROUTE_PROFILE_ID, version: DEFAULT_ROUTE_PROFILE_VERSION },
+  );
   const crmCalls = new Map<string, Record<string, unknown>>();
   const sessions = new Map<string, FakeSessionRow>();
   const ledger = new Map<string, FakeLedgerRow>();
@@ -249,11 +267,13 @@ function createFakeVoiceDb() {
   const query = async (sql: string, values: unknown[] = []) => {
     const text = sql.replace(/\s+/g, " ").trim();
 
-    if (text.startsWith("INSERT INTO voice.route_profile")) {
+    if (text.startsWith("SELECT") && text.includes("FROM voice.route_profile")) {
       const [profileId, version] = values as [string, number];
-      const key = `${profileId}:${version}`;
-      if (!routeProfiles.has(key)) routeProfiles.set(key, { profileId, version });
-      return { rows: [], rowCount: 1 };
+      const row = routeProfiles.get(`${profileId}:${version}`);
+      return {
+        rows: row ? [{ profile_id: row.profileId, version: row.version }] : [],
+        rowCount: row ? 1 : 0,
+      };
     }
 
     if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
@@ -297,6 +317,7 @@ function createFakeVoiceDb() {
         line_binding_id: lineBindingId,
         route_profile_id: routeProfileId,
         route_profile_version: routeProfileVersion,
+        lease_epoch: 0,
       };
       sessions.set(key, row);
       return { rows: [row], rowCount: 1 };
@@ -333,7 +354,7 @@ function createFakeVoiceDb() {
         outcome: "admitted",
         voice_session_id: voiceSessionId,
       });
-      return { rows: [], rowCount: 1 };
+      return { rows: [{ admission_id: admissionId }], rowCount: 1 };
     }
 
     throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
@@ -365,6 +386,12 @@ function fakeRepository(overrides: {
   };
 }
 
+/** Real `VoiceCapabilityService` (not a fake) -- `VoicePbxAdmissionService`
+ * must leave admission holding a capability the existing issuer/guard pair
+ * actually verifies, so the issuer under test here must be the real one,
+ * not a stand-in. It has no DB/constructor dependency of its own. */
+const capabilityIssuer = new VoiceCapabilityService();
+
 const LINE_BINDING: VoiceLineBindingRecord = {
   lineBindingId: "lb-1",
   providerAccountId: "carrier-trunk",
@@ -377,7 +404,7 @@ const LINE_BINDING: VoiceLineBindingRecord = {
 };
 
 const RESOURCE_SCOPE: VoiceResourceScopeRecord = {
-  scopeId: "scope-1",
+  scopeId: "22222222-2222-4222-8222-222222222222",
   brandId: "brand-1",
   operatingUnitId: null,
   runtimeMapping: {},
@@ -399,6 +426,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     const result = await service.admitCall(systemIdentity("ari-controller-1"), {
@@ -434,12 +462,34 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const sessionRow = repository.db.sessions.get("carrier-trunk:chan-1");
     expect(sessionRow).toBeTruthy();
     expect(sessionRow!.voice_session_id).toBe(result.sessionId);
-    expect(sessionRow!.resource_scope_id).toBe("scope-1");
+    expect(sessionRow!.resource_scope_id).toBe("22222222-2222-4222-8222-222222222222");
     expect(sessionRow!.line_binding_id).toBe("lb-1");
 
-    const crmCall = repository.db.crmCalls.get("carrier-trunk:chan-1");
+    // `deriveCallId` hashes the whole (providerAccountId, providerCallId)
+    // tuple (Codex review f057a2b93ef5, finding 2) -- never a truncated
+    // concatenation two legally distinct tuples could collide on.
+    const expectedCallId = createHash("sha256")
+      .update("carrier-trunk\u0000chan-1")
+      .digest("hex");
+    const crmCall = repository.db.crmCalls.get(expectedCallId);
     expect(crmCall).toBeTruthy();
     expect((crmCall as any).voiceSessionId).toBe(result.sessionId);
+
+    // SD §4.2 stage 2: a normal PBX call must leave admission holding the
+    // same `voice-tool-gateway` capability the existing issuer/guard pair
+    // actually verifies, bound to this call's real canonical session/scope
+    // (Codex review f057a2b93ef5, finding 3).
+    expect(result.lineCapability?.token).toBeTruthy();
+    const capabilityClaims = capabilityIssuer.verify(
+      result.lineCapability.token,
+    );
+    expect(capabilityClaims.voiceSessionId).toBe(result.sessionId);
+    expect(capabilityClaims.resourceScopeId).toBe("22222222-2222-4222-8222-222222222222");
+    expect(capabilityClaims.routeProfileVersion).toBe(
+      DEFAULT_ROUTE_PROFILE_VERSION,
+    );
+    expect(capabilityClaims.leaseEpoch).toBe(0);
+    expect(capabilityClaims.scopes).toContain("session_execute");
   });
 
   it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
@@ -447,6 +497,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -466,6 +517,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -485,6 +537,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -505,6 +558,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -528,6 +582,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
     const result = await service.admitCall(systemIdentity("ari-controller-1"), {
       providerAccountId: "carrier-trunk",
@@ -556,6 +611,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
     const result = await service.admitCall(systemIdentity("ari-controller-1"), {
       providerAccountId: "carrier-trunk",
@@ -581,10 +637,12 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const first = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repo),
       repo,
+      capabilityIssuer,
     );
     const second = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repo),
       repo,
+      capabilityIssuer,
     );
 
     const admission = {
@@ -623,6 +681,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -656,6 +715,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
@@ -669,6 +729,87 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(db.sessions.size).toBe(0);
   });
 
+  it("fails closed when a concurrent writer (e.g. a kill-switch/queue 'overflow' decision) commits the admission ledger row for this exact call AFTER this admission's own ledger lookup found nothing -- never issues authority just because this call's own ledger insert lost that race (Codex review f057a2b93ef5, finding 1)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const realQuery = db.query;
+    let ledgerInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.call_admission") &&
+        !ledgerInsertAttempted
+      ) {
+        ledgerInsertAttempted = true;
+        // Simulates `VoicePolicyService`'s own kill-switch/queue-admission
+        // path writing this exact ledger row directly, outside this
+        // transaction, in the window between this admission's own
+        // `lockLedgerRow` (which found nothing) and this insert.
+        db.ledger.set("carrier-trunk:chan-race", {
+          admission_id: "admission-race-winner",
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-race",
+          line_binding_id: "lb-1",
+          brand_id: "brand-1",
+          outcome: "overflow",
+          voice_session_id: null,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-race",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_NOT_ADMITTED" });
+
+    expect(ledgerInsertAttempted).toBe(true);
+    // The winning row's own outcome must govern, completely unmutated --
+    // this service must never flip it to 'admitted' or attach a session.
+    expect(db.ledger.get("carrier-trunk:chan-race")).toMatchObject({
+      outcome: "overflow",
+      voice_session_id: null,
+    });
+  });
+
+  it("fails closed when the configured route profile (profileId, version) was never durably published -- never auto-publishes an empty placeholder to admit a new call (Codex review f057a2b93ef5, finding 4)", async () => {
+    const db = createFakeVoiceDb();
+    db.routeProfiles.clear();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-no-profile",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED" });
+
+    expect(db.routeProfiles.size).toBe(0);
+    expect(db.sessions.size).toBe(0);
+  });
+
   it("rejects a system workload that lacks the voice:capability:issue scope, without ever calling line-scope resolution", async () => {
     const repository = fakeRepository({
       bindings: [LINE_BINDING],
@@ -677,6 +818,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const service = new VoicePbxAdmissionService(
       new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
       repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
     );
 
     await expect(
