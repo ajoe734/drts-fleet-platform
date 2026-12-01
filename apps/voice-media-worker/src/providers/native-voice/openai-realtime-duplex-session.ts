@@ -102,6 +102,27 @@ function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
 }
 
+/** Projects a server-acknowledged `session.updated` session object onto
+ * only the fields an outgoing `session.update` request may carry, dropping
+ * server-assigned response metadata (`id`/`object`/`expires_at`,
+ * `OpenAiRealtimeGaSessionResponseMetadata`) so one connection's
+ * acknowledgement can never leak into a later connection's own
+ * `reconnect()`/`connect()` request (R9, review-41dc21c0/review.md). An
+ * explicit allowlist, not a type cast or rest-spread, so any other
+ * unanticipated response-only field the server adds is dropped too instead
+ * of silently riding along in the real (untyped-at-runtime) JSON. */
+function toClientWritableSessionConfig(session: OpenAiRealtimeGaSessionConfig): OpenAiRealtimeGaSessionConfig {
+  const writable: OpenAiRealtimeGaSessionConfig = { type: "realtime" };
+  if (session.output_modalities !== undefined) writable.output_modalities = session.output_modalities;
+  if (session.instructions !== undefined) writable.instructions = session.instructions;
+  if (session.tools !== undefined) writable.tools = session.tools;
+  if (session.tool_choice !== undefined) writable.tool_choice = session.tool_choice;
+  if (session.temperature !== undefined) writable.temperature = session.temperature;
+  if (session.max_output_tokens !== undefined) writable.max_output_tokens = session.max_output_tokens;
+  if (session.audio !== undefined) writable.audio = session.audio;
+  return writable;
+}
+
 export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   readonly candidateId = "openai_realtime" as const;
 
@@ -622,7 +643,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       case "session.updated": {
-        this.sessionConfig = { ...this.sessionConfig, ...event.session };
+        this.sessionConfig = { ...this.sessionConfig, ...toClientWritableSessionConfig(event.session) };
         return;
       }
       case "response.created": {

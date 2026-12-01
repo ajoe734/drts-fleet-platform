@@ -13,6 +13,7 @@ import type {
 import type {
   NativeVoiceProfile,
   OpenAiRealtimeGaServerEvent,
+  OpenAiRealtimeGaSessionConfig,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/types";
 import { VoiceMediaProviderError } from "../../../apps/voice-media-worker/src/media-provider";
 import {
@@ -928,6 +929,57 @@ describe("UV-NATIVE-001: provider-neutral native duplex session contract", () =>
       await expect(built.session.reconnect()).rejects.toBeInstanceOf(NativeVoiceSessionError);
       expect(built.transports).toHaveLength(0);
     });
+  });
+
+  describe("a full session.updated acknowledgement must not leak into a later connection's own request (R9)", () => {
+    for (const entry of ["reconnect", "connect-after-close"] as const) {
+      for (const acknowledged of [false, true]) {
+        it(
+          `${entry} after ${acknowledged ? "a full documented session.updated acknowledgement" : "no acknowledgement (control)"} ` +
+            "sends only the client-writable config",
+          async () => {
+            const built = buildSession();
+            const first = await connectAndReady(built);
+            const original = first.sentClientEvents()[0]!["session"] as OpenAiRealtimeGaSessionConfig;
+
+            if (acknowledged) {
+              // A synthetic instance of the documented GA session resource
+              // (the response `session` object on `session.created`/
+              // `session.updated`): `id`/`object`/`expires_at` describe
+              // *this* (existing) server-side session -- never a valid
+              // field of a later connection's own `session.update` request
+              // (review-41dc21c0/review.md R9).
+              first.serverEvent({
+                event_id: "evt_session_updated_ack",
+                type: "session.updated",
+                session: {
+                  ...original,
+                  id: "sess_synthetic_old",
+                  object: "realtime.session",
+                  expires_at: 1800000000,
+                },
+              });
+              expect(built.session.isConnected()).toBe(true);
+            }
+
+            if (entry === "connect-after-close") first.close();
+
+            const opening = entry === "reconnect" ? built.session.reconnect() : built.session.connect();
+            const second = built.transports[built.transports.length - 1]!;
+            second.open();
+            await opening;
+
+            const request = second.sentClientEvents()[0]!["session"] as Record<string, unknown>;
+            built.session.terminate();
+
+            for (const serverOnlyKey of ["id", "object", "expires_at"]) {
+              expect(serverOnlyKey in request).toBe(false);
+            }
+            expect(request).toEqual(original);
+          },
+        );
+      }
+    }
   });
 
   describe("pending connection ownership and cancellation", () => {

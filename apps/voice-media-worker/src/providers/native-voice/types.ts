@@ -427,16 +427,28 @@ export type OpenAiRealtimeGaClientEvent =
   | OpenAiRealtimeGaResponseCreateEvent
   | RealtimeResponseCancelEvent;
 
+/** The GA Realtime API always returns these on a session resource
+ * (`session.created`/`session.updated`); they describe the existing
+ * server-side session, never a valid field of an outgoing `session.update`
+ * request (R9, review-41dc21c0/review.md). Optional here only because this
+ * task's synthetic fixtures may omit them -- a real server response always
+ * includes all three. */
+export interface OpenAiRealtimeGaSessionResponseMetadata {
+  id?: string;
+  object?: "realtime.session";
+  expires_at?: number;
+}
+
 export interface OpenAiRealtimeGaSessionCreatedEvent {
   event_id: string;
   type: "session.created";
-  session: OpenAiRealtimeGaSessionConfig & { id: string };
+  session: OpenAiRealtimeGaSessionConfig & OpenAiRealtimeGaSessionResponseMetadata & { id: string };
 }
 
 export interface OpenAiRealtimeGaSessionUpdatedEvent {
   event_id: string;
   type: "session.updated";
-  session: OpenAiRealtimeGaSessionConfig;
+  session: OpenAiRealtimeGaSessionConfig & OpenAiRealtimeGaSessionResponseMetadata;
 }
 
 export interface OpenAiRealtimeGaAudioOutputDeltaEvent {
