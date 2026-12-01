@@ -21,6 +21,22 @@ export type PassengerKnowledgeAuditAction =
 export const PASSENGER_KNOWLEDGE_VISIBILITY = "passenger" as const;
 
 /**
+ * SD §4 step 4: if a second, independently-approved document scores within
+ * this margin of the top hit for the same in-scope query, the retrieval
+ * authors a KNOWLEDGE_CONFLICT instead of silently preferring one -- two
+ * approved sources this close for the same resolved scope is itself the
+ * governance failure the conflict status exists to surface, since this
+ * baseline has no semantic contradiction detector. Lives here (not in
+ * `passenger-knowledge-retrieval.service.ts`, which depends on the
+ * repository) so `passenger-knowledge.repository.ts` can also bound its SQL
+ * by the identical margin without a circular import -- the two must never
+ * drift apart, or the repository's row bound and the retrieval service's
+ * conflict decision would disagree about what "within margin of the top
+ * match" means.
+ */
+export const PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN = 0.15;
+
+/**
  * A single authored, immutable version of a document (infra/migrations
  * V0145 `passenger_knowledge.document_version`). `approvalStatus` here is a
  * read projection of `document_version_status` (the latest audit row for

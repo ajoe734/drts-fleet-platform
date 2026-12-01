@@ -24,11 +24,12 @@ import {
   PassengerKnowledgeRepository,
   type PassengerKnowledgeQueryExecutor,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
-import type {
-  PassengerKnowledgeCandidate,
-  PassengerKnowledgeChunk,
-  PassengerKnowledgeDocumentVersion,
-  PassengerKnowledgeScopeContext,
+import {
+  PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN,
+  type PassengerKnowledgeCandidate,
+  type PassengerKnowledgeChunk,
+  type PassengerKnowledgeDocumentVersion,
+  type PassengerKnowledgeScopeContext,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.types";
 
 // Hosted-CI-only Postgres fixtures (review round 2 dynamic proofs below) need
@@ -43,6 +44,15 @@ const { Pool } = require("pg") as typeof import("pg");
 
 /** Shared random tag so concurrent CI shards' fixtures never collide. */
 const RUN = randomUUID().slice(0, 8);
+
+/** Lets a test pause and resume a concurrently-running async operation. */
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 /**
  * UV-RAG-001: passenger corpus governance, scope hard-filter and Chinese
@@ -595,13 +605,25 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
 
     await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
 
+    const scopeMatchesIndex = capturedText.indexOf("scope_matches AS (");
     const scopeIndex = capturedText.indexOf("dv.tenant_id = $1");
+    const scopeMatchesCloseIndex = capturedText.indexOf("),\n       scored AS (");
     const aliasIndex = capturedText.indexOf("strpos($7, btrim(lower(alias)))");
     const bigramIndex = capturedText.indexOf("unnest($8::text[])");
 
-    expect(scopeIndex).toBeGreaterThan(-1);
-    expect(aliasIndex).toBeGreaterThan(scopeIndex);
-    expect(bigramIndex).toBeGreaterThan(scopeIndex);
+    expect(scopeIndex).toBeGreaterThan(scopeMatchesIndex);
+    expect(scopeMatchesCloseIndex).toBeGreaterThan(scopeIndex);
+    // The alias/bigram bound is computed as columns inside `scope_matches`
+    // (so it runs over rows the trust-scope predicate above it already
+    // restricted), but the actual *filtering* on those columns happens only
+    // in `scored`, a later CTE layered on top of the already scope-filtered
+    // set -- so the bound can never widen or bypass the trust-scope
+    // predicate.
+    expect(aliasIndex).toBeGreaterThan(-1);
+    expect(bigramIndex).toBeGreaterThan(-1);
+    expect(capturedText.indexOf("alias_hit OR bigram_hit_count > 0")).toBeGreaterThan(
+      scopeMatchesCloseIndex,
+    );
 
     expect(capturedValues[0]).toBe(BOUND_SCOPE.tenantId);
     expect(capturedValues[1]).toBe(BOUND_SCOPE.language);
@@ -611,9 +633,11 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
     expect(capturedValues[5]).toBe(BOUND_SCOPE.asOf.toISOString());
     expect(capturedValues[6]).toBe("寵物政策");
     expect(capturedValues[7]).toEqual(lexicalQueryBigrams("寵物政策"));
+    expect(capturedValues[8]).toBe(new Set(lexicalQueryBigrams("寵物政策")).size);
+    expect(capturedValues[9]).toBe(PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN);
   });
 
-  it("review round 3: orders by alias-exact-hit then matched-bigram-count then (document_id, version, ordinal), and binds the default row LIMIT", async () => {
+  it("review round 3: finds the single true top score over the whole matching population, then keeps every row within the conflict margin of it or sharing its document_id, before the backstop LIMIT", async () => {
     const repository = new PassengerKnowledgeRepository();
     let capturedText = "";
     const executor: PassengerKnowledgeQueryExecutor = {
@@ -625,20 +649,22 @@ describe("UV-RAG-001 review round 2: repository query-bounded candidate selectio
 
     await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
 
-    const whereIndex = capturedText.indexOf("WHERE");
-    const orderByIndex = capturedText.indexOf("ORDER BY");
-    // The alias-exact-hit predicate appears once in WHERE and is repeated
-    // (as a ranking key) in ORDER BY; the later occurrence is the one under
-    // test here.
-    const aliasRankIndex = capturedText.lastIndexOf("strpos($7, btrim(lower(alias)))");
-    const bigramRankIndex = capturedText.indexOf("SELECT count(DISTINCT gram)");
-    const tiebreakIndex = capturedText.indexOf("dv.document_id, dv.version, c.ordinal\n       LIMIT");
+    const scoredIndex = capturedText.indexOf("scored AS (");
+    const topScoreIndex = capturedText.indexOf("top_score AS (");
+    const topScoreLimitOneIndex = capturedText.indexOf(
+      "ORDER BY match_score DESC, document_id, version, ordinal\n         LIMIT 1",
+    );
+    const marginFilterIndex = capturedText.indexOf(
+      "WHERE scored.match_score >= top_score.match_score - $10\n          OR scored.document_id = top_score.document_id",
+    );
+    const backstopLimitIndex = capturedText.lastIndexOf(
+      `LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`,
+    );
 
-    expect(orderByIndex).toBeGreaterThan(whereIndex);
-    expect(aliasRankIndex).toBeGreaterThan(orderByIndex);
-    expect(bigramRankIndex).toBeGreaterThan(aliasRankIndex);
-    expect(tiebreakIndex).toBeGreaterThan(bigramRankIndex);
-    expect(capturedText).toContain(`LIMIT ${PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}`);
+    expect(topScoreIndex).toBeGreaterThan(scoredIndex);
+    expect(topScoreLimitOneIndex).toBeGreaterThan(topScoreIndex);
+    expect(marginFilterIndex).toBeGreaterThan(topScoreLimitOneIndex);
+    expect(backstopLimitIndex).toBeGreaterThan(marginFilterIndex);
   });
 
   it("review round 3: a caller-supplied limit overrides the default and is bound as a literal LIMIT", async () => {
@@ -1053,17 +1079,23 @@ describe.skipIf(
   });
 
   /**
-   * Review round 3: the finding-2 test above only proves sequential
-   * after-the-fact rejection (seal already committed, then a chunk insert
-   * is attempted). It cannot show the race the brief flags -- two
-   * transactions open *concurrently*, racing a chunk insert against the
-   * transaction that is about to seal the version, before either commits.
-   * This drives that race directly with two raw connections and a
-   * deliberately pre-seal (document_version exists, zero audit rows yet)
-   * state, bypassing the repository so the DB-level invariant is proven on
-   * its own, independent of which application code path reaches it.
+   * Review round 3 (chair feedback): the finding-2 test above only proves
+   * sequential after-the-fact rejection (seal already committed, then a
+   * chunk insert is attempted), and a prior version of this race test
+   * hand-rolled the sealing side's lock+insert in raw SQL instead of
+   * driving it through the real write path. This drives the race through
+   * the actual `PassengerKnowledgeRepository.approveDocumentVersion` ->
+   * `recordAuditTransition` code path (the real lock, the real status
+   * check, the real audit insert, inside the real `DatabaseService`
+   * transaction), concurrently with a raw chunk insert racing it -- so the
+   * fix is proven against production code, not a hand-written analog of
+   * it. The approve call's `COMMIT` is intercepted and held open via a
+   * wrapped `Pool.connect()` (the same deferred-promise pattern
+   * `tests/unit/tenant-booking-lifecycle-canonical-flow-20261015/*.hosted.test.ts`
+   * uses) so the chunk insert can be started while the seal is genuinely
+   * still in-flight, not merely before or after it.
    */
-  it("review round 3: a concurrent chunk insert blocks on the sealing transaction's lock, then correctly rejects once it can see the committed seal", async () => {
+  it("review round 3: a concurrent chunk insert blocks on the real approveDocumentVersion write path's lock, then correctly rejects once it can see the committed seal", async () => {
     const documentId = randomUUID();
     const version = 1;
 
@@ -1096,28 +1128,44 @@ describe.skipIf(
       setup.release();
     }
 
-    const sealClient = await pool.connect();
+    const entered = deferred();
+    const holdCommit = deferred();
+    const sealDatabase = new DatabaseService(
+      {
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (text: string, values?: unknown[]) => {
+              if (typeof text === "string" && text.trim() === "COMMIT") {
+                entered.resolve();
+                await holdCommit.promise;
+              }
+              return client.query(text, values as unknown[]);
+            },
+            release: () => client.release(),
+          };
+        },
+      } as unknown as InstanceType<typeof Pool>,
+    );
+    const sealRepository = new PassengerKnowledgeRepository(sealDatabase);
+
+    // No audit row exists yet for this (document_id, version), so the
+    // view's `document_version_status` has no row and
+    // `recordAuditTransition` defaults `currentStatus` to "draft" --
+    // exactly `approveDocumentVersion`'s `expectedCurrentStatus`, so this
+    // real write path legitimately seals a never-submitted version the
+    // same way it would seal a freshly-submitted one.
+    const approvePromise = sealRepository.approveDocumentVersion(documentId, version, actor);
+    await entered.promise; // the real lock is held and the real audit row is inserted, uncommitted
+
     const chunkClient = await pool.connect();
     try {
-      await sealClient.query("BEGIN");
-      // Mirrors recordAuditTransition's own lock-then-write ordering.
-      await sealClient.query(
-        `SELECT 1 FROM passenger_knowledge.document_version WHERE document_id = $1 AND version = $2 FOR UPDATE`,
-        [documentId, version],
-      );
-      await sealClient.query(
-        `INSERT INTO passenger_knowledge.document_audit (document_id, version, action, actor) VALUES ($1, $2, 'submitted', $3)`,
-        [documentId, version, actor],
-      );
-      // The sealing audit row exists only inside sealClient's still-open,
-      // uncommitted transaction at this point.
-
       await chunkClient.query("BEGIN");
       const chunkInsert = chunkClient.query(
         `INSERT INTO passenger_knowledge.chunk (
            document_id, version, ordinal, heading, body, aliases, content_hash
          ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [documentId, version, 0, null, "chunk racing the concurrent seal", [], `sha256:${RUN}-race-chunk`],
+        [documentId, version, 0, null, "chunk racing the real approve write path", [], `sha256:${RUN}-race-chunk`],
       );
 
       let settled = false;
@@ -1127,59 +1175,130 @@ describe.skipIf(
       );
       await new Promise((resolve) => setTimeout(resolve, 300));
       // Must still be blocked: the fixed trigger's FOR UPDATE on the same
-      // document_version row is held by sealClient's open transaction. A
-      // plain EXISTS check with no shared lock would not block here at
-      // all, and would wrongly see "not sealed yet".
+      // document_version row is held by the real approve transaction,
+      // which is open but not yet committed. A plain EXISTS check with no
+      // shared lock would not block here at all, and would wrongly see
+      // "not sealed yet".
       expect(settled).toBe(false);
 
-      await sealClient.query("COMMIT");
+      holdCommit.resolve();
+      await approvePromise;
 
       await expect(chunkInsert).rejects.toThrow(/already sealed/);
     } finally {
       await chunkClient.query("ROLLBACK").catch(() => {});
-      sealClient.release();
       chunkClient.release();
     }
   });
 
   /**
-   * Review round 3: proves the new `LIMIT` on `findApprovedCandidates`
-   * (default {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}, overridden
-   * here to a small value so the test doesn't need hundreds of fixture
-   * rows) still surfaces the strongest matches -- an alias-exact hit and
-   * the highest-bigram-overlap lexical hit -- ahead of a larger number of
-   * weak, single-gram "noise" matches, and that the total row count stays
-   * bounded even though more than the limit's worth of rows match the
-   * loose bigram predicate.
+   * Review round 3 (chair feedback): a prior version of this fix bounded
+   * `findApprovedCandidates` with a plain "top N by score" cut, which can
+   * drop an equally-ranked alternate source once more than N rows tie near
+   * the top -- exactly the failure mode this proves against, with more
+   * near-top alternates (6) than the production default LIMIT would ever
+   * need to protect against, all of which must still come back.
+   * `queryChars` are ten mutually distinct characters so every adjacent
+   * pair is a unique bigram: the full query shares all 9 with itself
+   * (score 1.0, the true top), and a 9-character prefix shares exactly 8 of
+   * them (score 8/9 ≈ 0.889), within
+   * {@link PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN} (0.15) of 1.0.
    */
-  it("review round 3: the row LIMIT preserves the strongest matches under high cardinality instead of returning the whole matching set", async () => {
-    const query = "寵物搭乘注意事項說明";
-    const rowLimit = 5;
+  it("review round 3: keeps every source within the conflict margin of the true top score, not just an arbitrary top-ranked subset", async () => {
+    const queryChars = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉"];
+    const query = queryChars.join("");
+    const fullBody = `${query} 完整命中版本。`;
+    const nearTopBody = `${queryChars.slice(0, 9).join("")} 幾乎完整命中版本。`;
 
-    const aliasDoc = await approvedDocument(
-      "bound-alias",
-      ["注意事項"],
-      "詳情請洽客服中心，本頁無其他相關內容。",
-    );
-    const strongDoc = await approvedDocument(
-      "bound-strong",
-      [],
-      "寵物搭乘注意事項說明：請將寵物裝入專用籠內並固定於座位下方。",
-    );
-    const noiseDocs: string[] = [];
+    const topDoc = await approvedDocument("margin-top", [], fullBody);
+    const nearTopDocs: string[] = [];
     for (let i = 0; i < 6; i++) {
-      noiseDocs.push(
-        await approvedDocument(`bound-noise-${i}`, [], `第 ${i} 號說明：其他與本次查詢大致無關的一般文字。`),
-      );
+      nearTopDocs.push(await approvedDocument(`margin-near-${i}`, [], nearTopBody));
     }
 
-    const candidates = await repository.findApprovedCandidates(scope, query, undefined, rowLimit);
+    const candidates = await repository.findApprovedCandidates(scope, query);
     const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
 
-    expect(candidates.length).toBeLessThanOrEqual(rowLimit);
-    expect(documentIds.has(aliasDoc)).toBe(true);
-    expect(documentIds.has(strongDoc)).toBe(true);
-    expect(noiseDocs.some((id) => documentIds.has(id))).toBe(true);
-    expect(noiseDocs.every((id) => documentIds.has(id))).toBe(false);
+    expect(documentIds.has(topDoc)).toBe(true);
+    for (const id of nearTopDocs) {
+      expect(documentIds.has(id)).toBe(true);
+    }
+  });
+
+  /**
+   * Review round 3 (chair feedback): the same prior top-N cut could also
+   * drop a lower-scoring *other version of the winning document itself* --
+   * the exact row Review F1's "opposing current versions" conflict rule
+   * needs, regardless of that other version's own score. `v1`'s body
+   * shares only the query's first bigram with it (a score far outside the
+   * conflict margin), so only the "same document as the top row" clause,
+   * not the margin clause, can be keeping it.
+   */
+  it("review round 3: keeps a lower-scoring other version of the top-scoring document even though its own score falls outside the conflict margin", async () => {
+    const documentId = randomUUID();
+    const queryChars = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+    const query = queryChars.join("");
+
+    const v1 = await repository.submitDocumentVersion({
+      documentId,
+      sourceUri: `docs/uv-rag-001-bound-margin-v1-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-bound-margin-v1-src`,
+      contentHash: `sha256:${RUN}-bound-margin-v1-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: "review round 3 margin fixture v1 (weak)",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [
+        {
+          ordinal: 0,
+          heading: null,
+          body: `其他無關內容開頭 ${queryChars[0]}${queryChars[1]} 其餘文字與查詢無關。`,
+          aliases: [],
+          contentHash: `sha256:${RUN}-bound-margin-v1-chunk`,
+        },
+      ],
+    });
+    await repository.approveDocumentVersion(documentId, v1.version, actor);
+
+    const v2 = await repository.submitDocumentVersion({
+      documentId,
+      sourceUri: `docs/uv-rag-001-bound-margin-v2-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-bound-margin-v2-src`,
+      contentHash: `sha256:${RUN}-bound-margin-v2-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: "review round 3 margin fixture v2 (strong)",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [
+        {
+          ordinal: 0,
+          heading: null,
+          body: `${query} 完整命中。`,
+          aliases: [],
+          contentHash: `sha256:${RUN}-bound-margin-v2-chunk`,
+        },
+      ],
+    });
+    await repository.approveDocumentVersion(documentId, v2.version, actor);
+
+    const candidates = await repository.findApprovedCandidates(scope, query);
+    const versionsSeen = new Set(
+      candidates
+        .filter((candidate) => candidate.document.documentId === documentId)
+        .map((candidate) => candidate.document.version),
+    );
+
+    expect(versionsSeen.has(v1.version)).toBe(true);
+    expect(versionsSeen.has(v2.version)).toBe(true);
   });
 });

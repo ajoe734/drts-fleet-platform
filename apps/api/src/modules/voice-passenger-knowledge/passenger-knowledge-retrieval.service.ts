@@ -6,25 +6,23 @@ import {
   type PassengerKnowledgeLexicalHit,
 } from "./passenger-knowledge-lexical-search";
 import { PassengerKnowledgeRepository } from "./passenger-knowledge.repository";
-import type {
-  PassengerKnowledgeCandidate,
-  PassengerKnowledgeEvidence,
-  PassengerKnowledgeRetrievalResult,
-  PassengerKnowledgeScopeContext,
+import {
+  PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN,
+  type PassengerKnowledgeCandidate,
+  type PassengerKnowledgeEvidence,
+  type PassengerKnowledgeRetrievalResult,
+  type PassengerKnowledgeScopeContext,
 } from "./passenger-knowledge.types";
 
 /** SD §4 step 5: how many ranked chunks to hand to the model as evidence. */
 export const PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT = 5;
 
 /**
- * SD §4 step 4: if a second, independently-approved document scores within
- * this margin of the top hit for the same in-scope query, the retrieval
- * authors a KNOWLEDGE_CONFLICT instead of silently preferring one -- two
- * approved sources this close for the same resolved scope is itself the
- * governance failure the conflict status exists to surface, since this
- * baseline has no semantic contradiction detector.
+ * Review round 3: re-exported from `passenger-knowledge.types.ts`, which now
+ * owns this constant so `passenger-knowledge.repository.ts` can bound its
+ * SQL by the identical margin without importing this (higher-layer) module.
  */
-export const PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN = 0.15;
+export { PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN };
 
 function toEvidence(hit: PassengerKnowledgeLexicalHit): PassengerKnowledgeEvidence {
   const { candidate } = hit;

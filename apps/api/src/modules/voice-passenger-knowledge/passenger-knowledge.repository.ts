@@ -11,6 +11,7 @@ import {
   normalizeLexicalQuery,
 } from "./passenger-knowledge-lexical-search";
 import {
+  PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN,
   PASSENGER_KNOWLEDGE_VISIBILITY,
   type PassengerKnowledgeApprovalStatus,
   type PassengerKnowledgeAuditAction,
@@ -107,18 +108,22 @@ function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
 }
 
 /**
- * UV-RAG-001 concurrency/bound fix: default cap on the rows
- * `findApprovedCandidates` can return for a single query. The alias/bigram
- * predicate is deliberately loose (any *one* shared 2-character gram), so a
- * common gram alone could otherwise match every chunk in a tenant's entire
- * approved, in-scope corpus and hand all of them to the JS scorer -- a
- * resource bound, not a correctness one on its own, but an unbounded one.
- * This default is generous relative to a single resolved scope (tenant +
- * line + service area + product + language + effective window) in a
- * governed, admin-curated corpus, and callers that need a smaller bound
- * (e.g. tests) can override it.
+ * UV-RAG-001 review round 3 fix: backstop cap on the rows
+ * `findApprovedCandidates` can return for a single query, enforced *after*
+ * the margin-of-the-true-top-score filter in the SQL below -- see that
+ * method's doc comment for why a plain "top N by score" cut is unsafe here
+ * (it can drop an equally-ranked conflicting source or a lower-scoring
+ * other version of the top document that a correct conflict decision
+ * needs). Because the margin filter already excludes everything that
+ * cannot affect a grounded/conflict decision, this backstop only matters
+ * for a corpus genuinely pathological enough that this many rows tie
+ * within scoring margin of the top match for one query in one resolved
+ * scope -- a corpus-governance problem, not a retrieval one -- so it is set
+ * generously rather than tuned for the common case. Callers that need a
+ * smaller bound (e.g. tests proving the margin filter itself) can override
+ * it.
  */
-export const PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT = 200;
+export const PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT = 2000;
 
 export interface SubmitPassengerKnowledgeChunkInput {
   readonly ordinal: number;
@@ -220,24 +225,33 @@ export class PassengerKnowledgeRepository {
    *
    * Review round 3 fix: the predicate above still has no bound on how many
    * rows it can return (only the per-row latest-approval LATERAL subquery
-   * carried a `LIMIT`) -- a common gram can match an entire corpus. The
-   * `ORDER BY` added below ranks rows by the *exact* criteria
-   * `searchCandidatesLexical` uses, in the same priority: an alias-exact
-   * hit (score 1, `findExactAliasMatch`) always outranks a lexical hit, and
-   * among lexical hits, more distinct matched bigrams means a strictly
-   * higher score for the *same* query (score = matched/total, and `total`
-   * -- the query's own gram count -- is identical across every row for one
-   * call). So this SQL ordering is a monotonic proxy for the JS score, and
-   * the `LIMIT` after it can only ever drop rows that score at or below
-   * every row it keeps: it can never discard a stronger match, nor a
-   * same-or-higher-scoring conflicting source, in favor of a weaker one.
-   * The `(document_id, version, ordinal)` tiebreak only orders rows already
-   * tied on both ranking criteria, so it never reorders a true ranking or
-   * widens/narrows tenant/scope -- the trust-scope predicate above is
-   * unchanged and still runs first. `limit` defaults to
-   * {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}; tests pass a smaller
-   * value so high-cardinality behavior is verifiable without seeding
-   * hundreds of fixture rows.
+   * carried a `LIMIT`) -- a common gram can match an entire corpus. A plain
+   * "rank by score, take the top N" cut is *not* a safe fix on its own: it
+   * can drop an equally-ranked alternate source that `retrievePassengerKnowledge`
+   * needs to detect a cross-document conflict (if more than N rows are tied
+   * near the top), and it can drop a lower-scoring *other version of the
+   * very document that wins* -- which Review F1's "opposing current
+   * versions" rule must see regardless of that other version's score. Both
+   * would make a case that should be `conflict` come back `grounded`
+   * instead.
+   *
+   * Correct fix: compute each row's score with the *exact* formula
+   * `searchCandidatesLexical` uses (`scored` CTE: alias-exact hit -> 1.0,
+   * else distinct-matched-bigrams / distinct-query-bigrams -- the same
+   * denominator `new Set(charBigrams(...)).size` computes), find the single
+   * true top score across the *entire* matching population (`top_score`
+   * CTE, not a sampled page of it), and keep every row that is either
+   * within {@link PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN} of that true
+   * top score (so no cross-document conflict candidate is ever missed,
+   * no matter how many rows tie there) or belongs to the same document as
+   * the top row (so every other version of the winning document is always
+   * present for the F1 check, whatever its own score). Nothing dropped by
+   * this filter can ever reach the grounded-evidence top
+   * {@link PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT} or a conflict decision, since
+   * both only ever involve rows this filter keeps. `limit` is a backstop
+   * only (see {@link PASSENGER_KNOWLEDGE_CANDIDATE_ROW_LIMIT}'s own doc
+   * comment) -- it cannot fire on any case the margin/same-document filter
+   * itself would decide correctly.
    */
   async findApprovedCandidates(
     scope: PassengerKnowledgeScopeContext,
@@ -253,81 +267,121 @@ export class PassengerKnowledgeRepository {
       throw new Error("findApprovedCandidates: limit must be a positive integer");
     }
     const bigrams = lexicalQueryBigrams(query);
+    // Matches `searchCandidatesLexical`'s own denominator exactly: that
+    // function scores against `new Set(charBigrams(normalizedQuery))`, a
+    // *distinct* gram count, not the raw (possibly repeat-containing) array
+    // `lexicalQueryBigrams` returns.
+    const distinctBigramCount = new Set(bigrams).size;
 
     const result = await (executor ?? this.requireDatabase()).query<CandidateRow>(
-      `SELECT
-         dv.document_id,
-         dv.version,
-         dv.source_uri,
-         dv.source_hash,
-         dv.content_hash,
-         dv.tenant_id,
-         dv.line_id,
-         dv.service_area_id,
-         dv.product_code,
-         dv.language,
-         dv.visibility,
-         dv.title,
-         dv.effective_from,
-         dv.effective_to,
-         dv.created_at,
-         dv.created_by,
-         dvs.approval_status,
-         approval.actor AS approved_by,
-         approval.occurred_at AS approved_at,
-         dvs.status_changed_at AS last_reviewed_at,
-         c.chunk_id,
-         c.ordinal,
-         c.heading,
-         c.body,
-         c.aliases,
-         c.content_hash AS chunk_content_hash
-       FROM passenger_knowledge.document_version dv
-       JOIN passenger_knowledge.document_version_status dvs
-         ON dvs.document_id = dv.document_id AND dvs.version = dv.version
-       JOIN passenger_knowledge.chunk c
-         ON c.document_id = dv.document_id AND c.version = dv.version
-       LEFT JOIN LATERAL (
-         SELECT actor, occurred_at
-         FROM passenger_knowledge.document_audit da
-         WHERE da.document_id = dv.document_id
-           AND da.version = dv.version
-           AND da.action = 'approved'
-         ORDER BY da.sequence DESC
-         LIMIT 1
-       ) approval ON true
-       WHERE${PassengerKnowledgeRepository.SCOPE_PREDICATE}
-         AND (
+      `WITH scope_matches AS (
+         SELECT
+           dv.document_id,
+           dv.version,
+           dv.source_uri,
+           dv.source_hash,
+           dv.content_hash,
+           dv.tenant_id,
+           dv.line_id,
+           dv.service_area_id,
+           dv.product_code,
+           dv.language,
+           dv.visibility,
+           dv.title,
+           dv.effective_from,
+           dv.effective_to,
+           dv.created_at,
+           dv.created_by,
+           dvs.approval_status,
+           approval.actor AS approved_by,
+           approval.occurred_at AS approved_at,
+           dvs.status_changed_at AS last_reviewed_at,
+           c.chunk_id,
+           c.ordinal,
+           c.heading,
+           c.body,
+           c.aliases,
+           c.content_hash AS chunk_content_hash,
            EXISTS (
              SELECT 1 FROM unnest(c.aliases) AS alias
              WHERE length(btrim(lower(alias))) > 0
                AND strpos($7, btrim(lower(alias))) > 0
-           )
-           OR EXISTS (
-             SELECT 1 FROM unnest($8::text[]) AS gram
+           ) AS alias_hit,
+           (
+             SELECT count(DISTINCT gram)
+             FROM unnest($8::text[]) AS gram
              WHERE position(
                gram IN regexp_replace(lower(coalesce(c.heading, '') || ' ' || c.body), '\\s+', '', 'g')
              ) > 0
-           )
-         )
-       ORDER BY
-         (
-           EXISTS (
-             SELECT 1 FROM unnest(c.aliases) AS alias
-             WHERE length(btrim(lower(alias))) > 0
-               AND strpos($7, btrim(lower(alias))) > 0
-           )
-         ) DESC,
-         (
-           SELECT count(DISTINCT gram)
-           FROM unnest($8::text[]) AS gram
-           WHERE position(
-             gram IN regexp_replace(lower(coalesce(c.heading, '') || ' ' || c.body), '\\s+', '', 'g')
-           ) > 0
-         ) DESC,
-         dv.document_id, dv.version, c.ordinal
+           ) AS bigram_hit_count
+         FROM passenger_knowledge.document_version dv
+         JOIN passenger_knowledge.document_version_status dvs
+           ON dvs.document_id = dv.document_id AND dvs.version = dv.version
+         JOIN passenger_knowledge.chunk c
+           ON c.document_id = dv.document_id AND c.version = dv.version
+         LEFT JOIN LATERAL (
+           SELECT actor, occurred_at
+           FROM passenger_knowledge.document_audit da
+           WHERE da.document_id = dv.document_id
+             AND da.version = dv.version
+             AND da.action = 'approved'
+           ORDER BY da.sequence DESC
+           LIMIT 1
+         ) approval ON true
+         WHERE${PassengerKnowledgeRepository.SCOPE_PREDICATE}
+       ),
+       scored AS (
+         SELECT *,
+           CASE WHEN alias_hit THEN 1.0 ELSE bigram_hit_count::float8 / $9 END AS match_score
+         FROM scope_matches
+         WHERE alias_hit OR bigram_hit_count > 0
+       ),
+       top_score AS (
+         SELECT document_id, match_score
+         FROM scored
+         ORDER BY match_score DESC, document_id, version, ordinal
+         LIMIT 1
+       )
+       SELECT
+         scored.document_id,
+         scored.version,
+         scored.source_uri,
+         scored.source_hash,
+         scored.content_hash,
+         scored.tenant_id,
+         scored.line_id,
+         scored.service_area_id,
+         scored.product_code,
+         scored.language,
+         scored.visibility,
+         scored.title,
+         scored.effective_from,
+         scored.effective_to,
+         scored.created_at,
+         scored.created_by,
+         scored.approval_status,
+         scored.approved_by,
+         scored.approved_at,
+         scored.last_reviewed_at,
+         scored.chunk_id,
+         scored.ordinal,
+         scored.heading,
+         scored.body,
+         scored.aliases,
+         scored.chunk_content_hash
+       FROM scored
+       CROSS JOIN top_score
+       WHERE scored.match_score >= top_score.match_score - $10
+          OR scored.document_id = top_score.document_id
+       ORDER BY scored.document_id, scored.version, scored.ordinal
        LIMIT ${limit}`,
-      [...PassengerKnowledgeRepository.scopeParams(scope), normalizedQuery, bigrams],
+      [
+        ...PassengerKnowledgeRepository.scopeParams(scope),
+        normalizedQuery,
+        bigrams,
+        distinctBigramCount,
+        PASSENGER_KNOWLEDGE_CONFLICT_SCORE_MARGIN,
+      ],
     );
 
     return result.rows.map(mapCandidateRow);
