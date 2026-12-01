@@ -58,6 +58,18 @@ export const SECRET_MANAGER_REF_PATTERN =
   /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/(latest|[1-9][0-9]*)$/;
 
 /**
+ * GCE resource-name constraint (applies to instance names, reserved
+ * external address names, and most other GCE resource names): RFC1035
+ * label syntax — starts with a lowercase letter, followed by up to 62
+ * lowercase letters, digits, or hyphens, and must not end with a hyphen
+ * (1-63 characters total). Uppercase letters, underscores, and spaces
+ * (e.g. a literal "PBX_INVALID" or "Voice Pilot") are never valid
+ * regardless of length.
+ * https://docs.cloud.google.com/compute/docs/naming-resources
+ */
+export const GCE_RESOURCE_NAME_PATTERN = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
  * GCP IAM service account email: "<name>@<project>.iam.gserviceaccount.com".
  * The captured `project` group must also match gce.projectId — a service
  * account from a different project can never actually be attached to this

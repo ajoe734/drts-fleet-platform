@@ -35,6 +35,26 @@ function toYamlStringArray(values: readonly string[]): string {
   return JSON.stringify(values);
 }
 
+/**
+ * Encodes a value as an explicit YAML double-quoted string scalar. Several
+ * config fields (gce.instanceName, gce.staticIpName, gce.dnsManagedZone,
+ * carrier.dtmfMode, ...) were previously substituted into the templates
+ * unquoted; a value that happens to be a YAML reserved word parses back as
+ * a different type entirely (instanceName="true" -> boolean true,
+ * staticIpName="null" -> null, dnsManagedZone="false" -> boolean false),
+ * silently corrupting the emitted resource plan (F6). JSON's string escaping
+ * is a compatible subset of YAML's double-quoted scalar escaping, so
+ * JSON.stringify produces a safe, unambiguous YAML string for any input.
+ */
+function toYamlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** Like toYamlString, but renders the literal (unquoted) YAML `null` for an absent optional field instead of the string "null". */
+function toYamlStringOrNull(value: string | undefined): string {
+  return value === undefined ? "null" : toYamlString(value);
+}
+
 function toPortRange(start: number, end: number): string {
   return `${start}-${end}`;
 }
@@ -182,16 +202,16 @@ export function renderRtpConf(config: VoicePbxPilotConfig): string {
 export function renderGceInstancePlan(config: VoicePbxPilotConfig): string {
   const { gce } = config;
   return substitute(readTemplate("gce-instance.yaml.template"), {
-    INSTANCE_NAME: gce.instanceName,
-    PROJECT_ID: gce.projectId,
-    ZONE: gce.zone,
-    MACHINE_TYPE: gce.machineType,
+    INSTANCE_NAME: toYamlString(gce.instanceName),
+    PROJECT_ID: toYamlString(gce.projectId),
+    ZONE: toYamlString(gce.zone),
+    MACHINE_TYPE: toYamlString(gce.machineType),
     BOOT_DISK_SIZE_GB: String(gce.bootDiskSizeGb),
-    VPC_NETWORK: gce.vpcNetwork,
-    SUBNETWORK: gce.subnetwork,
-    STATIC_IP_ADDRESS: gce.staticIpAddress,
-    STATIC_IP_NAME: gce.staticIpName,
-    SERVICE_ACCOUNT_EMAIL: gce.serviceAccountEmail,
+    VPC_NETWORK: toYamlString(gce.vpcNetwork),
+    SUBNETWORK: toYamlString(gce.subnetwork),
+    STATIC_IP_ADDRESS: toYamlString(gce.staticIpAddress),
+    STATIC_IP_NAME: toYamlString(gce.staticIpName),
+    SERVICE_ACCOUNT_EMAIL: toYamlString(gce.serviceAccountEmail),
     GPU_COUNT: String(gce.gpuCount),
   });
 }
@@ -199,7 +219,7 @@ export function renderGceInstancePlan(config: VoicePbxPilotConfig): string {
 export function renderFirewallRulesPlan(config: VoicePbxPilotConfig): string {
   const { carrier, gce } = config;
   return substitute(readTemplate("firewall-rules.yaml.template"), {
-    VPC_NETWORK: gce.vpcNetwork,
+    VPC_NETWORK: toYamlString(gce.vpcNetwork),
     SERVICE_ACCOUNT_EMAIL_YAML_LIST: toYamlStringArray([
       gce.serviceAccountEmail,
     ]),
@@ -219,20 +239,20 @@ export function renderReservedIpAndDnsPlan(config: VoicePbxPilotConfig): string 
   const { gce } = config;
   const hasDns = Boolean(gce.dnsRecordName && gce.dnsManagedZone);
   return substitute(readTemplate("reserved-ip-and-dns.yaml.template"), {
-    STATIC_IP_NAME: gce.staticIpName,
-    STATIC_IP_ADDRESS: gce.staticIpAddress,
-    PROJECT_ID: gce.projectId,
-    REGION: gce.region,
+    STATIC_IP_NAME: toYamlString(gce.staticIpName),
+    STATIC_IP_ADDRESS: toYamlString(gce.staticIpAddress),
+    PROJECT_ID: toYamlString(gce.projectId),
+    REGION: toYamlString(gce.region),
     DNS_RECORD_PRESENT: String(hasDns),
-    DNS_RECORD_NAME: gce.dnsRecordName ?? "null",
-    DNS_MANAGED_ZONE: gce.dnsManagedZone ?? "null",
+    DNS_RECORD_NAME: toYamlStringOrNull(gce.dnsRecordName),
+    DNS_MANAGED_ZONE: toYamlStringOrNull(gce.dnsManagedZone),
   });
 }
 
 export function renderAsteriskBuildManifest(): string {
   return substitute(readTemplate("asterisk-build-manifest.yaml.template"), {
-    ASTERISK_PINNED_VERSION,
-    ASTERISK_PINNED_PACKAGE,
+    ASTERISK_PINNED_VERSION: toYamlString(ASTERISK_PINNED_VERSION),
+    ASTERISK_PINNED_PACKAGE: toYamlString(ASTERISK_PINNED_PACKAGE),
     ASTERISK_REQUIRED_MODULES_YAML_LIST: toYamlStringArray(
       ASTERISK_REQUIRED_MODULES,
     ),
@@ -244,8 +264,8 @@ export function renderMediaContractPlan(config: VoicePbxPilotConfig): string {
   return substitute(readTemplate("media-contract.yaml.template"), {
     CODEC_ALLOW_YAML_LIST: toYamlStringArray(carrier.codecs),
     PTIME_MS: String(carrier.ptimeMs),
-    DTMF_MODE: carrier.dtmfMode,
-    MEDIA_ENCRYPTION: carrier.mediaEncryption,
+    DTMF_MODE: toYamlString(carrier.dtmfMode),
+    MEDIA_ENCRYPTION: toYamlString(carrier.mediaEncryption),
     RTP_PORT_RANGE: toPortRange(
       carrier.rtpPortRangeStart,
       carrier.rtpPortRangeEnd,
@@ -256,7 +276,7 @@ export function renderMediaContractPlan(config: VoicePbxPilotConfig): string {
 export function renderServiceAccountPlan(config: VoicePbxPilotConfig): string {
   const { gce } = config;
   return substitute(readTemplate("service-account.yaml.template"), {
-    SERVICE_ACCOUNT_EMAIL: gce.serviceAccountEmail,
+    SERVICE_ACCOUNT_EMAIL: toYamlString(gce.serviceAccountEmail),
     SERVICE_ACCOUNT_ROLES_YAML_LIST: toYamlStringArray(gce.serviceAccountRoles),
   });
 }
@@ -278,9 +298,9 @@ function renderSecretIamBindingYaml(
   serviceAccountEmail: string,
 ): string {
   return [
-    `  - secret: ${secretManagerResourcePath(secretRef)}`,
+    `  - secret: ${toYamlString(secretManagerResourcePath(secretRef))}`,
     "    role: roles/secretmanager.secretAccessor",
-    `    member: serviceAccount:${serviceAccountEmail}`,
+    `    member: ${toYamlString(`serviceAccount:${serviceAccountEmail}`)}`,
   ].join("\n");
 }
 
@@ -310,11 +330,11 @@ function renderTlsSecretMaterializationYaml(
   const tls = carrier.tls!;
   return [
     "  cert:",
-    `    secret: ${tls.certSecretRef}`,
-    `    destination: ${tls.certFile}`,
+    `    secret: ${toYamlString(tls.certSecretRef)}`,
+    `    destination: ${toYamlString(tls.certFile)}`,
     "  privKey:",
-    `    secret: ${tls.privKeySecretRef}`,
-    `    destination: ${tls.privKeyFile}`,
+    `    secret: ${toYamlString(tls.privKeySecretRef)}`,
+    `    destination: ${toYamlString(tls.privKeyFile)}`,
   ].join("\n");
 }
 
@@ -344,8 +364,10 @@ export function renderSecretManagerPlan(config: VoicePbxPilotConfig): string {
     );
   }
   return substitute(readTemplate("secret-manager-plan.yaml.template"), {
-    SECRET_REF_ARI_PASSWORD: secrets.ariPassword,
-    SECRET_REF_SIP_DIGEST_PASSWORD: secrets.sipDigestPassword ?? "null",
+    SECRET_REF_ARI_PASSWORD: toYamlString(secrets.ariPassword),
+    SECRET_REF_SIP_DIGEST_PASSWORD: toYamlStringOrNull(
+      secrets.sipDigestPassword,
+    ),
     TLS_SECRET_MATERIALIZATION: renderTlsSecretMaterializationYaml(config),
     SECRET_IAM_BINDINGS: bindings.join("\n"),
   });
