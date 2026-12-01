@@ -389,6 +389,92 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(changed.files["pjsip.conf"]).toEqual(baseline.files["pjsip.conf"]);
   });
 
+  it("preserves the exact Secret Manager version of carrier.tls.certSecretRef in the materialization mapping — a version-only change renders differently (F4/F6)", () => {
+    const v1 = cloneValidConfig();
+    v1.carrier.tls!.certSecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/1";
+    const v2 = cloneValidConfig();
+    v2.carrier.tls!.certSecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/2";
+
+    const renderedV1 = renderVoicePbxPilot(v1);
+    const renderedV2 = renderVoicePbxPilot(v2);
+    if (!renderedV1.ok || !renderedV2.ok) {
+      throw new Error("expected ok render result");
+    }
+
+    expect(renderedV1.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/1",
+    );
+    expect(renderedV2.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/2",
+    );
+    expect(renderedV1.files["secret-manager-plan.yaml"]).not.toEqual(
+      renderedV2.files["secret-manager-plan.yaml"],
+    );
+    // The IAM binding stays resource-scoped (no version) regardless.
+    expect(renderedV1.files["secret-manager-plan.yaml"]).not.toMatch(
+      /- secret: .*tls-cert\/versions\//,
+    );
+  });
+
+  it("preserves the exact Secret Manager version of carrier.tls.privKeySecretRef in the materialization mapping — a version-only change renders differently (F4/F6)", () => {
+    const v1 = cloneValidConfig();
+    v1.carrier.tls!.privKeySecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/1";
+    const v2 = cloneValidConfig();
+    v2.carrier.tls!.privKeySecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/2";
+
+    const renderedV1 = renderVoicePbxPilot(v1);
+    const renderedV2 = renderVoicePbxPilot(v2);
+    if (!renderedV1.ok || !renderedV2.ok) {
+      throw new Error("expected ok render result");
+    }
+
+    expect(renderedV1.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/1",
+    );
+    expect(renderedV2.files["secret-manager-plan.yaml"]).toContain(
+      "secret: projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/2",
+    );
+    expect(renderedV1.files["secret-manager-plan.yaml"]).not.toEqual(
+      renderedV2.files["secret-manager-plan.yaml"],
+    );
+    expect(renderedV1.files["secret-manager-plan.yaml"]).not.toMatch(
+      /- secret: .*tls-key\/versions\//,
+    );
+  });
+
+  it("preserves TLS secret versions in the materialization mapping under TLS+ip-auth too (F4/F6)", () => {
+    const v1 = ipAuthModeConfig();
+    v1.carrier.tls!.certSecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/1";
+    v1.carrier.tls!.privKeySecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/1";
+    const v2 = ipAuthModeConfig();
+    v2.carrier.tls!.certSecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-cert/versions/2";
+    v2.carrier.tls!.privKeySecretRef =
+      "projects/example-voice-pbx-pilot/secrets/drts-voice-tls-key/versions/2";
+
+    const renderedV1 = renderVoicePbxPilot(v1);
+    const renderedV2 = renderVoicePbxPilot(v2);
+    if (!renderedV1.ok || !renderedV2.ok) {
+      throw new Error("expected ok render result");
+    }
+
+    expect(renderedV1.files["secret-manager-plan.yaml"]).toContain(
+      "versions/1",
+    );
+    expect(renderedV2.files["secret-manager-plan.yaml"]).toContain(
+      "versions/2",
+    );
+    expect(renderedV1.files["secret-manager-plan.yaml"]).not.toEqual(
+      renderedV2.files["secret-manager-plan.yaml"],
+    );
+  });
+
   it("renders TLS secret materialization/bindings independently of authMode — TLS+ip-auth is not an unsupported combination (F4/F6)", () => {
     const result = renderVoicePbxPilot(ipAuthModeConfig());
     if (!result.ok) throw new Error("expected ok render result");

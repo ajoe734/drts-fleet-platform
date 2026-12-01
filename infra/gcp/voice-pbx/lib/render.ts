@@ -288,8 +288,17 @@ function renderSecretIamBindingYaml(
  * Maps carrier.tls's two Secret Manager refs to the filesystem destination
  * pjsip.conf's transport-carrier section reads them from (see
  * renderTlsTransportFields), so the deploy-time secret materializer knows
- * which secret to write to which path. Empty when signalingTransport is not
- * tls, since there is no TLS material to materialize in that case (F4/F6).
+ * which secret *version* to write to which path. Empty when
+ * signalingTransport is not tls, since there is no TLS material to
+ * materialize in that case (F4/F6).
+ *
+ * Uses the full secretRef — including its /versions/<latest|N> suffix —
+ * unlike renderSecretIamBindingYaml's IAM binding, which is intentionally
+ * resource-scoped (a role grant targets the secret, not one version of it).
+ * Accessing a Secret Manager secret's payload requires a version identifier
+ * (docs.cloud.google.com/secret-manager/docs/access-secret-version), so
+ * stripping it here — as the IAM path does — would make the materializer
+ * unable to honor the operator's chosen version for rotation/rollback.
  */
 function renderTlsSecretMaterializationYaml(
   config: VoicePbxPilotConfig,
@@ -301,10 +310,10 @@ function renderTlsSecretMaterializationYaml(
   const tls = carrier.tls!;
   return [
     "  cert:",
-    `    secret: ${secretManagerResourcePath(tls.certSecretRef)}`,
+    `    secret: ${tls.certSecretRef}`,
     `    destination: ${tls.certFile}`,
     "  privKey:",
-    `    secret: ${secretManagerResourcePath(tls.privKeySecretRef)}`,
+    `    secret: ${tls.privKeySecretRef}`,
     `    destination: ${tls.privKeyFile}`,
   ].join("\n");
 }
