@@ -141,12 +141,14 @@ export function retrievePassengerKnowledge(
 }
 
 /**
- * Nest-wired entry point: resolves scoped candidates from the repository
- * (DB-backed, V0145 schema) and delegates ranking/decision-making to
- * {@link retrievePassengerKnowledge}. Not exercised by this task's unit
- * tests -- `findApprovedCandidates` needs a live Postgres connection, which
- * this VM does not run; that path is verified by authorized CI per the
- * task's required_acceptance.
+ * Nest-wired entry point: resolves scoped, query-bounded candidates from
+ * the repository (DB-backed, V0145 schema) and delegates ranking/decision-
+ * making to {@link retrievePassengerKnowledge}. The no_answer-reason
+ * disambiguation above is exercised by this task's unit tests against a
+ * stub repository (no Postgres); `findApprovedCandidates`/
+ * `hasApprovedCandidatesInScope` themselves need a live Postgres
+ * connection, which this VM does not run -- that SQL is verified by
+ * authorized hosted CI per the task's required_acceptance.
  */
 @Injectable()
 export class PassengerKnowledgeRetrievalService {
@@ -156,7 +158,22 @@ export class PassengerKnowledgeRetrievalService {
     query: string,
     scope: PassengerKnowledgeScopeContext,
   ): Promise<PassengerKnowledgeRetrievalResult> {
-    const candidates = await this.repository.findApprovedCandidates(scope);
+    const candidates = await this.repository.findApprovedCandidates(scope, query);
+
+    // Review round 2 fix: `candidates` is now query-bounded (see the
+    // repository doc comment), so an empty result here no longer means "no
+    // in-scope candidates" -- it can equally mean "in-scope candidates
+    // exist but none match the query". Disambiguate with the cheap,
+    // scope-only existence probe only on this empty path, so the
+    // no_candidates_in_scope vs no_lexical_match distinction this task's
+    // acceptance requires stays correct for the production entry point.
+    if (candidates.length === 0) {
+      const anyInScope = await this.repository.hasApprovedCandidatesInScope(scope);
+      return anyInScope
+        ? { status: "no_answer", reason: "no_lexical_match" }
+        : { status: "no_answer", reason: "no_candidates_in_scope" };
+    }
+
     return retrievePassengerKnowledge(query, candidates, scope);
   }
 }

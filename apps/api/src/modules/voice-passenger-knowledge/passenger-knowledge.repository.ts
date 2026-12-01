@@ -7,6 +7,10 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
 
 import {
+  lexicalQueryBigrams,
+  normalizeLexicalQuery,
+} from "./passenger-knowledge-lexical-search";
+import {
   PASSENGER_KNOWLEDGE_VISIBILITY,
   type PassengerKnowledgeApprovalStatus,
   type PassengerKnowledgeAuditAction,
@@ -34,14 +38,14 @@ type CandidateRow = {
   language: string;
   visibility: string;
   title: string;
-  effective_from: string;
-  effective_to: string | null;
-  created_at: string;
+  effective_from: string | Date;
+  effective_to: string | Date | null;
+  created_at: string | Date;
   created_by: string;
   approval_status: PassengerKnowledgeApprovalStatus;
   approved_by: string | null;
-  approved_at: string | null;
-  last_reviewed_at: string | null;
+  approved_at: string | Date | null;
+  last_reviewed_at: string | Date | null;
   chunk_id: string;
   ordinal: number;
   heading: string | null;
@@ -49,6 +53,21 @@ type CandidateRow = {
   aliases: string[] | null;
   chunk_content_hash: string;
 };
+
+/**
+ * Review round 2 fix: `node-postgres` parses `timestamptz` columns into
+ * `Date` instances, not the ISO strings the `PassengerKnowledgeCandidate`/
+ * `PassengerKnowledgeEvidence` contracts declare. Every timestamptz field
+ * read off a `CandidateRow` must go through this before it reaches the
+ * response/evidence boundary.
+ */
+function toIsoString(value: string | Date): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function toIsoStringOrNull(value: string | Date | null): string | null {
+  return value === null ? null : toIsoString(value);
+}
 
 function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
   return {
@@ -65,13 +84,13 @@ function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
       language: row.language,
       visibility: PASSENGER_KNOWLEDGE_VISIBILITY,
       title: row.title,
-      effectiveFrom: row.effective_from,
-      effectiveTo: row.effective_to,
+      effectiveFrom: toIsoString(row.effective_from),
+      effectiveTo: toIsoStringOrNull(row.effective_to),
       approvalStatus: row.approval_status,
       approvedBy: row.approved_by,
-      approvedAt: row.approved_at,
-      lastReviewedAt: row.last_reviewed_at,
-      createdAt: row.created_at,
+      approvedAt: toIsoStringOrNull(row.approved_at),
+      lastReviewedAt: toIsoStringOrNull(row.last_reviewed_at),
+      createdAt: toIsoString(row.created_at),
       createdBy: row.created_by,
     },
     chunk: {
@@ -117,10 +136,16 @@ export interface SubmitPassengerKnowledgeDocumentInput {
  * Mirrors the `VoiceBookingRepository` convention (UV-EXEC-003): a
  * free-standing `@Injectable` built ahead of any controller wiring, whose
  * writes/reads require a live Postgres connection (`isEnabled()`), which
- * this VM does not run. The DB-backed methods below are therefore not
- * exercised by this task's unit tests -- `passenger-knowledge-retrieval.service.ts`
- * exports the DB-free ranking function those tests cover instead; the
- * queries here are verified by authorized CI per required_acceptance.
+ * this VM does not run. The SQL these methods build is still exercised by
+ * this task's unit tests against the injected `PassengerKnowledgeQueryExecutor`
+ * port -- a synthetic row source, no Postgres -- which checks the exact
+ * query text/bind params `findApprovedCandidates`/`hasApprovedCandidatesInScope`
+ * send and that `mapCandidateRow` normalizes a pg-driver `Date` correctly;
+ * `passenger-knowledge-retrieval.service.ts` separately exports the DB-free
+ * ranking function for the candidates those queries would return. Actually
+ * running the SQL/triggers against a live Postgres (index usage, the V0145
+ * chunk-seal trigger, concurrent-transaction behavior) is verified by
+ * authorized hosted CI per required_acceptance.
  */
 @Injectable()
 export class PassengerKnowledgeRepository {
@@ -139,10 +164,57 @@ export class PassengerKnowledgeRepository {
     return this.databaseService!;
   }
 
+  private static readonly SCOPE_PREDICATE = `
+         dvs.approval_status = 'approved'
+         AND dv.visibility = 'passenger'
+         AND dv.tenant_id = $1
+         AND dv.language = $2
+         AND (dv.line_id IS NULL OR dv.line_id = $3)
+         AND (dv.service_area_id IS NULL OR dv.service_area_id = $4)
+         AND (dv.product_code IS NULL OR dv.product_code = $5)
+         AND dv.effective_from <= $6
+         AND (dv.effective_to IS NULL OR dv.effective_to > $6)`;
+
+  private static scopeParams(scope: PassengerKnowledgeScopeContext): unknown[] {
+    return [
+      scope.tenantId,
+      scope.language,
+      scope.lineId,
+      scope.serviceAreaId,
+      scope.productCode,
+      scope.asOf.toISOString(),
+    ];
+  }
+
+  /**
+   * Review round 2 fix: this used to load every approved, scope-matching
+   * chunk and let the JS lexical scorer (`searchCandidatesLexical`) decide
+   * relevance -- unbounded by `query`. Trust-scope predicates (SD §4 step 1)
+   * still run first and unchanged; the added predicate narrows rows to the
+   * ones `searchCandidatesLexical` could ever score above zero for: an
+   * exact alias substring match, or sharing at least one of the query's
+   * character bigrams with the chunk's heading+body
+   * ({@link lexicalQueryBigrams} / `passenger-knowledge-lexical-search.ts`
+   * computes the identical bigrams the JS scorer would). Because that
+   * predicate is a provable superset of the JS scorer's own match
+   * condition, no candidate that could contribute a grounded answer or an
+   * authoritative source conflict is ever dropped by this bound -- only
+   * rows the JS scorer would give a zero/undefined score to regardless.
+   * Ranking itself (alias-exact vs lexical, conflict-margin detection)
+   * stays entirely in `passenger-knowledge-retrieval.service.ts`; this
+   * query only narrows which rows reach it.
+   */
   async findApprovedCandidates(
     scope: PassengerKnowledgeScopeContext,
+    query: string,
     executor?: PassengerKnowledgeQueryExecutor,
   ): Promise<PassengerKnowledgeCandidate[]> {
+    const normalizedQuery = normalizeLexicalQuery(query);
+    if (normalizedQuery.length === 0) {
+      return [];
+    }
+    const bigrams = lexicalQueryBigrams(query);
+
     const result = await (executor ?? this.requireDatabase()).query<CandidateRow>(
       `SELECT
          dv.document_id,
@@ -185,27 +257,52 @@ export class PassengerKnowledgeRepository {
          ORDER BY da.sequence DESC
          LIMIT 1
        ) approval ON true
-       WHERE dvs.approval_status = 'approved'
-         AND dv.visibility = 'passenger'
-         AND dv.tenant_id = $1
-         AND dv.language = $2
-         AND (dv.line_id IS NULL OR dv.line_id = $3)
-         AND (dv.service_area_id IS NULL OR dv.service_area_id = $4)
-         AND (dv.product_code IS NULL OR dv.product_code = $5)
-         AND dv.effective_from <= $6
-         AND (dv.effective_to IS NULL OR dv.effective_to > $6)
+       WHERE${PassengerKnowledgeRepository.SCOPE_PREDICATE}
+         AND (
+           EXISTS (
+             SELECT 1 FROM unnest(c.aliases) AS alias
+             WHERE length(btrim(lower(alias))) > 0
+               AND strpos($7, btrim(lower(alias))) > 0
+           )
+           OR EXISTS (
+             SELECT 1 FROM unnest($8::text[]) AS gram
+             WHERE position(
+               gram IN regexp_replace(lower(coalesce(c.heading, '') || ' ' || c.body), '\\s+', '', 'g')
+             ) > 0
+           )
+         )
        ORDER BY dv.document_id, dv.version, c.ordinal`,
-      [
-        scope.tenantId,
-        scope.language,
-        scope.lineId,
-        scope.serviceAreaId,
-        scope.productCode,
-        scope.asOf.toISOString(),
-      ],
+      [...PassengerKnowledgeRepository.scopeParams(scope), normalizedQuery, bigrams],
     );
 
     return result.rows.map(mapCandidateRow);
+  }
+
+  /**
+   * Review round 2 fix: disambiguates the two `no_answer` reasons once
+   * {@link findApprovedCandidates}'s query-bounded SQL returns zero rows.
+   * Trust-scope predicates only (no lexical/alias bound) -- a cheap
+   * existence probe, run only on the empty-result path, never in place of
+   * the bounded query above.
+   */
+  async hasApprovedCandidatesInScope(
+    scope: PassengerKnowledgeScopeContext,
+    executor?: PassengerKnowledgeQueryExecutor,
+  ): Promise<boolean> {
+    const result = await (executor ?? this.requireDatabase()).query<{ candidate_exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM passenger_knowledge.document_version dv
+         JOIN passenger_knowledge.document_version_status dvs
+           ON dvs.document_id = dv.document_id AND dvs.version = dv.version
+         JOIN passenger_knowledge.chunk c
+           ON c.document_id = dv.document_id AND c.version = dv.version
+         WHERE${PassengerKnowledgeRepository.SCOPE_PREDICATE}
+       ) AS candidate_exists`,
+      PassengerKnowledgeRepository.scopeParams(scope),
+    );
+
+    return result.rows[0]?.candidate_exists ?? false;
   }
 
   /** Inserts a new (documentId, version) with a 'submitted' audit row -- a draft until approved. */

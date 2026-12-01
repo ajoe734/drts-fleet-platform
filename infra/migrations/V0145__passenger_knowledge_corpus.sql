@@ -146,3 +146,39 @@ CREATE INDEX IF NOT EXISTS idx_passenger_knowledge_chunk_body_trgm
   ON passenger_knowledge.chunk USING gin (body gin_trgm_ops);
 
 SELECT voice._make_append_only('passenger_knowledge.chunk');
+
+-- Review round 2 fix: `voice._make_append_only` only blocks UPDATE/DELETE/
+-- TRUNCATE on `chunk` -- it does nothing to stop a *new* chunk row being
+-- INSERTed into a (document_id, version) that has already been submitted
+-- (or approved). `document_version.content_hash` is authored from the
+-- exact chunk set at submission time (SubmitPassengerKnowledgeDocumentInput
+-- in passenger-knowledge.repository.ts); a chunk joining afterward would
+-- silently change what a version actually contains without a new version/
+-- hash, breaking that invariant. `submitDocumentVersion` already inserts
+-- every chunk before its own 'submitted' audit row in the same transaction,
+-- so sealing "no chunk insert once any audit row exists for this
+-- (document_id, version)" rejects only chunks arriving after that point --
+-- never the submission itself -- and does so transactionally: a seal
+-- violation raises inside the same INSERT statement/transaction as the
+-- attempted chunk write, so it rolls back with it.
+CREATE OR REPLACE FUNCTION passenger_knowledge._reject_chunk_after_seal()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM passenger_knowledge.document_audit da
+    WHERE da.document_id = NEW.document_id AND da.version = NEW.version
+  ) THEN
+    RAISE EXCEPTION
+      'passenger_knowledge.chunk: document % version % is already sealed (has an audit row); new chunks cannot join a submitted/approved version',
+      NEW.document_id, NEW.version;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_passenger_knowledge_chunk_seal ON passenger_knowledge.chunk;
+CREATE TRIGGER trg_passenger_knowledge_chunk_seal
+  BEFORE INSERT ON passenger_knowledge.chunk
+  FOR EACH ROW EXECUTE FUNCTION passenger_knowledge._reject_chunk_after_seal();

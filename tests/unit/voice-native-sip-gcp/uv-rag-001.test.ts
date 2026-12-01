@@ -1,25 +1,47 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { DatabaseService } from "../../../apps/api/src/common/db";
 import {
   filterCandidatesInScope,
   isCandidateInScope,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-scope-filter";
 import {
+  lexicalQueryBigrams,
   searchCandidatesLexical,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-lexical-search";
 import {
   PASSENGER_KNOWLEDGE_EVIDENCE_LIMIT,
+  PassengerKnowledgeRetrievalService,
   retrievePassengerKnowledge,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
+import {
+  PassengerKnowledgeRepository,
+  type PassengerKnowledgeQueryExecutor,
+} from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
 import type {
   PassengerKnowledgeCandidate,
   PassengerKnowledgeChunk,
   PassengerKnowledgeDocumentVersion,
   PassengerKnowledgeScopeContext,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.types";
+
+// Hosted-CI-only Postgres fixtures (review round 2 dynamic proofs below) need
+// the real `pg` driver from the API app's own dependency tree, resolved
+// relative to its package.json the same way other `*.postgres.test.ts`
+// suites in this repo do -- never started on this VM (see the
+// `describe.skipIf` guards gating every block that uses it).
+const require = createRequire(
+  new URL("../../../apps/api/package.json", import.meta.url),
+);
+const { Pool } = require("pg") as typeof import("pg");
+
+/** Shared random tag so concurrent CI shards' fixtures never collide. */
+const RUN = randomUUID().slice(0, 8);
 
 /**
  * UV-RAG-001: passenger corpus governance, scope hard-filter and Chinese
@@ -238,6 +260,29 @@ describe("UV-RAG-001 Chinese lexical + exact alias search", () => {
     const candidate = buildCandidate();
     expect(searchCandidatesLexical("", [candidate])).toHaveLength(0);
     expect(searchCandidatesLexical("   ", [candidate])).toHaveLength(0);
+  });
+
+  it("review round 2: an exact alias hit deterministically outranks a same-scoring lexical hit on a score tie", () => {
+    const aliasMatch = buildCandidate(
+      { documentId: "doc-alias" },
+      { chunkId: "chunk-alias-0", heading: null, body: "不相關內容", aliases: ["寵物政策"] },
+    );
+    // No alias on this chunk, but its body IS the query, so bigram overlap
+    // is a perfect 1.0 -- the same score `aliasMatch` gets from its exact
+    // alias match. Placed first in the input array so a naive score-only
+    // sort (stable, insertion-order on ties) would let this win instead.
+    const lexicalTie = buildCandidate(
+      { documentId: "doc-lexical-tie" },
+      { chunkId: "chunk-lexical-tie-0", heading: null, body: "寵物政策", aliases: [] },
+    );
+
+    const hits = searchCandidatesLexical("寵物政策", [lexicalTie, aliasMatch]);
+
+    expect(hits[0]!.score).toBe(1);
+    expect(hits[1]!.score).toBe(1);
+    expect(hits[0]!.matchType).toBe("alias_exact");
+    expect(hits[0]!.candidate.document.documentId).toBe("doc-alias");
+    expect(hits[1]!.matchType).toBe("lexical");
   });
 });
 
@@ -510,5 +555,413 @@ describe("UV-RAG-001 review F3: governance transition ordering/serialization", (
     expect(lockIndex).toBeGreaterThan(-1);
     expect(statusCheckIndex).toBeGreaterThan(-1);
     expect(lockIndex).toBeLessThan(statusCheckIndex);
+  });
+});
+
+const BOUND_SCOPE: PassengerKnowledgeScopeContext = {
+  tenantId: "tenant-bound",
+  lineId: null,
+  serviceAreaId: null,
+  productCode: null,
+  language: "zh-TW",
+  asOf: new Date("2026-06-01T00:00:00Z"),
+};
+
+/**
+ * Review round 2, finding 1: `findApprovedCandidates` used to load every
+ * scope-matching chunk and let the JS lexical scorer alone decide
+ * relevance. These tests exercise the real repository method (no
+ * Postgres -- a synthetic `PassengerKnowledgeQueryExecutor` stands in,
+ * same port the production `DatabaseService` satisfies) to check the SQL
+ * it now sends: trust-scope predicates first and unchanged, a query-bound
+ * predicate added after them, and the exact normalized query / bigram
+ * array it binds. The dynamic proof that this bound never drops a real
+ * match or an authoritative conflict runs against a live, migrated
+ * Postgres in the hosted-CI-only block further below.
+ */
+describe("UV-RAG-001 review round 2: repository query-bounded candidate selection (synthetic, no Postgres)", () => {
+  it("sends trust-scope predicates before the query-bound alias/bigram predicate, and binds the normalized query plus its exact bigrams", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let capturedText = "";
+    let capturedValues: readonly unknown[] = [];
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async (text, values) => {
+        capturedText = text;
+        capturedValues = values ?? [];
+        return { rows: [] };
+      },
+    };
+
+    await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
+
+    const scopeIndex = capturedText.indexOf("dv.tenant_id = $1");
+    const aliasIndex = capturedText.indexOf("strpos($7, btrim(lower(alias)))");
+    const bigramIndex = capturedText.indexOf("unnest($8::text[])");
+
+    expect(scopeIndex).toBeGreaterThan(-1);
+    expect(aliasIndex).toBeGreaterThan(scopeIndex);
+    expect(bigramIndex).toBeGreaterThan(scopeIndex);
+
+    expect(capturedValues[0]).toBe(BOUND_SCOPE.tenantId);
+    expect(capturedValues[1]).toBe(BOUND_SCOPE.language);
+    expect(capturedValues[2]).toBe(BOUND_SCOPE.lineId);
+    expect(capturedValues[3]).toBe(BOUND_SCOPE.serviceAreaId);
+    expect(capturedValues[4]).toBe(BOUND_SCOPE.productCode);
+    expect(capturedValues[5]).toBe(BOUND_SCOPE.asOf.toISOString());
+    expect(capturedValues[6]).toBe("寵物政策");
+    expect(capturedValues[7]).toEqual(lexicalQueryBigrams("寵物政策"));
+  });
+
+  it("short-circuits to no rows for an empty/whitespace query without ever calling the executor", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let called = false;
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async () => {
+        called = true;
+        return { rows: [] };
+      },
+    };
+
+    expect(await repository.findApprovedCandidates(BOUND_SCOPE, "", executor)).toEqual([]);
+    expect(await repository.findApprovedCandidates(BOUND_SCOPE, "   ", executor)).toEqual([]);
+    expect(called).toBe(false);
+  });
+
+  it("review round 2, finding 3: normalizes pg Date-valued effective/created/approved fields to ISO strings on the evidence contract", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    const effectiveFrom = new Date("2026-01-01T00:00:00.000Z");
+    const createdAt = new Date("2026-01-01T00:00:00.000Z");
+    const approvedAt = new Date("2026-01-02T03:04:05.000Z");
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async () => ({
+        rows: [
+          {
+            document_id: "doc-1",
+            version: 1,
+            source_uri: "docs/x.md",
+            source_hash: "sha256:a",
+            content_hash: "sha256:b",
+            tenant_id: BOUND_SCOPE.tenantId,
+            line_id: null,
+            service_area_id: null,
+            product_code: null,
+            language: BOUND_SCOPE.language,
+            visibility: "passenger",
+            title: "t",
+            // Simulates the real `pg` driver, which parses `timestamptz`
+            // columns into `Date` instances, not strings -- the exact gap
+            // review round 2 flagged.
+            effective_from: effectiveFrom,
+            effective_to: null,
+            created_at: createdAt,
+            created_by: "author-1",
+            approval_status: "approved",
+            approved_by: "reviewer-1",
+            approved_at: approvedAt,
+            last_reviewed_at: null,
+            chunk_id: "chunk-1",
+            ordinal: 0,
+            heading: null,
+            body: "寵物政策",
+            aliases: ["寵物政策"],
+            chunk_content_hash: "sha256:c",
+          },
+        ],
+      }),
+    };
+
+    const candidates = await repository.findApprovedCandidates(BOUND_SCOPE, "寵物政策", executor);
+
+    expect(candidates).toHaveLength(1);
+    const { document } = candidates[0]!;
+    expect(document.effectiveFrom).toBe(effectiveFrom.toISOString());
+    expect(typeof document.effectiveFrom).toBe("string");
+    expect(document.createdAt).toBe(createdAt.toISOString());
+    expect(document.approvedAt).toBe(approvedAt.toISOString());
+    expect(document.effectiveTo).toBeNull();
+    expect(document.lastReviewedAt).toBeNull();
+  });
+
+  it("hasApprovedCandidatesInScope sends only the trust-scope predicate (no alias/bigram bound) and returns the EXISTS result", async () => {
+    const repository = new PassengerKnowledgeRepository();
+    let capturedText = "";
+    let capturedValues: readonly unknown[] = [];
+    const executor: PassengerKnowledgeQueryExecutor = {
+      query: async (text, values) => {
+        capturedText = text;
+        capturedValues = values ?? [];
+        return { rows: [{ candidate_exists: true }] };
+      },
+    };
+
+    const result = await repository.hasApprovedCandidatesInScope(BOUND_SCOPE, executor);
+
+    expect(result).toBe(true);
+    expect(capturedText).toContain("dv.tenant_id = $1");
+    expect(capturedText).not.toContain("btrim(lower(alias))");
+    expect(capturedText).not.toContain("unnest($8::text[])");
+    expect(capturedValues).toEqual([
+      BOUND_SCOPE.tenantId,
+      BOUND_SCOPE.language,
+      BOUND_SCOPE.lineId,
+      BOUND_SCOPE.serviceAreaId,
+      BOUND_SCOPE.productCode,
+      BOUND_SCOPE.asOf.toISOString(),
+    ]);
+  });
+});
+
+/**
+ * Review round 2, finding 1 (service wiring): once `findApprovedCandidates`
+ * is query-bounded, an empty result from it no longer means "nothing in
+ * scope" -- it can also mean "in-scope candidates exist, none match the
+ * query". `PassengerKnowledgeRetrievalService.search` must disambiguate
+ * with `hasApprovedCandidatesInScope` only on that empty path, so the
+ * `no_candidates_in_scope` vs `no_lexical_match` distinction this task's
+ * acceptance requires stays correct for the DB-backed entry point, not just
+ * the pure `retrievePassengerKnowledge` function. A stub repository
+ * (matching the exact calls `search` makes) is enough -- no Postgres.
+ */
+describe("UV-RAG-001 review round 2: retrieval service no_answer disambiguation (synthetic, no Postgres)", () => {
+  it("reports no_candidates_in_scope when the scope-only existence probe finds nothing", async () => {
+    const stubRepository = {
+      findApprovedCandidates: async () => [],
+      hasApprovedCandidatesInScope: async () => false,
+    } as unknown as PassengerKnowledgeRepository;
+
+    const service = new PassengerKnowledgeRetrievalService(stubRepository);
+    const result = await service.search("寵物政策", BOUND_SCOPE);
+
+    expect(result).toEqual({ status: "no_answer", reason: "no_candidates_in_scope" });
+  });
+
+  it("reports no_lexical_match (not no_candidates_in_scope) when in-scope candidates exist but the query-bounded call found none", async () => {
+    const stubRepository = {
+      findApprovedCandidates: async () => [],
+      hasApprovedCandidatesInScope: async () => true,
+    } as unknown as PassengerKnowledgeRepository;
+
+    const service = new PassengerKnowledgeRetrievalService(stubRepository);
+    const result = await service.search("颱風停班停課公告", BOUND_SCOPE);
+
+    expect(result).toEqual({ status: "no_answer", reason: "no_lexical_match" });
+  });
+});
+
+/**
+ * Review round 2, finding 2 static regression guard. The dynamic proof
+ * (submission still works; a chunk inserted after the version's first
+ * audit row is rejected) needs a live Postgres and runs in the hosted-CI-
+ * only block below. This guard pins the migration's seal trigger and the
+ * repository's chunk-before-audit insert ordering so neither can silently
+ * regress without this test failing.
+ */
+describe("UV-RAG-001 review round 2: V0145 chunk seal guard (static)", () => {
+  const repoRoot = join(__dirname, "../../..");
+
+  it("defines a BEFORE INSERT trigger on passenger_knowledge.chunk that rejects a chunk once an audit row exists for its (document_id, version)", () => {
+    const migration = readFileSync(
+      join(repoRoot, "infra/migrations/V0145__passenger_knowledge_corpus.sql"),
+      "utf8",
+    );
+
+    expect(migration).toContain(
+      "CREATE OR REPLACE FUNCTION passenger_knowledge._reject_chunk_after_seal()",
+    );
+    expect(migration).toContain(
+      "FROM passenger_knowledge.document_audit da\n    WHERE da.document_id = NEW.document_id AND da.version = NEW.version",
+    );
+    expect(migration).toContain(
+      "CREATE TRIGGER trg_passenger_knowledge_chunk_seal\n  BEFORE INSERT ON passenger_knowledge.chunk",
+    );
+  });
+
+  it("submitDocumentVersion inserts every chunk before the version's own 'submitted' audit row, so the seal trigger never blocks a real submission", () => {
+    const repository = readFileSync(
+      join(repoRoot, "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts"),
+      "utf8",
+    );
+
+    const submitBody = repository.slice(
+      repository.indexOf("async submitDocumentVersion"),
+      repository.indexOf("private async recordAuditTransition"),
+    );
+
+    const chunkInsertIndex = submitBody.indexOf("INSERT INTO passenger_knowledge.chunk (");
+    const auditInsertIndex = submitBody.indexOf(
+      "INSERT INTO passenger_knowledge.document_audit (document_id, version, action, actor)\n         VALUES ($1, $2, 'submitted', $3)",
+    );
+
+    expect(chunkInsertIndex).toBeGreaterThan(-1);
+    expect(auditInsertIndex).toBeGreaterThan(-1);
+    expect(chunkInsertIndex).toBeLessThan(auditInsertIndex);
+  });
+});
+
+/**
+ * Hosted-CI-only dynamic proofs for review round 2 findings 1 and 2. Both
+ * require a live, migrated Postgres (V0145's tables, indexes and the new
+ * chunk-seal trigger) that this VM does not run -- skipped everywhere
+ * except GitHub Actions with DATABASE_URL set, matching the existing
+ * `*.postgres.test.ts` convention used elsewhere in this repo (e.g.
+ * tests/unit/agency-report-supply-totals-20261119/supply-month-totals.postgres.test.ts).
+ * All fixtures are tagged with a per-run random suffix so concurrent CI
+ * shards against the same database never collide; `document_version`/
+ * `chunk`/`document_audit` are append-only by design (V0145), so nothing
+ * here is rolled back -- the ephemeral CI database is discarded with the
+ * job, same as every other write these hosted suites make.
+ */
+describe.skipIf(
+  process.env.GITHUB_ACTIONS !== "true" || !process.env.DATABASE_URL,
+)("UV-RAG-001 review round 2: hosted-CI Postgres proofs", () => {
+  let pool: InstanceType<typeof Pool>;
+  let repository: PassengerKnowledgeRepository;
+  const actor = `uv-rag-001-test-${RUN}`;
+  const scope: PassengerKnowledgeScopeContext = {
+    tenantId: `uv-rag-001-bound-${RUN}`,
+    lineId: null,
+    serviceAreaId: null,
+    productCode: null,
+    language: "zh-TW",
+    asOf: new Date("2026-06-01T00:00:00Z"),
+  };
+
+  async function approvedDocument(
+    suffix: string,
+    aliases: readonly string[],
+    body: string,
+  ): Promise<string> {
+    const documentId = randomUUID();
+    const { version } = await repository.submitDocumentVersion({
+      documentId,
+      sourceUri: `docs/uv-rag-001-bound-${suffix}-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-${suffix}-src`,
+      contentHash: `sha256:${RUN}-${suffix}-content`,
+      tenantId: scope.tenantId,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: scope.language,
+      title: `review round 2 bound fixture ${suffix}`,
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [{ ordinal: 0, heading: null, body, aliases, contentHash: `sha256:${RUN}-${suffix}-chunk` }],
+    });
+    await repository.approveDocumentVersion(documentId, version, actor);
+    return documentId;
+  }
+
+  beforeAll(async () => {
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 10_000,
+    });
+    const probe = await pool.connect();
+    try {
+      const table = await probe.query<{ name: string | null }>(
+        "SELECT to_regclass('passenger_knowledge.chunk')::text AS name",
+      );
+      if (!table.rows[0]?.name) {
+        throw new Error("Migrated passenger_knowledge.chunk missing");
+      }
+    } finally {
+      probe.release();
+    }
+    repository = new PassengerKnowledgeRepository(new DatabaseService(pool));
+  });
+
+  afterAll(async () => {
+    await pool?.end();
+  });
+
+  it("finding 1: matches by exact alias regardless of body overlap, keeps both authoritative conflicting sources, and excludes an unrelated row", async () => {
+    const aliasDocA = await approvedDocument(
+      "alias-a",
+      ["毛孩規範"],
+      "本公司提供全年無休客服，服務時間為 09:00 至 21:00。",
+    );
+    const aliasDocB = await approvedDocument(
+      "alias-b",
+      ["毛孩規範"],
+      "司機可依現場狀況調整路線，詳情請洽客服。",
+    );
+    await approvedDocument("unrelated", [], "颱風停班停課相關注意事項請留意官方公告。");
+
+    const candidates = await repository.findApprovedCandidates(scope, "毛孩規範");
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+
+    expect(documentIds.has(aliasDocA)).toBe(true);
+    expect(documentIds.has(aliasDocB)).toBe(true);
+    for (const candidate of candidates) {
+      expect(candidate.chunk.body).not.toContain("颱風停班停課");
+    }
+  });
+
+  it("finding 1: matches by bigram overlap when the chunk carries no alias at all", async () => {
+    await approvedDocument("lexical", [], "小型寵物可攜帶上車，須裝入專用寵物籠。");
+
+    const candidates = await repository.findApprovedCandidates(scope, "寵物能不能上車");
+
+    expect(candidates.some((candidate) => candidate.chunk.body.includes("小型寵物可攜帶上車"))).toBe(
+      true,
+    );
+  });
+
+  it("finding 1: hasApprovedCandidatesInScope is true once an approved candidate exists in scope, even for a query that matches nothing", async () => {
+    await approvedDocument("exists-check", ["測試別名探針"], "測試別名探針相關內容。");
+
+    expect(await repository.hasApprovedCandidatesInScope(scope)).toBe(true);
+    expect(await repository.findApprovedCandidates(scope, "QQQQ9999####")).toEqual([]);
+  });
+
+  it("finding 2: allows chunk inserts before submission, then rejects a new chunk once the version is sealed by its first audit row", async () => {
+    const documentId = randomUUID();
+    const { version } = await repository.submitDocumentVersion({
+      documentId,
+      sourceUri: `docs/uv-rag-001-seal-${RUN}.md`,
+      sourceHash: `sha256:${RUN}-seal-src`,
+      contentHash: `sha256:${RUN}-seal-content`,
+      tenantId: `uv-rag-001-seal-${RUN}`,
+      lineId: null,
+      serviceAreaId: null,
+      productCode: null,
+      language: "zh-TW",
+      title: "review round 2 seal guard fixture",
+      effectiveFrom: "2026-01-01T00:00:00Z",
+      effectiveTo: null,
+      createdBy: actor,
+      chunks: [
+        {
+          ordinal: 0,
+          heading: null,
+          body: "seal guard fixture body",
+          aliases: [],
+          contentHash: `sha256:${RUN}-seal-chunk-0`,
+        },
+      ],
+    });
+
+    const probe = await pool.connect();
+    try {
+      await expect(
+        probe.query(
+          `INSERT INTO passenger_knowledge.chunk (
+             document_id, version, ordinal, heading, body, aliases, content_hash
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            documentId,
+            version,
+            1,
+            null,
+            "a chunk trying to join after submission",
+            [],
+            `sha256:${RUN}-seal-chunk-1`,
+          ],
+        ),
+      ).rejects.toThrow(/already sealed/);
+    } finally {
+      probe.release();
+    }
   });
 });

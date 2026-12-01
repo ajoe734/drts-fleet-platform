@@ -45,6 +45,29 @@ function charBigrams(text: string): string[] {
   return grams;
 }
 
+/**
+ * Normalizes `query` the same way {@link searchCandidatesLexical} does,
+ * exported so the repository's SQL-side candidate bound (UV-RAG-001 review
+ * round 2) can use the identical substring-containment form for its exact-
+ * alias predicate instead of re-deriving it.
+ */
+export function normalizeLexicalQuery(query: string): string {
+  return normalize(query);
+}
+
+/**
+ * The exact character bigrams {@link searchCandidatesLexical} would try to
+ * match against a candidate's `heading`+`body`. The repository passes this
+ * array into its SQL bound so the DB-side pre-filter is a provable superset
+ * of what this module could ever score above zero for -- every row dropped
+ * at the SQL layer is one `lexicalOverlapScore` would also find zero shared
+ * grams for, so no in-scope match (and therefore no authoritative source
+ * conflict) is ever silently lost to that bound.
+ */
+export function lexicalQueryBigrams(query: string): string[] {
+  return charBigrams(normalize(query));
+}
+
 function findExactAliasMatch(
   candidate: PassengerKnowledgeCandidate,
   normalizedQuery: string,
@@ -130,7 +153,21 @@ export function searchCandidatesLexical(
     }
   }
 
-  hits.sort((a, b) => b.score - a.score);
+  // Review round 2 fix: break score ties by matchType so an exact alias hit
+  // deterministically outranks a same-scoring lexical hit regardless of
+  // input array order. Only `alias_exact` (hard-coded score 1) and a
+  // perfect-overlap `lexical` hit can tie at score 1 -- without this,
+  // Array.prototype.sort's stability would let whichever candidate appeared
+  // first in the input decide the winner.
+  hits.sort((a, b) => {
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    if (a.matchType === b.matchType) {
+      return 0;
+    }
+    return a.matchType === "alias_exact" ? -1 : 1;
+  });
 
   return options.limit !== undefined ? hits.slice(0, options.limit) : hits;
 }
