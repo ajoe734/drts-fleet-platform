@@ -483,6 +483,110 @@ describe("GcsObjectStoreClient", () => {
       client.getObjectVersion("voice-recording/key", written.versionId),
     ).rejects.toThrow(/expected '1'/);
   });
+
+  it("treats a duplicate real recorder segment (identical bytes and recorder-cased metadata) as an idempotent success, not a false generation conflict from header-casing", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeClient(storage);
+    const recorder = new ObjectStoreRecorderObjectStore(client);
+    const bytes = new TextEncoder().encode("recorded-audio-bytes");
+    const segment = {
+      brandId: "brand-1",
+      callId: "call-1",
+      recordingId: "rec-1",
+      legId: "leg-1",
+      channel: "inbound" as const,
+      startMs: 0,
+      endMs: 1000,
+      utcStart: "2026-07-24T09:00:00.000Z",
+      utcEnd: "2026-07-24T09:00:01.000Z",
+      checksum: createHash("sha256").update(bytes).digest("hex"),
+      byteLength: bytes.length,
+      source: "recording_fork" as const,
+    };
+
+    const first = await recorder.putRecordingImmutable(segment, bytes);
+    // Second call repeats the exact same segment -- same content-addressed
+    // key, same bytes, same recorder-cased metadata -- simulating a caller
+    // retry after the first call's own response was lost in transit.
+    const second = await recorder.putRecordingImmutable(segment, bytes);
+
+    expect(second.objectVersion).toBe(first.objectVersion);
+    expect(second.durableAt).toBe(first.durableAt);
+  });
+
+  it("treats an ambiguous-success retry (second writer's PUT 412s, but the live object is this call's own write) as idempotent even when the live object's metadata came from recorder-cased headers", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeClient(storage);
+    const bytes = new TextEncoder().encode("identical payload");
+    // Mixed casing on the metadata keys deliberately: the same shape the
+    // real recorder (`encodeSegmentMetadataHeaders`) produces, which GCS's
+    // own `Headers` lowercases in transit before this adapter ever sees it
+    // again on the conflict-reconciliation readback.
+    const metadata = { recordingId: "rec-1", brandId: "brand-1" };
+
+    const first = await client.putObjectVersion("voice-recording/key", bytes, metadata);
+    const second = await client.putObjectVersion("voice-recording/key", bytes, metadata);
+
+    expect(second.versionId).toBe(first.versionId);
+    expect(second.storedAt).toBe(first.storedAt);
+  });
+});
+
+describe("GcsObjectStoreClient bucket validation (trusted-host confinement)", () => {
+  it("rejects a bucket value before constructing the client, when it would turn the object URL into a protocol-relative authority (leading '/')", () => {
+    const storage = new FakeGcsStorage();
+
+    expect(
+      () =>
+        new GcsObjectStoreClient(
+          { bucket: "/attacker.example.invalid", retryDelayMs: 0 },
+          {
+            accessTokenSource: new StaticAccessTokenSource(),
+            fetchImpl: storage.fetch,
+          },
+        ),
+    ).toThrow(/not a valid GCS bucket name/);
+    expect(storage.calls.length).toBe(0);
+  });
+
+  it("rejects a backslash-prefixed bucket value (WHATWG URL parsing treats a leading backslash as a path separator too)", () => {
+    const storage = new FakeGcsStorage();
+
+    expect(
+      () =>
+        new GcsObjectStoreClient(
+          { bucket: "\\attacker.example.invalid", retryDelayMs: 0 },
+          {
+            accessTokenSource: new StaticAccessTokenSource(),
+            fetchImpl: storage.fetch,
+          },
+        ),
+    ).toThrow(/not a valid GCS bucket name/);
+    expect(storage.calls.length).toBe(0);
+  });
+
+  it("sends every request for a valid bucket to the configured trusted origin, with the bucket name confined to the path", async () => {
+    const storage = new FakeGcsStorage();
+    const client = new GcsObjectStoreClient(
+      { bucket: "voice-recordings", retryDelayMs: 0 },
+      {
+        accessTokenSource: new StaticAccessTokenSource(),
+        fetchImpl: storage.fetch,
+      },
+    );
+
+    await client.putObjectVersion(
+      "voice-recording/key",
+      new TextEncoder().encode("bytes"),
+      {},
+    );
+
+    expect(storage.calls.length).toBeGreaterThan(0);
+    for (const call of storage.calls) {
+      expect(call.url.origin).toBe("https://storage.googleapis.com");
+      expect(call.url.pathname.startsWith("/voice-recordings/")).toBe(true);
+    }
+  });
 });
 
 describe("resolveVoiceRecordingGcsStorageConfig", () => {
@@ -512,6 +616,15 @@ describe("resolveVoiceRecordingGcsStorageConfig", () => {
         VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
       }),
     ).toThrow(/VOICE_RECORDING_GCS_BUCKET/);
+  });
+
+  it("rejects a bucket value that is not a valid GCS bucket name (e.g. one that could redirect requests off the trusted host)", () => {
+    expect(() =>
+      resolveVoiceRecordingGcsStorageConfig({
+        VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
+        VOICE_RECORDING_GCS_BUCKET: "/attacker.example.invalid",
+      }),
+    ).toThrow(/not a valid GCS bucket name/);
   });
 
   it("resolves a complete config with defaults when only the bucket is given", () => {

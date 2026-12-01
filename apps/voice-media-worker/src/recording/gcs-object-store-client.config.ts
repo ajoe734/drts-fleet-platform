@@ -1,4 +1,7 @@
-import type { GcsObjectStoreClientConfig } from "./gcs-object-store-client";
+import {
+  isValidGcsBucketName,
+  type GcsObjectStoreClientConfig,
+} from "./gcs-object-store-client";
 
 type Env = NodeJS.ProcessEnv;
 
@@ -14,6 +17,21 @@ function required(env: Env, name: string) {
     );
   }
   return configured;
+}
+
+/** Rejects a bucket value that is not a real GCS bucket name (e.g. one
+ * containing a `/` or `\\`) before it can ever reach `GcsObjectStoreClient`
+ * -- `GcsObjectStoreClient`'s own constructor re-validates this
+ * independently, since this resolver is not the only way that client is
+ * constructed (tests build its config directly), but failing here too
+ * gives a clear, env-var-named error at the point an operator misconfigured
+ * this specific variable. */
+function requiredBucket(env: Env, name: string): string {
+  const bucket = required(env, name);
+  if (!isValidGcsBucketName(bucket)) {
+    throw new Error(`${name} '${bucket}' is not a valid GCS bucket name.`);
+  }
+  return bucket;
 }
 
 function positiveIntegerValue(
@@ -73,7 +91,7 @@ export function resolveVoiceRecordingGcsStorageConfig(
   }
 
   return {
-    bucket: required(env, "VOICE_RECORDING_GCS_BUCKET"),
+    bucket: requiredBucket(env, "VOICE_RECORDING_GCS_BUCKET"),
     maxAttempts: positiveIntegerValue(
       env,
       "VOICE_RECORDING_GCS_MAX_ATTEMPTS",

@@ -11,6 +11,19 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 50;
 const METADATA_HEADER_PREFIX = "x-goog-meta-";
 
+/** Deliberately conservative subset of GCS's own bucket-naming rules
+ * (lowercase letters/digits/dot/dash/underscore, 3-222 chars, cannot start
+ * or end with a dot/dash/underscore) -- just permissive enough for every
+ * real bucket name this worker uses, but strict enough that a bucket value
+ * can never itself be or contain a path separator ("/", "\\") or anything
+ * else `objectUrl` would need to treat specially. Any value this rejects
+ * genuinely cannot name a real GCS bucket. */
+const GCS_BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/;
+
+export function isValidGcsBucketName(bucket: string): boolean {
+  return GCS_BUCKET_NAME_PATTERN.test(bucket);
+}
+
 /**
  * Short-lived OAuth2 access-token source for calling the GCS XML API with
  * workload identity -- the GCS analogue of `../server/
@@ -109,9 +122,11 @@ function encodeMetadataHeaders(
 /** `Headers` normalizes every name to lowercase on both write and iteration
  * (verified against this worker's actual `fetch`/`Headers` global) -- the
  * same case-folding caveat `./object-store-recorder.ts` already documents
- * for S3 metadata keys applies here too, and that decode logic already
- * looks up keys case-insensitively, so no special-casing is needed on this
- * side beyond stripping the GCS metadata prefix. */
+ * for S3 metadata keys applies here too. This always returns lowercase
+ * keys; callers that compare this against a caller-supplied metadata
+ * object (which may use any casing, e.g. `./object-store-recorder.ts`'s
+ * camelCase segment fields) must normalize that other side's keys the same
+ * way first -- see `normalizeMetadataKeys`. */
 function decodeMetadataHeaders(headers: Headers): Record<string, string> {
   const metadata: Record<string, string> = {};
   for (const [name, value] of headers.entries()) {
@@ -120,6 +135,23 @@ function decodeMetadataHeaders(headers: Headers): Record<string, string> {
     }
   }
   return metadata;
+}
+
+/** Lowercases keys only, same HTTP-header-name case-folding `Headers`
+ * itself applies -- so a metadata object built with any casing compares
+ * equal to one decoded from response headers via `decodeMetadataHeaders`.
+ * Never changes values, and a genuine key collision after lowercasing
+ * (two differently-cased variants of the same field) silently keeps
+ * whichever iterates last, same as the metadata ever actually having had
+ * only one value for that field would. */
+function normalizeMetadataKeys(
+  metadata: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    normalized[key.toLowerCase()] = value;
+  }
+  return normalized;
 }
 
 /** GCS's `x-goog-hash` response header packs multiple algorithms into one
@@ -202,6 +234,10 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
   private readonly accessTokenSource: GcsAccessTokenSource;
   private readonly fetchImpl: typeof fetch;
   private readonly apiBaseUrl: string;
+  /** The exact origin every request this client issues must land on --
+   * computed once from `apiBaseUrl` (never from caller/bucket input) and
+   * checked again by `objectUrl` on every call. */
+  private readonly trustedOrigin: string;
   private readonly maxAttempts: number;
   private readonly retryDelayMs: number;
 
@@ -209,9 +245,18 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
     private readonly config: GcsObjectStoreClientConfig,
     dependencies: GcsObjectStoreClientDependencies,
   ) {
+    // Fails closed before any bearer token is ever fetched or attached: a
+    // bucket value that is itself a path/authority fragment (e.g. a
+    // leading "/" or "\\") must never reach `objectUrl`.
+    if (!isValidGcsBucketName(config.bucket)) {
+      throw new Error(
+        `GCS object store bucket '${config.bucket}' is not a valid GCS bucket name.`,
+      );
+    }
     this.accessTokenSource = dependencies.accessTokenSource;
     this.fetchImpl = dependencies.fetchImpl ?? fetch;
     this.apiBaseUrl = config.apiBaseUrl ?? DEFAULT_API_BASE_URL;
+    this.trustedOrigin = new URL(this.apiBaseUrl).origin;
     this.maxAttempts = config.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.retryDelayMs = config.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
   }
@@ -381,7 +426,7 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
       throw new GcsObjectStoreGenerationConflictError(key);
     }
     const existingMetadata = decodeMetadataHeaders(response.headers);
-    if (!metadataEquals(existingMetadata, metadata)) {
+    if (!metadataEquals(existingMetadata, normalizeMetadataKeys(metadata))) {
       throw new GcsObjectStoreGenerationConflictError(key);
     }
 
@@ -402,16 +447,29 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
     };
   }
 
+  /** Builds every request URL off a freshly-parsed copy of `apiBaseUrl`
+   * and assigns `bucket`/`key` only via the `pathname` setter -- never by
+   * interpolating them into a string handed to the two-argument `new
+   * URL(relative, base)` form, which (already validated bucket aside, as
+   * defense in depth) treats a leading `//` or `\\` in that string as a
+   * new authority and would silently redirect this client's bearer token
+   * off `apiBaseUrl`'s own host. The `pathname` setter can only ever set
+   * the path on the URL it is called on; it cannot change that URL's
+   * origin. The explicit origin check below is a second, independent
+   * guard against ever sending a request anywhere else. */
   private objectUrl(
     key: string,
     query: Readonly<Record<string, string>> = {},
   ): URL {
-    const url = new URL(
-      `/${this.config.bucket}/${encodeObjectName(key)}`,
-      this.apiBaseUrl,
-    );
+    const url = new URL(this.apiBaseUrl);
+    url.pathname = `/${encodeURIComponent(this.config.bucket)}/${encodeObjectName(key)}`;
     for (const [name, value] of Object.entries(query)) {
       url.searchParams.set(name, value);
+    }
+    if (url.origin !== this.trustedOrigin) {
+      throw new Error(
+        `GCS object store refused to send a request to untrusted origin '${url.origin}' (expected '${this.trustedOrigin}').`,
+      );
     }
     return url;
   }
