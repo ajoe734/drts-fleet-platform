@@ -1,0 +1,11 @@
+# DRTS Voice PBX pilot — media contract (offline render template)
+# Static validation only. Documents the exact codec/ptime/DTMF/encryption
+# values the carrier handoff spec and pjsip.conf must agree on; kept as its
+# own artifact (rather than only inline pjsip.conf comments) so a carrier
+# handoff review can diff this file without parsing Asterisk config syntax.
+media:
+  allowedCodecs: {{CODEC_ALLOW_YAML_LIST}}
+  ptimeMs: {{PTIME_MS}}
+  dtmfMode: {{DTMF_MODE}}
+  mediaEncryption: {{MEDIA_ENCRYPTION}}
+  rtpPortRange: "{{RTP_PORT_RANGE}}"
