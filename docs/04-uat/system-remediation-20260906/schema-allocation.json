@@ -232,6 +232,7 @@
       "amended_by_task_id": "UV-RAG-001-MIGRATION-REGISTRY-20261201",
       "amended_at": "2026-12-01",
       "scope": "Append only V0145 to passenger_app_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards.",
+      "detail_ref": ".local/voice-native-sip-gcp-20261130/recovery-20261201/UV-RAG-001-MIGRATION-REGISTRY-20261201/verification.md",
       "reason": "Registers V0145__passenger_knowledge_corpus.sql for UV-RAG-001 at pinned PR #3509 candidate 47787523f04e6466bf21c5c617c6a621079e60f4. Fresh origin/dev d6a1638e2a56f8ab8c60631863a91eb19add0692 ends at V0144. All fetched/local ref histories and existing worktree registries were checked: no competing V0145 reservation or differently named V0145 migration was found. This helper repairs the parent's omitted registry write scope only; it does not change the original UV-RAG-001 contract, approve its implementation, or satisfy its pending review, CI or runtime acceptance. The parent must incorporate the merged reservation and rerun both unchanged guards before handing off its updated exact SHA."
     }
   ],
