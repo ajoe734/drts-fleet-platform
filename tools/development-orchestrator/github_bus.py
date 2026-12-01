@@ -1312,6 +1312,8 @@ def process_issue_command(
     task: dict[str, Any],
     command: GitHubCommand,
     actor: str,
+    *,
+    processed_key: str,
 ) -> bool:
     changed, reply_text = apply_bus_command(
         config,
@@ -1323,6 +1325,8 @@ def process_issue_command(
         task=task,
         issue_number=issue_number,
     )
+    # The board command has completed even if GitHub cannot receive its reply.
+    bus_state.setdefault("processed_comment_ids", []).append(processed_key)
     reply = f"{COMMENT_MARKER}\n{reply_text}"
 
     if reply:
@@ -1407,15 +1411,8 @@ COMMENT_POLL_SINCE_MARGIN = timedelta(minutes=10)
 
 
 def comment_poll_since(bus_state: dict[str, Any]) -> str | None:
-    """ISO `since` for the comments API, or None on the first sync.
-
-    GitHub filters issue comments by `updated_at >= since`, so after the first
-    full read each sync only has to look at what moved since the previous one.
-    The margin covers clock skew between GitHub and this host and a comment
-    updated during the previous sync; `processed_comment_ids` still de-dups
-    anything the window re-delivers, so a generous margin costs nothing.
-    """
-    last = _parse_iso(bus_state.get("last_sync_at"))
+    """Return the comment-specific watermark with a margin for overlap."""
+    last = _parse_iso(bus_state.get("last_issue_comments_sync_at", bus_state.get("last_sync_at")))
     if last is None:
         return None
     return (last - COMMENT_POLL_SINCE_MARGIN).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1424,19 +1421,41 @@ def comment_poll_since(bus_state: dict[str, Any]) -> str | None:
 def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
     changed = False
     seen = set(bus_state.get("processed_comment_ids", []))
+    poll_started_at = utc_now()
+    bus_state.setdefault("last_issue_comments_sync_at", bus_state.get("last_sync_at"))
     since = comment_poll_since(bus_state)
-    since_query = f"&since={since}" if since else ""
+    entries = bus_state.get("tasks") or {}
+    targets = []
     for task in status.get("tasks", []):
-        # Issue commands (approve, reopen, note, resume) all act on a task that
-        # is still open; a done task's issue thread is history.
+        # A done task's issue thread is history.
         if str(task.get("status") or "").lower() == "done":
             continue
-        entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
-        issue_ref = entry.get("ops_issue") or {}
-        number = issue_ref.get("number")
-        if not number:
-            continue
-        comments = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100{since_query}"])
+        issue_ref = (entries.get(task["id"]) or {}).get("ops_issue") or {}
+        if number := issue_ref.get("number"):
+            targets.append((task, str(number)))
+
+    comments_by_issue: dict[str, list[dict[str, Any]]] = {number: [] for _, number in targets}
+    if since and targets:
+        # GitHub returns all issue/PR comments for the window, in comment-ID
+        # order. Group them by tracked issue, preserving per-issue order.
+        pages = gh_json([
+            "api", "--paginate", "--slurp",
+            f"repos/{repo}/issues/comments?per_page=100&since={since}",
+        ])
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            raise GitHubBusError("Repository issue comment response was not paginated JSON.")
+        issue_prefix = f"/repos/{repo.casefold()}"
+        for page in pages:
+            for comment in page:
+                repo_url, _, number = (comment.get("issue_url") or "").casefold().rpartition("/issues/")
+                if repo_url.endswith(issue_prefix) and number in comments_by_issue:
+                    comments_by_issue[number].append(comment)
+
+    for task, number in targets:
+        if since:
+            comments = comments_by_issue[number]
+        else:
+            comments = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100"])
         if not isinstance(comments, list):
             continue
         allowed = allowed_logins(config, task)
@@ -1459,10 +1478,14 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
+            process_issue_command(
+                config, bus_state, status, repo, int(number), task, command, actor,
+                processed_key=key,
+            )
             seen.add(key)
             changed = True
     bus_state["processed_comment_ids"] = list(seen)
+    bus_state["last_issue_comments_sync_at"] = poll_started_at
     return changed
 
 
