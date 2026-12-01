@@ -56,6 +56,21 @@ function mockQueryRows(
 /** Shared random tag so concurrent CI shards' fixtures never collide. */
 const RUN = randomUUID().slice(0, 8);
 
+/**
+ * Review round 5 fix (F8/F9): a `document_id` whose relative ordering is
+ * fixed by `rank` instead of left to a random draw, while a per-run random
+ * tail still keeps concurrent CI shards from colliding on the same id.
+ * `"0" < "1" < "2"` in both plain string order and Postgres `uuid` byte
+ * order (the differing leading hex byte dominates comparison), so fixtures
+ * that depend on SQL tie-break/ordering behavior stay deterministic instead
+ * of depending on `randomUUID()`'s draw.
+ */
+function orderedUuid(rank: "0" | "1" | "2"): string {
+  const prefix = { "0": "00000000", "1": "55555555", "2": "ffffffff" }[rank];
+  const tail = randomUUID().replace(/-/g, "").slice(0, 12);
+  return `${prefix}-0000-4000-8000-${tail}`;
+}
+
 /** Lets a test pause and resume a concurrently-running async operation. */
 function deferred() {
   let resolve!: () => void;
@@ -991,8 +1006,8 @@ describe.skipIf(
     suffix: string,
     aliases: readonly string[],
     body: string,
+    documentId: string = randomUUID(),
   ): Promise<string> {
-    const documentId = randomUUID();
     const { version } = await repository.submitDocumentVersion({
       documentId,
       sourceUri: `docs/uv-rag-001-bound-${suffix}-${RUN}.md`,
@@ -1541,13 +1556,19 @@ describe.skipIf(
 
   it("review round 4 (F5): preserves a lower-scoring other version of the document SQL's top-score tie-break identifies, matching production's alias-exact priority", async () => {
     const query = "噹叮鈴鐺鏘鏗鐘鼓鑔鈲";
+    // Review round 5 fix (F8): ordered so `lexicalDoc` sorts *first* --
+    // without the F5 `alias_hit DESC` tie-break, `top_score`'s old plain
+    // `document_id` tie-break would have (wrongly) picked this document as
+    // "top", not `aliasDocId`, which would make the margin check below
+    // drop `aliasV2` instead of keeping it via the same-document bypass.
     const lexicalDoc = await approvedDocument(
       "tie-lexical",
       [],
       `${query} 完整命中但此文件沒有別名。`,
+      orderedUuid("0"),
     );
 
-    const aliasDocId = randomUUID();
+    const aliasDocId = orderedUuid("2");
     const { version: aliasV1 } = await repository.submitDocumentVersion({
       documentId: aliasDocId,
       sourceUri: `docs/uv-rag-001-tie-alias-v1-${RUN}.md`,
@@ -1590,9 +1611,15 @@ describe.skipIf(
       createdBy: actor,
       chunks: [
         {
+          // Review round 5 fix (F8): a 3-character (2-bigram) prefix scores
+          // 2/9 ≈ 0.222, above `LEXICAL_MIN_SCORE` (0.2) -- the former
+          // 2-character (1-bigram) prefix scored 1/9 ≈ 0.111, which the
+          // real scorer and `findApprovedCandidates`'s own
+          // `scored.match_score >= $11` bound both reject before this test
+          // could ever observe it, regardless of the same-document bypass.
           ordinal: 0,
           heading: null,
-          body: `其他內容開頭 ${query[0]}${query[1]}，其餘與查詢無關。`,
+          body: `其他內容開頭 ${query[0]}${query[1]}${query[2]}，其餘與查詢無關。`,
           aliases: [],
           contentHash: `sha256:${RUN}-tie-alias-v2-chunk`,
         },
@@ -1611,6 +1638,46 @@ describe.skipIf(
     expect(documentIds.has(lexicalDoc)).toBe(true);
     expect(aliasDocVersionsSeen.has(aliasV1)).toBe(true);
     expect(aliasDocVersionsSeen.has(aliasV2)).toBe(true);
+  });
+
+  /**
+   * Review round 5 fix (F9): against a real Postgres, a single-character
+   * query's lone gram (`lexicalQueryBigrams`'s length-1 case) must only
+   * match a row whose entire heading+body collapses to that one character
+   * -- not any row that merely *contains* it as a substring somewhere in a
+   * longer text. Before this fix, SQL's `position()` substring check scored
+   * `decoy` as a false-positive hit of 1, identical to the legitimate
+   * alias (`a`) and lexical (`b`) matches; with a small row cap this could
+   * crowd `b` out entirely even though the real JS scorer never matches it
+   * at all (`charBigrams` on a body longer than one character never
+   * produces a length-1 gram for the single-character query to match).
+   * `decoy` is given the UUID ordered *between* `a` and `b` so the former
+   * bug (which tied all three at score 1, then broke the tie by
+   * `document_id` ascending) would have kept `a`/`decoy` and dropped `b`
+   * under a cap of two; the fix excludes `decoy` from the scored
+   * population entirely, so `a`/`b` survive regardless of the cap or UUID
+   * order.
+   */
+  it("review round 5 (F9): a single-character query only matches a row whose text is exactly that character, not a substring of a longer row", async () => {
+    const query = "犬";
+
+    const docA = await approvedDocument("single-char-alias", [query], "寵物須使用提籠", orderedUuid("0"));
+    const docDecoy = await approvedDocument("single-char-decoy", [], "犬隻政策", orderedUuid("1"));
+    const docB = await approvedDocument("single-char-lexical", [], query, orderedUuid("2"));
+
+    const candidates = await repository.findApprovedCandidates(scope, query, undefined, 2);
+    const documentIds = new Set(candidates.map((candidate) => candidate.document.documentId));
+
+    expect(candidates).toHaveLength(2);
+    expect(documentIds.has(docA)).toBe(true);
+    expect(documentIds.has(docB)).toBe(true);
+    expect(documentIds.has(docDecoy)).toBe(false);
+
+    const result = retrievePassengerKnowledge(query, candidates, scope);
+    expect(result.status).toBe("conflict");
+    if (result.status === "conflict") {
+      expect(new Set(result.conflictingDocumentIds)).toEqual(new Set([docA, docB]));
+    }
   });
 
   /**

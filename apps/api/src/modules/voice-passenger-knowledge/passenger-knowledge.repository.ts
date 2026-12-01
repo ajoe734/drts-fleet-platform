@@ -256,6 +256,16 @@ export class PassengerKnowledgeRepository {
    * "top", so the same-document-as-top clause protected the wrong
    * document and could drop a lower-scoring other version of the document
    * production ranking actually keeps.
+   *
+   * Review round 5 fix (F9): `bigram_hit_count`'s length-1 gram case no
+   * longer uses `position()` substring search, which scored any row whose
+   * heading+body merely *contained* that single character anywhere as a
+   * false-positive hit of 1 -- for a common character this could crowd
+   * thousands of unrelated rows into the row cap ahead of a real match.
+   * It now requires the row's entire normalized heading+body to equal that
+   * one character, mirroring `lexicalQueryBigrams`/`charBigrams`'s own
+   * length-1 rule so the SQL prefilter stays a true superset of the real
+   * scorer at every gram length, not just length >= 2.
    */
   async findApprovedCandidates(
     scope: PassengerKnowledgeScopeContext,
@@ -313,9 +323,26 @@ export class PassengerKnowledgeRepository {
            (
              SELECT count(DISTINCT gram)
              FROM unnest($8::text[]) AS gram
-             WHERE position(
-               gram IN translate(lower(coalesce(c.heading, '') || ' ' || c.body), $12, '')
-             ) > 0
+             WHERE CASE
+               -- Review round 5 fix (F9): lexicalQueryBigrams only ever
+               -- emits a length-1 gram when the *query itself* collapses to
+               -- a single character, and charBigrams applies that same
+               -- length-1 rule to the stored text -- so the real scorer can
+               -- match a length-1 gram only against a heading+body that is
+               -- *itself* exactly that one character after whitespace is
+               -- stripped, never a one-character substring inside a longer
+               -- text. A plain position() substring search would count
+               -- any text containing that character anywhere as a hit,
+               -- which is not a safe superset of the real scorer at this
+               -- length -- it can inflate an unrelated row's score to 1 and
+               -- let it crowd a true match out of the row cap.
+               WHEN length(gram) = 1 THEN
+                 translate(lower(coalesce(c.heading, '') || ' ' || c.body), $12, '') = gram
+               ELSE
+                 position(
+                   gram IN translate(lower(coalesce(c.heading, '') || ' ' || c.body), $12, '')
+                 ) > 0
+             END
            ) AS bigram_hit_count
          FROM passenger_knowledge.document_version dv
          JOIN passenger_knowledge.document_version_status dvs
