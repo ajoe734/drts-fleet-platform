@@ -374,9 +374,15 @@ describe.skipIf(!hosted)(
           [tenantId],
         );
         expect(Number(same.rows[0]!.count)).toBe(1);
-        const next = new Date(Date.now());
-        next.setUTCMonth(next.getUTCMonth() + 1);
-        next.setUTCHours(14, 0, 0, 0);
+        // A fixed +45d offset from the booking's own window (not "now") avoids
+        // a false same-period result when UTC and the Asia/Taipei quota
+        // period clock straddle a month boundary.
+        const next = new Date(
+          new Date(
+            h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+          ).getTime() +
+            45 * 24 * 3600_000,
+        );
         const command = { reservationWindowStart: next.toISOString() };
         await h.service.updateTenantBooking(
           tenantId,
