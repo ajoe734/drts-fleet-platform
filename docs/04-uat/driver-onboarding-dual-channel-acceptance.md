@@ -2,6 +2,12 @@
 
 車隊新增司機時填手機與 Email，平台核可後自動寄出簡訊及 Email。兩則通知各有相同的六位數代碼與「開啟 DRTS 司機 App」連結。已安裝簽署版 Driver App 的司機點連結即可驗證並進入工作台。若需要手動輸入，使用原建檔手機及收到的六位數代碼。
 
+## 不依賴簡訊的 Email 驗收
+
+`Driver onboarding — email receipt and one-time binding` 在 GitHub runner 上，以遷移後的 PostgreSQL 和隔離的 Mailpit 信箱跑兩筆首次核可。測試從 **SMTP 收到的郵件本文**取得連結與六位數碼，一筆先用 App 連結、一筆先用建檔手機及手動碼綁定，並確認同一邀請的另一種證明不能再綁第二台裝置。未設定 SMS 供應商時，簡訊記為 `failed`，不能阻止 Email 實收或綁定。
+
+這個檢查不需 Twilio、共享 dev 金鑰或個人收件資料，也不啟用共享環境。通過代表 CI 信箱實收、App 連結解析及後端綁定成立；外部信箱送達、簽署實機開啟 App 和簡訊實收仍分別保留驗收紀錄。
+
 ## 執行條件
 
 - 使用已核准的共享 dev 發布及受控收件門號、Email。部署須包含 `V0140` 至 `V0142`，啟用 `DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED` 並配置郵件與簡訊供應商、通知加密金鑰、代碼雜湊密鑰及排程工作負載。
