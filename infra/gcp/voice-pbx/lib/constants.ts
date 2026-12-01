@@ -169,11 +169,11 @@ function isVersionAtLeast(
   version: readonly [number, number, number],
   min: readonly [number, number, number],
 ): boolean {
-  for (let i = 0; i < 3; i += 1) {
-    if (version[i] > min[i]) return true;
-    if (version[i] < min[i]) return false;
-  }
-  return true;
+  const [vMajor, vMinor, vPatch] = version;
+  const [mMajor, mMinor, mPatch] = min;
+  if (vMajor !== mMajor) return vMajor > mMajor;
+  if (vMinor !== mMinor) return vMinor > mMinor;
+  return vPatch >= mPatch;
 }
 
 /**

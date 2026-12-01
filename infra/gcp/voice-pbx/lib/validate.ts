@@ -83,6 +83,7 @@ function ipv4ToInt(ip: string): number {
 export function parseCidrRange(value: string): ParsedCidr | null {
   if (!isValidCidr(value)) return null;
   const [ip, prefixStr] = value.split("/");
+  if (!ip || prefixStr === undefined) return null;
   const prefix = Number(prefixStr);
   const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
   const start = (ipv4ToInt(ip) & mask) >>> 0;
@@ -119,6 +120,7 @@ export function isPrivateOrLocalAddress(value: string): boolean {
   if (LOCAL_BIND_ADDRESSES.has(value)) return true;
   if (!isValidIpv4(value)) return false;
   const [a, b] = value.split(".").map(Number);
+  if (a === undefined || b === undefined) return false;
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
