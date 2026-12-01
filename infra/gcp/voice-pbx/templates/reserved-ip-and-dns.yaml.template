@@ -1,0 +1,16 @@
+# DRTS Voice PBX pilot — reserved external IP + DNS plan (offline render template)
+# Static validation only; rendering this file does not reserve any address
+# or create/modify any Cloud DNS record.
+reservedAddress:
+  name: {{STATIC_IP_NAME}}
+  address: {{STATIC_IP_ADDRESS}}
+  project: {{PROJECT_ID}}
+  region: {{REGION}}
+  addressType: EXTERNAL
+  purpose: GCE_ENDPOINT
+dnsRecord:
+  present: {{DNS_RECORD_PRESENT}}
+  name: {{DNS_RECORD_NAME}}
+  managedZone: {{DNS_MANAGED_ZONE}}
+  type: A
+  rrdatas: [{{STATIC_IP_ADDRESS}}]
