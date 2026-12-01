@@ -977,6 +977,54 @@ class ChairmanFlowTests(unittest.TestCase):
             supervisor.chair_review_needs_immediate_attention(state, {"tasks": []})
         )
 
+    def test_seen_repeated_failure_respects_chair_cooldown(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T12:51:53Z",
+                },
+            },
+            "chair_review": {
+                "last_attempt_at": "2026-04-30T12:52:00Z",
+                "cooldown_until": "2099-01-01T00:00:00Z",
+            },
+        }
+
+        with (
+            mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": []}),
+            mock.patch.object(supervisor, "choose_chair_reviewer", return_value=None) as choose_reviewer,
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            queued = supervisor.queue_chair_review(
+                {"chair_review": {"enabled": True}},
+                state,
+                {"tasks": []},
+                provider_report={},
+            )
+
+        self.assertFalse(queued)
+        choose_reviewer.assert_not_called()
+        self.assertEqual(
+            supervisor.chair_review_reason(state, {"pending": []}),
+            "reassignment_triage",
+        )
+
+    def test_new_repeated_failure_remains_urgent(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T13:10:00Z",
+                },
+            },
+            "chair_review": {"last_attempt_at": "2026-04-30T12:52:00Z"},
+        }
+
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(state))
+
     def test_dependency_ready_blocked_task_does_not_bypass_cooldown(self) -> None:
         status = {
             "tasks": [

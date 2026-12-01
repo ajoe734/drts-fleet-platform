@@ -5810,6 +5810,8 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
   });
 
   it("creates on-demand and scheduled multi-taxi orders with canonical runtime context", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       serviceProductOverrides: {
         serviceProductType: "taxi_reservation",
