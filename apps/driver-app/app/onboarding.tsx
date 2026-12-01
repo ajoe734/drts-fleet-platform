@@ -1,12 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
-import {
-  ActivityIndicator,
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as ReactNative from "react-native";
 import { useRouter } from "expo-router";
+import { extractDeepLinkRegistrationParams } from "@/lib/driver-onboarding-deeplink";
+
+const { ActivityIndicator, Pressable, StyleSheet, Text, View } = ReactNative;
 import { Ionicons } from "@expo/vector-icons";
 import {
   PLATFORM_CODE_REGISTRY,
@@ -115,7 +112,7 @@ function LoadingState({ label }: { label: string }) {
 function BrandTile() {
   return (
     <View style={styles.brandTile}>
-      <Text style={styles.brandTileLabel}>D</Text>
+      <Text style={styles.brandTileLabel}>智行</Text>
     </View>
   );
 }
@@ -1022,21 +1019,37 @@ export default function OnboardingScreen() {
     taskSummary,
   ]);
 
-  const handleRegister = async () => {
-    const normalizedCode = registrationCode.trim();
+  const lastHandledDeepLinkRef = useRef<string | null>(null);
+  const handleRegisterWithCodeRef = useRef<
+    ((overrideCode?: string, overrideContact?: string) => Promise<void>) | null
+  >(null);
+
+  const handleRegisterWithCode = async (
+    overrideCode?: string,
+    overrideContact?: string,
+  ) => {
+    const normalizedCode = (overrideCode ?? registrationCode).trim();
     if (!normalizedCode) {
       setProvisioningError("請輸入裝置註冊碼。");
       return;
     }
 
-    const normalizedContact = registrationContact.replace(/[\s()-]/g, "");
-    if (!legacyRegistration) {
+    const normalizedContact = (overrideContact ?? registrationContact).replace(
+      /[\s()-]/g,
+      "",
+    );
+    if (!legacyRegistration || overrideCode !== undefined) {
       if (!/^[0-9]{6}$/.test(normalizedCode)) {
         setProvisioningError("請輸入六位數註冊碼。");
         return;
       }
-      if (!/^(?:09|\+8869)[0-9]{8}$/.test(normalizedContact)) {
-        setProvisioningError("請輸入車隊建檔時登記的手機號碼。");
+      if (
+        normalizedContact.length > 0 &&
+        !/^(?:09|\+8869)[0-9]{8}$/.test(normalizedContact)
+      ) {
+        setProvisioningError(
+          "手機號碼格式不正確，請輸入 09 開頭十碼號碼或留空。",
+        );
         return;
       }
     }
@@ -1048,7 +1061,10 @@ export default function OnboardingScreen() {
       await registerDriverDevice(
         normalizedCode,
         deviceLabel,
-        legacyRegistration ? undefined : normalizedContact,
+        (legacyRegistration && overrideCode === undefined) ||
+          normalizedContact.length === 0
+          ? undefined
+          : normalizedContact,
       );
       setRegistrationCode("");
       setRegistrationContact("");
@@ -1061,6 +1077,75 @@ export default function OnboardingScreen() {
       setSubmitting(false);
     }
   };
+
+  handleRegisterWithCodeRef.current = handleRegisterWithCode;
+
+  const handleRegister = () => handleRegisterWithCode();
+
+  useEffect(() => {
+    if (!ready || provisioned) {
+      return;
+    }
+
+    let cancelled = false;
+    let nativeLinking:
+      | {
+          getInitialURL?: () => Promise<string | null>;
+          addEventListener?: (
+            type: "url",
+            handler: (event: { url: string }) => void,
+          ) => { remove?: () => void } | undefined;
+        }
+      | undefined;
+    try {
+      nativeLinking = (
+        ReactNative as {
+          Linking?: {
+            getInitialURL?: () => Promise<string | null>;
+            addEventListener?: (
+              type: "url",
+              handler: (event: { url: string }) => void,
+            ) => { remove?: () => void } | undefined;
+          };
+        }
+      ).Linking;
+    } catch {
+      nativeLinking = undefined;
+    }
+
+    const applyDeepLink = (rawUrl: string | null | undefined) => {
+      if (cancelled || !rawUrl || lastHandledDeepLinkRef.current === rawUrl) {
+        return;
+      }
+      const params = extractDeepLinkRegistrationParams(rawUrl);
+      if (!params) {
+        return;
+      }
+      lastHandledDeepLinkRef.current = rawUrl;
+      setLegacyRegistration(false);
+      setRegistrationCode(params.code);
+      if (params.contact) {
+        setRegistrationContact(params.contact);
+      }
+      void handleRegisterWithCodeRef.current?.(params.code, params.contact);
+    };
+
+    void nativeLinking
+      ?.getInitialURL?.()
+      .then((initialUrl) => {
+        applyDeepLink(initialUrl);
+      })
+      .catch(() => undefined);
+
+    const subscription = nativeLinking?.addEventListener?.("url", (event) => {
+      applyDeepLink(event?.url);
+    });
+
+    return () => {
+      cancelled = true;
+      subscription?.remove?.();
+    };
+  }, [provisioned, ready]);
 
   const handleReinitializeIdentity = () => {
     setReady(false);
@@ -1298,13 +1383,13 @@ export default function OnboardingScreen() {
           ) : null}
           {legacyRegistration ? null : (
             <FormField
-              accessibilityLabel="登記手機號碼"
+              accessibilityLabel="登記手機號碼（選填）"
               autoComplete="tel"
               editable={!submitting}
               keyboardType="phone-pad"
-              label="登記手機號碼"
+              label="登記手機號碼（選填）"
               onChangeText={setRegistrationContact}
-              placeholder="0912 345 678"
+              placeholder="0912 345 678（選填）"
               value={registrationContact}
             />
           )}
@@ -1322,8 +1407,9 @@ export default function OnboardingScreen() {
                 legacyRegistration ? value : value.replace(/[^0-9]/g, ""),
               )
             }
-            placeholder={legacyRegistration ? "請輸入註冊碼" : "000000"}
-            secureTextEntry
+            placeholder={
+              legacyRegistration ? "請輸入註冊碼" : "請輸入 6 位數註冊碼"
+            }
             style={styles.monoInput}
             value={registrationCode}
           />

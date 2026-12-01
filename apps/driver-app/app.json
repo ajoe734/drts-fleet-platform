@@ -1,7 +1,8 @@
 {
   "expo": {
-    "name": "DRTS Driver App",
+    "name": "智行司機",
     "slug": "drts-driver-app",
+    "icon": "./assets/icon.png",
     "scheme": "drts-driver",
     "version": "0.1.0",
     "orientation": "portrait",
@@ -36,12 +37,16 @@
       "supportsTablet": false,
       "associatedDomains": ["applinks:api.smarttransport.tw"],
       "infoPlist": {
-        "UIBackgroundModes": ["location"]
+        "UIBackgroundModes": ["location", "remote-notification"]
       }
     },
     "android": {
       "package": "com.cctechsupport.drts.driver",
       "versionCode": 1,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#0B132B"
+      },
       "intentFilters": [
         {
           "action": "VIEW",
