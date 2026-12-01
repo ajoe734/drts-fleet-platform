@@ -207,36 +207,161 @@ function systemIdentity(
   };
 }
 
-/** Mirrors the real `voice.call_admission` table's own unique index on
- * `(provider_account_id, provider_call_id)` with `ON CONFLICT DO NOTHING
- * RETURNING *` + fallback-read semantics (see
- * `VoiceBookingRepository.insertCallAdmission`) -- an in-memory double of
- * that exact idempotency contract, not a mock that merely records calls. */
+type FakeLedgerRow = {
+  admission_id: string;
+  provider_account_id: string;
+  provider_call_id: string;
+  line_binding_id: string | null;
+  brand_id: string | null;
+  outcome: "admitted" | "overflow" | "failed";
+  voice_session_id: string | null;
+};
+
+type FakeSessionRow = {
+  voice_session_id: string;
+  call_id: string;
+  provider_account_id: string;
+  provider_call_id: string;
+  resource_scope_id: string;
+  line_binding_id: string;
+  route_profile_id: string;
+  route_profile_version: number;
+};
+
+/**
+ * An in-memory double of the exact tables/queries
+ * `VoicePbxAdmissionService.admitWithinTransaction` issues through
+ * `VoiceBookingRepository.withTransaction`'s raw `VoiceQueryExecutor` --
+ * dispatched by matching each query's leading SQL keywords/table name,
+ * mirroring the same pattern `tests/unit/uv-exec-014.test.ts` already uses
+ * for `voice.session`/`voice.confirmation` writes. Lets a test pre-seed the
+ * durable `voice.call_admission` ledger (e.g. an existing `overflow` row)
+ * and read back the real `voice.session` row a call resolved to, without
+ * starting a PBX, API, or DB process.
+ */
+function createFakeVoiceDb() {
+  const routeProfiles = new Map<string, { profileId: string; version: number }>();
+  const crmCalls = new Map<string, Record<string, unknown>>();
+  const sessions = new Map<string, FakeSessionRow>();
+  const ledger = new Map<string, FakeLedgerRow>();
+  const pairKey = (a: string, b: string) => `${a}:${b}`;
+
+  const query = async (sql: string, values: unknown[] = []) => {
+    const text = sql.replace(/\s+/g, " ").trim();
+
+    if (text.startsWith("INSERT INTO voice.route_profile")) {
+      const [profileId, version] = values as [string, number];
+      const key = `${profileId}:${version}`;
+      if (!routeProfiles.has(key)) routeProfiles.set(key, { profileId, version });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
+      const [callId, recordJson] = values as [string, string];
+      if (!crmCalls.has(callId)) crmCalls.set(callId, JSON.parse(recordJson));
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (text.startsWith("UPDATE crm.phase1_call_sessions")) {
+      const [callId, sessionId] = values as [string, string];
+      const record = crmCalls.get(callId);
+      if (record) record.voiceSessionId = sessionId;
+      return { rows: [], rowCount: record ? 1 : 0 };
+    }
+
+    if (text.startsWith("SELECT") && text.includes("FROM voice.call_admission")) {
+      const [providerAccountId, providerCallId] = values as [string, string];
+      const row = ledger.get(pairKey(providerAccountId, providerCallId));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("INSERT INTO voice.session")) {
+      const [
+        voiceSessionId,
+        callId,
+        providerAccountId,
+        providerCallId,
+        resourceScopeId,
+        lineBindingId,
+        routeProfileId,
+        routeProfileVersion,
+      ] = values as [string, string, string, string, string, string, string, number];
+      const key = pairKey(providerAccountId, providerCallId);
+      if (sessions.has(key)) return { rows: [], rowCount: 0 };
+      const row: FakeSessionRow = {
+        voice_session_id: voiceSessionId,
+        call_id: callId,
+        provider_account_id: providerAccountId,
+        provider_call_id: providerCallId,
+        resource_scope_id: resourceScopeId,
+        line_binding_id: lineBindingId,
+        route_profile_id: routeProfileId,
+        route_profile_version: routeProfileVersion,
+      };
+      sessions.set(key, row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (text.startsWith("SELECT") && text.includes("FROM voice.session")) {
+      const [providerAccountId, providerCallId] = values as [string, string];
+      const row = sessions.get(pairKey(providerAccountId, providerCallId));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("UPDATE voice.call_admission")) {
+      const [providerAccountId, providerCallId, voiceSessionId] = values as [
+        string,
+        string,
+        string,
+      ];
+      const row = ledger.get(pairKey(providerAccountId, providerCallId));
+      if (row) row.voice_session_id = voiceSessionId;
+      return { rows: [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("INSERT INTO voice.call_admission")) {
+      const [admissionId, providerAccountId, providerCallId, lineBindingId, brandId, voiceSessionId] =
+        values as [string, string, string, string, string, string];
+      const key = pairKey(providerAccountId, providerCallId);
+      if (ledger.has(key)) return { rows: [], rowCount: 0 };
+      ledger.set(key, {
+        admission_id: admissionId,
+        provider_account_id: providerAccountId,
+        provider_call_id: providerCallId,
+        line_binding_id: lineBindingId,
+        brand_id: brandId,
+        outcome: "admitted",
+        voice_session_id: voiceSessionId,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+
+    throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
+  };
+
+  return { query, routeProfiles, crmCalls, sessions, ledger };
+}
+
+type FakeVoiceDb = ReturnType<typeof createFakeVoiceDb>;
+
 function fakeRepository(overrides: {
   bindings?: VoiceLineBindingRecord[];
   resourceScope?: VoiceResourceScopeRecord | null;
+  db?: FakeVoiceDb;
 }): Pick<
   VoiceBookingRepository,
-  | "findEnabledLineBindings"
-  | "findActiveResourceScopeForBrand"
-  | "insertCallAdmission"
-> {
-  const ledger = new Map<string, { admissionId: string }>();
+  "findEnabledLineBindings" | "findActiveResourceScopeForBrand" | "withTransaction"
+> & { db: FakeVoiceDb } {
+  const db = overrides.db ?? createFakeVoiceDb();
   return {
+    db,
     findEnabledLineBindings: vi.fn(async () => overrides.bindings ?? []),
     findActiveResourceScopeForBrand: vi.fn(
       async () => overrides.resourceScope ?? null,
     ),
-    insertCallAdmission: vi.fn(async (record: any) => {
-      const key = `${record.providerAccountId}:${record.providerCallId}`;
-      const existing = ledger.get(key);
-      if (existing) {
-        return { ...record, admissionId: existing.admissionId, createdAt: "2026-01-01T00:00:00Z" };
-      }
-      const admissionId = record.admissionId ?? `admission-${ledger.size + 1}`;
-      ledger.set(key, { admissionId });
-      return { ...record, admissionId, createdAt: "2026-01-01T00:00:00Z" };
-    }),
+    withTransaction: (async (
+      work: (tx: { query: typeof db.query }) => Promise<unknown>,
+    ) => work({ query: db.query })) as VoiceBookingRepository["withTransaction"],
   };
 }
 
@@ -295,6 +420,26 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(claims.sessionId).toBe(result.sessionId);
     expect(claims.principalId).toBe("ari-controller-1");
     expect(claims.epoch).toBe(1);
+
+    // The returned sessionId must be the real, durable `voice.session` row
+    // id -- never the internal `voice.call_admission` ledger row's own
+    // `admissionId`, which `VoiceSessionService` rejects as
+    // `VOICE_SESSION_NOT_OWNER` the moment anything tries to read a real
+    // session by it (Codex review 788828cc3210, finding 1).
+    const ledgerRow = repository.db.ledger.get("carrier-trunk:chan-1");
+    expect(ledgerRow).toBeTruthy();
+    expect(ledgerRow!.voice_session_id).toBe(result.sessionId);
+    expect(ledgerRow!.admission_id).not.toBe(result.sessionId);
+
+    const sessionRow = repository.db.sessions.get("carrier-trunk:chan-1");
+    expect(sessionRow).toBeTruthy();
+    expect(sessionRow!.voice_session_id).toBe(result.sessionId);
+    expect(sessionRow!.resource_scope_id).toBe("scope-1");
+    expect(sessionRow!.line_binding_id).toBe("lb-1");
+
+    const crmCall = repository.db.crmCalls.get("carrier-trunk:chan-1");
+    expect(crmCall).toBeTruthy();
+    expect((crmCall as any).voiceSessionId).toBe(result.sessionId);
   });
 
   it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
@@ -457,6 +602,71 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     );
 
     expect(secondResult.sessionId).toBe(firstResult.sessionId);
+  });
+
+  it("fails closed on an existing ledger row that already recorded a non-admitted outcome (e.g. a kill-switch/queue 'overflow') for this exact call -- never mints a token", async () => {
+    const db = createFakeVoiceDb();
+    db.ledger.set("carrier-trunk:chan-overflowed", {
+      admission_id: "admission-preexisting",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-overflowed",
+      line_binding_id: "lb-1",
+      brand_id: "brand-1",
+      outcome: "overflow",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-overflowed",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_NOT_ADMITTED" });
+
+    // Never minted a session for a call the ledger already said was not admitted.
+    expect(db.sessions.size).toBe(0);
+  });
+
+  it("fails closed on an existing 'admitted' ledger row recorded under a DIFFERENT line/tenant scope than the one currently resolved -- a stale/mismatched ledger record is never reinterpreted as authority", async () => {
+    const db = createFakeVoiceDb();
+    db.ledger.set("carrier-trunk:chan-rebound", {
+      admission_id: "admission-preexisting",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-rebound",
+      line_binding_id: "lb-stale",
+      brand_id: "brand-stale",
+      outcome: "admitted",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-rebound",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_SCOPE_MISMATCH" });
+
+    expect(db.sessions.size).toBe(0);
   });
 
   it("rejects a system workload that lacks the voice:capability:issue scope, without ever calling line-scope resolution", async () => {
