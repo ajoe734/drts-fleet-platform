@@ -853,34 +853,41 @@ export class StasisCallController extends EventEmitter {
 
   /**
    * UV-REC-002: a paired, two-direction active-capture read whose shared
-   * timebase is calibrated entirely from the provider's own reported facts
-   * -- each tap's own ARI `GET /recordings/live` `duration` (whole seconds
-   * of audio Asterisk confirms is already durably written to that tap's
-   * own spool file right now) -- never a worker-clock guess of when either
-   * tap's first sample actually landed, and never either tap's own
-   * `RecordingStarted` acknowledgement either: that event only proves
+   * timebase is calibrated entirely from the real bytes each directional
+   * tap has ALREADY durably captured right now -- never a worker-clock
+   * guess of when either tap's first sample actually landed, never either
+   * tap's own `RecordingStarted` acknowledgement (which only proves
    * Asterisk accepted the `record` request, not when its first audio
-   * sample was actually captured (`1730-rec-002-provider-timebase-and-
-   * booking-source-audit.json`'s own researched finding: this worker
-   * previously assigned both directional taps the SAME worker timestamp
-   * taken before either was even armed, which measures neither tap's own
-   * true sample-zero time, and ignores that they are armed by two
-   * sequential ARI round trips, not simultaneously).
+   * sample was actually captured), and never `AriLiveRecording.duration`
+   * either: the pinned recordings schema's own researched note
+   * (`1321-rec-002-asterisk-22-6-ari-reference.md`) is that this field is
+   * only whole-second-precision, so "continuity should be established by
+   * the captured bytes ... not" it -- Asterisk's own elapsed-time
+   * accounting for a still-open recording is not proven to track actual
+   * flushed PCM frames. `readActiveRecordingSnapshotPcm` reads each tap's
+   * own currently-available bytes directly; nothing here pre-computes an
+   * expected sample count from any metadata field
+   * (`1730-rec-002-provider-timebase-and-booking-source-audit.json`'s own
+   * finding: this worker previously assigned both directional taps the
+   * SAME worker timestamp taken before either was even armed, which
+   * measures neither tap's own true sample-zero time, and ignores that
+   * they are armed by two sequential ARI round trips, not
+   * simultaneously).
    *
    * Both directions must share exactly one timeline origin here --
    * `assertBidirectionalCoverage`'s own "Discontinuous UTC mapping" check
-   * requires it -- so this reads up to the SHORTER of the two taps' own
-   * reported durations and trims the longer one down to match, exactly
-   * like `maybeMintClosure`'s own final-closure math
-   * (`../recording/pbx-recording-source.ts`). A gap between the two
-   * reported durations wider than `MAX_RECORDING_SKEW_MS` is never
-   * absorbed into that trim: it means continuity across the two taps
-   * cannot be proven, and this call rejects rather than mint a checkpoint
-   * over it. `utcEnd` is simply this method's own observation time --
-   * legitimately a local clock reading of "now", unlike the rejected
-   * practice above of using a local clock reading to retroactively stand
-   * in for an unobserved moment in the past -- and `utcStart` is derived
-   * from it using only the provider-reported common duration.
+   * requires it -- so this trims down to the SHORTER of the two taps' own
+   * actually-captured byte counts, exactly like `maybeMintClosure`'s own
+   * final-closure math (`../recording/pbx-recording-source.ts`). A gap
+   * between the two taps' own captured durations wider than
+   * `MAX_RECORDING_SKEW_MS` is never absorbed into that trim: it means
+   * continuity across the two taps cannot be proven, and this call
+   * rejects rather than mint a checkpoint over it. `utcEnd` is simply
+   * this method's own observation time -- legitimately a local clock
+   * reading of "now", unlike the rejected practice above of using a
+   * local clock reading to retroactively stand in for an unobserved
+   * moment in the past -- and `utcStart` is derived from it using only
+   * the real, actually-captured common duration.
    */
   async captureActiveRecordingCheckpoint(
     sessionId: string,
@@ -900,8 +907,7 @@ export class StasisCallController extends EventEmitter {
     const output = call?.directionalRecording?.out;
     if (
       !call || !call.recordingAttachment || call.carrierLegId !== carrierLegId ||
-      !input || !output || !this.ariClient.readActiveRecordingPcm ||
-      !this.ariClient.getLiveRecordingDurationMs
+      !input || !output || !this.ariClient.readActiveRecordingSnapshotPcm
     ) throw new Error("pbx_live_recording_unavailable");
     const current = () =>
       this.calls.get(call.channelId) === call &&
@@ -910,33 +916,31 @@ export class StasisCallController extends EventEmitter {
     signal.throwIfAborted();
     if (!current()) throw new Error("pbx_live_recording_ended");
 
-    const [inboundDurationMs, outboundDurationMs] = await Promise.all([
-      this.ariClient.getLiveRecordingDurationMs(input.name, input.snoopChannelId, signal),
-      this.ariClient.getLiveRecordingDurationMs(output.name, output.snoopChannelId, signal),
+    const [inbound, outbound] = await Promise.all([
+      this.ariClient.readActiveRecordingSnapshotPcm(input.name, input.snoopChannelId, signal),
+      this.ariClient.readActiveRecordingSnapshotPcm(output.name, output.snoopChannelId, signal),
     ]);
     signal.throwIfAborted();
     if (!current()) throw new Error("pbx_live_recording_ended");
+
+    const bytesPerMs = ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES / 1_000;
+    const inboundDurationMs = Math.floor(inbound.byteLength / bytesPerMs);
+    const outboundDurationMs = Math.floor(outbound.byteLength / bytesPerMs);
     if (
       inboundDurationMs <= 0 || outboundDurationMs <= 0 ||
       Math.abs(inboundDurationMs - outboundDurationMs) > MAX_RECORDING_SKEW_MS
     ) throw new Error("pbx_recording_continuity_unproven");
 
     const commonDurationMs = Math.min(inboundDurationMs, outboundDurationMs);
-    const sampleCount = commonDurationMs / 1_000 * ASTERISK_WAV_SAMPLE_RATE;
-    const [inbound, outbound] = await Promise.all([
-      this.ariClient.readActiveRecordingPcm(input.name, input.snoopChannelId, sampleCount, signal),
-      this.ariClient.readActiveRecordingPcm(output.name, output.snoopChannelId, sampleCount, signal),
-    ]);
-    signal.throwIfAborted();
-    if (!current()) throw new Error("pbx_live_recording_ended");
+    const commonBytes = commonDurationMs * bytesPerMs;
     const utcEnd = new Date();
     return {
       startMs: 0,
       endMs: commonDurationMs,
       utcStart: new Date(utcEnd.getTime() - commonDurationMs).toISOString(),
       utcEnd: utcEnd.toISOString(),
-      inbound,
-      outbound,
+      inbound: inbound.subarray(0, commonBytes),
+      outbound: outbound.subarray(0, commonBytes),
     };
   }
 

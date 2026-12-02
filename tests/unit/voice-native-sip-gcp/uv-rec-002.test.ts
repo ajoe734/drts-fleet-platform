@@ -1844,10 +1844,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
-  describe("captureActiveRecordingCheckpoint: provider sample/UTC timebase, never a worker-clock guess", () => {
-    function makeDurationFetch(
+  describe("captureActiveRecordingCheckpoint: timebase from actually-captured bytes, never a worker-clock guess or the duration field", () => {
+    function makeSnapshotFetch(
       sessionId: string,
-      durations: Record<"in" | "out", number>,
+      capturedMs: Record<"in" | "out", number>,
       requests: string[],
     ) {
       return async (input: string | URL) => {
@@ -1856,13 +1856,15 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         const [, kind, name] = /\/recordings\/(live|stored)\/([^/]+)/.exec(path)!;
         const direction: "in" | "out" = name!.startsWith("rec-in-") ? "in" : "out";
         if (kind === "live") {
+          // Deliberately NO `duration` field: a real paired snapshot never
+          // reads or trusts it (see `readActiveRecordingSnapshotPcm`'s own
+          // doc for why).
           return Response.json({
             name, format: "wav", state: "recording",
             target_uri: `channel:snoop-${direction}-${sessionId}`,
-            duration: durations[direction],
           });
         }
-        const audio = recordingWav(durations[direction] * 1_000);
+        const audio = recordingWav(capturedMs[direction]);
         // Asterisk leaves both RIFF sizes zero on a still-open (actively
         // recording) spool file -- only a closed/finalized stored file has
         // real sizes (see `getAsteriskWavPcm`'s own doc).
@@ -1873,7 +1875,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       };
     }
 
-    function makeActiveCaptureAri(fetchImpl: ReturnType<typeof makeDurationFetch>) {
+    function makeActiveCaptureAri(fetchImpl: ReturnType<typeof makeSnapshotFetch>) {
       const http = new AriHttpClient({
         baseUrl: "https://fixture-ari.invalid",
         ariUsername: "fixture",
@@ -1882,23 +1884,23 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       });
       class AriWithActiveSpool extends DirectionalRecordingAriClient {
         readActiveRecordingPcm = http.readActiveRecordingPcm.bind(http);
-        getLiveRecordingDurationMs = http.getLiveRecordingDurationMs.bind(http);
+        readActiveRecordingSnapshotPcm = http.readActiveRecordingSnapshotPcm.bind(http);
       }
       return new AriWithActiveSpool();
     }
 
     it.each([
-      ["equal durations", { in: 3, out: 3 }, 3_000],
-      ["shorter outbound wins and trims inbound", { in: 4, out: 3 }, 3_000],
-      ["shorter inbound wins and trims outbound", { in: 3, out: 4 }, 3_000],
+      ["equal captured durations", { in: 3_000, out: 3_000 }, 3_000],
+      ["shorter outbound wins and trims inbound", { in: 4_000, out: 3_000 }, 3_000],
+      ["shorter inbound wins and trims outbound", { in: 3_000, out: 4_000 }, 3_000],
     ] as const)(
-      "calibrates both directions from their own provider-reported duration, never a shared pre-arm timestamp (%s)",
-      async (_label, durations, expectedMs) => {
+      "calibrates both directions from their own actually-captured bytes, never a shared pre-arm timestamp (%s)",
+      async (_label, capturedMs, expectedMs) => {
         const channelId = "chan-dir-checkpoint";
         const sessionId = `session-${channelId}`;
         const legId = `fixture-leg-${channelId}`;
         const requests: string[] = [];
-        const ari = makeActiveCaptureAri(makeDurationFetch(sessionId, durations, requests));
+        const ari = makeActiveCaptureAri(makeSnapshotFetch(sessionId, capturedMs, requests));
         const gateway = makeGateway(ari);
         vi.useFakeTimers({ toFake: ["Date"] });
         try {
@@ -1923,13 +1925,13 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       },
     );
 
-    it("rejects the capture outright when the two directions' own reported durations disagree beyond the skew tolerance, instead of silently trimming unproven continuity", async () => {
+    it("rejects the capture outright when the two directions' own actually-captured durations disagree beyond the skew tolerance, instead of silently trimming unproven continuity", async () => {
       const channelId = "chan-dir-checkpoint-skew";
       const sessionId = `session-${channelId}`;
       const legId = `fixture-leg-${channelId}`;
       const requests: string[] = [];
       const ari = makeActiveCaptureAri(
-        makeDurationFetch(sessionId, { in: 3, out: 10 }, requests),
+        makeSnapshotFetch(sessionId, { in: 3_000, out: 10_000 }, requests),
       );
       const gateway = makeGateway(ari);
       try {
@@ -1940,7 +1942,6 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
             sessionId, legId, AbortSignal.timeout(1_000),
           ),
         ).rejects.toThrow("pbx_recording_continuity_unproven");
-        expect(requests.some((path) => path.includes("/stored/"))).toBe(false);
       } finally {
         gateway.stop();
       }
@@ -1952,7 +1953,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const legId = `fixture-leg-${channelId}`;
       const requests: string[] = [];
       const ari = makeActiveCaptureAri(
-        makeDurationFetch(sessionId, { in: 2, out: 2 }, requests),
+        makeSnapshotFetch(sessionId, { in: 2_000, out: 2_000 }, requests),
       );
       const gateway = makeGateway(ari);
       try {
@@ -1993,14 +1994,14 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       }
     });
 
-    it("fails closed when the configured AriClient does not implement getLiveRecordingDurationMs", async () => {
-      const channelId = "chan-dir-checkpoint-no-duration";
+    it("fails closed when the configured AriClient does not implement readActiveRecordingSnapshotPcm", async () => {
+      const channelId = "chan-dir-checkpoint-no-snapshot";
       const sessionId = `session-${channelId}`;
       const legId = `fixture-leg-${channelId}`;
-      class AriWithoutDuration extends DirectionalRecordingAriClient {
+      class AriWithoutSnapshot extends DirectionalRecordingAriClient {
         readActiveRecordingPcm = async () => new Uint8Array();
       }
-      const ari = new AriWithoutDuration();
+      const ari = new AriWithoutSnapshot();
       const gateway = makeGateway(ari);
       try {
         await attachCallMedia(ari, gateway, channelId, sessionId);

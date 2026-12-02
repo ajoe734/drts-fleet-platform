@@ -230,29 +230,77 @@ export class AriHttpClient implements AriClient {
     return recording;
   }
 
-  /** The provider's own whole-second-granular elapsed-recording fact for
-   * this exact directional tap (UV-REC-002: `AriLiveRecording.duration`'s
-   * own doc) -- never a worker-clock guess of when recording began. Always
-   * a true lower bound on samples actually already written: Asterisk only
-   * ever reports a recording's own elapsed duration rounded DOWN to a whole
-   * second, so the stored spool file already holds at least this many whole
-   * seconds of real audio by the time this call returns. */
-  async getLiveRecordingDurationMs(
+  /**
+   * Reads however much of this exact directional tap's spool file is
+   * ALREADY durably written right now -- never a pre-computed target
+   * sample count, and never `AriLiveRecording.duration` (UV-REC-002: the
+   * pinned recordings schema's own researched note,
+   * `1321-rec-002-asterisk-22-6-ari-reference.md`, that `duration` is
+   * only whole-second-precision, so "continuity should be established by
+   * the captured bytes ... not" that field -- Asterisk's own elapsed-time
+   * accounting for a still-open recording is not proven to track actual
+   * flushed PCM frames, so it is never trusted as a sample count here).
+   * The stored-file route serves a bounded snapshot of the spool file's
+   * current real content and then ends the response (confirmed by this
+   * same module's own `readActiveRecordingPcm`, which already relies on
+   * that same route failing closed rather than hanging once requested
+   * bytes exceed what is actually written) -- reading it to natural
+   * completion is itself the full real measurement, with no size
+   * requested or assumed in advance. */
+  async readActiveRecordingSnapshotPcm(
     name: string,
     snoopChannelId: string,
     callerSignal: AbortSignal,
-  ): Promise<number> {
+  ): Promise<Uint8Array> {
+    const recordingPath = encodeURIComponent(name);
     const signal = AbortSignal.any([
       callerSignal,
       AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
     ]);
-    const recording = await this.verifyLiveRecording(name, snoopChannelId, signal);
-    if (
-      typeof recording.duration !== "number" ||
-      !Number.isSafeInteger(recording.duration) ||
-      recording.duration < 0
-    ) throw new AriHttpError(409, "Active recording duration is not yet known");
-    return recording.duration * 1_000;
+    await this.verifyLiveRecording(name, snoopChannelId, signal);
+
+    const url = new URL(`/ari/recordings/stored/${recordingPath}/file`, this.config.baseUrl);
+    const response = await (this.config.fetchImpl ?? fetch)(url, {
+      headers: { authorization: this.authHeader() },
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      void response.body?.cancel().catch(() => {});
+      throw new AriHttpError(response.status, "Active recording spool file unavailable");
+    }
+    const cap = ASTERISK_WAV_HEADER_BYTES + MAX_LIVE_PREFIX_SAMPLES * ASTERISK_WAV_SAMPLE_BYTES;
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    const reader = response.body.getReader();
+    try {
+      while (received < cap) {
+        const next = await reader.read();
+        signal.throwIfAborted();
+        if (next.done) break;
+        chunks.push(next.value);
+        received += next.value.byteLength;
+      }
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    const whole = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    // An in-flight write can leave a trailing partial sample at the exact
+    // instant this snapshot was taken -- trimmed away, never rounded up.
+    const dataBytes = whole.byteLength - ASTERISK_WAV_HEADER_BYTES;
+    const wholeSampleBytes = Math.max(
+      0, Math.floor(dataBytes / ASTERISK_WAV_SAMPLE_BYTES) * ASTERISK_WAV_SAMPLE_BYTES,
+    );
+    const pcm = getAsteriskWavPcm(
+      whole.subarray(0, ASTERISK_WAV_HEADER_BYTES + wholeSampleBytes), "open",
+    );
+    if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
+    await this.verifyLiveRecording(name, snoopChannelId, signal);
+    return pcm;
   }
 
   async readActiveRecordingPcm(

@@ -108,16 +108,18 @@ export interface AriClient {
     sampleCount: number,
     signal: AbortSignal,
   ): Promise<Uint8Array>;
-  /** ARI `GET /recordings/live/{name}`'s own `duration` field (whole
-   * seconds) for this exact snoop -- a provider-reported fact, never a
-   * worker-clock guess, about how much of that directional tap's audio is
-   * already durably written. UV-REC-002: the primitive a paired, two-
-   * direction active-capture read calibrates its shared timebase from,
-   * instead of the single worker-clock timestamp taken before either
-   * directional recording was armed. */
-  getLiveRecordingDurationMs?(
+  /** Read however much of this exact snoop's spool file is already
+   * durably written, with no sample count requested or assumed in
+   * advance -- UV-REC-002: the primitive a paired, two-direction active-
+   * capture read calibrates its shared timebase from using only the
+   * bytes it actually receives, instead of either the single worker-
+   * clock timestamp taken before either directional recording was armed,
+   * or `AriLiveRecording.duration` (whole-second, provider-reported, but
+   * never proven to track actual flushed PCM frames for a still-open
+   * recording -- see this method's own implementation doc). */
+  readActiveRecordingSnapshotPcm?(
     name: string,
     snoopChannelId: string,
     signal: AbortSignal,
-  ): Promise<number>;
+  ): Promise<Uint8Array>;
 }
