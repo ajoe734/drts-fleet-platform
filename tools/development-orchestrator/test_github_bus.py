@@ -898,6 +898,50 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertFalse(changed)
         run_ai_status.assert_not_called()
 
+    def test_historic_merge_only_writes_new_ci_or_reviewed_merge_evidence(self) -> None:
+        sha = "a" * 40
+        merge_sha = "b" * 40
+        task = {
+            "id": "LIN-001",
+            "status": "review",
+            "candidate_sha": sha,
+            "candidate_branch": "feature/lin-001",
+            "ci_sha": sha,
+            "ci_status": "success",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/12",
+            "ci_run_url": "https://github.com/ajoe734/pantheon/actions/runs/99",
+        }
+        observation = {
+            "url": task["pr_url"],
+            "state": "MERGED",
+            "headRefName": task["candidate_branch"],
+            "headRefOid": sha,
+            "mergeCommit": {"oid": merge_sha},
+        }
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+            mock.patch.object(github_bus, "run_ai_status") as write,
+        ):
+            bus_state = {"tasks": {}}
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [task]}, "ajoe734/pantheon"
+            ))
+            write.assert_not_called()
+
+            waiting_for_ci = {**task, "ci_status": "running"}
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [waiting_for_ci]}, "ajoe734/pantheon"
+            ))
+            self.assertEqual(write.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "success")
+            write.reset_mock()
+
+            approved = {**task, "status": "integrating", "reviewed_sha": sha}
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [approved]}, "ajoe734/pantheon"
+            ))
+            write.assert_called_once()
+            self.assertEqual(write.call_args.kwargs["extra_env"]["MERGE_SHA"], merge_sha)
+
     def test_candidate_pr_prefers_handoff_bound_pr_over_stale_cache(self) -> None:
         task = {
             "id": "LIN-001",
