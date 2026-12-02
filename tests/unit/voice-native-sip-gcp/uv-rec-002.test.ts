@@ -1473,6 +1473,80 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
     await expect(source.closure.resolve("any-credential", SCOPE)).resolves.toBeNull();
   });
 
+  it("replays a real end-of-call segment completion instead of dropping it when a live pre-booking-checkpoint read (sealLiveSegments) is still writing the same direction", async () => {
+    const sessionId = "session-live-write-race";
+    const scope: RecordingScope = {
+      brandId: "fixture-brand", callId: "call-race", recordingId: "recording-race", legId: "leg-race",
+    };
+    const gateway = Object.assign(new EventEmitter(), {
+      readActivePairedRecording: async () => ({
+        captureId: "capture-race",
+        carrierChannelId: "carrier-race",
+        startMs: 0,
+        endMs: 500,
+        utcStart: START,
+        utcEnd: new Date(Date.parse(START) + 500).toISOString(),
+        inbound: new Uint8Array(8_000).fill(17),
+        outbound: new Uint8Array(8_000).fill(29),
+      }),
+    });
+    const source = createPbxRecordingContinuationSource(gateway);
+    const released = deferred<void>();
+    const started: string[] = [];
+    const forked: string[] = [];
+    const fork = vi.fn(
+      async (event: { input: { channel: string; startMs: number; endMs: number } }) => {
+        const key = `${event.input.channel}:${event.input.startMs}-${event.input.endMs}`;
+        started.push(key);
+        if (key === "inbound:0-500") {
+          // The live pre-booking-checkpoint read's own durable write for
+          // "inbound" -- held open to simulate it still being in flight
+          // when the real end-of-call completion arrives below.
+          await released.promise;
+        }
+        forked.push(key);
+      },
+    );
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed: vi.fn(async () => {}),
+    });
+    try {
+      const live = source.sealLiveSegments!(sessionId, scope, 500, AbortSignal.timeout(2_000));
+      // `sealLiveSegments` writes "inbound" before "outbound"; wait until
+      // its own fork call for "inbound" has started (and is now blocked)
+      // before racing the real end-of-call completion against it.
+      await vi.waitFor(() => expect(started).toContain("inbound:0-500"));
+      expect(forked).not.toContain("inbound:0-500");
+
+      // The call ends and the real, final ARI completion for "inbound"
+      // arrives while that direction's live write is still in flight.
+      gateway.emit("call.ended", { channelId: "carrier-race", sessionId });
+      gateway.emit("call.recording_call_ended", {
+        sessionId, endedAt: new Date(Date.parse(START) + 1_000).toISOString(),
+      });
+      gateway.emit("call.recording_segment_ready", {
+        sessionId, channel: "in", bytes: new Uint8Array(16_000).fill(17),
+        durationMs: 1_000, recordingStartedAt: START, name: "final-in",
+        pairedCaptureId: "capture-race",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(forked).not.toContain("inbound:0-1000");
+
+      // Releasing the live write lets it settle. The checkpoint attempt
+      // itself still correctly fails closed -- the call ended before
+      // "outbound" was ever covered, live or real -- but the real
+      // "inbound" completion must still be replayed, never silently
+      // dropped just because it raced this failed checkpoint attempt.
+      released.resolve();
+      await expect(live).rejects.toThrow("Call ended while sealing the live checkpoint segment");
+      await vi.waitFor(() => expect(forked).toContain("inbound:0-1000"));
+    } finally {
+      handle.close();
+    }
+  });
+
   it("subscribe filters this call's own real PBX admitted/ended/rejected lifecycle by sessionId, but never calls fork/checkpoint/closed from it", async () => {
     const gateway = new EventEmitter();
     const source = createPbxRecordingContinuationSource(gateway);

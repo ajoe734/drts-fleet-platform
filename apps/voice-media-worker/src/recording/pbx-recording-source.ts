@@ -177,13 +177,18 @@ interface TrackedSession {
   };
   segments: Partial<Record<RecordingChannel, TrackedSegment>>;
   /** Directions whose durable write (`callbacks.fork`) has been issued but
-   * not yet settled. A direction stays out of `segments` -- and so out of
-   * `maybeMintClosure`'s own bidirectional check -- until its own fork
-   * promise actually resolves, so a call that ends in the narrow window
-   * between a segment's ARI completion and its durable persist/journal
-   * write landing can never mint a closure claiming coverage that was not
-   * yet actually durable. */
-  pendingChannels: Set<RecordingChannel>;
+   * not yet settled, keyed to that write's own completion promise. A
+   * direction stays out of `segments` -- and so out of `maybeMintClosure`'s
+   * own bidirectional check -- until its own fork promise actually
+   * resolves, so a call that ends in the narrow window between a segment's
+   * ARI completion and its durable persist/journal write landing can never
+   * mint a closure claiming coverage that had not actually landed durably
+   * yet. `onSegmentReady` also uses the promise itself (not just the
+   * direction's busy/free state) to replay a real ARI completion that
+   * arrives while a live pre-booking-checkpoint read (`sealLiveSegments`)
+   * is still writing the same direction, instead of silently dropping the
+   * one authoritative completion for that direction. */
+  pendingWrites: Partial<Record<RecordingChannel, Promise<void>>>;
   ended: boolean;
   closed: boolean;
   /** `StasisCallController`'s own `startedAt` for this call's directional
@@ -392,7 +397,7 @@ export function createPbxRecordingContinuationSource(
     const origin = Date.parse(capture.utcStart);
     for (const [direction, raw] of [["in", capture.inbound], ["out", capture.outbound]] as const) {
       const channel = toRecordingChannel(direction);
-      if (tracked.segments[channel] || tracked.pendingChannels.has(channel)) {
+      if (tracked.segments[channel] || tracked.pendingWrites[channel]) {
         throw new RecordingEvidenceError(
           "A recording segment write for this direction is already in flight",
         );
@@ -406,35 +411,53 @@ export function createPbxRecordingContinuationSource(
         name: capture.captureId,
         pairedCaptureId: capture.captureId,
       };
-      const history = await journal?.read(voiceSessionId, tracked.scope) ?? [];
-      const prefix = history
-        .filter((event) => event.kind === "segment")
-        .filter((event) => isDeepStrictEqual(event.scope, tracked.scope))
-        .map((event) => event.payload)
-        .filter((segment) => segment.channel === channel);
-      const tail = remainingTrack(payload, prefix);
-      if (tail.startMs === payload.durationMs) continue;
-      const credential = randomUUID();
-      forkCredentials.set(credential, { voiceSessionId, scope: tracked.scope, channel });
-      tracked.pendingChannels.add(channel);
+      // Reserved synchronously -- before the journal read below ever
+      // yields -- so a concurrent real ARI completion (`onSegmentReady`)
+      // or another concurrent `sealLiveSegments` call can never also start
+      // writing this same direction in the gap before this one's own write
+      // is recorded as pending.
+      const write = (async () => {
+        const history = await journal?.read(voiceSessionId, tracked.scope) ?? [];
+        const prefix = history
+          .filter((event) => event.kind === "segment")
+          .filter((event) => isDeepStrictEqual(event.scope, tracked.scope))
+          .map((event) => event.payload)
+          .filter((segment) => segment.channel === channel);
+        const tail = remainingTrack(payload, prefix);
+        if (tail.startMs === payload.durationMs) return;
+        if (sessions.get(voiceSessionId) !== tracked || tracked.ended) {
+          // The call ended while this live read/journal lookup was in
+          // flight. Leave this direction untouched for the real end-of-call
+          // completion to claim instead of racing it for the same bytes.
+          throw new RecordingEvidenceError(
+            "Call ended while sealing the live checkpoint segment",
+          );
+        }
+        const credential = randomUUID();
+        forkCredentials.set(credential, { voiceSessionId, scope: tracked.scope, channel });
+        try {
+          await tracked.callbacks.fork({
+            credential,
+            input: {
+              ...tracked.scope,
+              channel,
+              startMs: tail.startMs,
+              endMs: payload.durationMs,
+              utcStart: new Date(origin + tail.startMs).toISOString(),
+              utcEnd: new Date(origin + payload.durationMs).toISOString(),
+              bytes: tail.bytes,
+            },
+          });
+        } catch (error) {
+          forkCredentials.delete(credential);
+          throw error;
+        }
+      })();
+      tracked.pendingWrites[channel] = write;
       try {
-        await tracked.callbacks.fork({
-          credential,
-          input: {
-            ...tracked.scope,
-            channel,
-            startMs: tail.startMs,
-            endMs: payload.durationMs,
-            utcStart: new Date(origin + tail.startMs).toISOString(),
-            utcEnd: new Date(origin + payload.durationMs).toISOString(),
-            bytes: tail.bytes,
-          },
-        });
-      } catch (error) {
-        forkCredentials.delete(credential);
-        throw error;
+        await write;
       } finally {
-        tracked.pendingChannels.delete(channel);
+        delete tracked.pendingWrites[channel];
       }
     }
   }
@@ -448,7 +471,7 @@ export function createPbxRecordingContinuationSource(
         scope,
         callbacks,
         segments: {},
-        pendingChannels: new Set(),
+        pendingWrites: {},
         ended: false,
         closed: false,
       };
@@ -477,10 +500,21 @@ export function createPbxRecordingContinuationSource(
       const onSegmentReady = (payload: RecordingSegmentReadyPayload) => {
         if (!matches(payload.sessionId)) return;
         const channel = toRecordingChannel(payload.channel);
-        if (tracked.segments[channel] || tracked.pendingChannels.has(channel)) {
-          // Already sealed, or its own durable write is already in
-          // flight -- a replayed ARI completion for the same direction is
-          // never re-forked.
+        if (tracked.segments[channel]) {
+          // Already sealed -- a replayed ARI completion for the same
+          // direction is never re-forked.
+          return;
+        }
+        const inFlight = tracked.pendingWrites[channel];
+        if (inFlight) {
+          // A live pre-booking-checkpoint read (`sealLiveSegments`) is
+          // already writing this direction. This ARI completion is the
+          // one authoritative, final fact for the direction and must
+          // never be silently dropped for racing it -- replay it once
+          // that write settles instead.
+          void inFlight.catch(() => {}).then(() => {
+            if (sessions.get(voiceSessionId) === tracked) onSegmentReady(payload);
+          });
           return;
         }
         tracked.recordingStartedAt ??= payload.recordingStartedAt;
@@ -496,7 +530,6 @@ export function createPbxRecordingContinuationSource(
           scope: tracked.scope,
           channel,
         });
-        tracked.pendingChannels.add(channel);
         // `tracked.segments[channel]` is only set, and `maybeMintClosure`
         // only re-checked, once this direction's own durable write
         // (immutable store + journal append) has actually settled -- not
@@ -504,7 +537,7 @@ export function createPbxRecordingContinuationSource(
         // segment first and persisting after (the prior shape) let a
         // call ending in that window mint a closure claiming coverage
         // that had not actually landed durably yet.
-        void Promise.resolve()
+        const write = Promise.resolve()
           .then(async () => {
             const history = await journal?.read(voiceSessionId, tracked.scope) ?? [];
             const prefix = history
@@ -543,8 +576,11 @@ export function createPbxRecordingContinuationSource(
             console.warn(
               "[voice-media-worker] PBX recording segment was not persisted",
             );
-          })
-          .finally(() => tracked.pendingChannels.delete(channel));
+          });
+        tracked.pendingWrites[channel] = write;
+        void write.finally(() => {
+          if (tracked.pendingWrites[channel] === write) delete tracked.pendingWrites[channel];
+        });
       };
       const onSegmentFailed = () => {
         // A failed directional recording never produces a segment and
