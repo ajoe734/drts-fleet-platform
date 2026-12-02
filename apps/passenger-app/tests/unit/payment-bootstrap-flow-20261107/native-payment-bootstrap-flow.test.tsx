@@ -161,6 +161,10 @@ function httpBoundary() {
       `http:${call.method}:${path}:${call.authorization ?? "none"}`,
     );
     if (url.startsWith(`${BASE}/`) && call.method === "GET") {
+      if (path === "/api/passenger-app/auth/providers")
+        return response({ data: { providers: [] } });
+      if (path === "/api/passenger-app/me/identities")
+        return response({ data: { identities: [] } });
       if (path === "/api/passenger-app/me")
         return response({ data: { account: ACCOUNT } });
       if (path === "/api/passenger-app/fares")
@@ -335,6 +339,7 @@ async function openFields(
   tree: Renderer,
   expectedServerType: "Stage" | "Prod" = "Prod",
 ) {
+  await press(tree, "app-nav-account");
   await press(tree, "app-nav-payment");
   await press(tree, "payment-add");
   const view = webview(tree);

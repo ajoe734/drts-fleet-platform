@@ -176,6 +176,32 @@ describe("driver onboarding delivery", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("does not send either channel if the invitation expires during the eligibility lookup", async () => {
+    const f = deliveryFixture();
+    await f.enqueue();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.parse(expiresAt) - 1);
+      f.authority.canDeliverOnboardingInvitation.mockImplementation(
+        async () => {
+          await Promise.resolve();
+          vi.setSystemTime(Date.parse(expiresAt));
+          return true;
+        },
+      );
+      await expect(f.service.drain()).resolves.toMatchObject({
+        processed: 2,
+        counts: { expired: 2 },
+      });
+      expect(f.authority.canDeliverOnboardingInvitation).toHaveBeenCalledTimes(
+        2,
+      );
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("skips Email for an already submitted legacy record without Email", async () => {
     const f = deliveryFixture();
     await f.service.enqueue({} as never, { ...input, email: null });

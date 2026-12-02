@@ -977,6 +977,54 @@ class ChairmanFlowTests(unittest.TestCase):
             supervisor.chair_review_needs_immediate_attention(state, {"tasks": []})
         )
 
+    def test_seen_repeated_failure_respects_chair_cooldown(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T12:51:53Z",
+                },
+            },
+            "chair_review": {
+                "last_attempt_at": "2026-04-30T12:52:00Z",
+                "cooldown_until": "2099-01-01T00:00:00Z",
+            },
+        }
+
+        with (
+            mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": []}),
+            mock.patch.object(supervisor, "choose_chair_reviewer", return_value=None) as choose_reviewer,
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            queued = supervisor.queue_chair_review(
+                {"chair_review": {"enabled": True}},
+                state,
+                {"tasks": []},
+                provider_report={},
+            )
+
+        self.assertFalse(queued)
+        choose_reviewer.assert_not_called()
+        self.assertEqual(
+            supervisor.chair_review_reason(state, {"pending": []}),
+            "reassignment_triage",
+        )
+
+    def test_new_repeated_failure_remains_urgent(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T13:10:00Z",
+                },
+            },
+            "chair_review": {"last_attempt_at": "2026-04-30T12:52:00Z"},
+        }
+
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(state))
+
     def test_dependency_ready_blocked_task_does_not_bypass_cooldown(self) -> None:
         status = {
             "tasks": [
@@ -5198,6 +5246,23 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
                            "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")})
         self.assertIsNone(supervisor.merged_acceptance_resume_context(self.board, ci_task))
         self.assertIsNotNone(supervisor.candidate_ci_recovery_context(self.board, ci_task))
+
+    def test_context_mirrors_the_board_on_reopened_review_history(self) -> None:
+        # Shown to the Chair only when the board would admit it: a reopened request for an
+        # earlier, replaced candidate is history; one for this candidate, or without identity, is not.
+        this = {key: self.task[key] for key in ("candidate_sha", "candidate_generation", "merge_sha")}
+        cases = {
+            "earlier_candidate": ({**this, "state": "reopened", "candidate_sha": "b" * 40,
+                                   "candidate_generation": "earlier-generation"}, True),
+            "this_candidate": ({**this, "state": "reopened"}, False),
+            "without_identity": ({"state": "reopened"}, False),
+            "pending_earlier_candidate": ({**this, "state": "pending", "candidate_sha": "b" * 40}, False),
+        }
+        for kind, (request, shown) in cases.items():
+            with self.subTest(kind=kind):
+                task = {**self.task, "acceptance_review_request": request}
+                context = supervisor.merged_acceptance_resume_context(self.board, task)
+                self.assertEqual(context is not None, shown)
 
     def chair_action(self, board: dict | None = None, **changes) -> dict:
         from control_plane.domain.chair_policy import open_blocker_fingerprint

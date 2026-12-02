@@ -7,16 +7,15 @@
 // partner-realm auth identity carrying the `billing:read` scope.
 //
 // Auth model: the portal runs behind the same control-plane perimeter as the
-// other consoles (Google IAP in front of Cloud Run). We forward the
-// IAP-authenticated user email and, on Cloud Run, mint a metadata identity
-// token for the protected backend. The issued identity is a *partner* realm
-// bootstrap identity (`partner_api_key` actor + `x-realm: partner`) so the
-// referral route policy accepts it.
+// other consoles (Google IAP in front of Cloud Run). IAP identity headers stay
+// at this host and are never forwarded; on Cloud Run we mint a metadata
+// identity token for the protected backend. The issued identity is a
+// *partner* realm bootstrap identity (`partner_api_key` actor +
+// `x-realm: partner`) so the referral route policy accepts it.
 
 import "server-only";
 
 import { ApiClient } from "@drts/api-client";
-import { CONTROL_PLANE_IAP_EMAIL_HEADER } from "@drts/control-plane-auth";
 import { headers as nextHeaders } from "next/headers";
 
 import {
@@ -68,7 +67,7 @@ export async function getServerReferralPartnerClient(): Promise<ServerReferralPa
   const apiUrl = resolveServerApiBaseUrl();
   // Server components have request headers; direct data-layer verification does
   // not. The referral bootstrap headers below remain authoritative in either
-  // case, while an absent request scope simply means IAP/request IDs cannot be
+  // case, while an absent request scope simply means request IDs cannot be
   // forwarded.
   let requestHeaders: Headers;
   try {
@@ -78,11 +77,6 @@ export async function getServerReferralPartnerClient(): Promise<ServerReferralPa
   }
   const { defaultHeaders, partnerId, partnerEntrySlug, requestEvidence } =
     buildReferralPortalBootstrapContext();
-
-  const iapEmail = requestHeaders.get(CONTROL_PLANE_IAP_EMAIL_HEADER);
-  if (iapEmail) {
-    defaultHeaders[CONTROL_PLANE_IAP_EMAIL_HEADER] = iapEmail;
-  }
 
   const requestId = requestHeaders.get("x-request-id");
   if (requestId) {

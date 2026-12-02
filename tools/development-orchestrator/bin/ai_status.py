@@ -44,6 +44,7 @@ from control_plane.domain.dispatch_policy import (
 )
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
     reviewed_noncanonical_acceptance_resume_identity,
@@ -2090,8 +2091,9 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         )
     if not required_acceptance(task) or acceptance_complete(task):
         raise SystemExit("Merged acceptance resume requires outstanding required acceptance evidence")
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
+    # A reopened request for an earlier, replaced candidate is history, not a
+    # pending decision for this one.
+    if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         raise SystemExit("Merged acceptance resume cannot override an acceptance review request")
     if parse_json_env("TASK_RESUME_ACCEPTANCE_IDENTITY_JSON") != identity:
         raise SystemExit("Merged candidate identity changed before acceptance resume")
