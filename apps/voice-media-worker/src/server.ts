@@ -8,15 +8,19 @@ import {
   composeNativeVoiceDuplexSessionFactory,
 } from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
+import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
 import type {
   RecordingContinuationSource,
   RecordingContinuationJournal,
 } from "./recording/recording-continuation";
 import type { VoiceCallAuthorityVerifier } from "./server/call-authority";
+import type { RecordingConfirmationLedger } from "./recording/confirmed-manifest";
+import { attachAuthorizedPbxRecording } from "./server/pbx-recording-attachment";
 import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
 import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
+import { attachPbxRecordingConsent } from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
 import {
   attachNativeVoiceCallBridge,
@@ -67,6 +71,7 @@ export function createVoiceSessionBindingResolver(
 async function main(
   options: {
     recordingSource?: RecordingContinuationSource;
+    recordingConfirmationLedger?: RecordingConfirmationLedger;
     callAuthorityVerifier?: VoiceCallAuthorityVerifier;
     /** Builds this call's own native (speech-to-speech) duplex session
      * for `attachNativeVoiceCallBridge` below. Absent in every real
@@ -98,7 +103,11 @@ async function main(
   // Opt-in, fail-closed-when-absent (see
   // ./server/voice-api-client-factory.ts) -- `undefined` in every
   // environment this worker runs in today.
-  const voiceApiClient = createVoiceApiClient();
+  const voiceApiClient = createVoiceApiClient(process.env, (sessionId, token, signal) =>
+    pbxGateway?.activateAuthorizedRecording(sessionId, token, signal).catch(() => {
+      console.warn("[voice-media-worker] Recording authority could not be applied");
+    }),
+  );
   // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real consumer
   // `MediaWorkerServer.admitSession`'s `POST /sessions` handler now calls
   // to resolve a `VoiceSessionBinding` for a call-authority-admitted
@@ -161,16 +170,6 @@ async function main(
             ),
         }
       : undefined;
-  const recordingContinuation = createVoiceRecordingContinuation(
-    process.env,
-    options.recordingSource,
-    recordingJournal,
-  );
-  const sessionComposer = new VoiceSessionComposer(
-    composition.providerFactory,
-    turnCoordinator,
-    recordingContinuation,
-  );
 
   // UV-PBX-002: the real production `VoiceCallAuthorityVerifier` --
   // delegates to apps/api's `VoicePbxAdmissionService` over the network
@@ -193,10 +192,55 @@ async function main(
   // the pilot GCE/Asterisk host is actually provisioned and pointed at
   // it (UV-LIVE-002), same posture as every other unconfigured provider
   // seam here.
-  const pbxGateway = createPbxGatewayFromEnv();
+  const pbxGateway = createPbxGatewayFromEnv(
+    process.env,
+    async (sessionId, carrierLegId, token, isCurrent) =>
+      callAuthorityVerifier && recordingContinuation
+        ? attachAuthorizedPbxRecording(
+            callAuthorityVerifier,
+            recordingContinuation,
+            sessionId,
+            carrierLegId,
+            token,
+            isCurrent,
+          )
+        : undefined,
+  );
+  const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
+  const beforeNativeAttach = pbxGateway && voiceApiClient && noticeDirectory
+    ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
+    : undefined;
   pbxGateway?.on("ari_stream.error", (error: Error) => {
     console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
   });
+
+  // UV-REC-002 review `1302-rec-002-normal-worker-entry-gap.json`: this
+  // call previously only ever received `options.recordingSource` (always
+  // `undefined` outside a test), so `createVoiceRecordingContinuation`
+  // returned `undefined` here in every real deployment regardless of the
+  // GCS/journal configuration above, leaving the booking
+  // `recordAdmission`/`readAttachedAdmission`/`finalize` evidence chain in
+  // `./server/media-worker-server.ts` permanently unreachable too, not
+  // just the live audio-fork path. `createPbxRecordingContinuationSource`
+  // (`./recording/pbx-recording-source.ts`) is a real, non-test-only
+  // `RecordingContinuationSource` backed by this same `pbxGateway` --
+  // still fail-closed for `ingress`/`closure` (no fabricated
+  // authorization or closure exists upstream yet, see that module's own
+  // doc), but no longer `undefined` purely for lack of any real
+  // implementation at all.
+  const recordingContinuation = createVoiceRecordingContinuation(
+    process.env,
+    options.recordingSource ??
+      (pbxGateway
+        ? createPbxRecordingContinuationSource(pbxGateway, recordingJournal)
+        : undefined),
+    recordingJournal,
+  );
+  const sessionComposer = new VoiceSessionComposer(
+    composition.providerFactory,
+    turnCoordinator,
+    recordingContinuation,
+  );
 
   // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
   // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
@@ -228,6 +272,7 @@ async function main(
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
+        ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
           ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
           : {}),
@@ -238,6 +283,9 @@ async function main(
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
+    recordingCheckpointPublisher: voiceApiClient,
+    recordingConfirmationLedger: options.recordingConfirmationLedger ??
+      (voiceApiClient ? { resolve: (credential, binding) => voiceApiClient.readPbxRecordingConfirmation(credential, binding) } : undefined),
     callAuthorityVerifier,
     voiceRuntimeProductionCapable: composition.productionCapable,
     voiceRuntimeNotCapableReason: composition.notCapableReason,

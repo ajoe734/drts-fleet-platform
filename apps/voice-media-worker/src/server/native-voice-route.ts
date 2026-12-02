@@ -485,6 +485,8 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
 
 export interface NativeVoiceCallBridgeOptions {
   decision: NativeVoiceRouteDecision;
+  /** Releases the native route after the opening recording-consent turn. */
+  beforeAttach?: (sessionId: string) => Promise<void> | undefined;
   /** Builds this call's own native duplex session. Absent -- the
    * production default in every environment today, since no verified
    * native-voice provider account or real network transport exists yet
@@ -544,6 +546,8 @@ const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
 interface PendingAttach {
   mediaReady: boolean;
   bridgeAttached: boolean;
+  beforeAttachPending?: boolean;
+  beforeAttachCompleted?: boolean;
   bufferedAudio: Uint8Array[];
 }
 
@@ -607,7 +611,22 @@ export function attachNativeVoiceCallBridge(
   function tryCreateRoute(sessionId: string): void {
     if (routes.has(sessionId) || blocked.has(sessionId)) return;
     const state = pending.get(sessionId);
-    if (!state || !state.mediaReady || !state.bridgeAttached) return;
+    if (!state || !state.mediaReady || !state.bridgeAttached || state.beforeAttachPending) return;
+    if (!state.beforeAttachCompleted) {
+      const openingTurn = options.beforeAttach?.(sessionId);
+      if (openingTurn) {
+        state.beforeAttachPending = true;
+        state.bufferedAudio.length = 0;
+        const finish = () => {
+          if (pending.get(sessionId) !== state) return;
+          state.beforeAttachPending = false;
+          state.beforeAttachCompleted = true;
+          tryCreateRoute(sessionId);
+        };
+        void openingTurn.then(finish, finish);
+        return;
+      }
+    }
     pending.delete(sessionId);
     const route = new NativeVoiceCallRoute({
       sessionId,
@@ -667,7 +686,7 @@ export function attachNativeVoiceCallBridge(
     // blocked/unknown session's audio is simply never forwarded, exactly
     // as if this bridge had never attached to it.
     const state = pending.get(sessionId);
-    if (!state) return;
+    if (!state || state.beforeAttachPending) return;
     state.bufferedAudio.push(chunk);
     while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
       state.bufferedAudio.shift();

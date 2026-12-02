@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { voiceRecordingManifestRefSchema } from "@drts/contracts";
 import type {
   VoiceCapabilityScope,
   VoiceRecordingContinuationEvent,
@@ -6,6 +7,9 @@ import type {
   VoiceDialogueSnapshotContent,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
+import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
+import type { RecordingManifestRef } from "../recording/immutable-manifest";
+import type { ConfirmationBinding, RecordedConfirmationReceipt } from "../recording/confirmation-coverage";
 
 /**
  * The first-party worker/API HTTP client SD §4.2/§10.1 already define
@@ -58,6 +62,9 @@ export class VoiceApiError extends Error {
 export interface VoiceApiClientConfig {
   baseUrl: string;
   fetchImpl?: typeof fetch;
+  onPbxRecordingAuthority?: (
+    sessionId: string, token: string, signal?: AbortSignal,
+  ) => void | Promise<void>;
 }
 
 export interface IssueCapabilityCommand {
@@ -77,6 +84,7 @@ export interface GetSessionResult {
     routeProfileVersion: number;
     leaseEpoch: number;
     sessionVersion: number;
+    lastAppliedControlSequence?: number;
   };
 }
 
@@ -286,6 +294,7 @@ export interface RecordControlEventResult {
   applied: boolean;
   gap: boolean;
   appliedThroughSequence: number;
+  retryAtSequence?: number;
   session: {
     voiceSessionId: string;
     sessionVersion: number;
@@ -386,6 +395,48 @@ export class VoiceApiClient {
     );
   }
 
+  async readPbxRecordingConfirmation(
+    credential: string,
+    binding: ConfirmationBinding,
+  ): Promise<RecordedConfirmationReceipt | null> {
+    const token = /^Bearer\s+(\S+)$/i.exec(credential.trim())?.[1];
+    if (!token) return null;
+    const result = await this.request<{ receipt: RecordedConfirmationReceipt | null }>(
+      "POST",
+      "/callcenter/voice/recording-confirmation-evidence",
+      token,
+      binding,
+      AbortSignal.timeout(5_000),
+    );
+    return result?.receipt ?? null;
+  }
+
+  async createRecordingCheckpoint(
+    voiceSessionId: string,
+    capabilityToken: string,
+    input: {
+      recordingId: string;
+      manifestVersion: number;
+      manifest: RecordingManifestRef;
+    },
+    signal: AbortSignal = AbortSignal.timeout(8_000),
+  ): Promise<string> {
+    const result = await this.request<{ checkpointId?: unknown }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(voiceSessionId)}/recording-checkpoints`,
+      capabilityToken,
+      { ...input, manifest: voiceRecordingManifestRefSchema.parse(input.manifest) },
+      signal,
+    );
+    if (typeof result?.checkpointId !== "string" || !result.checkpointId.trim()) {
+      throw new VoiceApiError(
+        "VOICE_INVALID_RECORDING_CHECKPOINT",
+        "Missing verified checkpoint ID.",
+      );
+    }
+    return result.checkpointId;
+  }
+
   async getRecordingEvents(
     voiceSessionId: string,
     signal?: AbortSignal,
@@ -424,12 +475,21 @@ export class VoiceApiClient {
     expiresIn: number;
     lineBindingId: string;
     brandId: string;
+    carrierLegId?: string;
     /** The real `voice-tool-gateway` capability apps/api's
      * `VoicePbxAdmissionService.admitCall` mints via the existing
      * `VoiceCapabilityService.issue`, bound to this call's canonical
      * session/scope/route-version/lease -- the same envelope shape
      * `issueCapability` above already returns. */
     lineCapability: VoiceCapabilityTokenEnvelope;
+    /** UV-REC-002: apps/api's own admission-time recording decision for
+     * this exact call, derived from the published, pinned
+     * `voice.route_profile.recording_policy` -- `true` only when it is
+     * enabled, carries non-empty consent/disclosure evidence, and its
+     * scope/effective window match this call's resolved brand/line/
+     * provider leg right now. */
+    recordingEligible: boolean;
+    recordingNotice?: PbxRecordingNoticeAsset;
   }> {
     // Use the same provider-call key as the API admission ledger.
     const idempotencyKey = createHash("sha256")
@@ -539,6 +599,40 @@ export class VoiceApiClient {
       command,
       signal,
     );
+  }
+
+  async recordPbxRecordingEvidence(
+    sessionId: string,
+    capabilityToken: string,
+    command: Omit<
+      RecordControlEventCommand,
+      "source" | "providerAccountId" | "legId" | "payloadRef"
+    > & { sourceEventId: string },
+    signal?: AbortSignal,
+  ): Promise<RecordControlEventResult & { recordingAuthorityToken?: string }> {
+    const result = await this.requestWithWorkloadIdentity<RecordControlEventResult & { recordingAuthorityToken?: string }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-recording-events`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+    if (
+      command.eventType === "recording_consent_received" &&
+      result?.gap === false &&
+      result.session?.voiceSessionId === sessionId &&
+      Number.isSafeInteger(result.appliedThroughSequence) &&
+      result.appliedThroughSequence >= command.sequence &&
+      typeof result.recordingAuthorityToken === "string" &&
+      result.recordingAuthorityToken.length > 0 &&
+      !signal?.aborted
+    ) {
+      await this.raceAgainstAbort(signal, Promise.resolve(
+        this.config.onPbxRecordingAuthority?.(sessionId, result.recordingAuthorityToken, signal),
+      ));
+    }
+    return result;
   }
 
   /** AUDIT-VOICE-APPLICATION-WIRING-20261003 R4: persists this turn's
@@ -675,6 +769,7 @@ export class VoiceApiClient {
     body: unknown,
     signal?: AbortSignal,
     idempotencyKey?: string,
+    sessionCapability?: string,
   ): Promise<T> {
     signal?.throwIfAborted();
     const token = await this.raceAgainstAbort(
@@ -689,6 +784,7 @@ export class VoiceApiClient {
       body,
       signal,
       idempotencyKey,
+      sessionCapability,
     );
   }
 
@@ -699,6 +795,7 @@ export class VoiceApiClient {
     body: unknown,
     signal?: AbortSignal,
     idempotencyKey?: string,
+    sessionCapability?: string,
   ): Promise<T> {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
@@ -710,6 +807,9 @@ export class VoiceApiClient {
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${bearerToken}`,
+          ...(sessionCapability === undefined
+            ? {}
+            : { "x-drts-voice-capability": `Bearer ${sessionCapability}` }),
             ...(idempotencyKey === undefined
               ? {}
               : { "idempotency-key": idempotencyKey }),

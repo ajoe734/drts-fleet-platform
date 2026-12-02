@@ -1,0 +1,198 @@
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+
+import type { PbxGateway } from "../pbx/pbx-gateway";
+import type { PbxPlaybackFence } from "../pbx/external-media-socket";
+import type { PbxCarrierDtmfEvent, PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
+import type { VoiceApiClient } from "./voice-api-client";
+
+const MAX_NOTICE_BYTES = 1024 * 1024;
+const NOTICE_TIMEOUT_MS = 20_000;
+const ANSWER_TIMEOUT_MS = 12_000;
+const ACTIVATION_TIMEOUT_MS = 8_000;
+
+interface NoticeMedia {
+  sessionId: string;
+  format: string;
+  optimalFrameSize: number;
+}
+
+type RecordingNoticeApi = Pick<VoiceApiClient, "getSession" | "recordPbxRecordingEvidence">;
+
+async function readApprovedAudio(directory: string, notice: PbxRecordingNoticeAsset) {
+  if (!/^[a-f0-9]{64}$/.test(notice.audioSha256) ||
+    (notice.format !== "ulaw" && notice.format !== "alaw" && notice.format !== "slin16")) {
+    throw new Error("pbx_notice_asset_invalid");
+  }
+  const file = await open(join(directory, `${notice.audioSha256}.${notice.format}`), "r");
+  try {
+    const { size } = await file.stat();
+    if (size < 1 || size > MAX_NOTICE_BYTES) throw new Error("pbx_notice_asset_size_invalid");
+    const bytes = Buffer.alloc(size + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const { bytesRead } = await file.read(bytes, count, bytes.length - count, null);
+      if (bytesRead === 0) break;
+      count += bytesRead;
+    }
+    const audio = bytes.subarray(0, count);
+    if (count !== size || createHash("sha256").update(audio).digest("hex") !== notice.audioSha256) {
+      throw new Error("pbx_notice_asset_digest_mismatch");
+    }
+    return audio;
+  } finally {
+    await file.close();
+  }
+}
+
+async function sendNoticeFrame(
+  gateway: PbxGateway, sessionId: string, frame: Uint8Array, signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const finish = (error?: unknown) => {
+      signal.removeEventListener("abort", abort);
+      if (error) reject(error); else resolve();
+    };
+    const abort = () => finish(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      gateway.sendAudio(sessionId, frame, () => finish(), () => finish(new Error("pbx_notice_frame_discarded")));
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
+/** Starts from the ordinary PBX media lifecycle. The approved raw audio is
+ * stored by digest in the configured notice directory, with its codec as
+ * the file extension. The directory holds no call audio. */
+export function attachPbxRecordingConsent(
+  gateway: PbxGateway, api: RecordingNoticeApi, directory: string,
+): (sessionId: string) => Promise<void> | undefined {
+  const formats = new Map<string, NoticeMedia>();
+  const attempts = new Map<string, { control: AbortController; completed: Promise<void> }>();
+  const start = (sessionId: string) => {
+    const media = formats.get(sessionId);
+    const current = gateway.controller.recordingNoticeContext(sessionId);
+    if (!media || !current || attempts.has(sessionId) || media.format !== current.notice.format) return;
+    const control = new AbortController();
+    const completed = runNoticeConsent(gateway, api, directory, media, current, control.signal).catch(() => {
+      if (!control.signal.aborted) console.warn("[voice-media-worker] PBX recording consent was unavailable");
+    });
+    attempts.set(sessionId, { control, completed });
+  };
+  gateway.on("media.started", (media: NoticeMedia) => {
+    formats.set(media.sessionId, media);
+    queueMicrotask(() => start(media.sessionId));
+  });
+  gateway.on("media.ready", ({ sessionId }: { sessionId: string }) => start(sessionId));
+  gateway.on("call.media_attached", ({ sessionId }: { sessionId?: string }) => {
+    if (sessionId) start(sessionId);
+  });
+  const close = ({ sessionId }: { sessionId?: string }) => {
+    if (!sessionId) return;
+    attempts.get(sessionId)?.control.abort();
+    attempts.delete(sessionId);
+    formats.delete(sessionId);
+  };
+  gateway.on("media.closed", close);
+  gateway.on("call.ended", close);
+  return (sessionId) => {
+    start(sessionId);
+    return attempts.get(sessionId)?.completed;
+  };
+}
+
+async function runNoticeConsent(
+  gateway: PbxGateway,
+  api: RecordingNoticeApi,
+  directory: string,
+  media: NoticeMedia,
+  current: NonNullable<ReturnType<PbxGateway["controller"]["recordingNoticeContext"]>>,
+  signal: AbortSignal,
+): Promise<void> {
+  const { sessionId, optimalFrameSize } = media;
+  const { notice, capability, carrierChannelId, carrierLegId } = current;
+  const playbackSignal = AbortSignal.any([signal, AbortSignal.timeout(NOTICE_TIMEOUT_MS)]);
+  let fence: PbxPlaybackFence | undefined;
+  let playbackProven = false;
+  const buffered: PbxCarrierDtmfEvent[] = [];
+  let notify: (() => void) | undefined;
+  const remember = (input: PbxCarrierDtmfEvent) => {
+    if (input.sessionId !== sessionId || input.carrierChannelId !== carrierChannelId ||
+      input.carrierLegId !== carrierLegId) return;
+    if (buffered.length >= 16) buffered.shift();
+    buffered.push(input);
+    notify?.();
+  };
+  gateway.on("call.carrier_dtmf", remember);
+  try {
+    const { session } = await api.getSession(sessionId, playbackSignal);
+    const claims = capability.claims;
+    const watermark = session?.lastAppliedControlSequence;
+    if (session?.voiceSessionId !== sessionId || claims.voiceSessionId !== sessionId ||
+      session.resourceScopeId !== claims.resourceScopeId || session.leaseEpoch !== claims.leaseEpoch ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      typeof watermark !== "number" || !Number.isSafeInteger(watermark) || watermark < 0) return;
+
+    const audio = await readApprovedAudio(directory, notice);
+    playbackSignal.throwIfAborted();
+    if (!Number.isSafeInteger(optimalFrameSize) || optimalFrameSize < 1 ||
+      audio.length % optimalFrameSize !== 0) return;
+    fence = gateway.capturePlaybackFence(sessionId);
+    for (let offset = 0; offset < audio.length; offset += optimalFrameSize) {
+      await sendNoticeFrame(gateway, sessionId, audio.subarray(offset, offset + optimalFrameSize), playbackSignal);
+    }
+    const boundary = await gateway.awaitRecordingNoticeBoundary(sessionId, carrierLegId, fence, playbackSignal);
+    if (boundary.carrierChannelId !== carrierChannelId ||
+      !gateway.isRecordingNoticeCurrent(sessionId, fence)) return;
+    playbackProven = true;
+    const noticeSourceEventId = `asterisk-recording-notice:${boundary.markerId}`;
+    const stored = await api.recordPbxRecordingEvidence(sessionId, capability.token, {
+      sourceEventId: noticeSourceEventId, occurredAt: boundary.occurredAt,
+      sequence: watermark + 1, mediaEpoch: 0,
+      eventType: "recording_notice_delivered",
+      payload: {
+        ...notice, audioFormat: notice.format, asteriskId: boundary.asteriskId,
+        completionSource: "provider_playback", outcome: "completed", playbackMarkerId: boundary.markerId,
+      },
+    }, playbackSignal);
+    if (stored?.gap !== false || stored.session?.voiceSessionId !== sessionId ||
+      stored.appliedThroughSequence !== watermark + 1 || !gateway.isRecordingNoticeCurrent(sessionId, fence)) return;
+
+    const answerSignal = AbortSignal.any([signal, AbortSignal.timeout(ANSWER_TIMEOUT_MS)]);
+    const noticeAt = Date.parse(boundary.occurredAt);
+    const find = () => buffered.find((event) => event.asteriskId === boundary.asteriskId &&
+      Date.parse(event.occurredAt) - event.durationMs > noticeAt);
+    const answer = find() ?? await new Promise<PbxCarrierDtmfEvent>((resolve, reject) => {
+      answerSignal.throwIfAborted();
+      const abort = () => reject(answerSignal.reason);
+      answerSignal.addEventListener("abort", abort, { once: true });
+      notify = () => {
+        const event = find();
+        if (!event) return;
+        answerSignal.removeEventListener("abort", abort);
+        resolve(event);
+      };
+      notify();
+    });
+    if (!gateway.isRecordingNoticeCurrent(sessionId, fence) || answerSignal.aborted) return;
+    const activationSignal = AbortSignal.any([signal, AbortSignal.timeout(ACTIVATION_TIMEOUT_MS)]);
+    await api.recordPbxRecordingEvidence(sessionId, capability.token, {
+      sourceEventId: answer.sourceEventId, occurredAt: answer.occurredAt,
+      sequence: watermark + 2, mediaEpoch: 0,
+      eventType: "recording_consent_received",
+      payload: {
+        noticeSourceEventId, digit: answer.digit, durationMs: answer.durationMs, asteriskId: answer.asteriskId,
+        timingSource: "provider", replay: false,
+      },
+    }, activationSignal);
+  } finally {
+    gateway.off("call.carrier_dtmf", remember);
+    if (fence && !playbackProven && gateway.isRecordingNoticeCurrent(sessionId, fence)) {
+      gateway.flush(sessionId);
+    }
+  }
+}
