@@ -1580,6 +1580,143 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     handle.close();
   });
 
+  it("fails closed -- never mints a closure -- when the real ARI-confirmed call end (the hangup's own envelope timestamp) arrives well after both directional recordings' own reported duration, so a short recording is never treated as covering the whole call", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-trunc";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1));
+    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(2));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const closed = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-trunc",
+      recordingId: "recording-dir-trunc",
+      legId: "leg-dir-trunc",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed,
+    });
+
+    const armedAt = Date.now();
+    await admitAndAttach(ari, gateway, "chan-dir-trunc", sessionId);
+
+    // Both directions genuinely finish -- authenticated name+target_uri,
+    // real stored bytes fetched -- but only cover the call's first
+    // second (e.g. a snoop tap that silently stopped producing audio
+    // while the real call kept going).
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
+    expect(closed).not.toHaveBeenCalled();
+
+    // The real hangup's own ARI timestamp lands 5 real seconds after
+    // recording was armed -- far beyond either direction's own reported
+    // 1s duration, and well past the tolerance for Asterisk's own
+    // whole-second rounding plus ARI stop round-trip.
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: {
+        id: "chan-dir-trunc",
+        name: "PJSIP/carrier-trunk-chan-dir-trunc",
+      },
+      timestamp: new Date(armedAt + 5_000).toISOString(),
+    });
+
+    // No closure is ever minted for this call: a 1s recording never
+    // stands in for a 5s call just because both directions agree with
+    // each other.
+    expect(closed).not.toHaveBeenCalled();
+    await expect(
+      source.closure.resolve("any-credential", scope),
+    ).resolves.toBeNull();
+    handle.close();
+  });
+
+  it("still mints a closure when the real hangup's own timestamp lands within Asterisk's own rounding/round-trip tolerance of the shorter recorded track", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-tol";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1));
+    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(2));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const closed = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-tol",
+      recordingId: "recording-dir-tol",
+      legId: "leg-dir-tol",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed,
+    });
+
+    const armedAt = Date.now();
+    await admitAndAttach(ari, gateway, "chan-dir-tol", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
+
+    // The real hangup lands only a little after recording was armed --
+    // within whole-second rounding/ARI round-trip of the 1s tracks, never
+    // the multi-second gap of the fail-closed fixture above.
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: {
+        id: "chan-dir-tol",
+        name: "PJSIP/carrier-trunk-chan-dir-tol",
+      },
+      timestamp: new Date(armedAt + 1_200).toISOString(),
+    });
+
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+    const closureCredential = closed.mock.calls[0]![0] as string;
+    await expect(
+      source.closure.resolve(closureCredential, scope),
+    ).resolves.toEqual({
+      closedEventId: "closure:inbound",
+      endedAt: expect.any(String),
+      endMs: 1000,
+      checkpointRefs: [],
+    });
+    handle.close();
+  });
+
   it("never seals a fork for a RecordingFinished whose target_uri does not match the snoop channel this controller itself created (wrong-scope/spoofed completion)", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-3";

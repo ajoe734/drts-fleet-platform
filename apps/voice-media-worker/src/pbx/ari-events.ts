@@ -48,6 +48,13 @@ export interface AriStasisEndEvent {
   type: "StasisEnd";
   application: string;
   channel: AriChannel;
+  /** Asterisk's own event-envelope timestamp (ISO 8601, present on every
+   * real ARI event) -- the trusted, independent wall-clock moment this
+   * call actually left Stasis, used to detect a directional recording
+   * that stopped (for any reason) well before the call really ended.
+   * Optional only so other fixtures unrelated to that check are not
+   * forced to fabricate one. */
+  timestamp?: string;
 }
 
 export interface AriChannelHangupRequestEvent {
@@ -56,6 +63,10 @@ export interface AriChannelHangupRequestEvent {
   channel: AriChannel;
   cause?: number;
   soft?: boolean;
+  /** Same real ARI envelope timestamp as `AriStasisEndEvent.timestamp`,
+   * for the same reason -- this controller treats a hangup request as
+   * sufficient to end the call without waiting for `StasisEnd`. */
+  timestamp?: string;
 }
 
 export interface AriChannelDtmfReceivedEvent {

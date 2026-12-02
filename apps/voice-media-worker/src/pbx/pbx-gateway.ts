@@ -137,6 +137,7 @@ export class PbxGateway extends EventEmitter {
       "call.recording_setup_failed",
       "call.recording_segment_ready",
       "call.recording_segment_failed",
+      "call.recording_call_ended",
     ] as const) {
       this.controller.on(name, (payload: unknown) => {
         this.emit(name, payload);

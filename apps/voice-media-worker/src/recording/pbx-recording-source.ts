@@ -35,6 +35,17 @@ export interface PbxGatewayRecordingEvents {
     event: "call.ended" | "call.rejected",
     listener: (payload: { channelId: string; sessionId?: string }) => void,
   ): unknown;
+  /** UV-REC-002: `StasisCallController.endCall`'s own real ARI-event-
+   * timestamped (`StasisEnd`/`ChannelHangupRequest`) moment a call truly
+   * ended -- independent of either directional recording's own
+   * self-reported duration, and deliberately a SEPARATE event from
+   * `call.ended` (never folded into that already-tested payload shape).
+   * Used below to detect a recording that stopped well before the call
+   * really ended. */
+  on(
+    event: "call.recording_call_ended",
+    listener: (payload: { sessionId: string; endedAt: string }) => void,
+  ): unknown;
   on(
     event: "call.recording_segment_ready",
     listener: (payload: RecordingSegmentReadyPayload) => void,
@@ -101,7 +112,26 @@ interface TrackedSession {
   segments: Partial<Record<RecordingChannel, TrackedSegment>>;
   ended: boolean;
   closed: boolean;
+  /** `StasisCallController`'s own `startedAt` for this call's directional
+   * recording arm -- the same wall-clock origin every segment's own
+   * `utcStart`/`startMs=0` already uses, captured here from the first
+   * segment that actually arrives so `maybeMintClosure` can compute the
+   * real call's own elapsed duration on that exact origin. */
+  recordingStartedAt?: string;
+  /** The real ARI-confirmed call-end moment (`call.ended`'s own
+   * `endedAt`), independent of either direction's self-reported
+   * recording duration. */
+  callEndedAt?: string;
 }
+
+/** Asterisk's own `duration` field on a completed recording has only
+ * whole-second precision (`1321-rec-002-asterisk-22-6-ari-reference.md`),
+ * and there is always some bounded ARI round-trip between the real
+ * hangup and a directional recording's own stop command actually
+ * completing. A recorded track ending within this margin of the real
+ * call end is still the whole call; anything short of it by more than
+ * this margin lost real audio and must never be treated as complete. */
+const RECORDING_CLOSURE_REAL_END_TOLERANCE_MS = 1500;
 
 interface ForkCredentialEntry {
   voiceSessionId: string;
@@ -165,7 +195,11 @@ class PbxRecorderIngress implements RecorderIngress {
  * either direction's own actually-recorded coverage, so
  * `assertBidirectionalCoverage`'s "Missing ... recording coverage" check
  * can never be defeated by one direction's recording simply finishing a
- * few ms later than the other's. */
+ * few ms later than the other's. A closure is minted at all only when
+ * that shorter duration also genuinely reaches the real ARI-confirmed
+ * call end (`maybeMintClosure`'s own `RECORDING_CLOSURE_REAL_END_
+ * TOLERANCE_MS` check below) -- a shorter track is never silently
+ * trusted as "the whole call" just because it agrees with itself. */
 class PbxRecordingClosureLedger implements RecordingClosureLedger {
   constructor(
     private readonly closureCredentials: Map<string, ClosureCredentialEntry>,
@@ -227,11 +261,35 @@ export function createPbxRecordingContinuationSource(
   const sessions = new Map<string, TrackedSession>();
 
   function maybeMintClosure(voiceSessionId: string, tracked: TrackedSession) {
-    if (tracked.closed || !tracked.ended) return;
+    // `tracked.callEndedAt` arrives on its own dedicated event
+    // (`call.recording_call_ended`), separately from `tracked.ended`
+    // (`call.ended`/`call.rejected`) -- both are REQUIRED before a
+    // closure may ever be considered, so an in-flight call where one has
+    // arrived but not yet the other never falls through to an
+    // unconditional mint below.
+    if (tracked.closed || !tracked.ended || tracked.callEndedAt === undefined)
+      return;
     const inbound = tracked.segments.inbound;
     const outbound = tracked.segments.outbound;
     if (!inbound || !outbound) return;
     const shorter = inbound.endMs <= outbound.endMs ? inbound : outbound;
+    // `recordingStartedAt` is guaranteed set here too: it is set on the
+    // first segment this function ever observes, and both segments exist
+    // (above).
+    const realEndMs =
+      Date.parse(tracked.callEndedAt) -
+      Date.parse(tracked.recordingStartedAt!);
+    if (
+      Number.isFinite(realEndMs) &&
+      shorter.endMs + RECORDING_CLOSURE_REAL_END_TOLERANCE_MS < realEndMs
+    ) {
+      // The real call outlived this call's own shorter directional
+      // recording by more than Asterisk's own rounding/round-trip
+      // margin: real audio is missing. Never mint a closure for it --
+      // fail closed, exactly like the missing-track case below.
+      tracked.closed = true;
+      return;
+    }
     tracked.closed = true;
     const credential = randomUUID();
     closureCredentials.set(credential, {
@@ -272,12 +330,21 @@ export function createPbxRecordingContinuationSource(
         tracked.ended = true;
         maybeMintClosure(voiceSessionId, tracked);
       };
+      const onRecordingCallEnded = (payload: {
+        sessionId: string;
+        endedAt: string;
+      }) => {
+        if (!matches(payload.sessionId)) return;
+        tracked.callEndedAt = payload.endedAt;
+        maybeMintClosure(voiceSessionId, tracked);
+      };
       const onSegmentReady = (payload: RecordingSegmentReadyPayload) => {
         if (!matches(payload.sessionId)) return;
         const channel = toRecordingChannel(payload.channel);
         if (tracked.segments[channel]) return; // already sealed -- a
         // replayed ARI completion for the same direction is never
         // re-forked.
+        tracked.recordingStartedAt ??= payload.recordingStartedAt;
         const utcStart = payload.recordingStartedAt;
         const utcEnd = new Date(
           Date.parse(utcStart) + payload.durationMs,
@@ -318,6 +385,7 @@ export function createPbxRecordingContinuationSource(
       pbxGateway.on("call.admitted", onAdmitted);
       pbxGateway.on("call.ended", onEndedOrRejected);
       pbxGateway.on("call.rejected", onEndedOrRejected);
+      pbxGateway.on("call.recording_call_ended", onRecordingCallEnded);
       pbxGateway.on("call.recording_segment_ready", onSegmentReady);
       pbxGateway.on("call.recording_segment_failed", onSegmentFailed);
       return {
@@ -333,6 +401,10 @@ export function createPbxRecordingContinuationSource(
           pbxGateway.off(
             "call.rejected",
             onEndedOrRejected as (...args: unknown[]) => void,
+          );
+          pbxGateway.off(
+            "call.recording_call_ended",
+            onRecordingCallEnded as (...args: unknown[]) => void,
           );
           pbxGateway.off(
             "call.recording_segment_ready",

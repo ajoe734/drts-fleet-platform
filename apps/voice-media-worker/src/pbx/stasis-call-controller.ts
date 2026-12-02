@@ -800,7 +800,7 @@ export class StasisCallController extends EventEmitter {
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
     const channelId = event.channel.id;
     if (this.calls.has(channelId)) {
-      await this.endCall(channelId, "inbound_stasis_end");
+      await this.endCall(channelId, "inbound_stasis_end", event.timestamp);
       return;
     }
     const inboundChannelId = this.externalMediaChannelToCall.get(channelId);
@@ -825,7 +825,7 @@ export class StasisCallController extends EventEmitter {
   ): Promise<void> {
     const channelId = event.channel.id;
     if (this.calls.has(channelId)) {
-      await this.endCall(channelId, "hangup_request");
+      await this.endCall(channelId, "hangup_request", event.timestamp);
     }
     // Unknown channel: ignored.
   }
@@ -844,12 +844,33 @@ export class StasisCallController extends EventEmitter {
     });
   }
 
-  private async endCall(channelId: string, reason: string): Promise<void> {
+  private async endCall(
+    channelId: string,
+    reason: string,
+    endedAtHint?: string,
+  ): Promise<void> {
     const call = this.calls.get(channelId);
     if (!call) return;
     const sessionId = call.sessionId;
+    // Captured now, before `teardownCall`'s own recording-stop/hangup I/O,
+    // so this is the real moment Asterisk told us the call ended -- never
+    // pushed later by however long this controller's own cleanup takes.
+    // `endedAtHint` (the triggering ARI event's own envelope timestamp) is
+    // preferred whenever present; the local clock is only a fallback for
+    // callers/fixtures that omit it.
+    const endedAt = endedAtHint ?? new Date().toISOString();
     await this.teardownCall(call);
     this.emit("call.ended", { channelId, sessionId, reason });
+    // UV-REC-002: a SEPARATE event, never folded into `call.ended`'s own
+    // payload (which other callers/tests already assert an exact shape
+    // for) -- the real ARI-confirmed end-of-call moment, for
+    // `../recording/pbx-recording-source.ts`'s own closure gate alone.
+    // Only emitted for a call that actually reached admission (had a
+    // sessionId); a call that never did also never has any directional
+    // recording to close.
+    if (sessionId) {
+      this.emit("call.recording_call_ended", { sessionId, endedAt });
+    }
   }
 
   private async teardownCall(call: CallState): Promise<void> {
