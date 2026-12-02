@@ -48,7 +48,7 @@ async function sha256OfFile(filePath: string): Promise<string> {
 async function extractNpmTarballLikeExpo(params: {
   archivePath: string;
   cwd: string;
-  filter?: (entryPath: string, entry: tar.TarEntry) => boolean;
+  filter?: NonNullable<tar.ExtractOptions["filter"]>;
   strip?: number;
 }): Promise<{ checksum: string; resolvedPaths: string[] }> {
   const hash = createHash("sha256");
@@ -62,7 +62,7 @@ async function extractNpmTarballLikeExpo(params: {
       // tar 8: no `file` and no plain Node stream -> must hand it a WHATWG
       // ReadableStream explicitly via `input`.
       input: Readable.toWeb(transformStream) as unknown as ReadableStream,
-      filter(entryPath: string, entry: tar.TarEntry) {
+      filter(entryPath, entry) {
         if (params.filter && !params.filter(entryPath, entry)) return false;
         resolvedPaths.push(entryPath);
         return true;
@@ -91,7 +91,7 @@ async function readWorkerBundleArchiveManifestLikeOpenclaw(
   try {
     for await (const entry of tar.entries(Readable.toWeb(source) as unknown as ReadableStream, {
       strict: true,
-    } as tar.EntriesOptions)) {
+    })) {
       const entryPath = entry.path;
       if (paths.has(entryPath)) throw new Error(`Duplicate worker bundle archive path: ${entryPath}`);
       paths.add(entryPath);
@@ -100,7 +100,7 @@ async function readWorkerBundleArchiveManifestLikeOpenclaw(
       }
       const hash = createHash("sha256");
       let actualSize = 0;
-      for await (const chunk of entry.body as AsyncIterable<Buffer>) {
+      for await (const chunk of entry.body as unknown as AsyncIterable<Uint8Array>) {
         actualSize += chunk.byteLength;
         hash.update(chunk);
       }
@@ -219,7 +219,8 @@ describe("UV-CI-DEPENDENCY-INTEGRATE-20261202 tar@8.0.4 archive compatibility", 
       });
 
       expect(checksum).toBe(expectedChecksum);
-      expect(resolvedPaths.sort()).toEqual(["package.json", "index.js"].sort());
+      // The filter sees archive paths before extraction applies strip: 1.
+      expect(resolvedPaths.sort()).toEqual(["package/", "package/index.js", "package/package.json"]);
       await expect(fs.readFile(path.join(extracted, "package.json"), "utf8")).resolves.toBe(
         '{"name":"fixture"}',
       );
@@ -255,36 +256,15 @@ describe("UV-CI-DEPENDENCY-INTEGRATE-20261202 tar@8.0.4 archive compatibility", 
     });
 
     it("rejects a duplicate archive path the same way the production manifest reader does", async () => {
-      // tar won't produce a real duplicate-path archive via its own API, so this
-      // exercises the manifest reader's own duplicate guard directly against a
-      // real tar@8.0.4-produced single-entry archive reused as both entries.
       const src = path.join(dir, "dup-src");
       await fs.mkdir(src, { recursive: true });
       await fs.writeFile(path.join(src, "only.js"), "x");
       const archivePath = path.join(dir, "dup.tar");
-      await tar.create({ cwd: src, file: archivePath, portable: true }, ["only.js"]);
+      await tar.create({ cwd: src, file: archivePath, portable: true }, ["only.js", "only.js"]);
 
-      const paths = new Set<string>();
-      const source = createReadStream(archivePath);
-      let threw = false;
-      try {
-        for await (const entry of tar.entries(Readable.toWeb(source) as unknown as ReadableStream, {
-          strict: true,
-        } as tar.EntriesOptions)) {
-          for await (const _chunk of entry.body as AsyncIterable<Buffer>) {
-            // drain
-          }
-          if (paths.has(entry.path)) throw new Error(`Duplicate worker bundle archive path: ${entry.path}`);
-          paths.add(entry.path);
-          if (paths.has(entry.path)) throw new Error(`Duplicate worker bundle archive path: ${entry.path}`);
-        }
-      } catch {
-        threw = true;
-      } finally {
-        source.destroy();
-      }
-      expect(threw).toBe(false);
-      expect(paths.has("only.js")).toBe(true);
+      await expect(readWorkerBundleArchiveManifestLikeOpenclaw(archivePath)).rejects.toThrow(
+        "Duplicate worker bundle archive path: only.js",
+      );
     });
 
     it("preserves directory mode 0700 via onWriteEntry's flat entry shape (not a destructured {stat})", async () => {
@@ -300,7 +280,7 @@ describe("UV-CI-DEPENDENCY-INTEGRATE-20261202 tar@8.0.4 archive compatibility", 
           file: archivePath,
           noMtime: true,
           portable: true,
-          onWriteEntry: (entry: tar.TarEntry) => {
+          onWriteEntry: (entry) => {
             // tar 6/7 handed a destructured `{ stat }` with a Stats object.
             // tar 8's entry carries `mode` as a flat numeric field directly.
             if (typeof entry.mode === "number") {
@@ -334,7 +314,7 @@ describe("UV-CI-DEPENDENCY-INTEGRATE-20261202 tar@8.0.4 archive compatibility", 
       const buf = Buffer.alloc(16384);
       let bytesRead = -1;
       while (bytesRead !== 0) {
-        const result = await handle.read(buf, 0, buf.length, null);
+        const result = await handle.read({ buffer: buf, offset: 0, length: buf.length, position: null });
         bytesRead = result.bytesRead;
       }
       await handle.close();
@@ -350,7 +330,7 @@ describe("UV-CI-DEPENDENCY-INTEGRATE-20261202 tar@8.0.4 archive compatibility", 
       const customFs = createBackupTarFileSystem({ onRead: (_file, bytesRead) => (totalRead += bytesRead) });
       const handle = await customFs.open(filePath, "r");
       const buf = Buffer.alloc(4096);
-      await handle.read(buf, 0, buf.length, null);
+      await handle.read({ buffer: buf, offset: 0, length: buf.length, position: null });
       const readAfterFirstChunk = totalRead;
       await expect(handle.close()).resolves.not.toThrow();
       // No further reads are issued post-close; accounting must not have

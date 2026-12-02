@@ -148,7 +148,7 @@ diff --git a/dist/backup-verify-BcCCwhcS.js b/dist/backup-verify-BcCCwhcS.js
  		filter: (entryPath) => entryPath === params.manifestEntryPath,
  		onReadEntry: (entry) => {
 -			manifestContentPromise = entry.size > MAX_MANIFEST_BYTES ? Promise.resolve(limitError) : entry.concat().catch((error) => toStringifiedError(error));
-+			manifestContentPromise = entry.size > MAX_MANIFEST_BYTES ? Promise.resolve(limitError) : entry.text().catch((error) => toStringifiedError(error));
++			manifestContentPromise = entry.size > MAX_MANIFEST_BYTES ? Promise.resolve(limitError) : entry.bytes().catch((error) => toStringifiedError(error));
 +			return manifestContentPromise;
  		}
  	});
@@ -156,7 +156,7 @@ diff --git a/dist/backup-verify-BcCCwhcS.js b/dist/backup-verify-BcCCwhcS.js
  	const content = await manifestContentPromise;
  	if (content instanceof Error) throw content;
 -	return content.toString("utf8");
-+	return content;
++	return Buffer.from(content).toString("utf8");
  }
  function formatResult(result) {
  	return [
