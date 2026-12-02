@@ -368,7 +368,11 @@ describe("UV-NATIVE-002: VoiceMediaOutputFence barge-in order and timing", () =>
     const access = fence.issueAccess("provider-1")!;
     fence.writeEncoded(access, "pb-5", new Uint8Array([1]), 10);
     let aborterRan = false;
-    fence.registerSynthesisAborter(access, "pb-5", { abort: () => (aborterRan = true) });
+    fence.registerSynthesisAborter(access, "pb-5", {
+      abort: () => {
+        aborterRan = true;
+      },
+    });
 
     const result = fence.localClear();
 
@@ -1580,6 +1584,136 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     // event able to settle it.
     expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
       sentAudioMs: 0,
+      queuedAudioMs: 0,
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r6, transport-capacity budget across turns): three consecutive un-paused PBX-ready response turns each transmit their own full 4s of audio to the real wire, instead of a later turn being starved because a whole-call buffer counter never released capacity for audio the earlier turns already confirmed sent", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    const route = bridge.get("call-sess-1")!;
+    const framesOnWire = () =>
+      mediaSocket.sent.filter((entry) => entry instanceof Uint8Array).length;
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      const responseId = `turn-${turn}`;
+      transport.serverEvent({
+        event_id: `evt_resp_created_${turn}`,
+        type: "response.created",
+        response: { id: responseId, status: "in_progress" },
+      });
+      for (let packet = 0; packet < 200; packet += 1) {
+        transport.serverEvent({
+          event_id: `evt_audio_${turn}_${packet}`,
+          type: "response.output_audio.delta",
+          response_id: responseId,
+          item_id: "item_1",
+          output_index: 0,
+          content_index: 0,
+          delta: Buffer.from(new Uint8Array(160).fill(turn)).toString(
+            "base64",
+          ),
+        });
+      }
+      transport.serverEvent({
+        event_id: `evt_resp_done_${turn}`,
+        type: "response.done",
+        response: { id: responseId, status: "completed", output: [] },
+      });
+
+      // Each turn's own 200 frames (4s @ 20ms each) reach the real wire in
+      // full and settle fully sent with nothing stranded as queued -- the
+      // prior regression: a whole-call `bufferedAudioMs` counter only ever
+      // grew, so by the third turn only 2s of its own 4s fit under the
+      // same 10s cap the first two turns had already (and irrelevantly)
+      // consumed.
+      expect(framesOnWire()).toBe(turn * 200);
+      expect(route.fence.getPlaybackTiming(responseId)).toMatchObject({
+        sentAudioMs: 4_000,
+        queuedAudioMs: 0,
+      });
+    }
+  });
+
+  it("regression (UV-NATIVE-002 review r6, generated includes capacity-rejected frames): under sustained MEDIA_XOFF with a tight local transport-capacity budget, the provider's own generated-audio total still counts a frame the budget guard rejects outright, distinct from the smaller amount actually admitted, queued and later sent", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+      maxBufferedAudioMs: 40,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    const route = bridge.get("call-sess-1")!;
+    for (let packet = 0; packet < 3; packet += 1) {
+      transport.serverEvent({
+        event_id: `evt_audio_${packet}`,
+        type: "response.output_audio.delta",
+        response_id: "resp_1",
+        item_id: "item_1",
+        output_index: 0,
+        content_index: 0,
+        delta: Buffer.from(new Uint8Array(160).fill(packet)).toString(
+          "base64",
+        ),
+      });
+    }
+
+    // 60ms generated across all three 20ms deltas, but the 40ms
+    // `maxBufferedAudioMs` budget only had room to admit the first two --
+    // the third is rejected outright before it is ever queued or reaches
+    // the sink. The prior regression: a capacity-rejected frame was never
+    // counted as generated at all.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      generatedAudioMs: 60,
+      sentAudioMs: 0,
+      queuedAudioMs: 40,
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XON" });
+
+    // The two admitted frames drain to the real wire; the rejected third
+    // never does -- `generatedAudioMs` stays the full 60ms even after the
+    // other two settle, since it never moves between buckets the way
+    // sent/queued do.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      generatedAudioMs: 60,
+      sentAudioMs: 40,
       queuedAudioMs: 0,
     });
   });

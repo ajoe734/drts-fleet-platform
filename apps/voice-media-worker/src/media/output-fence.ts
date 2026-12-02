@@ -60,15 +60,17 @@ export interface VoicePlaybackTiming {
   playbackId: string;
   generation: number;
   outcome: "playing" | "completed" | "cleared" | "unknown";
-  /** Every chunk the provider generated for this playback and the fence
-   * admitted, regardless of what later happened to it -- unlike
-   * `sentAudioMs`/`queuedAudioMs`, which move a chunk's duration between
-   * each other (or settle it out entirely on discard), this only ever
-   * grows. "Generated" is a distinct evidence state from "sent"/"played"/
-   * "recorded" (UV-NATIVE-002 architecture doc §: 分開 generated/sent/
-   * played/recorded) -- a chunk discarded before transmission still
-   * counts here even though it leaves both `sentAudioMs` and
-   * `queuedAudioMs` at zero. */
+  /** Every valid chunk the provider generated for this playback, regardless
+   * of what later happened to it -- unlike `sentAudioMs`/`queuedAudioMs`,
+   * which move a chunk's duration between each other (or settle it out
+   * entirely on discard), this only ever grows. "Generated" is a distinct
+   * evidence state from "sent"/"played"/"recorded" (UV-NATIVE-002
+   * architecture doc §: 分開 generated/sent/played/recorded) -- a chunk
+   * discarded before transmission still counts here even though it leaves
+   * both `sentAudioMs` and `queuedAudioMs` at zero, and so does a chunk the
+   * local transport-capacity guard (`maxBufferedAudioMs`) rejects outright
+   * (UV-NATIVE-002 review r6: capacity is a local transport bound, not a
+   * statement about what the provider did or did not generate). */
   generatedAudioMs: number;
   /** Confirmed handed to the wire -- never incremented for a chunk the
    * sink reported `"queued"` until that chunk's own `onTransmitted` fires
@@ -261,9 +263,6 @@ export class VoiceMediaOutputFence {
     durationMs: number,
   ): boolean {
     if (!this.isCurrentAccess(access)) return false;
-    if (this.bufferedAudioMs + durationMs > this.options.maxBufferedAudioMs) {
-      return false;
-    }
     let playback = this.playbacks.get(playbackId);
     if (!playback) {
       playback = {
@@ -285,6 +284,15 @@ export class VoiceMediaOutputFence {
       playback.outcome !== "playing"
     )
       return false;
+    // The provider generated this valid chunk regardless of what the local
+    // transport-capacity guard below decides -- counted here, before that
+    // guard, so a capacity-rejected frame still shows up as generated
+    // (UV-NATIVE-002 review r6: "generated" must include every valid frame
+    // the provider produced, not just the ones local capacity could admit).
+    playback.generatedAudioMs += durationMs;
+    if (this.bufferedAudioMs + durationMs > this.options.maxBufferedAudioMs) {
+      return false;
+    }
     const trackedPlayback = playback;
     let settled = false;
     // Fires at most once, later, only if the sink reports this exact chunk
@@ -303,6 +311,12 @@ export class VoiceMediaOutputFence {
         trackedPlayback.queuedAudioMs - durationMs,
       );
       trackedPlayback.sentAudioMs += durationMs;
+      // This chunk is no longer outstanding -- release its own share of the
+      // whole-call transport-capacity budget so later turns can be admitted
+      // (UV-NATIVE-002 review r6: the budget must bound currently-in-flight
+      // audio, not every chunk ever admitted for the life of the call, or a
+      // later turn starves on capacity a much earlier turn already drained).
+      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
     };
     // The discard counterpart: fires at most once, later, if the sink
     // instead drops this exact queued chunk without ever transmitting it
@@ -316,22 +330,21 @@ export class VoiceMediaOutputFence {
         0,
         trackedPlayback.queuedAudioMs - durationMs,
       );
+      // Same capacity release as `markTransmitted` -- a discarded chunk is
+      // also no longer outstanding (UV-NATIVE-002 review r6).
+      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
     };
-    // The provider generated this chunk regardless of what the sink below
-    // does with it -- tracked once, monotonically, and never moved between
-    // buckets the way sent/queued are (UV-NATIVE-002: "generated" is a
-    // distinct evidence state from "sent"/"played"/"recorded").
-    playback.generatedAudioMs += durationMs;
-    // Tentatively queued BEFORE calling the sink below: a sink that cannot
-    // actually hold this chunk (no leg attached, or already closed/
+    // Tentatively queued/buffered BEFORE calling the sink below: a sink that
+    // cannot actually hold this chunk (no leg attached, or already closed/
     // detached) may call `markDiscarded` synchronously, from inside
     // `write`, before this function ever sees its return value. Crediting
-    // `queuedAudioMs` here first lets that synchronous settlement net out
-    // to zero instead of settling an increment that had not happened yet
+    // both here first lets that synchronous settlement net out to zero
+    // instead of settling an increment that had not happened yet
     // (UV-NATIVE-002 review r5: a missing-leg/transport-detach discard was
     // observed earlier than this admission, leaving `queuedAudioMs`
     // permanently stuck at this chunk's own duration).
     playback.queuedAudioMs += durationMs;
+    this.bufferedAudioMs += durationMs;
     let sinkResult: void | "queued";
     try {
       // This is immediately preceded by an access check.  The concrete sink
@@ -345,22 +358,25 @@ export class VoiceMediaOutputFence {
       );
     } catch {
       // A disconnected CTI cannot establish whether this chunk played. Keep
-      // that uncertainty explicit and do not account it as queued audio.
+      // that uncertainty explicit and do not account it as queued/buffered
+      // audio.
       playback.queuedAudioMs = Math.max(
         0,
         playback.queuedAudioMs - durationMs,
       );
+      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
       playback.outcome = "unknown";
       playback.timingPrecision = "unknown";
       return false;
     }
     if (sinkResult !== "queued" && !settled) {
-      // Handed off immediately -- this chunk was never actually queued, so
-      // undo the tentative credit above and book it straight to sent.
+      // Handed off immediately -- this chunk was never actually queued (or
+      // outstanding), so undo the tentative credits above and book it
+      // straight to sent.
       playback.queuedAudioMs = Math.max(0, playback.queuedAudioMs - durationMs);
       playback.sentAudioMs += durationMs;
+      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
     }
-    this.bufferedAudioMs += durationMs;
     return true;
   }
 
