@@ -1107,20 +1107,19 @@ def reconcile_candidate_lifecycle(
             "CI_RUN_URL": ci_run_url,
             "MERGE_SHA": merge_sha,
         }
-        # Polling is intentionally frequent. Do not turn an unchanged GitHub
-        # observation into a second state transaction or another worker wakeup.
+        # Compare the fields the board transaction can persist. An empty URL
+        # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
-            "candidate_branch": env["CANDIDATE_BRANCH"],
-            "pr_url": env["PR_URL"],
-            "ci_run_url": ci_run_url,
-            "merge_sha": merge_sha,
         }
-        if candidate_sha == head_sha and all(
-            str(task.get(field) or "") == value
-            for field, value in observed_fields.items()
-        ):
+        for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
+                                ("CI_RUN_URL", "ci_run_url")):
+            if env[env_name]:
+                observed_fields[field] = env[env_name]
+        if task.get("status") == "integrating" and merge_sha:
+            observed_fields["merge_sha"] = merge_sha
+        if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
             continue
         run_ai_status(
             config,
