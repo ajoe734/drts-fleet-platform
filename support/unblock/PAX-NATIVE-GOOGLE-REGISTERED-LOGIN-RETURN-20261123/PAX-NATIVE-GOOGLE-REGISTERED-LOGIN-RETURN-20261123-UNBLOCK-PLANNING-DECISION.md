@@ -107,7 +107,11 @@ No product/dev/preview/browser/E2E/PG/Compose service is started on this VM.
 No deployment, Google/Expo account mutation, native build, device test or real
 provider/account login is performed by this helper.
 
-## Required Supervisor machine-truth writes — pending
+## Supervisor disposition and readback
+
+Supervisor recorded the blocked parent disposition on 2026-12-01 UTC. The parent and helper were read back again on 2026-12-02 UTC. The parent still routes to Codex2, and its next step matches the helper’s recorded disposition. The existing native sign-in acceptance remains with the original release controller.
+
+### Original write attempt
 
 Both necessary writes were attempted with `AI_NAME=Codex`, the original dispatch
 fence and the specified release CLI. Each exited **1**:
