@@ -105,3 +105,18 @@ gone, instead of retrying the per-channel variable route.
   module writes for the final (post-hangup) cursor — see "Final (post-
   hangup) readback" above. That wiring is Claude2's worker/API task, not
   in this task's `write_scopes`.
+
+## Prepare the pilot source
+
+Run the preparation target on the disposable Asterisk 22.6.0 source tree
+before building the Asterisk binary and the custom modules. The target
+verifies the stock files, applies the bundled pilot patch and records
+the resulting fingerprints. Repeating it verifies the same prepared
+tree.
+
+```sh
+make -C infra/gcp/voice-pbx/asterisk-modules ASTERISK_SRC="$asterisk_source" prepare-paired-source
+```
+
+Configure and build Asterisk from that tree. Use the same source tree
+for the custom module build so both use the patched headers.

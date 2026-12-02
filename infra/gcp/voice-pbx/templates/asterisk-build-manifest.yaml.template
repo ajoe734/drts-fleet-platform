@@ -8,6 +8,8 @@ asterisk:
   pinnedVersion: {{ASTERISK_PINNED_VERSION}}
   pinnedPackage: {{ASTERISK_PINNED_PACKAGE}}
   requiredModules: {{ASTERISK_REQUIRED_MODULES_YAML_LIST}}
+  sourcePreparationTarget: "prepare-paired-source"
+  pairedRecordingPatch: "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot.patch"
 installFromUnpinnedLatest: false
 # Built from this repo's infra/gcp/voice-pbx/asterisk-modules/ (own
 # Makefile, pinned against the same asterisk.pinnedPackage source tree

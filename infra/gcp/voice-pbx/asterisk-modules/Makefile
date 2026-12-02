@@ -16,9 +16,13 @@ asterisk_cppflags = -D_GNU_SOURCE -I"$(ASTERISK_SRC)/include"
 module_cppflags = -DAST_MODULE='"$(basename $@)"' \
                   -DAST_MODULE_SELF_SYM=__internal_$(basename $@)_self
 
-.PHONY: all install clean verify-pinned-source
+.PHONY: all install clean verify-pinned-source prepare-paired-source
 
 all: func_drts_paired_recording.so format_drts_paired.so
+
+# Apply the pilot source patch before building Asterisk itself.
+prepare-paired-source:
+	sh ./prepare-asterisk-source.sh "$(ASTERISK_SRC)"
 
 # Fails closed rather than silently building against whatever source tree
 # happens to be at ASTERISK_SRC if it isn't actually the pinned release.
@@ -30,6 +34,7 @@ verify-pinned-source:
 	@test -r "$(ASTERISK_SRC)/include/asterisk/autoconfig.h" && \
 		test -r "$(ASTERISK_SRC)/include/asterisk/buildopts.h" || \
 		(echo "Configure the pinned Asterisk source and generate include/asterisk/buildopts.h first." >&2; exit 1)
+	@sh ./prepare-asterisk-source.sh "$(ASTERISK_SRC)" verify
 
 sha256.o: sha256.c sha256.h | verify-pinned-source
 	$(CC) $(CPPFLAGS) $(asterisk_cppflags) $(CFLAGS) -c -o $@ sha256.c
