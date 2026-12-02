@@ -35,7 +35,6 @@ import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.reposi
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
-import { PassengerKnowledgeRetrievalService } from "../voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 
 import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoiceSessionService } from "./voice-session.service";
@@ -74,11 +73,10 @@ import {
     AuditNotificationModule,
     CallcenterAssistModule,
     // UV-RAG-002: makes `PassengerKnowledgeRetrievalService` available for
-    // DI in this module. `VoiceBookingController` still builds
-    // `VoiceDomainToolPorts` by hand with its own `@Optional()` constructor
-    // parameters (see that controller's `requestHandoff`); wiring this
-    // service into that constructor call is a separate, smaller change
-    // tracked for the next scope once this import is available to it.
+    // `@Optional()` constructor injection into `VoiceBookingController`,
+    // which builds `VoiceDomainToolPorts` by hand for the
+    // `search_service_knowledge` tool (see that controller's
+    // `requestHandoff`).
     VoicePassengerKnowledgeModule,
   ],
   controllers: [VoiceBookingController, VoiceCallbackController],
@@ -177,7 +175,6 @@ import {
     VoiceRetentionService,
     VoiceUsageService,
     VoiceBookingMetricsService,
-    PassengerKnowledgeRetrievalService,
   ],
 })
 export class VoiceBookingModule {}

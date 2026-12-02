@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   voiceDialogueOutputSchema,
@@ -26,6 +28,7 @@ import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { PassengerKnowledgeRetrievalService } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import type { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
+import { VoicePassengerKnowledgeModule } from "../../../apps/api/src/modules/voice-passenger-knowledge/voice-passenger-knowledge.module";
 import {
   deriveTrustedPassengerKnowledgeScope,
   sanitizePassengerKnowledgeToolResult,
@@ -1123,5 +1126,114 @@ describe("UV-RAG-002 contract schema", () => {
         correlationId: "corr-2",
       }),
     ).not.toThrow();
+  });
+});
+
+describe("UV-RAG-002 VoiceBookingModule Nest DI export validation", () => {
+  // UV-RAG-002 regression: the first candidate wired `VoicePassengerKnowledgeModule`
+  // into `imports` for `VoiceBookingController`'s `@Optional()` constructor
+  // injection (see the "production wiring" describe above), but also listed
+  // `PassengerKnowledgeRetrievalService` in `VoiceBookingModule`'s own
+  // `exports`, as if that module declared the provider locally. Nest's
+  // module compiler rejects that: a module may only export a provider it
+  // owns via its own `providers`, not one it merely imports. This loads the
+  // real `@nestjs/core`/`@nestjs/common` from `apps/api`'s own
+  // `node_modules` (matching the app's installed Nest major/minor, not
+  // whatever the repo root resolves) and exercises the actual module
+  // compiler against both the broken shape the first candidate shipped and
+  // the fixed shape (`voice-booking.module.ts` import-only, no re-export),
+  // without booting the full `VoiceBookingModule` dependency graph.
+  function loadApiNest(): { Module: any; NestFactory: any } {
+    const apiRequire = createRequire(
+      new URL("../../../apps/api/package.json", import.meta.url),
+    );
+    return {
+      Module: apiRequire("@nestjs/common").Module,
+      NestFactory: apiRequire("@nestjs/core").NestFactory,
+    };
+  }
+
+  const priorDatabaseUrl = process.env.DATABASE_URL;
+
+  afterEach(() => {
+    if (priorDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = priorDatabaseUrl;
+    }
+  });
+
+  it("rejects the exact broken shape the first UV-RAG-002 candidate shipped: re-exporting an imported module's provider without owning it locally", async () => {
+    delete process.env.DATABASE_URL;
+    const { Module, NestFactory } = loadApiNest();
+
+    @Module({
+      imports: [VoicePassengerKnowledgeModule],
+      exports: [PassengerKnowledgeRetrievalService],
+    })
+    class BrokenKnowledgeReexportModule {}
+
+    await expect(
+      NestFactory.createApplicationContext(BrokenKnowledgeReexportModule, {
+        logger: false,
+        // `createApplicationContext` defaults to `abortOnError: true`, which
+        // calls `process.exit(1)` on an initialization error instead of
+        // rejecting the promise. Disable it so the exact
+        // `UnknownExportException` surfaces here instead of killing the
+        // test worker process.
+        abortOnError: false,
+      }),
+    ).rejects.toThrow(
+      /Nest cannot export a provider\/module that is not a part of the currently processed module/,
+    );
+  });
+
+  it("accepts the fixed shape: VoicePassengerKnowledgeModule stays import-only, resolving PassengerKnowledgeRetrievalService for an in-module consumer with no re-export", async () => {
+    delete process.env.DATABASE_URL;
+    const { Module, NestFactory } = loadApiNest();
+
+    @Module({
+      imports: [VoicePassengerKnowledgeModule],
+    })
+    class FixedKnowledgeImportOnlyModule {}
+
+    const app = await NestFactory.createApplicationContext(
+      FixedKnowledgeImportOnlyModule,
+      { logger: false, abortOnError: false },
+    );
+    try {
+      const retrieval = app.get(PassengerKnowledgeRetrievalService);
+      expect(retrieval).toBeInstanceOf(PassengerKnowledgeRetrievalService);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // `voice-booking.module.ts` itself cannot be imported from this test: its
+  // import graph reaches `AuditNotificationModule` ->
+  // `notification-delivery` -> `nodemailer`, which this sandbox's
+  // `node_modules` does not have installed (an environment gap, not a
+  // write-scope file for this task), so loading it here would fail at
+  // import time regardless of the fix. This reads its source text instead,
+  // as a cheap regression guard that the specific broken shape reproduced
+  // above does not come back, while the two tests above do the real Nest
+  // compiler proof against the same real `VoicePassengerKnowledgeModule`/
+  // `PassengerKnowledgeRetrievalService` classes `voice-booking.module.ts`
+  // actually imports.
+  it("voice-booking.module.ts source no longer lists PassengerKnowledgeRetrievalService in its exports array, and still imports VoicePassengerKnowledgeModule", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const modulePath = new URL(
+      "../../../apps/api/src/modules/voice-booking/voice-booking.module.ts",
+      import.meta.url,
+    );
+    const source = await readFile(modulePath, "utf8");
+    const exportsBlock = source.slice(
+      source.indexOf("exports: ["),
+      source.indexOf("})", source.indexOf("exports: [")),
+    );
+    expect(exportsBlock).not.toMatch(/PassengerKnowledgeRetrievalService/);
+    expect(source).toMatch(
+      /imports:\s*\[[\s\S]*VoicePassengerKnowledgeModule[\s\S]*?\]/,
+    );
   });
 });
