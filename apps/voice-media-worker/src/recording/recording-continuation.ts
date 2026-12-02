@@ -25,7 +25,10 @@ import {
   ConfirmedRecordingManifests,
   type RecordingConfirmationLedger,
 } from "./confirmed-manifest";
-import type { ConfirmationBinding } from "./confirmation-coverage";
+import type {
+  ConfirmationBinding,
+  RecordedConfirmationReceipt,
+} from "./confirmation-coverage";
 
 export interface RecordingContinuationJournal {
   append(
@@ -236,19 +239,25 @@ export class RecordingContinuation {
     // read) -- skipped whenever the journal already covers `throughMs`, so
     // a replayed/retried seal after the call ended never re-attempts a live
     // read that would now correctly fail closed. Also skipped outright when
-    // the ledger has no receipt at all for this exact binding -- `manifests.
-    // seal` below rejects that case either way, so there is no reason to pay
-    // for a live ARI read and a durable PCM write on a request this ledger
-    // was never going to honor. A ledger that throws (transient outage) is
-    // not this decision's to make; that failure surfaces from the real seal
-    // call below instead, same as before this check existed.
-    let hasReceipt = true;
+    // the ledger has no receipt at all for this exact binding, the ledger
+    // lookup itself fails, or the resolved receipt does not fully match this
+    // request's own binding (scope/snapshot/playback/epoch) -- `manifests.
+    // seal` below rejects all of those cases either way (via its own fresh
+    // ledger lookup), so there is no reason to pay for a live ARI read and a
+    // durable PCM write on a request this ledger was never going to honor.
+    let receipt: RecordedConfirmationReceipt | null = null;
     try {
-      hasReceipt = (await ledger.resolve(credential, binding)) !== null;
+      receipt = await ledger.resolve(credential, binding);
     } catch {
-      hasReceipt = true;
+      receipt = null;
     }
-    if (hasReceipt && !covers(segments) && this.source.sealLiveSegments) {
+    const receiptMatchesBinding =
+      receipt !== null &&
+      isDeepStrictEqual(receipt.scope, binding.scope) &&
+      receipt.snapshotHash === binding.snapshotHash &&
+      receipt.readbackPlaybackId === binding.readbackPlaybackId &&
+      receipt.mediaEpoch === binding.mediaEpoch;
+    if (receiptMatchesBinding && !covers(segments) && this.source.sealLiveSegments) {
       await this.source.sealLiveSegments(voiceSessionId, scope, throughMs, signal);
       history = await this.journal.read(voiceSessionId, scope);
       segments = segmentsThrough(history);
