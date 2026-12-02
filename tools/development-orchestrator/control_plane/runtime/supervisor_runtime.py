@@ -1422,7 +1422,8 @@ def ensure_execution_workspace(
         return destination.resolve(), branch, base_branch, "existing_path"
 
     branch_checked_out = _worktree_for_branch(repo_root, branch) is not None
-    if _branch_exists(repo_root, branch):
+    local_branch_exists = _branch_exists(repo_root, branch)
+    if local_branch_exists:
         command = ["worktree", "add"]
         if branch_checked_out:
             command.append("--force")
@@ -1447,6 +1448,25 @@ def ensure_execution_workspace(
             },
         )
         return repo_root, branch, base_branch, "fallback_canonical"
+    # An inactive branch can be behind a verified continuation already
+    # observed from origin. This new, unshared worktree is safe to advance
+    # before we deliver it. Leave existing worktrees and diverged refs alone.
+    if local_branch_exists and not branch_checked_out:
+        remote = _git_capture(
+            repo_root, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}^{{commit}}"],
+        )
+        if remote.returncode == 0:
+            tip = remote.stdout.strip()
+            ancestor = _git_capture(destination, ["merge-base", "--is-ancestor", "HEAD", tip])
+            if ancestor.returncode == 0:
+                merge = _git_capture(destination, ["merge", "--ff-only", "--quiet", tip])
+                if merge.returncode != 0:
+                    write_activity_log(config, {
+                        "type": "worker_workspace_fast_forward_failed",
+                        "task_id": request.task_id,
+                        "target_agent": display_name_for(config, request.agent_id),
+                        "message": f"Could not fast-forward the new worker worktree to {tip}.",
+                    })
     _provision_worktree_node_modules(repo_root, destination)
     return destination.resolve(), branch, base_branch, "created_worktree"
 
