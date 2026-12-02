@@ -76,6 +76,19 @@ type CallPhase =
   | "media_attached"
   | "ended";
 
+type AriRecordingTerminalEvent =
+  | AriRecordingFinishedEvent
+  | AriRecordingFailedEvent;
+
+interface DirectionalRecordingOwner {
+  sessionId: string;
+  direction: "in" | "out";
+  snoopChannelId: string;
+  recordingStartedAt: string;
+  acknowledged: boolean;
+  pendingTerminal?: AriRecordingTerminalEvent;
+}
+
 interface CallState {
   channelId: string;
   dnis: string;
@@ -159,24 +172,11 @@ export class StasisCallController extends EventEmitter {
    * such legitimately-early event as "unpaired"; the sessionId correlator
    * has no such ordering dependency. */
   private readonly sessionIdToCall = new Map<string, string>();
-  /** UV-REC-002: maps an ARI stored-recording `name` (this controller's own
-   * choosing, never caller-supplied) back to the exact call/direction it
-   * belongs to, so a `RecordingFinished`/`RecordingFailed` event can be
-   * authenticated before its stored file is ever fetched or trusted. Holds
-   * every fact `handleRecordingFinished`/`handleRecordingFailed` need
-   * directly (never re-reads `this.calls`, which `teardownCall` already
-   * clears by the time a call's own final recording completion typically
-   * arrives) -- removed once a terminal event (finished or failed) is
-   * delivered for that name, so a replayed duplicate is safely ignored
-   * rather than re-processed. */
+  /** Reserve the exact recording before the ARI request. Terminal events
+   * can arrive before the response or after the caller has left Stasis. */
   private readonly recordingNameToCall = new Map<
     string,
-    {
-      sessionId: string;
-      direction: "in" | "out";
-      snoopChannelId: string;
-      recordingStartedAt: string;
-    }
+    DirectionalRecordingOwner
   >();
 
   constructor(
@@ -207,10 +207,8 @@ export class StasisCallController extends EventEmitter {
         this.handleDtmf(event);
         return;
       case "RecordingFinished":
-        await this.handleRecordingFinished(event);
-        return;
       case "RecordingFailed":
-        this.handleRecordingFailed(event);
+        await this.handleRecordingTerminal(event);
         return;
       default:
         return;
@@ -668,21 +666,38 @@ export class StasisCallController extends EventEmitter {
           await this.safeHangup(snoopChannel.id);
           continue;
         }
-        await this.ariClient.recordChannel(snoopChannel.id, {
-          name: recordingName,
-          format: "wav",
-        });
+        const owner: DirectionalRecordingOwner = {
+          sessionId,
+          direction,
+          snoopChannelId: snoopChannel.id,
+          recordingStartedAt: startedAt,
+          acknowledged: false,
+        };
+        this.recordingNameToCall.set(recordingName, owner);
+        try {
+          const recorded = await this.ariClient.recordChannel(snoopChannel.id, {
+            name: recordingName,
+            format: "wav",
+          });
+          if (recorded.name !== recordingName) {
+            throw new Error("recording_name_mismatch");
+          }
+        } catch (error) {
+          if (this.recordingNameToCall.get(recordingName) === owner) {
+            this.recordingNameToCall.delete(recordingName);
+          }
+          await this.safeHangup(snoopChannel.id);
+          throw error;
+        }
+        owner.acknowledged = true;
+        if (owner.pendingTerminal) {
+          void this.handleRecordingTerminal(owner.pendingTerminal);
+        }
         if (this.calls.get(call.channelId) !== call) {
           await this.safeStopRecording(recordingName);
           await this.safeHangup(snoopChannel.id);
           continue;
         }
-        this.recordingNameToCall.set(recordingName, {
-          sessionId,
-          direction,
-          snoopChannelId: snoopChannel.id,
-          recordingStartedAt: startedAt,
-        });
         call.directionalRecording[direction] = {
           name: recordingName,
           snoopChannelId: snoopChannel.id,
@@ -705,30 +720,31 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  /** UV-REC-002 authentication for a `RecordingFinished` completion: the
-   * recording `name` must be one this controller itself minted
-   * (`recordingNameToCall`) for a call that is still tracked, AND the
-   * event's own `target_uri` must name the EXACT snoop channel this
-   * controller created for that direction -- a name match alone is not
-   * sufficient (a stale or foreign recording could coincidentally reuse a
-   * name after this controller's own bookkeeping was cleared and reused
-   * for a new call sharing the same sessionId-derived name, however
-   * unlikely). Fetches and emits the real stored bytes only once both
-   * checks pass; otherwise emits `call.recording_segment_failed` and never
-   * fetches anything. */
-  private async handleRecordingFinished(
-    event: AriRecordingFinishedEvent,
+  private async handleRecordingTerminal(
+    event: AriRecordingTerminalEvent,
   ): Promise<void> {
     const owner = this.recordingNameToCall.get(event.recording.name);
     if (!owner) return;
-    this.recordingNameToCall.delete(event.recording.name);
-    const expectedTargetUri = `channel:${owner.snoopChannelId}`;
-    if (event.recording.target_uri !== expectedTargetUri) {
+    if (event.recording.target_uri !== `channel:${owner.snoopChannelId}`) {
       this.emit("call.recording_segment_failed", {
         sessionId: owner.sessionId,
         direction: owner.direction,
         name: event.recording.name,
         reason: "recording_target_uri_mismatch",
+      });
+      return;
+    }
+    if (!owner.acknowledged) {
+      owner.pendingTerminal ??= event;
+      return;
+    }
+    this.recordingNameToCall.delete(event.recording.name);
+    if (event.type === "RecordingFailed" || event.recording.state === "canceled") {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: event.recording.cause ?? "recording_failed",
       });
       return;
     }
@@ -769,20 +785,6 @@ export class StasisCallController extends EventEmitter {
       durationMs: Math.round((durationSec as number) * 1000),
       recordingStartedAt: owner.recordingStartedAt,
       name: event.recording.name,
-    });
-  }
-
-  /** Never a trusted completion -- no stored file is ever fetched for a
-   * failed recording. */
-  private handleRecordingFailed(event: AriRecordingFailedEvent): void {
-    const owner = this.recordingNameToCall.get(event.recording.name);
-    if (!owner) return;
-    this.recordingNameToCall.delete(event.recording.name);
-    this.emit("call.recording_segment_failed", {
-      sessionId: owner.sessionId,
-      direction: owner.direction,
-      name: event.recording.name,
-      reason: event.recording.cause ?? "recording_failed",
     });
   }
 
@@ -862,17 +864,14 @@ export class StasisCallController extends EventEmitter {
     if (call.externalMediaConnectionId) {
       this.connectionIdToCall.delete(call.externalMediaConnectionId);
     }
-    if (call.directionalRecording) {
-      for (const direction of ["in", "out"] as const) {
-        const armed = call.directionalRecording[direction];
-        if (!armed) continue;
-        // Stop first (best-effort) so the recording's own completion event
-        // is a genuine fact about a finished recording, not a side effect
-        // of hanging up its snoop channel out from under it.
-        await this.safeStopRecording(armed.name);
-        await this.safeHangup(armed.snoopChannelId);
-      }
-    }
+    // Stop each recording before hanging up its tap. Recording I/O
+    // must not hold up the other tap or the primary call's media cleanup.
+    const recordingCleanup = (["in", "out"] as const).map(async (direction) => {
+      const armed = call.directionalRecording?.[direction];
+      if (!armed) return;
+      await this.safeStopRecording(armed.name);
+      await this.safeHangup(armed.snoopChannelId);
+    });
 
     if (call.bridgeId) {
       await this.safeRemoveFromBridge(call.bridgeId, call.channelId);
@@ -896,6 +895,7 @@ export class StasisCallController extends EventEmitter {
       await this.safeHangup(pendingChannelId);
     }
     await this.safeHangup(call.channelId);
+    await Promise.all(recordingCleanup);
   }
 
   private async safeHangup(channelId: string): Promise<void> {

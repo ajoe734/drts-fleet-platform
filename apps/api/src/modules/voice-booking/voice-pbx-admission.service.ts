@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { Injectable, Logger } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
@@ -1175,9 +1176,8 @@ export class VoicePbxAdmissionService {
    * identity. `MediaWorkerServer.recordingContinuation.readAttachedAdmission`
    * on the worker side re-derives the identical fact from the identical
    * durable event, so the two sides agree without either trusting the other
-   * caller's say-so. Fails closed (never mints a token) when no admission
-   * event exists yet for this exact scope -- a recording that was never
-   * durably admitted with this scope can never be finalized.
+   * caller's say-so. Requires the session's latest admission to have a
+   * matching consumed attachment and a trusted closure for this exact scope.
    */
   async issueFinalizeAuthority(
     voiceSessionId: string,
@@ -1185,16 +1185,28 @@ export class VoicePbxAdmissionService {
   ): Promise<{ sessionId: string; callAuthorityToken: string }> {
     const events = await this.repository.readRecordingContinuation(
       voiceSessionId,
-      scope,
     );
     const admission = events
       .filter((event) => event.kind === "admission")
       .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
-    if (!admission || admission.kind !== "admission") {
+    if (
+      !admission ||
+      !isDeepStrictEqual(admission.scope, scope) ||
+      !events.some(
+        (event) =>
+          event.kind === "attachment" &&
+          isDeepStrictEqual(event.scope, scope) &&
+          isDeepStrictEqual(event.payload, admission.payload),
+      ) ||
+      !events.some(
+        (event) =>
+          event.kind === "closure" && isDeepStrictEqual(event.scope, scope),
+      )
+    ) {
       throw new ApiRequestError(
         403,
         "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
-        "No durable recording admission is available for this session/scope; finalize authority cannot be issued.",
+        "The current recording attachment and call closure are required for finalize authority.",
       );
     }
     const ttlSeconds = Number(

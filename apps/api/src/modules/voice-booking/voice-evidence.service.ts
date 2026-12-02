@@ -134,18 +134,36 @@ export function createVoiceEvidenceAccess(
         intent.action,
       );
       if (!confirmation) return null;
+      const expiresAt = Date.parse(confirmation.expiresAt);
+      if (
+        confirmation.leaseEpoch !== session.leaseEpoch ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= Date.now()
+      ) {
+        return null;
+      }
       const events = await repository.readRecordingContinuation(
         session.voiceSessionId,
       );
-      const match = events.find(
-        (event) =>
-          event.scope.callId === callId &&
-          event.scope.recordingId === recordingId,
-      );
-      if (!match) return null;
+      const admission = events
+        .filter((event) => event.kind === "admission")
+        .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
+      if (
+        !admission ||
+        admission.scope.callId !== callId ||
+        admission.scope.recordingId !== recordingId ||
+        !events.some(
+          (event) =>
+            event.kind === "attachment" &&
+            isDeepStrictEqual(event.scope, admission.scope) &&
+            isDeepStrictEqual(event.payload, admission.payload),
+        )
+      ) {
+        return null;
+      }
       return {
         binding: {
-          scope: { ...match.scope },
+          scope: { ...admission.scope },
           snapshotHash: confirmation.snapshotHash,
           readbackPlaybackId: confirmation.readbackPlaybackId,
           mediaEpoch: confirmation.mediaEpoch,

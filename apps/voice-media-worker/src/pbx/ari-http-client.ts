@@ -16,6 +16,8 @@ export class AriHttpError extends Error {
   }
 }
 
+const DEFAULT_ARI_REQUEST_TIMEOUT_MS = 8000;
+
 export interface AriHttpClientConfig {
   /** e.g. `http://<pbx-host>:8088` -- the Asterisk HTTP server's base URL
    * (ARI is mounted at `/ari` on it). */
@@ -23,6 +25,8 @@ export interface AriHttpClientConfig {
   ariUsername: string;
   ariPassword: string;
   fetchImpl?: typeof fetch;
+  /** Applies to the response headers and body of each ARI request. */
+  requestTimeoutMs?: number;
 }
 
 /**
@@ -51,10 +55,14 @@ export class AriHttpClient implements AriClient {
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, value);
     }
+    const signal = AbortSignal.timeout(
+      this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS,
+    );
     const fetchImpl = this.config.fetchImpl ?? fetch;
     const response = await fetchImpl(url, {
       method,
       headers: { authorization: this.authHeader() },
+      signal,
     });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
@@ -64,7 +72,9 @@ export class AriHttpClient implements AriClient {
       );
     }
     if (response.status === 204) return undefined;
-    return response.json().catch(() => undefined);
+    const payload = await response.json().catch(() => undefined);
+    signal.throwIfAborted();
+    return payload;
   }
 
   async answerChannel(channelId: string): Promise<void> {
@@ -190,6 +200,9 @@ export class AriHttpClient implements AriClient {
     try {
       response = await fetchImpl(url, {
         headers: { authorization: this.authHeader() },
+        signal: AbortSignal.timeout(
+          this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS,
+        ),
       });
     } catch (err) {
       throw new AriHttpError(
