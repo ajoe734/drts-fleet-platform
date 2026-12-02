@@ -1063,7 +1063,7 @@ class FakeAriClient implements AriClient {
     this.calls.push(`answer:${channelId}`);
     if (this.answerChannelGate?.channelId === channelId) {
       const gate = this.answerChannelGate;
-      this.answerChannelGate = undefined;
+      delete this.answerChannelGate;
       await gate.promise;
     }
   }
@@ -1083,7 +1083,7 @@ class FakeAriClient implements AriClient {
     this.bridgeMembership.set(bridgeId, new Set());
     if (this.createBridgeGate?.bridgeId === bridgeId) {
       const gate = this.createBridgeGate;
-      this.createBridgeGate = undefined;
+      delete this.createBridgeGate;
       await gate.promise;
     }
     return { id: bridgeId };
@@ -1103,7 +1103,7 @@ class FakeAriClient implements AriClient {
     this.calls.push(`addToBridge:${bridgeId}:${channelId}`);
     if (this.addToBridgeGate?.channelId === channelId) {
       const gate = this.addToBridgeGate;
-      this.addToBridgeGate = undefined;
+      delete this.addToBridgeGate;
       await gate.promise;
     }
     this.bridgeMembership.get(bridgeId)?.add(channelId);
@@ -1798,6 +1798,7 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     expect(ari.calls.slice(checkpoint)).toEqual([]);
     await controller.handleEvent({
       type: "ChannelDtmfReceived",
+      application: "drts-voice-stasis",
       channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
       digit: "1",
       duration_ms: 75,
