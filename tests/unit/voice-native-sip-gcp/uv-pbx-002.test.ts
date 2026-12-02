@@ -1569,8 +1569,66 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     expect(rejected).toHaveBeenCalledWith(
       expect.objectContaining({ channelId: "chan-1", reason: "media_setup_failed" }),
     );
-    expect(ari.hungUp).toEqual(["chan-1"]);
+    // The orphaned ExternalMedia channel ("em-1") must be hung up too --
+    // it is never left dangling just because it was never registered as
+    // this call's confirmed media leg.
+    expect(ari.hungUp).toEqual(["em-1", "chan-1"]);
     expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+  });
+
+  it("destroys the bridge and never allocates a late ExternalMedia channel when StasisEnd races in while the carrier leg's own addChannelToBridge is still pending (Codex review e3f5e5e17a12, finding 1)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.addToBridgeGate = { channelId: "chan-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+
+    // Wait until this call's own addChannelToBridge for "chan-1" is
+    // actually in flight (blocked on the gate) before delivering StasisEnd
+    // -- the bug only reproduces when the race lands inside that specific
+    // window, before `call.bridgeId` would otherwise have been recorded.
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("addToBridge:bridge-session-1:chan-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: the bridge created for this call must be destroyed -- not
+    // leaked just because StasisEnd arrived before `addChannelToBridge`
+    // itself had resolved.
+    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+    // FIX: must never resurrect the sessionId correlator or allocate
+    // ExternalMedia for a call that already ended.
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(false);
+    expect(admitted).not.toHaveBeenCalled();
+    const internalSessionIdToCall = (
+      controller as unknown as { sessionIdToCall: Map<string, string> }
+    ).sessionIdToCall;
+    expect(internalSessionIdToCall.has("session-1")).toBe(false);
   });
 
   it("validates negotiatedFormat against the carrier codec allowlist at construction time", () => {

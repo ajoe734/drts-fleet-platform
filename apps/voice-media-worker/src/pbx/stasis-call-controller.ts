@@ -284,8 +284,22 @@ export class StasisCallController extends EventEmitter {
       await this.ariClient.answerChannel(channelId);
       const bridgeId = `bridge-${admission.sessionId}`;
       await this.ariClient.createBridge(bridgeId);
-      await this.ariClient.addChannelToBridge(bridgeId, channelId);
+      // Recorded on `call` immediately, before `addChannelToBridge` below
+      // -- if a concurrent StasisEnd/hangup races in during that call, its
+      // own `teardownCall` must already be able to see this bridge (and
+      // destroy it) instead of leaking it because this attempt had not
+      // yet gotten around to recording it.
       call.bridgeId = bridgeId;
+      await this.ariClient.addChannelToBridge(bridgeId, channelId);
+
+      if (this.calls.get(channelId) !== call) {
+        // Superseded while this channel was joining the bridge -- a
+        // concurrent teardown already saw `call.bridgeId` above and
+        // destroyed this bridge itself. Never resurrect the sessionId
+        // correlator or allocate ExternalMedia for a call that already
+        // ended.
+        return;
+      }
 
       // Registered BEFORE calling `createExternalMediaChannel` (see
       // `sessionIdToCall`'s own doc) so a legitimately-early ExternalMedia
@@ -317,6 +331,12 @@ export class StasisCallController extends EventEmitter {
       const connectionId =
         externalMediaChannel.channelvars?.[MEDIA_WEBSOCKET_CONNECTION_ID_VAR];
       if (!connectionId) {
+        // This freshly created ExternalMedia channel is not registered
+        // anywhere `teardownCall` below would find it -- its id is only
+        // recorded on `call` once a connection id is confirmed -- so it
+        // must be hung up directly here before falling into the generic
+        // rejection/teardown path.
+        await this.safeHangup(externalMediaChannel.id);
         throw new Error(
           "ExternalMedia channel response did not include a MEDIA_WEBSOCKET_CONNECTION_ID channel variable",
         );
