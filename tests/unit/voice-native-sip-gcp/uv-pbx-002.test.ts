@@ -1,0 +1,2648 @@
+import { createHash } from "node:crypto";
+
+import { describe, it, expect, beforeAll, vi } from "vitest";
+
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { VoiceCapabilityService } from "../../../apps/api/src/common/auth/voice-capability.service";
+import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
+import type {
+  VoiceBookingRepository,
+  VoiceLineBindingRecord,
+  VoiceResourceScopeRecord,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoicePbxAdmissionService } from "../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+
+import type {
+  AriChannel,
+  AriChannelDtmfReceivedEvent,
+  AriChannelHangupRequestEvent,
+  AriStasisEndEvent,
+  AriStasisStartEvent,
+} from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import type {
+  AriClient,
+  CreateExternalMediaChannelParams,
+} from "../../../apps/voice-media-worker/src/pbx/ari-client";
+import {
+  ALLOWED_CARRIER_CODECS,
+  ALLOWED_CARRIER_PTIME_MS,
+  MEDIA_WEBSOCKET_CONNECTION_ID_VAR,
+  buildStartMediaBufferingCommand,
+  buildStopMediaBufferingCommand,
+  isMediaXoff,
+  isMediaXon,
+  parseMediaStartFrame,
+  validateMediaStartAgainstCarrierContract,
+} from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
+import {
+  StasisCallController,
+  type PbxAdmissionPort,
+  type PbxCallAdmission,
+} from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import {
+  PbxCallAuthorityVerifier,
+} from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { VoiceCallAuthorityError } from "../../../apps/voice-media-worker/src/server/call-authority";
+import type {
+  AriEvent,
+} from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import {
+  AriEventStreamClient,
+} from "../../../apps/voice-media-worker/src/pbx/ari-event-stream";
+import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
+import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketFactory,
+  PbxWebSocketLike,
+} from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+
+/**
+ * UV-PBX-002: ARI / ExternalMedia authentication, call binding and
+ * bidirectional media. All ARI/WS frames here are synthetic fixtures --
+ * no PBX, API, or DB process is started. The chan_websocket wire format
+ * (`MEDIA_START`/`MEDIA_XON`/`MEDIA_XOFF`) is the pinned Asterisk 22.6.0
+ * plain-text protocol read directly from
+ * https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_websocket.c
+ * for this task; the ExternalMedia creation contract
+ * (`connection_type: "server"` deriving `MEDIA_WEBSOCKET_CONNECTION_ID`) is
+ * read from
+ * https://github.com/asterisk/asterisk/blob/22.6.0/res/ari/resource_channels.c.
+ */
+
+const CARRIER_CODEC_PTIME_MATRIX: ReadonlyArray<{
+  codec: "ulaw" | "alaw";
+  ptimeMs: 10 | 20 | 30;
+  dtmfMode: "rfc4733" | "info";
+}> = [
+  { codec: "ulaw", ptimeMs: 10, dtmfMode: "rfc4733" },
+  { codec: "ulaw", ptimeMs: 10, dtmfMode: "info" },
+  { codec: "ulaw", ptimeMs: 20, dtmfMode: "rfc4733" },
+  { codec: "ulaw", ptimeMs: 20, dtmfMode: "info" },
+  { codec: "ulaw", ptimeMs: 30, dtmfMode: "rfc4733" },
+  { codec: "ulaw", ptimeMs: 30, dtmfMode: "info" },
+  { codec: "alaw", ptimeMs: 10, dtmfMode: "rfc4733" },
+  { codec: "alaw", ptimeMs: 10, dtmfMode: "info" },
+  { codec: "alaw", ptimeMs: 20, dtmfMode: "rfc4733" },
+  { codec: "alaw", ptimeMs: 20, dtmfMode: "info" },
+  { codec: "alaw", ptimeMs: 30, dtmfMode: "rfc4733" },
+  { codec: "alaw", ptimeMs: 30, dtmfMode: "info" },
+];
+
+function buildMediaStartText(params: {
+  connectionId: string;
+  channel: string;
+  format: string;
+  optimalFrameSize: number;
+  ptimeMs: number;
+}): string {
+  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs}`;
+}
+
+describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
+  it.each(CARRIER_CODEC_PTIME_MATRIX)(
+    "accepts the pinned MEDIA_START greeting for codec=$codec ptime=$ptimeMs (dtmfMode=$dtmfMode is a PJSIP-layer concern and does not affect this parse)",
+    ({ codec, ptimeMs }) => {
+      const text = buildMediaStartText({
+        connectionId: "11111111-1111-1111-1111-111111111111",
+        channel: "WebSocket/11111111-1111-1111-1111-111111111111/1",
+        format: codec,
+        optimalFrameSize: codec === "ulaw" || codec === "alaw" ? ptimeMs * 8 : 160,
+        ptimeMs,
+      });
+
+      const parsed = parseMediaStartFrame(text);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.format).toBe(codec);
+      expect(parsed?.ptimeMs).toBe(ptimeMs);
+      expect(validateMediaStartAgainstCarrierContract(parsed!)).toEqual([]);
+    },
+  );
+
+  it("round-trips every allowed codec/ptime pair through parse -> validate with zero errors", () => {
+    for (const codec of ALLOWED_CARRIER_CODECS) {
+      for (const ptimeMs of ALLOWED_CARRIER_PTIME_MS) {
+        const parsed = parseMediaStartFrame(
+          buildMediaStartText({
+            connectionId: "c1",
+            channel: "WebSocket/c1/1",
+            format: codec,
+            optimalFrameSize: ptimeMs * 8,
+            ptimeMs,
+          }),
+        );
+        expect(validateMediaStartAgainstCarrierContract(parsed!)).toEqual([]);
+      }
+    }
+  });
+
+  it("rejects an incompatible codec (e.g. opus) -- fail closed, mirrors UV-PBX-001's carrier.codecs rejection", () => {
+    const parsed = parseMediaStartFrame(
+      buildMediaStartText({
+        connectionId: "c1",
+        channel: "WebSocket/c1/1",
+        format: "opus",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      }),
+    );
+    expect(parsed).not.toBeNull();
+    const errors = validateMediaStartAgainstCarrierContract(parsed!);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors[0]).toMatch(/not an allowed carrier codec/);
+  });
+
+  it("rejects a disallowed ptime (e.g. 15ms) -- mirrors UV-PBX-001's carrier.ptimeMs rejection", () => {
+    const parsed = parseMediaStartFrame(
+      buildMediaStartText({
+        connectionId: "c1",
+        channel: "WebSocket/c1/1",
+        format: "ulaw",
+        optimalFrameSize: 120,
+        ptimeMs: 15,
+      }),
+    );
+    expect(parsed).not.toBeNull();
+    const errors = validateMediaStartAgainstCarrierContract(parsed!);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors[0]).toMatch(/not an allowed carrier ptime/);
+  });
+
+  it("rejects a malformed greeting (missing ptime field) instead of guessing its meaning -- the third bad-config case; dtmfMode (rfc4733 vs info) is validated at the PJSIP/carrier config layer (UV-PBX-001), not in this plain-text frame", () => {
+    const malformed =
+      "MEDIA_START connection_id:c1 channel:WebSocket/c1/1 format:ulaw optimal_frame_size:160";
+    expect(parseMediaStartFrame(malformed)).toBeNull();
+  });
+
+  it("recognizes bare MEDIA_XOFF/MEDIA_XON flow-control frames and nothing else as such", () => {
+    expect(isMediaXoff("MEDIA_XOFF")).toBe(true);
+    expect(isMediaXon("MEDIA_XON")).toBe(true);
+    expect(isMediaXoff("MEDIA_XON")).toBe(false);
+    expect(isMediaXon("MEDIA_START connection_id:c1 channel:x format:ulaw optimal_frame_size:160 ptime:20")).toBe(
+      false,
+    );
+  });
+
+  it("builds START_MEDIA_BUFFERING / STOP_MEDIA_BUFFERING <id> exactly per the pinned command vocabulary", () => {
+    expect(buildStartMediaBufferingCommand()).toBe("START_MEDIA_BUFFERING");
+    expect(buildStopMediaBufferingCommand("tts-42")).toBe(
+      "STOP_MEDIA_BUFFERING tts-42",
+    );
+  });
+});
+
+function systemIdentity(
+  principalId: string,
+  scopes: string[] = ["voice:capability:issue"],
+): BootstrapRequestIdentity {
+  return {
+    authMode: "bootstrap_headers",
+    actorType: "system",
+    actorId: principalId,
+    principalId,
+    realm: "system",
+    tenantId: null,
+    roleFamilies: [],
+    roles: [],
+    scopes,
+    requestId: null,
+  };
+}
+
+type FakeLedgerRow = {
+  admission_id: string;
+  provider_account_id: string;
+  provider_call_id: string;
+  line_binding_id: string | null;
+  brand_id: string | null;
+  outcome: "admitted" | "overflow" | "failed";
+  voice_session_id: string | null;
+};
+
+type FakeSessionRow = {
+  voice_session_id: string;
+  call_id: string;
+  provider_account_id: string;
+  provider_call_id: string;
+  resource_scope_id: string;
+  line_binding_id: string;
+  route_profile_id: string;
+  route_profile_version: number;
+  lease_epoch: number;
+};
+
+/** The same (profileId, version) pair `VoicePbxAdmissionService`'s own
+ * `DEFAULT_ROUTE_PROFILE_ID`/`DEFAULT_ROUTE_PROFILE_VERSION` fall back to
+ * when no env override is set -- `createFakeVoiceDb` pre-seeds exactly
+ * this pair as "already durably published" so every test below that does
+ * not care about route-profile publication specifically keeps working
+ * unchanged; `ensureRouteProfile` now only ever READS this table (SD
+ * §9.1), it never auto-publishes a missing version. */
+const DEFAULT_ROUTE_PROFILE_ID = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_ROUTE_PROFILE_VERSION = 1;
+
+/**
+ * An in-memory double of the exact tables/queries
+ * `VoicePbxAdmissionService.admitWithinTransaction` issues through
+ * `VoiceBookingRepository.withTransaction`'s raw `VoiceQueryExecutor` --
+ * dispatched by matching each query's leading SQL keywords/table name,
+ * mirroring the same pattern `tests/unit/uv-exec-014.test.ts` already uses
+ * for `voice.session`/`voice.confirmation` writes. Lets a test pre-seed the
+ * durable `voice.call_admission` ledger (e.g. an existing `overflow` row)
+ * and read back the real `voice.session` row a call resolved to, without
+ * starting a PBX, API, or DB process.
+ */
+function createFakeVoiceDb() {
+  const routeProfiles = new Map<string, { profileId: string; version: number }>();
+  routeProfiles.set(
+    `${DEFAULT_ROUTE_PROFILE_ID}:${DEFAULT_ROUTE_PROFILE_VERSION}`,
+    { profileId: DEFAULT_ROUTE_PROFILE_ID, version: DEFAULT_ROUTE_PROFILE_VERSION },
+  );
+  const crmCalls = new Map<string, Record<string, unknown>>();
+  const sessions = new Map<string, FakeSessionRow>();
+  const ledger = new Map<string, FakeLedgerRow>();
+  const pairKey = (a: string, b: string) => `${a}:${b}`;
+
+  const query = async (sql: string, values: unknown[] = []) => {
+    const text = sql.replace(/\s+/g, " ").trim();
+
+    if (text.startsWith("SELECT") && text.includes("FROM voice.route_profile")) {
+      const [profileId, version] = values as [string, number];
+      const row = routeProfiles.get(`${profileId}:${version}`);
+      return {
+        rows: row ? [{ profile_id: row.profileId, version: row.version }] : [],
+        rowCount: row ? 1 : 0,
+      };
+    }
+
+    if (text.startsWith("INSERT INTO crm.phase1_call_sessions")) {
+      const [callId, recordJson] = values as [string, string];
+      if (crmCalls.has(callId)) {
+        return { rows: [], rowCount: 0 };
+      }
+      crmCalls.set(callId, JSON.parse(recordJson));
+      return { rows: [{ call_id: callId }], rowCount: 1 };
+    }
+
+    if (text.startsWith("UPDATE crm.phase1_call_sessions")) {
+      const [callId, sessionId] = values as [string, string];
+      const record = crmCalls.get(callId);
+      if (record) record.voiceSessionId = sessionId;
+      return { rows: [], rowCount: record ? 1 : 0 };
+    }
+
+    if (text.startsWith("DELETE FROM crm.phase1_call_sessions")) {
+      const [callId] = values as [string];
+      const existed = crmCalls.delete(callId);
+      return { rows: [], rowCount: existed ? 1 : 0 };
+    }
+
+    if (text.startsWith("SELECT") && text.includes("FROM voice.call_admission")) {
+      const [providerAccountId, providerCallId] = values as [string, string];
+      const row = ledger.get(pairKey(providerAccountId, providerCallId));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("INSERT INTO voice.session")) {
+      const [
+        voiceSessionId,
+        callId,
+        providerAccountId,
+        providerCallId,
+        resourceScopeId,
+        lineBindingId,
+        routeProfileId,
+        routeProfileVersion,
+      ] = values as [string, string, string, string, string, string, string, number];
+      const key = pairKey(providerAccountId, providerCallId);
+      if (sessions.has(key)) return { rows: [], rowCount: 0 };
+      const row: FakeSessionRow = {
+        voice_session_id: voiceSessionId,
+        call_id: callId,
+        provider_account_id: providerAccountId,
+        provider_call_id: providerCallId,
+        resource_scope_id: resourceScopeId,
+        line_binding_id: lineBindingId,
+        route_profile_id: routeProfileId,
+        route_profile_version: routeProfileVersion,
+        lease_epoch: 0,
+      };
+      sessions.set(key, row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (text.startsWith("SELECT") && text.includes("FROM voice.session")) {
+      const [providerAccountId, providerCallId] = values as [string, string];
+      const row = sessions.get(pairKey(providerAccountId, providerCallId));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("UPDATE voice.call_admission")) {
+      const [providerAccountId, providerCallId, voiceSessionId] = values as [
+        string,
+        string,
+        string,
+      ];
+      const row = ledger.get(pairKey(providerAccountId, providerCallId));
+      if (row) row.voice_session_id = voiceSessionId;
+      return { rows: [], rowCount: row ? 1 : 0 };
+    }
+
+    if (text.startsWith("INSERT INTO voice.call_admission")) {
+      const [admissionId, providerAccountId, providerCallId, lineBindingId, brandId, voiceSessionId] =
+        values as [string, string, string, string, string, string];
+      const key = pairKey(providerAccountId, providerCallId);
+      if (ledger.has(key)) return { rows: [], rowCount: 0 };
+      ledger.set(key, {
+        admission_id: admissionId,
+        provider_account_id: providerAccountId,
+        provider_call_id: providerCallId,
+        line_binding_id: lineBindingId,
+        brand_id: brandId,
+        outcome: "admitted",
+        voice_session_id: voiceSessionId,
+      });
+      return { rows: [{ admission_id: admissionId }], rowCount: 1 };
+    }
+
+    throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
+  };
+
+  return { query, routeProfiles, crmCalls, sessions, ledger };
+}
+
+type FakeVoiceDb = ReturnType<typeof createFakeVoiceDb>;
+
+function fakeRepository(overrides: {
+  bindings?: VoiceLineBindingRecord[];
+  resourceScope?: VoiceResourceScopeRecord | null;
+  db?: FakeVoiceDb;
+}): Pick<
+  VoiceBookingRepository,
+  "findEnabledLineBindings" | "findActiveResourceScopeForBrand" | "withTransaction"
+> & { db: FakeVoiceDb } {
+  const db = overrides.db ?? createFakeVoiceDb();
+  return {
+    db,
+    findEnabledLineBindings: vi.fn(async () => overrides.bindings ?? []),
+    findActiveResourceScopeForBrand: vi.fn(
+      async () => overrides.resourceScope ?? null,
+    ),
+    withTransaction: (async (
+      work: (tx: { query: typeof db.query }) => Promise<unknown>,
+    ) => work({ query: db.query })) as VoiceBookingRepository["withTransaction"],
+  };
+}
+
+/** Real `VoiceCapabilityService` (not a fake) -- `VoicePbxAdmissionService`
+ * must leave admission holding a capability the existing issuer/guard pair
+ * actually verifies, so the issuer under test here must be the real one,
+ * not a stand-in. It has no DB/constructor dependency of its own. */
+const capabilityIssuer = new VoiceCapabilityService();
+
+const LINE_BINDING: VoiceLineBindingRecord = {
+  lineBindingId: "lb-1",
+  providerAccountId: "carrier-trunk",
+  dnis: "0288001000",
+  brandId: "brand-1",
+  operatingProfileId: "profile-1",
+  queueId: null,
+  enabled: true,
+  version: 1,
+};
+
+const RESOURCE_SCOPE: VoiceResourceScopeRecord = {
+  scopeId: "22222222-2222-4222-8222-222222222222",
+  brandId: "brand-1",
+  operatingUnitId: null,
+  runtimeMapping: {},
+  grantedBy: "ops",
+  status: "active",
+  version: 1,
+};
+
+describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-authority issuance)", () => {
+  beforeAll(() => {
+    process.env.JWT_SECRET = "uv-pbx-002-unit-test-secret-at-least-32-chars!";
+  });
+
+  it("admits a normal inbound call entry point: resolves line scope and mints an 'admit' token that verifies back to the same session", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-1",
+    });
+
+    expect(result.sessionId).toBeTruthy();
+    expect(result.callAuthorityToken).toBeTruthy();
+    expect(result.epoch).toBe(1);
+    expect(result.lineBindingId).toBe("lb-1");
+    expect(result.brandId).toBe("brand-1");
+
+    const claims = service.verifyCallAuthorityToken(
+      result.callAuthorityToken,
+      "admit",
+    );
+    expect(claims.sessionId).toBe(result.sessionId);
+    expect(claims.principalId).toBe("ari-controller-1");
+    expect(claims.epoch).toBe(1);
+
+    // The returned sessionId must be the real, durable `voice.session` row
+    // id -- never the internal `voice.call_admission` ledger row's own
+    // `admissionId`, which `VoiceSessionService` rejects as
+    // `VOICE_SESSION_NOT_OWNER` the moment anything tries to read a real
+    // session by it (Codex review 788828cc3210, finding 1).
+    const ledgerRow = repository.db.ledger.get("carrier-trunk:chan-1");
+    expect(ledgerRow).toBeTruthy();
+    expect(ledgerRow!.voice_session_id).toBe(result.sessionId);
+    expect(ledgerRow!.admission_id).not.toBe(result.sessionId);
+
+    const sessionRow = repository.db.sessions.get("carrier-trunk:chan-1");
+    expect(sessionRow).toBeTruthy();
+    expect(sessionRow!.voice_session_id).toBe(result.sessionId);
+    expect(sessionRow!.resource_scope_id).toBe("22222222-2222-4222-8222-222222222222");
+    expect(sessionRow!.line_binding_id).toBe("lb-1");
+
+    // `deriveCallId` hashes the whole (providerAccountId, providerCallId)
+    // tuple (Codex review f057a2b93ef5, finding 2) -- never a truncated
+    // concatenation two legally distinct tuples could collide on.
+    const expectedCallId = createHash("sha256")
+      .update("carrier-trunk\u0000chan-1")
+      .digest("hex");
+    const crmCall = repository.db.crmCalls.get(expectedCallId);
+    expect(crmCall).toBeTruthy();
+    expect((crmCall as any).voiceSessionId).toBe(result.sessionId);
+
+    // SD §4.2 stage 2: a normal PBX call must leave admission holding the
+    // same `voice-tool-gateway` capability the existing issuer/guard pair
+    // actually verifies, bound to this call's real canonical session/scope
+    // (Codex review f057a2b93ef5, finding 3).
+    expect(result.lineCapability?.token).toBeTruthy();
+    const capabilityClaims = capabilityIssuer.verify(
+      result.lineCapability.token,
+    );
+    expect(capabilityClaims.voiceSessionId).toBe(result.sessionId);
+    expect(capabilityClaims.resourceScopeId).toBe("22222222-2222-4222-8222-222222222222");
+    expect(capabilityClaims.routeProfileVersion).toBe(
+      DEFAULT_ROUTE_PROFILE_VERSION,
+    );
+    expect(capabilityClaims.leaseEpoch).toBe(0);
+    expect(capabilityClaims.scopes).toContain("session_execute");
+  });
+
+  it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
+    const repository = fakeRepository({ bindings: [] });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0000000000",
+        providerCallId: "chan-1",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
+  });
+
+  it("fails closed on a cross-tenant DID (binding resolves but no active resource scope for that brand)", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: null,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-1",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_SCOPE_DENIED" });
+  });
+
+  it("fails closed on an ambiguous DID (more than one active binding) rather than guessing", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING, { ...LINE_BINDING, lineBindingId: "lb-2" }],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-1",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
+  });
+
+  it("rejects a non-system (unknown peer) actor outright, without ever calling line-scope resolution", async () => {
+    const findEnabledLineBindings = vi.fn(async () => [LINE_BINDING]);
+    const repository = {
+      findEnabledLineBindings,
+      findActiveResourceScopeForBrand: vi.fn(async () => RESOURCE_SCOPE),
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(
+        { ...systemIdentity("someone"), actorType: "driver" } as unknown as BootstrapRequestIdentity,
+        {
+          providerAccountId: "carrier-trunk",
+          dnis: "0288001000",
+          providerCallId: "chan-1",
+        },
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_INVALID_ACTOR" });
+    expect(findEnabledLineBindings).not.toHaveBeenCalled();
+  });
+
+  it("rejects a token presented for the wrong operation, even though it is genuine and unexpired (operation-scoping)", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-1",
+    });
+
+    expect(() =>
+      service.verifyCallAuthorityToken(result.callAuthorityToken, "finalize"),
+    ).toThrow(ApiRequestError);
+    try {
+      service.verifyCallAuthorityToken(result.callAuthorityToken, "finalize");
+      throw new Error("expected rejection");
+    } catch (err) {
+      expect((err as ApiRequestError).code).toBe(
+        "VOICE_PBX_CALL_AUTHORITY_OPERATION_MISMATCH",
+      );
+    }
+  });
+
+  it("rejects a tampered token (bit-flipped signature) and a replayed-but-garbage string", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-1",
+    });
+
+    const tampered = result.callAuthorityToken.slice(0, -2) + "zz";
+    expect(() => service.verifyCallAuthorityToken(tampered, "admit")).toThrow(
+      ApiRequestError,
+    );
+    expect(() =>
+      service.verifyCallAuthorityToken("not-a-jwt-at-all", "admit"),
+    ).toThrow(ApiRequestError);
+  });
+
+  it("resolves a retried admission of the exact same provider call to the SAME session id, even across two separate service instances", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const repo = repository as unknown as VoiceBookingRepository;
+    const first = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repo),
+      repo,
+      capabilityIssuer,
+    );
+    const second = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repo),
+      repo,
+      capabilityIssuer,
+    );
+
+    const admission = {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-same-call",
+    };
+    const firstResult = await first.admitCall(
+      systemIdentity("ari-controller-1"),
+      admission,
+    );
+    const secondResult = await second.admitCall(
+      systemIdentity("ari-controller-1"),
+      admission,
+    );
+
+    expect(secondResult.sessionId).toBe(firstResult.sessionId);
+  });
+
+  it("fails closed on an existing ledger row that already recorded a non-admitted outcome (e.g. a kill-switch/queue 'overflow') for this exact call -- never mints a token", async () => {
+    const db = createFakeVoiceDb();
+    db.ledger.set("carrier-trunk:chan-overflowed", {
+      admission_id: "admission-preexisting",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-overflowed",
+      line_binding_id: "lb-1",
+      brand_id: "brand-1",
+      outcome: "overflow",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-overflowed",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_NOT_ADMITTED" });
+
+    // Never minted a session for a call the ledger already said was not admitted.
+    expect(db.sessions.size).toBe(0);
+  });
+
+  it("fails closed on an existing 'admitted' ledger row recorded under a DIFFERENT line/tenant scope than the one currently resolved -- a stale/mismatched ledger record is never reinterpreted as authority", async () => {
+    const db = createFakeVoiceDb();
+    db.ledger.set("carrier-trunk:chan-rebound", {
+      admission_id: "admission-preexisting",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-rebound",
+      line_binding_id: "lb-stale",
+      brand_id: "brand-stale",
+      outcome: "admitted",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-rebound",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_SCOPE_MISMATCH" });
+
+    expect(db.sessions.size).toBe(0);
+  });
+
+  it("fails closed when a concurrent writer (e.g. a kill-switch/queue 'overflow' decision) commits the admission ledger row for this exact call AFTER this admission's own ledger lookup found nothing -- never issues authority just because this call's own ledger insert lost that race (Codex review f057a2b93ef5, finding 1)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const realQuery = db.query;
+    let ledgerInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.call_admission") &&
+        !ledgerInsertAttempted
+      ) {
+        ledgerInsertAttempted = true;
+        // Simulates `VoicePolicyService`'s own kill-switch/queue-admission
+        // path writing this exact ledger row directly, outside this
+        // transaction, in the window between this admission's own
+        // `lockLedgerRow` (which found nothing) and this insert.
+        db.ledger.set("carrier-trunk:chan-race", {
+          admission_id: "admission-race-winner",
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-race",
+          line_binding_id: "lb-1",
+          brand_id: "brand-1",
+          outcome: "overflow",
+          voice_session_id: null,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-race",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_NOT_ADMITTED" });
+
+    expect(ledgerInsertAttempted).toBe(true);
+    // The winning row's own outcome must govern, completely unmutated --
+    // this service must never flip it to 'admitted' or attach a session.
+    expect(db.ledger.get("carrier-trunk:chan-race")).toMatchObject({
+      outcome: "overflow",
+      voice_session_id: null,
+    });
+  });
+
+  it("fails closed when the configured route profile (profileId, version) was never durably published -- never auto-publishes an empty placeholder to admit a new call (Codex review f057a2b93ef5, finding 4)", async () => {
+    const db = createFakeVoiceDb();
+    db.routeProfiles.clear();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1"), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-no-profile",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED" });
+
+    expect(db.routeProfiles.size).toBe(0);
+    expect(db.sessions.size).toBe(0);
+  });
+
+  it("recovers an older ledger row (admitted, no session link yet) by reusing its ALREADY-EXISTING voice.session row's own call_id/route profile/lease exactly as they are -- never derives or links a second CRM call to the same session (Codex review 778541e446c8, finding 1)", async () => {
+    const db = createFakeVoiceDb();
+    const existingSessionId = "11111111-1111-4111-8111-111111111111";
+    const legacyCallId = "legacy-crm-call-pre-ledger-link";
+    // A `voice.session` row already exists for this call (e.g. created by
+    // an earlier candidate before this service linked the ledger to it),
+    // pinned to a route profile version/lease epoch that must survive
+    // untouched -- never silently reset to whatever is configured now.
+    db.sessions.set("carrier-trunk:chan-legacy", {
+      voice_session_id: existingSessionId,
+      call_id: legacyCallId,
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-legacy",
+      resource_scope_id: "22222222-2222-4222-8222-222222222222",
+      line_binding_id: "lb-1",
+      route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+      route_profile_version: 7,
+      lease_epoch: 3,
+    });
+    db.crmCalls.set(legacyCallId, { callId: legacyCallId, voiceSessionId: null });
+    db.ledger.set("carrier-trunk:chan-legacy", {
+      admission_id: "admission-legacy",
+      provider_account_id: "carrier-trunk",
+      provider_call_id: "chan-legacy",
+      line_binding_id: "lb-1",
+      brand_id: "brand-1",
+      outcome: "admitted",
+      voice_session_id: null,
+    });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-legacy",
+    });
+
+    expect(result.sessionId).toBe(existingSessionId);
+    // Never derived a fresh call_id and inserted a second, competing CRM
+    // call row for this session -- only the original row is touched.
+    expect(db.crmCalls.size).toBe(1);
+    expect((db.crmCalls.get(legacyCallId) as any)?.voiceSessionId).toBe(
+      existingSessionId,
+    );
+    expect(db.ledger.get("carrier-trunk:chan-legacy")?.voice_session_id).toBe(
+      existingSessionId,
+    );
+
+    // The already-pinned route profile version/lease epoch must survive
+    // unchanged in the capability this call leaves admission holding.
+    const capabilityClaims = capabilityIssuer.verify(result.lineCapability.token);
+    expect(capabilityClaims.routeProfileVersion).toBe(7);
+    expect(capabilityClaims.leaseEpoch).toBe(3);
+  });
+
+  it("cleans up the provisional CRM row it speculatively created when a concurrent voice.session insert loses the race to an already-existing row created under a DIFFERENT call_id (e.g. an older call-id derivation scheme) -- never leaves two CRM rows competing over one session (Codex review c94a1144f follow-up)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const realQuery = db.query;
+    const winningSessionId = "33333333-3333-4333-8333-333333333333";
+    const winningCallId = "legacy-call-id-scheme-call-id";
+    let sessionInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.session") &&
+        !sessionInsertAttempted
+      ) {
+        sessionInsertAttempted = true;
+        // Simulates a concurrent admission for this exact tuple winning
+        // the voice.session insert first, under a call_id this process's
+        // own `deriveCallId` does not compute right now.
+        db.sessions.set("carrier-trunk:chan-concurrent", {
+          voice_session_id: winningSessionId,
+          call_id: winningCallId,
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-concurrent",
+          resource_scope_id: "22222222-2222-4222-8222-222222222222",
+          line_binding_id: "lb-1",
+          route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+          route_profile_version: DEFAULT_ROUTE_PROFILE_VERSION,
+          lease_epoch: 0,
+        });
+        db.crmCalls.set(winningCallId, {
+          callId: winningCallId,
+          voiceSessionId: winningSessionId,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-concurrent",
+    });
+
+    expect(result.sessionId).toBe(winningSessionId);
+    expect(sessionInsertAttempted).toBe(true);
+    // The provisional CRM row `ensureCrmCallRow` created for OUR
+    // `deriveCallId` output before discovering the conflict must be
+    // removed -- only the real winner's own call_id row survives.
+    expect(db.crmCalls.size).toBe(1);
+    expect(db.crmCalls.has(winningCallId)).toBe(true);
+  });
+
+  it("never deletes a pre-existing CRM row at the derived call_id that this transaction did not itself create, even when the voice.session insert then loses its own race to a different call_id (Codex review aa58eeac9ecd, finding 1 follow-up)", async () => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
+    const derivedCallId = createHash("sha256")
+      .update("carrier-trunk\u0000chan-preexisting-crm")
+      .digest("hex");
+    // A CRM row at the EXACT call_id this admission will derive already
+    // exists before this transaction starts, for some unrelated reason --
+    // `ensureCrmCallRow`'s own INSERT therefore hits ON CONFLICT DO
+    // NOTHING, never creating it itself.
+    db.crmCalls.set(derivedCallId, {
+      callId: derivedCallId,
+      voiceSessionId: null,
+      preexisting: true,
+    });
+    const winningSessionId = "44444444-4444-4444-8444-444444444444";
+    const winningCallId = "legacy-call-id-scheme-call-id-2";
+    const realQuery = db.query;
+    let sessionInsertAttempted = false;
+    db.query = async (sql: string, values: unknown[] = []) => {
+      const text = sql.replace(/\s+/g, " ").trim();
+      if (
+        text.startsWith("INSERT INTO voice.session") &&
+        !sessionInsertAttempted
+      ) {
+        sessionInsertAttempted = true;
+        db.sessions.set("carrier-trunk:chan-preexisting-crm", {
+          voice_session_id: winningSessionId,
+          call_id: winningCallId,
+          provider_account_id: "carrier-trunk",
+          provider_call_id: "chan-preexisting-crm",
+          resource_scope_id: "22222222-2222-4222-8222-222222222222",
+          line_binding_id: "lb-1",
+          route_profile_id: DEFAULT_ROUTE_PROFILE_ID,
+          route_profile_version: DEFAULT_ROUTE_PROFILE_VERSION,
+          lease_epoch: 0,
+        });
+        db.crmCalls.set(winningCallId, {
+          callId: winningCallId,
+          voiceSessionId: winningSessionId,
+        });
+      }
+      return realQuery(sql, values);
+    };
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    const result = await service.admitCall(systemIdentity("ari-controller-1"), {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-preexisting-crm",
+    });
+
+    expect(result.sessionId).toBe(winningSessionId);
+    expect(sessionInsertAttempted).toBe(true);
+    // The pre-existing row this transaction never created must survive
+    // untouched, alongside the real winner's own CRM row.
+    expect(db.crmCalls.has(derivedCallId)).toBe(true);
+    expect((db.crmCalls.get(derivedCallId) as any)?.preexisting).toBe(true);
+    expect(db.crmCalls.has(winningCallId)).toBe(true);
+  });
+
+  it("rejects a system workload that lacks the voice:capability:issue scope, without ever calling line-scope resolution", async () => {
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+    });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+
+    await expect(
+      service.admitCall(systemIdentity("ari-controller-1", []), {
+        providerAccountId: "carrier-trunk",
+        dnis: "0288001000",
+        providerCallId: "chan-1",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_PBX_INVALID_ACTOR" });
+    expect(repository.findEnabledLineBindings).not.toHaveBeenCalled();
+  });
+});
+
+/** Minimal fake ARI backend. Every call is recorded in order so tests can
+ * assert the exact Stasis/bridge/ExternalMedia lifecycle sequence a
+ * synthetic event stream should drive -- this is the only thing standing
+ * in for a real Asterisk HTTP server here. */
+class FakeAriClient implements AriClient {
+  readonly calls: string[] = [];
+  readonly hungUp: string[] = [];
+  readonly bridgeMembership = new Map<string, Set<string>>();
+  private nextExternalMediaChannelId = 1;
+  failExternalMediaCreation = false;
+  omitConnectionIdVar = false;
+  /** Fired synchronously with the about-to-be-returned channel, before
+   * `createExternalMediaChannel` itself resolves -- lets a test simulate
+   * an ARI event arriving while this call is still in flight. */
+  onBeforeExternalMediaResponds?: (channel: AriChannel) => void;
+
+  /** Lets a test hold `answerChannel` open for a specific channel id until
+   * it resolves this gate -- simulates a hangup/StasisEnd racing in while
+   * this call's own `answerChannel` is still pending. Consumed (cleared)
+   * the first time it matches, so a later, unrelated call reusing the
+   * same channel id is never gated by a stale test setup. */
+  answerChannelGate?: { channelId: string; promise: Promise<void> };
+
+  async answerChannel(channelId: string): Promise<void> {
+    this.calls.push(`answer:${channelId}`);
+    if (this.answerChannelGate?.channelId === channelId) {
+      const gate = this.answerChannelGate;
+      delete this.answerChannelGate;
+      await gate.promise;
+    }
+  }
+
+  async hangupChannel(channelId: string): Promise<void> {
+    this.calls.push(`hangup:${channelId}`);
+    this.hungUp.push(channelId);
+  }
+
+  /** Same gating as `answerChannelGate`, for `createBridge` -- simulates a
+   * hangup/StasisEnd racing in while this call's own `createBridge` is
+   * still pending. Keyed by bridge id (unique per sessionId), one-shot. */
+  createBridgeGate?: { bridgeId: string; promise: Promise<void> };
+
+  async createBridge(bridgeId: string): Promise<{ id: string }> {
+    this.calls.push(`createBridge:${bridgeId}`);
+    this.bridgeMembership.set(bridgeId, new Set());
+    if (this.createBridgeGate?.bridgeId === bridgeId) {
+      const gate = this.createBridgeGate;
+      delete this.createBridgeGate;
+      await gate.promise;
+    }
+    return { id: bridgeId };
+  }
+
+  /** Lets a test hold `addChannelToBridge` open for a specific channel id
+   * until it resolves (or rejects) this gate -- simulates two
+   * concurrently-delivered `StasisStart` events for the same leg racing
+   * ahead of the first delivery's own outstanding ARI call, or a stale
+   * reservation's own join failing after it has already been superseded.
+   * Consumed (cleared) the first time it matches, so a later call reusing
+   * the same channel id (e.g. a brand new reservation after the first was
+   * torn down) is never gated by a stale test setup. */
+  addToBridgeGate?: { channelId: string; promise: Promise<void> };
+
+  async addChannelToBridge(bridgeId: string, channelId: string): Promise<void> {
+    this.calls.push(`addToBridge:${bridgeId}:${channelId}`);
+    if (this.addToBridgeGate?.channelId === channelId) {
+      const gate = this.addToBridgeGate;
+      delete this.addToBridgeGate;
+      await gate.promise;
+    }
+    this.bridgeMembership.get(bridgeId)?.add(channelId);
+  }
+
+  async removeChannelFromBridge(
+    bridgeId: string,
+    channelId: string,
+  ): Promise<void> {
+    this.calls.push(`removeFromBridge:${bridgeId}:${channelId}`);
+    this.bridgeMembership.get(bridgeId)?.delete(channelId);
+  }
+
+  async destroyBridge(bridgeId: string): Promise<void> {
+    this.calls.push(`destroyBridge:${bridgeId}`);
+    this.bridgeMembership.delete(bridgeId);
+  }
+
+  async createExternalMediaChannel(
+    params: CreateExternalMediaChannelParams,
+  ): Promise<AriChannel> {
+    this.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+    if (this.failExternalMediaCreation) {
+      throw new Error("ARI createExternalMedia failed (synthetic)");
+    }
+    const id = `em-${this.nextExternalMediaChannelId++}`;
+    const connectionId = `conn-${id}`;
+    const channel: AriChannel = {
+      id,
+      name: `WebSocket/${connectionId}/1`,
+      channelvars: this.omitConnectionIdVar
+        ? {}
+        : { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: connectionId },
+    };
+    this.onBeforeExternalMediaResponds?.(channel);
+    await Promise.resolve();
+    return channel;
+  }
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function inboundStasisStart(
+  channelId: string,
+  dnis: string,
+  ani: string,
+  endpoint = "carrier-trunk",
+): AriStasisStartEvent {
+  return {
+    type: "StasisStart",
+    application: "drts-voice",
+    args: [dnis, ani],
+    channel: { id: channelId, name: `PJSIP/${endpoint}-${channelId}` },
+  };
+}
+
+function externalMediaStasisStart(
+  emChannel: AriChannel,
+  sessionId: string,
+): AriStasisStartEvent {
+  return {
+    type: "StasisStart",
+    application: "drts-voice",
+    args: [sessionId],
+    channel: emChannel,
+  };
+}
+
+function fakeAdmissionPort(
+  impl: (dnis: string) => Promise<PbxCallAdmission> | PbxCallAdmission,
+): PbxAdmissionPort & { admitCall: ReturnType<typeof vi.fn> } {
+  return {
+    admitCall: vi.fn(async ({ dnis }: { dnis: string }) => impl(dnis)),
+  };
+}
+
+const CONTROLLER_OPTIONS = {
+  stasisAppName: "drts-voice",
+  carrierEndpointName: "carrier-trunk",
+  negotiatedFormat: "ulaw",
+};
+
+/** A normal-shaped `voice-tool-gateway` line capability envelope -- these
+ * ARI/bridge lifecycle tests care about Stasis/ExternalMedia behavior, not
+ * capability issuance itself, so a fixed fixture stands in for whatever
+ * `VoicePbxAdmissionService.admitCall` actually minted. Its absence is
+ * covered separately below ("never answers/bridges a carrier leg whose
+ * admission response is missing its required line capability"). */
+const FIXTURE_LINE_CAPABILITY: VoiceCapabilityTokenEnvelope = {
+  token: "fixture-line-capability-token",
+  tokenType: "Bearer" as const,
+  expiresIn: 120,
+  claims: {
+    iss: "fixture-issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: 2100000000,
+    iat: 1700000000,
+    servicePrincipalId: "fixture-admitter",
+    voiceSessionId: "session-1",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
+    routeProfileVersion: 1,
+    leaseEpoch: 0,
+    scopes: ["session_execute"],
+  },
+};
+
+describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycle)", () => {
+  it("routes a normal inbound carrier entry point through to admission, answer, bridge, and ExternalMedia creation", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    controller.on("call.admitted", admitted);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+
+    expect(admission.admitCall).toHaveBeenCalledWith({
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-1",
+    });
+    expect(ari.calls).toEqual([
+      "answer:chan-1",
+      "createBridge:bridge-session-1",
+      "addToBridge:bridge-session-1:chan-1",
+      "createExternalMedia:session-1:ulaw",
+    ]);
+    expect(admitted).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+    });
+  });
+
+  it("completes paired-channel correlation: the ExternalMedia leg's own StasisStart is bridged only after matching the sessionId correlator and channel id this controller itself created", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    controller.on("call.media_attached", attached);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const emChannel: AriChannel = {
+      id: "em-1",
+      name: "WebSocket/conn-em-1/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+    };
+    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-1"));
+
+    expect(ari.calls).toContain("addToBridge:bridge-session-1:em-1");
+    expect(attached).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+    });
+  });
+
+  it("forwards DTMF only for an already-admitted channel, correlated to its sessionId", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const dtmf = vi.fn();
+    controller.on("call.dtmf", dtmf);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const event: AriChannelDtmfReceivedEvent = {
+      type: "ChannelDtmfReceived",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      digit: "0",
+    };
+    await controller.handleEvent(event);
+
+    expect(dtmf).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      digit: "0",
+    });
+
+    // DTMF for a channel never admitted is never forwarded.
+    const unknown: AriChannelDtmfReceivedEvent = {
+      type: "ChannelDtmfReceived",
+      application: "drts-voice",
+      channel: { id: "chan-unknown", name: "PJSIP/carrier-trunk-chan-unknown" },
+      digit: "5",
+    };
+    dtmf.mockClear();
+    await controller.handleEvent(unknown);
+    expect(dtmf).not.toHaveBeenCalled();
+  });
+
+  it("tears down the bridge and both legs on hangup, in dependency order, and tolerates the already-gone ExternalMedia StasisEnd that follows", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const ended = vi.fn();
+    controller.on("call.ended", ended);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const emChannel: AriChannel = {
+      id: "em-1",
+      name: "WebSocket/conn-em-1/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+    };
+    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-1"));
+    ari.calls.length = 0;
+
+    const hangup: AriChannelHangupRequestEvent = {
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    };
+    await controller.handleEvent(hangup);
+
+    expect(ari.calls).toEqual([
+      "removeFromBridge:bridge-session-1:chan-1",
+      "removeFromBridge:bridge-session-1:em-1",
+      "destroyBridge:bridge-session-1",
+      "hangup:em-1",
+      "hangup:chan-1",
+    ]);
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "hangup_request",
+    });
+
+    // Out-of-order: the ExternalMedia leg's own StasisEnd arrives after this
+    // controller already tore everything down -- must be a no-op, not a crash.
+    ari.calls.length = 0;
+    const emEnd: AriStasisEndEvent = {
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: emChannel,
+    };
+    await expect(controller.handleEvent(emEnd)).resolves.toBeUndefined();
+    expect(ari.calls).toEqual([]);
+  });
+
+  it("fails closed on an unknown peer: a channel name never matched to the configured carrier trunk is hung up without ever calling admission", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => {
+      throw new Error("must never be called");
+    });
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    await controller.handleEvent({
+      type: "StasisStart",
+      application: "drts-voice",
+      args: ["0288001000", "0912345678"],
+      channel: { id: "chan-x", name: "PJSIP/some-other-endpoint-chan-x" },
+    });
+
+    expect(admission.admitCall).not.toHaveBeenCalled();
+    expect(ari.hungUp).toEqual(["chan-x"]);
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "chan-x",
+      reason: "unknown_peer",
+    });
+  });
+
+  it("fails closed on a cross-tenant/fake DID: admission denial hangs up the channel and never creates a bridge or ExternalMedia leg", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => {
+      throw new ApiRequestError(403, "VOICE_LINE_NOT_BOUND", "no binding");
+    });
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0000000000", "0912345678"));
+
+    expect(ari.hungUp).toEqual(["chan-1"]);
+    expect(ari.calls.some((c) => c.startsWith("createBridge"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia"))).toBe(
+      false,
+    );
+    expect(rejected).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: "chan-1", reason: "admission_denied" }),
+    );
+  });
+
+  it("fails closed when a successful admission response is missing its line capability: never answers the carrier leg, creates a bridge, or allocates ExternalMedia (Codex review 778541e446c8, finding 2)", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      // Deliberately no `lineCapability` -- e.g. an API build mid-rollout
+      // that still returns a structurally successful admission response.
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    const admitted = vi.fn();
+    controller.on("call.rejected", rejected);
+    controller.on("call.admitted", admitted);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+
+    expect(ari.hungUp).toEqual(["chan-1"]);
+    expect(ari.calls.some((c) => c.startsWith("answer:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createBridge"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia"))).toBe(
+      false,
+    );
+    expect(admitted).not.toHaveBeenCalled();
+    expect(rejected).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: "chan-1", reason: "admission_denied" }),
+    );
+  });
+
+  it("fails closed on a duplicate/replayed StasisStart for the same channel id: admission is called exactly once", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const replayed = vi.fn();
+    controller.on("call.replay_ignored", replayed);
+
+    const event = inboundStasisStart("chan-1", "0288001000", "0912345678");
+    await controller.handleEvent(event);
+    await controller.handleEvent(event);
+
+    expect(admission.admitCall).toHaveBeenCalledTimes(1);
+    expect(replayed).toHaveBeenCalledWith({ channelId: "chan-1" });
+  });
+
+  it("fails closed on an unpaired ExternalMedia StasisStart (a leg this controller never created) without touching any other call's bridge", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    ari.calls.length = 0;
+
+    const foreignEm: AriChannel = {
+      id: "em-foreign",
+      name: "WebSocket/conn-foreign/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-foreign" },
+    };
+    await controller.handleEvent(
+      externalMediaStasisStart(foreignEm, "session-totally-unknown"),
+    );
+
+    expect(ari.hungUp).toEqual(["em-foreign"]);
+    expect(ari.calls.some((c) => c.includes("bridge-session-1"))).toBe(false);
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "em-foreign",
+      reason: "unpaired_external_media",
+    });
+  });
+
+  it("fails closed on a cross-tenant ExternalMedia correlator: the right channel id but the WRONG sessionId in args[0] is rejected, and the real pairing is left intact for the actual leg", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const emChannel: AriChannel = {
+      id: "em-1",
+      name: "WebSocket/conn-em-1/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+    };
+    // Same channel id Asterisk actually created for this call, but a
+    // spoofed/foreign sessionId correlator.
+    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-OTHER-TENANT"));
+
+    expect(ari.hungUp).toEqual(["em-1"]);
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "em-1",
+      reason: "stale_external_media_correlation",
+    });
+  });
+
+  it("idempotently ignores a replayed ExternalMedia StasisStart after the pairing already succeeded, without hanging up the live leg", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const replayed = vi.fn();
+    controller.on("call.replay_ignored", replayed);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const emChannel: AriChannel = {
+      id: "em-1",
+      name: "WebSocket/conn-em-1/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+    };
+    const event = externalMediaStasisStart(emChannel, "session-1");
+    await controller.handleEvent(event);
+    await controller.handleEvent(event);
+
+    expect(ari.hungUp).toEqual([]);
+    expect(replayed).toHaveBeenCalledWith({ channelId: "em-1" });
+  });
+
+  it("treats a concurrently-delivered duplicate StasisStart for the same leg as idempotent while its own bridge-attach is still in flight, never issuing a second addChannelToBridge or a second call.media_attached", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    const replayed = vi.fn();
+    controller.on("call.media_attached", attached);
+    controller.on("call.replay_ignored", replayed);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const emChannel: AriChannel = {
+      id: "em-1",
+      name: "WebSocket/conn-em-1/1",
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+    };
+    const event = externalMediaStasisStart(emChannel, "session-1");
+
+    const gate = deferred<void>();
+    ari.addToBridgeGate = { channelId: "em-1", promise: gate.promise };
+
+    // Both delivered without awaiting the first -- the second reaches
+    // `handleExternalMediaStasisStart` while the first's own
+    // `addChannelToBridge` call for "em-1" is still outstanding.
+    const first = controller.handleEvent(event);
+    const duplicate = controller.handleEvent(event);
+    gate.resolve();
+    await Promise.all([first, duplicate]);
+
+    const addCalls = ari.calls.filter((c) => c === "addToBridge:bridge-session-1:em-1");
+    expect(addCalls).toHaveLength(1);
+    expect(attached).toHaveBeenCalledTimes(1);
+    expect(replayed).toHaveBeenCalledWith({ channelId: "em-1" });
+  });
+
+  it("fails closed and tears down cleanly when ARI's ExternalMedia response omits MEDIA_WEBSOCKET_CONNECTION_ID", async () => {
+    const ari = new FakeAriClient();
+    ari.omitConnectionIdVar = true;
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+
+    expect(rejected).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: "chan-1", reason: "media_setup_failed" }),
+    );
+    // The orphaned ExternalMedia channel ("em-1") must be hung up too --
+    // it is never left dangling just because it was never registered as
+    // this call's confirmed media leg.
+    expect(ari.hungUp).toEqual(["em-1", "chan-1"]);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+  });
+
+  it("destroys the bridge and never allocates a late ExternalMedia channel when StasisEnd races in while the carrier leg's own addChannelToBridge is still pending (Codex review e3f5e5e17a12, finding 1)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.addToBridgeGate = { channelId: "chan-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+
+    // Wait until this call's own addChannelToBridge for "chan-1" is
+    // actually in flight (blocked on the gate) before delivering StasisEnd
+    // -- the bug only reproduces when the race lands inside that specific
+    // window, before `call.bridgeId` would otherwise have been recorded.
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("addToBridge:bridge-session-1:chan-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: the bridge created for this call must be destroyed -- not
+    // leaked just because StasisEnd arrived before `addChannelToBridge`
+    // itself had resolved.
+    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+    // FIX: must never resurrect the sessionId correlator or allocate
+    // ExternalMedia for a call that already ended.
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(false);
+    expect(admitted).not.toHaveBeenCalled();
+    const internalSessionIdToCall = (
+      controller as unknown as { sessionIdToCall: Map<string, string> }
+    ).sessionIdToCall;
+    expect(internalSessionIdToCall.has("session-1")).toBe(false);
+  });
+
+  it("hangs up the carrier channel and never creates a bridge when StasisEnd races in while this call's own answerChannel is still pending (Codex review dd68d284d58c follow-up, finding 1)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.answerChannelGate = { channelId: "chan-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("answer:chan-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: the already-ended call must never go on to create a bridge
+    // just because `answerChannel` itself had not yet resolved.
+    expect(ari.calls.some((c) => c.startsWith("createBridge:"))).toBe(false);
+    expect(ari.hungUp).toEqual(["chan-1"]);
+    expect(admitted).not.toHaveBeenCalled();
+  });
+
+  it("destroys the bridge and never joins it when StasisEnd races in while this call's own createBridge is still pending (Codex review dd68d284d58c follow-up, finding 2)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.createBridgeGate = { bridgeId: "bridge-session-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("createBridge:bridge-session-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: a bridge created for an already-superseded reservation must be
+    // destroyed -- not leaked just because `createBridge` itself had not
+    // yet resolved when the call ended -- and the ended call must never
+    // go on to join it.
+    expect(ari.calls.some((c) => c.startsWith("addToBridge:"))).toBe(false);
+    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+    expect(admitted).not.toHaveBeenCalled();
+  });
+
+  it("drops a stale reservation's own rejected addChannelToBridge without touching the brand new call that has since reused the same channel id (Codex review dd68d284d58c follow-up, finding 3)", async () => {
+    const ari = new FakeAriClient();
+    let rejectOldJoin!: (err: Error) => void;
+    const oldJoinGate = new Promise<void>((_resolve, reject) => {
+      rejectOldJoin = reject;
+    });
+    ari.addToBridgeGate = { channelId: "chan-1", promise: oldJoinGate };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const dtmf = vi.fn();
+    controller.on("call.dtmf", dtmf);
+
+    const oldStarted = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    // Wait until the OLD reservation's own addChannelToBridge for "chan-1"
+    // is actually in flight (blocked on the gate) before ending it.
+    await vi.waitFor(() => {
+      expect(
+        ari.calls.filter((c) => c === "addToBridge:bridge-session-1:chan-1"),
+      ).toHaveLength(1);
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    // A brand new StasisStart reuses the exact same channel id -- its own
+    // admission, answer, bridge creation, and join all complete normally
+    // (the gate above was already consumed by the OLD reservation's own
+    // addChannelToBridge call, so this one is never gated).
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    const checkpoint = ari.calls.length;
+
+    // Only now does the OLD (already-superseded) reservation's own join
+    // attempt reject.
+    rejectOldJoin(new Error("already-ended first bridge add"));
+    await oldStarted;
+
+    // FIX: the stale rejection must never destroy or otherwise touch the
+    // brand new call's own bridge/channels -- proven by (a) no further ARI
+    // calls at all, and (b) the new call's own session still forwards DTMF.
+    expect(ari.calls.slice(checkpoint)).toEqual([]);
+    await controller.handleEvent({
+      type: "ChannelDtmfReceived",
+      application: "drts-voice-stasis",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      digit: "1",
+      duration_ms: 75,
+    });
+    expect(dtmf).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      digit: "1",
+    });
+  });
+
+  it("never reports call.media_attached for a bridge-attach that was still in flight when the inbound leg's own StasisEnd arrived (Codex review dd68d284d58c follow-up, finding 4)", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.media_attached", attached);
+    controller.on("call.ended", ended);
+
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+
+    const gate = deferred<void>();
+    ari.addToBridgeGate = { channelId: "em-1", promise: gate.promise };
+    const mediaStarted = controller.handleEvent(
+      externalMediaStasisStart(
+        { id: "em-1", name: "WebSocket/conn-em-1/1" },
+        "session-1",
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("addToBridge:bridge-session-1:em-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await mediaStarted;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: must never report media attached for a call that already
+    // ended, even though ARI itself went on to accept the bridge join.
+    expect(attached).not.toHaveBeenCalled();
+    expect(ari.hungUp).toEqual(["em-1", "chan-1"]);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+  });
+
+  it("validates negotiatedFormat against the carrier codec allowlist at construction time", () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "s",
+      callAuthorityToken: "t",
+    }));
+    expect(
+      () =>
+        new StasisCallController(ari, admission, {
+          ...CONTROLLER_OPTIONS,
+          negotiatedFormat: "opus",
+        }),
+    ).toThrow(/not an allowed carrier codec/);
+  });
+
+  it("confirms a legitimately early ExternalMedia StasisStart (arriving before createExternalMediaChannel's own HTTP response) and attaches it exactly once", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    controller.on("call.media_attached", attached);
+
+    let early: Promise<void> | undefined;
+    ari.onBeforeExternalMediaResponds = (channel) => {
+      early = controller.handleEvent(externalMediaStasisStart(channel, "session-1"));
+    };
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await early;
+
+    const addCalls = ari.calls.filter((c) => c.includes(":em-1"));
+    expect(addCalls).toEqual(["addToBridge:bridge-session-1:em-1"]);
+    expect(ari.hungUp).toEqual([]);
+    expect(attached).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+    });
+  });
+
+  it("refutes an early ExternalMedia StasisStart whose channel id does NOT match the one ARI actually created, then still attaches the real one when it arrives", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const rejected = vi.fn();
+    controller.on("call.rejected", rejected);
+
+    let early: Promise<void> | undefined;
+    let realChannel: AriChannel | undefined;
+    ari.onBeforeExternalMediaResponds = (channel) => {
+      realChannel = channel;
+      early = controller.handleEvent(
+        externalMediaStasisStart(
+          { ...channel, id: "unreserved-fake-leg" },
+          "session-1",
+        ),
+      );
+    };
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await early;
+
+    expect(ari.hungUp).toEqual(["unreserved-fake-leg"]);
+    expect(
+      ari.calls.some((c) => c === "addToBridge:bridge-session-1:unreserved-fake-leg"),
+    ).toBe(false);
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "unreserved-fake-leg",
+      reason: "stale_external_media_correlation",
+    });
+
+    // The real leg's own StasisStart, arriving afterwards exactly as a
+    // normal (non-early) delivery, must still attach successfully.
+    const mediaAttached = vi.fn();
+    controller.on("call.media_attached", mediaAttached);
+    await controller.handleEvent(externalMediaStasisStart(realChannel!, "session-1"));
+    expect(
+      ari.calls.some((c) => c === `addToBridge:bridge-session-1:${realChannel!.id}`),
+    ).toBe(true);
+    expect(mediaAttached).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+    });
+  });
+
+  it("confirms the legitimate early event and rejects an unrelated early event arriving in the SAME window, regardless of which was delivered first -- neither displaces the other", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    const rejected = vi.fn();
+    controller.on("call.media_attached", attached);
+    controller.on("call.rejected", rejected);
+
+    let early: Promise<void> | undefined;
+    ari.onBeforeExternalMediaResponds = (channel) => {
+      // The bogus/unrelated candidate is delivered FIRST, then the
+      // legitimate one for the real channel -- order must not matter.
+      const bogus = controller.handleEvent(
+        externalMediaStasisStart(
+          { ...channel, id: "unrelated-early-leg" },
+          "session-1",
+        ),
+      );
+      const legit = controller.handleEvent(
+        externalMediaStasisStart(channel, "session-1"),
+      );
+      early = Promise.all([bogus, legit]).then(() => undefined);
+    };
+
+    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await early;
+
+    expect(ari.hungUp).toEqual(["unrelated-early-leg"]);
+    expect(
+      ari.calls.some((c) => c === "addToBridge:bridge-session-1:unrelated-early-leg"),
+    ).toBe(false);
+    expect(
+      ari.calls.some((c) => c === "addToBridge:bridge-session-1:em-1"),
+    ).toBe(true);
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "unrelated-early-leg",
+      reason: "stale_external_media_correlation",
+    });
+    expect(attached).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+    });
+  });
+
+  it("fails closed when a hangup/StasisEnd races ahead of a still-pending admission: never answers, bridges, or allocates ExternalMedia for the already-ended call, and never reports call.admitted", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<PbxCallAdmission>();
+    const admission: PbxAdmissionPort = {
+      admitCall: vi.fn(async () => gate.promise),
+    };
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const rejected = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.rejected", rejected);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    });
+    await started;
+
+    expect(
+      ari.calls.some((c) =>
+        c.startsWith("answer:") ||
+        c.startsWith("createBridge:") ||
+        c.startsWith("createExternalMedia:"),
+      ),
+    ).toBe(false);
+    expect(admitted).not.toHaveBeenCalled();
+    expect(rejected).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      reason: "admission_superseded",
+    });
+  });
+
+  async function runSupersededLateAdmissionFailure(
+    resolution: "port_rejection" | "incomplete_result",
+  ) {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    let starts = 0;
+    const admission: PbxAdmissionPort = {
+      admitCall: vi.fn(async () => {
+        starts += 1;
+        if (starts === 2) {
+          // The brand new StasisStart below reuses this same channel id
+          // and admits normally -- its admission must never be touched by
+          // the stale, now-superseded FIRST attempt's own late failure.
+          return {
+            sessionId: "session-new",
+            callAuthorityToken: "token-new",
+            lineCapability: FIXTURE_LINE_CAPABILITY,
+          };
+        }
+        await gate.promise;
+        if (resolution === "port_rejection") {
+          throw new Error("synthetic late admission rejection");
+        }
+        // "incomplete_result": resolves (does not throw) but is missing
+        // its required line capability.
+        return { sessionId: "session-old", callAuthorityToken: "token-old" };
+      }),
+    };
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    controller.on("call.admitted", admitted);
+
+    const old = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    expect(admitted).toHaveBeenCalledTimes(1);
+    const ariCallsBeforeLateFailure = ari.calls.length;
+
+    gate.resolve();
+    await old;
+
+    // Neither a late port rejection nor a late incomplete result for the
+    // stale FIRST attempt may issue any ARI action against whatever
+    // channel id it used to own -- that id now belongs to the NEW,
+    // already-admitted call.
+    expect(ari.calls.slice(ariCallsBeforeLateFailure)).toEqual([]);
+    const internalCalls = (
+      controller as unknown as {
+        calls: Map<string, { sessionId?: string }>;
+      }
+    ).calls;
+    expect(internalCalls.has("chan-1")).toBe(true);
+    expect(internalCalls.get("chan-1")?.sessionId).toBe("session-new");
+  }
+
+  it("preserves a brand new reservation on the same channel id when a stale, superseded admission attempt's own PORT REJECTION resolves late (Codex review c94a1144f, finding 2)", async () => {
+    await runSupersededLateAdmissionFailure("port_rejection");
+  });
+
+  it("preserves a brand new reservation on the same channel id when a stale, superseded admission attempt's own INCOMPLETE (missing line capability) result resolves late (Codex review c94a1144f, finding 2)", async () => {
+    await runSupersededLateAdmissionFailure("incomplete_result");
+  });
+
+  describe("handleExternalMediaTextFrame (the chan_websocket WS transport, independent of ARI events)", () => {
+    async function admittedControllerWithMediaConnection() {
+      const ari = new FakeAriClient();
+      const admission = fakeAdmissionPort(() => ({
+        sessionId: "session-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }));
+      const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+      await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+      // The connection id this controller itself registered from ARI's own
+      // createExternalMediaChannel response (em-1 -> conn-em-1, see
+      // FakeAriClient.createExternalMediaChannel).
+      return { controller, connectionId: "conn-em-1" };
+    }
+
+    it("accepts a MEDIA_START frame whose connection_id matches the registered ExternalMedia connection and returns the correlated sessionId", async () => {
+      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const result = controller.handleExternalMediaTextFrame(
+        connectionId,
+        buildMediaStartText({
+          connectionId,
+          channel: `WebSocket/${connectionId}/1`,
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      );
+      expect(result).toEqual({ kind: "media_start", sessionId: "session-1" });
+    });
+
+    it("rejects a replayed MEDIA_START on the same connection", async () => {
+      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const text = buildMediaStartText({
+        connectionId,
+        channel: `WebSocket/${connectionId}/1`,
+        format: "ulaw",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      });
+      controller.handleExternalMediaTextFrame(connectionId, text);
+      const replay = controller.handleExternalMediaTextFrame(connectionId, text);
+      expect(replay).toEqual({ kind: "rejected", reason: "replayed_media_start" });
+    });
+
+    it("rejects a MEDIA_START whose embedded connection_id does not match the transport-provided one (cross-tenant/fake header guard)", async () => {
+      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const result = controller.handleExternalMediaTextFrame(
+        connectionId,
+        buildMediaStartText({
+          connectionId: "someone-elses-connection",
+          channel: "WebSocket/someone-elses-connection/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      );
+      expect(result).toEqual({
+        kind: "rejected",
+        reason: "connection_id_mismatch",
+      });
+    });
+
+    it("rejects a MEDIA_START on a connection id this controller never registered (unknown peer)", () => {
+      const ari = new FakeAriClient();
+      const admission = fakeAdmissionPort(() => ({
+        sessionId: "session-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }));
+      const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+      const result = controller.handleExternalMediaTextFrame(
+        "never-registered",
+        buildMediaStartText({
+          connectionId: "never-registered",
+          channel: "WebSocket/never-registered/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      );
+      expect(result).toEqual({ kind: "rejected", reason: "unknown_connection_id" });
+    });
+
+    it("recognizes XOFF/XON flow-control frames on the registered connection and emits them as media events", async () => {
+      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const xoff = vi.fn();
+      const xon = vi.fn();
+      controller.on("media.xoff", xoff);
+      controller.on("media.xon", xon);
+
+      expect(controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XOFF")).toEqual({
+        kind: "xoff",
+      });
+      expect(controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XON")).toEqual({
+        kind: "xon",
+      });
+      expect(xoff).toHaveBeenCalledWith({ connectionId });
+      expect(xon).toHaveBeenCalledWith({ connectionId });
+    });
+
+    it("rejects an unrecognized text frame rather than guessing", async () => {
+      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const result = controller.handleExternalMediaTextFrame(
+        connectionId,
+        "SOMETHING_ELSE",
+      );
+      expect(result).toEqual({
+        kind: "rejected",
+        reason: "unrecognized_text_frame",
+      });
+    });
+  });
+});
+
+describe("UV-PBX-002: PbxCallAuthorityVerifier (VoiceCallAuthorityVerifier production wiring)", () => {
+  it("delegates a well-formed token to the injected verify function and returns its claims", async () => {
+    const verify = vi.fn(async () => ({
+      principalId: "p1",
+      sessionId: "s1",
+      epoch: 1,
+      scope: undefined,
+    }));
+    const verifier = new PbxCallAuthorityVerifier(verify as any);
+    const claims = await verifier.verifySessionAuthority("tok-1", "admit");
+    expect(verify).toHaveBeenCalledWith("tok-1", "admit");
+    expect(claims.sessionId).toBe("s1");
+  });
+
+  it("fails closed on a missing token without ever calling the injected verify function", async () => {
+    const verify = vi.fn();
+    const verifier = new PbxCallAuthorityVerifier(verify as any);
+    await expect(verifier.verifySessionAuthority("", "admit")).rejects.toThrow(
+      VoiceCallAuthorityError,
+    );
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it("wraps a non-VoiceCallAuthorityError rejection from the verify function into VoiceCallAuthorityError", async () => {
+    const verify = vi.fn(async () => {
+      throw new Error("network boom");
+    });
+    const verifier = new PbxCallAuthorityVerifier(verify as any);
+    await expect(
+      verifier.verifySessionAuthority("tok-1", "admit"),
+    ).rejects.toThrow(VoiceCallAuthorityError);
+  });
+
+  it("propagates a VoiceCallAuthorityError from the verify function unchanged", async () => {
+    const original = new VoiceCallAuthorityError(
+      "VOICE_PBX_CALL_AUTHORITY_OPERATION_MISMATCH",
+      "wrong operation",
+    );
+    const verify = vi.fn(async () => {
+      throw original;
+    });
+    const verifier = new PbxCallAuthorityVerifier(verify as any);
+    await expect(
+      verifier.verifySessionAuthority("tok-1", "finalize"),
+    ).rejects.toBe(original);
+  });
+});
+
+/** Synthetic double for the real ARI-event/ExternalMedia WebSocket
+ * transport (`PbxWebSocketLike`) -- the only network boundary
+ * `AriEventStreamClient`/`ExternalMediaSocket`/`PbxGateway` have. Records
+ * every outbound `send`/`close` and lets a test fire inbound events
+ * exactly like the real socket would. */
+class FakePbxWebSocket implements PbxWebSocketLike {
+  readonly sent: (string | Uint8Array)[] = [];
+  closed = false;
+  closeCode: number | undefined;
+  closeReason: string | undefined;
+  url = "";
+  private readonly listeners: Record<
+    string,
+    Array<(event: PbxWebSocketEvent) => void>
+  > = {};
+
+  send(data: string | Uint8Array): void {
+    this.sent.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closed = true;
+    this.closeCode = code;
+    this.closeReason = reason;
+    this.fire("close", { code, reason });
+  }
+
+  addEventListener(
+    type: "open" | "message" | "close" | "error",
+    listener: (event: PbxWebSocketEvent) => void,
+  ): void {
+    (this.listeners[type] ??= []).push(listener);
+  }
+
+  fire(
+    type: "open" | "message" | "close" | "error",
+    event: PbxWebSocketEvent = {},
+  ): void {
+    for (const listener of this.listeners[type] ?? []) listener(event);
+  }
+}
+
+function fakePbxWebSocketFactory(created: FakePbxWebSocket[]): PbxWebSocketFactory {
+  return (url: string) => {
+    const socket = new FakePbxWebSocket();
+    socket.url = url;
+    created.push(socket);
+    return socket;
+  };
+}
+
+/** Flushes the microtask (and one macrotask) queue -- enough for the
+ * promise chains `AriEventStreamClient`/`StasisCallController`/
+ * `FakeAriClient` all build through several `await`s in a row to settle,
+ * without depending on real timers or IO. */
+function flushAsync(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry point)", () => {
+  const config = {
+    wsBaseUrl: "ws://pbx.local:8088",
+    ariUsername: "ari-user",
+    ariPassword: "ari-pass",
+    appName: "drts-voice",
+  };
+
+  it("connects to the documented ARI events URL and forwards a recognized, well-formed event to the handler", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const received: AriEvent[] = [];
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      (event) => {
+        received.push(event);
+      },
+    );
+
+    client.connect();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toContain("/ari/events");
+    expect(sockets[0]!.url).toContain("app=drts-voice");
+
+    sockets[0]!.fire("message", {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: "drts-voice",
+        args: ["0288001000"],
+        channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      }),
+    });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.type).toBe("StasisStart");
+  });
+
+  it("reports malformed JSON via onError without forwarding anything or crashing", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const received: AriEvent[] = [];
+    const errors: Error[] = [];
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      (event) => { received.push(event); },
+      (error) => errors.push(error),
+    );
+    client.connect();
+
+    expect(() =>
+      sockets[0]!.fire("message", { data: "{not valid json" }),
+    ).not.toThrow();
+
+    expect(received).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("silently ignores a well-formed ARI event of a type this worker does not model", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const received: AriEvent[] = [];
+    const errors: Error[] = [];
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      (event) => { received.push(event); },
+      (error) => errors.push(error),
+    );
+    client.connect();
+
+    sockets[0]!.fire("message", {
+      data: JSON.stringify({
+        type: "ChannelVarset",
+        channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      }),
+    });
+
+    expect(received).toHaveLength(0);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("does not forward a well-formed, modeled ARI event tagged for an unrelated Stasis application, even though this connection subscribes with subscribeAll=true", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const received: AriEvent[] = [];
+    const errors: Error[] = [];
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      (event) => { received.push(event); },
+      (error) => errors.push(error),
+    );
+    client.connect();
+
+    sockets[0]!.fire("message", {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: "some-other-app",
+        args: ["0288001000"],
+        channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      }),
+    });
+
+    expect(received).toHaveLength(0);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("closes the underlying socket on close()", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const client = new AriEventStreamClient(
+      config,
+      fakePbxWebSocketFactory(sockets),
+      () => {},
+    );
+    client.connect();
+    client.close();
+    expect(sockets[0]!.closed).toBe(true);
+  });
+});
+
+describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transport entry point)", () => {
+  async function admittedControllerAndConnection() {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    return { controller, connectionId: "conn-em-1" };
+  }
+
+  it("forwards a valid MEDIA_START through the controller and fires onReady with the correlated sessionId", async () => {
+    const { controller, connectionId } = await admittedControllerAndConnection();
+    const ws = new FakePbxWebSocket();
+    const ready = vi.fn();
+    new ExternalMediaSocket(connectionId, ws, controller, { onReady: ready });
+
+    ws.fire("message", {
+      data: buildMediaStartText({
+        connectionId,
+        channel: `WebSocket/${connectionId}/1`,
+        format: "ulaw",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      }),
+    });
+
+    expect(ready).toHaveBeenCalledWith("session-1");
+  });
+
+  it("never forwards inbound binary audio before MEDIA_START is confirmed, and forwards it correctly afterward", async () => {
+    const { controller, connectionId } = await admittedControllerAndConnection();
+    const ws = new FakePbxWebSocket();
+    const inbound = vi.fn();
+    new ExternalMediaSocket(connectionId, ws, controller, {
+      onInboundAudio: inbound,
+    });
+
+    const chunk = new Uint8Array([1, 2, 3]);
+    ws.fire("message", { data: chunk });
+    expect(inbound).not.toHaveBeenCalled();
+
+    ws.fire("message", {
+      data: buildMediaStartText({
+        connectionId,
+        channel: `WebSocket/${connectionId}/1`,
+        format: "ulaw",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      }),
+    });
+    ws.fire("message", { data: chunk });
+    expect(inbound).toHaveBeenCalledWith("session-1", chunk);
+  });
+
+  it("queues outbound audio while MEDIA_XOFF is asserted and flushes it in order on MEDIA_XON (backpressure)", async () => {
+    const { controller, connectionId } = await admittedControllerAndConnection();
+    const ws = new FakePbxWebSocket();
+    const mediaSocket = new ExternalMediaSocket(connectionId, ws, controller);
+    ws.fire("message", {
+      data: buildMediaStartText({
+        connectionId,
+        channel: `WebSocket/${connectionId}/1`,
+        format: "ulaw",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      }),
+    });
+
+    ws.fire("message", { data: "MEDIA_XOFF" });
+    const first = new Uint8Array([1]);
+    const second = new Uint8Array([2]);
+    mediaSocket.sendAudio(first);
+    mediaSocket.sendAudio(second);
+    expect(ws.sent).toEqual([]);
+
+    ws.fire("message", { data: "MEDIA_XON" });
+    expect(ws.sent).toEqual([first, second]);
+  });
+
+  it("closes the socket, sending HANGUP first, when the controller rejects a text frame", async () => {
+    const { controller } = await admittedControllerAndConnection();
+    const ws = new FakePbxWebSocket();
+    const closed = vi.fn();
+    new ExternalMediaSocket("never-registered-connection", ws, controller, {
+      onClosed: closed,
+    });
+
+    ws.fire("message", { data: "SOMETHING_ELSE" });
+
+    expect(ws.sent).toEqual(["HANGUP"]);
+    expect(ws.closed).toBe(true);
+  });
+});
+
+describe("UV-PBX-002: PbxGateway (admission, media correlation, audio relay and DTMF through the real composed entry points)", () => {
+  it("drives a full call -- ARI admission, ExternalMedia pairing, bidirectional audio and DTMF -- through the actual composition, doubling only the ARI/WS transports and the admission port", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const ariSockets: FakePbxWebSocket[] = [];
+    const mediaSockets: FakePbxWebSocket[] = [];
+    const gateway = new PbxGateway(
+      {
+        stasisAppName: "drts-voice",
+        carrierEndpointName: "carrier-trunk",
+        negotiatedFormat: "ulaw",
+        ariHttpBaseUrl: "http://pbx.local:8088",
+        ariWsBaseUrl: "ws://pbx.local:8088",
+        ariUsername: "ari-user",
+        ariPassword: "ari-pass",
+      },
+      ari,
+      admission,
+      fakePbxWebSocketFactory(mediaSockets),
+      fakePbxWebSocketFactory(ariSockets),
+    );
+
+    const ready = vi.fn();
+    const audioInbound = vi.fn();
+    const dtmf = vi.fn();
+    gateway.on("media.ready", ready);
+    gateway.on("audio.inbound", audioInbound);
+    gateway.controller.on("call.dtmf", dtmf);
+
+    gateway.start();
+    expect(ariSockets).toHaveLength(1);
+
+    // The inbound call arrives entirely through the real ARI event-stream
+    // entry point (a JSON text frame), not a direct call into the
+    // controller.
+    ariSockets[0]!.fire("message", {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: "drts-voice",
+        args: ["0288001000", "0912345678"],
+        channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      }),
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(mediaSockets).toHaveLength(1);
+    expect(mediaSockets[0]!.url).toContain("/media/conn-em-1");
+
+    mediaSockets[0]!.fire("message", {
+      data: buildMediaStartText({
+        connectionId: "conn-em-1",
+        channel: "WebSocket/conn-em-1/1",
+        format: "ulaw",
+        optimalFrameSize: 160,
+        ptimeMs: 20,
+      }),
+    });
+    expect(ready).toHaveBeenCalledWith({ sessionId: "session-1" });
+
+    const inboundChunk = new Uint8Array([9, 9, 9]);
+    mediaSockets[0]!.fire("message", { data: inboundChunk });
+    expect(audioInbound).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      chunk: inboundChunk,
+    });
+
+    const outboundChunk = new Uint8Array([1, 2]);
+    gateway.sendAudio("session-1", outboundChunk);
+    expect(mediaSockets[0]!.sent).toContainEqual(outboundChunk);
+
+    // DTMF, also entirely through the real ARI event-stream entry point.
+    ariSockets[0]!.fire("message", {
+      data: JSON.stringify({
+        type: "ChannelDtmfReceived",
+        application: "drts-voice",
+        channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+        digit: "5",
+      }),
+    });
+    expect(dtmf).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      digit: "5",
+    });
+
+    gateway.stop();
+    expect(ariSockets[0]!.closed).toBe(true);
+    expect(mediaSockets[0]!.closed).toBe(true);
+  });
+});

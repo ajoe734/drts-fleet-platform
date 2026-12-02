@@ -1,3 +1,4 @@
+import { applyFixtureBookingTime } from "../helpers/booking-time";
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -90,7 +91,7 @@ async function book(renderer: any, map = false) {
       await press(renderer, `booking-${field}-search`);
       await press(renderer, `booking-${field}-candidate-${candidate}`);
     }
-  await enter(renderer, "booking-time", "2099-10-15T12:00");
+  await applyFixtureBookingTime(renderer, "2099-10-15T12:00");
   await press(renderer, "booking-quote");
   await press(renderer, "booking-confirm-checkbox");
   await press(renderer, "booking-submit");
@@ -125,6 +126,8 @@ describe("Rendered demo application with production screens and SDK plus explici
     await press(renderer, "native-submit-rating");
     expect((await runtime.passenger.getRide(id)).ride.rating?.score).toBe(2);
     expect(scenario.complaints(id)).toHaveLength(1);
+    await press(renderer, "app-nav-home");
+    await press(renderer, "app-nav-account");
     await press(renderer, "app-nav-history");
     expect(exists(renderer, `history-open-${id}`)).toBe(true);
     await press(renderer, `history-open-${id}`);

@@ -1,3 +1,4 @@
+import { applyFixtureBookingTime } from "../helpers/booking-time";
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -472,11 +473,11 @@ describe("mounted Native push integration", () => {
       return undefined;
     });
     const { r } = await mount(f, { notifications: push.ports });
+    await press(r, "app-nav-account");
     await press(r, "app-enable-notifications");
     push.ports.store.read = async () => {
       throw new Error("injected device-store outage");
     };
-    await press(r, "app-nav-account");
     await press(r, "account-logout");
     expect(f.stored()).toBeNull();
     expect(present(r, "app-login")).toBe(true);
@@ -493,6 +494,9 @@ describe("mounted Native push integration", () => {
     const { r } = await mount(f, { notifications: push.ports });
     expect(push.request).not.toHaveBeenCalled();
     expect(push.token).not.toHaveBeenCalled();
+    expect(present(r, "app-enable-notifications")).toBe(false);
+    expect(present(r, "app-push-status")).toBe(false);
+    await press(r, "app-nav-account");
     await press(r, "app-enable-notifications");
     expect(push.request).toHaveBeenCalledTimes(1);
     expect(push.token).toHaveBeenCalledTimes(1);
@@ -529,8 +533,8 @@ describe("mounted Native push integration", () => {
       return undefined;
     });
     const { r } = await mount(f, { notifications: push.ports });
-    await press(r, "app-enable-notifications");
     await press(r, "app-nav-account");
+    await press(r, "app-enable-notifications");
     await press(r, "account-logout");
     const removal = f.calls.findIndex(
       (c) =>
@@ -552,6 +556,7 @@ describe("mounted Native push integration", () => {
         : undefined,
     );
     const { r } = await mount(f, { notifications: push.ports });
+    await press(r, "app-nav-account");
     await press(r, "app-enable-notifications");
     await act(async () => {
       push.click({ ride_ref: "one" });
@@ -561,6 +566,28 @@ describe("mounted Native push integration", () => {
     expect(f.calls.some((c) => c.url.endsWith("/rides/one"))).toBe(true);
     await act(() => r.unmount());
     expect(push.unsub).toHaveBeenCalledTimes(3);
+  });
+  it("a tapped notice whose ride cannot be read says so on the screen the passenger is on", async () => {
+    const push = notificationPorts();
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/push-devices") && options?.method === "POST")
+        return success({ deviceId: "fixture-device" });
+      if (url.endsWith("/rides/missing")) return fault(503, "unavailable");
+      return undefined;
+    });
+    const { r } = await mount(f, { notifications: push.ports });
+    await press(r, "app-nav-account");
+    await press(r, "app-enable-notifications");
+    await press(r, "app-nav-home");
+    expect(present(r, "booking-reservation-only")).toBe(true);
+    await act(async () => {
+      push.click({ ride_ref: "missing" });
+      await flush();
+    });
+    expect(present(r, "app-ride")).toBe(false);
+    // The exact copy depends on where the push client gave up; what matters
+    // here is that the passenger sees it outside the account page.
+    expect(text(r, "app-push-notice")).toMatch(/\S/);
   });
 });
 async function enter(r: any, id: string, value: string) {
@@ -574,7 +601,21 @@ function present(r: any, id: string) {
 function text(r: any, id: string) {
   return r.root.findByProps({ testID: id }).children.join("");
 }
+async function openAccount(r: any) {
+  if (present(r, "app-nav-payment")) return;
+  if (present(r, "app-ride")) await press(r, "app-nav-home");
+  await press(r, "app-nav-account");
+}
+async function openHistory(r: any) {
+  await openAccount(r);
+  await press(r, "app-nav-history");
+}
+async function openPayment(r: any) {
+  await openAccount(r);
+  await press(r, "app-nav-payment");
+}
 async function login(r: any) {
+  await press(r, "auth-channel-email");
   await enter(r, "auth-target", "fixture@example.invalid");
   await press(r, "auth-request-otp");
   await enter(r, "auth-code", "123456");
@@ -587,14 +628,20 @@ describe("Native application composition through production components/SDK and o
     const { r, runtime } = await mount(f);
     const firstClient = runtime.passenger;
     expect(present(r, "booking-reservation-only")).toBe(true);
+    expect(present(r, "app-nav-history")).toBe(false);
+    expect(present(r, "app-nav-payment")).toBe(false);
     expect(f.store.read).toHaveBeenCalledTimes(1);
-    await press(r, "app-nav-history");
+    await openHistory(r);
+    await press(r, "app-nav-account");
+    await press(r, "app-nav-home");
+    expect(present(r, "booking-reservation-only")).toBe(true);
+    await openHistory(r);
     await press(r, "history-open-one");
     expect(present(r, "native-p5-screen")).toBe(true);
     expect(present(r, "app-events-skipped")).toBe(true);
-    await press(r, "app-nav-payment");
+    await openPayment(r);
     expect(present(r, "payment-method-card-A")).toBe(true);
-    await press(r, "app-nav-account");
+    await openAccount(r);
     await press(r, "account-logout");
     expect(present(r, "app-login")).toBe(true);
     expect(f.stored()).toBeNull();
@@ -612,9 +659,9 @@ describe("Native application composition through production components/SDK and o
       refreshToken: "fixture-refresh-B",
     };
     await login(r);
-    expect(text(r, "app-account-label")).toBe("示意乙");
+    expect(runtime.getSnapshot().account?.displayName).toBe("示意乙");
     expect(runtime.passenger).not.toBe(firstClient);
-    await press(r, "app-nav-history");
+    await openHistory(r);
     expect(f.calls.at(-1)?.options?.headers?.Authorization).toBe(
       "Bearer fixture-access-B",
     );
@@ -630,6 +677,7 @@ describe("Native application composition through production components/SDK and o
       f.persist(pair);
     });
     const { r } = await mount(f);
+    await press(r, "auth-channel-email");
     await enter(r, "auth-target", "fixture@example.invalid");
     await press(r, "auth-request-otp");
     await enter(r, "auth-code", "123456");
@@ -647,10 +695,12 @@ describe("Native application composition through production components/SDK and o
       await flush();
     });
     expect(present(r, "booking-reservation-only")).toBe(true);
-    await press(r, "app-nav-account");
+    await openAccount(r);
     await enter(r, "account-name", "更新名稱");
     await press(r, "account-save");
-    expect(text(r, "app-account-label")).toBe("更新名稱");
+    expect(r.root.findByProps({ testID: "account-name" }).props.value).toBe(
+      "更新名稱",
+    );
     await press(r, "account-open-delete");
     await press(r, "account-confirm-delete");
     expect(f.stored()).toBeNull();
@@ -676,7 +726,7 @@ describe("Native application composition through production components/SDK and o
       return undefined;
     });
     const { r } = await mount(f);
-    await press(r, "app-nav-history");
+    await openHistory(r);
     expect(present(r, "history-row-one")).toBe(true);
     expect(f.stored()?.accessToken).toBe("fixture-rotated");
     expect(f.calls.at(-1)?.options?.headers?.Authorization).toBe(
@@ -699,7 +749,7 @@ describe("Native application composition through production components/SDK and o
       url.includes("/rides?") ? fault(403, "forbidden") : undefined,
     );
     const { r, runtime } = await mount(f);
-    await press(r, "app-nav-history");
+    await openHistory(r);
     expect(present(r, "history-error")).toBe(true);
     expect(runtime.getSnapshot().phase).toBe("active");
     expect(f.stored()).toEqual(PAIR);
@@ -733,7 +783,7 @@ describe("Native application composition through production components/SDK and o
       },
     };
     const { r } = await mount(f, { events });
-    await press(r, "app-nav-history");
+    await openHistory(r);
     await press(r, "history-open-one");
     expect(requests[0]?.url).toBe(`${BASE}/api/passenger-app/rides/one/events`);
     expect(requests[0]?.headers.Authorization).toBe(
@@ -745,7 +795,7 @@ describe("Native application composition through production components/SDK and o
     });
     expect(present(r, "native-cancelled-card")).toBe(true);
     expect(present(r, "native-cancel-ride")).toBe(false);
-    await press(r, "app-nav-account");
+    await openAccount(r);
     expect(requests[0]?.aborted).toBe(1);
     expect(listeners.size).toBe(0);
     await press(r, "account-logout");
@@ -770,7 +820,7 @@ describe("Native application composition through production components/SDK and o
       files,
     };
     const { r } = await mount(f, { receipts });
-    await press(r, "app-nav-history");
+    await openHistory(r);
     await press(r, "history-open-one");
     expect(present(r, "native-download-html")).toBe(true);
     expect(present(r, "native-download-pdf")).toBe(false);
@@ -796,7 +846,7 @@ describe("Native application composition through production components/SDK and o
       return undefined;
     });
     const { r } = await mount(f);
-    await press(r, "app-nav-history");
+    await openHistory(r);
     let opening!: Promise<void>;
     await act(async () => {
       opening = r.root
@@ -804,7 +854,7 @@ describe("Native application composition through production components/SDK and o
         .props.onPress();
       await flush();
     });
-    await press(r, "app-nav-payment");
+    await openPayment(r);
     await act(async () => {
       gate.resolve();
       await opening;
@@ -831,7 +881,7 @@ describe("Native application composition through production components/SDK and o
         appState: { currentState: () => "active", subscribe: () => () => {} },
       },
     });
-    await press(r, "app-nav-history");
+    await openHistory(r);
     let opening!: Promise<void>;
     await act(async () => {
       opening = r.root
@@ -839,7 +889,7 @@ describe("Native application composition through production components/SDK and o
         .props.onPress();
       await flush();
     });
-    await press(r, "app-nav-history");
+    await openHistory(r);
     await press(r, "history-open-two");
     await act(async () => {
       gate.resolve();
@@ -861,7 +911,7 @@ describe("Native application composition through production components/SDK and o
       await press(r, `booking-${field}-search`);
       await press(r, `booking-${field}-candidate-${id}`);
     }
-    await enter(r, "booking-time", "2099-10-11T12:00");
+    await applyFixtureBookingTime(r, "2099-10-11T12:00");
     await press(r, "booking-quote");
     await press(r, "booking-confirm-checkbox");
     await press(r, "booking-submit");
@@ -935,7 +985,7 @@ describe("Native application composition through production components/SDK and o
     });
     f.state.views = [ride("one", "on_trip")];
     const { r, runtime } = await mount(f);
-    await press(r, "app-nav-history");
+    await openHistory(r);
     await press(r, "history-open-one");
     expect(present(r, "app-events-skipped")).toBe(true);
     expect(runtime.getSnapshot().ride?.order.status).toBe("on_trip");
@@ -1007,7 +1057,7 @@ describe("Native application composition through production components/SDK and o
         appState: { currentState: () => "active", subscribe: () => () => {} },
       },
     });
-    await press(r, "app-nav-history");
+    await openHistory(r);
     let opening!: Promise<void>;
     await act(async () => {
       opening = r.root

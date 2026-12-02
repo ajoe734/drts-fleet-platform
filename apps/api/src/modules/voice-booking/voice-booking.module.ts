@@ -21,6 +21,7 @@ import { IdempotencyModule } from "../../common/idempotency";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceLineScopeService } from "./voice-line-scope.service";
+import { VoicePbxAdmissionService } from "./voice-pbx-admission.service";
 import { VoiceCheckpointRepository } from "./voice-checkpoint.repository";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
@@ -133,6 +134,7 @@ import {
     VoiceBookingRepository,
     VoiceBookingAuthorizationService,
     VoiceLineScopeService,
+    VoicePbxAdmissionService,
     VoiceDispatchProjectionService,
     VoiceSessionRepository,
     VoiceSessionService,

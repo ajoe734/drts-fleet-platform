@@ -1,0 +1,11 @@
+# DRTS Voice PBX pilot — Asterisk build/module manifest (offline render template)
+# Static validation only; this file documents the exact pinned Asterisk
+# release and module set the pilot image must build/install. It intentionally
+# has no config-driven tokens: the pin is fixed in lib/constants.ts, not
+# derived from deploy-time input, so the deployed Asterisk build is
+# reproducible across runs instead of tracking whatever "latest" resolves to.
+asterisk:
+  pinnedVersion: {{ASTERISK_PINNED_VERSION}}
+  pinnedPackage: {{ASTERISK_PINNED_PACKAGE}}
+  requiredModules: {{ASTERISK_REQUIRED_MODULES_YAML_LIST}}
+installFromUnpinnedLatest: false
