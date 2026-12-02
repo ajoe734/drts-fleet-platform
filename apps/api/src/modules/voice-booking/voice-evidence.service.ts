@@ -7,6 +7,9 @@ import {
   CheckpointJournalError,
   VoiceCheckpointRepository,
 } from "./voice-checkpoint.repository";
+import { VoiceCapabilityGuard } from "../../common/auth";
+import { assertVoiceCapabilityScope } from "../../common/auth/voice-capability.service";
+import { DEFAULT_VOICE_POLICY_VERSION } from "./voice-policy.service";
 
 export interface EvidenceBinding {
   scope: {
@@ -69,6 +72,88 @@ export interface VoiceEvidenceAccess {
     binding: EvidenceBinding;
     policyVersion: string;
   } | null>;
+}
+
+/**
+ * UV-REC-002: the production `VoiceEvidenceAccess` -- reuses the same
+ * `session_execute` capability pattern `VOICE_CONFIRMATION_ACCESS`
+ * (`voice-booking.module.ts`) already authenticates with, never a
+ * caller-declared binding. The recording `scope` (brandId/callId/
+ * recordingId/legId) is read back from this session's own durable
+ * `voice.recording_continuation_event` journal
+ * (`VoiceBookingRepository.readRecordingContinuation`) -- never guessed or
+ * accepted from the request; the confirmation-evidence identity
+ * (`snapshotHash`/`readbackPlaybackId`/`mediaEpoch`) is read back from this
+ * session's own active `create_owned_order` intent/confirmation row (the
+ * same `findActiveCreateIntent`/`findActiveConfirmation` pair
+ * `VoiceConfirmationService` itself already reads), never embedded in or
+ * trusted from the caller's own request. Resolves `null` (never throws) on
+ * any unauthenticated/stale/missing-evidence case, leaving
+ * `VoiceEvidenceService.verify`'s own existing fail-closed behavior
+ * unchanged -- a plain exported factory (not inlined in the DI module) so
+ * it stays directly callable from a unit test/probe without booting the
+ * full Nest module graph, the same convention
+ * `createVoiceMediaRecordingAdapter` below already uses.
+ */
+export function createVoiceEvidenceAccess(
+  guard: Pick<VoiceCapabilityGuard, "authenticate">,
+  repository: Pick<
+    VoiceBookingRepository,
+    | "findSessionById"
+    | "findActiveCreateIntent"
+    | "findActiveConfirmation"
+    | "readRecordingContinuation"
+  >,
+): VoiceEvidenceAccess {
+  return {
+    async resolve(credential, callId, recordingId) {
+      let claims;
+      try {
+        claims = await guard.authenticate({ authorization: credential });
+        assertVoiceCapabilityScope(claims, "session_execute");
+      } catch {
+        return null;
+      }
+      const session = await repository.findSessionById(claims.voiceSessionId);
+      if (
+        !session ||
+        session.callId !== callId ||
+        session.resourceScopeId !== claims.resourceScopeId ||
+        session.routeProfileVersion !== claims.routeProfileVersion ||
+        session.leaseEpoch !== claims.leaseEpoch
+      ) {
+        return null;
+      }
+      const intent = await repository.findActiveCreateIntent(
+        session.voiceSessionId,
+      );
+      if (!intent) return null;
+      const confirmation = await repository.findActiveConfirmation(
+        intent.intentId,
+        intent.currentDraftVersion,
+        intent.action,
+      );
+      if (!confirmation) return null;
+      const events = await repository.readRecordingContinuation(
+        session.voiceSessionId,
+      );
+      const match = events.find(
+        (event) =>
+          event.scope.callId === callId &&
+          event.scope.recordingId === recordingId,
+      );
+      if (!match) return null;
+      return {
+        binding: {
+          scope: { ...match.scope },
+          snapshotHash: confirmation.snapshotHash,
+          readbackPlaybackId: confirmation.readbackPlaybackId,
+          mediaEpoch: confirmation.mediaEpoch,
+        },
+        policyVersion: DEFAULT_VOICE_POLICY_VERSION,
+      };
+    },
+  };
 }
 
 /** Implemented by ConfirmedRecordingManifests in the recording worker (or its

@@ -1152,4 +1152,63 @@ export class VoicePbxAdmissionService {
       scope: parsed.scope,
     };
   }
+
+  /**
+   * UV-REC-002 / `VOICE_RECORDING_FINALIZE_AUTHORITY`: mints the narrower
+   * `finalize`-operation call-authority token `/recording/finalize`
+   * requires -- deliberately a SEPARATE token from the `admit`-operation
+   * one `admitCall` mints, never a reused/widened admission token (an
+   * `admit` token presented here is rejected by `verifyCallAuthorityToken`'s
+   * own operation check, same as a `finalize` token presented to
+   * `POST /sessions`).
+   *
+   * Called in-process by `createVoiceMediaRecordingAdapter`'s
+   * `VoiceRecordingFinalizeAuthority` (no incoming HTTP request/identity of
+   * its own -- this runs from `VoiceCommandRunnerService`'s async
+   * `finalize_recording` work-item loop), so it can never re-authenticate a
+   * live caller the way `admitCall` does. Instead it re-derives the EXACT
+   * `principalId`/`epoch` the real admission bound this session to, from
+   * this same service's own durable `voice.recording_continuation_event`
+   * journal (`VoiceBookingRepository.readRecordingContinuation`, populated
+   * by `MediaWorkerServer`'s `POST /sessions` -> `RecordingContinuation.
+   * recordAdmission` relay) -- never a fresh/guessed/caller-declared
+   * identity. `MediaWorkerServer.recordingContinuation.readAttachedAdmission`
+   * on the worker side re-derives the identical fact from the identical
+   * durable event, so the two sides agree without either trusting the other
+   * caller's say-so. Fails closed (never mints a token) when no admission
+   * event exists yet for this exact scope -- a recording that was never
+   * durably admitted with this scope can never be finalized.
+   */
+  async issueFinalizeAuthority(
+    voiceSessionId: string,
+    scope: VoicePbxRecordingScope,
+  ): Promise<{ sessionId: string; callAuthorityToken: string }> {
+    const events = await this.repository.readRecordingContinuation(
+      voiceSessionId,
+      scope,
+    );
+    const admission = events
+      .filter((event) => event.kind === "admission")
+      .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
+    if (!admission || admission.kind !== "admission") {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
+        "No durable recording admission is available for this session/scope; finalize authority cannot be issued.",
+      );
+    }
+    const ttlSeconds = Number(
+      process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS ??
+        DEFAULT_TOKEN_TTL_SECONDS,
+    );
+    const token = this.signToken({
+      principalId: admission.payload.principalId,
+      sessionId: voiceSessionId,
+      epoch: admission.payload.epoch,
+      operation: "finalize",
+      ttlSeconds,
+      scope,
+    });
+    return { sessionId: voiceSessionId, callAuthorityToken: token };
+  }
 }
