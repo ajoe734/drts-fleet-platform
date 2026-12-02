@@ -772,6 +772,24 @@ export class StasisCallController extends EventEmitter {
         channelId: inboundChannelId,
         sessionId: call.sessionId,
       });
+    } else if (call.carrierLegId && call.lineCapability?.token) {
+      // UV-REC-002: the positive counterpart of `call.recording_not_eligible`
+      // above -- a NEW event (nothing previously consumed it), so it carries
+      // whatever a real consent driver (`../recording-consent-flow.ts`)
+      // needs to play the disclosure and submit the matching evidence
+      // itself, rather than requiring that driver to race this call's own
+      // synchronous `recording_not_eligible` emission above. Withheld
+      // entirely (never emitted bare) when either fact this call's own
+      // `activateAuthorizedRecording` already requires -- `carrierLegId`,
+      // the admitted session capability -- is missing; that call stays
+      // merely "not yet actionable", never a fabricated eligible signal a
+      // driver could act on with an incomplete identity.
+      this.emit("call.recording_eligible", {
+        channelId: inboundChannelId,
+        sessionId: call.sessionId,
+        carrierLegId: call.carrierLegId,
+        capabilityToken: call.lineCapability.token,
+      });
     }
   }
 

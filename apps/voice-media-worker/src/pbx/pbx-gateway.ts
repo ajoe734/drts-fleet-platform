@@ -144,6 +144,7 @@ export class PbxGateway extends EventEmitter {
     // `RecordingContinuationSource` -- the only consumer of this call's
     // directional-recording completion facts.
     for (const name of [
+      "call.recording_eligible",
       "call.recording_armed",
       "call.recording_not_eligible",
       "call.recording_setup_failed",
