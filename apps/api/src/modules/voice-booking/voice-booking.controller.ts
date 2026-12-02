@@ -48,6 +48,10 @@ import {
 import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import {
+  VoicePbxAdmissionService,
+  type VoicePbxCallAuthorityOperation,
+} from "./voice-pbx-admission.service";
+import {
   handOffOnKeypress,
   isHumanHandoffKeypress,
 } from "./voice-dtmf-handoff";
@@ -103,6 +107,8 @@ export class VoiceBookingController {
     private readonly voiceConfirmationService?: VoiceConfirmationService,
     @Optional()
     private readonly frequentPlaces?: CallcenterFrequentPlacesService,
+    @Optional()
+    private readonly voicePbxAdmissionService?: VoicePbxAdmissionService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -340,6 +346,85 @@ export class VoiceBookingController {
       }),
     });
     return toApiSuccessEnvelope(result.data, requestId);
+  }
+
+  /**
+   * SD §4.1 step 2 / §4.3: the real, previously-missing provider webhook
+   * that turns a trusted PJSIP trunk/account + DID admission fact into the
+   * call-authority token the ARI controller
+   * (apps/voice-media-worker/src/pbx/stasis-call-controller.ts) hands to
+   * `MediaWorkerServer`'s `POST /sessions`
+   * (apps/voice-media-worker/src/server/media-worker-server.ts).
+   * `providerAccountId`/`dnis`/`providerCallId` are never caller-declared
+   * SIP headers or body-asserted identity -- the ARI controller derives
+   * them from Asterisk's own verified channel identity (the matched
+   * PJSIP endpoint name, the Stasis `EXTEN` dialplan argument, and the
+   * channel's own id) before this is ever called, and
+   * `VoicePbxAdmissionService.admitCall` resolves the rest exclusively
+   * through `VoiceLineScopeService.resolveLineScope` (fails closed on an
+   * unknown/cross-tenant/ambiguous trunk+DID pair) plus its own durable
+   * per-call idempotency ledger. Gated the same way `issueCapability`
+   * above is (`RequireRealms("system")` + `voice:capability:issue`):
+   * reusing this existing scope rather than defining a dedicated one is
+   * deliberate -- a new IAM scope constant would belong in
+   * packages/contracts, outside this task's write_scopes -- but
+   * `admitCall` itself still re-checks it explicitly rather than relying
+   * on the guard alone, the same defense-in-depth convention
+   * `VoiceCapabilityService.issue` already follows.
+   */
+  @Post("pbx/admissions")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async admitPbxCall(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body()
+    body: { providerAccountId: string; dnis: string; providerCallId: string },
+    @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
+  ) {
+    const service = this.requireVoiceApplicationDependency(
+      this.voicePbxAdmissionService,
+      "voicePbxAdmissionService",
+    );
+    const result = await service.admitCall(
+      identity,
+      {
+        providerAccountId: body.providerAccountId,
+        dnis: body.dnis,
+        providerCallId: body.providerCallId,
+      },
+      idempotencyKey,
+    );
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  /**
+   * The verification half of the same boundary: `apps/voice-media-worker`
+   * has no DB or signing-key material of its own, so its
+   * `VoiceCallAuthorityVerifier` implementation
+   * (apps/voice-media-worker/src/pbx/pbx-call-authority-verifier.ts)
+   * resolves a presented call-authority token through this route instead
+   * of verifying it offline. Operation-scoped per
+   * `VoiceCallAuthorityVerifier.verifySessionAuthority`'s own contract: a
+   * genuine, unexpired token minted for a different operation is still
+   * rejected.
+   */
+  @Post("pbx/call-authority/verify")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  verifyPbxCallAuthority(
+    @Body() body: { token: string; operation: VoicePbxCallAuthorityOperation },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const service = this.requireVoiceApplicationDependency(
+      this.voicePbxAdmissionService,
+      "voicePbxAdmissionService",
+    );
+    const claims = service.verifyCallAuthorityToken(
+      body.token,
+      body.operation,
+    );
+    return toApiSuccessEnvelope({ claims }, requestId);
   }
 
   /**

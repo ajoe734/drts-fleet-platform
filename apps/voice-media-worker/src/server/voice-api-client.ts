@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   VoiceCapabilityScope,
   VoiceRecordingContinuationEvent,
@@ -397,6 +398,93 @@ export class VoiceApiClient {
     );
   }
 
+  /**
+   * UV-PBX-002: the real network half of `PbxAdmissionPort`
+   * (apps/voice-media-worker/src/pbx/stasis-call-controller.ts) --
+   * exchanges this worker's own stage-1 workload identity for apps/api's
+   * `VoicePbxAdmissionService.admitCall` result (SD §4.1 step 2's
+   * previously-missing provider webhook). `admission` carries only the
+   * facts the ARI controller itself derived from Asterisk's own verified
+   * channel identity (the matched PJSIP endpoint, the Stasis `EXTEN`
+   * argument, and the channel's own id as `providerCallId`) -- this
+   * client adds no authority of its own beyond the workload identity
+   * token every other call here already uses.
+   */
+  async admitPbxCall(
+    admission: {
+      providerAccountId: string;
+      dnis: string;
+      providerCallId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    sessionId: string;
+    callAuthorityToken: string;
+    epoch: number;
+    expiresIn: number;
+    lineBindingId: string;
+    brandId: string;
+    /** The real `voice-tool-gateway` capability apps/api's
+     * `VoicePbxAdmissionService.admitCall` mints via the existing
+     * `VoiceCapabilityService.issue`, bound to this call's canonical
+     * session/scope/route-version/lease -- the same envelope shape
+     * `issueCapability` above already returns. */
+    lineCapability: VoiceCapabilityTokenEnvelope;
+  }> {
+    // Use the same provider-call key as the API admission ledger.
+    const idempotencyKey = createHash("sha256")
+      .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
+      .digest("hex");
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      "/callcenter/voice/pbx/admissions",
+      admission,
+      signal,
+      idempotencyKey,
+    );
+  }
+
+  /**
+   * The verification half of the same boundary -- backs
+   * `apps/voice-media-worker/src/pbx/pbx-call-authority-verifier.ts`'s
+   * production `VoiceCallAuthorityVerifier`, since this worker holds no
+   * signing-key material of its own and must resolve a presented
+   * call-authority token through apps/api instead of verifying it
+   * offline.
+   */
+  async verifyPbxCallAuthority(
+    token: string,
+    operation: "admit" | "finalize",
+    signal?: AbortSignal,
+  ): Promise<{
+    principalId: string;
+    sessionId: string;
+    epoch: number;
+    scope: { brandId: string; callId: string; recordingId: string; legId: string } | undefined;
+  }> {
+    const result = await this.requestWithWorkloadIdentity<{
+      claims: {
+        principalId: string;
+        sessionId: string;
+        epoch: number;
+        scope:
+          | {
+              brandId: string;
+              callId: string;
+              recordingId: string;
+              legId: string;
+            }
+          | undefined;
+      };
+    }>(
+      "POST",
+      "/callcenter/voice/pbx/call-authority/verify",
+      { token, operation },
+      signal,
+    );
+    return result.claims;
+  }
+
   async getSession(
     voiceSessionId: string,
     signal?: AbortSignal,
@@ -586,6 +674,7 @@ export class VoiceApiClient {
     path: string,
     body: unknown,
     signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<T> {
     signal?.throwIfAborted();
     const token = await this.raceAgainstAbort(
@@ -593,7 +682,14 @@ export class VoiceApiClient {
       this.workloadTokenSource.getToken(signal),
     );
     signal?.throwIfAborted();
-    return this.request<T>(method, path, token, body, signal);
+    return this.request<T>(
+      method,
+      path,
+      token,
+      body,
+      signal,
+      idempotencyKey,
+    );
   }
 
   private async request<T>(
@@ -602,6 +698,7 @@ export class VoiceApiClient {
     bearerToken: string,
     body: unknown,
     signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<T> {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
@@ -613,6 +710,9 @@ export class VoiceApiClient {
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${bearerToken}`,
+            ...(idempotencyKey === undefined
+              ? {}
+              : { "idempotency-key": idempotencyKey }),
           },
           body: JSON.stringify(body),
           signal: signal ?? null,
