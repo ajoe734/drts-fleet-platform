@@ -3,7 +3,10 @@ import { isStrictVoiceMediaEnvironment } from "./server/environment";
 import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
 import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
-import { composeVoiceDialogueProvider } from "./dialogue/dialogue-provider-composition";
+import {
+  composeVoiceDialogueProvider,
+  composeNativeVoiceDuplexSessionFactory,
+} from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
 import type {
   RecordingContinuationSource,
@@ -15,6 +18,15 @@ import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
+import {
+  attachNativeVoiceCallBridge,
+  composeNativeVoiceRoute,
+} from "./server/native-voice-route";
+import type { VoiceMediaOutputFence } from "./media/output-fence";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceTransportFactory,
+} from "./providers/native-voice/duplex-transport";
 
 /** The same canonical resolver consumed by main and socket-free composition. */
 export function createVoiceSessionBindingResolver(
@@ -56,6 +68,30 @@ async function main(
   options: {
     recordingSource?: RecordingContinuationSource;
     callAuthorityVerifier?: VoiceCallAuthorityVerifier;
+    /** Builds this call's own native (speech-to-speech) duplex session
+     * for `attachNativeVoiceCallBridge` below. Absent in every real
+     * invocation of `main()` today -- no verified native-voice provider
+     * account or real network transport exists yet (UV-EXEC-027/028; see
+     * `./providers/native-voice/openai-realtime-duplex-session.ts`'s own
+     * doc) -- which keeps the native route off regardless of
+     * `VOICE_NATIVE_ROUTE_ENABLED`. Tests inject a fake transport through
+     * this same seam to exercise the real `PbxGateway` ->
+     * `NativeVoiceCallRoute` wiring below, the same convention
+     * `callAuthorityVerifier` already uses. */
+    nativeVoiceDuplexSessionFactory?: (
+      sessionId: string,
+      fence: VoiceMediaOutputFence,
+    ) => NativeAudioDuplexSession;
+    /** A real network transport for `composeNativeVoiceDuplexSessionFactory`
+     * (`./dialogue/dialogue-provider-composition.ts`) to build the above
+     * factory from, when `nativeVoiceDuplexSessionFactory` itself is not
+     * directly supplied. Absent in every real invocation of `main()`
+     * today -- see that composition function's own doc for why -- which
+     * keeps its result `undefined` there regardless of any
+     * `VOICE_NATIVE_REALTIME_API_KEY`/`VOICE_NATIVE_REALTIME_URL`
+     * configuration. Tests inject an in-memory transport through this
+     * same seam. */
+    nativeVoiceTransportFactory?: NativeVoiceTransportFactory;
   } = {},
 ) {
   const composition = composeVoiceMediaProviders();
@@ -162,6 +198,42 @@ async function main(
     console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
   });
 
+  // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
+  // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
+  // events onto a per-session `NativeVoiceCallRoute` (see
+  // ./server/native-voice-route.ts's own doc). `options.
+  // nativeVoiceDuplexSessionFactory` is `undefined` in every real
+  // invocation of `main()` today, so `attachNativeVoiceCallBridge` always
+  // returns its no-op bridge here regardless of
+  // `nativeVoiceRouteDecision.enabled` -- the existing ASR/TTS
+  // `VoiceSessionComposer` path above stays the only route for every
+  // session.
+  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
+  // UV-NATIVE-002 review r4: this call site previously supplied no factory
+  // of its own at all -- `options.nativeVoiceDuplexSessionFactory` stayed
+  // `undefined` in every real invocation, so the native route had no way
+  // to ever actually create a session even if an operator set
+  // `VOICE_NATIVE_ROUTE_ENABLED=true`. `composeNativeVoiceDuplexSessionFactory`
+  // is this entry point's own explicit, testable composition seam instead
+  // -- still `undefined` in every real invocation today (no
+  // `nativeVoiceTransportFactory` is ever passed to `main()` outside a
+  // test), preserving the exact same unconfigured/unverified default.
+  const nativeVoiceDuplexSessionFactory =
+    options.nativeVoiceDuplexSessionFactory ??
+    composeNativeVoiceDuplexSessionFactory(
+      options.nativeVoiceTransportFactory
+        ? { transportFactory: options.nativeVoiceTransportFactory }
+        : {},
+    );
+  const nativeVoiceBridge = pbxGateway
+    ? attachNativeVoiceCallBridge(pbxGateway, {
+        decision: nativeVoiceRouteDecision,
+        ...(nativeVoiceDuplexSessionFactory
+          ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
+          : {}),
+      })
+    : undefined;
+
   const server = new MediaWorkerServer({
     sessionComposer,
     sessionBindingResolver,
@@ -207,6 +279,15 @@ async function main(
     console.warn(
       "[voice-media-worker] No PBX/ARI gateway is configured; this worker will never receive ARI events or ExternalMedia connections until VOICE_PBX_ARI_HTTP_BASE_URL/VOICE_PBX_ARI_WS_BASE_URL/VOICE_PBX_ARI_USERNAME/VOICE_PBX_ARI_PASSWORD/VOICE_PBX_STASIS_APP_NAME/VOICE_PBX_CARRIER_ENDPOINT_NAME/VOICE_PBX_NEGOTIATED_FORMAT and VOICE_API_BASE_URL are all configured.",
     );
+  if (!nativeVoiceRouteDecision.enabled) {
+    console.warn(
+      `[voice-media-worker] Native audio route disabled: ${nativeVoiceRouteDecision.reason}`,
+    );
+  } else if (!nativeVoiceDuplexSessionFactory) {
+    console.warn(
+      "[voice-media-worker] VOICE_NATIVE_ROUTE_ENABLED is 'true' but no native voice duplex-session factory is configured; the native audio route stays off until a verified provider account and real transport are wired (UV-EXEC-027/028).",
+    );
+  }
   console.warn(
     "[voice-media-worker] Bound dialogue turns use the first-party API for durable snapshots, ordered control events, location, qualification and immutable readback. " +
       "Provider/model/issuer/recording-fork/storage resources remain explicit configured or SIM boundaries; no playback completion or WebSocket close constitutes consent or recorder closure.",
@@ -220,6 +301,7 @@ async function main(
       `[voice-media-worker] Received ${signal}, starting graceful drain...`,
     );
     try {
+      nativeVoiceBridge?.close();
       pbxGateway?.stop();
       const result = await server.drain();
       console.log(

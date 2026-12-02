@@ -2,7 +2,10 @@ import type {
   PbxWebSocketEvent,
   PbxWebSocketLike,
 } from "./pbx-websocket-transport";
-import { buildHangupCommand } from "./external-media-protocol";
+import {
+  buildFlushMediaCommand,
+  buildHangupCommand,
+} from "./external-media-protocol";
 import type {
   ExternalMediaTextFrameResult,
   StasisCallController,
@@ -42,7 +45,16 @@ export class ExternalMediaSocket {
   private ready = false;
   private sessionId: string | undefined;
   private paused = false;
-  private readonly queue: Uint8Array[] = [];
+  /** Each queued entry keeps its own `onTransmitted` callback (rather than
+   * a side Map keyed by chunk identity) so `flushQueue` can fire the right
+   * caller's confirmation the instant THAT exact frame actually reaches
+   * the wire (UV-NATIVE-002 XOFF/XON sent-accounting) without any
+   * chunk-identity bookkeeping of its own. */
+  private readonly queue: Array<{
+    chunk: Uint8Array;
+    onTransmitted?: () => void;
+    onDiscarded?: () => void;
+  }> = [];
   private closed = false;
 
   constructor(
@@ -54,13 +66,33 @@ export class ExternalMediaSocket {
     this.socket.addEventListener("message", (event) =>
       this.handleMessage(event),
     );
-    this.socket.addEventListener("close", () => {
-      this.closed = true;
-      this.callbacks.onClosed?.("socket_closed");
-    });
-    this.socket.addEventListener("error", () => {
-      this.callbacks.onClosed?.("socket_error");
-    });
+    this.socket.addEventListener("close", () =>
+      this.handleTransportDetach("socket_closed"),
+    );
+    this.socket.addEventListener("error", () =>
+      this.handleTransportDetach("socket_error"),
+    );
+  }
+
+  /** The transport itself going away -- distinct from this worker's own
+   * `close()` (which also tries to notify Asterisk first via `HANGUP`).
+   * Whatever is still queued locally can never reach a wire that no
+   * longer exists, so it is discarded here the same way a caller-
+   * initiated `flush()` would discard it, rather than left reported as
+   * queued forever (UV-NATIVE-002 review r5: "transport close"
+   * settlement -- the prior code marked `closed` but never drained
+   * `this.queue`, so any chunk still waiting behind `MEDIA_XOFF`/pre-
+   * `MEDIA_START` at the moment the carrier dropped stayed stuck as
+   * queued with no further event ever able to settle it). Safe to call
+   * more than once (e.g. both "error" and the "close" that typically
+   * follows it) -- `this.queue.splice` leaves nothing to drain the
+   * second time.
+   */
+  private handleTransportDetach(reason: string): void {
+    this.closed = true;
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) entry.onDiscarded?.();
+    this.callbacks.onClosed?.(reason);
   }
 
   private handleMessage(event: PbxWebSocketEvent): void {
@@ -113,23 +145,80 @@ export class ExternalMediaSocket {
    * has told us this connection is attached to a real channel is
    * meaningless at best; queuing (never dropping outright) is what
    * tolerates a caller that starts producing audio before this leg's own
-   * handshake has necessarily completed. */
-  sendAudio(chunk: Uint8Array): void {
-    if (this.closed) return;
+   * handshake has necessarily completed.
+   *
+   * Returns `"queued"` when this exact frame has NOT yet reached the wire
+   * (including when this socket is already `closed`, which drops it
+   * outright -- that frame will never transmit, so it must never be
+   * reported as sent either); `undefined` means it was handed to the
+   * socket immediately -- `onTransmitted` still fires synchronously, right
+   * here, for that case too (UV-NATIVE-002 review r6: the caller's own
+   * transport-capacity accounting is released by that callback, not by the
+   * return value, so an immediate send must settle exactly the same as a
+   * queued one, never leaving its own share of capacity stuck as if it
+   * were still outstanding). `onTransmitted` otherwise fires later --
+   * exactly once, from `flushQueue` -- the instant THIS frame actually
+   * reaches the wire; a frame dropped by the bounded-queue eviction below,
+   * or one abandoned in `flush()`, instead fires `onDiscarded` exactly once
+   * (never `onTransmitted` -- UV-NATIVE-002: a discarded frame must never
+   * be reported sent, but must still settle out of the caller's own
+   * "queued" accounting rather than staying reported as queued forever). */
+  sendAudio(
+    chunk: Uint8Array,
+    onTransmitted?: () => void,
+    onDiscarded?: () => void,
+  ): void | "queued" {
+    if (this.closed) {
+      onDiscarded?.();
+      return "queued";
+    }
     if (!this.ready || this.paused) {
-      this.queue.push(chunk);
+      this.queue.push({
+        chunk,
+        ...(onTransmitted ? { onTransmitted } : {}),
+        ...(onDiscarded ? { onDiscarded } : {}),
+      });
       while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
-        this.queue.shift();
+        const evicted = this.queue.shift();
+        evicted?.onDiscarded?.();
       }
-      return;
+      return "queued";
     }
     this.socket.send(chunk);
+    onTransmitted?.();
+  }
+
+  /**
+   * UV-NATIVE-002 barge-in: discards every outbound frame this worker has
+   * queued locally (under `MEDIA_XOFF`, or before `MEDIA_START`) that was
+   * never actually handed to the socket, and separately asks Asterisk
+   * itself to discard whatever it has already received for this leg and
+   * may still be draining (`FLUSH_MEDIA`, ./external-media-protocol.ts) --
+   * the two distinct buffers a caller barge-in must clear, neither of which
+   * `sendAudio`'s own XOFF/XON queuing can see once a frame has left it.
+   * The local queue is always discarded synchronously, even when the wire
+   * command itself cannot be sent (already closed): the `VoiceMediaOutputSink.
+   * clear()` contract this backs documents that case as a thrown error, not
+   * a silent no-op, so a caller (the output fence) can tell a confirmed
+   * flush from one it could not verify.
+   */
+  flush(): void {
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) entry.onDiscarded?.();
+    if (this.closed) {
+      throw new Error(
+        "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
+      );
+    }
+    this.socket.send(buildFlushMediaCommand());
   }
 
   private flushQueue(): void {
     while (this.queue.length > 0 && this.ready && !this.paused) {
-      const chunk = this.queue.shift();
-      if (chunk) this.socket.send(chunk);
+      const entry = this.queue.shift();
+      if (!entry) continue;
+      this.socket.send(entry.chunk);
+      entry.onTransmitted?.();
     }
   }
 

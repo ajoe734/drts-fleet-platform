@@ -1,0 +1,694 @@
+import { VoiceVadEchoGate, muLawToPcm16 } from "../media/audio-codec";
+import {
+  VoiceMediaOutputFence,
+  type VoiceMediaOutputSink,
+} from "../media/output-fence";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceDuplexEvent,
+} from "../providers/native-voice/duplex-transport";
+import { isStrictVoiceMediaEnvironment } from "./environment";
+
+/**
+ * UV-NATIVE-002: wires an already-verified native (speech-to-speech) duplex
+ * session (UV-NATIVE-001, `../providers/native-voice/`) onto this worker's
+ * normal call routing -- caller audio reaches the provider and the
+ * provider's own audio reaches the PBX leg with NO transcript required on
+ * this path; the existing ASR/TTS `VoiceMediaWorkerSession`/
+ * `VoiceCallTurnCoordinator` path (`../media-session.ts`,
+ * `../dialogue/call-turn-coordinator.ts`) is untouched and remains the
+ * fallback route for every session this route is not explicitly composed
+ * for.
+ *
+ * `NativePbxAudioPort` is a minimal structural port (not an import of
+ * `../pbx/pbx-gateway.ts`'s concrete `PbxGateway`) deliberately satisfied by
+ * that class rather than depending on it directly -- this module stays
+ * decoupled from the PBX transport's own composition/lifecycle, exactly
+ * like every other provider seam in `./provider-composition.ts`.
+ *
+ * Barge-in (SD §5.3/§5.4) is this route's own responsibility, not the
+ * provider's: `OpenAiRealtimeDuplexSession` deliberately ignores the
+ * server's own `input_audio_buffer.speech_started`/`speech_stopped` VAD
+ * events (see that module's `handleServerEvent`) and instead exposes
+ * `truncate()`/`cancelResponse()` for an explicit caller-audio trigger this
+ * route supplies locally -- by running the same `VoiceVadEchoGate` the
+ * ASR/TTS path already uses (`../media/audio-codec.ts`) over the raw
+ * inbound G.711 bytes, decoded to PCM16 only for that local speech-onset
+ * check (never for what is actually forwarded to the provider, which always
+ * stays the original encoded bytes).
+ */
+
+export interface NativePbxAudioPort {
+  /** Sends one outbound (worker -> carrier) audio frame for `sessionId`.
+   * Returns `"queued"` whenever this exact frame has NOT yet reached the
+   * wire (e.g. held behind the leg's own `MEDIA_XOFF`, or dropped outright
+   * because no ready media socket exists for this session); `undefined`
+   * means it was handed off immediately. `onTransmitted`, given only for
+   * the `"queued"` case, fires later -- exactly once -- the instant this
+   * exact frame actually reaches the wire (UV-NATIVE-002 XOFF/XON
+   * sent-accounting: a queued frame must never be counted as sent until
+   * then). `onDiscarded`, given only for the `"queued"` case, fires
+   * exactly once instead whenever this exact frame is dropped without
+   * ever reaching the wire (a barge-in flush, or bounded-queue eviction)
+   * -- never both, and never neither. */
+  sendAudio(
+    sessionId: string,
+    chunk: Uint8Array,
+    onTransmitted?: () => void,
+    onDiscarded?: () => void,
+  ): void | "queued";
+  /** Discards `sessionId`'s locally queued outbound audio and asks the PBX
+   * to discard its own already-buffered audio for this leg. May throw if
+   * the leg cannot currently confirm the flush (e.g. already closed) --
+   * mirrors `VoiceMediaOutputSink.clear()`'s own contract. */
+  flush(sessionId: string): void;
+}
+
+export interface NativeVoiceCallRouteOptions {
+  sessionId: string;
+  scopeId: string;
+  /** The output-fence principal id this route's own AI audio is issued
+   * under (SD §5.4 owner/epoch model, `../media/output-fence.ts`). */
+  principalId: string;
+  pbx: NativePbxAudioPort;
+  /** Builds the duplex session against THIS route's own fence, so the
+   * session's internal barge-in bridge (`RealtimeSharedGateBridge.
+   * handleBargeIn`) and this route's own `handleBargeIn` below always
+   * invalidate and PBX-flush the exact same fence instance -- never two
+   * independently constructed ones that could disagree on generation. */
+  createDuplexSession: (
+    fence: VoiceMediaOutputFence,
+  ) => NativeAudioDuplexSession;
+  /** The wire sample rate of the PBX leg's own encoding (8000 for G.711) --
+   * used only to convert an outbound chunk's byte length into a duration
+   * for the fence's buffered-audio accounting; never assumed to be 16-bit
+   * PCM (see `VoiceMediaOutputFence.writeEncoded`). */
+  outputSampleRateHz: number;
+  maxBufferedAudioMs?: number;
+  vadRmsThreshold?: number;
+}
+
+const DEFAULT_MAX_BUFFERED_AUDIO_MS = 10_000;
+/** Conservative default for 8-bit G.711 samples; real calibration is the
+ * live-acceptance task's concern (UV-EXEC-027/028), not this wiring. */
+const DEFAULT_VAD_RMS_THRESHOLD = 400;
+/** Bounded like `ExternalMediaSocket`'s own outbound queue
+ * (`MAX_QUEUED_AUDIO_FRAMES`, `../pbx/external-media-socket.ts`) -- caller
+ * audio arriving before `connect()` resolves is queued (never dropped
+ * outright) up to this bound, favoring recent audio over stale once full. */
+const MAX_PENDING_INBOUND_AUDIO_FRAMES = 200;
+
+/**
+ * One attached call's native-route harness. Owns exactly one
+ * `VoiceMediaOutputFence` and one `NativeAudioDuplexSession` for the
+ * lifetime of this attachment -- never shared across sessions.
+ */
+export class NativeVoiceCallRoute {
+  readonly fence: VoiceMediaOutputFence;
+  private readonly duplexSession: NativeAudioDuplexSession;
+  private readonly vad: VoiceVadEchoGate;
+  private readonly unsubscribe: () => void;
+  private activeResponseId: string | null = null;
+  private activeItemId: string | null = null;
+  private inSpeech = false;
+  private closed = false;
+  /** Caller audio arriving before `connect()` resolves (UV-NATIVE-002
+   * review r3: `095016-native-de996bd0-exact-bridge-replay.json` -- an
+   * initially-unconnected duplex session's first `sendAudioFrame` throws)
+   * -- queued here instead, exactly like `ExternalMediaSocket`'s own
+   * outbound queue tolerates a caller starting before ITS handshake
+   * completes. Flushed once `connect()` resolves; discarded if it never
+   * does (rejects, or this route is closed first). */
+  private readonly pendingInboundAudio: Uint8Array[] = [];
+
+  constructor(private readonly options: NativeVoiceCallRouteOptions) {
+    const sink: VoiceMediaOutputSink = {
+      clear: () => options.pbx.flush(options.sessionId),
+      write: (chunk, _access, onTransmitted, onDiscarded) =>
+        options.pbx.sendAudio(
+          options.sessionId,
+          chunk,
+          onTransmitted,
+          onDiscarded,
+        ),
+    };
+    this.fence = new VoiceMediaOutputFence({
+      sessionId: options.sessionId,
+      scopeId: options.scopeId,
+      sink,
+      maxBufferedAudioMs:
+        options.maxBufferedAudioMs ?? DEFAULT_MAX_BUFFERED_AUDIO_MS,
+      initialOwner: "ai",
+      initialPrincipalId: options.principalId,
+    });
+    this.duplexSession = options.createDuplexSession(this.fence);
+    this.vad = new VoiceVadEchoGate({
+      speechRmsThreshold:
+        options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
+    });
+    this.unsubscribe = this.duplexSession.onEvent((event) =>
+      this.handleDuplexEvent(event),
+    );
+    // UV-NATIVE-002 review r3: no caller of this route ever called
+    // `connect()` -- every test that worked did so only because it (or a
+    // test-only factory) happened to call it externally, masking that the
+    // real worker execution entry point (`attachNativeVoiceCallBridge`
+    // below) never did. This route now owns that lifecycle itself, exactly
+    // once, so every construction path (direct, or through the bridge)
+    // behaves identically. `connect()` is idempotent (a second external
+    // call -- e.g. from a test double -- just observes the same pending
+    // attempt), so this is safe even if a caller also calls it.
+    void this.duplexSession.connect().then(
+      () => this.flushPendingInboundAudio(),
+      () => {
+        // Never opened. Nothing queued could ever be sent on this
+        // transport; discard rather than holding caller audio forever.
+        this.pendingInboundAudio.length = 0;
+      },
+    );
+  }
+
+  /**
+   * Inbound carrier audio (already wire-encoded, e.g. G.711) for this
+   * session. Always forwarded to the provider unconditionally -- VAD is
+   * only ever a local turn/barge-in signal here (see
+   * `VoiceVadEchoGate`'s own doc: it never discards a silent or
+   * echo-flagged frame from the provider-bound stream, only from this
+   * route's own barge-in decision).
+   *
+   * Forwarding itself is gated on `isConnected()` rather than attempted
+   * unconditionally: `sendAudioFrame` throws on a session that has not
+   * finished `connect()` yet, or whose transport has since gone away
+   * (`NativeVoiceEndedEvent` without this route itself being `close()`d,
+   * e.g. a provider-side disconnect) -- a frame arriving in either window
+   * is queued instead, never dropped and never allowed to throw out of
+   * this method.
+   */
+  handleInboundAudio(chunk: Uint8Array): void {
+    if (this.closed) return;
+    if (this.duplexSession.isConnected()) {
+      this.duplexSession.sendAudioFrame(chunk);
+    } else if (!this.duplexSession.isTerminated()) {
+      this.pendingInboundAudio.push(chunk);
+      while (this.pendingInboundAudio.length > MAX_PENDING_INBOUND_AUDIO_FRAMES) {
+        this.pendingInboundAudio.shift();
+      }
+    }
+    // The local VAD/barge-in onset check runs unconditionally, regardless
+    // of whether this exact frame could be forwarded yet -- it is this
+    // route's own turn-taking signal, independent of the provider's
+    // connection state.
+    const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
+    if (assessment.speechCandidate && !assessment.likelyEcho) {
+      if (!this.inSpeech) {
+        this.inSpeech = true;
+        this.handleBargeIn();
+      }
+    } else {
+      this.inSpeech = false;
+    }
+  }
+
+  /** Forwards every frame queued by `handleInboundAudio` while the
+   * provider was not yet actually ready, in order, once it is. A no-op if
+   * this route was already closed (or the session already terminated) by
+   * the time that happens -- never sends into a session that can no
+   * longer accept it. Also a no-op if the session is not YET actually
+   * connected: this is called both from `connect()`'s own continuation
+   * (UV-NATIVE-002 review r3) -- which, for `OpenAiRealtimeDuplexSession`,
+   * resolves as soon as the transport socket itself opens, strictly
+   * BEFORE the provider's own `session.created`/`session_ready` (review
+   * r4: `1012-session-ready-across-event-loop.json` -- a premature flush
+   * here previously sent buffered audio the instant the socket opened,
+   * racing the provider's own session setup, and then never drained
+   * anything buffered in the gap once `session_ready` actually fired,
+   * since nothing re-triggered it) -- and from the `"session_ready"` event
+   * below, which is this route's own actual readiness signal. Checking
+   * `isConnected()` here, rather than trusting either caller's own timing,
+   * makes both call sites safe no-ops except the one where the provider
+   * is genuinely ready to receive audio. */
+  private flushPendingInboundAudio(): void {
+    if (this.closed || this.duplexSession.isTerminated()) {
+      this.pendingInboundAudio.length = 0;
+      return;
+    }
+    if (!this.duplexSession.isConnected()) return;
+    const frames = this.pendingInboundAudio.splice(
+      0,
+      this.pendingInboundAudio.length,
+    );
+    for (const frame of frames) {
+      try {
+        this.duplexSession.sendAudioFrame(frame);
+      } catch {
+        // Best effort only -- this route's own fence/VAD state does not
+        // depend on any one queued frame having actually reached the
+        // provider.
+      }
+    }
+  }
+
+  isConnected(): boolean {
+    return this.duplexSession.isConnected();
+  }
+
+  /**
+   * The caller-audio-driven barge-in trigger itself (SD §5.3/§5.4):
+   * 1. Local generation fence advance + synchronous PBX flush -- via
+   *    `duplexSession.truncate()`'s own bridge when a genuinely trustworthy
+   *    playback boundary exists, or directly via `fence.localClear()`
+   *    otherwise ("unsupported truncate" stays safe by skipping the wire
+   *    call entirely rather than fabricating a boundary).
+   * 2. Provider response cancellation, strictly after step 1 settles.
+   * Safe to call repeatedly (each step is independently idempotent) and
+   * safe with nothing active (both steps become no-ops).
+   */
+  private handleBargeIn(): void {
+    const itemId = this.activeItemId;
+    const responseId = this.activeResponseId;
+    this.activeItemId = null;
+    // A trustworthy truncation boundary requires a MEASURED playback
+    // position (`VoiceMediaOutputFence.markCompleted`'s own
+    // `providerCursorMs`) -- never this route's own `sentAudioMs`, which is
+    // only ever an estimate of bytes handed to the PBX leg, not confirmed
+    // caller-audible playback (UV-NATIVE-002: "無可信 offset 時不使用 sent
+    // duration 推算已播放"). No mechanism on this path supplies a measured
+    // mid-flight cursor today (the PBX leg reports no playback-position
+    // marker while a response is still in flight, only a terminal
+    // completion), so this always takes the untrusted branch below -- the
+    // exact same safe path "unsupported truncate" already uses when there
+    // is no active item at all -- rather than ever fabricating a boundary.
+    const timing = responseId
+      ? this.fence.getPlaybackTiming(responseId)
+      : null;
+    const trustedBoundaryMs =
+      timing?.timingPrecision === "measured" ? timing.confirmedAudioMs : null;
+    if (itemId && trustedBoundaryMs !== null && trustedBoundaryMs !== undefined) {
+      this.duplexSession.truncate(itemId, trustedBoundaryMs).then(
+        () => this.cancelActiveResponse(responseId),
+        () => this.cancelActiveResponse(responseId),
+      );
+      return;
+    }
+    this.fence.localClear();
+    this.cancelActiveResponse(responseId);
+  }
+
+  private cancelActiveResponse(responseId: string | null): void {
+    // Old-output/new-response race: `handleBargeIn` captured `responseId`
+    // synchronously, but the truncate() this is chained onto is async --
+    // by the time it settles, a NEWER response can already have started
+    // (`response_started` updating `this.activeResponseId` in the
+    // interim). Clearing `this.activeResponseId` unconditionally here
+    // would then wipe THIS route's own tracking of that newer, still-live
+    // response just because a stale barge-in for an older one finally
+    // settled. Only retire the tracking if it still points at the exact
+    // response this barge-in was cancelling.
+    if (this.activeResponseId === responseId) {
+      this.activeResponseId = null;
+    }
+    try {
+      this.duplexSession.cancelResponse(responseId ?? undefined);
+    } catch {
+      // No active response (already completed/cancelled), or a stale id
+      // raced ahead of this barge-in -- nothing left to cancel.
+    }
+  }
+
+  private handleDuplexEvent(event: NativeVoiceDuplexEvent): void {
+    switch (event.kind) {
+      case "session_ready":
+        // The provider's own actual readiness signal (UV-NATIVE-002
+        // review r4) -- distinct from `connect()` merely resolving (see
+        // `flushPendingInboundAudio`'s own doc). Drains, in order, any
+        // caller audio that arrived in the gap between the transport
+        // opening and the provider confirming its session.
+        this.flushPendingInboundAudio();
+        return;
+      case "response_started":
+        this.activeResponseId = event.responseId;
+        return;
+      case "audio_output": {
+        // Late/stale audio for a response this route already cancelled (or
+        // never saw start) must never reach the fence as if it were the
+        // current playback.
+        if (event.responseId !== this.activeResponseId) return;
+        this.activeItemId = event.itemId;
+        const access = this.fence.issueAccess(this.options.principalId);
+        if (!access) return; // owner changed away from "ai" (e.g. handoff).
+        const durationMs =
+          (event.audio.length / this.options.outputSampleRateHz) * 1_000;
+        this.fence.writeEncoded(
+          access,
+          event.responseId,
+          event.audio,
+          durationMs,
+        );
+        return;
+      }
+      case "response_terminal":
+        if (event.responseId === this.activeResponseId) {
+          this.fence.markCompleted(event.responseId);
+          this.activeResponseId = null;
+          this.activeItemId = null;
+        }
+        return;
+      case "cancelled":
+        if (event.responseId === this.activeResponseId) {
+          this.activeResponseId = null;
+          this.activeItemId = null;
+        }
+        return;
+      case "ended":
+        // Disconnection safety net: never leave this route's own output
+        // owner claiming a generation the (now gone) transport can no
+        // longer honor. Any audio still queued for the (now gone)
+        // transport can never be delivered either -- `isConnected()` is
+        // already `false` from here on (no reconnect is attempted on this
+        // path), so holding it would only grow unbounded for the rest of
+        // the call.
+        this.fence.localClear();
+        this.activeResponseId = null;
+        this.activeItemId = null;
+        this.pendingInboundAudio.length = 0;
+        return;
+      default:
+        return;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.pendingInboundAudio.length = 0;
+    this.fence.localClear();
+    this.unsubscribe();
+    this.duplexSession.terminate("closed_by_caller");
+  }
+}
+
+export interface NativeVoiceRouteDecision {
+  enabled: boolean;
+  reason: string;
+}
+
+/**
+ * Fail-closed-unless-configured gate for this worker's native audio route --
+ * the same posture every other provider seam in this worker already uses
+ * (`./provider-composition.ts`, `../dialogue/dialogue-provider-composition.
+ * ts`). Disabled by default: an absent/non-"true"
+ * `VOICE_NATIVE_ROUTE_ENABLED` never activates this route just because a
+ * call was admitted, and a strict (staging/production) environment never
+ * activates it at all -- no verified native-voice provider account exists
+ * yet (`accountCapabilityVerified: false`, UV-EXEC-027/028 gate; see
+ * `../providers/native-voice/openai-realtime-duplex-session.ts`), so there
+ * is nothing a strict environment could honestly authorize this route to
+ * reach regardless of this flag.
+ */
+export function composeNativeVoiceRoute(
+  env: NodeJS.ProcessEnv = process.env,
+): NativeVoiceRouteDecision {
+  if (env.VOICE_NATIVE_ROUTE_ENABLED?.trim().toLowerCase() !== "true") {
+    return {
+      enabled: false,
+      reason:
+        "VOICE_NATIVE_ROUTE_ENABLED is not 'true'; the native audio route stays disabled by default until an admitted call explicitly opts in.",
+    };
+  }
+  if (isStrictVoiceMediaEnvironment(env)) {
+    return {
+      enabled: false,
+      reason:
+        "No verified native-voice provider account exists yet (UV-EXEC-027/028); a staging/production environment never activates this route regardless of VOICE_NATIVE_ROUTE_ENABLED.",
+    };
+  }
+  return { enabled: true, reason: "" };
+}
+
+/**
+ * The minimal event source this bridge drives itself from -- the same
+ * structural-port decoupling `NativePbxAudioPort` above already uses, so
+ * this module stays independent of `../pbx/pbx-gateway.ts`'s concrete
+ * `PbxGateway` class even though that class is the only thing that
+ * satisfies this interface in production today. `on`'s signature is
+ * intentionally loose (an `EventEmitter` subclass satisfies it structurally
+ * without a cast), matching every other `*.on("event", (payload) => ...)`
+ * consumer already in this worker (e.g. `PbxGateway`'s own constructor
+ * subscribing to `StasisCallController`).
+ */
+export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
+  on(
+    event: "media.ready",
+    listener: (payload: { sessionId: string }) => void,
+  ): unknown;
+  /** The carrier's own VERIFIED `MEDIA_START` greeting
+   * (`../pbx/external-media-protocol.ts`'s `parseMediaStartFrame`,
+   * forwarded by `PbxGateway` from `StasisCallController`'s own
+   * `media.started`) -- the only source of truth for this leg's actual
+   * negotiated codec. Never inferred from whatever format this worker
+   * itself REQUESTED (`PbxGatewayConfig.negotiatedFormat`): Asterisk can
+   * accept a request for one codec and announce another
+   * (`094752-pbx-media-start-codec-config-mismatch.json`). Always fires,
+   * for a given session, strictly before that same session's own
+   * `media.ready` (both derive from the same `MEDIA_START` text frame;
+   * `StasisCallController.handleExternalMediaTextFrame` emits this
+   * synchronously before returning the result `ExternalMediaSocket`
+   * acts on to fire `onReady`). */
+  on(
+    event: "media.started",
+    listener: (payload: { sessionId: string; format: string }) => void,
+  ): unknown;
+  /** The ARI bridge-attach confirmation (`StasisCallController`'s own
+   * `call.media_attached`, forwarded by `PbxGateway`) -- NOT the same
+   * thing as `media.ready`. A chan_websocket `MEDIA_START` handshake
+   * (`media.ready`) can complete, and inbound audio can already be
+   * arriving, before this leg is actually confirmed attached to the
+   * call's ARI bridge, and a failed attach never fires this at all for
+   * that session (`092415-native-pbx-bridge-attach-event-order.json`).
+   * Dispatching caller audio to a provider (and the provider's own audio
+   * back to the carrier) before BOTH this and `media.ready` have fired
+   * for the same session would do so for a leg that may never actually
+   * be live. */
+  on(
+    event: "call.media_attached",
+    listener: (payload: { sessionId?: string }) => void,
+  ): unknown;
+  on(
+    event: "audio.inbound",
+    listener: (payload: { sessionId: string; chunk: Uint8Array }) => void,
+  ): unknown;
+  on(
+    event: "media.closed",
+    listener: (payload: { sessionId: string; reason?: string }) => void,
+  ): unknown;
+}
+
+export interface NativeVoiceCallBridgeOptions {
+  decision: NativeVoiceRouteDecision;
+  /** Builds this call's own native duplex session. Absent -- the
+   * production default in every environment today, since no verified
+   * native-voice provider account or real network transport exists yet
+   * (`accountCapabilityVerified: false`, UV-EXEC-027/028; see
+   * `../providers/native-voice/openai-realtime-duplex-session.ts`'s own
+   * doc) -- means no route is EVER created here even when
+   * `decision.enabled` is true: an authorization gate being open is not,
+   * by itself, something to walk through. */
+  createDuplexSession?: (
+    sessionId: string,
+    fence: VoiceMediaOutputFence,
+  ) => NativeAudioDuplexSession;
+  principalId?: string;
+  scopeId?: (sessionId: string) => string;
+  outputSampleRateHz?: number;
+  maxBufferedAudioMs?: number;
+  vadRmsThreshold?: number;
+  /** The carrier codec this route's own native profile actually decodes
+   * (`handleInboundAudio`'s `muLawToPcm16` -- there is no alaw decode
+   * path). Defaults to `"ulaw"`, matching
+   * `DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.inputAudioFormat` ==
+   * `"g711_ulaw"` (`../providers/native-voice/openai-realtime-duplex-
+   * session.ts`). A session whose VERIFIED `media.started` format
+   * disagrees never gets a route at all -- the existing ASR/TTS path
+   * stays the only route for it, the same as if this bridge had never
+   * attached (UV-NATIVE-002: "不符 native profile 走原 fallback") -- never
+   * decoded as the wrong codec. */
+  expectedCarrierFormat?: string;
+}
+
+/** Bounded like `ExternalMediaSocket`'s own outbound queue -- inbound
+ * audio arriving for a session this bridge has not yet confirmed BOTH
+ * `media.ready` and `call.media_attached` for is held (never dropped
+ * outright) up to this bound, then replayed in order once a
+ * `NativeVoiceCallRoute` is actually created for it. */
+const MAX_PENDING_ATTACH_AUDIO_FRAMES = 200;
+
+export interface NativeVoiceCallBridge {
+  /** The route this bridge attached for a session id, if any -- exposed
+   * for tests/diagnostics; production control flow never needs to reach
+   * through it (the bridge forwards every relevant source event on its
+   * own). */
+  get(sessionId: string): NativeVoiceCallRoute | undefined;
+  /** Closes every route this bridge still owns. Call this from the same
+   * shutdown path that stops the underlying `source` (e.g. `server.ts`
+   * `main()`'s `handleShutdown`, alongside `pbxGateway.stop()`). */
+  close(): void;
+}
+
+const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
+  get: () => undefined,
+  close: () => {},
+};
+
+/** This bridge's own bookkeeping for a session that has shown at least one
+ * of the two signals route creation is gated on, but not yet both. */
+interface PendingAttach {
+  mediaReady: boolean;
+  bridgeAttached: boolean;
+  bufferedAudio: Uint8Array[];
+}
+
+/**
+ * The real worker execution-entry wiring UV-NATIVE-002's own acceptance
+ * names ("將原生音訊接至 worker 的執行入口，保留逐字稿旁路"): bridges a real
+ * PBX call leg's own `media.ready`/`media.started`/`call.media_attached`/
+ * `audio.inbound`/`media.closed` events (`../pbx/pbx-gateway.ts`'s
+ * `PbxGateway`, the actual ARI/ExternalMedia entry point -- never a
+ * test-only direct `NativeVoiceCallRoute` construction) onto a per-session
+ * `NativeVoiceCallRoute`, created only once BOTH `media.ready` and
+ * `call.media_attached` confirm this exact leg (`PendingAttach` above).
+ * The existing ASR/TTS `VoiceSessionComposer` path (`./session-
+ * composer.ts`) is entirely untouched by this function and remains the
+ * only route reached by every session this bridge does not attach one for
+ * -- which, in every environment this worker runs in today, is every
+ * session, since `createDuplexSession` has no production implementation
+ * yet (see this option's own doc).
+ */
+export function attachNativeVoiceCallBridge(
+  source: NativeVoiceCallBridgeSource,
+  options: NativeVoiceCallBridgeOptions,
+): NativeVoiceCallBridge {
+  if (!options.decision.enabled || !options.createDuplexSession) {
+    return NOOP_NATIVE_VOICE_CALL_BRIDGE;
+  }
+  const createDuplexSession = options.createDuplexSession;
+  const principalId = options.principalId ?? "native_voice_provider";
+  const expectedCarrierFormat = options.expectedCarrierFormat ?? "ulaw";
+  const routes = new Map<string, NativeVoiceCallRoute>();
+  const pending = new Map<string, PendingAttach>();
+  // A session whose VERIFIED carrier format disagreed with this route's
+  // own native profile -- permanently never gets a route, regardless of
+  // which order `media.ready`/`call.media_attached` arrive in afterward.
+  const blocked = new Set<string>();
+
+  function cleanupSession(sessionId: string): void {
+    pending.delete(sessionId);
+    blocked.delete(sessionId);
+  }
+
+  function getPending(sessionId: string): PendingAttach {
+    let state = pending.get(sessionId);
+    if (!state) {
+      state = { mediaReady: false, bridgeAttached: false, bufferedAudio: [] };
+      pending.set(sessionId, state);
+    }
+    return state;
+  }
+
+  // The actual UV-NATIVE-002 review r3 fix
+  // (`092415-native-pbx-bridge-attach-event-order.json`): a
+  // `NativeVoiceCallRoute` -- and the real provider dispatch it starts --
+  // is only ever created once BOTH the chan_websocket handshake
+  // (`media.ready`) AND the ARI bridge-attach confirmation
+  // (`call.media_attached`) have fired for this exact session, in either
+  // order. Any inbound audio that arrived in the gap between the first
+  // signal and the second is replayed into the route, in order, the
+  // instant it is actually created -- never dropped, and never forwarded
+  // to a provider for a leg that may still fail to attach.
+  function tryCreateRoute(sessionId: string): void {
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+    const state = pending.get(sessionId);
+    if (!state || !state.mediaReady || !state.bridgeAttached) return;
+    pending.delete(sessionId);
+    const route = new NativeVoiceCallRoute({
+      sessionId,
+      scopeId: options.scopeId ? options.scopeId(sessionId) : sessionId,
+      principalId,
+      pbx: source,
+      outputSampleRateHz: options.outputSampleRateHz ?? 8_000,
+      ...(options.maxBufferedAudioMs !== undefined
+        ? { maxBufferedAudioMs: options.maxBufferedAudioMs }
+        : {}),
+      ...(options.vadRmsThreshold !== undefined
+        ? { vadRmsThreshold: options.vadRmsThreshold }
+        : {}),
+      createDuplexSession: (fence) => createDuplexSession(sessionId, fence),
+    });
+    routes.set(sessionId, route);
+    for (const chunk of state.bufferedAudio) route.handleInboundAudio(chunk);
+  }
+
+  source.on("media.started", ({ sessionId, format }) => {
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+    if (format !== expectedCarrierFormat) {
+      // Never attach a route that would decode this leg's real,
+      // verified codec as the wrong one -- the existing ASR/TTS path
+      // stays the only route for this session instead (UV-NATIVE-002:
+      // "不符 native profile 走原 fallback").
+      blocked.add(sessionId);
+      pending.delete(sessionId);
+    }
+  });
+
+  source.on("media.ready", ({ sessionId }) => {
+    // A late/duplicate `media.ready` for an id this bridge already
+    // attached (e.g. a replayed event) must never discard and replace a
+    // still-live route -- the same "never silently overwrite a live
+    // attachment" posture `MediaWorkerServer.admitSession` already
+    // enforces for its own session map.
+    if (routes.has(sessionId) || blocked.has(sessionId)) return;
+    getPending(sessionId).mediaReady = true;
+    tryCreateRoute(sessionId);
+  });
+
+  source.on("call.media_attached", ({ sessionId }) => {
+    if (!sessionId || routes.has(sessionId) || blocked.has(sessionId)) return;
+    getPending(sessionId).bridgeAttached = true;
+    tryCreateRoute(sessionId);
+  });
+
+  source.on("audio.inbound", ({ sessionId, chunk }) => {
+    const route = routes.get(sessionId);
+    if (route) {
+      route.handleInboundAudio(chunk);
+      return;
+    }
+    // Not yet attached (or permanently blocked) -- buffer only for a
+    // session this bridge is actually tracking towards attachment; a
+    // blocked/unknown session's audio is simply never forwarded, exactly
+    // as if this bridge had never attached to it.
+    const state = pending.get(sessionId);
+    if (!state) return;
+    state.bufferedAudio.push(chunk);
+    while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
+      state.bufferedAudio.shift();
+    }
+  });
+
+  source.on("media.closed", ({ sessionId }) => {
+    cleanupSession(sessionId);
+    const route = routes.get(sessionId);
+    if (!route) return;
+    routes.delete(sessionId);
+    route.close();
+  });
+
+  return {
+    get: (sessionId) => routes.get(sessionId),
+    close: () => {
+      for (const route of routes.values()) route.close();
+      routes.clear();
+      pending.clear();
+      blocked.clear();
+    },
+  };
+}
