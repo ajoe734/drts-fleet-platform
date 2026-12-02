@@ -168,7 +168,12 @@
 +		*samples_read = ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples);
 +	}
 +	if (*samples_read) {
-@@ -1745,0 +1750,44 @@
+@@ -820,0 +825,4 @@
++	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
++		ast_drts_paired_recording_leg_departed(bridge->uniqueid,
++			ast_channel_uniqueid(bridge_channel->chan));
++	}
+@@ -1745,0 +1754,44 @@
 +/* A valid pair must be from the current collection pass. A suspended
 + * peer can retain have_audio and old PCM from an earlier tick. */
 +static int softmix_queue_paired_slot(const char *bridge_id,
@@ -213,11 +218,11 @@
 +	return 1;
 +}
 +
-@@ -1758,0 +1807,3 @@
+@@ -1758,0 +1811,3 @@
 +	struct drts_paired_clock paired_clock = { .fd = -1 };
 +	struct drts_paired_clock_window paired_window = { 0 };
 +	int paired_window_ready = 0;
-@@ -1774 +1825,12 @@
+@@ -1774 +1829,12 @@
 -	ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
 +	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
 +		if (softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
@@ -231,32 +236,32 @@
 +	if (paired_clock.fd < 0) {
 +		ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
 +	}
-@@ -1787,0 +1850,3 @@
+@@ -1787,0 +1854,3 @@
 +		struct ast_bridge_channel *paired_contributors[2] = { NULL, NULL };
 +		unsigned int paired_contributor_count = 0;
 +		int paired_two_party_window;
-@@ -1839,0 +1905,4 @@
+@@ -1839,0 +1909,4 @@
 +		paired_two_party_window = paired_window_ready && bridge->num_channels == 2 &&
 +			!bridge->softmix.binaural_active && softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
 +			softmix_samples == DRTS_PAIRED_WINDOW_SAMPLES;
 +
-@@ -1842,0 +1912 @@
+@@ -1842,0 +1916 @@
 +			int samples_read;
-@@ -1867 +1937,5 @@
+@@ -1867 +1941,5 @@
 -			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples))) {
 +			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples, &samples_read))) {
 +				if (paired_two_party_window && samples_read == (int) softmix_samples &&
 +					!sc->binaural && paired_contributor_count < ARRAY_LEN(paired_contributors)) {
 +					paired_contributors[paired_contributor_count++] = bridge_channel;
 +				}
-@@ -1891,0 +1966,4 @@
+@@ -1891,0 +1970,4 @@
 +		if (paired_window_ready && paired_contributor_count != ARRAY_LEN(paired_contributors)) {
 +			ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, &paired_window, NULL, NULL, 0, 0);
 +		}
 +
-@@ -1894,0 +1973 @@
+@@ -1894,0 +1977 @@
 +			int paired_queued = 0;
-@@ -1922,0 +2002,7 @@
+@@ -1922,0 +2006,7 @@
 +			if (paired_contributor_count == ARRAY_LEN(paired_contributors)) {
 +				struct ast_bridge_channel *peer = paired_contributors[0] == bridge_channel
 +					? paired_contributors[1] : paired_contributors[0];
@@ -264,12 +269,12 @@
 +					&paired_window, sc, cur_slin);
 +			}
 +
-@@ -1926 +2012,3 @@
+@@ -1926 +2016,3 @@
 -			ast_bridge_channel_queue_frame(bridge_channel, &sc->write_frame);
 +			if (!paired_queued) {
 +				ast_bridge_channel_queue_frame(bridge_channel, &sc->write_frame);
 +			}
-@@ -1950,2 +2038,6 @@
+@@ -1950,2 +2042,6 @@
 -		ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
 -		if (ast_timer_ack(timer, 1) < 0) {
 +		if (paired_clock.fd >= 0) {
@@ -278,14 +283,14 @@
 +			ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
 +		}
 +		if (paired_clock.fd < 0 && ast_timer_ack(timer, 1) < 0) {
-@@ -1957,0 +2050,6 @@
+@@ -1957,0 +2054,6 @@
 +		if (paired_clock.fd >= 0 && !paired_window_ready) {
 +			ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL, 0, 0);
 +			drts_paired_clock_close(&paired_clock);
 +			timingfd = ast_timer_fd(timer);
 +			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
 +		}
-@@ -1963 +2061,7 @@
+@@ -1963 +2065,7 @@
 -			ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
 +			if (paired_clock.fd >= 0) {
 +				ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL, 0, 0);
@@ -294,7 +299,7 @@
 +				timingfd = ast_timer_fd(timer);
 +			}
 +			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
-@@ -1970,0 +2075 @@
+@@ -1970,0 +2079 @@
 +	drts_paired_clock_close(&paired_clock);
 --- a/res/res_rtp_asterisk.c
 +++ b/res/res_rtp_asterisk.c
@@ -333,7 +338,7 @@
 +							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
 --- /dev/null
 +++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,90 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
 +#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
@@ -382,7 +387,17 @@
 +		const int16_t *outbound, uint16_t sequence, uint32_t timestamp),
 +	{ (void) bridge_id; (void) channel_id; (void) peer_id; (void) window;
 +		(void) inbound; (void) outbound; (void) sequence; (void) timestamp; });
++/* Called as a real channel leaves the dedicated bridge. This is independent
++ * of the later Stasis event. The provider must copy identifiers if needed. */
++AST_OPTIONAL_API(void, ast_drts_paired_recording_leg_departed,
++	(const char *bridge_id, const char *channel_id),
++	{ (void) bridge_id; (void) channel_id; });
 +#else
++static inline void ast_drts_paired_recording_leg_departed(const char *bridge_id, const char *channel_id)
++{
++	(void) bridge_id;
++	(void) channel_id;
++}
 +static inline int ast_drts_paired_recording_is_armed(
 +	const char *bridge_id, const char *carrier_id, const char *peer_id)
 +{
