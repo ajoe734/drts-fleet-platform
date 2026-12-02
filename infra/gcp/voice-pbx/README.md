@@ -31,9 +31,10 @@
   UV-REC-002-PBX-PAIRED-SOURCE：`DRTS_PAIRED_RECORDING()` provider 的離線
   TypeScript 參考模型（同腿雙向 capture 的 sample cursor／digest／consent／
   gap／retransmit 狀態機），以及 SHA-pinned 重現的 worker 端 wire contract
-  （`apps/voice-media-worker/src/recording/pbx-paired-pcm.ts` @
-  `16f368d055c1eb1ce9493106c78a892e26313ceb`，該 commit 位於尚未合併的
-  sibling branch，故以此處重現取代直接 import）。驗證見
+  （對應 sibling branch commit `16f368d055c1eb1ce9493106c78a892e26313ceb`
+  的 apps/voice-media-worker 錄音模組；該 commit 尚未合併，其路徑在本樹
+  不存在，故以此處重現取代直接 import，避免文件引用一個目前樹中不存在的
+  路徑）。驗證見
   `tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts`。
 - `asterisk-modules/` — 上述參考模型 1:1 移植成的真實可安裝 Asterisk C
   module 原始碼（`func_drts_paired_recording.c` / `format_drts_paired.c`）
