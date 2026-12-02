@@ -4,6 +4,7 @@ import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
 import type { AriClient } from "./ari-client";
 import type {
+  AriChannel,
   AriChannelDtmfReceivedEvent,
   AriChannelHangupRequestEvent,
   AriEvent,
@@ -127,8 +128,36 @@ interface DirectionalRecordingOwner {
   pendingTerminal?: AriRecordingTerminalEvent;
 }
 
+type CarrierChannelIdentity = Pick<AriChannel, "name" | "creationtime">;
+
+interface PendingRecordingEnd {
+  carrierChannel: CarrierChannelIdentity;
+  sessionId: string;
+  expiresAt: number;
+}
+
+const RECORDING_END_GRACE_MS = 30_000;
+const MAX_PENDING_RECORDING_ENDS = 1_024;
+const ARI_TIME =
+  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function isSameCarrierChannel(
+  expected: CarrierChannelIdentity,
+  channel: AriChannel,
+): boolean {
+  return expected.name === channel.name &&
+    expected.creationtime === channel.creationtime;
+}
+
+function parseAriTime(timestamp: string | undefined): number {
+  return typeof timestamp === "string" && ARI_TIME.test(timestamp)
+    ? Date.parse(timestamp)
+    : Number.NaN;
+}
+
 interface CallState {
   channelId: string;
+  carrierChannel: CarrierChannelIdentity;
   dnis: string;
   ani: string | undefined;
   phase: CallPhase;
@@ -196,6 +225,7 @@ export interface StasisCallControllerOptions {
  */
 export class StasisCallController extends EventEmitter {
   private readonly calls = new Map<string, CallState>();
+  private readonly pendingRecordingEnds = new Map<string, PendingRecordingEnd>();
   private readonly externalMediaChannelToCall = new Map<string, string>();
   private readonly connectionIdToCall = new Map<string, string>();
   /** Keyed by the Stasis `data` correlator (the admitted call's own
@@ -313,7 +343,27 @@ export class StasisCallController extends EventEmitter {
     // Reserved immediately, before admission resolves, so a racing
     // duplicate StasisStart is caught by the replay check above instead of
     // starting a second concurrent admission for the same channel.
-    const call: CallState = { channelId, dnis, ani, phase: "admitting" };
+    const pendingEnd = this.pendingRecordingEnds.get(channelId);
+    if (
+      pendingEnd &&
+      pendingEnd.expiresAt > Date.now() &&
+      isSameCarrierChannel(pendingEnd.carrierChannel, event.channel)
+    ) {
+      this.emit("call.replay_ignored", { channelId });
+      return;
+    }
+    const call: CallState = {
+      channelId,
+      carrierChannel: {
+        name: event.channel.name,
+        ...(event.channel.creationtime !== undefined
+          ? { creationtime: event.channel.creationtime }
+          : {}),
+      },
+      dnis,
+      ani,
+      phase: "admitting",
+    };
     this.calls.set(channelId, call);
 
     let admission: PbxCallAdmission;
@@ -844,9 +894,24 @@ export class StasisCallController extends EventEmitter {
 
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
     const channelId = event.channel.id;
-    if (this.calls.has(channelId)) {
-      await this.endCall(channelId, "inbound_stasis_end", event.timestamp);
+    const call = this.calls.get(channelId);
+    if (call && isSameCarrierChannel(call.carrierChannel, event.channel)) {
+      if (call.sessionId && call.directionalRecording) {
+        this.emitTrustedRecordingEnd(call.sessionId, event);
+      }
+      await this.endCall(call, "inbound_stasis_end");
       return;
+    }
+    const pending = this.pendingRecordingEnds.get(channelId);
+    if (pending) {
+      if (pending.expiresAt <= Date.now()) {
+        this.pendingRecordingEnds.delete(channelId);
+      } else if (isSameCarrierChannel(pending.carrierChannel, event.channel)) {
+        if (this.emitTrustedRecordingEnd(pending.sessionId, event)) {
+          this.pendingRecordingEnds.delete(channelId);
+        }
+        return;
+      }
     }
     const inboundChannelId = this.externalMediaChannelToCall.get(channelId);
     if (inboundChannelId) {
@@ -868,11 +933,45 @@ export class StasisCallController extends EventEmitter {
   private async handleHangupRequest(
     event: AriChannelHangupRequestEvent,
   ): Promise<void> {
-    const channelId = event.channel.id;
-    if (this.calls.has(channelId)) {
-      await this.endCall(channelId, "hangup_request", event.timestamp);
+    const call = this.calls.get(event.channel.id);
+    if (!call || !isSameCarrierChannel(call.carrierChannel, event.channel)) {
+      return;
     }
-    // Unknown channel: ignored.
+    if (call.sessionId && call.directionalRecording) {
+      // Media teardown deletes the live call before its first await. Keep
+      // only the carrier identity and session needed for a later StasisEnd.
+      this.pendingRecordingEnds.delete(call.channelId);
+      this.pendingRecordingEnds.set(call.channelId, {
+        carrierChannel: call.carrierChannel,
+        sessionId: call.sessionId,
+        expiresAt: Date.now() + RECORDING_END_GRACE_MS,
+      });
+      if (this.pendingRecordingEnds.size > MAX_PENDING_RECORDING_ENDS) {
+        const oldest = this.pendingRecordingEnds.keys().next().value;
+        if (oldest !== undefined) this.pendingRecordingEnds.delete(oldest);
+      }
+    }
+    await this.endCall(call, "hangup_request");
+  }
+
+  private emitTrustedRecordingEnd(
+    sessionId: string,
+    event: AriStasisEndEvent,
+  ): boolean {
+    const endedAt = parseAriTime(event.timestamp);
+    const createdAt = parseAriTime(event.channel.creationtime);
+    if (
+      !Number.isFinite(endedAt) ||
+      (event.channel.creationtime !== undefined &&
+        (!Number.isFinite(createdAt) || endedAt < createdAt))
+    ) {
+      return false;
+    }
+    this.emit("call.recording_call_ended", {
+      sessionId,
+      endedAt: new Date(endedAt).toISOString(),
+    });
+    return true;
   }
 
   private handleDtmf(event: AriChannelDtmfReceivedEvent): void {
@@ -889,47 +988,13 @@ export class StasisCallController extends EventEmitter {
     });
   }
 
-  private async endCall(
-    channelId: string,
-    reason: string,
-    endedAtHint?: string,
-  ): Promise<void> {
-    const call = this.calls.get(channelId);
-    if (!call) return;
-    const sessionId = call.sessionId;
-    // Captured now, before `teardownCall`'s own recording-stop/hangup I/O,
-    // so this is the real moment Asterisk told us the call ended -- never
-    // pushed later by however long this controller's own cleanup takes.
-    // `endedAtHint` (the triggering ARI event's own envelope timestamp) is
-    // preferred whenever present; the local clock is only a fallback for
-    // callers/fixtures that omit it.
-    const endedAt = endedAtHint ?? new Date().toISOString();
+  private async endCall(call: CallState, reason: string): Promise<void> {
     await this.teardownCall(call);
-    this.emit("call.ended", { channelId, sessionId, reason });
-    // UV-REC-002: a SEPARATE event, never folded into `call.ended`'s own
-    // payload (which other callers/tests already assert an exact shape
-    // for) -- the real ARI-confirmed end-of-call moment, for
-    // `../recording/pbx-recording-source.ts`'s own closure gate alone.
-    // Only emitted for a call that actually reached admission (had a
-    // sessionId); a call that never did also never has any directional
-    // recording to close.
-    //
-    // Only `"inbound_stasis_end"` (the carrier channel genuinely left the
-    // Stasis app -- Asterisk's own hard confirmation the call is over) is
-    // trusted here. `"hangup_request"` is a soft, advisory ARI event: it
-    // can arrive well before the real StasisEnd (or before the channel
-    // actually tears down at all), and a hangup REQUEST is not proof the
-    // carrier leg actually stopped. Treating it as the trusted call-end
-    // moment let a call that kept running for real seconds after a soft
-    // hangup request still seal as fully covered, silently discarding
-    // that real tail. If this call's own StasisEnd never follows (this
-    // same `teardownCall` already removed it from `this.calls`, so a
-    // later StasisEnd for this channel id is ignored as unknown), the
-    // closure below simply never mints -- fail closed, same posture as
-    // every other untrusted-signal case in this source.
-    if (sessionId && reason === "inbound_stasis_end") {
-      this.emit("call.recording_call_ended", { sessionId, endedAt });
-    }
+    this.emit("call.ended", {
+      channelId: call.channelId,
+      sessionId: call.sessionId,
+      reason,
+    });
   }
 
   private async teardownCall(call: CallState): Promise<void> {

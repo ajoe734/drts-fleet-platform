@@ -21,6 +21,8 @@ export interface AriChannelCaller {
 export interface AriChannel {
   id: string;
   name: string;
+  /** Asterisk's creation timestamp distinguishes a recycled channel ID. */
+  creationtime?: string;
   state?: string;
   caller?: AriChannelCaller;
   dialplan?: {
@@ -64,8 +66,7 @@ export interface AriChannelHangupRequestEvent {
   cause?: number;
   soft?: boolean;
   /** Same real ARI envelope timestamp as `AriStasisEndEvent.timestamp`,
-   * for the same reason -- this controller treats a hangup request as
-   * sufficient to end the call without waiting for `StasisEnd`. */
+   * for the hangup request itself. Recording closure uses StasisEnd. */
   timestamp?: string;
 }
 

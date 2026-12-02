@@ -39,9 +39,7 @@ export interface PbxGatewayRecordingEvents {
    * timestamped (`StasisEnd`/`ChannelHangupRequest`) moment a call truly
    * ended -- independent of either directional recording's own
    * self-reported duration, and deliberately a SEPARATE event from
-   * `call.ended` (never folded into that already-tested payload shape).
-   * Used below to detect a recording that stopped well before the call
-   * really ended. */
+   * `call.ended`. This fact comes from the carrier leg's own StasisEnd. */
   on(
     event: "call.recording_call_ended",
     listener: (payload: { sessionId: string; endedAt: string }) => void,
@@ -64,10 +62,7 @@ export interface RecordingSegmentReadyPayload {
    * module, so every downstream consumer stays on one vocabulary. */
   channel: "in" | "out";
   bytes: Uint8Array;
-  /** Asterisk's own reported recording duration, in whole seconds
-   * converted to ms (`1321-rec-002-asterisk-22-6-ari-reference.md`:
-   * "Event duration has whole-second precision") -- never this module's
-   * own estimate. */
+  /** Whole milliseconds covered by the stored PCM frames. */
   durationMs: number;
   /** The single wall-clock instant this call's directional recordings were
    * both armed, shared by both directions so `assertBidirectionalCoverage`'s
@@ -85,8 +80,8 @@ function toRecordingChannel(direction: "in" | "out"): RecordingChannel {
 interface TrackedSegment {
   channel: RecordingChannel;
   endMs: number;
-  utcEnd: string;
 }
+
 
 interface TrackedSession {
   scope: RecordingScope;
@@ -126,20 +121,9 @@ interface TrackedSession {
    * segment that actually arrives so `maybeMintClosure` can compute the
    * real call's own elapsed duration on that exact origin. */
   recordingStartedAt?: string;
-  /** The real ARI-confirmed call-end moment (`call.ended`'s own
-   * `endedAt`), independent of either direction's self-reported
-   * recording duration. */
+  /** Asterisk's timestamp for the carrier leg's StasisEnd. */
   callEndedAt?: string;
 }
-
-/** Asterisk's own `duration` field on a completed recording has only
- * whole-second precision (`1321-rec-002-asterisk-22-6-ari-reference.md`),
- * and there is always some bounded ARI round-trip between the real
- * hangup and a directional recording's own stop command actually
- * completing. A recorded track ending within this margin of the real
- * call end is still the whole call; anything short of it by more than
- * this margin lost real audio and must never be treated as complete. */
-const RECORDING_CLOSURE_REAL_END_TOLERANCE_MS = 1500;
 
 interface ForkCredentialEntry {
   voiceSessionId: string;
@@ -189,25 +173,8 @@ class PbxRecorderIngress implements RecorderIngress {
   }
 }
 
-/**
- * `call.ended`/`call.rejected` (bare ARI-confirmed call lifecycle) remain,
- * exactly as before, never sufficient on their own to seal a trusted
- * closure (`tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts`, "PBX
- * lifecycle signals are not a trusted recording source"). What changed is
- * that a REAL closure credential now exists: minted only once BOTH
- * directional recordings for a call have genuinely completed (ARI
- * `RecordingFinished`, authenticated by `StasisCallController` before this
- * module ever sees it) and the call itself has ended. `endMs`/`endedAt`
- * are always exactly the SHORTER of the two independently-stopped
- * directional recordings' own reported duration -- never longer than
- * either direction's own actually-recorded coverage, so
- * `assertBidirectionalCoverage`'s "Missing ... recording coverage" check
- * can never be defeated by one direction's recording simply finishing a
- * few ms later than the other's. A closure is minted at all only when
- * that shorter duration also genuinely reaches the real ARI-confirmed
- * call end (`maybeMintClosure`'s own `RECORDING_CLOSURE_REAL_END_
- * TOLERANCE_MS` check below) -- a shorter track is never silently
- * trusted as "the whole call" just because it agrees with itself. */
+/** A closure is available once both tracks cover the provider's carrier
+ * end and their immutable segment writes have been acknowledged. */
 class PbxRecordingClosureLedger implements RecordingClosureLedger {
   constructor(
     private readonly closureCredentials: Map<string, ClosureCredentialEntry>,
@@ -281,20 +248,14 @@ export function createPbxRecordingContinuationSource(
     const outbound = tracked.segments.outbound;
     if (!inbound || !outbound) return;
     const shorter = inbound.endMs <= outbound.endMs ? inbound : outbound;
-    // `recordingStartedAt` is guaranteed set here too: it is set on the
-    // first segment this function ever observes, and both segments exist
-    // (above).
-    const realEndMs =
-      Date.parse(tracked.callEndedAt) -
-      Date.parse(tracked.recordingStartedAt!);
+    const endedAt = Date.parse(tracked.callEndedAt);
+    const recordingStartedAt = Date.parse(tracked.recordingStartedAt ?? "");
+    const realEndMs = endedAt - recordingStartedAt;
     if (
-      Number.isFinite(realEndMs) &&
-      shorter.endMs + RECORDING_CLOSURE_REAL_END_TOLERANCE_MS < realEndMs
+      !Number.isSafeInteger(realEndMs) ||
+      realEndMs <= 0 ||
+      shorter.endMs < realEndMs
     ) {
-      // The real call outlived this call's own shorter directional
-      // recording by more than Asterisk's own rounding/round-trip
-      // margin: real audio is missing. Never mint a closure for it --
-      // fail closed, exactly like the missing-track case below.
       tracked.closed = true;
       return;
     }
@@ -303,12 +264,9 @@ export function createPbxRecordingContinuationSource(
     closureCredentials.set(credential, {
       voiceSessionId,
       scope: tracked.scope,
-      // The ARI stored-recording name of whichever direction defines the
-      // agreed closure boundary -- a real, non-fabricated identifier for an
-      // actually-completed recording, never a synthetic string.
       closedEventId: `closure:${shorter.channel}`,
-      endedAt: shorter.utcEnd,
-      endMs: shorter.endMs,
+      endedAt: new Date(endedAt).toISOString(),
+      endMs: realEndMs,
     });
     // Reverted on failure rather than left permanently `closed`: a closure
     // write that never actually persisted must not silently block every
@@ -378,7 +336,6 @@ export function createPbxRecordingContinuationSource(
         const segment: TrackedSegment = {
           channel,
           endMs: payload.durationMs,
-          utcEnd,
         };
         const credential = randomUUID();
         forkCredentials.set(credential, {
