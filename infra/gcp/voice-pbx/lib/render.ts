@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
+  ASTERISK_PILOT_CUSTOM_MODULES,
   ASTERISK_PINNED_PACKAGE,
   ASTERISK_PINNED_VERSION,
   ASTERISK_REQUIRED_MODULES,
@@ -255,6 +256,9 @@ export function renderAsteriskBuildManifest(): string {
     ASTERISK_PINNED_PACKAGE: toYamlString(ASTERISK_PINNED_PACKAGE),
     ASTERISK_REQUIRED_MODULES_YAML_LIST: toYamlStringArray(
       ASTERISK_REQUIRED_MODULES,
+    ),
+    ASTERISK_PILOT_CUSTOM_MODULES_YAML_LIST: toYamlStringArray(
+      ASTERISK_PILOT_CUSTOM_MODULES,
     ),
   });
 }

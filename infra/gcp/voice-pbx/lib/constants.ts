@@ -192,12 +192,16 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_ari_applications.so",
   "res_ari_channels.so",
   "res_ari_bridges.so",
+  "res_ari_recordings.so",
   "res_http_websocket.so",
   "chan_websocket.so",
   "res_rtp_asterisk.so",
   "chan_pjsip.so",
   "bridge_simple.so",
   "bridge_softmix.so",
+  "codec_alaw.so",
+  "codec_ulaw.so",
+  "format_sln.so",
   "pbx_config.so",
   "res_ari_events.so",
   "res_ari_model.so",
@@ -215,6 +219,29 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_stasis_recording.so",
   "res_stasis_snoop.so",
   "res_websocket_client.so",
+];
+
+/**
+ * Custom DRTS modules this pilot builds and installs from
+ * `asterisk-modules/` (see that directory's own README/Makefile) rather
+ * than from the pinned Asterisk release package itself. Kept separate from
+ * ASTERISK_REQUIRED_MODULES above, which is specifically "modules the
+ * pinned Asterisk source ships" — mixing a never-upstream module name into
+ * that list would make assertAsteriskPinIsCompatible's version/module
+ * compatibility check meaningless for it (there is no Asterisk version
+ * that "ships" a DRTS-authored module).
+ *
+ * UV-REC-002-PBX-PAIRED-SOURCE: `func_drts_paired_recording.so` provides
+ * the `DRTS_PAIRED_RECORDING()` dialplan function
+ * (apps/voice-media-worker/src/pbx/ari-http-client.ts's armPairedRecording/
+ * readPairedRecording call this by name). The raw PCM and cursor sidecar
+ * use the built-in `format_sln.so` registration for ".raw", served by
+ * `res_ari_recordings.so`. `format_drts_paired.so` registers the separate
+ * paired recording extensions.
+ */
+export const ASTERISK_PILOT_CUSTOM_MODULES: ReadonlyArray<string> = [
+  "func_drts_paired_recording.so",
+  "format_drts_paired.so",
 ];
 
 /**
