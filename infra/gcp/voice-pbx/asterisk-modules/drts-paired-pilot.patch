@@ -1,0 +1,74 @@
+--- a/include/asterisk/bridge_features.h
++++ b/include/asterisk/bridge_features.h
+@@ -57,0 +58,2 @@
++	/*! Dedicated softmix bridge eligible for DRTS paired capture. */
++	AST_BRIDGE_FLAG_DRTS_PAIRED = (1 << 11),
+--- a/res/res_stasis.c
++++ b/res/res_stasis.c
+@@ -62,0 +63 @@
++#include "asterisk/drts_paired_recording.h"
+@@ -825,0 +827 @@
++	const int drts_paired = !strcmp(S_OR(type, ""), "drts_paired");
+@@ -850 +852,8 @@
+-		if (!strcmp(requested_type, "mixing")) {
++		if (!strcmp(requested_type, "drts_paired")) {
++			/* A standalone type also fails closed on stock installations. */
++			if (!drts_paired) {
++				return NULL;
++			}
++			capabilities = AST_BRIDGE_CAPABILITY_MULTIMIX;
++			flags |= AST_BRIDGE_FLAG_DRTS_PAIRED;
++		} else if (!strcmp(requested_type, "mixing")) {
+@@ -881,0 +891,4 @@
++		if (drts_paired) {
++			ast_bridge_set_internal_sample_rate(bridge, 8000);
++			ast_bridge_set_mixing_interval(bridge, 20);
++		}
+@@ -1132,0 +1146 @@
++	struct timeval ended_at;
+@@ -1138,0 +1153 @@
++	ended_at = ast_tvnow();
+@@ -1141 +1156 @@
+-		"timestamp", ast_json_timeval(ast_tvnow(), NULL)
++		"timestamp", ast_json_timeval(ended_at, NULL)
+@@ -1151,0 +1167 @@
++		ast_drts_paired_recording_stasis_end(chan, &ended_at);
+--- a/rest-api/api-docs/bridges.json
++++ b/rest-api/api-docs/bridges.json
+@@ -42 +42 @@
+-							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label).",
++							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
+@@ -90 +90 @@
+-							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label) to set.",
++							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
+--- /dev/null
++++ b/include/asterisk/drts_paired_recording.h
+@@ -0,0 +1,28 @@
++#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
++#define _ASTERISK_DRTS_PAIRED_RECORDING_H
++
++#include "asterisk/optional_api.h"
++
++struct ast_channel;
++struct timeval;
++
++/*
++ * Called with the carrier channel and the same timestamp as its StasisEnd
++ * message, after constructing the message and before publishing it. The
++ * recorder must copy the timestamp and hold any channel reference it keeps.
++ * This callback runs in the Stasis application thread and must not do disk IO.
++ */
++#ifdef OPTIONAL_API
++AST_OPTIONAL_API(void, ast_drts_paired_recording_stasis_end,
++	(struct ast_channel *channel, const struct timeval *timestamp),
++	{ (void) channel; (void) timestamp; });
++#else
++static inline void ast_drts_paired_recording_stasis_end(
++	struct ast_channel *channel, const struct timeval *timestamp)
++{
++	(void) channel;
++	(void) timestamp;
++}
++#endif
++
++#endif
