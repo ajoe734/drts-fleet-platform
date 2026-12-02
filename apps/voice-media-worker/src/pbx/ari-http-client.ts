@@ -1,4 +1,10 @@
-import type { AriChannel } from "./ari-events";
+import type { AriChannel, AriLiveRecording } from "./ari-events";
+import {
+  ASTERISK_WAV_HEADER_BYTES,
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} from "../recording/asterisk-wav";
 import type {
   AriClient,
   CreateExternalMediaChannelParams,
@@ -17,6 +23,7 @@ export class AriHttpError extends Error {
 }
 
 const DEFAULT_ARI_REQUEST_TIMEOUT_MS = 8000;
+const MAX_LIVE_PREFIX_SAMPLES = ASTERISK_WAV_SAMPLE_RATE * 60 * 15;
 
 export interface AriHttpClientConfig {
   /** e.g. `http://<pbx-host>:8088` -- the Asterisk HTTP server's base URL
@@ -203,6 +210,67 @@ export class AriHttpClient implements AriClient {
       "POST",
       `/recordings/live/${encodeURIComponent(name)}/stop`,
     );
+  }
+
+  async readActiveRecordingPcm(
+    name: string,
+    snoopChannelId: string,
+    sampleCount: number,
+    callerSignal: AbortSignal,
+  ): Promise<Uint8Array> {
+    if (
+      !Number.isSafeInteger(sampleCount) ||
+      sampleCount < ASTERISK_WAV_SAMPLE_RATE / 1000 ||
+      sampleCount > MAX_LIVE_PREFIX_SAMPLES
+    ) throw new AriHttpError(400, "Invalid live recording sample count");
+
+    const recordingPath = encodeURIComponent(name);
+    const signal = AbortSignal.any([
+      callerSignal,
+      AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
+    ]);
+    const verifyLiveRecording = async () => {
+      const recording = (await this.call(
+        "GET", `/recordings/live/${recordingPath}`, undefined, signal,
+      )) as AriLiveRecording | undefined;
+      if (
+        recording?.name !== name || recording.format !== "wav" ||
+        recording.state !== "recording" || recording.target_uri !== `channel:${snoopChannelId}`
+      ) throw new AriHttpError(409, "Expected directional recording is no longer active");
+    };
+    await verifyLiveRecording();
+
+    // Asterisk's stored-file route reads the spool file even while it is
+    // being written when recording caching is off. Read only the prefix
+    // the caller needs and close the body before rechecking the live owner.
+    const url = new URL(`/ari/recordings/stored/${recordingPath}/file`, this.config.baseUrl);
+    const response = await (this.config.fetchImpl ?? fetch)(url, {
+      headers: { authorization: this.authHeader() },
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      void response.body?.cancel().catch(() => {});
+      throw new AriHttpError(response.status, "Active recording spool file unavailable");
+    }
+    const prefix = new Uint8Array(ASTERISK_WAV_HEADER_BYTES + sampleCount * ASTERISK_WAV_SAMPLE_BYTES);
+    const reader = response.body.getReader();
+    let received = 0;
+    try {
+      while (received < prefix.byteLength) {
+        const next = await reader.read();
+        signal.throwIfAborted();
+        if (next.done) throw new AriHttpError(409, "Active recording prefix has not been written");
+        const chunk = next.value.subarray(0, prefix.byteLength - received);
+        prefix.set(chunk, received);
+        received += chunk.byteLength;
+      }
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    const pcm = getAsteriskWavPcm(prefix, "open");
+    if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
+    await verifyLiveRecording();
+    return pcm;
   }
 
   async getStoredRecordingFile(name: string): Promise<Uint8Array> {

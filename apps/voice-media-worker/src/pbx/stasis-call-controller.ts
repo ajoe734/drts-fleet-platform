@@ -3,6 +3,11 @@ import { EventEmitter } from "node:events";
 
 import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
+import {
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} from "../recording/asterisk-wav";
 import type { AriClient } from "./ari-client";
 import type {
   AriChannel,
@@ -42,6 +47,14 @@ export interface PbxTrustedCallAdmission {
   providerCallId: string;
 }
 
+export interface PbxRecordingNoticeAsset {
+  audioSha256: string;
+  format: string;
+  expectedDigit: string;
+  consentEvidenceRef: string;
+  disclosureTextVersion: string;
+}
+
 export interface PbxCallAdmission {
   sessionId: string;
   carrierLegId?: string;
@@ -58,6 +71,7 @@ export interface PbxCallAdmission {
   lineCapability?: VoiceCapabilityTokenEnvelope;
   /** Whether the published policy permits asking this caller for consent. */
   recordingEligible?: boolean;
+  recordingNotice?: PbxRecordingNoticeAsset;
 }
 
 /** Port to the real admission webhook
@@ -92,34 +106,10 @@ type CallPhase =
 // audio coverage `../recording/pbx-recording-source.ts`'s own closure
 // tolerance math relies on.
 function getAsteriskWavDurationMs(bytes: Uint8Array): number | null {
-  const headerSize = 44;
-  const sampleBytes = 2;
-  const sampleRate = 8_000;
-  const byteRate = sampleRate * sampleBytes;
-  const dataSize = bytes.byteLength - headerSize;
-  if (dataSize < byteRate / 1_000 || dataSize % sampleBytes !== 0) {
-    return null;
-  }
-
-  const wav = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (
-    wav.toString("latin1", 0, 4) !== "RIFF" ||
-    wav.readUInt32LE(4) !== wav.byteLength - 8 ||
-    wav.toString("latin1", 8, 16) !== "WAVEfmt " ||
-    wav.readUInt32LE(16) !== 16 ||
-    wav.readUInt16LE(20) !== 1 ||
-    wav.readUInt16LE(22) !== 1 ||
-    wav.readUInt32LE(24) !== sampleRate ||
-    wav.readUInt32LE(28) !== byteRate ||
-    wav.readUInt16LE(32) !== sampleBytes ||
-    wav.readUInt16LE(34) !== 16 ||
-    wav.toString("latin1", 36, 40) !== "data" ||
-    wav.readUInt32LE(40) !== dataSize
-  ) {
-    return null;
-  }
-
-  return Math.floor((dataSize * 1_000) / byteRate);
+  const pcm = getAsteriskWavPcm(bytes, "closed");
+  return pcm ? Math.floor(
+    pcm.byteLength * 1_000 / (ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES),
+  ) : null;
 }
 
 type AriRecordingTerminalEvent =
@@ -201,6 +191,7 @@ interface CallState {
   lineCapability?: VoiceCapabilityTokenEnvelope;
   /** Eligibility for disclosure under the pinned route policy. */
   recordingEligible?: boolean;
+  recordingNotice?: PbxRecordingNoticeAsset;
   bridgeId?: string;
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
@@ -475,6 +466,7 @@ export class StasisCallController extends EventEmitter {
       call.lineCapability = admission.lineCapability;
     }
     call.recordingEligible = admission.recordingEligible === true;
+    if (admission.recordingNotice) call.recordingNotice = admission.recordingNotice;
     call.phase = "bridging";
 
     try {
@@ -772,25 +764,23 @@ export class StasisCallController extends EventEmitter {
         channelId: inboundChannelId,
         sessionId: call.sessionId,
       });
-    } else if (call.carrierLegId && call.lineCapability?.token) {
-      // UV-REC-002: the positive counterpart of `call.recording_not_eligible`
-      // above -- a NEW event (nothing previously consumed it), so it carries
-      // whatever a real consent driver (`../recording-consent-flow.ts`)
-      // needs to play the disclosure and submit the matching evidence
-      // itself, rather than requiring that driver to race this call's own
-      // synchronous `recording_not_eligible` emission above. Withheld
-      // entirely (never emitted bare) when either fact this call's own
-      // `activateAuthorizedRecording` already requires -- `carrierLegId`,
-      // the admitted session capability -- is missing; that call stays
-      // merely "not yet actionable", never a fabricated eligible signal a
-      // driver could act on with an incomplete identity.
-      this.emit("call.recording_eligible", {
-        channelId: inboundChannelId,
-        sessionId: call.sessionId,
-        carrierLegId: call.carrierLegId,
-        capabilityToken: call.lineCapability.token,
-      });
     }
+  }
+
+  recordingNoticeContext(sessionId: string) {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call || call.phase !== "media_attached" || !call.mediaStartConsumed ||
+      !call.recordingEligible || !call.recordingNotice || !call.lineCapability ||
+      !call.carrierLegId || call.recordingAttachment || call.recordingActivationPending
+    ) return undefined;
+    return {
+      notice: call.recordingNotice,
+      capability: call.lineCapability,
+      carrierLegId: call.carrierLegId,
+      carrierChannelId: call.channelId,
+    };
   }
 
   /** Redeem authority issued after this caller's recorded consent. */
@@ -816,6 +806,39 @@ export class StasisCallController extends EventEmitter {
     } finally {
       delete call.recordingActivationPending;
     }
+  }
+
+  /** Get material already written by both authorized directional snoops.
+   * Sample positions are local to each recording. The caller must derive
+   * and verify the mapping to an overlapping media window separately. */
+  async readActiveRecordingPcm(
+    sessionId: string,
+    carrierLegId: string,
+    sampleCounts: { inbound: number; outbound: number },
+    signal: AbortSignal,
+  ): Promise<{ inbound: Uint8Array; outbound: Uint8Array }> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const input = call?.directionalRecording?.in;
+    const output = call?.directionalRecording?.out;
+    if (
+      !call || !call.recordingAttachment || call.carrierLegId !== carrierLegId ||
+      !input || !output || !this.ariClient.readActiveRecordingPcm
+    ) throw new Error("pbx_live_recording_unavailable");
+    const current = () =>
+      this.calls.get(call.channelId) === call &&
+      this.recordingNameToCall.get(input.name)?.snoopChannelId === input.snoopChannelId &&
+      this.recordingNameToCall.get(output.name)?.snoopChannelId === output.snoopChannelId;
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+
+    const [inbound, outbound] = await Promise.all([
+      this.ariClient.readActiveRecordingPcm(input.name, input.snoopChannelId, sampleCounts.inbound, signal),
+      this.ariClient.readActiveRecordingPcm(output.name, output.snoopChannelId, sampleCounts.outbound, signal),
+    ]);
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+    return { inbound, outbound };
   }
 
   /** UV-REC-002: arms the two ARI-authenticated directional recording taps

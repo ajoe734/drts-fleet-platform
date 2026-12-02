@@ -1,4 +1,4 @@
-import type { VoiceRecordingFinalization } from "@drts/contracts";
+import type { VoiceRecordingContinuationEvent, VoiceRecordingFinalization } from "@drts/contracts";
 import { validateFinalRecordingResult } from "./voice-media-recording.adapter";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
@@ -97,6 +97,18 @@ export interface VoiceEvidenceAccess {
   } | null>;
 }
 
+function attachedRecordingScope(events: VoiceRecordingContinuationEvent[]) {
+  const admission = events
+    .filter((event) => event.kind === "admission")
+    .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
+  if (!admission || !events.some((event) =>
+    event.kind === "attachment" &&
+    isDeepStrictEqual(event.scope, admission.scope) &&
+    isDeepStrictEqual(event.payload, admission.payload)
+  )) return null;
+  return admission.scope;
+}
+
 /**
  * UV-REC-002: the production `VoiceEvidenceAccess` -- reuses the same
  * `session_execute` capability pattern `VOICE_CONFIRMATION_ACCESS`
@@ -168,25 +180,15 @@ export function createVoiceEvidenceAccess(
       const events = await repository.readRecordingContinuation(
         session.voiceSessionId,
       );
-      const admission = events
-        .filter((event) => event.kind === "admission")
-        .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
+      const scope = attachedRecordingScope(events);
       if (
-        !admission ||
-        admission.scope.callId !== callId ||
-        admission.scope.recordingId !== recordingId ||
-        !events.some(
-          (event) =>
-            event.kind === "attachment" &&
-            isDeepStrictEqual(event.scope, admission.scope) &&
-            isDeepStrictEqual(event.payload, admission.payload),
-        )
+        !scope || scope.callId !== callId || scope.recordingId !== recordingId
       ) {
         return null;
       }
       return {
         binding: {
-          scope: { ...admission.scope },
+          scope: { ...scope },
           snapshotHash: confirmation.snapshotHash,
           readbackPlaybackId: confirmation.readbackPlaybackId,
           mediaEpoch: confirmation.mediaEpoch,
@@ -465,21 +467,55 @@ export class VoiceEvidenceService {
       manifestVersion: number;
       manifest: EvidenceManifestRef;
     },
+    session?: Pick<VoiceSessionRecord, "voiceSessionId" | "sessionVersion">,
   ) {
     const input = structuredClone(request);
-    const verified = await this.verify(
+    const expectedSession = session && {
+      voiceSessionId: session.voiceSessionId,
+      sessionVersion: session.sessionVersion,
+    };
+    const { voiceSessionId, ...verified } = await this.verify(
       credential,
       input.callId,
       input.recordingId,
       input.manifest,
     );
-    return this.checkpoints.appendVerified({
+    const append = {
       callId: input.callId,
       recordingId: input.recordingId,
       manifestVersion: input.manifestVersion,
       manifest: { ...input.manifest },
       manifestHash: input.manifest.checksum,
       ...verified,
+    };
+    if (!expectedSession) return this.checkpoints.appendVerified(append);
+    if (voiceSessionId !== expectedSession.voiceSessionId) {
+      throw new CheckpointJournalError("Recording checkpoint belongs to another session");
+    }
+    // Storage readback completed above. Commit the booking checkpoint and
+    // its exact closure-index entry together while the session is locked.
+    return this.repository.withTransaction(async (tx) => {
+      const current = await this.repository.findSessionById(voiceSessionId, tx, true);
+      if (!current || current.sessionVersion !== expectedSession.sessionVersion) {
+        throw new CheckpointJournalError("Recording checkpoint session changed");
+      }
+      const scope = verified.coverage.scope;
+      const history = await this.repository.readRecordingContinuation(voiceSessionId, undefined, tx);
+      if (!isDeepStrictEqual(attachedRecordingScope(history), scope)) {
+        throw new CheckpointJournalError("Recording checkpoint attachment changed");
+      }
+      const checkpoint = await this.checkpoints.appendVerified(append, tx);
+      try {
+        await this.repository.appendRecordingContinuation(voiceSessionId, {
+          kind: "checkpoint",
+          eventKey: `checkpoint:${input.manifest.objectKey}:${input.manifest.objectVersion}`,
+          scope,
+          payload: input.manifest,
+        }, tx);
+      } catch {
+        throw new CheckpointJournalError("Recording checkpoint cannot join the closure index");
+      }
+      return checkpoint;
     });
   }
 
@@ -525,7 +561,7 @@ export class VoiceEvidenceService {
         recordingId,
       );
       if (!resolved) throw new Error();
-      const { binding, policyVersion } = structuredClone(resolved);
+      const { binding, policyVersion, voiceSessionId } = structuredClone(resolved);
       if (
         binding.scope.callId !== callId ||
         binding.scope.recordingId !== recordingId ||
@@ -536,6 +572,7 @@ export class VoiceEvidenceService {
       const manifest = await this.reader.readTrusted(credential, binding, ref);
       if (!manifest.confirmationReceipt) throw new Error();
       return {
+        voiceSessionId,
         policyVersion,
         coverage: {
           ...binding,

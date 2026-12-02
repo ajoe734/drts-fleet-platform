@@ -185,6 +185,34 @@ export class RecordingContinuation {
       throw new RecordingEvidenceError("Recording segment identity changed");
     return segment;
   }
+  async sealConfirmedCheckpoint(
+    voiceSessionId: string,
+    ledger: RecordingConfirmationLedger,
+    credential: string,
+    binding: ConfirmationBinding,
+    throughMs: number,
+  ): Promise<Readonly<RecordingManifestRef>> {
+    binding = structuredClone(binding);
+    const scope = binding.scope;
+    await this.readAttachedAdmission(voiceSessionId, scope);
+    const history = await this.journal.read(voiceSessionId, scope);
+    const segments = history
+      .filter((event) => event.kind === "segment")
+      .map((event) => event.payload)
+      .filter((segment) => segment.startMs < throughMs)
+      .sort((a, b) => a.channel.localeCompare(b.channel) || a.startMs - b.startMs);
+    const manifests = new ConfirmedRecordingManifests(
+      new ImmutableRecordingManifests(this.store), ledger,
+    );
+    return manifests.seal(credential, {
+      schemaVersion: 1,
+      scope,
+      startMs: 0,
+      endMs: throughMs,
+      segments,
+    }, binding);
+  }
+
   async readConfirmedCheckpoint(
     ledger: RecordingConfirmationLedger,
     credential: string,
@@ -229,30 +257,51 @@ export class RecordingContinuation {
     credential: string,
   ) {
     scope = Object.freeze({ ...scope });
-    const resolved = await this.source.closure.resolve(credential, scope);
-    const closure = resolved && structuredClone(resolved);
-    if (!closure)
-      throw new RecordingEvidenceError("Trusted call closure unavailable");
-    const events = await this.journal.read(voiceSessionId, scope);
-    const segments = events
-      .filter((e) => e.kind === "segment")
-      .map((e) => e.payload as RecorderSegment);
-    assertBidirectionalCoverage(scope, segments, 0, closure.endMs);
-    for (const segment of segments)
-      await verifyRecordedObject(this.store, scope, segment);
-    const checkpointRefs = events
-      .filter((e) => e.kind === "checkpoint")
-      .map((e) => e.payload as RecordingManifestRef);
-    if (!isDeepStrictEqual(checkpointRefs, closure.checkpointRefs))
-      throw new RecordingEvidenceError(
-        "Trusted closure checkpoint index mismatch",
+    const snapshot = async () => {
+      const closure = structuredClone(
+        await this.source.closure.resolve(credential, scope),
       );
-    await this.journal.append(voiceSessionId, {
-      kind: "closure",
-      eventKey: "closure",
-      scope: { ...scope },
-      payload: { ...closure, checkpointRefs: [...checkpointRefs] },
-    });
+      if (!closure)
+        throw new RecordingEvidenceError("Trusted call closure unavailable");
+      const events = await this.journal.read(voiceSessionId, scope);
+      const checkpointRefs = events
+        .filter((event) => event.kind === "checkpoint")
+        .map((event) => event.payload);
+      if (!isDeepStrictEqual(checkpointRefs, closure.checkpointRefs))
+        throw new RecordingEvidenceError(
+          "Trusted closure checkpoint index mismatch",
+        );
+      const segments = events
+        .filter((event) => event.kind === "segment")
+        .map((event) => event.payload);
+      assertBidirectionalCoverage(scope, segments, 0, closure.endMs);
+      for (const segment of segments)
+        await verifyRecordedObject(this.store, scope, segment);
+      return {
+        kind: "closure" as const,
+        eventKey: "closure",
+        scope,
+        payload: { ...closure, checkpointRefs },
+      };
+    };
+    const event = await snapshot();
+    try {
+      await this.journal.append(voiceSessionId, event);
+    } catch (error) {
+      const refreshed = await snapshot();
+      const { checkpointRefs: before, ...originalClose } = event.payload;
+      const { checkpointRefs: after, ...currentClose } = refreshed.payload;
+      // A concurrent checkpoint can win the session lock before the closure.
+      // Retry once with the provider's matching index and the same close.
+      if (
+        !isDeepStrictEqual(currentClose, originalClose) ||
+        after.length <= before.length ||
+        !isDeepStrictEqual(after.slice(0, before.length), before)
+      ) {
+        throw error;
+      }
+      await this.journal.append(voiceSessionId, refreshed);
+    }
   }
   async finalize(
     voiceSessionId: string,

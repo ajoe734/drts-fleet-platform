@@ -144,7 +144,6 @@ export class PbxGateway extends EventEmitter {
     // `RecordingContinuationSource` -- the only consumer of this call's
     // directional-recording completion facts.
     for (const name of [
-      "call.recording_eligible",
       "call.recording_armed",
       "call.recording_not_eligible",
       "call.recording_setup_failed",
@@ -285,12 +284,20 @@ export class PbxGateway extends EventEmitter {
     return this.getPlaybackSocket(sessionId).awaitPlaybackBoundary(fence, signal);
   }
 
-  async activateAuthorizedRecording(sessionId: string, token: string): Promise<void> {
+  isRecordingNoticeCurrent(sessionId: string, fence: PbxPlaybackFence): boolean {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    return socket?.isPlaybackFenceCurrent(fence) ?? false;
+  }
+
+  async activateAuthorizedRecording(
+    sessionId: string, token: string, signal?: AbortSignal,
+  ): Promise<void> {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
     if (!connectionId || !socket) return;
     await this.controller.activateAuthorizedRecording(sessionId, token, () =>
-      this.sessionToConnection.get(sessionId) === connectionId &&
+      !signal?.aborted && this.sessionToConnection.get(sessionId) === connectionId &&
       this.mediaSockets.get(connectionId) === socket,
     );
   }

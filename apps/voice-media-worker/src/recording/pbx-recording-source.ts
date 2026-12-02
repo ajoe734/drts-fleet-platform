@@ -2,7 +2,15 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} from "./asterisk-wav";
+
+import {
   RecordingEvidenceError,
+  recordingChecksum,
+  type RecorderSegment,
   type RecordingChannel,
   type RecorderIngress,
   type RecordingScope,
@@ -83,6 +91,49 @@ function toRecordingChannel(direction: "in" | "out"): RecordingChannel {
 interface TrackedSegment {
   channel: RecordingChannel;
   endMs: number;
+}
+
+/** Reconcile closed provider media with the PCM slices already sealed during
+ * the call. Their exact object identities stay in the journal and manifest. */
+function remainingTrack(
+  payload: RecordingSegmentReadyPayload,
+  prefix: readonly RecorderSegment[],
+): { startMs: number; bytes: Uint8Array } {
+  if (prefix.length === 0) return { startMs: 0, bytes: payload.bytes };
+
+  const pcm = getAsteriskWavPcm(payload.bytes, "closed");
+  const bytesPerMs = ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES / 1000;
+  const origin = Date.parse(payload.recordingStartedAt);
+  if (
+    !pcm || !Number.isFinite(origin) ||
+    Math.floor(pcm.byteLength / bytesPerMs) !== payload.durationMs
+  ) throw new RecordingEvidenceError("Closed PBX recording timeline is invalid");
+
+  let throughMs = 0;
+  for (const segment of [...prefix].sort((a, b) => a.startMs - b.startMs)) {
+    const { startMs, endMs } = segment;
+    if (
+      startMs !== throughMs || !Number.isSafeInteger(endMs) ||
+      endMs <= startMs || endMs > payload.durationMs ||
+      Date.parse(segment.utcStart) !== origin + startMs ||
+      Date.parse(segment.utcEnd) !== origin + endMs
+    ) throw new RecordingEvidenceError("Closed PBX recording conflicts with the sealed timeline");
+
+    const recorded = pcm.subarray(startMs * bytesPerMs, endMs * bytesPerMs);
+    const legacyWholeWav = startMs === 0 && endMs === payload.durationMs &&
+      segment.byteLength === payload.bytes.byteLength &&
+      segment.checksum === recordingChecksum(payload.bytes);
+    if (!legacyWholeWav && (
+      segment.byteLength !== recorded.byteLength ||
+      segment.checksum !== recordingChecksum(recorded)
+    )) throw new RecordingEvidenceError("Closed PBX recording differs from the sealed audio");
+    throughMs = endMs;
+  }
+
+  return {
+    startMs: throughMs,
+    bytes: pcm.subarray(throughMs * bytesPerMs, payload.durationMs * bytesPerMs),
+  };
 }
 
 
@@ -325,10 +376,6 @@ export function createPbxRecordingContinuationSource(
           return;
         }
         tracked.recordingStartedAt ??= payload.recordingStartedAt;
-        const utcStart = payload.recordingStartedAt;
-        const utcEnd = new Date(
-          Date.parse(utcStart) + payload.durationMs,
-        ).toISOString();
         const segment: TrackedSegment = {
           channel,
           endMs: payload.durationMs,
@@ -348,20 +395,33 @@ export function createPbxRecordingContinuationSource(
         // call ending in that window mint a closure claiming coverage
         // that had not actually landed durably yet.
         void Promise.resolve()
-          .then(() =>
-            tracked.callbacks.fork({
+          .then(async () => {
+            const history = await journal?.read(voiceSessionId, tracked.scope) ?? [];
+            const prefix = history
+              .filter((event) => event.kind === "segment")
+              .filter((event) => isDeepStrictEqual(event.scope, tracked.scope))
+              .map((event) => event.payload)
+              .filter((segment) => segment.channel === channel);
+            const origin = Date.parse(payload.recordingStartedAt);
+            if (
+              sessions.get(voiceSessionId) !== tracked ||
+              tracked.recordingStartedAt !== payload.recordingStartedAt
+            ) throw new RecordingEvidenceError("Closed PBX recording source has changed");
+            const tail = remainingTrack(payload, prefix);
+            if (tail.startMs === payload.durationMs) return;
+            await tracked.callbacks.fork({
               credential,
               input: {
                 ...tracked.scope,
                 channel,
-                startMs: 0,
+                startMs: tail.startMs,
                 endMs: payload.durationMs,
-                utcStart,
-                utcEnd,
-                bytes: payload.bytes,
+                utcStart: new Date(origin + tail.startMs).toISOString(),
+                utcEnd: new Date(origin + payload.durationMs).toISOString(),
+                bytes: tail.bytes,
               },
-            }),
-          )
+            });
+          })
           .then(() => {
             if (sessions.get(voiceSessionId) !== tracked) return;
             tracked.segments[channel] = segment;

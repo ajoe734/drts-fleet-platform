@@ -198,6 +198,7 @@ export interface VoicePbxCallAdmissionResult {
    * time is inside its effective window; otherwise `false`, matching the
    * worker's default-deny recording posture. */
   recordingEligible: boolean;
+  recordingNotice?: VoicePbxRecordingNoticeAsset;
 }
 
 /** UV-REC-002: the `voice.route_profile.recording_policy` shape a
@@ -222,10 +223,40 @@ export interface VoicePbxCallAdmissionResult {
  *   policy's own publication intent) and one at/after `expiresAt`
  *   ("expired") are both refused the same way.
  */
+interface VoicePbxRecordingNoticeAsset {
+  audioSha256: string;
+  format: "ulaw" | "alaw" | "slin16";
+  expectedDigit: string;
+  consentEvidenceRef: string;
+  disclosureTextVersion: string;
+}
+
+function readRecordingNoticeAsset(value: unknown): VoicePbxRecordingNoticeAsset | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const policy = value as Partial<VoiceRecordingEligibilityPolicy>;
+  const asset = policy.noticeAudio;
+  if (
+    !asset || typeof asset !== "object" ||
+    typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256) ||
+    (asset.format !== "ulaw" && asset.format !== "alaw" && asset.format !== "slin16") ||
+    typeof asset.expectedDigit !== "string" || !/^[0-9#*]$/.test(asset.expectedDigit) ||
+    !isNonEmptyString(policy.consentEvidenceRef) ||
+    !isNonEmptyString(policy.disclosureTextVersion)
+  ) return undefined;
+  return {
+    audioSha256: asset.sha256,
+    format: asset.format,
+    expectedDigit: asset.expectedDigit,
+    consentEvidenceRef: policy.consentEvidenceRef,
+    disclosureTextVersion: policy.disclosureTextVersion,
+  };
+}
+
 export interface VoiceRecordingEligibilityPolicy {
   enabled: boolean;
   consentEvidenceRef: string;
   disclosureTextVersion: string;
+  noticeAudio?: { sha256: string; format: string; expectedDigit: string };
   scope: {
     brandIds: readonly string[];
     providerAccountIds: readonly string[];
@@ -626,6 +657,8 @@ export class VoicePbxAdmissionService {
       },
       new Date(),
     );
+    const recordingNotice = recordingEligibility.eligible
+      ? readRecordingNoticeAsset(session.recordingPolicy) : undefined;
     if (!recordingEligibility.eligible) {
       this.logger.log(
         `PBX call admitted without recording: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} -> sessionId=${session.sessionId} reason=${recordingEligibility.reason}`,
@@ -646,6 +679,7 @@ export class VoicePbxAdmissionService {
       ...(carrierLegId ? { carrierLegId } : {}),
       lineCapability,
       recordingEligible: recordingEligibility.eligible,
+      ...(recordingNotice ? { recordingNotice } : {}),
     };
   }
 
@@ -1478,6 +1512,18 @@ export class VoicePbxAdmissionService {
             AND notice.sequence < consent.sequence AND consent.sequence <= s.last_applied_control_sequence
             AND notice.occurred_at >= leg.started_at AND consent.occurred_at > notice.occurred_at
             AND NOT EXISTS (
+              SELECT 1 FROM voice.session_event AS prior_answer
+              WHERE prior_answer.voice_session_id = s.voice_session_id
+                AND prior_answer.leg_id = leg.leg_id
+                AND prior_answer.media_epoch = leg.media_epoch
+                AND prior_answer.lease_epoch = s.lease_epoch
+                AND prior_answer.provider_account_id = s.provider_account_id
+                AND prior_answer.source = $8 AND prior_answer.event_type = $9
+                AND prior_answer.payload->>'noticeSourceEventId' = notice.source_event_id
+                AND prior_answer.sequence > notice.sequence
+                AND prior_answer.sequence < consent.sequence
+            )
+            AND NOT EXISTS (
               SELECT 1 FROM voice.session_event AS newer
               WHERE newer.voice_session_id = s.voice_session_id
                 AND newer.media_epoch = leg.media_epoch AND newer.lease_epoch = s.lease_epoch
@@ -1504,6 +1550,7 @@ export class VoicePbxAdmissionService {
       ).eligible) return undefined;
 
       const { notice, consent } = row;
+      const approvedAsset = readRecordingNoticeAsset(row.recording_policy);
       const noticeAt = new Date(row.notice_at).getTime();
       const consentAt = new Date(row.consent_at).getTime();
       const durationMs = consent.durationMs;
@@ -1512,6 +1559,10 @@ export class VoicePbxAdmissionService {
         typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) ||
         durationMs < 1 || consentAt - durationMs <= noticeAt ||
         notice.asteriskId !== consent.asteriskId ||
+        !approvedAsset ||
+        notice.audioSha256 !== approvedAsset.audioSha256 ||
+        notice.audioFormat !== approvedAsset.format ||
+        notice.expectedDigit !== approvedAsset.expectedDigit ||
         notice.outcome !== "completed" ||
         notice.completionSource !== "provider_playback" ||
         !isNonEmptyString(notice.playbackMarkerId) ||

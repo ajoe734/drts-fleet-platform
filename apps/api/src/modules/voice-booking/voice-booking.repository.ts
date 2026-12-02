@@ -732,6 +732,7 @@ export class VoiceBookingRepository {
   async findSessionById(
     voiceSessionId: string,
     executor?: VoiceQueryExecutor,
+    forUpdate = false,
   ): Promise<VoiceSessionRecord | null> {
     if (!this.isEnabled()) {
       return null;
@@ -739,7 +740,7 @@ export class VoiceBookingRepository {
     const result = await (
       executor ?? this.requireDatabase()
     ).query<VoiceSessionRow>(
-      `SELECT * FROM voice.session WHERE voice_session_id = $1 LIMIT 1`,
+      `SELECT * FROM voice.session WHERE voice_session_id = $1 LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [voiceSessionId],
     );
     const row = result.rows[0];
@@ -882,9 +883,10 @@ export class VoiceBookingRepository {
   async appendRecordingContinuation(
     voiceSessionId: string,
     raw: unknown,
+    executor?: VoiceQueryExecutor,
   ): Promise<VoiceRecordingContinuationEvent> {
     const event = voiceRecordingContinuationEventSchema.parse(raw);
-    return this.withTransaction(async (tx) => {
+    const work = async (tx: VoiceQueryExecutor) => {
       await tx.query(
         "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
         [voiceSessionId],
@@ -1034,7 +1036,8 @@ export class VoiceBookingRepository {
       if (!isDeepStrictEqual(saved, event))
         throw new Error("voice_recording_event_payload_conflict");
       return saved;
-    });
+    };
+    return executor ? work(executor) : this.withTransaction(work);
   }
   async resolveRecordingContinuationScope(
     voiceSessionId: string,

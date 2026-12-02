@@ -7,6 +7,7 @@ import type {
   VoiceDialogueSnapshotContent,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
+import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
 import type { RecordingManifestRef } from "../recording/immutable-manifest";
 import type { ConfirmationBinding, RecordedConfirmationReceipt } from "../recording/confirmation-coverage";
 
@@ -61,7 +62,9 @@ export class VoiceApiError extends Error {
 export interface VoiceApiClientConfig {
   baseUrl: string;
   fetchImpl?: typeof fetch;
-  onPbxRecordingAuthority?: (sessionId: string, token: string) => void;
+  onPbxRecordingAuthority?: (
+    sessionId: string, token: string, signal?: AbortSignal,
+  ) => void | Promise<void>;
 }
 
 export interface IssueCapabilityCommand {
@@ -81,6 +84,7 @@ export interface GetSessionResult {
     routeProfileVersion: number;
     leaseEpoch: number;
     sessionVersion: number;
+    lastAppliedControlSequence?: number;
   };
 }
 
@@ -290,6 +294,7 @@ export interface RecordControlEventResult {
   applied: boolean;
   gap: boolean;
   appliedThroughSequence: number;
+  retryAtSequence?: number;
   session: {
     voiceSessionId: string;
     sessionVersion: number;
@@ -484,6 +489,7 @@ export class VoiceApiClient {
      * scope/effective window match this call's resolved brand/line/
      * provider leg right now. */
     recordingEligible: boolean;
+    recordingNotice?: PbxRecordingNoticeAsset;
   }> {
     // Use the same provider-call key as the API admission ledger.
     const idempotencyKey = createHash("sha256")
@@ -622,7 +628,9 @@ export class VoiceApiClient {
       result.recordingAuthorityToken.length > 0 &&
       !signal?.aborted
     ) {
-      this.config.onPbxRecordingAuthority?.(sessionId, result.recordingAuthorityToken);
+      await this.raceAgainstAbort(signal, Promise.resolve(
+        this.config.onPbxRecordingAuthority?.(sessionId, result.recordingAuthorityToken, signal),
+      ));
     }
     return result;
   }

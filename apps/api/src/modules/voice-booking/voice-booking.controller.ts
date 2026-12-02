@@ -608,7 +608,7 @@ export class VoiceBookingController {
         recordingId,
         manifestVersion,
         manifest: manifest.data,
-      });
+      }, session);
       return toApiSuccessEnvelope(
         { checkpointId: checkpoint.checkpointId },
         requestId,

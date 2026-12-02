@@ -100,4 +100,12 @@ export interface AriClient {
   /** ARI `GET /recordings/stored/{name}/file` -- the real recorded bytes,
    * never a value this worker itself derives or fabricates. */
   getStoredRecordingFile?(name: string): Promise<Uint8Array>;
+  /** Read samples from the named spool file while this exact snoop is
+   * recording. The result is positioned within that track's own file. */
+  readActiveRecordingPcm?(
+    name: string,
+    snoopChannelId: string,
+    sampleCount: number,
+    signal: AbortSignal,
+  ): Promise<Uint8Array>;
 }

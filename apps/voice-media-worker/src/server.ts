@@ -9,10 +9,6 @@ import {
 } from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
 import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
-import {
-  PbxRecordingConsentDriver,
-  createRecordingConsentNoticeFromEnv,
-} from "./pbx/recording-consent-flow";
 import type {
   RecordingContinuationSource,
   RecordingContinuationJournal,
@@ -24,13 +20,13 @@ import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-
 import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
+import { attachPbxRecordingConsent } from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
 import {
   attachNativeVoiceCallBridge,
   composeNativeVoiceRoute,
 } from "./server/native-voice-route";
 import type { VoiceMediaOutputFence } from "./media/output-fence";
-import type { RecordingConsentNoticeAudio } from "./pbx/recording-consent-flow";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
@@ -101,27 +97,17 @@ async function main(
      * configuration. Tests inject an in-memory transport through this
      * same seam. */
     nativeVoiceTransportFactory?: NativeVoiceTransportFactory;
-    /** The deployment-provided recording-disclosure audio and its approved
-     * policy references (`./pbx/recording-consent-flow.ts`). Absent in
-     * every real invocation of `main()` today unless
-     * `VOICE_PBX_RECORDING_NOTICE_AUDIO_PATH`/
-     * `VOICE_PBX_RECORDING_CONSENT_EVIDENCE_REF`/
-     * `VOICE_PBX_RECORDING_DISCLOSURE_TEXT_VERSION` are all configured --
-     * tests inject a fixture buffer through this same seam, the same
-     * convention `recordingSource`/`callAuthorityVerifier` above already
-     * use. */
-    recordingConsentNotice?: RecordingConsentNoticeAudio;
   } = {},
 ) {
   const composition = composeVoiceMediaProviders();
   // Opt-in, fail-closed-when-absent (see
   // ./server/voice-api-client-factory.ts) -- `undefined` in every
   // environment this worker runs in today.
-  const voiceApiClient = createVoiceApiClient(process.env, (sessionId, token) => {
-    void pbxGateway?.activateAuthorizedRecording(sessionId, token).catch(() => {
+  const voiceApiClient = createVoiceApiClient(process.env, (sessionId, token, signal) =>
+    pbxGateway?.activateAuthorizedRecording(sessionId, token, signal).catch(() => {
       console.warn("[voice-media-worker] Recording authority could not be applied");
-    });
-  });
+    }),
+  );
   // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real consumer
   // `MediaWorkerServer.admitSession`'s `POST /sessions` handler now calls
   // to resolve a `VoiceSessionBinding` for a call-authority-admitted
@@ -220,31 +206,13 @@ async function main(
           )
         : undefined,
   );
+  const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
+  const beforeNativeAttach = pbxGateway && voiceApiClient && noticeDirectory
+    ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
+    : undefined;
   pbxGateway?.on("ari_stream.error", (error: Error) => {
     console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
   });
-
-  // UV-REC-002: the real disclosure-playback -> qualified-DTMF-consent
-  // driver (`./pbx/recording-consent-flow.ts`) -- without this, a
-  // recording-eligible call's directional recording never activates at
-  // all, regardless of `VOICE_API_BASE_URL`/ARI configuration above,
-  // because nothing ever plays the disclosure or submits the
-  // `recording_notice_delivered`/`recording_consent_received` evidence
-  // `issueRecordingAuthority` (apps/api) requires before minting the
-  // authority `onPbxRecordingAuthority` above redeems. `undefined`
-  // whenever `pbxGateway`/`voiceApiClient` are unconfigured, or the
-  // deployment has not yet supplied an approved disclosure audio file --
-  // the same fail-closed-unless-configured posture every other optional
-  // provider seam in this file already uses.
-  const recordingConsentNotice =
-    options.recordingConsentNotice ?? createRecordingConsentNoticeFromEnv(process.env);
-  if (pbxGateway && voiceApiClient && recordingConsentNotice) {
-    void new PbxRecordingConsentDriver(pbxGateway, voiceApiClient, recordingConsentNotice);
-  } else if (pbxGateway && voiceApiClient) {
-    console.warn(
-      "[voice-media-worker] No recording-consent notice audio is configured; a recording-eligible call will never actually record until VOICE_PBX_RECORDING_NOTICE_AUDIO_PATH/VOICE_PBX_RECORDING_CONSENT_EVIDENCE_REF/VOICE_PBX_RECORDING_DISCLOSURE_TEXT_VERSION are all set.",
-    );
-  }
 
   // UV-REC-002 review `1302-rec-002-normal-worker-entry-gap.json`: this
   // call previously only ever received `options.recordingSource` (always
@@ -304,6 +272,7 @@ async function main(
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
+        ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
           ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
           : {}),
@@ -314,6 +283,7 @@ async function main(
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
+    recordingCheckpointPublisher: voiceApiClient,
     recordingConfirmationLedger: options.recordingConfirmationLedger ??
       (voiceApiClient ? { resolve: (credential, binding) => voiceApiClient.readPbxRecordingConfirmation(credential, binding) } : undefined),
     callAuthorityVerifier,
