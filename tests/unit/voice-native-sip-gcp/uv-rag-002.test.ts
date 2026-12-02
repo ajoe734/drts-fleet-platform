@@ -134,19 +134,67 @@ describe("UV-RAG-002 sanitizePassengerKnowledgeToolResult / sourceVersionsOf", (
     expect(sanitized.evidence).toHaveLength(2);
   });
 
-  it("sourceVersionsOf dedupes by (documentId, version) for the audit entry", () => {
-    const sanitized = sanitizePassengerKnowledgeToolResult({
+  it("sourceVersionsOf dedupes by (documentId, version) for the audit entry, reading the raw retrieval result", () => {
+    const result: PassengerKnowledgeRetrievalResult = {
       status: "grounded",
       evidence: [
         evidence({ documentId: "doc-a", version: 1 }),
         evidence({ documentId: "doc-a", version: 1, chunkId: "chunk-2" }),
         evidence({ documentId: "doc-b", version: 2 }),
       ],
-    });
-    expect(sourceVersionsOf(sanitized)).toEqual([
+    };
+    expect(sourceVersionsOf(result)).toEqual([
       { documentId: "doc-a", version: 1 },
       { documentId: "doc-b", version: 2 },
     ]);
+  });
+
+  it("sourceVersionsOf returns every source even when sanitization would drop/empty its evidence (oversized body dropped from the passenger-facing response)", () => {
+    const long = "導盲犬同行政策補充說明。".repeat(200);
+    const conflictResult: PassengerKnowledgeRetrievalResult = {
+      status: "conflict",
+      conflictingDocumentIds: ["fixture-oversized", "fixture-short"],
+      evidence: [
+        evidence({ documentId: "fixture-oversized", version: 2, text: long }),
+        evidence({ documentId: "fixture-short", version: 2, text: "導盲犬可同行。" }),
+      ],
+    };
+    const sanitizedConflict = sanitizePassengerKnowledgeToolResult(conflictResult);
+    // The passenger-facing evidence drops the oversized source...
+    expect(sanitizedConflict.evidence.map((item) => item.documentId)).toEqual([
+      "fixture-short",
+    ]);
+    // ...but the audit trail must still show both sources were consulted.
+    expect(sourceVersionsOf(conflictResult)).toEqual([
+      { documentId: "fixture-oversized", version: 2 },
+      { documentId: "fixture-short", version: 2 },
+    ]);
+
+    const groundedResult: PassengerKnowledgeRetrievalResult = {
+      status: "grounded",
+      evidence: [
+        evidence({ documentId: "fixture-oversized", version: 2, text: long }),
+      ],
+    };
+    const sanitizedGrounded = sanitizePassengerKnowledgeToolResult(groundedResult);
+    // Narrowed to no_answer for the passenger (no citable fact left)...
+    expect(sanitizedGrounded).toEqual({
+      status: "no_answer",
+      evidence: [],
+      reason: "no_bounded_evidence",
+    });
+    // ...but the audit trail must still show the source that was consulted.
+    expect(sourceVersionsOf(groundedResult)).toEqual([
+      { documentId: "fixture-oversized", version: 2 },
+    ]);
+  });
+
+  it("sourceVersionsOf returns nothing for a genuine no_answer (no evidence was ever retrieved)", () => {
+    const result: PassengerKnowledgeRetrievalResult = {
+      status: "no_answer",
+      reason: "no_lexical_match",
+    };
+    expect(sourceVersionsOf(result)).toEqual([]);
   });
 });
 
@@ -502,6 +550,90 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     expect(entry.correlationId).toBe(
       (result as { correlationId: string }).correlationId,
     );
+  });
+
+  it("audits every conflicting source's version even though the oversized one is dropped from the passenger-facing evidence", async () => {
+    const long = "導盲犬同行政策補充說明。".repeat(200);
+    const search = vi.fn(async () => ({
+      status: "conflict" as const,
+      conflictingDocumentIds: ["fixture-oversized", "fixture-short"],
+      evidence: [
+        evidence({ documentId: "fixture-oversized", version: 2, text: long }),
+        evidence({
+          documentId: "fixture-short",
+          version: 2,
+          text: "導盲犬可同行。",
+        }),
+      ],
+    }));
+    const audit = vi.fn();
+    const ports = new VoiceDomainToolPorts(
+      buildFallback(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        retrieval: { search } as unknown as PassengerKnowledgeRetrievalService,
+        policy,
+        audit,
+      },
+    );
+
+    const result = await ports.execute(
+      { name: "search_service_knowledge", args: { query: "導盲犬" } },
+      toolContext(),
+    );
+
+    expect(result).toMatchObject({ status: "conflict" });
+    expect(
+      (result as { evidence: Array<{ documentId: string }> }).evidence.map(
+        (item) => item.documentId,
+      ),
+    ).toEqual(["fixture-short"]);
+    const entry = audit.mock.calls[0]![0] as PassengerKnowledgeAuditEntry;
+    expect(entry.decision).toBe("conflict");
+    expect(entry.sourceVersions).toEqual([
+      { documentId: "fixture-oversized", version: 2 },
+      { documentId: "fixture-short", version: 2 },
+    ]);
+  });
+
+  it("audits the consulted source's version even when the response is narrowed to no_answer for having no bounded evidence", async () => {
+    const long = "導盲犬同行政策補充說明。".repeat(200);
+    const search = vi.fn(async () => ({
+      status: "grounded" as const,
+      evidence: [evidence({ documentId: "fixture-oversized", version: 2, text: long })],
+    }));
+    const audit = vi.fn();
+    const ports = new VoiceDomainToolPorts(
+      buildFallback(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        retrieval: { search } as unknown as PassengerKnowledgeRetrievalService,
+        policy,
+        audit,
+      },
+    );
+
+    const result = await ports.execute(
+      { name: "search_service_knowledge", args: { query: "導盲犬" } },
+      toolContext(),
+    );
+
+    expect(result).toMatchObject({
+      status: "no_answer",
+      evidence: [],
+      reason: "no_bounded_evidence",
+    });
+    const entry = audit.mock.calls[0]![0] as PassengerKnowledgeAuditEntry;
+    expect(entry.decision).toBe("no_answer");
+    expect(entry.sourceVersions).toEqual([
+      { documentId: "fixture-oversized", version: 2 },
+    ]);
   });
 
   it("returns out_of_scope and audits it, without ever calling retrieval, when the verified call scope is missing", async () => {

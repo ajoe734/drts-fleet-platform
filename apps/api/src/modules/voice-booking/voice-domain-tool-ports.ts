@@ -178,7 +178,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     audit({
       query: auditedQuery,
       decision: sanitized.status,
-      sourceVersions: sourceVersionsOf(sanitized),
+      // UV-RAG-002: derived from the raw `result` (pre-sanitization), not
+      // `sanitized` -- the bounded-fact filter that produces the passenger-
+      // facing `sanitized.evidence` must never also shrink which sources the
+      // audit trail records as consulted (see `sourceVersionsOf`'s own doc).
+      sourceVersions: sourceVersionsOf(result),
       correlationId,
       voiceSessionId,
     });

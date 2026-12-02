@@ -202,11 +202,22 @@ export function defaultPassengerKnowledgeAuditSink(
   auditLogger.log(JSON.stringify(entry));
 }
 
+/**
+ * Reads from `result` (the raw, pre-sanitized `PassengerKnowledgeRetrievalResult`),
+ * never from `sanitizePassengerKnowledgeToolResult`'s output: `toToolEvidence`
+ * drops any source whose body falls outside the bounded fact-length contract
+ * (e.g. an oversized body alongside a short one in a `conflict`, or the only
+ * evidence behind a `grounded`-narrowed-to-`no_answer`), but the audit trail
+ * (SD §4 step 6: "保存 ... source ids/versions ...") must still record every
+ * source the retrieval actually consulted for that decision, independent of
+ * what could be cited back to the passenger.
+ */
 export function sourceVersionsOf(
-  result: PassengerKnowledgeToolResult,
+  result: PassengerKnowledgeRetrievalResult,
 ): ReadonlyArray<{ documentId: string; version: number }> {
   const seen = new Set<string>();
   const versions: Array<{ documentId: string; version: number }> = [];
+  if (result.status === "no_answer") return versions;
   for (const evidence of result.evidence) {
     const key = `${evidence.documentId}:${evidence.version}`;
     if (seen.has(key)) continue;
