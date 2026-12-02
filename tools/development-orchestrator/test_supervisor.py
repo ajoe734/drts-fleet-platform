@@ -3124,6 +3124,24 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
             now += timedelta(seconds=waits[-1])
         self.assertEqual(waits, [120, 240, 480, 960])
 
+    def test_unchanged_progress_backs_off_across_runtime_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_path = Path(temporary_directory) / "state.json"
+            config = {
+                "paths": {
+                    "state_file": str(state_path),
+                    "event_queue": str(state_path.with_name("queue.jsonl")),
+                }
+            }
+            state = supervisor.load_runtime_state(config)
+            now = self.START
+            for index, delay in enumerate((120, 240, 480)):
+                worker = self._attempt(state, index, self._task(), now, config)
+                self.assertEqual(self._wait_seconds(worker, now), delay)
+                supervisor.save_runtime_state(config, state)
+                state = supervisor.load_runtime_state(config)
+                now += timedelta(seconds=delay)
+
     def test_material_change_starts_over(self) -> None:
         state: dict[str, Any] = {}
         self._attempt(state, 0, self._task(), self.START)
