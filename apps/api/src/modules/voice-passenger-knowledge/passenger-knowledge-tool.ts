@@ -106,9 +106,33 @@ export function deriveTrustedPassengerKnowledgeScope(
   };
 }
 
+/** `voiceToolResultSchemas.search_service_knowledge`'s per-fact bound
+ * (`packages/contracts/src/voice-dialogue.ts`): each fact must be 1-2000
+ * characters. */
+const PASSENGER_KNOWLEDGE_FACT_MIN_LENGTH = 1;
+const PASSENGER_KNOWLEDGE_FACT_MAX_LENGTH = 2000;
+
+/**
+ * `infra/migrations/V0145__passenger_knowledge_corpus.sql` stores a chunk's
+ * `body` as an unrestricted `TEXT NOT NULL`, so an already-approved corpus
+ * row can carry an empty or oversized body even though this tool's response
+ * contract bounds a fact to 1-2000 characters. Citing it verbatim would
+ * either fail that schema outright or require silently rewriting the
+ * authored corpus row / broadening the contract's limits -- neither is
+ * acceptable, so a chunk whose body doesn't fit is dropped from the
+ * response rather than ever being handed to a passenger uncited or
+ * unbounded. Returns `null` for that case.
+ */
 function toToolEvidence(
   evidence: PassengerKnowledgeEvidence,
-): PassengerKnowledgeToolEvidence {
+): PassengerKnowledgeToolEvidence | null {
+  const { text } = evidence;
+  if (
+    text.length < PASSENGER_KNOWLEDGE_FACT_MIN_LENGTH ||
+    text.length > PASSENGER_KNOWLEDGE_FACT_MAX_LENGTH
+  ) {
+    return null;
+  }
   // Deliberately omits `matchedTerms`/`score` (internal ranking detail).
   // `PassengerKnowledgeEvidence` itself never carries a sourceUri,
   // approver identity or other management-only field -- see
@@ -119,21 +143,39 @@ function toToolEvidence(
     sourceHash: evidence.sourceHash,
     effectiveFrom: evidence.effectiveFrom,
     effectiveTo: evidence.effectiveTo,
-    facts: [evidence.text],
+    facts: [text],
   };
 }
 
-/** SD §4 step 7 plus §5's bounded response contract. */
+/**
+ * SD §4 step 7 plus §5's bounded response contract. A `grounded` result
+ * whose every candidate's body falls outside the bounded fact-length
+ * contract (see `toToolEvidence`) has no complete approved fact left to
+ * ground an answer in, so it is reported as `no_answer`, never as
+ * `grounded` with an empty/incomplete evidence list. A `conflict` decision
+ * is never downgraded this way: the conflict itself (not any one source's
+ * citable text) is what downstream handoff needs to see, so its `status`
+ * is retained even if every source's body was unusable.
+ */
 export function sanitizePassengerKnowledgeToolResult(
   result: PassengerKnowledgeRetrievalResult,
 ): PassengerKnowledgeToolResult {
   if (result.status === "no_answer") {
     return { status: "no_answer", evidence: [], reason: result.reason };
   }
-  return {
-    status: result.status,
-    evidence: result.evidence.map(toToolEvidence),
-  };
+  const evidence = result.evidence
+    .map(toToolEvidence)
+    .filter((item): item is PassengerKnowledgeToolEvidence => item !== null);
+
+  if (result.status === "grounded" && evidence.length === 0) {
+    return {
+      status: "no_answer",
+      evidence: [],
+      reason: "no_bounded_evidence",
+    };
+  }
+
+  return { status: result.status, evidence };
 }
 
 export interface PassengerKnowledgeAuditEntry {

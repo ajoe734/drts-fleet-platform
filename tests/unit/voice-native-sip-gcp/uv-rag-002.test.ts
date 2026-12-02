@@ -26,7 +26,10 @@ import { VoiceHandoffOnlyToolPorts } from "../../../apps/api/src/modules/voice-b
 import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
-import { PassengerKnowledgeRetrievalService } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
+import {
+  PassengerKnowledgeRetrievalService,
+  retrievePassengerKnowledge,
+} from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import type { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
 import { VoicePassengerKnowledgeModule } from "../../../apps/api/src/modules/voice-passenger-knowledge/voice-passenger-knowledge.module";
 import {
@@ -144,6 +147,134 @@ describe("UV-RAG-002 sanitizePassengerKnowledgeToolResult / sourceVersionsOf", (
       { documentId: "doc-a", version: 1 },
       { documentId: "doc-b", version: 2 },
     ]);
+  });
+});
+
+describe("UV-RAG-002 bounded corpus facts (V0145 body is unrestricted TEXT)", () => {
+  // V0145's `document_version`/`chunk` rows are never rewritten by this
+  // tool; only the already-approved `chunk.body` lengths below vary.
+  const scope = {
+    tenantId: "fixture-tenant",
+    lineId: "fixture-line",
+    serviceAreaId: null,
+    productCode: "taxi_realtime",
+    language: "zh-TW",
+    asOf: new Date("2026-12-02T00:00:00Z"),
+  } as const;
+  const query = "導盲犬";
+  const short = "導盲犬可同行。";
+  const long = "導盲犬同行政策補充說明。".repeat(200);
+
+  function candidate(
+    body: string,
+    documentId = "fixture-doc",
+    ordinal = 0,
+  ): PassengerKnowledgeCandidate {
+    return {
+      document: {
+        documentId,
+        version: 1,
+        sourceUri: "gs://fixture/doc",
+        sourceHash: "fixture-source-hash",
+        contentHash: "fixture-content-hash",
+        tenantId: scope.tenantId,
+        lineId: null,
+        serviceAreaId: null,
+        productCode: null,
+        language: "zh-TW",
+        visibility: "passenger",
+        title: "fixture",
+        effectiveFrom: "2026-01-01T00:00:00Z",
+        effectiveTo: null,
+        approvalStatus: "approved",
+        approvedBy: "fixture-approver",
+        approvedAt: "2026-01-01T00:00:00Z",
+        lastReviewedAt: null,
+        createdAt: "2026-01-01T00:00:00Z",
+        createdBy: "fixture-approver",
+      },
+      chunk: {
+        chunkId: `${documentId}-${ordinal}`,
+        documentId,
+        version: 1,
+        ordinal,
+        heading: null,
+        body,
+        aliases: [query],
+        contentHash: "fixture-chunk-hash",
+      },
+    };
+  }
+
+  function sanitizedFor(candidates: readonly PassengerKnowledgeCandidate[]) {
+    const retrieved = retrievePassengerKnowledge(query, candidates, scope);
+    return { retrieved, sanitized: sanitizePassengerKnowledgeToolResult(retrieved) };
+  }
+
+  function validate(sanitized: ReturnType<typeof sanitizePassengerKnowledgeToolResult>) {
+    return voiceToolResultSchemas.search_service_knowledge.safeParse({
+      ...sanitized,
+      correlationId: "fixture-correlation",
+    });
+  }
+
+  it("short control: a bounded body stays grounded with its fact intact", () => {
+    const { sanitized } = sanitizedFor([candidate(short)]);
+    expect(sanitized.status).toBe("grounded");
+    expect(sanitized.evidence).toEqual([
+      expect.objectContaining({ documentId: "fixture-doc", facts: [short] }),
+    ]);
+    expect(validate(sanitized).success).toBe(true);
+  });
+
+  it("empty body: an approved chunk with no body becomes no_answer, never an empty grounded fact", () => {
+    const { retrieved, sanitized } = sanitizedFor([candidate("")]);
+    expect(retrieved.status).toBe("grounded");
+    expect(sanitized).toEqual({
+      status: "no_answer",
+      evidence: [],
+      reason: "no_bounded_evidence",
+    });
+    expect(validate(sanitized).success).toBe(true);
+  });
+
+  it("oversized body: a >2000-char approved chunk alone becomes no_answer rather than an invalid response", () => {
+    const { retrieved, sanitized } = sanitizedFor([candidate(long)]);
+    expect(retrieved.status).toBe("grounded");
+    expect(long.length).toBeGreaterThan(2000);
+    expect(sanitized).toEqual({
+      status: "no_answer",
+      evidence: [],
+      reason: "no_bounded_evidence",
+    });
+    expect(validate(sanitized).success).toBe(true);
+  });
+
+  it("mixed evidence: drops the oversized chunk but preserves the usable short fact as grounded", () => {
+    const { sanitized } = sanitizedFor([
+      candidate(long),
+      candidate(short, "fixture-doc", 1),
+    ]);
+    expect(sanitized.status).toBe("grounded");
+    expect(sanitized.evidence).toEqual([
+      expect.objectContaining({ documentId: "fixture-doc", facts: [short] }),
+    ]);
+    expect(validate(sanitized).success).toBe(true);
+  });
+
+  it("conflict with an oversized source: retains the conflict decision for downstream handoff, bounding what it can", () => {
+    const { sanitized } = sanitizedFor([
+      candidate(long),
+      candidate(short, "fixture-conflicting-doc"),
+    ]);
+    expect(sanitized.status).toBe("conflict");
+    expect(sanitized.evidence).toEqual([
+      expect.objectContaining({
+        documentId: "fixture-conflicting-doc",
+        facts: [short],
+      }),
+    ]);
+    expect(validate(sanitized).success).toBe(true);
   });
 });
 
