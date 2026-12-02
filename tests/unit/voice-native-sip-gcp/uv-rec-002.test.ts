@@ -1844,182 +1844,6 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
-  describe("captureActiveRecordingCheckpoint: timebase from actually-captured bytes, never a worker-clock guess or the duration field", () => {
-    function makeSnapshotFetch(
-      sessionId: string,
-      capturedMs: Record<"in" | "out", number>,
-      requests: string[],
-    ) {
-      return async (input: string | URL) => {
-        const path = new URL(input.toString()).pathname;
-        requests.push(path);
-        const [, kind, name] = /\/recordings\/(live|stored)\/([^/]+)/.exec(path)!;
-        const direction: "in" | "out" = name!.startsWith("rec-in-") ? "in" : "out";
-        if (kind === "live") {
-          // Deliberately NO `duration` field: a real paired snapshot never
-          // reads or trusts it (see `readActiveRecordingSnapshotPcm`'s own
-          // doc for why).
-          return Response.json({
-            name, format: "wav", state: "recording",
-            target_uri: `channel:snoop-${direction}-${sessionId}`,
-          });
-        }
-        const audio = recordingWav(capturedMs[direction]);
-        // Asterisk leaves both RIFF sizes zero on a still-open (actively
-        // recording) spool file -- only a closed/finalized stored file has
-        // real sizes (see `getAsteriskWavPcm`'s own doc).
-        audio.writeUInt32LE(0, 4);
-        audio.writeUInt32LE(0, 40);
-        audio.fill(direction === "in" ? 7 : 9, 44);
-        return new Response(audio);
-      };
-    }
-
-    function makeActiveCaptureAri(fetchImpl: ReturnType<typeof makeSnapshotFetch>) {
-      const http = new AriHttpClient({
-        baseUrl: "https://fixture-ari.invalid",
-        ariUsername: "fixture",
-        ariPassword: "fixture",
-        fetchImpl: fetchImpl as unknown as typeof fetch,
-      });
-      class AriWithActiveSpool extends DirectionalRecordingAriClient {
-        readActiveRecordingPcm = http.readActiveRecordingPcm.bind(http);
-        readActiveRecordingSnapshotPcm = http.readActiveRecordingSnapshotPcm.bind(http);
-      }
-      return new AriWithActiveSpool();
-    }
-
-    it.each([
-      ["equal captured durations", { in: 3_000, out: 3_000 }, 3_000],
-      ["shorter outbound wins and trims inbound", { in: 4_000, out: 3_000 }, 3_000],
-      ["shorter inbound wins and trims outbound", { in: 3_000, out: 4_000 }, 3_000],
-    ] as const)(
-      "calibrates both directions from their own actually-captured bytes, never a shared pre-arm timestamp (%s)",
-      async (_label, capturedMs, expectedMs) => {
-        const channelId = "chan-dir-checkpoint";
-        const sessionId = `session-${channelId}`;
-        const legId = `fixture-leg-${channelId}`;
-        const requests: string[] = [];
-        const ari = makeActiveCaptureAri(makeSnapshotFetch(sessionId, capturedMs, requests));
-        const gateway = makeGateway(ari);
-        vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-          await attachCallMedia(ari, gateway, channelId, sessionId);
-          await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
-          vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
-          const snapshot = await gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, legId, AbortSignal.timeout(1_000),
-          );
-          expect(snapshot.startMs).toBe(0);
-          expect(snapshot.endMs).toBe(expectedMs);
-          expect(snapshot.utcEnd).toBe("2026-01-01T00:00:10.000Z");
-          expect(snapshot.utcStart).toBe(
-            new Date(Date.parse(snapshot.utcEnd) - expectedMs).toISOString(),
-          );
-          expect(snapshot.inbound).toEqual(new Uint8Array(expectedMs * 16).fill(7));
-          expect(snapshot.outbound).toEqual(new Uint8Array(expectedMs * 16).fill(9));
-        } finally {
-          gateway.stop();
-          vi.useRealTimers();
-        }
-      },
-    );
-
-    it("rejects the capture outright when the two directions' own actually-captured durations disagree beyond the skew tolerance, instead of silently trimming unproven continuity", async () => {
-      const channelId = "chan-dir-checkpoint-skew";
-      const sessionId = `session-${channelId}`;
-      const legId = `fixture-leg-${channelId}`;
-      const requests: string[] = [];
-      const ari = makeActiveCaptureAri(
-        makeSnapshotFetch(sessionId, { in: 3_000, out: 10_000 }, requests),
-      );
-      const gateway = makeGateway(ari);
-      try {
-        await attachCallMedia(ari, gateway, channelId, sessionId);
-        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
-        await expect(
-          gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, legId, AbortSignal.timeout(1_000),
-          ),
-        ).rejects.toThrow("pbx_recording_continuity_unproven");
-      } finally {
-        gateway.stop();
-      }
-    });
-
-    it("fails closed before either directional recording has been armed, for the wrong carrier leg, and once the call has ended", async () => {
-      const channelId = "chan-dir-checkpoint-unavailable";
-      const sessionId = `session-${channelId}`;
-      const legId = `fixture-leg-${channelId}`;
-      const requests: string[] = [];
-      const ari = makeActiveCaptureAri(
-        makeSnapshotFetch(sessionId, { in: 2_000, out: 2_000 }, requests),
-      );
-      const gateway = makeGateway(ari);
-      try {
-        await attachCallMedia(ari, gateway, channelId, sessionId);
-        await expect(
-          gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, legId, AbortSignal.timeout(1_000),
-          ),
-        ).rejects.toThrow("pbx_live_recording_unavailable");
-
-        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
-        await vi.waitFor(() => {
-          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
-        });
-        await expect(
-          gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, "other-leg", AbortSignal.timeout(1_000),
-          ),
-        ).rejects.toThrow("pbx_live_recording_unavailable");
-        expect(requests).toEqual([]);
-
-        await gateway.controller.handleEvent({
-          type: "StasisEnd",
-          application: "drts-voice",
-          channel: { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` },
-        });
-        // Once the call is fully torn down there is no longer a tracked
-        // call at all -- the same "unavailable" (not "ended") outcome the
-        // existing `readActiveRecordingPcm` fixture above already asserts
-        // for this exact post-StasisEnd state.
-        await expect(
-          gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, legId, AbortSignal.timeout(1_000),
-          ),
-        ).rejects.toThrow("pbx_live_recording_unavailable");
-      } finally {
-        gateway.stop();
-      }
-    });
-
-    it("fails closed when the configured AriClient does not implement readActiveRecordingSnapshotPcm", async () => {
-      const channelId = "chan-dir-checkpoint-no-snapshot";
-      const sessionId = `session-${channelId}`;
-      const legId = `fixture-leg-${channelId}`;
-      class AriWithoutSnapshot extends DirectionalRecordingAriClient {
-        readActiveRecordingPcm = async () => new Uint8Array();
-      }
-      const ari = new AriWithoutSnapshot();
-      const gateway = makeGateway(ari);
-      try {
-        await attachCallMedia(ari, gateway, channelId, sessionId);
-        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
-        await vi.waitFor(() => {
-          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
-        });
-        await expect(
-          gateway.controller.captureActiveRecordingCheckpoint(
-            sessionId, legId, AbortSignal.timeout(1_000),
-          ),
-        ).rejects.toThrow("pbx_live_recording_unavailable");
-      } finally {
-        gateway.stop();
-      }
-    });
-  });
-
   it.each(["matching", "rewritten-prefix", "different-origin"] as const)(
     "keeps the pre-booking segment generations through a genuine hangup (%s)",
     async (mode) => {
@@ -2767,6 +2591,173 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       }
     },
   );
+});
+
+describe("UV-REC-002: ARI paired provider PCM cursor", () => {
+  const channelId = "carrier-verified";
+  const captureId = "64444444-4444-4444-8444-444444444444";
+  const sampleZeroUtc = "2026-12-02T17:00:03.247Z";
+
+  function captureFixture(committedSamples = 160) {
+    const raw = new Uint8Array(committedSamples * 4);
+    const stereo = new DataView(raw.buffer);
+    for (let i = 0; i < committedSamples; i++) {
+      stereo.setInt16(i * 4, -900 + i, true);
+      stereo.setInt16(i * 4 + 2, 300 + i, true);
+    }
+    const cursor = {
+      captureId, carrierChannelId: channelId, rateHz: 8000, sampleZeroUtc,
+      committedSamples, prefixSha256: createHash("sha256").update(raw).digest("hex"),
+      gapFree: true,
+    };
+    return { raw, cursor };
+  }
+
+  function transport(
+    first: Record<string, unknown>,
+    bytes: Uint8Array<ArrayBuffer>,
+    last = first,
+  ) {
+    const requests: string[] = [];
+    let observations = 0;
+    const ari = new AriHttpClient({
+      baseUrl: "https://pbx-fixture.invalid",
+      ariUsername: "fixture-user",
+      ariPassword: "fixture-password",
+      fetchImpl: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        requests.push(url.pathname);
+        expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
+        if (url.pathname === `/ari/recordings/stored/${captureId}/file`) return new Response(bytes);
+        expect(url.pathname).toBe(`/ari/channels/${channelId}/variable`);
+        expect(url.searchParams.get("variable")).toBe("DRTS_PAIRED_RECORDING()");
+        if (init?.method === "POST") {
+          expect(url.searchParams.get("value")).toBe(captureId);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ value: JSON.stringify(observations++ === 0 ? first : last) });
+      },
+    });
+    return { ari, requests };
+  }
+
+  it("reads both channels of one committed prefix with the PBX's sample origin", async () => {
+    const { raw, cursor } = captureFixture();
+    const { ari, requests } = transport(cursor, raw);
+    const signal = AbortSignal.timeout(1000);
+    await ari.armPairedRecording(channelId, captureId, signal);
+    const result = await ari.readPairedRecording(channelId, captureId, signal);
+    expect(result).toMatchObject({
+      captureId, carrierChannelId: channelId, startMs: 0, endMs: 20,
+      utcStart: sampleZeroUtc, utcEnd: "2026-12-02T17:00:03.267Z",
+    });
+    expect(result.inbound.readInt16LE(0)).toBe(-900);
+    expect(result.outbound.readInt16LE(0)).toBe(300);
+    expect(result.inbound.readInt16LE(318)).toBe(-741);
+    expect(result.outbound.readInt16LE(318)).toBe(459);
+    expect(requests).toEqual([
+      `/ari/channels/${channelId}/variable`, `/ari/channels/${channelId}/variable`,
+      `/ari/recordings/stored/${captureId}/file`, `/ari/channels/${channelId}/variable`,
+    ]);
+  });
+
+  it.each([
+    { gapFree: false },
+    { captureId: "foreign" },
+    { carrierChannelId: "another-leg" },
+    { committedSamples: 159 },
+    { committedSamples: 8000 * 60 * 30 },
+    { sampleZeroUtc: "worker-clock" },
+  ])("rejects unproven provider cursors before loading audio %j", async (patch) => {
+    const { raw, cursor } = captureFixture();
+    const { ari, requests } = transport({ ...cursor, ...patch }, raw);
+    await expect(ari.readPairedRecording(channelId, captureId, AbortSignal.timeout(1000)))
+      .rejects.toMatchObject({ status: 409 });
+    expect(requests).toHaveLength(1);
+  });
+
+  it("rejects truncated and tampered PCM and a changed provider sample origin", async () => {
+    const { raw, cursor } = captureFixture();
+    const tampered = raw.slice();
+    tampered[0] = 42;
+    const captures = [
+      transport(cursor, raw.subarray(0, 400)),
+      transport(cursor, tampered),
+      transport(cursor, raw, { ...cursor, sampleZeroUtc: "2026-12-02T17:00:03.248Z" }),
+    ];
+    for (const { ari } of captures) {
+      await expect(ari.readPairedRecording(channelId, captureId, AbortSignal.timeout(1000)))
+        .rejects.toMatchObject({ status: 409 });
+    }
+  });
+
+  function terminalTransport(
+    first: Record<string, unknown>,
+    bytes: Uint8Array<ArrayBuffer>,
+    last = first,
+  ) {
+    const requests: string[] = [];
+    let observations = 0;
+    const ari = new AriHttpClient({
+      baseUrl: "https://pbx-fixture.invalid",
+      ariUsername: "fixture-user",
+      ariPassword: "fixture-password",
+      fetchImpl: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        requests.push(url.pathname);
+        expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
+        expect(init?.redirect).toBe("error");
+        if (url.pathname === `/ari/recordings/stored/${captureId}-final/file`) {
+          return Response.json(observations++ === 0 ? first : last);
+        }
+        expect(url.pathname).toBe(`/ari/recordings/stored/${captureId}/file`);
+        return new Response(bytes);
+      },
+    });
+    return { ari, requests };
+  }
+
+  it("reads the same paired bytes after carrier teardown and cuts at the authenticated StasisEnd", async () => {
+    const early = captureFixture();
+    const later = captureFixture(320);
+    const signal = AbortSignal.timeout(1000);
+    const live = await transport(early.cursor, early.raw).ari.readPairedRecording(channelId, captureId, signal);
+    const { ari, requests } = terminalTransport({ ...later.cursor, terminal: true }, later.raw);
+    const result = await ari.readFinalPairedRecording(
+      channelId, captureId, "2026-12-02T17:00:03.283Z", signal,
+    );
+    expect(result).toMatchObject({
+      captureId, carrierChannelId: channelId, startMs: 0, endMs: 36,
+      utcStart: sampleZeroUtc, utcEnd: "2026-12-02T17:00:03.283Z",
+    });
+    expect(result.inbound.subarray(0, live.inbound.length)).toEqual(live.inbound);
+    expect(result.outbound.subarray(0, live.outbound.length)).toEqual(live.outbound);
+    expect(result.inbound.byteLength).toBe(576);
+    expect(result.outbound.byteLength).toBe(576);
+    expect(requests).toEqual([
+      `/ari/recordings/stored/${captureId}-final/file`,
+      `/ari/recordings/stored/${captureId}/file`,
+      `/ari/recordings/stored/${captureId}-final/file`,
+    ]);
+  });
+
+  it("refuses a terminal report that cannot prove the carrier's PCM cutoff", async () => {
+    const { raw, cursor } = captureFixture();
+    const terminal = { ...cursor, terminal: true };
+    const extra = new Uint8Array(raw.length + 4);
+    extra.set(raw);
+    const cases = [
+      [terminalTransport(cursor, raw), "2026-12-02T17:00:03.267Z"],
+      [terminalTransport(terminal, raw), "2026-12-02T17:00:03.268Z"],
+      [terminalTransport(terminal, raw), "2026-12-02T17:00:03.246Z"],
+      [terminalTransport(terminal, extra), "2026-12-02T17:00:03.267Z"],
+      [terminalTransport(terminal, raw, { ...terminal, sampleZeroUtc: "2026-12-02T17:00:03.248Z" }), "2026-12-02T17:00:03.267Z"],
+    ] as const;
+    for (const [{ ari }, endedAt] of cases) {
+      await expect(ari.readFinalPairedRecording(channelId, captureId, endedAt, AbortSignal.timeout(1000)))
+        .rejects.toMatchObject({ status: 409 });
+    }
+  });
 });
 
 describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-policy gate)", () => {

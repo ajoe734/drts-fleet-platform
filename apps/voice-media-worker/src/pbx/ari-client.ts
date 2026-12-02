@@ -1,3 +1,4 @@
+import type { PbxPairedCapture } from "../recording/pbx-paired-pcm";
 import type { AriChannel } from "./ari-events";
 
 /** ARI `POST /channels/externalMedia`
@@ -108,18 +109,15 @@ export interface AriClient {
     sampleCount: number,
     signal: AbortSignal,
   ): Promise<Uint8Array>;
-  /** Read however much of this exact snoop's spool file is already
-   * durably written, with no sample count requested or assumed in
-   * advance -- UV-REC-002: the primitive a paired, two-direction active-
-   * capture read calibrates its shared timebase from using only the
-   * bytes it actually receives, instead of either the single worker-
-   * clock timestamp taken before either directional recording was armed,
-   * or `AriLiveRecording.duration` (whole-second, provider-reported, but
-   * never proven to track actual flushed PCM frames for a still-open
-   * recording -- see this method's own implementation doc). */
-  readActiveRecordingSnapshotPcm?(
-    name: string,
-    snoopChannelId: string,
+  /** Uses the provider's paired recorder function on the exact carrier leg. */
+  armPairedRecording?(channelId: string, captureId: string, signal: AbortSignal): Promise<void>;
+  readPairedRecording?(channelId: string, captureId: string, signal: AbortSignal): Promise<PbxPairedCapture>;
+  /** Read the provider's terminal sidecar and audio after the leg is gone.
+   * `endedAt` must come from the correlated carrier's authenticated StasisEnd. */
+  readFinalPairedRecording?(
+    channelId: string,
+    captureId: string,
+    endedAt: string,
     signal: AbortSignal,
-  ): Promise<Uint8Array>;
+  ): Promise<PbxPairedCapture>;
 }

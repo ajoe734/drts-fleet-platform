@@ -92,9 +92,9 @@ export interface AriChannelDtmfReceivedEvent {
 
 /** ARI's `LiveRecording` object (https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Asterisk_REST_Interface/,
  * `recordings.json`) -- only the fields this controller actually reads.
- * `duration` has whole-SECOND precision only (Asterisk's own documented
- * granularity for this field, UV-REC-002: `1321-rec-002-asterisk-22-6-ari-
- * reference.md`); `target_uri` identifies the exact channel/bridge that was
+ * In the pinned Asterisk 22.6.0 build, `duration` is measured after the
+ * recorder exits its frame loop, then rounded to whole seconds. Active
+ * recording metadata omits it. `target_uri` identifies the exact channel/bridge that was
  * recorded (`channel:<id>` or `bridge:<id>`) and must be cross-checked
  * against the specific snoop channel this controller itself created before
  * a completion is ever trusted -- a recording `name` alone is not evidence

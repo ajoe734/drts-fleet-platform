@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AriChannel, AriLiveRecording } from "./ari-events";
 import {
   ASTERISK_WAV_HEADER_BYTES,
@@ -5,6 +6,14 @@ import {
   ASTERISK_WAV_SAMPLE_RATE,
   getAsteriskWavPcm,
 } from "../recording/asterisk-wav";
+import {
+  cutPbxPairedCaptureAtStasisEnd,
+  decodePbxPairedCapture,
+  isPbxPairedCaptureId,
+  pairedCaptureBytes,
+  parsePbxPairedCaptureCursor,
+  type PbxPairedCapture,
+} from "../recording/pbx-paired-pcm";
 import type {
   AriClient,
   CreateExternalMediaChannelParams,
@@ -24,6 +33,7 @@ export class AriHttpError extends Error {
 
 const DEFAULT_ARI_REQUEST_TIMEOUT_MS = 8000;
 const MAX_LIVE_PREFIX_SAMPLES = ASTERISK_WAV_SAMPLE_RATE * 60 * 15;
+const MAX_TERMINAL_CURSOR_BYTES = 2048;
 
 export interface AriHttpClientConfig {
   /** e.g. `http://<pbx-host>:8088` -- the Asterisk HTTP server's base URL
@@ -212,97 +222,6 @@ export class AriHttpClient implements AriClient {
     );
   }
 
-  /** `GET /recordings/live/{name}` verified against the exact snoop channel
-   * this controller armed -- a recording `name` alone is not evidence of
-   * which channel actually produced it (see `AriLiveRecording`'s own doc). */
-  private async verifyLiveRecording(
-    name: string,
-    snoopChannelId: string,
-    signal: AbortSignal,
-  ): Promise<AriLiveRecording> {
-    const recording = (await this.call(
-      "GET", `/recordings/live/${encodeURIComponent(name)}`, undefined, signal,
-    )) as AriLiveRecording | undefined;
-    if (
-      recording?.name !== name || recording.format !== "wav" ||
-      recording.state !== "recording" || recording.target_uri !== `channel:${snoopChannelId}`
-    ) throw new AriHttpError(409, "Expected directional recording is no longer active");
-    return recording;
-  }
-
-  /**
-   * Reads however much of this exact directional tap's spool file is
-   * ALREADY durably written right now -- never a pre-computed target
-   * sample count, and never `AriLiveRecording.duration` (UV-REC-002: the
-   * pinned recordings schema's own researched note,
-   * `1321-rec-002-asterisk-22-6-ari-reference.md`, that `duration` is
-   * only whole-second-precision, so "continuity should be established by
-   * the captured bytes ... not" that field -- Asterisk's own elapsed-time
-   * accounting for a still-open recording is not proven to track actual
-   * flushed PCM frames, so it is never trusted as a sample count here).
-   * The stored-file route serves a bounded snapshot of the spool file's
-   * current real content and then ends the response (confirmed by this
-   * same module's own `readActiveRecordingPcm`, which already relies on
-   * that same route failing closed rather than hanging once requested
-   * bytes exceed what is actually written) -- reading it to natural
-   * completion is itself the full real measurement, with no size
-   * requested or assumed in advance. */
-  async readActiveRecordingSnapshotPcm(
-    name: string,
-    snoopChannelId: string,
-    callerSignal: AbortSignal,
-  ): Promise<Uint8Array> {
-    const recordingPath = encodeURIComponent(name);
-    const signal = AbortSignal.any([
-      callerSignal,
-      AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
-    ]);
-    await this.verifyLiveRecording(name, snoopChannelId, signal);
-
-    const url = new URL(`/ari/recordings/stored/${recordingPath}/file`, this.config.baseUrl);
-    const response = await (this.config.fetchImpl ?? fetch)(url, {
-      headers: { authorization: this.authHeader() },
-      signal,
-    });
-    if (!response.ok || !response.body) {
-      void response.body?.cancel().catch(() => {});
-      throw new AriHttpError(response.status, "Active recording spool file unavailable");
-    }
-    const cap = ASTERISK_WAV_HEADER_BYTES + MAX_LIVE_PREFIX_SAMPLES * ASTERISK_WAV_SAMPLE_BYTES;
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    const reader = response.body.getReader();
-    try {
-      while (received < cap) {
-        const next = await reader.read();
-        signal.throwIfAborted();
-        if (next.done) break;
-        chunks.push(next.value);
-        received += next.value.byteLength;
-      }
-    } finally {
-      void reader.cancel().catch(() => {});
-    }
-    const whole = new Uint8Array(received);
-    let offset = 0;
-    for (const chunk of chunks) {
-      whole.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    // An in-flight write can leave a trailing partial sample at the exact
-    // instant this snapshot was taken -- trimmed away, never rounded up.
-    const dataBytes = whole.byteLength - ASTERISK_WAV_HEADER_BYTES;
-    const wholeSampleBytes = Math.max(
-      0, Math.floor(dataBytes / ASTERISK_WAV_SAMPLE_BYTES) * ASTERISK_WAV_SAMPLE_BYTES,
-    );
-    const pcm = getAsteriskWavPcm(
-      whole.subarray(0, ASTERISK_WAV_HEADER_BYTES + wholeSampleBytes), "open",
-    );
-    if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
-    await this.verifyLiveRecording(name, snoopChannelId, signal);
-    return pcm;
-  }
-
   async readActiveRecordingPcm(
     name: string,
     snoopChannelId: string,
@@ -320,39 +239,161 @@ export class AriHttpClient implements AriClient {
       callerSignal,
       AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
     ]);
-    await this.verifyLiveRecording(name, snoopChannelId, signal);
+    const verifyLiveRecording = async () => {
+      const recording = (await this.call(
+        "GET", `/recordings/live/${recordingPath}`, undefined, signal,
+      )) as AriLiveRecording | undefined;
+      if (
+        recording?.name !== name || recording.format !== "wav" ||
+        recording.state !== "recording" || recording.target_uri !== `channel:${snoopChannelId}`
+      ) throw new AriHttpError(409, "Expected directional recording is no longer active");
+    };
+    await verifyLiveRecording();
 
     // Asterisk's stored-file route reads the spool file even while it is
     // being written when recording caching is off. Read only the prefix
     // the caller needs and close the body before rechecking the live owner.
+    const prefix = await this.readStoredPrefix(
+      recordingPath, ASTERISK_WAV_HEADER_BYTES + sampleCount * ASTERISK_WAV_SAMPLE_BYTES, signal,
+    );
+    const pcm = getAsteriskWavPcm(prefix, "open");
+    if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
+    await verifyLiveRecording();
+    return pcm;
+  }
+
+  async armPairedRecording(channelId: string, captureId: string, signal: AbortSignal): Promise<void> {
+    if (!isPbxPairedCaptureId(captureId)) throw new AriHttpError(400, "Invalid paired recording identity");
+    await this.setChannelVariable(channelId, "DRTS_PAIRED_RECORDING()", captureId, signal);
+  }
+
+  async readPairedRecording(
+    channelId: string,
+    captureId: string,
+    callerSignal: AbortSignal,
+  ): Promise<PbxPairedCapture> {
+    if (!isPbxPairedCaptureId(captureId)) throw new AriHttpError(400, "Invalid paired recording identity");
+    const signal = AbortSignal.any([
+      callerSignal,
+      AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
+    ]);
+    const observe = async () => {
+      const result = await this.call(
+        "GET", `/channels/${encodeURIComponent(channelId)}/variable`,
+        { variable: "DRTS_PAIRED_RECORDING()" }, signal,
+      ) as { value?: unknown } | undefined;
+      const cursor = parsePbxPairedCaptureCursor(result?.value, channelId, captureId);
+      if (!cursor) throw new AriHttpError(409, "Paired recording sample clock unavailable");
+      return cursor;
+    };
+    // SetChannelVar only queues the callback. This observation must come
+    // back from the installed provider recorder, with a committed cursor.
+    const before = await observe();
+    const bytes = await this.readStoredPrefix(captureId, pairedCaptureBytes(before), signal);
+    const capture = decodePbxPairedCapture(bytes, before);
+    if (!capture) throw new AriHttpError(409, "Paired recording prefix integrity mismatch");
+    const after = await observe();
+    if (
+      after.sampleZeroUtc !== before.sampleZeroUtc ||
+      after.committedSamples < before.committedSamples ||
+      (after.committedSamples === before.committedSamples && after.prefixSha256 !== before.prefixSha256)
+    ) throw new AriHttpError(409, "Paired recording source changed during readback");
+    return capture;
+  }
+
+  async readFinalPairedRecording(
+    channelId: string,
+    captureId: string,
+    endedAt: string,
+    callerSignal: AbortSignal,
+  ): Promise<PbxPairedCapture> {
+    if (!isPbxPairedCaptureId(captureId)) throw new AriHttpError(400, "Invalid paired recording identity");
+    const signal = AbortSignal.any([
+      callerSignal,
+      AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
+    ]);
+    // The provider publishes this sidecar after closing the raw spool. Both
+    // objects remain addressable even when the carrier channel has gone.
+    const readCursor = async () => {
+      const reader = await this.openStoredRecording(`${captureId}-final`, signal);
+      const bytes = new Uint8Array(MAX_TERMINAL_CURSOR_BYTES);
+      let used = 0;
+      try {
+        while (true) {
+          const next = await reader.read();
+          signal.throwIfAborted();
+          if (next.done) break;
+          if (next.value.byteLength > bytes.byteLength - used) {
+            throw new AriHttpError(409, "Invalid terminal recording cursor");
+          }
+          bytes.set(next.value, used);
+          used += next.value.byteLength;
+        }
+      } finally {
+        void reader.cancel().catch(() => {});
+      }
+      const cursor = parsePbxPairedCaptureCursor(
+        new TextDecoder().decode(bytes.subarray(0, used)),
+        channelId, captureId, "terminal",
+      );
+      if (!cursor) throw new AriHttpError(409, "Invalid terminal recording cursor");
+      return cursor;
+    };
+    const before = await readCursor();
+    const bytes = await this.readStoredPrefix(captureId, pairedCaptureBytes(before), signal, true);
+    const capture = decodePbxPairedCapture(bytes, before);
+    const final = capture && cutPbxPairedCaptureAtStasisEnd(capture, endedAt);
+    if (!final) throw new AriHttpError(409, "Paired recording does not cover the carrier StasisEnd");
+    if (!isDeepStrictEqual(await readCursor(), before)) {
+      throw new AriHttpError(409, "Terminal recording cursor changed during readback");
+    }
+    return final;
+  }
+
+  private async openStoredRecording(recordingPath: string, signal: AbortSignal) {
     const url = new URL(`/ari/recordings/stored/${recordingPath}/file`, this.config.baseUrl);
     const response = await (this.config.fetchImpl ?? fetch)(url, {
       headers: { authorization: this.authHeader() },
       signal,
+      redirect: "error",
     });
     if (!response.ok || !response.body) {
       void response.body?.cancel().catch(() => {});
-      throw new AriHttpError(response.status, "Active recording spool file unavailable");
+      throw new AriHttpError(response.ok ? 409 : response.status, "Recording spool file unavailable");
     }
-    const prefix = new Uint8Array(ASTERISK_WAV_HEADER_BYTES + sampleCount * ASTERISK_WAV_SAMPLE_BYTES);
-    const reader = response.body.getReader();
+    return response.body.getReader();
+  }
+
+  private async readStoredPrefix(
+    recordingPath: string,
+    bytes: number,
+    signal: AbortSignal,
+    exactLength = false,
+  ): Promise<Uint8Array> {
+    const prefix = new Uint8Array(bytes);
+    const reader = await this.openStoredRecording(recordingPath, signal);
     let received = 0;
     try {
       while (received < prefix.byteLength) {
         const next = await reader.read();
         signal.throwIfAborted();
-        if (next.done) throw new AriHttpError(409, "Active recording prefix has not been written");
+        if (next.done) throw new AriHttpError(409, "Recording prefix has not been written");
+        if (exactLength && next.value.byteLength > prefix.byteLength - received) {
+          throw new AriHttpError(409, "Paired recording exceeds the terminal cursor");
+        }
         const chunk = next.value.subarray(0, prefix.byteLength - received);
         prefix.set(chunk, received);
         received += chunk.byteLength;
       }
+      if (exactLength) {
+        const next = await reader.read();
+        signal.throwIfAborted();
+        if (!next.done) throw new AriHttpError(409, "Paired recording exceeds the terminal cursor");
+      }
     } finally {
       void reader.cancel().catch(() => {});
     }
-    const pcm = getAsteriskWavPcm(prefix, "open");
-    if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
-    await this.verifyLiveRecording(name, snoopChannelId, signal);
-    return pcm;
+    return prefix;
   }
 
   async getStoredRecordingFile(name: string): Promise<Uint8Array> {
