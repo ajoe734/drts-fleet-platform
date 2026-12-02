@@ -45,7 +45,15 @@ export class ExternalMediaSocket {
   private ready = false;
   private sessionId: string | undefined;
   private paused = false;
-  private readonly queue: Uint8Array[] = [];
+  /** Each queued entry keeps its own `onTransmitted` callback (rather than
+   * a side Map keyed by chunk identity) so `flushQueue` can fire the right
+   * caller's confirmation the instant THAT exact frame actually reaches
+   * the wire (UV-NATIVE-002 XOFF/XON sent-accounting) without any
+   * chunk-identity bookkeeping of its own. */
+  private readonly queue: Array<{
+    chunk: Uint8Array;
+    onTransmitted?: () => void;
+  }> = [];
   private closed = false;
 
   constructor(
@@ -116,15 +124,28 @@ export class ExternalMediaSocket {
    * has told us this connection is attached to a real channel is
    * meaningless at best; queuing (never dropping outright) is what
    * tolerates a caller that starts producing audio before this leg's own
-   * handshake has necessarily completed. */
-  sendAudio(chunk: Uint8Array): void {
-    if (this.closed) return;
+   * handshake has necessarily completed.
+   *
+   * Returns `"queued"` when this exact frame has NOT yet reached the wire
+   * (including when this socket is already `closed`, which drops it
+   * outright -- that frame will never transmit, so it must never be
+   * reported as sent either); `undefined` means it was handed to the
+   * socket immediately. `onTransmitted`, given only in the `"queued"`
+   * case, fires later -- exactly once, from `flushQueue` -- the instant
+   * THIS frame actually reaches the wire; a frame dropped by the
+   * bounded-queue eviction below, or one abandoned in `flush()`, never
+   * fires it (UV-NATIVE-002: a discarded frame must never be reported
+   * sent). */
+  sendAudio(chunk: Uint8Array, onTransmitted?: () => void): void | "queued" {
+    if (this.closed) return "queued";
     if (!this.ready || this.paused) {
-      this.queue.push(chunk);
+      this.queue.push(
+        onTransmitted ? { chunk, onTransmitted } : { chunk },
+      );
       while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
         this.queue.shift();
       }
-      return;
+      return "queued";
     }
     this.socket.send(chunk);
   }
@@ -155,8 +176,10 @@ export class ExternalMediaSocket {
 
   private flushQueue(): void {
     while (this.queue.length > 0 && this.ready && !this.paused) {
-      const chunk = this.queue.shift();
-      if (chunk) this.socket.send(chunk);
+      const entry = this.queue.shift();
+      if (!entry) continue;
+      this.socket.send(entry.chunk);
+      entry.onTransmitted?.();
     }
   }
 

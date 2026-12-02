@@ -23,8 +23,25 @@ export interface VoiceMediaAccess {
 export interface VoiceMediaOutputSink {
   /** Must clear the CTI outbound buffer synchronously; it may throw on disconnect. */
   clear(): void;
-  /** The sink must check the access fence again for every audio chunk. */
-  write(chunk: Uint8Array, access: VoiceMediaAccess): void;
+  /**
+   * The sink must check the access fence again for every audio chunk.
+   *
+   * Returns `"queued"` when this exact chunk was accepted but has NOT yet
+   * reached the wire (e.g. held behind a PBX leg's own `MEDIA_XOFF`
+   * backpressure) -- in that case `onTransmitted`, if given, must be
+   * called exactly once, later, the instant this exact chunk actually
+   * transmits, and never otherwise. Any other return (including `void`,
+   * every sink's contract before this) means the chunk was already handed
+   * off; `onTransmitted` must then never be called (the fence already
+   * counts it as sent). UV-NATIVE-002: "XOFF 尚未出 socket 的音訊應保留為
+   * queued，等實際傳送後才計 sent" -- a sink that cannot distinguish the
+   * two still satisfies this by simply never returning `"queued"`.
+   */
+  write(
+    chunk: Uint8Array,
+    access: VoiceMediaAccess,
+    onTransmitted?: () => void,
+  ): void | "queued";
 }
 
 export interface VoiceSynthesisAborter {
@@ -36,7 +53,14 @@ export interface VoicePlaybackTiming {
   playbackId: string;
   generation: number;
   outcome: "playing" | "completed" | "cleared" | "unknown";
+  /** Confirmed handed to the wire -- never incremented for a chunk the
+   * sink reported `"queued"` until that chunk's own `onTransmitted` fires
+   * (UV-NATIVE-002: never infer "sent" from a mere local hand-off). */
   sentAudioMs: number;
+  /** Accepted by the sink but not yet confirmed transmitted (e.g. behind a
+   * PBX leg's own `MEDIA_XOFF`). Moves into `sentAudioMs` as each queued
+   * chunk's own `onTransmitted` fires; never used to infer playback. */
+  queuedAudioMs: number;
   confirmedAudioMs: number | null;
   timingPrecision: TimingPrecision;
 }
@@ -220,6 +244,7 @@ export class VoiceMediaOutputFence {
         generation: this.generation,
         outcome: "playing",
         sentAudioMs: 0,
+        queuedAudioMs: 0,
         confirmedAudioMs: null,
         timingPrecision: "estimated",
         access,
@@ -231,11 +256,31 @@ export class VoiceMediaOutputFence {
       playback.outcome !== "playing"
     )
       return false;
+    const trackedPlayback = playback;
+    let settled = false;
+    // Fires at most once, later, only if the sink reports this exact chunk
+    // "queued" below -- moves its own `durationMs` out of `queuedAudioMs`
+    // and into `sentAudioMs` the instant the sink confirms it actually
+    // reached the wire. Closes over the exact tracked record this chunk
+    // was admitted into (never re-fetched from `this.playbacks` by id), so
+    // a confirmation arriving after that record was cleared/completed
+    // still credits the right one rather than whatever `playbackId` might
+    // resolve to by then.
+    const markTransmitted = () => {
+      if (settled) return;
+      settled = true;
+      trackedPlayback.queuedAudioMs = Math.max(
+        0,
+        trackedPlayback.queuedAudioMs - durationMs,
+      );
+      trackedPlayback.sentAudioMs += durationMs;
+    };
+    let sinkResult: void | "queued";
     try {
       // This is immediately preceded by an access check.  The concrete sink
       // receives the same token so an async/provider-facing implementation can
       // apply its own final fence before it sends the chunk.
-      this.options.sink.write(bytes, access);
+      sinkResult = this.options.sink.write(bytes, access, markTransmitted);
     } catch {
       // A disconnected CTI cannot establish whether this chunk played. Keep
       // that uncertainty explicit and do not account it as queued audio.
@@ -243,7 +288,11 @@ export class VoiceMediaOutputFence {
       playback.timingPrecision = "unknown";
       return false;
     }
-    playback.sentAudioMs += durationMs;
+    if (sinkResult === "queued") {
+      playback.queuedAudioMs += durationMs;
+    } else {
+      playback.sentAudioMs += durationMs;
+    }
     this.bufferedAudioMs += durationMs;
     return true;
   }
@@ -305,6 +354,7 @@ export class VoiceMediaOutputFence {
       generation: playback.generation,
       outcome: playback.outcome,
       sentAudioMs: playback.sentAudioMs,
+      queuedAudioMs: playback.queuedAudioMs,
       confirmedAudioMs: playback.confirmedAudioMs,
       timingPrecision: playback.timingPrecision,
     };

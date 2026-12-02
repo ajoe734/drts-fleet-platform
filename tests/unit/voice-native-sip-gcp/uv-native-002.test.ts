@@ -802,15 +802,39 @@ async function buildAdmittedGateway(): Promise<{
   return { gateway, mediaSocket: mediaSockets[0]! };
 }
 
-function fireMediaStart(mediaSocket: FakePbxWebSocket): void {
+function fireMediaStart(
+  mediaSocket: FakePbxWebSocket,
+  format: string = "ulaw",
+): void {
   mediaSocket.fire("message", {
     data: buildMediaStartText({
       connectionId: "conn-em-1",
       channel: "WebSocket/conn-em-1/1",
-      format: "ulaw",
+      format,
       optimalFrameSize: 160,
       ptimeMs: 20,
     }),
+  });
+}
+
+/** Completes the real ARI bridge-attach for `buildAdmittedGateway()`'s
+ * ExternalMedia leg: the second real ARI event (a `StasisStart` for the
+ * `em-1` channel itself entering the Stasis app, exactly like
+ * uv-pbx-002.test.ts's own `externalMediaStasisStart` helper, duplicated
+ * locally for the same reason every other PBX fixture in this file is)
+ * that drives `StasisCallController.attachExternalMediaChannel` to emit
+ * `call.media_attached` -- `attachNativeVoiceCallBridge` now gates route
+ * creation on BOTH this and `fireMediaStart`'s own chan_websocket
+ * `MEDIA_START` handshake, since neither alone is a verified leg attach
+ * (UV-NATIVE-002 review r3: `092415-native-pbx-bridge-attach-event-
+ * order.json`). Callable before or after `fireMediaStart` -- route
+ * creation does not depend on which of the two fires first. */
+async function attachExternalMediaLeg(gateway: PbxGateway): Promise<void> {
+  await gateway.controller.handleEvent({
+    type: "StasisStart",
+    application: "drts-voice",
+    args: ["call-sess-1"],
+    channel: { id: "em-1", name: "WebSocket/conn-em-1/1" },
   });
 }
 
@@ -818,9 +842,11 @@ function fireMediaStart(mediaSocket: FakePbxWebSocket): void {
  * -- the production call site's own seam (`server.ts`'s
  * `nativeVoiceDuplexSessionFactory` option) -- backed by the same
  * `OrderedFakeTransport` fixture the direct-construction suite above uses.
- * Fires `.connect()` itself (never awaited here): `NativeVoiceCallRoute`
- * never calls it, so whatever supplies this factory owns that, same as
- * `buildRoute()` above driving it manually once the route exists. */
+ * Deliberately never calls `.connect()` itself (review r3's own finding:
+ * `095016-native-de996bd0-exact-bridge-replay.json` -- a real factory has
+ * no reason to, and `NativeVoiceCallRoute` itself now owns that lifecycle
+ * unconditionally; a factory that also called it would only be masking
+ * that fix, the same way this factory previously did). */
 function buildBridgeDuplexFactory(order: string[]) {
   const transports: OrderedFakeTransport[] = [];
   const sessions: OpenAiRealtimeDuplexSession[] = [];
@@ -840,13 +866,6 @@ function buildBridgeDuplexFactory(order: string[]) {
       DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
       { fence },
     );
-    // Fire-and-forget: a test that closes/tears down this route before the
-    // transport ever opens (e.g. the "media.closed" teardown test below)
-    // legitimately rejects this with a supersession/cancellation error
-    // (`terminate()` -> `cancelPendingTransport()`) -- swallow it here
-    // rather than leaving an unhandled rejection, since no test in this
-    // suite awaits this factory's own return value to observe it.
-    session.connect().catch(() => undefined);
     sessions.push(session);
     return session;
   };
@@ -872,9 +891,12 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       createDuplexSession,
     });
 
-    // Firing the real MEDIA_START handshake now -- after the bridge is
-    // already subscribed -- is what actually creates the
-    // `NativeVoiceCallRoute` (via the gateway's own real "media.ready").
+    // Firing the real ARI bridge-attach and MEDIA_START handshake now --
+    // after the bridge is already subscribed -- is what actually creates
+    // the `NativeVoiceCallRoute` (via the gateway's own real
+    // "call.media_attached" and "media.ready"; review r3's own fix gates
+    // route creation on BOTH).
+    await attachExternalMediaLeg(gateway);
     fireMediaStart(mediaSocket);
     expect(transports).toHaveLength(1);
     const transport = transports[0]!;
@@ -946,6 +968,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       decision: { enabled: true, reason: "" },
       createDuplexSession,
     });
+    await attachExternalMediaLeg(gateway);
     fireMediaStart(mediaSocket);
     const transport = transports[0]!;
     transport.open();
@@ -1001,6 +1024,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       decision: { enabled: true, reason: "" },
       createDuplexSession,
     });
+    await attachExternalMediaLeg(gateway);
     fireMediaStart(mediaSocket);
     const transport = transports[0]!;
     transport.open();
@@ -1104,11 +1128,170 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       decision: { enabled: true, reason: "" },
       createDuplexSession,
     });
+    await attachExternalMediaLeg(gateway);
     fireMediaStart(mediaSocket);
     expect(bridge.get("call-sess-1")).toBeDefined();
 
     mediaSocket.close();
 
     expect(bridge.get("call-sess-1")).toBeUndefined();
+  });
+
+  it("regression (UV-NATIVE-002 review r3, event ordering): inbound audio arriving after the chan_websocket MEDIA_START handshake but before the ARI bridge-attach is confirmed is buffered rather than dispatched to a provider for a leg that might still fail to attach -- and reaches it, in order, once attach is actually confirmed", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+
+    // The real-world order review r3's own probe recorded
+    // (`092415-native-pbx-bridge-attach-event-order.json`): the
+    // chan_websocket handshake and inbound audio can both arrive before
+    // the ARI bridge-attach is ever confirmed -- no route, and no
+    // provider dispatch, exists yet.
+    fireMediaStart(mediaSocket);
+    expect(bridge.get("call-sess-1")).toBeUndefined();
+    expect(transports).toHaveLength(0);
+
+    expect(() =>
+      mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME }),
+    ).not.toThrow();
+    expect(transports).toHaveLength(0);
+
+    await attachExternalMediaLeg(gateway);
+    expect(bridge.get("call-sess-1")).toBeDefined();
+    expect(transports).toHaveLength(1);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The frame buffered before attach was confirmed reached the
+    // provider once the route was actually created and its own duplex
+    // session finished connecting -- never dropped.
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "input_audio_buffer.append",
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r3, connect lifecycle): a route created through the real bridge queues caller audio instead of throwing while its own native duplex session is still connecting, and flushes it once connect() resolves", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    // `NativeVoiceCallRoute`'s own constructor already called `connect()`
+    // (review r3's own fix), but nothing has opened this transport yet --
+    // the exact gap the prior candidate's real bridge handler left
+    // uncaught (`095016-native-de996bd0-exact-bridge-replay.json`'s own
+    // "disconnected" fixture: `connectCalls: 0`, first frame throws).
+    expect(transport.readyState).toBe(OrderedFakeTransport.CONNECTING);
+
+    expect(() =>
+      mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME }),
+    ).not.toThrow();
+    // Queued, not sent -- there is no open transport to send it on yet.
+    expect(transport.sentClientEvents()).toHaveLength(0);
+
+    transport.open();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "input_audio_buffer.append",
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r3, codec verification): a leg whose VERIFIED media.started format disagrees with this route's native profile never gets a route attached, even once media.ready and call.media_attached both fire -- the existing ASR/TTS path stays the only route for it", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+
+    await attachExternalMediaLeg(gateway);
+    // The carrier actually announced "alaw" in its own verified
+    // MEDIA_START greeting -- this route's native profile only ever
+    // decodes ulaw (`handleInboundAudio`'s `muLawToPcm16`); never attach
+    // to a leg whose real, verified codec disagrees (UV-NATIVE-002: "不符
+    // native profile 走原 fallback").
+    fireMediaStart(mediaSocket, "alaw");
+
+    expect(bridge.get("call-sess-1")).toBeUndefined();
+    expect(transports).toHaveLength(0);
+    expect(() =>
+      mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME }),
+    ).not.toThrow();
+    expect(transports).toHaveLength(0);
+  });
+
+  it("regression (UV-NATIVE-002 review r3, XOFF/XON sent-accounting): audio queued behind the real chan_websocket MEDIA_XOFF is tracked as queued, never sent, in this route's own fence timing until MEDIA_XON actually drains it to the wire", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    const frame = new Uint8Array(160).fill(7);
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from(frame).toString("base64"),
+    });
+
+    const route = bridge.get("call-sess-1")!;
+    // Accepted into the fence, but not yet on the real wire.
+    expect(mediaSocket.sent).not.toContainEqual(frame);
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
+      queuedAudioMs: 20,
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XON" });
+
+    // Only now actually drained to the real chan_websocket wire -- and
+    // only now counted as sent.
+    expect(mediaSocket.sent).toContainEqual(frame);
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 20,
+      queuedAudioMs: 0,
+    });
   });
 });
