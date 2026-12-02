@@ -6,6 +6,9 @@ const external = vi.hoisted(() => ({
   write: vi.fn(async () => {}),
   clear: vi.fn(async () => {}),
 }));
+vi.mock("react-native-safe-area-context", () => ({
+  SafeAreaView: "SafeAreaView",
+}));
 vi.mock("react-native", () => ({
   Platform: { OS: "web", Version: 0 },
   View: "View",

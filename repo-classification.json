@@ -71,6 +71,18 @@
       "status": "active"
     },
     {
+      "id": "openclaw-runtime-archive-compat-patch",
+      "pattern": "^patches/openclaw@2026\\.9\\.2\\.patch$",
+      "classification": "product_runtime",
+      "status": "active"
+    },
+    {
+      "id": "expo-cli-tool-archive-compat-patch",
+      "pattern": "^patches/@expo__cli@54\\.0\\.27\\.patch$",
+      "classification": "development_tool",
+      "status": "active"
+    },
+    {
       "id": "app-documentation",
       "pattern": "^apps/[^/]+/(?:README|AGENTS|CLAUDE)\\.md$",
       "classification": "documentation",

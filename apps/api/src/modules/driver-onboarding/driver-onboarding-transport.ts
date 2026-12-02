@@ -93,7 +93,7 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
       [
         "您的 DRTS 司機資格已核可。",
         "",
-        "點選下方連結開啟 DRTS Driver App，即可完成裝置驗證。",
+        "點選下方連結開啟「智行司機」App，即可完成裝置驗證。",
         message.link,
         "",
         `若需手動驗證，請在 App 輸入建檔手機及驗證碼 ${payload.registrationCode}，限用一次。`,

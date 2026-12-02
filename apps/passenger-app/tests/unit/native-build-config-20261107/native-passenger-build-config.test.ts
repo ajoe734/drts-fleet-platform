@@ -65,11 +65,18 @@ function originalIdentity(config: ExpoConfig) {
     scheme: "drtspassenger",
     orientation: "portrait",
     userInterfaceStyle: "light",
+    icon: "./assets/icon.png",
     ios: {
       bundleIdentifier: "com.cctechsupport.drts.passenger",
       supportsTablet: true,
     },
-    android: { package: "com.cctechsupport.drts.passenger" },
+    android: {
+      package: "com.cctechsupport.drts.passenger",
+      adaptiveIcon: {
+        foregroundImage: "./assets/adaptive-icon.png",
+        backgroundColor: "#0D9488",
+      },
+    },
   });
   expect(config.plugins?.slice(0, 2)).toEqual([
     "expo-router",
