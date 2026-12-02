@@ -1,0 +1,1015 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
+import type {
+  AriClient,
+  CreateExternalMediaChannelParams,
+} from "../../../apps/voice-media-worker/src/pbx/ari-client";
+import type { AriChannel } from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import {
+  StasisCallController,
+  type PbxAdmissionPort,
+  type PbxCallAdmission,
+} from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+
+import { GcsObjectStoreClient } from "../../../apps/voice-media-worker/src/recording/gcs-object-store-client";
+import { ObjectStoreRecorderObjectStore } from "../../../apps/voice-media-worker/src/recording/object-store-recorder";
+import {
+  SealedRecorder,
+  RecordingEvidenceError,
+  type RecorderIngress,
+  type RecordingScope,
+} from "../../../apps/voice-media-worker/src/recording/sealed-recorder";
+import {
+  ImmutableRecordingManifests,
+  type RecordingManifestRef,
+} from "../../../apps/voice-media-worker/src/recording/immutable-manifest";
+import { ConfirmedRecordingManifests } from "../../../apps/voice-media-worker/src/recording/confirmed-manifest";
+import type {
+  ConfirmationBinding,
+  RecordedConfirmationReceipt,
+} from "../../../apps/voice-media-worker/src/recording/confirmation-coverage";
+import {
+  RecordingContinuation,
+  type RecordingContinuationSource,
+  type RecordingContinuationJournal,
+} from "../../../apps/voice-media-worker/src/recording/recording-continuation";
+import {
+  createVoiceRecordingAdapter,
+  createVoiceRecordingContinuation,
+} from "../../../apps/voice-media-worker/src/recording/recording-adapter-factory";
+import { GoogleMetadataGcsAccessTokenSource } from "../../../apps/voice-media-worker/src/server/workload-identity-token-source";
+
+/**
+ * UV-REC-002: this worker's shared `node_modules` tree on this VM has no
+ * `@aws-sdk/client-s3` link for `apps/voice-media-worker` (confirmed
+ * pre-existing and unrelated to this task -- the same gap already breaks
+ * `tests/unit/audit-voice-application-wiring-20261003/s3-object-store-
+ * client.test.ts`'s own import of `S3ObjectStoreClient` on this machine).
+ * `recording-adapter-factory.ts` imports that class unconditionally, so any
+ * test importing the factory must replace the module before it is ever
+ * evaluated -- this double also lets the GCS-provider tests below assert
+ * the S3 client is never constructed when GCS is selected, which is a real
+ * behavioral assertion, not just an environment workaround.
+ */
+const { s3ClientConstructions } = vi.hoisted(() => ({
+  s3ClientConstructions: [] as unknown[],
+}));
+vi.mock(
+  "../../../apps/voice-media-worker/src/recording/s3-object-store-client",
+  () => ({
+    S3ObjectStoreClient: class FakeS3ObjectStoreClient {
+      constructor(public readonly config: unknown) {
+        s3ClientConstructions.push(config);
+      }
+      async putObjectVersion(): Promise<never> {
+        throw new Error(
+          "fake S3ObjectStoreClient was never meant to be called by these tests",
+        );
+      }
+      async getObjectVersion(): Promise<never> {
+        throw new Error(
+          "fake S3ObjectStoreClient was never meant to be called by these tests",
+        );
+      }
+    },
+  }),
+);
+
+const FIXTURE_METADATA_TOKEN = "fixture-metadata-server-access-token";
+const GCS_DEVSTORAGE_SCOPE =
+  "https://www.googleapis.com/auth/devstorage.read_write";
+
+function md5Base64(bytes: Uint8Array): string {
+  return createHash("md5").update(bytes).digest("base64");
+}
+
+interface RecordedCall {
+  method: string;
+  url: URL;
+  headers: Headers;
+}
+
+interface StoredGeneration {
+  body: Uint8Array<ArrayBuffer>;
+  metadata: Record<string, string>;
+  updatedAt: Date;
+}
+
+const METADATA_HEADER_PREFIX = "x-goog-meta-";
+
+/**
+ * Trimmed copy of `uv-rec-001.test.ts`'s own `FakeGcsStorage` (that file's
+ * doc: an in-memory stand-in for the GCS XML API surface
+ * `GcsObjectStoreClient` actually calls). UV-REC-002 exercises the layers
+ * built on top of that client (`RecordingContinuation`,
+ * `ConfirmedRecordingManifests`), not the client's own put/get/retry
+ * behavior again -- only the subset those layers' own storage traffic
+ * needs (PUT with a generation precondition, GET by generation) is kept.
+ */
+class FakeGcsStorage {
+  readonly calls: RecordedCall[] = [];
+  private readonly generations = new Map<string, StoredGeneration>();
+  private readonly live = new Map<string, string>();
+  private nextGeneration = 1;
+  private forcedStatuses: number[] = [];
+  private forgedGenerationForNextRead: string | undefined;
+
+  forceTransientFailures(count: number): void {
+    for (let i = 0; i < count; i++) this.forcedStatuses.push(503);
+  }
+
+  forgeNextReadGeneration(generation: string): void {
+    this.forgedGenerationForNextRead = generation;
+  }
+
+  readonly fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    this.calls.push({ method: request.method, url, headers: request.headers });
+
+    if (this.forcedStatuses.length > 0) {
+      this.forcedStatuses.shift();
+      return new Response(null, { status: 503 });
+    }
+
+    const objectKey = decodeURIComponent(
+      url.pathname.split("/").filter(Boolean).slice(1).join("/"),
+    );
+    if (request.method === "PUT") {
+      const body = new Uint8Array(await request.arrayBuffer());
+      return this.handlePut(objectKey, request.headers, body);
+    }
+    return this.handleGet(objectKey, url);
+  }) as typeof fetch;
+
+  private handlePut(
+    objectKey: string,
+    headers: Headers,
+    body: Uint8Array<ArrayBuffer>,
+  ): Response {
+    const ifGenerationMatch = headers.get("x-goog-if-generation-match");
+    const liveGeneration = this.live.get(objectKey);
+    if (ifGenerationMatch === "0" && liveGeneration) {
+      return new Response(null, { status: 412 });
+    }
+
+    const generation = String(this.nextGeneration++);
+    const metadata: Record<string, string> = {};
+    for (const [name, value] of headers.entries()) {
+      if (name.startsWith(METADATA_HEADER_PREFIX)) {
+        metadata[name.slice(METADATA_HEADER_PREFIX.length)] = value;
+      }
+    }
+    const updatedAt = new Date();
+    this.generations.set(`${objectKey}#${generation}`, {
+      body,
+      metadata,
+      updatedAt,
+    });
+    this.live.set(objectKey, generation);
+
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "x-goog-generation": generation,
+        "x-goog-hash": `crc32c=AAAAAA==,md5=${md5Base64(body)}`,
+        "last-modified": updatedAt.toUTCString(),
+      },
+    });
+  }
+
+  private handleGet(objectKey: string, url: URL): Response {
+    const requestedGeneration =
+      url.searchParams.get("generation") ?? this.live.get(objectKey);
+    if (!requestedGeneration) return new Response(null, { status: 404 });
+    const entry = this.generations.get(`${objectKey}#${requestedGeneration}`);
+    if (!entry) return new Response(null, { status: 404 });
+
+    const metadataHeaders: Record<string, string> = {};
+    for (const [key, value] of Object.entries(entry.metadata)) {
+      metadataHeaders[`${METADATA_HEADER_PREFIX}${key}`] = value;
+    }
+
+    const reportedGeneration =
+      this.forgedGenerationForNextRead ?? requestedGeneration;
+    this.forgedGenerationForNextRead = undefined;
+    return new Response(entry.body, {
+      status: 200,
+      headers: {
+        "x-goog-generation": reportedGeneration,
+        "x-goog-hash": `crc32c=AAAAAA==,md5=${md5Base64(entry.body)}`,
+        "last-modified": entry.updatedAt.toUTCString(),
+        ...metadataHeaders,
+      },
+    });
+  }
+}
+
+function makeGcsClient(storage: FakeGcsStorage) {
+  return new GcsObjectStoreClient(
+    { bucket: "voice-recording-test", maxAttempts: 2, retryDelayMs: 0 },
+    {
+      accessTokenSource: { getAccessToken: async () => FIXTURE_METADATA_TOKEN },
+      fetchImpl: storage.fetch,
+    },
+  );
+}
+
+const SCOPE: RecordingScope = {
+  brandId: "fixture-brand",
+  callId: "call-1",
+  recordingId: "recording-1",
+  legId: "leg-1",
+};
+const START = "2026-11-28T12:00:00.000Z";
+const END = "2026-11-28T12:00:01.000Z";
+
+describe("UV-REC-002: recording-adapter-factory GCS/S3 provider wiring", () => {
+  it("returns undefined for both the legacy adapter and the continuation when the provider is unset or disabled", () => {
+    for (const env of [{}, { VOICE_RECORDING_OBJECT_STORE_PROVIDER: "disabled" }]) {
+      expect(createVoiceRecordingAdapter(env)).toBeUndefined();
+      expect(
+        createVoiceRecordingContinuation(
+          env,
+          {} as RecordingContinuationSource,
+          {} as RecordingContinuationJournal,
+        ),
+      ).toBeUndefined();
+    }
+    expect(s3ClientConstructions.length).toBe(0);
+  });
+
+  it("throws a GCS-specific configuration error (not a generic S3 mismatch) when gcs is selected without a bucket -- the bug this task fixes: both factories previously only ever tried the S3 resolver", () => {
+    const env = { VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs" };
+    expect(() => createVoiceRecordingAdapter(env)).toThrow(
+      /VOICE_RECORDING_GCS_BUCKET is required/,
+    );
+    expect(() =>
+      createVoiceRecordingContinuation(
+        env,
+        {} as RecordingContinuationSource,
+        {} as RecordingContinuationJournal,
+      ),
+    ).toThrow(/VOICE_RECORDING_GCS_BUCKET is required/);
+    expect(s3ClientConstructions.length).toBe(0);
+  });
+
+  it("still routes to the (mocked) S3 client when s3/s3-compatible is selected, without ever touching the GCS resolver", () => {
+    const env = {
+      VOICE_RECORDING_OBJECT_STORE_PROVIDER: "s3",
+      VOICE_RECORDING_S3_BUCKET: "voice-recordings",
+      VOICE_RECORDING_S3_REGION: "us-east-1",
+    };
+    const adapter = createVoiceRecordingAdapter(env);
+    expect(adapter).toBeDefined();
+    expect(s3ClientConstructions.length).toBe(1);
+    expect(s3ClientConstructions[0]).toMatchObject({
+      bucket: "voice-recordings",
+      region: "us-east-1",
+    });
+  });
+
+  it("builds a real, working GcsObjectStoreClient-backed continuation when gcs is selected, authenticated with a devstorage-scoped workload-identity access token minted from the real metadata-server shape -- and never constructs the S3 client", async () => {
+    s3ClientConstructions.length = 0;
+    const storage = new FakeGcsStorage();
+    const metadataRequests: URL[] = [];
+    const fetchDouble = vi.fn(async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.hostname === "metadata.google.internal") {
+        metadataRequests.push(url);
+        expect(request.headers.get("metadata-flavor")).toBe("Google");
+        expect(url.searchParams.get("scopes")).toBe(GCS_DEVSTORAGE_SCOPE);
+        return new Response(
+          JSON.stringify({ access_token: FIXTURE_METADATA_TOKEN, expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return storage.fetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetchDouble);
+    try {
+      const env = {
+        VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
+        VOICE_RECORDING_GCS_BUCKET: "voice-recordings-test",
+      };
+      const authorizedChannels: readonly ("inbound" | "outbound")[] = ["inbound"];
+      const source: RecordingContinuationSource = {
+        subscribe: () => ({ close() {} }),
+        ingress: {
+          authorize: async () => ({
+            source: "recording_fork",
+            channels: authorizedChannels,
+          }),
+        },
+        closure: { resolve: async () => null },
+      };
+      const rows: unknown[] = [];
+      const journal: RecordingContinuationJournal = {
+        append: async (_id, event) => {
+          rows.push(event);
+          return event;
+        },
+        read: async () => rows as never,
+      };
+
+      const continuation = createVoiceRecordingContinuation(env, source, journal);
+      expect(continuation).toBeDefined();
+
+      const bytes = new TextEncoder().encode("recorded-audio-bytes");
+      await continuation!.recordFork("session-fixture", SCOPE, "fixture-fork", {
+        ...SCOPE,
+        channel: "inbound",
+        startMs: 0,
+        endMs: 1000,
+        utcStart: START,
+        utcEnd: END,
+        bytes,
+      });
+
+      expect(metadataRequests.length).toBeGreaterThan(0);
+      const putCall = storage.calls.find((call) => call.method === "PUT");
+      expect(putCall?.headers.get("authorization")).toBe(
+        `Bearer ${FIXTURE_METADATA_TOKEN}`,
+      );
+      expect(s3ClientConstructions.length).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-identity token minting)", () => {
+  it("requests the devstorage.read_write scope from the metadata server with the required header, caches the result, and never falls back silently on failure", async () => {
+    const requests: URL[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      requests.push(url);
+      expect((init?.headers as Record<string, string>)["Metadata-Flavor"]).toBe(
+        "Google",
+      );
+      return new Response(
+        JSON.stringify({ access_token: "token-1", expires_in: 3600 }),
+        { status: 200 },
+      );
+    });
+    const source = new GoogleMetadataGcsAccessTokenSource({ fetchImpl });
+
+    const first = await source.getAccessToken();
+    expect(first).toBe("token-1");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.searchParams.get("scopes")).toBe(GCS_DEVSTORAGE_SCOPE);
+
+    // A still-fresh cached token is reused without a second fetch.
+    const second = await source.getAccessToken();
+    expect(second).toBe("token-1");
+    expect(requests).toHaveLength(1);
+  });
+
+  it("fails closed when the metadata server rejects the request, and never returns an empty token", async () => {
+    const rejecting = new GoogleMetadataGcsAccessTokenSource({
+      fetchImpl: async () => new Response(null, { status: 403 }),
+    });
+    await expect(rejecting.getAccessToken()).rejects.toThrow(
+      /rejected the GCS access token request \(status 403\)/,
+    );
+
+    const empty = new GoogleMetadataGcsAccessTokenSource({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ access_token: "", expires_in: 10 }), {
+          status: 200,
+        }),
+    });
+    await expect(empty.getAccessToken()).rejects.toThrow(
+      /empty GCS access token/,
+    );
+  });
+});
+
+describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize over a real GcsObjectStoreClient", () => {
+  function makeHarness() {
+    const storage = new FakeGcsStorage();
+    const client = makeGcsClient(storage);
+    const store = new ObjectStoreRecorderObjectStore(client);
+    const rows: unknown[] = [];
+    const journal: RecordingContinuationJournal = {
+      read: async () => structuredClone(rows) as never,
+      append: async (_id, event) => {
+        const existing = (rows as { eventKey: string }[]).find(
+          (item) => item.eventKey === (event as { eventKey: string }).eventKey,
+        );
+        if (existing) {
+          expect(existing).toEqual(event);
+          return structuredClone(existing) as never;
+        }
+        rows.push(structuredClone(event));
+        return structuredClone(event) as never;
+      },
+    };
+    let authorizedChannels: ("inbound" | "outbound")[] = ["inbound"];
+    let closureCredential: string | undefined;
+    const source: RecordingContinuationSource = {
+      subscribe: () => ({ close() {} }),
+      ingress: {
+        authorize: async (credential, claimed) => {
+          expect(credential).toBe("fixture-fork");
+          expect(claimed).toEqual(SCOPE);
+          return { source: "recording_fork", channels: authorizedChannels };
+        },
+      },
+      closure: {
+        resolve: async (credential, claimed) => {
+          expect(claimed).toEqual(SCOPE);
+          return credential === closureCredential
+            ? { endMs: 1000, endedAt: END, closedEventId: "fixture-close-1", checkpointRefs: [] }
+            : null;
+        },
+      },
+    };
+    const continuation = new RecordingContinuation(store, journal, source);
+    const session = "session-fixture";
+    const fork = (
+      channel: "inbound" | "outbound",
+      sample: number,
+      legId: string = SCOPE.legId,
+    ) =>
+      continuation.recordFork(session, SCOPE, "fixture-fork", {
+        ...SCOPE,
+        legId,
+        channel,
+        startMs: 0,
+        endMs: 1000,
+        utcStart: START,
+        utcEnd: END,
+        bytes: Uint8Array.of(sample, sample + 1, sample + 2, sample + 3),
+      });
+    const closeWith = (credential: string) =>
+      continuation.recordClosure(session, SCOPE, credential);
+    const writes = () => storage.calls.filter((call) => call.method === "PUT").length;
+    const count = (kind: string) =>
+      (rows as { kind: string }[]).filter((event) => event.kind === kind).length;
+    return {
+      storage,
+      continuation,
+      session,
+      fork,
+      closeWith,
+      writes,
+      count,
+      setAuthorizedChannels: (channels: ("inbound" | "outbound")[]) => {
+        authorizedChannels = channels;
+      },
+      setClosureCredential: (credential: string | undefined) => {
+        closureCredential = credential;
+      },
+    };
+  }
+
+  it("rejects a fork for an unauthorized channel or a mismatched leg without any storage call, and rejects closure until both directions are covered", async () => {
+    const h = makeHarness();
+    const inbound = await h.fork("inbound", 1);
+    const callsBeforeRejected = h.storage.calls.length;
+
+    await expect(h.fork("outbound", 9)).rejects.toThrow(
+      /No authorized recording fork for channel/,
+    );
+    await expect(h.fork("inbound", 1, "different-leg")).rejects.toThrow(
+      /Recording fork scope mismatch/,
+    );
+    expect(h.storage.calls.length).toBe(callsBeforeRejected);
+    expect(h.count("segment")).toBe(1);
+
+    h.setClosureCredential("fixture-verified-close");
+    await expect(h.closeWith("fixture-verified-close")).rejects.toThrow(
+      /Missing (inbound|outbound) recording coverage/,
+    );
+    expect(h.count("closure")).toBe(0);
+    expect(inbound.channel).toBe("inbound");
+  });
+
+  it("rejects a replayed fork once the channel's own recording-fork authorization has since been revoked, again without any storage call", async () => {
+    const h = makeHarness();
+    h.setAuthorizedChannels(["inbound", "outbound"]);
+    const inbound = await h.fork("inbound", 1);
+    const outbound = await h.fork("outbound", 9);
+    expect(inbound.objectVersion).not.toBe(outbound.objectVersion);
+    expect(inbound.checksum).not.toBe(outbound.checksum);
+
+    const callsBeforeRevokedReplay = h.storage.calls.length;
+    h.setAuthorizedChannels(["inbound"]);
+    await expect(h.fork("outbound", 9)).rejects.toThrow(
+      /No authorized recording fork for channel/,
+    );
+    expect(h.storage.calls.length).toBe(callsBeforeRevokedReplay);
+    expect(h.count("segment")).toBe(2);
+  });
+
+  it("fails closed on a storage outage while verifying closure coverage, leaving no closure or finalized event, and never trusts a transport-only/untrusted close credential", async () => {
+    const h = makeHarness();
+    h.setAuthorizedChannels(["inbound", "outbound"]);
+    await h.fork("inbound", 1);
+    await h.fork("outbound", 9);
+    h.setClosureCredential("fixture-verified-close");
+
+    const firstOutageCall = h.storage.calls.length;
+    h.storage.forceTransientFailures(2);
+    await expect(h.closeWith("fixture-verified-close")).rejects.toThrow(
+      /Recording object unreadable/,
+    );
+    const outageCalls = h.storage.calls.slice(firstOutageCall);
+    expect(outageCalls.map((call) => call.method)).toEqual(["GET", "GET"]);
+    expect(h.count("closure")).toBe(0);
+    expect(h.count("finalized")).toBe(0);
+
+    // Models this worker's own PBX-gateway-level signals (`media.closed`,
+    // or an outbound frame merely having reached the wire via `sendAudio`'s
+    // own completion callback -- see `../../../apps/voice-media-worker/src/
+    // pbx/pbx-gateway.ts`) as an arbitrary, untrusted credential: neither
+    // is ever the trusted call-authority closure credential this worker's
+    // own `pbx-call-authority-verifier.ts` would mint, so neither can ever
+    // satisfy `closure.resolve` above.
+    await expect(
+      h.closeWith("pbx-media-closed-or-outbound-sent-signal"),
+    ).rejects.toThrow(/closure unavailable/i);
+    expect(h.count("closure")).toBe(0);
+  });
+
+  it("seals the trusted close once both directions are covered, finalizes with a versioned manifest ref and sha256 checksum, never rewrites on finalize replay, and rejects a substituted readback generation", async () => {
+    const h = makeHarness();
+    h.setAuthorizedChannels(["inbound", "outbound"]);
+    await h.fork("inbound", 1);
+    await h.fork("outbound", 9);
+    h.setClosureCredential("fixture-verified-close");
+
+    await h.closeWith("fixture-verified-close");
+    expect(h.count("closure")).toBe(1);
+
+    const final = await h.continuation.finalize(h.session, SCOPE);
+    expect(final.manifestRef.objectVersion).toMatch(/^[0-9]+$/);
+    expect(final.manifestRef.checksum).toMatch(/^[a-f0-9]{64}$/);
+    expect(final.coverage.endMs).toBe(1000);
+    expect(final.coverage.channels).toEqual(["inbound", "outbound"]);
+
+    const writesAfterFinalization = h.writes();
+    await expect(h.continuation.finalize(h.session, SCOPE)).resolves.toEqual(final);
+    expect(h.writes()).toBe(writesAfterFinalization);
+
+    h.storage.forgeNextReadGeneration("fixture-invalid-generation");
+    await expect(h.continuation.finalize(h.session, SCOPE)).rejects.toThrow();
+    expect(h.writes()).toBe(writesAfterFinalization);
+    expect(h.count("finalized")).toBe(1);
+  });
+
+  it("joins the trusted closure's checkpoint index against this call's own API-recorded checkpoints, and rejects a close whose claimed index does not match", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeGcsClient(storage);
+    const store = new ObjectStoreRecorderObjectStore(client);
+    const rows: unknown[] = [];
+    const journal: RecordingContinuationJournal = {
+      read: async () => structuredClone(rows) as never,
+      append: async (_id, event) => {
+        rows.push(structuredClone(event));
+        return structuredClone(event) as never;
+      },
+    };
+    let closureCheckpointRefs: readonly RecordingManifestRef[] = [];
+    const source: RecordingContinuationSource = {
+      subscribe: () => ({ close() {} }),
+      ingress: {
+        authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
+      },
+      closure: {
+        resolve: async () => ({
+          endMs: 1000,
+          endedAt: END,
+          closedEventId: "fixture-close-1",
+          checkpointRefs: closureCheckpointRefs,
+        }),
+      },
+    };
+    const continuation = new RecordingContinuation(store, journal, source);
+    const session = "session-fixture";
+    const inboundSegment = await continuation.recordFork(session, SCOPE, "fixture-fork", {
+      ...SCOPE,
+      channel: "inbound",
+      startMs: 0,
+      endMs: 1000,
+      utcStart: START,
+      utcEnd: END,
+      bytes: Uint8Array.of(1, 2, 3, 4),
+    });
+    const outboundSegment = await continuation.recordFork(session, SCOPE, "fixture-fork", {
+      ...SCOPE,
+      channel: "outbound",
+      startMs: 0,
+      endMs: 1000,
+      utcStart: START,
+      utcEnd: END,
+      bytes: Uint8Array.of(9, 10, 11, 12),
+    });
+
+    // Seal a checkpoint manifest independently (mirrors an API-side
+    // pre-booking checkpoint write) over the two real recorded segments.
+    const manifests = new ImmutableRecordingManifests(store);
+    const checkpointRef = await manifests.seal({
+      schemaVersion: 1,
+      scope: SCOPE,
+      startMs: 0,
+      endMs: 1000,
+      segments: [inboundSegment, outboundSegment],
+    });
+
+    // A trusted close that claims a checkpoint index this call's own
+    // journal never recorded (via `recordCheckpoint`) is rejected --
+    // sealing a checkpoint manifest alone is never enough; the API
+    // checkpoint event and the trusted closure's own index must agree.
+    closureCheckpointRefs = [checkpointRef];
+    await expect(continuation.recordClosure(session, SCOPE, "any")).rejects.toThrow(
+      /Trusted closure checkpoint index mismatch/,
+    );
+    expect(
+      (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
+    ).toBe(0);
+
+    // Recording the same checkpoint through the normal API path first
+    // lets a close claiming the now-matching index succeed.
+    await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
+    await continuation.recordClosure(session, SCOPE, "any");
+    expect(
+      (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
+    ).toBe(1);
+  });
+});
+
+describe("UV-REC-002: ConfirmedRecordingManifests checkpoint sealing (consent/epoch/playback boundaries)", () => {
+  function windowOf(
+    startMs: number,
+    endMs: number,
+  ): { startMs: number; endMs: number; timingSource: "provider"; timingPrecision: "exact" } {
+    return { startMs, endMs, timingSource: "provider", timingPrecision: "exact" };
+  }
+
+  it("rejects sealing without a trusted consent receipt, when playback was only a local send (not provider-confirmed), or when confirmation binds a stale media epoch -- and seals exactly once a verified ledger pairs with the two recorded directions", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeGcsClient(storage);
+    const store = new ObjectStoreRecorderObjectStore(client);
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-2",
+      recordingId: "recording-2",
+      legId: "leg-2",
+    };
+    const ingress: RecorderIngress = {
+      authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
+    };
+    const recorder = new SealedRecorder(ingress, store);
+    const segments = [];
+    for (const [channel, value] of [
+      ["inbound", 1],
+      ["outbound", 9],
+    ] as const) {
+      segments.push(
+        await recorder.seal("fixture-fork", {
+          ...scope,
+          channel,
+          startMs: 0,
+          endMs: 1000,
+          utcStart: START,
+          utcEnd: END,
+          bytes: Uint8Array.of(value, value + 1, value + 2, value + 3),
+        }),
+      );
+    }
+
+    const binding: ConfirmationBinding = {
+      scope,
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "fixture-readback",
+      mediaEpoch: 4,
+    };
+    const trustedReceipt = {
+      ...binding,
+      disclosure: windowOf(0, 100),
+      corrections: [windowOf(110, 140)],
+      readback: {
+        ...windowOf(150, 500),
+        completedEventId: "fixture-played",
+        outcome: "completed" as const,
+        completionSource: "provider_playback" as const,
+        sequence: 10,
+      },
+      confirmation: {
+        method: "speech" as const,
+        eventId: "fixture-affirmed",
+        readbackPlaybackId: binding.readbackPlaybackId,
+        snapshotHash: binding.snapshotHash,
+        mediaEpoch: binding.mediaEpoch,
+        sequence: 11,
+        affirmation: windowOf(520, 680),
+      },
+    };
+    let receipt: RecordedConfirmationReceipt | null = null;
+    const checkpoints = new ConfirmedRecordingManifests(
+      new ImmutableRecordingManifests(store),
+      {
+        resolve: async (credential, current) => {
+          expect(credential).toBe("fixture-confirmation-ledger");
+          expect(current).toEqual(binding);
+          return receipt ? structuredClone(receipt) : null;
+        },
+      },
+    );
+    const manifest = { schemaVersion: 1 as const, scope, startMs: 0, endMs: 1000, segments };
+    const seal = () => checkpoints.seal("fixture-confirmation-ledger", manifest, binding);
+    const writes = () => storage.calls.filter((call) => call.method === "PUT").length;
+    const before = writes();
+
+    await expect(seal()).rejects.toThrow(/Missing trusted confirmation receipt/);
+
+    receipt = {
+      ...trustedReceipt,
+      readback: { ...trustedReceipt.readback, completionSource: "local_send" as const },
+    };
+    await expect(seal()).rejects.toThrow(/Readback playback not proven/);
+
+    receipt = {
+      ...trustedReceipt,
+      confirmation: { ...trustedReceipt.confirmation, mediaEpoch: 3 },
+    };
+    await expect(seal()).rejects.toThrow(/Confirmation media epoch mismatch/);
+    expect(writes()).toBe(before);
+
+    receipt = trustedReceipt;
+    const ref = await seal();
+    expect(writes()).toBe(before + 1);
+    expect(ref.objectVersion).toMatch(/^[0-9]+$/);
+    expect(ref.checksum).toMatch(/^[a-f0-9]{64}$/);
+
+    const read = (checkpointRef: typeof ref) =>
+      checkpoints.readTrusted("fixture-confirmation-ledger", binding, checkpointRef);
+    const confirmed = await read(ref);
+    expect(confirmed.confirmationReceipt).toEqual(trustedReceipt);
+
+    await expect(read({ ...ref, objectVersion: "99999" })).rejects.toThrow();
+
+    receipt = null;
+    await expect(read(ref)).rejects.toThrow(/Missing trusted confirmation receipt/);
+    expect(writes()).toBe(before + 1);
+  });
+});
+
+/**
+ * UV-REC-002 negative fixtures: the real ARI/Stasis surface this worker's
+ * `PbxGateway` composes (`../../../apps/voice-media-worker/src/pbx/pbx-
+ * gateway.ts`) exposes `media.ready`/`audio.inbound`/`media.closed`/
+ * `call.media_attached`/`media.started` and the underlying controller's own
+ * `call.admitted`/`call.ended`/`call.rejected` -- no recording-fork or
+ * trusted-closure event exists anywhere in that surface today (baseline:
+ * `.local/supervisor-monitor-20261202/1214-rec-002-exact-pbx-recording-
+ * authority-baseline.json`). `StasisCallController`'s own two early-StasisEnd
+ * races (never admits, never allocates ExternalMedia) are already fully
+ * regression-tested in UV-PBX-002's own suite ("fails closed when a
+ * hangup/StasisEnd races ahead of a still-pending admission", and the
+ * `createBridgeGate`/`addToBridgeGate` cases at
+ * `tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts:1607` /
+ * `tests/unit/voice-native-sip-gcp/uv-pbx-002.test.ts:1704`); this suite
+ * does not re-litigate that controller logic, only confirms the two race
+ * shapes documented for REC-002's own baseline never produce anything a
+ * recording continuation could attach to.
+ */
+class FakeAriClient implements AriClient {
+  readonly calls: string[] = [];
+  readonly hungUp: string[] = [];
+  readonly bridgeMembership = new Map<string, Set<string>>();
+  private nextExternalMediaChannelId = 1;
+  /** Holds `createBridge` open for a specific bridge id until resolved --
+   * same one-shot gating convention as `uv-pbx-002.test.ts`'s own
+   * `FakeAriClient`, lets a test simulate a hangup/StasisEnd racing in
+   * while this call's own bridge-create is still pending. */
+  createBridgeGate?: { bridgeId: string; promise: Promise<void> };
+
+  async answerChannel(channelId: string): Promise<void> {
+    this.calls.push(`answer:${channelId}`);
+  }
+
+  async hangupChannel(channelId: string): Promise<void> {
+    this.calls.push(`hangup:${channelId}`);
+    this.hungUp.push(channelId);
+  }
+
+  async createBridge(bridgeId: string): Promise<{ id: string }> {
+    this.calls.push(`createBridge:${bridgeId}`);
+    this.bridgeMembership.set(bridgeId, new Set());
+    if (this.createBridgeGate?.bridgeId === bridgeId) {
+      const gate = this.createBridgeGate;
+      delete this.createBridgeGate;
+      await gate.promise;
+    }
+    return { id: bridgeId };
+  }
+
+  async addChannelToBridge(bridgeId: string, channelId: string): Promise<void> {
+    this.calls.push(`addToBridge:${bridgeId}:${channelId}`);
+    this.bridgeMembership.get(bridgeId)?.add(channelId);
+  }
+
+  async removeChannelFromBridge(bridgeId: string, channelId: string): Promise<void> {
+    this.calls.push(`removeFromBridge:${bridgeId}:${channelId}`);
+    this.bridgeMembership.get(bridgeId)?.delete(channelId);
+  }
+
+  async destroyBridge(bridgeId: string): Promise<void> {
+    this.calls.push(`destroyBridge:${bridgeId}`);
+    this.bridgeMembership.delete(bridgeId);
+  }
+
+  async createExternalMediaChannel(
+    params: CreateExternalMediaChannelParams,
+  ): Promise<AriChannel> {
+    this.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+    const id = `em-${this.nextExternalMediaChannelId++}`;
+    return { id, name: `WebSocket/conn-${id}/1`, channelvars: {} };
+  }
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function inboundStasisStart(channelId: string, dnis: string, ani: string) {
+  return {
+    type: "StasisStart" as const,
+    application: "drts-voice",
+    args: [dnis, ani],
+    channel: { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` },
+  };
+}
+
+const CONTROLLER_OPTIONS = {
+  stasisAppName: "drts-voice",
+  carrierEndpointName: "carrier-trunk",
+  negotiatedFormat: "ulaw",
+};
+
+const FIXTURE_LINE_CAPABILITY: VoiceCapabilityTokenEnvelope = {
+  token: "fixture-line-capability-token",
+  tokenType: "Bearer" as const,
+  expiresIn: 120,
+  claims: {
+    iss: "fixture-issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: 2100000000,
+    iat: 1700000000,
+    servicePrincipalId: "fixture-admitter",
+    voiceSessionId: "session-1",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
+    routeProfileVersion: 1,
+    leaseEpoch: 0,
+    scopes: ["session_execute"],
+  },
+};
+
+describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source", () => {
+  it("never admits a session (so no recording scope ever exists to attach) when a hangup/StasisEnd races ahead of a still-pending admission", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<PbxCallAdmission>();
+    const admission: PbxAdmissionPort = { admitCall: vi.fn(async () => gate.promise) };
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    controller.on("call.admitted", admitted);
+
+    const started = controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    });
+    await started;
+
+    expect(admitted).not.toHaveBeenCalled();
+    expect(
+      ari.calls.some(
+        (c) =>
+          c.startsWith("answer:") ||
+          c.startsWith("createBridge:") ||
+          c.startsWith("createExternalMedia:"),
+      ),
+    ).toBe(false);
+    // No admitted session/scope ever existed for this channel, so nothing
+    // in this worker's recording layer (`RecordingContinuation.attach`,
+    // `createVoiceRecordingContinuation`) could ever have been reached for
+    // it -- there is no `voiceSessionId`/`RecordingScope` to attach with.
+  });
+
+  it("never allocates ExternalMedia (so no recording fork channel ever opens) when a hangup/StasisEnd races in while this call's own bridge-create is still pending", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.createBridgeGate = { bridgeId: "bridge-session-1", promise: gate.promise };
+    const admission: PbxAdmissionPort = {
+      admitCall: vi.fn(async () => ({
+        sessionId: "session-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      })),
+    };
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const ended = vi.fn();
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("createBridge:bridge-session-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("addToBridge:"))).toBe(false);
+    expect(ended).toHaveBeenCalled();
+    // Bidirectional recording-fork authorization is always scoped to an
+    // ExternalMedia-attached leg -- with none ever allocated here, this
+    // worker's own `RecorderIngress.authorize` can never be reached for
+    // this channel either.
+  });
+
+  it("rejects a recording-continuation close attempt driven only by a transport/media-closed-style signal, never a trusted call-authority closure credential", async () => {
+    const storage = new FakeGcsStorage();
+    const client = makeGcsClient(storage);
+    const store = new ObjectStoreRecorderObjectStore(client);
+    const rows: unknown[] = [];
+    const journal: RecordingContinuationJournal = {
+      read: async () => structuredClone(rows) as never,
+      append: async (_id, event) => {
+        rows.push(structuredClone(event));
+        return structuredClone(event) as never;
+      },
+    };
+    // This source's `closure.resolve` only ever trusts the one credential a
+    // real `VoiceCallAuthorityVerifier`-backed closure source would mint
+    // (UV-PBX-002's own `createPbxCallAuthorityVerifierFromEnv`) -- never a
+    // bare PBX-gateway lifecycle signal.
+    const source: RecordingContinuationSource = {
+      subscribe: () => ({ close() {} }),
+      ingress: {
+        authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
+      },
+      closure: {
+        resolve: async (credential) =>
+          credential === "pbx-call-authority-verified-close"
+            ? { endMs: 1000, endedAt: END, closedEventId: "close-1", checkpointRefs: [] }
+            : null,
+      },
+    };
+    const continuation = new RecordingContinuation(store, journal, source);
+    await continuation.recordFork("session-fixture", SCOPE, "fixture-fork", {
+      ...SCOPE,
+      channel: "inbound",
+      startMs: 0,
+      endMs: 1000,
+      utcStart: START,
+      utcEnd: END,
+      bytes: Uint8Array.of(1, 2, 3, 4),
+    });
+
+    const writesBefore = storage.calls.filter((call) => call.method === "PUT").length;
+    for (const untrustedSignal of [
+      "media.closed:carrier_hangup",
+      "outbound_frame_sent",
+      "audio.inbound",
+    ]) {
+      await expect(
+        continuation.recordClosure("session-fixture", SCOPE, untrustedSignal),
+      ).rejects.toThrow(RecordingEvidenceError);
+    }
+    expect(storage.calls.filter((call) => call.method === "PUT").length).toBe(writesBefore);
+    expect(
+      (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
+    ).toBe(0);
+  });
+});
