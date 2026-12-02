@@ -218,6 +218,28 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
 ];
 
 /**
+ * Custom DRTS modules this pilot builds and installs from
+ * `asterisk-modules/` (see that directory's own README/Makefile) rather
+ * than from the pinned Asterisk release package itself. Kept separate from
+ * ASTERISK_REQUIRED_MODULES above, which is specifically "modules the
+ * pinned Asterisk source ships" — mixing a never-upstream module name into
+ * that list would make assertAsteriskPinIsCompatible's version/module
+ * compatibility check meaningless for it (there is no Asterisk version
+ * that "ships" a DRTS-authored module).
+ *
+ * UV-REC-002-PBX-PAIRED-SOURCE: `func_drts_paired_recording.so` provides
+ * the `DRTS_PAIRED_RECORDING()` dialplan function
+ * (apps/voice-media-worker/src/pbx/ari-http-client.ts's armPairedRecording/
+ * readPairedRecording call this by name); `format_drts_paired.so`
+ * registers the ".drtsp"/".cursor" file extensions that function writes so
+ * the stock ARI stored-recordings file route can serve them.
+ */
+export const ASTERISK_PILOT_CUSTOM_MODULES: ReadonlyArray<string> = [
+  "func_drts_paired_recording.so",
+  "format_drts_paired.so",
+];
+
+/**
  * Modules that chan_websocket.so's minimum-version requirement below
  * depends on being present; kept separate from ASTERISK_REQUIRED_MODULES
  * above so a future edit to that list can't silently drop the invariant

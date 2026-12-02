@@ -9,3 +9,8 @@ asterisk:
   pinnedPackage: {{ASTERISK_PINNED_PACKAGE}}
   requiredModules: {{ASTERISK_REQUIRED_MODULES_YAML_LIST}}
 installFromUnpinnedLatest: false
+# Built from this repo's infra/gcp/voice-pbx/asterisk-modules/ (own
+# Makefile, pinned against the same asterisk.pinnedPackage source tree
+# above) and installed into Asterisk's module directory alongside the
+# pinned release's own modules -- never sourced from any other origin.
+customModules: {{ASTERISK_PILOT_CUSTOM_MODULES_YAML_LIST}}
