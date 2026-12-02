@@ -19,6 +19,7 @@ import {
   isMediaXon,
   MEDIA_WEBSOCKET_CONNECTION_ID_VAR,
   parseMediaStartFrame,
+  parseMediaBufferingCompleted,
   validateMediaStartAgainstCarrierContract,
 } from "./external-media-protocol";
 
@@ -67,6 +68,7 @@ export type ExternalMediaTextFrameResult =
   | { kind: "xoff" }
   | { kind: "xon" }
   | { kind: "media_start"; sessionId: string }
+  | { kind: "media_buffering_completed"; sessionId: string; markerId: string }
   | { kind: "rejected"; reason: string };
 
 type CallPhase =
@@ -1129,6 +1131,22 @@ export class StasisCallController extends EventEmitter {
     if (isMediaXon(rawText)) {
       this.emit("media.xon", { connectionId });
       return { kind: "xon" };
+    }
+
+    const markerId = parseMediaBufferingCompleted(rawText);
+    if (markerId) {
+      const inboundChannelId = this.connectionIdToCall.get(connectionId);
+      const call = inboundChannelId
+        ? this.calls.get(inboundChannelId)
+        : undefined;
+      if (!call?.sessionId || !call.mediaStartConsumed) {
+        return { kind: "rejected", reason: "unknown_playback_marker_connection" };
+      }
+      return {
+        kind: "media_buffering_completed",
+        sessionId: call.sessionId,
+        markerId,
+      };
     }
 
     const parsed = parseMediaStartFrame(rawText);

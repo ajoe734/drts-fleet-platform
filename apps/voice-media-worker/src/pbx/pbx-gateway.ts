@@ -2,7 +2,11 @@ import { EventEmitter } from "node:events";
 
 import { AriHttpClient } from "./ari-http-client";
 import { AriEventStreamClient } from "./ari-event-stream";
-import { ExternalMediaSocket } from "./external-media-socket";
+import {
+  ExternalMediaSocket,
+  type PbxPlaybackBoundary,
+  type PbxPlaybackFence,
+} from "./external-media-socket";
 import { createPbxAdmissionPortFromEnv } from "./pbx-admission-client";
 import {
   createNativePbxWebSocketFactory,
@@ -251,6 +255,25 @@ export class PbxGateway extends EventEmitter {
       );
     }
     mediaSocket.flush();
+  }
+
+  private getPlaybackSocket(sessionId: string): ExternalMediaSocket {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (!socket) throw new Error("pbx_playback_boundary_unavailable");
+    return socket;
+  }
+
+  capturePlaybackFence(sessionId: string): PbxPlaybackFence {
+    return this.getPlaybackSocket(sessionId).capturePlaybackFence();
+  }
+
+  async awaitPlaybackBoundary(
+    sessionId: string,
+    fence: PbxPlaybackFence,
+    signal: AbortSignal,
+  ): Promise<PbxPlaybackBoundary> {
+    return this.getPlaybackSocket(sessionId).awaitPlaybackBoundary(fence, signal);
   }
 
   start(): void {

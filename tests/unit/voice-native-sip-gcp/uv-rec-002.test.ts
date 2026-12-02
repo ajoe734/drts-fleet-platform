@@ -47,6 +47,11 @@ import { GoogleMetadataGcsAccessTokenSource } from "../../../apps/voice-media-wo
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import { createPbxRecordingContinuationSource } from "../../../apps/voice-media-worker/src/recording/pbx-recording-source";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketLike,
+} from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 
 /**
  * UV-REC-002: this worker's shared `node_modules` tree on this VM has no
@@ -2024,5 +2029,477 @@ describe("UV-REC-002: main() wires a real (non-test) RecordingContinuationSource
       (mediaWorkerServerConfigs[0] as { recordingContinuation?: unknown })
         .recordingContinuation,
     ).toBeUndefined();
+  });
+});
+
+/**
+ * UV-REC-002: `appendRecordingContinuation`'s "closure" branch now cross-
+ * checks the trusted closure event's own `checkpointRefs` against this
+ * recording's own API-recorded `checkpoint` events, read inside the SAME
+ * `SELECT ... FOR UPDATE` locked transaction that enqueues
+ * `finalize_recording` -- a closure can never claim an index that omits a
+ * checkpoint this call's own history already holds, or invents one that
+ * was never recorded, and the check and the enqueue happen atomically so
+ * nothing can slip in between the index being read and the closure being
+ * durably recorded (prior to this, any claimed `checkpointRefs` was
+ * accepted verbatim). Drives the real `VoiceBookingRepository` against a
+ * synthetic `pg`-shaped transport that implements the actual lock/read/
+ * insert SQL this repository issues, not a stub of the business rule
+ * itself -- see `.local/supervisor-monitor-20261202/1524-rec-002-atomic-
+ * closure-checkpoint-index-replay.json` for the isolated before/after
+ * replay this was verified against prior to landing in-tree.
+ */
+describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforces the trusted closure's checkpoint index", () => {
+  const voiceSessionId = "session-closure-index-1";
+  const scope = {
+    brandId: "fixture-brand",
+    callId: "call-closure-index-1",
+    recordingId: "recording-closure-index-1",
+    legId: "leg-closure-index-1",
+  };
+  const peerScope = {
+    ...scope,
+    recordingId: "recording-closure-index-peer",
+    legId: "leg-closure-index-peer",
+  };
+  const stamp = "2026-12-02T15:21:01.000Z";
+  const manifest = (id: string) => ({
+    objectKey: `fixture/${id}`,
+    objectVersion: id,
+    checksum: "a".repeat(64),
+    byteLength: 32,
+    durableAt: stamp,
+  });
+  const checkpointEvent = (id: string, eventScope = scope) => ({
+    kind: "checkpoint" as const,
+    scope: eventScope,
+    eventKey: `checkpoint:${id}`,
+    payload: manifest(id),
+  });
+  const closureEvent = (checkpointRefs: Array<ReturnType<typeof manifest>>) => ({
+    kind: "closure" as const,
+    scope,
+    eventKey: "closure",
+    payload: {
+      closedEventId: "fixture-carrier-ended",
+      endedAt: stamp,
+      endMs: 1000,
+      checkpointRefs,
+    },
+  });
+
+  /** Mirrors `withTransaction`'s real `BEGIN`/`COMMIT`/`ROLLBACK` semantics
+   * (`voice-booking.repository.ts`'s own `withTransaction`) -- mutations
+   * made by `INSERT INTO voice.work_item`/`INSERT INTO voice.recording_
+   * continuation_event` during the transaction only land in `committed`
+   * on `COMMIT`; a thrown error (any rejection) must leave `committed`
+   * exactly as it was, the same way a real Postgres `ROLLBACK` would,
+   * since the checkpoint-index check now runs after the work-item lookup. */
+  function fixture(startingEvents: unknown[]) {
+    const committed = {
+      rows: structuredClone(startingEvents) as Array<{
+        kind: string;
+        scope: typeof scope;
+        eventKey: string;
+      }>,
+      work: new Map<string, unknown>(),
+    };
+    let staged: typeof committed | undefined;
+    let rowLockChecked = false;
+    const client = {
+      release() {},
+      async query(raw: string, args: readonly unknown[] = []) {
+        const sql = raw.trim();
+        if (sql === "BEGIN") {
+          staged = {
+            rows: [...committed.rows],
+            work: new Map(committed.work),
+          };
+          rowLockChecked = false;
+          return { rows: [] };
+        }
+        if (sql === "COMMIT") {
+          if (staged) {
+            committed.rows = staged.rows;
+            committed.work = staged.work;
+          }
+          staged = undefined;
+          return { rows: [] };
+        }
+        if (sql === "ROLLBACK") {
+          staged = undefined;
+          return { rows: [] };
+        }
+        const state = staged ?? committed;
+        if (sql.includes("FROM voice.session") && sql.includes("FOR UPDATE")) {
+          rowLockChecked = true;
+          return { rows: [{ voice_session_id: voiceSessionId }] };
+        }
+        if (sql.includes("FROM voice.session")) {
+          expect(rowLockChecked).toBe(true);
+          return {
+            rows: [
+              {
+                voice_session_id: voiceSessionId,
+                call_id: scope.callId,
+                resource_scope_id: "fixture-scope",
+                route_profile_version: 1,
+                lease_epoch: 1,
+                session_version: 1,
+                created_at: stamp,
+                updated_at: stamp,
+              },
+            ],
+          };
+        }
+        if (sql.includes("FROM voice.resource_scope")) {
+          expect(rowLockChecked).toBe(true);
+          return { rows: [{ scope_id: "fixture-scope", brand_id: scope.brandId }] };
+        }
+        if (
+          sql.includes("FROM voice.recording_continuation_event") &&
+          sql.includes("ORDER BY")
+        ) {
+          expect(rowLockChecked).toBe(true);
+          return { rows: state.rows.map((payload) => ({ payload })) };
+        }
+        if (sql.startsWith("INSERT INTO voice.work_item")) {
+          expect(rowLockChecked).toBe(true);
+          state.work.set(args[1] as string, {
+            voice_session_id: args[0],
+            work_type: "finalize_recording",
+            payload_ref: args[2],
+          });
+          return { rows: [] };
+        }
+        if (sql.includes("FROM voice.work_item"))
+          return { rows: [state.work.get(args[0] as string)] };
+        if (sql.startsWith("INSERT INTO voice.recording_continuation_event")) {
+          expect(rowLockChecked).toBe(true);
+          const payload = JSON.parse(args[5] as string);
+          state.rows.push(payload);
+          return { rows: [{ payload }] };
+        }
+        throw new Error(`Unexpected SQL in fixture: ${sql.split("\n")[0]}`);
+      },
+    };
+    const repository = new VoiceBookingRepository({
+      isEnabled: () => true,
+      async connect() {
+        return client;
+      },
+    } as never);
+    return { repository, committed };
+  }
+
+  async function replay(
+    startingEvents: unknown[],
+    advertisedRefs: Array<ReturnType<typeof manifest>>,
+  ) {
+    const { repository, committed } = fixture(startingEvents);
+    try {
+      const result = await repository.appendRecordingContinuation(
+        voiceSessionId,
+        closureEvent(advertisedRefs),
+      );
+      return {
+        accepted: true as const,
+        refs: (
+          result.payload as { checkpointRefs: Array<{ objectVersion: string }> }
+        ).checkpointRefs.map((ref) => ref.objectVersion),
+        queuedFinalize: committed.work.size,
+        recordedClosure: committed.rows.some((e) => e.kind === "closure"),
+      };
+    } catch (error) {
+      return {
+        accepted: false as const,
+        reason: (error as Error).message,
+        queuedFinalize: committed.work.size,
+        recordedClosure: committed.rows.some((e) => e.kind === "closure"),
+      };
+    }
+  }
+
+  it("rejects a closure that omits a checkpoint this call's own history already recorded, and never enqueues finalize for it", async () => {
+    const result = await replay([checkpointEvent("one"), checkpointEvent("two")], [
+      manifest("one"),
+    ]);
+    expect(result).toMatchObject({
+      accepted: false,
+      reason: "voice_recording_closure_checkpoint_index_changed",
+      queuedFinalize: 0,
+      recordedClosure: false,
+    });
+  });
+
+  it("accepts a closure whose checkpointRefs exactly match this recording's own recorded checkpoint history, in order, and enqueues exactly one finalize", async () => {
+    const result = await replay([checkpointEvent("one"), checkpointEvent("two")], [
+      manifest("one"),
+      manifest("two"),
+    ]);
+    expect(result).toMatchObject({
+      accepted: true,
+      refs: ["one", "two"],
+      queuedFinalize: 1,
+      recordedClosure: true,
+    });
+  });
+
+  it("rejects a closure claiming an empty index when this call's own history already recorded a checkpoint", async () => {
+    const result = await replay([checkpointEvent("one")], []);
+    expect(result).toMatchObject({
+      accepted: false,
+      reason: "voice_recording_closure_checkpoint_index_changed",
+      queuedFinalize: 0,
+      recordedClosure: false,
+    });
+  });
+
+  it("never lets a different recording's checkpoint pollute this recording's own closure index", async () => {
+    const result = await replay([checkpointEvent("peer", peerScope)], []);
+    expect(result).toMatchObject({
+      accepted: true,
+      refs: [],
+      queuedFinalize: 1,
+      recordedClosure: true,
+    });
+  });
+
+  it("rejects a closure that invents a checkpoint reference this call's own history never recorded", async () => {
+    const result = await replay([], [manifest("missing")]);
+    expect(result).toMatchObject({
+      accepted: false,
+      reason: "voice_recording_closure_checkpoint_index_changed",
+      queuedFinalize: 0,
+      recordedClosure: false,
+    });
+  });
+});
+
+/**
+ * UV-REC-002: `PbxGateway.capturePlaybackFence`/`awaitPlaybackBoundary`
+ * wire the pinned Asterisk `STOP_MEDIA_BUFFERING`/`MEDIA_BUFFERING_
+ * COMPLETED` vendor acknowledgment (chan_websocket.c, same pinned 22.6.0
+ * tag `external-media-protocol.ts` already cites) into a real per-leg
+ * fence/boundary primitive: capturing a fence before queuing readback
+ * audio, then awaiting the boundary only resolves for THIS leg's own
+ * connection/generation and THIS exact marker id Asterisk echoes back --
+ * any audio loss (XOFF overflow eviction), explicit `flush()`, transport
+ * detach, or stale/foreign fence invalidates it instead of resolving.
+ * This is a PBX dequeue receipt proving Asterisk's own playback queue for
+ * this leg drained -- it is NOT proof the carrier delivered the audio or
+ * that the passenger heard it; a caller wiring this into an actual
+ * consent/readback flow still must combine it with the persisted plan/
+ * leg/epoch binding, exactly as `ConfirmedRecordingManifests`'s own
+ * playback-boundary checks above do for the already-confirmed case. Drives
+ * a real `PbxGateway`/`StasisCallController`/`ExternalMediaSocket` through
+ * the actual ARI/chan_websocket entry points (admission, bridge, External
+ * Media `StasisStart`, and the real wire-format `MEDIA_START`/
+ * `MEDIA_BUFFERING_COMPLETED` text frames), not a stub of the fence logic
+ * itself -- see `.local/supervisor-monitor-20261202/1538-rec-002-fcf3248-
+ * pbx-marker-transport-replay.json` for the isolated replay this was
+ * verified against prior to landing in-tree.
+ */
+describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prove a PBX dequeue receipt, not carrier/consent delivery", () => {
+  class PlaybackFixtureAriClient extends FakeAriClient {
+    async createExternalMediaChannel(
+      params: CreateExternalMediaChannelParams,
+    ): Promise<AriChannel> {
+      this.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+      return {
+        id: "em-playback-1",
+        name: "WebSocket/conn-playback-1/1",
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-playback-1" },
+      };
+    }
+  }
+
+  function fixtureSocket() {
+    const handlers = new Map<string, (event: PbxWebSocketEvent) => void>();
+    const outgoing: string[] = [];
+    const detached: string[] = [];
+    const socket: PbxWebSocketLike = {
+      send: (frame: string | Uint8Array) => {
+        outgoing.push(typeof frame === "string" ? frame : "(audio)");
+      },
+      close: (_code?: number, reason?: string) => {
+        detached.push(reason ?? "");
+        handlers.get("close")?.({});
+      },
+      addEventListener: (name, handler) => {
+        handlers.set(name, handler);
+      },
+    };
+    return {
+      socket,
+      outgoing,
+      detached,
+      onFrame: (text: string) => handlers.get("message")?.({ data: text }),
+    };
+  }
+
+  async function fixture() {
+    const ari = new PlaybackFixtureAriClient();
+    const sessionId = "session-playback-1";
+    const { socket, outgoing, detached, onFrame } = fixtureSocket();
+    const admissionPort: PbxAdmissionPort = {
+      admitCall: async () => ({
+        sessionId,
+        callAuthorityToken: "token-playback-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }),
+    };
+    const gateway = new PbxGateway(
+      {
+        ...CONTROLLER_OPTIONS,
+        ariHttpBaseUrl: "http://fixture-ari.invalid",
+        ariWsBaseUrl: "ws://fixture-ari.invalid",
+        ariUsername: "fixture-user",
+        ariPassword: "fixture-pass",
+      },
+      ari,
+      admissionPort,
+      () => socket,
+      () => {
+        throw new Error("event-stream socket factory should not be used in this fixture");
+      },
+    );
+
+    await gateway.controller.handleEvent(
+      inboundStasisStart("chan-playback-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain(`createExternalMedia:${sessionId}:ulaw`);
+    });
+    await gateway.controller.handleEvent({
+      type: "StasisStart",
+      application: "drts-voice",
+      args: [sessionId],
+      channel: { id: "em-playback-1", name: "WebSocket/conn-playback-1/1" },
+    });
+    onFrame(
+      "MEDIA_START connection_id:conn-playback-1 channel:WebSocket/conn-playback-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+    );
+    return { gateway, sessionId, socket, outgoing, detached, onFrame };
+  }
+
+  function pendingMarker(
+    f: Awaited<ReturnType<typeof fixture>>,
+    fence: ReturnType<PbxGateway["capturePlaybackFence"]>,
+    signal: AbortSignal,
+  ) {
+    let value:
+      | { accepted: true; receipt: Awaited<ReturnType<PbxGateway["awaitPlaybackBoundary"]>> }
+      | { accepted: false; reason: string }
+      | undefined;
+    const task = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, signal).then(
+      (receipt) => {
+        value = { accepted: true, receipt };
+        return value;
+      },
+      (error: Error) => {
+        value = { accepted: false, reason: error.message };
+        return value;
+      },
+    );
+    const lastCommand = f.outgoing.at(-1);
+    if (!lastCommand) throw new Error("expected a STOP_MEDIA_BUFFERING command to be sent");
+    return { task, read: () => value, id: lastCommand.split(" ")[1]! };
+  }
+
+  it("resolves only for this leg's own marker, and never resolves for an unrelated or replayed id", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.sendAudio(f.sessionId, Uint8Array.of(1, 2));
+    const marker = pendingMarker(f, fence, AbortSignal.timeout(1500));
+    expect(f.outgoing[0]).toBe("(audio)");
+    expect(f.outgoing[1]).toBe(`STOP_MEDIA_BUFFERING ${marker.id}`);
+
+    f.onFrame("MEDIA_BUFFERING_COMPLETED 2034c0b5-923c-4c9d-a575-fb2897880332");
+    await Promise.resolve();
+    expect(marker.read()).toBeUndefined();
+    expect(f.detached).toEqual([]);
+
+    f.onFrame(`MEDIA_BUFFERING_COMPLETED ${marker.id}`);
+    const good = await marker.task;
+    expect(good).toMatchObject({
+      accepted: true,
+      receipt: { sessionId: f.sessionId, connectionId: "conn-playback-1", markerId: marker.id },
+    });
+
+    const replayed = pendingMarker(f, fence, AbortSignal.timeout(1500));
+    f.onFrame(`MEDIA_BUFFERING_COMPLETED ${marker.id}`);
+    await Promise.resolve();
+    expect(replayed.read()).toBeUndefined();
+    f.gateway.flush(f.sessionId);
+    const afterFlush = await replayed.task;
+    expect(afterFlush).toMatchObject({ accepted: false, reason: "pbx_playback_boundary_invalidated" });
+  });
+
+  it("rejects a stale fence from before a flush, and rejects a fence from a different leg's connection", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.flush(f.sessionId);
+    const stale = await f.gateway
+      .awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500))
+      .then(() => "unexpected receipt", (error: Error) => error.message);
+    expect(stale).toMatch(/pbx_playback_fence_stale/);
+
+    const other = await fixture();
+    const wrongLeg = await other.gateway
+      .awaitPlaybackBoundary(
+        other.sessionId,
+        { connectionId: "different-connection", generation: 0 },
+        AbortSignal.timeout(1500),
+      )
+      .then(() => "unexpected receipt", (error: Error) => error.message);
+    expect(wrongLeg).toMatch(/pbx_playback_fence_stale/);
+  });
+
+  it("rejects the pending boundary immediately when its own abort signal fires", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    const controller = new AbortController();
+    const waiting = pendingMarker(f, fence, controller.signal);
+    controller.abort();
+    const afterAbort = await waiting.task;
+    expect(afterAbort).toMatchObject({ accepted: false, reason: "pbx_playback_boundary_aborted" });
+  });
+
+  it("invalidates the fence once queued audio is actually dropped under sustained MEDIA_XOFF backpressure, before any marker is ever sent", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    let discardedFrames = 0;
+    f.onFrame("MEDIA_XOFF");
+    for (let i = 0; i < 201; i += 1) {
+      expect(
+        f.gateway.sendAudio(f.sessionId, Uint8Array.of(1), undefined, () => {
+          discardedFrames += 1;
+        }),
+      ).toBe("queued");
+    }
+    expect(discardedFrames).toBe(1);
+    const rejected = await f.gateway
+      .awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500))
+      .then(() => "unexpected receipt", (error: Error) => error.message);
+    expect(rejected).toMatch(/pbx_playback_fence_stale/);
+    expect(f.outgoing).toEqual([]);
+  });
+
+  it("rejects the pending boundary once the transport itself detaches", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    const waiting = pendingMarker(f, fence, AbortSignal.timeout(1500));
+    f.socket.close(1000, "fixture-disconnected");
+    const afterDetach = await waiting.task;
+    expect(afterDetach).toMatchObject({
+      accepted: false,
+      reason: "pbx_playback_boundary_invalidated",
+    });
+    // The low-level transport's own close() was invoked with whatever
+    // reason this fixture passed -- the real `handleTransportDetach`
+    // reason string ("socket_closed") is internal to `ExternalMediaSocket`
+    // and surfaces via the gateway's own `media.closed` event instead.
+    expect(f.detached).toEqual(["fixture-disconnected"]);
   });
 });

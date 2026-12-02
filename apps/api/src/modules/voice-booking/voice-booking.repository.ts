@@ -948,6 +948,13 @@ export class VoiceBookingRepository {
           )
         )
           throw new Error("voice_recording_work_payload_conflict");
+        const checkpointRefs = history
+          .filter((prior) => prior.kind === "checkpoint")
+          .filter((prior) => isDeepStrictEqual(prior.scope, event.scope))
+          .map((prior) => prior.payload);
+        if (!isDeepStrictEqual(event.payload.checkpointRefs, checkpointRefs)) {
+          throw new Error("voice_recording_closure_checkpoint_index_changed");
+        }
       }
       const inserted = await tx.query<{ payload: unknown }>(
         `INSERT INTO voice.recording_continuation_event
