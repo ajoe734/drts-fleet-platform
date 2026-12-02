@@ -1844,6 +1844,181 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
+  describe("captureActiveRecordingCheckpoint: provider sample/UTC timebase, never a worker-clock guess", () => {
+    function makeDurationFetch(
+      sessionId: string,
+      durations: Record<"in" | "out", number>,
+      requests: string[],
+    ) {
+      return async (input: string | URL) => {
+        const path = new URL(input.toString()).pathname;
+        requests.push(path);
+        const [, kind, name] = /\/recordings\/(live|stored)\/([^/]+)/.exec(path)!;
+        const direction: "in" | "out" = name!.startsWith("rec-in-") ? "in" : "out";
+        if (kind === "live") {
+          return Response.json({
+            name, format: "wav", state: "recording",
+            target_uri: `channel:snoop-${direction}-${sessionId}`,
+            duration: durations[direction],
+          });
+        }
+        const audio = recordingWav(durations[direction] * 1_000);
+        // Asterisk leaves both RIFF sizes zero on a still-open (actively
+        // recording) spool file -- only a closed/finalized stored file has
+        // real sizes (see `getAsteriskWavPcm`'s own doc).
+        audio.writeUInt32LE(0, 4);
+        audio.writeUInt32LE(0, 40);
+        audio.fill(direction === "in" ? 7 : 9, 44);
+        return new Response(audio);
+      };
+    }
+
+    function makeActiveCaptureAri(fetchImpl: ReturnType<typeof makeDurationFetch>) {
+      const http = new AriHttpClient({
+        baseUrl: "https://fixture-ari.invalid",
+        ariUsername: "fixture",
+        ariPassword: "fixture",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      });
+      class AriWithActiveSpool extends DirectionalRecordingAriClient {
+        readActiveRecordingPcm = http.readActiveRecordingPcm.bind(http);
+        getLiveRecordingDurationMs = http.getLiveRecordingDurationMs.bind(http);
+      }
+      return new AriWithActiveSpool();
+    }
+
+    it.each([
+      ["equal durations", { in: 3, out: 3 }, 3_000],
+      ["shorter outbound wins and trims inbound", { in: 4, out: 3 }, 3_000],
+      ["shorter inbound wins and trims outbound", { in: 3, out: 4 }, 3_000],
+    ] as const)(
+      "calibrates both directions from their own provider-reported duration, never a shared pre-arm timestamp (%s)",
+      async (_label, durations, expectedMs) => {
+        const channelId = "chan-dir-checkpoint";
+        const sessionId = `session-${channelId}`;
+        const legId = `fixture-leg-${channelId}`;
+        const requests: string[] = [];
+        const ari = makeActiveCaptureAri(makeDurationFetch(sessionId, durations, requests));
+        const gateway = makeGateway(ari);
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          await attachCallMedia(ari, gateway, channelId, sessionId);
+          await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
+          vi.setSystemTime(new Date("2026-01-01T00:00:10.000Z"));
+          const snapshot = await gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, legId, AbortSignal.timeout(1_000),
+          );
+          expect(snapshot.startMs).toBe(0);
+          expect(snapshot.endMs).toBe(expectedMs);
+          expect(snapshot.utcEnd).toBe("2026-01-01T00:00:10.000Z");
+          expect(snapshot.utcStart).toBe(
+            new Date(Date.parse(snapshot.utcEnd) - expectedMs).toISOString(),
+          );
+          expect(snapshot.inbound).toEqual(new Uint8Array(expectedMs * 16).fill(7));
+          expect(snapshot.outbound).toEqual(new Uint8Array(expectedMs * 16).fill(9));
+        } finally {
+          gateway.stop();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("rejects the capture outright when the two directions' own reported durations disagree beyond the skew tolerance, instead of silently trimming unproven continuity", async () => {
+      const channelId = "chan-dir-checkpoint-skew";
+      const sessionId = `session-${channelId}`;
+      const legId = `fixture-leg-${channelId}`;
+      const requests: string[] = [];
+      const ari = makeActiveCaptureAri(
+        makeDurationFetch(sessionId, { in: 3, out: 10 }, requests),
+      );
+      const gateway = makeGateway(ari);
+      try {
+        await attachCallMedia(ari, gateway, channelId, sessionId);
+        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
+        await expect(
+          gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, legId, AbortSignal.timeout(1_000),
+          ),
+        ).rejects.toThrow("pbx_recording_continuity_unproven");
+        expect(requests.some((path) => path.includes("/stored/"))).toBe(false);
+      } finally {
+        gateway.stop();
+      }
+    });
+
+    it("fails closed before either directional recording has been armed, for the wrong carrier leg, and once the call has ended", async () => {
+      const channelId = "chan-dir-checkpoint-unavailable";
+      const sessionId = `session-${channelId}`;
+      const legId = `fixture-leg-${channelId}`;
+      const requests: string[] = [];
+      const ari = makeActiveCaptureAri(
+        makeDurationFetch(sessionId, { in: 2, out: 2 }, requests),
+      );
+      const gateway = makeGateway(ari);
+      try {
+        await attachCallMedia(ari, gateway, channelId, sessionId);
+        await expect(
+          gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, legId, AbortSignal.timeout(1_000),
+          ),
+        ).rejects.toThrow("pbx_live_recording_unavailable");
+
+        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
+        await vi.waitFor(() => {
+          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
+        });
+        await expect(
+          gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, "other-leg", AbortSignal.timeout(1_000),
+          ),
+        ).rejects.toThrow("pbx_live_recording_unavailable");
+        expect(requests).toEqual([]);
+
+        await gateway.controller.handleEvent({
+          type: "StasisEnd",
+          application: "drts-voice",
+          channel: { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` },
+        });
+        // Once the call is fully torn down there is no longer a tracked
+        // call at all -- the same "unavailable" (not "ended") outcome the
+        // existing `readActiveRecordingPcm` fixture above already asserts
+        // for this exact post-StasisEnd state.
+        await expect(
+          gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, legId, AbortSignal.timeout(1_000),
+          ),
+        ).rejects.toThrow("pbx_live_recording_unavailable");
+      } finally {
+        gateway.stop();
+      }
+    });
+
+    it("fails closed when the configured AriClient does not implement getLiveRecordingDurationMs", async () => {
+      const channelId = "chan-dir-checkpoint-no-duration";
+      const sessionId = `session-${channelId}`;
+      const legId = `fixture-leg-${channelId}`;
+      class AriWithoutDuration extends DirectionalRecordingAriClient {
+        readActiveRecordingPcm = async () => new Uint8Array();
+      }
+      const ari = new AriWithoutDuration();
+      const gateway = makeGateway(ari);
+      try {
+        await attachCallMedia(ari, gateway, channelId, sessionId);
+        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
+        await vi.waitFor(() => {
+          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
+        });
+        await expect(
+          gateway.controller.captureActiveRecordingCheckpoint(
+            sessionId, legId, AbortSignal.timeout(1_000),
+          ),
+        ).rejects.toThrow("pbx_live_recording_unavailable");
+      } finally {
+        gateway.stop();
+      }
+    });
+  });
+
   it.each(["matching", "rewritten-prefix", "different-origin"] as const)(
     "keeps the pre-booking segment generations through a genuine hangup (%s)",
     async (mode) => {

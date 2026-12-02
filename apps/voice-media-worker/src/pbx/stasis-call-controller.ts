@@ -163,6 +163,16 @@ interface PendingRecordingEnd {
 const RECORDING_END_GRACE_MS = 30_000;
 const RECORDING_DRAIN_MS = 60_000;
 const MAX_PENDING_RECORDING_ENDS = 1_024;
+/** UV-REC-002 `1730-rec-002-provider-timebase-and-booking-source-audit.
+ * json`: the two directional taps are armed by sequential ARI HTTP round
+ * trips (tens of ms apart in practice), so their own provider-reported
+ * durations should track within a small margin of each other at any later
+ * instant they are both queried. A gap wider than this is never trimmed
+ * away as if it were ordinary jitter -- it means at least one tap's own
+ * elapsed-duration report cannot be trusted to share this call's real
+ * timeline, and `captureActiveRecordingCheckpoint` rejects outright rather
+ * than mint a checkpoint over unproven continuity. */
+const MAX_RECORDING_SKEW_MS = 5_000;
 const ARI_TIME =
   /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
 
@@ -839,6 +849,95 @@ export class StasisCallController extends EventEmitter {
     signal.throwIfAborted();
     if (!current()) throw new Error("pbx_live_recording_ended");
     return { inbound, outbound };
+  }
+
+  /**
+   * UV-REC-002: a paired, two-direction active-capture read whose shared
+   * timebase is calibrated entirely from the provider's own reported facts
+   * -- each tap's own ARI `GET /recordings/live` `duration` (whole seconds
+   * of audio Asterisk confirms is already durably written to that tap's
+   * own spool file right now) -- never a worker-clock guess of when either
+   * tap's first sample actually landed, and never either tap's own
+   * `RecordingStarted` acknowledgement either: that event only proves
+   * Asterisk accepted the `record` request, not when its first audio
+   * sample was actually captured (`1730-rec-002-provider-timebase-and-
+   * booking-source-audit.json`'s own researched finding: this worker
+   * previously assigned both directional taps the SAME worker timestamp
+   * taken before either was even armed, which measures neither tap's own
+   * true sample-zero time, and ignores that they are armed by two
+   * sequential ARI round trips, not simultaneously).
+   *
+   * Both directions must share exactly one timeline origin here --
+   * `assertBidirectionalCoverage`'s own "Discontinuous UTC mapping" check
+   * requires it -- so this reads up to the SHORTER of the two taps' own
+   * reported durations and trims the longer one down to match, exactly
+   * like `maybeMintClosure`'s own final-closure math
+   * (`../recording/pbx-recording-source.ts`). A gap between the two
+   * reported durations wider than `MAX_RECORDING_SKEW_MS` is never
+   * absorbed into that trim: it means continuity across the two taps
+   * cannot be proven, and this call rejects rather than mint a checkpoint
+   * over it. `utcEnd` is simply this method's own observation time --
+   * legitimately a local clock reading of "now", unlike the rejected
+   * practice above of using a local clock reading to retroactively stand
+   * in for an unobserved moment in the past -- and `utcStart` is derived
+   * from it using only the provider-reported common duration.
+   */
+  async captureActiveRecordingCheckpoint(
+    sessionId: string,
+    carrierLegId: string,
+    signal: AbortSignal,
+  ): Promise<{
+    startMs: number;
+    endMs: number;
+    utcStart: string;
+    utcEnd: string;
+    inbound: Uint8Array;
+    outbound: Uint8Array;
+  }> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const input = call?.directionalRecording?.in;
+    const output = call?.directionalRecording?.out;
+    if (
+      !call || !call.recordingAttachment || call.carrierLegId !== carrierLegId ||
+      !input || !output || !this.ariClient.readActiveRecordingPcm ||
+      !this.ariClient.getLiveRecordingDurationMs
+    ) throw new Error("pbx_live_recording_unavailable");
+    const current = () =>
+      this.calls.get(call.channelId) === call &&
+      this.recordingNameToCall.get(input.name)?.snoopChannelId === input.snoopChannelId &&
+      this.recordingNameToCall.get(output.name)?.snoopChannelId === output.snoopChannelId;
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+
+    const [inboundDurationMs, outboundDurationMs] = await Promise.all([
+      this.ariClient.getLiveRecordingDurationMs(input.name, input.snoopChannelId, signal),
+      this.ariClient.getLiveRecordingDurationMs(output.name, output.snoopChannelId, signal),
+    ]);
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+    if (
+      inboundDurationMs <= 0 || outboundDurationMs <= 0 ||
+      Math.abs(inboundDurationMs - outboundDurationMs) > MAX_RECORDING_SKEW_MS
+    ) throw new Error("pbx_recording_continuity_unproven");
+
+    const commonDurationMs = Math.min(inboundDurationMs, outboundDurationMs);
+    const sampleCount = commonDurationMs / 1_000 * ASTERISK_WAV_SAMPLE_RATE;
+    const [inbound, outbound] = await Promise.all([
+      this.ariClient.readActiveRecordingPcm(input.name, input.snoopChannelId, sampleCount, signal),
+      this.ariClient.readActiveRecordingPcm(output.name, output.snoopChannelId, sampleCount, signal),
+    ]);
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+    const utcEnd = new Date();
+    return {
+      startMs: 0,
+      endMs: commonDurationMs,
+      utcStart: new Date(utcEnd.getTime() - commonDurationMs).toISOString(),
+      utcEnd: utcEnd.toISOString(),
+      inbound,
+      outbound,
+    };
   }
 
   /** UV-REC-002: arms the two ARI-authenticated directional recording taps

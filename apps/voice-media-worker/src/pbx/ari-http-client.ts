@@ -212,6 +212,49 @@ export class AriHttpClient implements AriClient {
     );
   }
 
+  /** `GET /recordings/live/{name}` verified against the exact snoop channel
+   * this controller armed -- a recording `name` alone is not evidence of
+   * which channel actually produced it (see `AriLiveRecording`'s own doc). */
+  private async verifyLiveRecording(
+    name: string,
+    snoopChannelId: string,
+    signal: AbortSignal,
+  ): Promise<AriLiveRecording> {
+    const recording = (await this.call(
+      "GET", `/recordings/live/${encodeURIComponent(name)}`, undefined, signal,
+    )) as AriLiveRecording | undefined;
+    if (
+      recording?.name !== name || recording.format !== "wav" ||
+      recording.state !== "recording" || recording.target_uri !== `channel:${snoopChannelId}`
+    ) throw new AriHttpError(409, "Expected directional recording is no longer active");
+    return recording;
+  }
+
+  /** The provider's own whole-second-granular elapsed-recording fact for
+   * this exact directional tap (UV-REC-002: `AriLiveRecording.duration`'s
+   * own doc) -- never a worker-clock guess of when recording began. Always
+   * a true lower bound on samples actually already written: Asterisk only
+   * ever reports a recording's own elapsed duration rounded DOWN to a whole
+   * second, so the stored spool file already holds at least this many whole
+   * seconds of real audio by the time this call returns. */
+  async getLiveRecordingDurationMs(
+    name: string,
+    snoopChannelId: string,
+    callerSignal: AbortSignal,
+  ): Promise<number> {
+    const signal = AbortSignal.any([
+      callerSignal,
+      AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
+    ]);
+    const recording = await this.verifyLiveRecording(name, snoopChannelId, signal);
+    if (
+      typeof recording.duration !== "number" ||
+      !Number.isSafeInteger(recording.duration) ||
+      recording.duration < 0
+    ) throw new AriHttpError(409, "Active recording duration is not yet known");
+    return recording.duration * 1_000;
+  }
+
   async readActiveRecordingPcm(
     name: string,
     snoopChannelId: string,
@@ -229,16 +272,7 @@ export class AriHttpClient implements AriClient {
       callerSignal,
       AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
     ]);
-    const verifyLiveRecording = async () => {
-      const recording = (await this.call(
-        "GET", `/recordings/live/${recordingPath}`, undefined, signal,
-      )) as AriLiveRecording | undefined;
-      if (
-        recording?.name !== name || recording.format !== "wav" ||
-        recording.state !== "recording" || recording.target_uri !== `channel:${snoopChannelId}`
-      ) throw new AriHttpError(409, "Expected directional recording is no longer active");
-    };
-    await verifyLiveRecording();
+    await this.verifyLiveRecording(name, snoopChannelId, signal);
 
     // Asterisk's stored-file route reads the spool file even while it is
     // being written when recording caching is off. Read only the prefix
@@ -269,7 +303,7 @@ export class AriHttpClient implements AriClient {
     }
     const pcm = getAsteriskWavPcm(prefix, "open");
     if (!pcm) throw new AriHttpError(409, "Active recording does not contain an open PCM WAV");
-    await verifyLiveRecording();
+    await this.verifyLiveRecording(name, snoopChannelId, signal);
     return pcm;
   }
 
