@@ -16,6 +16,7 @@ import {
   StasisCallController,
   type PbxAdmissionPort,
   type PbxRecordingAttacher,
+  type PbxRecordingNoticeTime,
 } from "./stasis-call-controller";
 import type { AriClient } from "./ari-client";
 
@@ -281,6 +282,35 @@ export class PbxGateway extends EventEmitter {
     signal: AbortSignal,
   ): Promise<PbxPlaybackBoundary> {
     return this.getPlaybackSocket(sessionId).awaitPlaybackBoundary(fence, signal);
+  }
+
+  async activateAuthorizedRecording(sessionId: string, token: string): Promise<void> {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (!connectionId || !socket) return;
+    await this.controller.activateAuthorizedRecording(sessionId, token, () =>
+      this.sessionToConnection.get(sessionId) === connectionId &&
+      this.mediaSockets.get(connectionId) === socket,
+    );
+  }
+
+  /** Correlates an intact PBX playback tail with a timestamp from this same
+   * call's ARI clock before a disclosure can be persisted for DTMF consent. */
+  async awaitRecordingNoticeBoundary(
+    sessionId: string,
+    carrierLegId: string,
+    fence: PbxPlaybackFence,
+    signal: AbortSignal,
+  ): Promise<PbxPlaybackBoundary & PbxRecordingNoticeTime> {
+    const socket = this.getPlaybackSocket(sessionId);
+    const playback = await socket.awaitPlaybackBoundary(fence, signal);
+    const observation = await this.controller.observeRecordingNoticeTime(
+      sessionId, carrierLegId, signal,
+    );
+    if (this.getPlaybackSocket(sessionId) !== socket || !socket.isPlaybackFenceCurrent(fence)) {
+      throw new Error("pbx_notice_clock_playback_stale");
+    }
+    return { ...playback, ...observation };
   }
 
   start(): void {

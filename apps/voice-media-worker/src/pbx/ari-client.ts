@@ -66,6 +66,12 @@ export interface RecordChannelParams {
 export interface AriClient {
   answerChannel(channelId: string): Promise<void>;
   hangupChannel(channelId: string, reason?: string): Promise<void>;
+  setChannelVariable?(
+    channelId: string,
+    variable: string,
+    value: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   createBridge(bridgeId: string): Promise<{ id: string }>;
   addChannelToBridge(bridgeId: string, channelId: string): Promise<void>;
   removeChannelFromBridge(bridgeId: string, channelId: string): Promise<void>;

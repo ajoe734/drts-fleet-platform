@@ -70,9 +70,20 @@ export interface AriChannelHangupRequestEvent {
   timestamp?: string;
 }
 
+export interface AriChannelVarsetEvent {
+  type: "ChannelVarset";
+  application: string;
+  channel: AriChannel;
+  variable: string;
+  value: string;
+  timestamp?: string;
+  asterisk_id?: string;
+}
+
 export interface AriChannelDtmfReceivedEvent {
   type: "ChannelDtmfReceived";
   application: string;
+  asterisk_id?: string;
   channel: AriChannel;
   digit: string;
   duration_ms?: number;
@@ -121,5 +132,6 @@ export type AriEvent =
   | AriStasisEndEvent
   | AriChannelHangupRequestEvent
   | AriChannelDtmfReceivedEvent
+  | AriChannelVarsetEvent
   | AriRecordingFinishedEvent
   | AriRecordingFailedEvent;

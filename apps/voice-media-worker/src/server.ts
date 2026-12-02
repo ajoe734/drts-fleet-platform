@@ -102,7 +102,11 @@ async function main(
   // Opt-in, fail-closed-when-absent (see
   // ./server/voice-api-client-factory.ts) -- `undefined` in every
   // environment this worker runs in today.
-  const voiceApiClient = createVoiceApiClient();
+  const voiceApiClient = createVoiceApiClient(process.env, (sessionId, token) => {
+    void pbxGateway?.activateAuthorizedRecording(sessionId, token).catch(() => {
+      console.warn("[voice-media-worker] Recording authority could not be applied");
+    });
+  });
   // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real consumer
   // `MediaWorkerServer.admitSession`'s `POST /sessions` handler now calls
   // to resolve a `VoiceSessionBinding` for a call-authority-admitted

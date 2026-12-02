@@ -50,14 +50,17 @@ export class AriHttpClient implements AriClient {
     method: string,
     path: string,
     query?: Record<string, string | undefined>,
+    callerSignal?: AbortSignal,
   ): Promise<unknown> {
     const url = new URL(`/ari${path}`, this.config.baseUrl);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, value);
     }
-    const signal = AbortSignal.timeout(
+    const deadline = AbortSignal.timeout(
       this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS,
     );
+    const signal = callerSignal ? AbortSignal.any([deadline, callerSignal]) : deadline;
+    signal.throwIfAborted();
     const fetchImpl = this.config.fetchImpl ?? fetch;
     const response = await fetchImpl(url, {
       method,
@@ -85,6 +88,18 @@ export class AriHttpClient implements AriClient {
     await this.call("DELETE", `/channels/${encodeURIComponent(channelId)}`, {
       reason,
     });
+  }
+
+  async setChannelVariable(
+    channelId: string,
+    variable: string,
+    value: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.call(
+      "POST", `/channels/${encodeURIComponent(channelId)}/variable`,
+      { variable, value }, signal,
+    );
   }
 
   async createBridge(bridgeId: string): Promise<{ id: string }> {

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
@@ -8,6 +8,7 @@ import type {
   AriChannel,
   AriChannelDtmfReceivedEvent,
   AriChannelHangupRequestEvent,
+  AriChannelVarsetEvent,
   AriEvent,
   AriRecordingFailedEvent,
   AriRecordingFinishedEvent,
@@ -55,20 +56,7 @@ export interface PbxCallAdmission {
    * own ARI/bridge lifecycle (unrelated to capability issuance) are not
    * forced to fabricate one. */
   lineCapability?: VoiceCapabilityTokenEnvelope;
-  /** UV-REC-002: whether `VoicePbxAdmissionService.admitCall` resolved this
-   * exact call's published `voice.route_profile.recording_policy` into a
-   * granted recording decision -- the policy's own `enabled` flag,
-   * `consentEvidenceRef`/`disclosureTextVersion` evidence fields, and
-   * `scope.{brandIds,providerAccountIds,lineBindingIds}` all matching this
-   * call's resolved brand/line/provider leg, within its effective window.
-   * `startDirectionalRecording` below only arms ARI recording when this is
-   * exactly `true` -- unconfigured (`{}`), disabled, malformed, cross-scope,
-   * not-yet-effective, or expired policies all leave this `false`/absent,
-   * so the call proceeds normally with zero recording rather than ever
-   * defaulting to "record everything". Optional only so synthetic test
-   * doubles exercising this controller's own ARI/bridge lifecycle
-   * (unrelated to the admission-time recording decision) are not forced to
-   * fabricate one. */
+  /** Whether the published policy permits asking this caller for consent. */
   recordingEligible?: boolean;
 }
 
@@ -84,7 +72,7 @@ export interface PbxAdmissionPort {
 export type ExternalMediaTextFrameResult =
   | { kind: "xoff" }
   | { kind: "xon" }
-  | { kind: "media_start"; sessionId: string }
+  | { kind: "media_start"; sessionId: string; optimalFrameSize: number }
   | { kind: "media_buffering_completed"; sessionId: string; markerId: string }
   | { kind: "rejected"; reason: string };
 
@@ -153,12 +141,28 @@ export interface PbxCarrierDtmfEvent {
   sessionId: string;
   carrierChannelId: string;
   carrierLegId?: string;
+  asteriskId?: string;
   sourceEventId: string;
   digit: string;
   /** The ARI event timestamp is emitted after the tone ends. */
   occurredAt: string;
   durationMs: number;
 }
+
+export interface PbxRecordingNoticeTime {
+  carrierChannelId: string;
+  carrierLegId: string;
+  occurredAt: string;
+  asteriskId?: string;
+}
+
+interface PendingNoticeClock {
+  nonce: string;
+  resolve(time: PbxRecordingNoticeTime): void;
+  reject(error: Error): void;
+}
+
+const RECORDING_NOTICE_CLOCK_VARIABLE = "DRTS_RECORDING_NOTICE_CLOCK";
 
 interface PendingRecordingEnd {
   carrierChannel: CarrierChannelIdentity;
@@ -194,18 +198,16 @@ interface CallState {
   phase: CallPhase;
   sessionId?: string;
   carrierLegId?: string;
-  callAuthorityToken?: string;
   lineCapability?: VoiceCapabilityTokenEnvelope;
-  /** UV-REC-002: the admission-time recording decision, copied verbatim
-   * from `PbxCallAdmission.recordingEligible` the instant admission
-   * resolves -- `startDirectionalRecording` reads this, never the
-   * admission response object itself (which is not retained). */
+  /** Eligibility for disclosure under the pinned route policy. */
   recordingEligible?: boolean;
   bridgeId?: string;
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
   mediaStartConsumed?: boolean;
   recordingAttachment?: PbxRecordingAttachment;
+  recordingActivationPending?: boolean;
+  pendingNoticeClock?: PendingNoticeClock;
   /** ExternalMedia `StasisStart` channel ids that arrived claiming this
    * call's sessionId correlator before `createExternalMediaChannel`'s own
    * response resolved -- parked, unconfirmed, until that response's own
@@ -323,6 +325,9 @@ export class StasisCallController extends EventEmitter {
         return;
       case "ChannelDtmfReceived":
         this.handleDtmf(event);
+        return;
+      case "ChannelVarset":
+        this.handleNoticeClock(event);
         return;
       case "RecordingFinished":
       case "RecordingFailed":
@@ -466,7 +471,6 @@ export class StasisCallController extends EventEmitter {
 
     call.sessionId = admission.sessionId;
     if (admission.carrierLegId) call.carrierLegId = admission.carrierLegId;
-    call.callAuthorityToken = admission.callAuthorityToken;
     if (admission.lineCapability) {
       call.lineCapability = admission.lineCapability;
     }
@@ -764,23 +768,36 @@ export class StasisCallController extends EventEmitter {
       ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
     });
     if (!call.recordingEligible) {
-      // Admission itself never granted a recording decision for this call
-      // (unconfigured/disabled/malformed/cross-scope/expired route-profile
-      // `recording_policy` -- see `PbxCallAdmission.recordingEligible`'s own
-      // doc). The conversation proceeds normally; no snoop/record ARI call
-      // is ever issued, matching this worker's default-deny posture.
       this.emit("call.recording_not_eligible", {
         channelId: inboundChannelId,
         sessionId: call.sessionId,
       });
-      return;
     }
-    // UV-REC-002: fire-and-forget -- directional recording is independent
-    // of the live conversation bridge above (`../recording/sealed-recorder.ts`'s
-    // own doc: "A recording fork is independent of the bidirectional
-    // conversation stream"). Its own errors are reported via
-    // `call.recording_setup_failed`, never thrown into this caller.
-    void this.startDirectionalRecording(call);
+  }
+
+  /** Redeem authority issued after this caller's recorded consent. */
+  async activateAuthorizedRecording(
+    sessionId: string,
+    token: string,
+    isMediaCurrent: () => boolean,
+  ): Promise<void> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const carrierLegId = call?.carrierLegId;
+    if (
+      !call || !carrierLegId || call.phase !== "media_attached" ||
+      !call.recordingEligible || !call.mediaStartConsumed ||
+      call.recordingActivationPending || call.recordingAttachment ||
+      !token || !isMediaCurrent()
+    ) return;
+
+    const isCurrent = () => this.calls.get(call.channelId) === call && isMediaCurrent();
+    call.recordingActivationPending = true;
+    try {
+      await this.startDirectionalRecording(call, sessionId, carrierLegId, token, isCurrent);
+    } finally {
+      delete call.recordingActivationPending;
+    }
   }
 
   /** UV-REC-002: arms the two ARI-authenticated directional recording taps
@@ -796,18 +813,21 @@ export class StasisCallController extends EventEmitter {
    * methods (the same fail-closed-unless-configured posture every other
    * optional provider seam in this worker already uses) -- the live
    * conversation never depends on this succeeding. */
-  private async startDirectionalRecording(call: CallState): Promise<void> {
-    if (!this.ariClient.createSnoopChannel || !this.ariClient.recordChannel) {
-      return;
-    }
-    const { sessionId, carrierLegId, callAuthorityToken } = call;
+  private async startDirectionalRecording(
+    call: CallState,
+    sessionId: string,
+    carrierLegId: string,
+    token: string,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     const attachRecording = this.options.attachRecording;
-    if (!sessionId || !carrierLegId || !callAuthorityToken || !attachRecording) return;
+    if (
+      !this.ariClient.createSnoopChannel || !this.ariClient.recordChannel || !attachRecording
+    ) return;
 
-    const isCurrent = () => this.calls.get(call.channelId) === call;
     let attachment: PbxRecordingAttachment | undefined;
     try {
-      attachment = await attachRecording(sessionId, carrierLegId, callAuthorityToken, isCurrent);
+      attachment = await attachRecording(sessionId, carrierLegId, token, isCurrent);
     } catch {
       this.emit("call.recording_setup_failed", {
         channelId: call.channelId,
@@ -825,7 +845,7 @@ export class StasisCallController extends EventEmitter {
     const startedAt = new Date().toISOString();
     call.directionalRecording = { startedAt };
     for (const direction of ["in", "out"] as const) {
-      if (this.calls.get(call.channelId) !== call) return;
+      if (!isCurrent()) return;
       const snoopId = `snoop-${direction}-${sessionId}`;
       const recordingName = `rec-${direction}-${sessionId}`;
       try {
@@ -835,7 +855,7 @@ export class StasisCallController extends EventEmitter {
           spy: direction,
           snoopId,
         });
-        if (this.calls.get(call.channelId) !== call) {
+        if (!isCurrent()) {
           await this.safeHangup(snoopChannel.id);
           continue;
         }
@@ -866,7 +886,7 @@ export class StasisCallController extends EventEmitter {
         if (owner.pendingTerminal) {
           void this.handleRecordingTerminal(owner.pendingTerminal);
         }
-        if (this.calls.get(call.channelId) !== call) {
+        if (!isCurrent()) {
           await this.safeStopRecording(recordingName);
           await this.safeHangup(snoopChannel.id);
           continue;
@@ -1059,6 +1079,67 @@ export class StasisCallController extends EventEmitter {
     return true;
   }
 
+  /** Creates a PBX-clock observation after the media transport's marker.
+   * DTMF is also timestamped by ARI, so no worker clock comparison is needed. */
+  async observeRecordingNoticeTime(
+    sessionId: string,
+    carrierLegId: string,
+    signal: AbortSignal,
+  ): Promise<PbxRecordingNoticeTime> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call || call.phase !== "media_attached" ||
+      call.carrierLegId !== carrierLegId || call.pendingNoticeClock ||
+      !this.ariClient.setChannelVariable
+    ) throw new Error("pbx_notice_clock_unavailable");
+    signal.throwIfAborted();
+    const nonce = randomUUID();
+    const timestamp = new Promise<PbxRecordingNoticeTime>((resolve, reject) => {
+      call.pendingNoticeClock = { nonce, resolve, reject };
+    });
+    const abort = () => call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_aborted"));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const [observation] = await Promise.all([
+        timestamp,
+        Promise.resolve().then(() => this.ariClient.setChannelVariable!(
+          call.channelId, RECORDING_NOTICE_CLOCK_VARIABLE, nonce, signal,
+        )),
+      ]);
+      signal.throwIfAborted();
+      if (this.calls.get(call.channelId) !== call || call.phase !== "media_attached") {
+        throw new Error("pbx_notice_clock_stale");
+      }
+      return observation;
+    } finally {
+      delete call.pendingNoticeClock;
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  private handleNoticeClock(event: AriChannelVarsetEvent): void {
+    const call = this.calls.get(event.channel.id);
+    if (
+      !call || call.phase !== "media_attached" || !call.carrierLegId ||
+      !call.pendingNoticeClock || event.value !== call.pendingNoticeClock.nonce ||
+      event.variable !== RECORDING_NOTICE_CLOCK_VARIABLE ||
+      event.application !== this.options.stasisAppName ||
+      !isSameCarrierChannel(call.carrierChannel, event.channel)
+    ) return;
+    const eventTime = parseAriTime(event.timestamp);
+    const channelTime = parseAriTime(call.carrierChannel.creationtime);
+    if (!Number.isFinite(eventTime) || !Number.isFinite(channelTime) || eventTime < channelTime) {
+      return;
+    }
+    call.pendingNoticeClock.resolve({
+      carrierChannelId: call.channelId,
+      carrierLegId: call.carrierLegId,
+      occurredAt: new Date(eventTime).toISOString(),
+      ...(typeof event.asterisk_id === "string" && event.asterisk_id ? { asteriskId: event.asterisk_id } : {}),
+    });
+  }
+
   private handleDtmf(event: AriChannelDtmfReceivedEvent): void {
     const call = this.calls.get(event.channel.id);
     if (!call || !call.sessionId) {
@@ -1097,6 +1178,7 @@ export class StasisCallController extends EventEmitter {
       sessionId: call.sessionId,
       carrierChannelId: call.channelId,
       ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
+      ...(typeof event.asterisk_id === "string" && event.asterisk_id ? { asteriskId: event.asterisk_id } : {}),
       sourceEventId: `asterisk-dtmf:${fingerprint}`,
       occurredAt,
       durationMs,
@@ -1117,6 +1199,7 @@ export class StasisCallController extends EventEmitter {
   private async teardownCall(call: CallState): Promise<void> {
     if (this.calls.get(call.channelId) !== call) return;
     this.calls.delete(call.channelId);
+    call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_call_ended"));
     const recordingAttachment = call.recordingAttachment;
     if (recordingAttachment) {
       // Keep the subscription through the carrier-end grace period and
@@ -1302,6 +1385,10 @@ export class StasisCallController extends EventEmitter {
       ptimeMs: parsed.ptimeMs,
       optimalFrameSize: parsed.optimalFrameSize,
     });
-    return { kind: "media_start", sessionId: call.sessionId };
+    return {
+      kind: "media_start",
+      sessionId: call.sessionId,
+      optimalFrameSize: parsed.optimalFrameSize,
+    };
   }
 }

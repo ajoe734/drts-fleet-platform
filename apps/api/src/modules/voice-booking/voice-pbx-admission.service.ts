@@ -141,6 +141,8 @@ interface PbxConsentGrantRow {
   recording_policy: VoiceRecordingEligibilityPolicy;
   notice: Record<string, unknown>;
   consent: Record<string, unknown>;
+  notice_at: Date | string;
+  consent_at: Date | string;
 }
 
 export interface VoicePbxCallAuthorityTokenClaims {
@@ -1448,7 +1450,8 @@ export class VoicePbxAdmissionService {
         `
           SELECT s.call_id, scope.brand_id, s.provider_account_id, s.line_binding_id,
                  leg.leg_id, profile.recording_policy, notice.payload AS notice,
-                 consent.payload AS consent
+                 consent.payload AS consent, notice.occurred_at AS notice_at,
+                 consent.occurred_at AS consent_at
           FROM voice.session AS s
           JOIN voice.resource_scope AS scope ON scope.scope_id = s.resource_scope_id
           JOIN voice.line_binding AS line ON line.line_binding_id = s.line_binding_id
@@ -1501,7 +1504,14 @@ export class VoicePbxAdmissionService {
       ).eligible) return undefined;
 
       const { notice, consent } = row;
+      const noticeAt = new Date(row.notice_at).getTime();
+      const consentAt = new Date(row.consent_at).getTime();
+      const durationMs = consent.durationMs;
       if (
+        !Number.isFinite(noticeAt) || !Number.isFinite(consentAt) ||
+        typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) ||
+        durationMs < 1 || consentAt - durationMs <= noticeAt ||
+        notice.asteriskId !== consent.asteriskId ||
         notice.outcome !== "completed" ||
         notice.completionSource !== "provider_playback" ||
         !isNonEmptyString(notice.playbackMarkerId) ||

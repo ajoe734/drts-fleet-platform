@@ -61,6 +61,7 @@ export class VoiceApiError extends Error {
 export interface VoiceApiClientConfig {
   baseUrl: string;
   fetchImpl?: typeof fetch;
+  onPbxRecordingAuthority?: (sessionId: string, token: string) => void;
 }
 
 export interface IssueCapabilityCommand {
@@ -603,7 +604,7 @@ export class VoiceApiClient {
     > & { sourceEventId: string },
     signal?: AbortSignal,
   ): Promise<RecordControlEventResult & { recordingAuthorityToken?: string }> {
-    return this.requestWithWorkloadIdentity<RecordControlEventResult & { recordingAuthorityToken?: string }>(
+    const result = await this.requestWithWorkloadIdentity<RecordControlEventResult & { recordingAuthorityToken?: string }>(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-recording-events`,
       command,
@@ -611,6 +612,19 @@ export class VoiceApiClient {
       undefined,
       capabilityToken,
     );
+    if (
+      command.eventType === "recording_consent_received" &&
+      result?.gap === false &&
+      result.session?.voiceSessionId === sessionId &&
+      Number.isSafeInteger(result.appliedThroughSequence) &&
+      result.appliedThroughSequence >= command.sequence &&
+      typeof result.recordingAuthorityToken === "string" &&
+      result.recordingAuthorityToken.length > 0 &&
+      !signal?.aborted
+    ) {
+      this.config.onPbxRecordingAuthority?.(sessionId, result.recordingAuthorityToken);
+    }
+    return result;
   }
 
   /** AUDIT-VOICE-APPLICATION-WIRING-20261003 R4: persists this turn's

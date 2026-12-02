@@ -256,7 +256,11 @@ const DEFAULT_ROUTE_PROFILE_VERSION = 1;
  * starting a PBX, API, or DB process.
  */
 function createFakeVoiceDb() {
-  const routeProfiles = new Map<string, { profileId: string; version: number }>();
+  const routeProfiles = new Map<string, {
+    profileId: string;
+    version: number;
+    recordingPolicy?: unknown;
+  }>();
   routeProfiles.set(
     `${DEFAULT_ROUTE_PROFILE_ID}:${DEFAULT_ROUTE_PROFILE_VERSION}`,
     { profileId: DEFAULT_ROUTE_PROFILE_ID, version: DEFAULT_ROUTE_PROFILE_VERSION },
@@ -273,6 +277,18 @@ function createFakeVoiceDb() {
 
   const query = async (sql: string, values: unknown[] = []) => {
     const text = sql.replace(/\s+/g, " ").trim();
+
+    if (text.startsWith("SELECT profile.recording_policy")) {
+      const [sessionId] = values;
+      const session = [...sessions.values()].find((row) => row.voice_session_id === sessionId);
+      const row = session && routeProfiles.get(
+        `${session.route_profile_id}:${session.route_profile_version}`,
+      );
+      return {
+        rows: row ? [{ recording_policy: row.recordingPolicy }] : [],
+        rowCount: row ? 1 : 0,
+      };
+    }
 
     if (text.startsWith("SELECT") && text.includes("FROM voice.route_profile")) {
       const [profileId, version] = values as [string, number];
@@ -870,6 +886,47 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
 
     expect(db.routeProfiles.size).toBe(0);
     expect(db.sessions.size).toBe(0);
+  });
+
+  it("keeps the original profile's policy on replay and gives neither policy a recording grant", async () => {
+    const db = createFakeVoiceDb();
+    const nextProfileId = "00000000-0000-4000-8000-000000000002";
+    db.routeProfiles.set(`${nextProfileId}:${DEFAULT_ROUTE_PROFILE_VERSION}`, {
+      profileId: nextProfileId,
+      version: DEFAULT_ROUTE_PROFILE_VERSION,
+      recordingPolicy: {
+        enabled: true,
+        consentEvidenceRef: "fixture-policy-approval",
+        disclosureTextVersion: "fixture-v1",
+        scope: {
+          brandIds: ["brand-1"],
+          providerAccountIds: ["carrier-trunk"],
+          lineBindingIds: ["lb-1"],
+        },
+        effectiveFrom: "2020-01-01T00:00:00.000Z",
+        expiresAt: null,
+      },
+    });
+    const repository = fakeRepository({ bindings: [LINE_BINDING], resourceScope: RESOURCE_SCOPE, db });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+    const identity = systemIdentity("ari-controller-1");
+    const call = { providerAccountId: "carrier-trunk", dnis: "0288001000", providerCallId: "chan-pinned" };
+    const previous = await service.admitCall(identity, call);
+    vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", nextProfileId);
+    try {
+      const replayed = await service.admitCall(identity, call);
+      const next = await service.admitCall(identity, { ...call, providerCallId: "chan-new-profile" });
+      expect(replayed).toMatchObject({ sessionId: previous.sessionId, recordingEligible: false });
+      expect(next.recordingEligible).toBe(true);
+      expect(service.verifyCallAuthorityToken(replayed.callAuthorityToken, "admit").scope).toBeUndefined();
+      expect(service.verifyCallAuthorityToken(next.callAuthorityToken, "admit").scope).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("recovers an older ledger row (admitted, no session link yet) by reusing its ALREADY-EXISTING voice.session row's own call_id/route profile/lease exactly as they are -- never derives or links a second CRM call to the same session (Codex review 778541e446c8, finding 1)", async () => {
@@ -2191,7 +2248,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
           ptimeMs: 20,
         }),
       );
-      expect(result).toEqual({ kind: "media_start", sessionId: "session-1" });
+      expect(result).toEqual({
+        kind: "media_start",
+        sessionId: "session-1",
+        optimalFrameSize: 160,
+      });
     });
 
     it("rejects a replayed MEDIA_START on the same connection", async () => {
@@ -2456,7 +2517,8 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
 
     sockets[0]!.fire("message", {
       data: JSON.stringify({
-        type: "ChannelVarset",
+        type: "ChannelStateChange",
+        application: config.appName,
         channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
       }),
     });

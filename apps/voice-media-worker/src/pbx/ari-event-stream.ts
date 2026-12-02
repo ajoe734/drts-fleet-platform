@@ -15,6 +15,7 @@ const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "StasisEnd",
   "ChannelHangupRequest",
   "ChannelDtmfReceived",
+  "ChannelVarset",
   "RecordingFinished",
   "RecordingFailed",
 ]);

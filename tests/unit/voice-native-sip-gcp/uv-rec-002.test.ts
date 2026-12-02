@@ -15,7 +15,11 @@ import {
   StasisCallController,
   type PbxAdmissionPort,
   type PbxCallAdmission,
+  type PbxRecordingAttacher,
 } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import { PbxCallAuthorityVerifier } from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { attachAuthorizedPbxRecording } from "../../../apps/voice-media-worker/src/server/pbx-recording-attachment";
+import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
 import { GcsObjectStoreClient } from "../../../apps/voice-media-worker/src/recording/gcs-object-store-client";
 import { ObjectStoreRecorderObjectStore } from "../../../apps/voice-media-worker/src/recording/object-store-recorder";
@@ -1409,12 +1413,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     return wav;
   }
 
-  /** Drives a fresh call all the way through admission, bridge-create, and
-   * ExternalMedia pairing/attach -- the one extra real ARI event (the
-   * ExternalMedia leg's own `StasisStart`) the "PBX lifecycle signals"
-   * suite above deliberately never reaches, since `media_attached` (and
-   * therefore `startDirectionalRecording`) only fires from it. */
-  async function admitAndAttach(
+  async function attachCallMedia(
     ari: DirectionalRecordingAriClient,
     gateway: PbxGateway,
     channelId: string,
@@ -1432,13 +1431,30 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       args: [sessionId],
       channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
     });
+    expect(gateway.controller.handleExternalMediaTextFrame(
+      "conn-dir-1",
+      "MEDIA_START connection_id:conn-dir-1 channel:WebSocket/conn-dir-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+    )).toMatchObject({ kind: "media_start", sessionId });
+  }
+
+  async function admitAndAttach(
+    ari: DirectionalRecordingAriClient,
+    gateway: PbxGateway,
+    channelId: string,
+    sessionId: string,
+  ) {
+    await attachCallMedia(ari, gateway, channelId, sessionId);
+    await gateway.activateAuthorizedRecording(sessionId, `grant-${sessionId}`);
     await vi.waitFor(() => {
       expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
       expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
     });
   }
 
-  function makeGateway(ari: DirectionalRecordingAriClient) {
+  function makeGateway(
+    ari: DirectionalRecordingAriClient,
+    attachRecording: PbxRecordingAttacher = async () => ({ close() {} }),
+  ) {
     const admissionPort: PbxAdmissionPort = {
       admitCall: async ({ providerCallId }) => ({
         sessionId: `session-${providerCallId}`,
@@ -1465,7 +1481,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       admissionPort,
       noopSocketFactory,
       noopSocketFactory,
-      async () => ({ close() {} }),
+      attachRecording,
     );
   }
 
@@ -1949,9 +1965,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     handle.close();
   });
 
-  it("never arms directional recording when admission did not grant a recording-eligible decision, and reports call.recording_not_eligible instead", async () => {
+  it.each([false, true])("continues the call without taps for policy eligibility %s and no recording grant", async (recordingEligible) => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-ineligible";
+    const carrierLegId = "fixture-no-grant-leg";
     const noopSocketFactory = () => ({
       send: () => {},
       close: () => {},
@@ -1960,11 +1977,13 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const admissionPort: PbxAdmissionPort = {
       admitCall: async () => ({
         sessionId,
-        callAuthorityToken: "token-ineligible",
+        callAuthorityToken: "ordinary-admission-token",
+        carrierLegId,
         lineCapability: FIXTURE_LINE_CAPABILITY,
-        recordingEligible: false,
+        recordingEligible,
       }),
     };
+    const attachRecording = vi.fn(async () => undefined);
     const gateway = new PbxGateway(
       {
         ...CONTROLLER_OPTIONS,
@@ -1977,9 +1996,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       admissionPort,
       noopSocketFactory,
       noopSocketFactory,
+      attachRecording,
     );
     const notEligible = vi.fn();
+    const attached = vi.fn();
     gateway.on("call.recording_not_eligible", notEligible);
+    gateway.on("call.media_attached", attached);
 
     await gateway.controller.handleEvent(
       inboundStasisStart("chan-dir-ineligible", "0288001000", "0912345678"),
@@ -1994,14 +2016,98 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
     });
 
-    await vi.waitFor(() => expect(notEligible).toHaveBeenCalledTimes(1));
-    expect(notEligible).toHaveBeenCalledWith({
-      channelId: "chan-dir-ineligible",
-      sessionId,
-    });
+    expect(attached).toHaveBeenCalledWith({ channelId: "chan-dir-ineligible", sessionId, carrierLegId });
+    expect(notEligible).toHaveBeenCalledTimes(recordingEligible ? 0 : 1);
+    expect(attachRecording).not.toHaveBeenCalled();
     expect(ari.calls.some((c) => c.startsWith("snoop:"))).toBe(false);
     expect(ari.calls.some((c) => c.startsWith("record:"))).toBe(false);
   });
+
+  it.each(["ready", "hangup", "wrong-leg"] as const)(
+    "redeems the durable consent response on the same connected carrier leg once (%s)",
+    async (outcome) => {
+      const ari = new DirectionalRecordingAriClient();
+      const channelId = "chan-dir-consent";
+      const sessionId = `session-${channelId}`;
+      const legId = `fixture-leg-${channelId}`;
+      const grant = "fixture-recording-authority";
+      const activation: Promise<void>[] = [];
+      const resume = Promise.withResolvers<void>();
+      const recordAdmission = vi.fn<RecordingContinuation["recordAdmission"]>(async () => {});
+      const attach = vi.fn(() => ({ close() {} }));
+      let responseSequence = 0;
+      const client = new VoiceApiClient({
+        baseUrl: "https://fixture-api.invalid",
+        fetchImpl: async (url) => {
+          if (url.toString().endsWith("/pbx/call-authority/verify")) {
+            await resume.promise;
+            return Response.json({ data: { claims: {
+              principalId: "recorder-workload",
+              sessionId,
+              epoch: 1,
+              scope: {
+                brandId: "brand",
+                callId: "call",
+                recordingId: "fixture-recording",
+                legId: outcome === "wrong-leg" ? "foreign-leg" : legId,
+              },
+            } } });
+          }
+          expect(url.toString()).toMatch(/\/pbx-recording-events$/);
+          return Response.json({ data: {
+            gap: false,
+            appliedThroughSequence: responseSequence,
+            session: { voiceSessionId: sessionId },
+            recordingAuthorityToken: grant,
+          } });
+        },
+        onPbxRecordingAuthority: (session, token) => {
+          expect(token).toBe(grant);
+          activation.push(gateway.activateAuthorizedRecording(session, token));
+        },
+      }, { getToken: async () => "fixture-workload-token" });
+      const verifier = new PbxCallAuthorityVerifier((token, op) => client.verifyPbxCallAuthority(token, op));
+      const gateway = makeGateway(ari, (session, leg, token, isCurrent) =>
+        attachAuthorizedPbxRecording(verifier, { recordAdmission, attach }, session, leg, token, isCurrent),
+      );
+      await attachCallMedia(ari, gateway, channelId, sessionId);
+      expect(ari.calls.filter((c) => c.startsWith("snoop:"))).toEqual([]);
+
+      const command = {
+        sourceEventId: "fixture-consent-event",
+        occurredAt: "2026-12-02T12:00:00.000Z",
+        sequence: 2,
+        mediaEpoch: 0,
+        eventType: "recording_consent_received",
+      };
+      await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+      expect(activation).toHaveLength(0);
+
+      responseSequence = 2;
+      await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+      await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+      expect(activation).toHaveLength(2);
+      expect(recordAdmission).not.toHaveBeenCalled();
+      if (outcome === "hangup") {
+        await gateway.controller.handleEvent({
+          type: "StasisEnd",
+          application: "drts-voice",
+          channel: { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` },
+        });
+      }
+      resume.resolve();
+      await Promise.all(activation);
+      const count = outcome === "ready" ? 2 : 0;
+      expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(count);
+      expect(recordAdmission).toHaveBeenCalledTimes(count);
+      if (outcome === "ready") {
+        expect(recordAdmission.mock.calls.map((args) => args[3])).toEqual(["admission", "attachment"]);
+        await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+        await Promise.all(activation);
+        expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(2);
+      }
+    },
+  );
 });
 
 describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-policy gate)", () => {
@@ -2621,10 +2727,17 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     return { task, read: () => value, id: lastCommand.split(" ")[1]! };
   }
 
+  function completeIssuedMarker(f: Awaited<ReturnType<typeof fixture>>) {
+    const [command, markerId] = f.outgoing.at(-1)?.split(" ") ?? [];
+    if (command === "STOP_MEDIA_BUFFERING" && markerId) {
+      f.onFrame(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+    }
+  }
+
   it("resolves only for this leg's own marker, and never resolves for an unrelated or replayed id", async () => {
     const f = await fixture();
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
-    f.gateway.sendAudio(f.sessionId, Uint8Array.of(1, 2));
+    f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
     const marker = pendingMarker(f, fence, AbortSignal.timeout(1500));
     expect(f.outgoing[0]).toBe("(audio)");
     expect(f.outgoing[1]).toBe(`STOP_MEDIA_BUFFERING ${marker.id}`);
@@ -2641,13 +2754,40 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
       receipt: { sessionId: f.sessionId, connectionId: "conn-playback-1", markerId: marker.id },
     });
 
-    const replayed = pendingMarker(f, fence, AbortSignal.timeout(1500));
+    await expect(f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500)))
+      .rejects.toThrow("pbx_playback_fence_stale");
+    const nextFence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(2));
+    const replayed = pendingMarker(f, nextFence, AbortSignal.timeout(1500));
     f.onFrame(`MEDIA_BUFFERING_COMPLETED ${marker.id}`);
     await Promise.resolve();
     expect(replayed.read()).toBeUndefined();
     f.gateway.flush(f.sessionId);
     const afterFlush = await replayed.task;
     expect(afterFlush).toMatchObject({ accepted: false, reason: "pbx_playback_boundary_invalidated" });
+  });
+
+  it("does not issue a playback marker for an empty playback", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    const result = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500));
+    completeIssuedMarker(f);
+    await expect(result).rejects.toThrow("pbx_playback_boundary_audio_missing");
+    expect(f.outgoing).toEqual([]);
+  });
+
+  it("invalidates playback evidence for a truncated tail after a complete frame", async () => {
+    const f = await fixture();
+    const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
+    f.onFrame("MEDIA_XOFF");
+    expect(f.gateway.sendAudio(f.sessionId, Uint8Array.of(1, 2))).toBe("queued");
+    f.onFrame("MEDIA_XON");
+    const result = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500));
+    completeIssuedMarker(f);
+    await expect(result).rejects.toThrow("pbx_playback_fence_stale");
+    expect(f.outgoing).toEqual(["(audio)", "(audio)"]);
+    expect(f.detached).toEqual([]);
   });
 
   it("rejects a stale fence from before a flush, and rejects a fence from a different leg's connection", async () => {
@@ -2673,6 +2813,7 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
   it("rejects the pending boundary immediately when its own abort signal fires", async () => {
     const f = await fixture();
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
     const controller = new AbortController();
     const waiting = pendingMarker(f, fence, controller.signal);
     controller.abort();
@@ -2703,6 +2844,7 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
   it("rejects the pending boundary once the transport itself detaches", async () => {
     const f = await fixture();
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
+    f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
     const waiting = pendingMarker(f, fence, AbortSignal.timeout(1500));
     f.socket.close(1000, "fixture-disconnected");
     const afterDetach = await waiting.task;
