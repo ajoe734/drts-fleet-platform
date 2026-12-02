@@ -907,7 +907,7 @@ function buildGateway(opts: {
     {
       retrieval: { search } as unknown as PassengerKnowledgeRetrievalService,
       policy: gatewayPolicy,
-      audit: opts.audit,
+      ...(opts.audit ? { audit: opts.audit } : {}),
     },
   );
   const service = new VoiceToolGatewayService(
