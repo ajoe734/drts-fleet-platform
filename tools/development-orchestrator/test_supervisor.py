@@ -649,6 +649,40 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertEqual(base_branch, "dev")
             self.assertEqual(source, "existing_worktree")
 
+    def test_recreated_worktree_uses_remote_continuation_without_moving_diverged_work(self) -> None:
+        for relation in ("behind", "diverged"):
+            with self.subTest(relation=relation), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir) / "repo"
+                root.mkdir()
+                self._init_repo(root)
+                branch = "codex2/pbk-ui-003"
+                _git(root, "branch", branch)
+                if relation == "diverged":
+                    _git(root, "switch", branch)
+                    _git(root, "commit", "--allow-empty", "-m", "local work")
+                    _git(root, "switch", "dev")
+                local_tip = _git(root, "rev-parse", branch).stdout.strip()
+                _git(root, "commit", "--allow-empty", "-m", "remote continuation")
+                remote_tip = _git(root, "rev-parse", "HEAD").stdout.strip()
+                _git(root, "update-ref", f"refs/remotes/origin/{branch}", remote_tip)
+
+                request = supervisor.DeliveryRequest(
+                    agent_id="codex2",
+                    provider="codex2",
+                    delivery_mode="codex",
+                    message="wake",
+                    task_id="PBK-UI-003",
+                    metadata={"mode": "execution"},
+                )
+                workspace, actual_branch, _, source = supervisor.ensure_execution_workspace(
+                    self._repo_config(root), request, supervisor.route_task("PBK-UI-003"),
+                )
+
+                self.assertEqual(actual_branch, branch)
+                self.assertEqual(source, "created_worktree")
+                expected_tip = remote_tip if relation == "behind" else local_tip
+                self.assertEqual(_git(workspace, "rev-parse", "HEAD").stdout.strip(), expected_tip)
+
     def test_reuses_existing_worktree_for_execution_branch_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
@@ -3123,6 +3157,24 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
             self.assertEqual(worker["progress_streak"], index + 1)
             now += timedelta(seconds=waits[-1])
         self.assertEqual(waits, [120, 240, 480, 960])
+
+    def test_unchanged_progress_backs_off_across_runtime_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_path = Path(temporary_directory) / "state.json"
+            config = {
+                "paths": {
+                    "state_file": str(state_path),
+                    "event_queue": str(state_path.with_name("queue.jsonl")),
+                }
+            }
+            state = supervisor.load_runtime_state(config)
+            now = self.START
+            for index, delay in enumerate((120, 240, 480)):
+                worker = self._attempt(state, index, self._task(), now, config)
+                self.assertEqual(self._wait_seconds(worker, now), delay)
+                supervisor.save_runtime_state(config, state)
+                state = supervisor.load_runtime_state(config)
+                now += timedelta(seconds=delay)
 
     def test_material_change_starts_over(self) -> None:
         state: dict[str, Any] = {}

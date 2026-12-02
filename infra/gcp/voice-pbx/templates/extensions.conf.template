@@ -1,0 +1,10 @@
+; DRTS Voice PBX pilot — dialplan (offline render template)
+; All inbound carrier calls are handed to the ARI Stasis application; the
+; ARI Controller owns bridging/ExternalMedia from there (runbook §4).
+
+[from-carrier-trunk]
+exten => _X.,1,NoOp(DRTS inbound carrier call -> Stasis {{STASIS_APP_NAME}})
+ same => n,Answer()
+ same => n,Stasis({{STASIS_APP_NAME}},${EXTEN},${CALLERID(num)})
+ same => n,Hangup()
+{{CONTACT_EXTENSION_DIALPLAN}}

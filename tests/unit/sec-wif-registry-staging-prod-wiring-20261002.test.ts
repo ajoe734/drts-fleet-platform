@@ -176,23 +176,26 @@ describe("SEC-WIF-REGISTRY-STAGING-PROD-WIRING-20261002: operator documentation 
     expect(section10).not.toMatch(/live API origin audience value/);
   });
 
-  it("resolves the staging audience from STAGING_IAP_CLIENT_ID, falling back only to the literal already committed in deploy-staging.yml", () => {
+  it("resolves the staging audience from STAGING_IAP_CLIENT_ID with no literal fallback, the same rule as production (STAGING-RELEASE-RAIL-20261130)", () => {
     const section10 = readSection10();
     const workflow = readFileSync(stagingWorkflowPath, "utf8");
 
     expect(section10).toContain("vars.STAGING_IAP_CLIENT_ID");
+    expect(section10).toContain("STAGING-RELEASE-RAIL-20261130");
+    expect(section10).toMatch(/staging follows production/i);
 
-    const fallbackMatch = workflow.match(
-      /IAP_CLIENT_ID_ENV:\s*\$\{\{\s*vars\.STAGING_IAP_CLIENT_ID \|\| '([^']+)'\s*\}\}/,
+    // deploy-staging.yml now runs the production rail with RAIL_TIER=staging.
+    // A "|| '<literal>'" fallback would bypass the rail's required-variable
+    // guard and pin every proxy to a stale audience, so it must not return.
+    expect(workflow).toMatch(
+      /IAP_CLIENT_ID_ENV:\s*\$\{\{\s*vars\.STAGING_IAP_CLIENT_ID\s*\}\}/,
     );
-    expect(fallbackMatch).not.toBeNull();
-    const literalFallback = fallbackMatch![1];
-
-    // The doc's quoted literal fallback must match the one actually
-    // committed in the workflow -- if deploy-staging.yml's default IAP
-    // client id is ever rotated, this fails instead of the template
-    // silently pointing ops at a stale audience.
-    expect(section10).toContain(literalFallback);
+    expect(workflow).not.toMatch(/vars\.STAGING_IAP_CLIENT_ID\s*\|\|/);
+    expect(workflow).not.toContain("apps.googleusercontent.com");
+    // The operator template must no longer quote a fallback client ID either.
+    expect(section10).not.toMatch(
+      /otherwise the literal fallback|[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com/,
+    );
   });
 
   it("resolves the production audience from PROD_IAP_CLIENT_ID and documents it has no literal fallback", () => {
