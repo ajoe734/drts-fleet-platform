@@ -164,11 +164,26 @@ void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_written_slot)(
 	ast_mutex_unlock(&capture->slot_lock);
 }
 
-void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_leg_departed)(
-	const char *bridge_id, const char *channel_id)
+/* Asterisk also leaves a bridge or Stasis on live app/dialplan moves.
+ * ASYNCGOTO, an unbridge, or TIMEOUT alone do not terminate the channel. */
+static bool terminal_hangup(struct ast_channel *channel)
 {
+	const int required = AST_SOFTHANGUP_DEV | AST_SOFTHANGUP_EXPLICIT |
+		AST_SOFTHANGUP_SHUTDOWN | AST_SOFTHANGUP_APPUNLOAD | AST_SOFTHANGUP_HANGUP_EXEC;
+	int flags;
+
+	ast_channel_lock(channel);
+	flags = ast_channel_softhangup_internal_flag(channel);
+	ast_channel_unlock(channel);
+	return (flags & required) != 0;
+}
+
+void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_leg_departed)(
+	const char *bridge_id, struct ast_channel *channel)
+{
+	const char *channel_id = ast_channel_uniqueid(channel);
 	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
-	bool carrier;
+	bool carrier, carrier_hung_up;
 
 	if (!capture) {
 		return;
@@ -177,9 +192,13 @@ void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_leg_departed)(
 	if (!carrier && strcmp(channel_id, capture->scope.peer)) {
 		return;
 	}
+	carrier_hung_up = carrier && terminal_hangup(channel);
 	ast_mutex_lock(&capture->slot_lock);
 	drts_capture_note_departure(&capture->timeline, carrier);
 	if (carrier) {
+		if (!carrier_hung_up) {
+			fail_capture(capture);
+		}
 		atomic_store(&capture->departed, true);
 	}
 	if (capture->timeline.invalid) {
@@ -193,15 +212,17 @@ void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_stasis_end)(
 {
 	RAII_VAR(struct drts_capture *, capture,
 		find_carrier_capture(ast_channel_uniqueid(channel)), ao2_cleanup);
+	bool hung_up;
 
 	if (!capture) {
 		return;
 	}
+	hung_up = terminal_hangup(channel);
 	ast_mutex_lock(&capture->slot_lock);
 	if (!capture->ending) {
 		capture->stasis_end = *timestamp;
 		capture->ending = true;
-		if (!capture->timeline.carrier_departed) {
+		if (!capture->timeline.carrier_departed || !hung_up) {
 			fail_capture(capture);
 		}
 		ast_cond_signal(&capture->ready);

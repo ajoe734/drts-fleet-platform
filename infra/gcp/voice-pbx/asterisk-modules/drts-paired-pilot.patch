@@ -171,7 +171,7 @@
 @@ -820,0 +825,4 @@
 +	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
 +		ast_drts_paired_recording_leg_departed(bridge->uniqueid,
-+			ast_channel_uniqueid(bridge_channel->chan));
++			bridge_channel->chan);
 +	}
 @@ -1745,0 +1754,44 @@
 +/* A valid pair must be from the current collection pass. A suspended
@@ -390,13 +390,13 @@
 +/* Called as a real channel leaves the dedicated bridge. This is independent
 + * of the later Stasis event. The provider must copy identifiers if needed. */
 +AST_OPTIONAL_API(void, ast_drts_paired_recording_leg_departed,
-+	(const char *bridge_id, const char *channel_id),
-+	{ (void) bridge_id; (void) channel_id; });
++	(const char *bridge_id, struct ast_channel *channel),
++	{ (void) bridge_id; (void) channel; });
 +#else
-+static inline void ast_drts_paired_recording_leg_departed(const char *bridge_id, const char *channel_id)
++static inline void ast_drts_paired_recording_leg_departed(const char *bridge_id, struct ast_channel *channel)
 +{
 +	(void) bridge_id;
-+	(void) channel_id;
++	(void) channel;
 +}
 +static inline int ast_drts_paired_recording_is_armed(
 +	const char *bridge_id, const char *carrier_id, const char *peer_id)

@@ -12,9 +12,11 @@ recording consent. It then requests that same UUID through
 `DRTS_PAIRED_RECORDING()`. The module consumes the marker once and binds the
 capture to the current dedicated bridge, carrier and media peer.
 
-The live ARI variable reports the prefix in `<capture-id>.raw`. After the
-carrier leaves the bridge and Asterisk publishes its `StasisEnd`, the module
+The live ARI variable reports the prefix in `<capture-id>.raw`. The module
+checks Asterisk's terminal channel flags when the carrier leaves the bridge
+and again at `StasisEnd`. With those checks and a continuous capture, it
 closes the PCM and publishes `<capture-id>-final.raw` via an atomic link.
+A live bridge or application move ends the capture without a terminal cursor.
 The terminal cursor contains the last verified sample and the timestamp of
 that Stasis event. The worker reads both files through the authenticated ARI
 stored-recording endpoint using their stems.
