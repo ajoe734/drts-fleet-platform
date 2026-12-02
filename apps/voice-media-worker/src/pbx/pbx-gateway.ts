@@ -138,6 +138,7 @@ export class PbxGateway extends EventEmitter {
     // directional-recording completion facts.
     for (const name of [
       "call.recording_armed",
+      "call.recording_not_eligible",
       "call.recording_setup_failed",
       "call.recording_segment_ready",
       "call.recording_segment_failed",

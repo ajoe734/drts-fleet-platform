@@ -53,6 +53,21 @@ export interface PbxCallAdmission {
    * own ARI/bridge lifecycle (unrelated to capability issuance) are not
    * forced to fabricate one. */
   lineCapability?: VoiceCapabilityTokenEnvelope;
+  /** UV-REC-002: whether `VoicePbxAdmissionService.admitCall` resolved this
+   * exact call's published `voice.route_profile.recording_policy` into a
+   * granted recording decision -- the policy's own `enabled` flag,
+   * `consentEvidenceRef`/`disclosureTextVersion` evidence fields, and
+   * `scope.{brandIds,providerAccountIds,lineBindingIds}` all matching this
+   * call's resolved brand/line/provider leg, within its effective window.
+   * `startDirectionalRecording` below only arms ARI recording when this is
+   * exactly `true` -- unconfigured (`{}`), disabled, malformed, cross-scope,
+   * not-yet-effective, or expired policies all leave this `false`/absent,
+   * so the call proceeds normally with zero recording rather than ever
+   * defaulting to "record everything". Optional only so synthetic test
+   * doubles exercising this controller's own ARI/bridge lifecycle
+   * (unrelated to the admission-time recording decision) are not forced to
+   * fabricate one. */
+  recordingEligible?: boolean;
 }
 
 /** Port to the real admission webhook
@@ -166,6 +181,11 @@ interface CallState {
   sessionId?: string;
   callAuthorityToken?: string;
   lineCapability?: VoiceCapabilityTokenEnvelope;
+  /** UV-REC-002: the admission-time recording decision, copied verbatim
+   * from `PbxCallAdmission.recordingEligible` the instant admission
+   * resolves -- `startDirectionalRecording` reads this, never the
+   * admission response object itself (which is not retained). */
+  recordingEligible?: boolean;
   bridgeId?: string;
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
@@ -421,6 +441,7 @@ export class StasisCallController extends EventEmitter {
     if (admission.lineCapability) {
       call.lineCapability = admission.lineCapability;
     }
+    call.recordingEligible = admission.recordingEligible === true;
     call.phase = "bridging";
 
     try {
@@ -712,6 +733,18 @@ export class StasisCallController extends EventEmitter {
       channelId: inboundChannelId,
       sessionId: call.sessionId,
     });
+    if (!call.recordingEligible) {
+      // Admission itself never granted a recording decision for this call
+      // (unconfigured/disabled/malformed/cross-scope/expired route-profile
+      // `recording_policy` -- see `PbxCallAdmission.recordingEligible`'s own
+      // doc). The conversation proceeds normally; no snoop/record ARI call
+      // is ever issued, matching this worker's default-deny posture.
+      this.emit("call.recording_not_eligible", {
+        channelId: inboundChannelId,
+        sessionId: call.sessionId,
+      });
+      return;
+    }
     // UV-REC-002: fire-and-forget -- directional recording is independent
     // of the live conversation bridge above (`../recording/sealed-recorder.ts`'s
     // own doc: "A recording fork is independent of the bidirectional

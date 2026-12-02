@@ -32,6 +32,7 @@ export function createPbxAdmissionPortFromEnv(
         sessionId: result.sessionId,
         callAuthorityToken: result.callAuthorityToken,
         lineCapability: result.lineCapability,
+        recordingEligible: result.recordingEligible === true,
       };
     },
   };

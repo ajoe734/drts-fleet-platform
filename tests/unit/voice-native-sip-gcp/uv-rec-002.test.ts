@@ -52,6 +52,7 @@ import type {
   PbxWebSocketLike,
 } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { resolveRecordingEligibility } from "../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
 
 /**
  * UV-REC-002: this worker's shared `node_modules` tree on this VM has no
@@ -1443,6 +1444,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         sessionId: `session-${providerCallId}`,
         callAuthorityToken: `token-${providerCallId}`,
         lineCapability: FIXTURE_LINE_CAPABILITY,
+        recordingEligible: true,
       }),
     };
     const noopSocketFactory = () => ({
@@ -1943,6 +1945,216 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     );
     expect(fork).toHaveBeenCalledTimes(1);
     handle.close();
+  });
+
+  it("never arms directional recording when admission did not grant a recording-eligible decision, and reports call.recording_not_eligible instead", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-ineligible";
+    const noopSocketFactory = () => ({
+      send: () => {},
+      close: () => {},
+      addEventListener: () => {},
+    });
+    const admissionPort: PbxAdmissionPort = {
+      admitCall: async () => ({
+        sessionId,
+        callAuthorityToken: "token-ineligible",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+        recordingEligible: false,
+      }),
+    };
+    const gateway = new PbxGateway(
+      {
+        ...CONTROLLER_OPTIONS,
+        ariHttpBaseUrl: "http://fixture-ari.invalid",
+        ariWsBaseUrl: "ws://fixture-ari.invalid",
+        ariUsername: "fixture-user",
+        ariPassword: "fixture-pass",
+      },
+      ari,
+      admissionPort,
+      noopSocketFactory,
+      noopSocketFactory,
+    );
+    const notEligible = vi.fn();
+    gateway.on("call.recording_not_eligible", notEligible);
+
+    await gateway.controller.handleEvent(
+      inboundStasisStart("chan-dir-ineligible", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain(`createExternalMedia:${sessionId}:ulaw`);
+    });
+    await gateway.controller.handleEvent({
+      type: "StasisStart",
+      application: "drts-voice",
+      args: [sessionId],
+      channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
+    });
+
+    await vi.waitFor(() => expect(notEligible).toHaveBeenCalledTimes(1));
+    expect(notEligible).toHaveBeenCalledWith({
+      channelId: "chan-dir-ineligible",
+      sessionId,
+    });
+    expect(ari.calls.some((c) => c.startsWith("snoop:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("record:"))).toBe(false);
+  });
+});
+
+describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-policy gate)", () => {
+  const SCOPE = {
+    brandId: "brand-1",
+    providerAccountId: "carrier-trunk-1",
+    lineBindingId: "lb-1",
+  };
+  const NOW = new Date("2026-12-02T12:00:00.000Z");
+  const VALID_POLICY = {
+    enabled: true,
+    consentEvidenceRef: "COMPLIANCE-2026-DISCLOSURE-v3",
+    disclosureTextVersion: "ivr-disclosure-v2",
+    scope: {
+      brandIds: ["brand-1"],
+      providerAccountIds: ["carrier-trunk-1"],
+      lineBindingIds: ["lb-1"],
+    },
+    effectiveFrom: "2026-11-01T00:00:00.000Z",
+    expiresAt: null,
+  };
+
+  it("grants recording when the published policy is enabled, carries consent/disclosure evidence, and exactly matches this call's brand/line/provider scope within its effective window", () => {
+    expect(resolveRecordingEligibility(VALID_POLICY, SCOPE, NOW)).toEqual({
+      eligible: true,
+    });
+  });
+
+  it("denies as not_configured when the route profile never published a recording policy (the real DEFAULT '{}'::jsonb)", () => {
+    expect(resolveRecordingEligibility({}, SCOPE, NOW)).toEqual({
+      eligible: false,
+      reason: "not_configured",
+    });
+  });
+
+  it("denies as malformed for a non-object/array policy value", () => {
+    expect(resolveRecordingEligibility(null, SCOPE, NOW)).toEqual({
+      eligible: false,
+      reason: "malformed",
+    });
+    expect(resolveRecordingEligibility([], SCOPE, NOW)).toEqual({
+      eligible: false,
+      reason: "malformed",
+    });
+    expect(resolveRecordingEligibility("enabled", SCOPE, NOW)).toEqual({
+      eligible: false,
+      reason: "malformed",
+    });
+  });
+
+  it("denies as disabled when the operator's own published policy explicitly turns recording off", () => {
+    expect(
+      resolveRecordingEligibility({ ...VALID_POLICY, enabled: false }, SCOPE, NOW),
+    ).toEqual({ eligible: false, reason: "disabled" });
+  });
+
+  it("denies as malformed when consent/disclosure evidence is missing or empty", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, consentEvidenceRef: "" },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "malformed" });
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, disclosureTextVersion: undefined },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "malformed" });
+  });
+
+  it("denies as scope_mismatch for a policy approved for a different brand, provider trunk, or line binding", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, scope: { ...VALID_POLICY.scope, brandIds: ["other-brand"] } },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "scope_mismatch" });
+    expect(
+      resolveRecordingEligibility(
+        {
+          ...VALID_POLICY,
+          scope: { ...VALID_POLICY.scope, providerAccountIds: ["other-trunk"] },
+        },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "scope_mismatch" });
+    expect(
+      resolveRecordingEligibility(
+        {
+          ...VALID_POLICY,
+          scope: { ...VALID_POLICY.scope, lineBindingIds: ["other-line"] },
+        },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "scope_mismatch" });
+  });
+
+  it("denies as scope_mismatch when the scope allow-lists are absent, empty, or not arrays -- never an implicit wildcard", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, scope: { ...VALID_POLICY.scope, brandIds: [] } },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "scope_mismatch" });
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, scope: { ...VALID_POLICY.scope, brandIds: "brand-1" } },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "scope_mismatch" });
+  });
+
+  it("denies as not_yet_effective when the published policy's own effective window has not opened yet (out-of-order application)", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, effectiveFrom: "2026-12-03T00:00:00.000Z" },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "not_yet_effective" });
+  });
+
+  it("denies as expired once the current time reaches the policy's own expiresAt", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, expiresAt: "2026-12-02T12:00:00.000Z" },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "expired" });
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, expiresAt: "2026-12-02T12:00:00.001Z" },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: true });
+  });
+
+  it("denies as malformed when expiresAt is present but not null and not a parseable date", () => {
+    expect(
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, expiresAt: "not-a-date" },
+        SCOPE,
+        NOW,
+      ),
+    ).toEqual({ eligible: false, reason: "malformed" });
   });
 });
 

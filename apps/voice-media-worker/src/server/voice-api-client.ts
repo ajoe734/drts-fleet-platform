@@ -430,6 +430,13 @@ export class VoiceApiClient {
      * session/scope/route-version/lease -- the same envelope shape
      * `issueCapability` above already returns. */
     lineCapability: VoiceCapabilityTokenEnvelope;
+    /** UV-REC-002: apps/api's own admission-time recording decision for
+     * this exact call, derived from the published, pinned
+     * `voice.route_profile.recording_policy` -- `true` only when it is
+     * enabled, carries non-empty consent/disclosure evidence, and its
+     * scope/effective window match this call's resolved brand/line/
+     * provider leg right now. */
+    recordingEligible: boolean;
   }> {
     // Use the same provider-call key as the API admission ledger.
     const idempotencyKey = createHash("sha256")

@@ -108,6 +108,14 @@ interface AdmittedSessionIdentity {
   lineBindingId: string;
   routeProfileVersion: number;
   leaseEpoch: number;
+  /** UV-REC-002: the pinned route profile's own `recording_policy` jsonb,
+   * read back by `readRouteProfileRecordingPolicy` -- absent (`undefined`)
+   * only transiently, between `findVoiceSessionByProviderCall`/
+   * `createOrReuseVoiceSession`'s own row-mapping and the explicit
+   * `readRouteProfileRecordingPolicy` call every return path in
+   * `createSessionAndAttachLedger`/`validateLinkedSession` makes before
+   * handing this back to `admitCall`. */
+  recordingPolicy?: unknown;
 }
 
 export type VoicePbxCallAuthorityOperation = "admit" | "finalize";
@@ -158,6 +166,159 @@ export interface VoicePbxCallAdmissionResult {
    * verifies, not just the narrower admit/finalize `callAuthorityToken`
    * this service mints for its own media-worker-session boundary. */
   lineCapability: VoiceCapabilityTokenEnvelope;
+  /** UV-REC-002: `resolveRecordingEligibility`'s decision for this exact
+   * call, re-derived fresh on every `admitCall` (including a retried
+   * admission for an already-admitted call) from the session's pinned
+   * route-profile `recording_policy` and the currently-resolved line/
+   * tenant scope -- never persisted, since both inputs are themselves
+   * already immutable/fixed for a given session. `true` only when the
+   * policy is enabled, carries non-empty consent/disclosure evidence, its
+   * scope allow-lists this call's brand/line/provider leg, and the current
+   * time is inside its effective window; otherwise `false`, matching the
+   * worker's default-deny recording posture. */
+  recordingEligible: boolean;
+}
+
+/** UV-REC-002: the `voice.route_profile.recording_policy` shape a
+ * published route profile must carry for `admitCall` to ever hand the
+ * media worker a recording-eligible admission. Deliberately strict and
+ * fully explicit -- every field below must be present and well-formed, or
+ * the call proceeds normally with zero recording:
+ *
+ * - `enabled`: the operator's own on/off switch for this published version.
+ * - `consentEvidenceRef`/`disclosureTextVersion`: non-empty references to
+ *   the durable compliance approval and the IVR disclosure script version
+ *   that approval covers -- the evidence that recording under this exact
+ *   published policy was reviewed and disclosed, not a live per-call
+ *   consent check (there is no caller interaction yet at admission time).
+ * - `scope`: explicit allow-lists (never an implicit wildcard) binding the
+ *   policy to the brand/provider-trunk/line combinations it was actually
+ *   approved for -- a policy approved for one brand must never silently
+ *   apply to another just because both happen to share a published route
+ *   profile version.
+ * - `effectiveFrom`/`expiresAt`: the policy's own validity window. A
+ *   request before `effectiveFrom` ("out of order" relative to the
+ *   policy's own publication intent) and one at/after `expiresAt`
+ *   ("expired") are both refused the same way.
+ */
+export interface VoiceRecordingEligibilityPolicy {
+  enabled: boolean;
+  consentEvidenceRef: string;
+  disclosureTextVersion: string;
+  scope: {
+    brandIds: readonly string[];
+    providerAccountIds: readonly string[];
+    lineBindingIds: readonly string[];
+  };
+  effectiveFrom: string;
+  expiresAt: string | null;
+}
+
+export interface VoiceRecordingEligibilityScope {
+  brandId: string;
+  providerAccountId: string;
+  lineBindingId: string;
+}
+
+export type VoiceRecordingEligibilityReason =
+  | "not_configured"
+  | "disabled"
+  | "malformed"
+  | "scope_mismatch"
+  | "not_yet_effective"
+  | "expired";
+
+export type VoiceRecordingEligibilityDecision =
+  | { eligible: true }
+  | { eligible: false; reason: VoiceRecordingEligibilityReason };
+
+function parseRecordingPolicyIsoDate(value: unknown): Date | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function matchesRecordingScopeList(value: unknown, actual: string): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((entry) => isNonEmptyString(entry)) &&
+    (value as string[]).includes(actual)
+  );
+}
+
+/**
+ * UV-REC-002: the single, pure decision point for whether an admitted PBX
+ * call may have directional recording armed -- deliberately fail-closed on
+ * every unrecognized shape rather than defaulting to "record". `recording
+ * Policy` is the exact `voice.route_profile.recording_policy` jsonb value
+ * pinned to this call's session (via `readRouteProfileRecordingPolicy`);
+ * `scope` is this call's own resolved brand/line/provider-leg facts
+ * (`ResolvedVoiceLineScope`); `now` is injected so this stays a pure
+ * function callers can test deterministically against fixed policy
+ * windows.
+ */
+export function resolveRecordingEligibility(
+  recordingPolicy: unknown,
+  scope: VoiceRecordingEligibilityScope,
+  now: Date,
+): VoiceRecordingEligibilityDecision {
+  if (
+    recordingPolicy === null ||
+    typeof recordingPolicy !== "object" ||
+    Array.isArray(recordingPolicy)
+  ) {
+    return { eligible: false, reason: "malformed" };
+  }
+  const policy = recordingPolicy as Record<string, unknown>;
+  if (Object.keys(policy).length === 0) {
+    return { eligible: false, reason: "not_configured" };
+  }
+  if (policy.enabled !== true) {
+    return { eligible: false, reason: "disabled" };
+  }
+  if (
+    !isNonEmptyString(policy.consentEvidenceRef) ||
+    !isNonEmptyString(policy.disclosureTextVersion)
+  ) {
+    return { eligible: false, reason: "malformed" };
+  }
+  const rawScope = policy.scope;
+  if (
+    rawScope === null ||
+    typeof rawScope !== "object" ||
+    Array.isArray(rawScope)
+  ) {
+    return { eligible: false, reason: "malformed" };
+  }
+  const scopeRecord = rawScope as Record<string, unknown>;
+  if (
+    !matchesRecordingScopeList(scopeRecord.brandIds, scope.brandId) ||
+    !matchesRecordingScopeList(
+      scopeRecord.providerAccountIds,
+      scope.providerAccountId,
+    ) ||
+    !matchesRecordingScopeList(scopeRecord.lineBindingIds, scope.lineBindingId)
+  ) {
+    return { eligible: false, reason: "scope_mismatch" };
+  }
+  const effectiveFrom = parseRecordingPolicyIsoDate(policy.effectiveFrom);
+  if (!effectiveFrom) {
+    return { eligible: false, reason: "malformed" };
+  }
+  if (now.getTime() < effectiveFrom.getTime()) {
+    return { eligible: false, reason: "not_yet_effective" };
+  }
+  if (policy.expiresAt !== null) {
+    const expiresAt = parseRecordingPolicyIsoDate(policy.expiresAt);
+    if (!expiresAt) {
+      return { eligible: false, reason: "malformed" };
+    }
+    if (now.getTime() >= expiresAt.getTime()) {
+      return { eligible: false, reason: "expired" };
+    }
+  }
+  return { eligible: true };
 }
 
 function rejected(
@@ -431,6 +592,21 @@ export class VoicePbxAdmissionService {
       scopes: ["session_execute"] as const,
     });
 
+    const recordingEligibility = resolveRecordingEligibility(
+      session.recordingPolicy,
+      {
+        brandId: resolved.resourceScope.brandId,
+        providerAccountId: resolved.lineBinding.providerAccountId,
+        lineBindingId: resolved.lineBinding.lineBindingId,
+      },
+      new Date(),
+    );
+    if (!recordingEligibility.eligible) {
+      this.logger.log(
+        `PBX call admitted without recording: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} -> sessionId=${session.sessionId} reason=${recordingEligibility.reason}`,
+      );
+    }
+
     this.logger.log(
       `PBX call admitted: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} dnis=${admission.dnis} -> sessionId=${session.sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
     );
@@ -443,6 +619,7 @@ export class VoicePbxAdmissionService {
       lineBindingId: resolved.lineBinding.lineBindingId,
       brandId: resolved.resourceScope.brandId,
       lineCapability,
+      recordingEligible: recordingEligibility.eligible,
     };
   }
 
@@ -511,6 +688,38 @@ export class VoicePbxAdmissionService {
       );
     }
     return { profileId, version };
+  }
+
+  /**
+   * UV-REC-002: reads back the `recording_policy` jsonb a published
+   * `voice.route_profile` row carries -- NEVER published or mutated here
+   * (same append-only authority `ensureRouteProfile` already defers to).
+   * Always keyed on `getRouteProfileId()` + the version actually PINNED to
+   * this session (`session.routeProfileVersion`, read from the `voice.
+   * session` row for a retried/existing call, or the just-validated
+   * version for a new one) -- never this process's current env version,
+   * which could have moved on since the session was created. `voice.
+   * route_profile` is immutable once published, so re-reading it outside
+   * the original admission transaction that first validated its existence
+   * is safe; missing here (deleted/never published) degrades to the same
+   * `{}` "not configured" shape `resolveRecordingEligibility` already
+   * treats as zero recording, rather than failing the whole admission --
+   * a route profile disappearing after a session already pinned to it must
+   * never retroactively block an otherwise-valid call from proceeding
+   * unrecorded.
+   */
+  private async readRouteProfileRecordingPolicy(
+    tx: VoiceQueryExecutor,
+    routeProfileVersion: number,
+  ): Promise<unknown> {
+    const result = await tx.query<{ recording_policy: unknown }>(
+      `
+        SELECT recording_policy FROM voice.route_profile
+        WHERE profile_id = $1 AND version = $2
+      `,
+      [this.getRouteProfileId(), routeProfileVersion],
+    );
+    return result.rows[0]?.recording_policy ?? {};
   }
 
   /**
@@ -824,6 +1033,10 @@ export class VoicePbxAdmissionService {
         "Call admission ledger references a session that no longer matches this call's identity/scope.",
       );
     }
+    sessionRow.recordingPolicy = await this.readRouteProfileRecordingPolicy(
+      tx,
+      sessionRow.routeProfileVersion,
+    );
     return sessionRow;
   }
 
@@ -914,6 +1127,11 @@ export class VoicePbxAdmissionService {
       // to an already-existing row with its own call_id.
       await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
     }
+
+    session.recordingPolicy = await this.readRouteProfileRecordingPolicy(
+      tx,
+      session.routeProfileVersion,
+    );
 
     if (mode === "update") {
       await tx.query(
