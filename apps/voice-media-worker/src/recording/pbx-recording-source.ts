@@ -20,6 +20,7 @@ import type {
   RecordingContinuationJournal,
   RecordingContinuationSource,
 } from "./recording-continuation";
+import type { PbxPairedCapture } from "./pbx-paired-pcm";
 
 /**
  * The PBX/ARI event surface this source actually has to work with
@@ -64,6 +65,18 @@ export interface PbxGatewayRecordingEvents {
     listener: (payload: { sessionId?: string }) => void,
   ): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
+  /** UV-REC-002: paired-recording mode only (`VOICE_PBX_PAIRED_RECORDING=
+   * true`) -- reads this call's own live, in-progress paired capture
+   * (`StasisCallController.readActivePairedRecording`, the real
+   * implementation `PbxGateway` exposes) so a pre-booking checkpoint can
+   * be sealed with real captured bytes before the call ends. Absent, or
+   * throwing, when the call is not using paired recording, is not yet
+   * armed, or `carrierLegId` does not match the call's current leg. */
+  readActivePairedRecording?(
+    sessionId: string,
+    carrierLegId: string,
+    signal: AbortSignal,
+  ): Promise<PbxPairedCapture>;
 }
 
 export interface RecordingSegmentReadyPayload {
@@ -336,7 +349,98 @@ export function createPbxRecordingContinuationSource(
       });
   }
 
+  /** UV-REC-002: the `sealLiveSegments` capability `RecordingContinuation.
+   * sealConfirmedCheckpoint` calls when the journal does not yet cover a
+   * pre-booking checkpoint's window. Synthesizes a `RecordingSegmentReadyPayload`
+   * from the gateway's own live paired capture and runs it through the exact
+   * same `remainingTrack`/`fork` path `onSegmentReady` below uses for a real
+   * ARI completion, so a live mid-call read and the eventual end-of-call
+   * segment can never both durably write the same bytes twice. Deliberately
+   * never touches `tracked.segments`/`maybeMintClosure` -- a live read is
+   * never "this direction's recording is done," only a prefix of it. */
+  async function sealLiveSegments(
+    voiceSessionId: string,
+    scope: RecordingScope,
+    throughMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const tracked = sessions.get(voiceSessionId);
+    if (!tracked || !isDeepStrictEqual(tracked.scope, scope)) {
+      throw new RecordingEvidenceError("No live PBX recording subscription for this session");
+    }
+    if (!pbxGateway.readActivePairedRecording) {
+      throw new RecordingEvidenceError("No live paired recording source is configured");
+    }
+    if (tracked.ended) {
+      throw new RecordingEvidenceError("Call has already ended; use the finalized recording instead");
+    }
+    const capture = await pbxGateway.readActivePairedRecording(
+      voiceSessionId, tracked.scope.legId, signal,
+    );
+    if (sessions.get(voiceSessionId) !== tracked) {
+      throw new RecordingEvidenceError("Recording source has changed while reading the live capture");
+    }
+    if (tracked.pairedCaptureId != null && tracked.pairedCaptureId !== capture.captureId) {
+      throw new RecordingEvidenceError("Live paired recording capture identity changed");
+    }
+    if (capture.endMs < throughMs) {
+      throw new RecordingEvidenceError("Live paired recording does not yet cover the requested checkpoint window");
+    }
+    tracked.pairedCaptureId ??= capture.captureId;
+    tracked.recordingStartedAt ??= capture.utcStart;
+    const bytesPerMs = ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES / 1000;
+    const origin = Date.parse(capture.utcStart);
+    for (const [direction, raw] of [["in", capture.inbound], ["out", capture.outbound]] as const) {
+      const channel = toRecordingChannel(direction);
+      if (tracked.segments[channel] || tracked.pendingChannels.has(channel)) {
+        throw new RecordingEvidenceError(
+          "A recording segment write for this direction is already in flight",
+        );
+      }
+      const payload: RecordingSegmentReadyPayload = {
+        sessionId: voiceSessionId,
+        channel: direction,
+        bytes: raw.subarray(0, throughMs * bytesPerMs),
+        durationMs: throughMs,
+        recordingStartedAt: capture.utcStart,
+        name: capture.captureId,
+        pairedCaptureId: capture.captureId,
+      };
+      const history = await journal?.read(voiceSessionId, tracked.scope) ?? [];
+      const prefix = history
+        .filter((event) => event.kind === "segment")
+        .filter((event) => isDeepStrictEqual(event.scope, tracked.scope))
+        .map((event) => event.payload)
+        .filter((segment) => segment.channel === channel);
+      const tail = remainingTrack(payload, prefix);
+      if (tail.startMs === payload.durationMs) continue;
+      const credential = randomUUID();
+      forkCredentials.set(credential, { voiceSessionId, scope: tracked.scope, channel });
+      tracked.pendingChannels.add(channel);
+      try {
+        await tracked.callbacks.fork({
+          credential,
+          input: {
+            ...tracked.scope,
+            channel,
+            startMs: tail.startMs,
+            endMs: payload.durationMs,
+            utcStart: new Date(origin + tail.startMs).toISOString(),
+            utcEnd: new Date(origin + payload.durationMs).toISOString(),
+            bytes: tail.bytes,
+          },
+        });
+      } catch (error) {
+        forkCredentials.delete(credential);
+        throw error;
+      } finally {
+        tracked.pendingChannels.delete(channel);
+      }
+    }
+  }
+
   return {
+    sealLiveSegments,
     ingress: new PbxRecorderIngress(forkCredentials),
     closure: new PbxRecordingClosureLedger(closureCredentials, journal),
     subscribe(voiceSessionId, scope, callbacks) {

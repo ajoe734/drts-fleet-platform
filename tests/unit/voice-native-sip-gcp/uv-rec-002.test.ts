@@ -2033,6 +2033,156 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
+  it("seals a real pre-booking checkpoint from the live paired capture before the call ends, never re-reads a window the journal already covers, and fails closed (never a worker clock or DTMF guess) for a window the call ended before ever live-reading", async () => {
+    const channelId = "chan-live-checkpoint";
+    const sessionId = `session-${channelId}`;
+    const scope = { ...SCOPE, legId: `fixture-leg-${channelId}` };
+    const storage = new FakeGcsStorage();
+    const store = new ObjectStoreRecorderObjectStore(makeGcsClient(storage));
+    const rows: VoiceRecordingContinuationEvent[] = [];
+    const journal: RecordingContinuationJournal = {
+      read: async () => structuredClone(rows),
+      append: async (_id, event) => {
+        const saved = rows.find((row) => row.eventKey === event.eventKey);
+        if (saved) {
+          expect(event).toEqual(saved);
+          return structuredClone(saved);
+        }
+        rows.push(structuredClone(event));
+        return event;
+      },
+    };
+    let reads = 0;
+    // Grows exactly like a real live call: more captured milliseconds become
+    // available as time passes, never shrinking or changing its sample zero.
+    let liveEndMs = 1_000;
+    class PairedRecordingAriClient extends DirectionalRecordingAriClient {
+      async armPairedRecording() {}
+
+      async readPairedRecording(channelId: string, captureId: string) {
+        reads++;
+        return {
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: liveEndMs,
+          utcStart: START,
+          utcEnd: new Date(Date.parse(START) + liveEndMs).toISOString(),
+          inbound: new Uint8Array(liveEndMs * 16).fill(17),
+          outbound: new Uint8Array(liveEndMs * 16).fill(29),
+        };
+      }
+
+      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+        // Deliberately does not call (and count against) `readPairedRecording`
+        // above -- finalization is a real, separate ARI read this fixture
+        // does not need to track for this test's own live-read assertions.
+        return {
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: liveEndMs,
+          utcStart: START,
+          utcEnd: endedAt,
+          inbound: new Uint8Array(liveEndMs * 16).fill(17),
+          outbound: new Uint8Array(liveEndMs * 16).fill(29),
+        };
+      }
+    }
+    const ari = new PairedRecordingAriClient();
+    const gateway = makeGateway(ari, undefined, true);
+    const source = createPbxRecordingContinuationSource(gateway, journal);
+    const continuation = new RecordingContinuation(store, journal, source);
+    const subscription = continuation.attach(sessionId, scope);
+    const origin = Date.parse(START);
+    const binding: ConfirmationBinding = {
+      scope,
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "fixture-readback",
+      mediaEpoch: 4,
+    };
+    const providerWindow = (startMs: number, endMs: number) => ({
+      startMs, endMs, timingSource: "provider" as const, timingPrecision: "exact" as const,
+    });
+    const receipt: RecordedConfirmationReceipt = {
+      ...binding,
+      disclosure: providerWindow(0, 100),
+      corrections: [],
+      readback: {
+        ...providerWindow(150, 500),
+        completedEventId: "fixture-played",
+        outcome: "completed",
+        completionSource: "provider_playback",
+        sequence: 10,
+      },
+      confirmation: {
+        method: "speech",
+        eventId: "fixture-affirmed",
+        readbackPlaybackId: binding.readbackPlaybackId,
+        snapshotHash: binding.snapshotHash,
+        mediaEpoch: binding.mediaEpoch,
+        sequence: 11,
+        affirmation: providerWindow(520, 680),
+      },
+    };
+    const ledger = { resolve: async () => structuredClone(receipt) };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await attachCallMedia(ari, gateway, channelId, sessionId);
+      vi.setSystemTime(origin);
+      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
+      expect(ari.calls.some((call) => call.startsWith("snoop:"))).toBe(false);
+      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
+      await continuation.recordAdmission(sessionId, scope, admission, "admission");
+      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+
+      vi.setSystemTime(origin + 1_000);
+      const ref = await continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
+      );
+      expect(reads).toBe(1);
+      expect(rows.filter((row) => row.kind === "segment")).toHaveLength(2);
+      expect(rows.filter((row) => row.kind === "segment").map((row) => row.payload.endMs)).toEqual([1_000, 1_000]);
+
+      // Replay with the exact same window: the journal already covers it,
+      // so this must never re-read the live capture.
+      const replay = await continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
+      );
+      expect(replay).toEqual(ref);
+      expect(reads).toBe(1);
+
+      // A larger, still-live window: reads the live capture again and seals
+      // only the new tail each direction is still missing.
+      liveEndMs = 2_000;
+      vi.setSystemTime(origin + 2_000);
+      await continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 2_000, AbortSignal.timeout(1_000),
+      );
+      expect(reads).toBe(2);
+      expect(rows.filter((row) => row.kind === "segment")).toHaveLength(4);
+
+      const endedAt = new Date(origin + 2_000).toISOString();
+      const carrier = { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` };
+      await gateway.controller.handleEvent({
+        type: "StasisEnd", application: "drts-voice", channel: carrier, timestamp: endedAt,
+      });
+
+      // A window beyond anything ever live-read, now that the call has
+      // ended: there is no real evidence for it, so this must fail closed
+      // rather than fabricate coverage from a worker clock, DTMF, or the
+      // fact that media was once sent.
+      await expect(continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 3_000, AbortSignal.timeout(1_000),
+      )).rejects.toThrow("Call has already ended; use the finalized recording instead");
+      expect(reads).toBe(2);
+    } finally {
+      subscription.close();
+      gateway.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("seals both directions and closes once both ARI recordings genuinely finish and the call ends -- fork/closed activate for real, ingress rejects any other scope or credential", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-1";

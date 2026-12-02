@@ -54,6 +54,22 @@ export interface RecordingContinuationSource {
   ): { close(): void };
   ingress: RecorderIngress;
   closure: RecordingClosureLedger;
+  /** UV-REC-002: seals this call's own live, in-progress recording bytes
+   * (paired-recording mode only) through the exact same `fork` credential
+   * path `subscribe`'s callbacks already use -- never a bypass of ingress
+   * authorization. `sealConfirmedCheckpoint` calls this only when the
+   * journal does not already cover the requested window, so a checkpoint
+   * sealed before the call ends gets real captured PCM instead of failing
+   * for lack of any segment at all. Absent, or throwing when the call is
+   * not using paired recording / is not yet armed / has already ended --
+   * `sealConfirmedCheckpoint` then fails closed rather than inventing
+   * coverage from a worker clock or any other unverified signal. */
+  sealLiveSegments?(
+    voiceSessionId: string,
+    scope: RecordingScope,
+    throughMs: number,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 export class RecordingContinuation {
   private readonly recorder: SealedRecorder;
@@ -191,16 +207,40 @@ export class RecordingContinuation {
     credential: string,
     binding: ConfirmationBinding,
     throughMs: number,
+    signal: AbortSignal = AbortSignal.timeout(10_000),
   ): Promise<Readonly<RecordingManifestRef>> {
     binding = structuredClone(binding);
     const scope = binding.scope;
     await this.readAttachedAdmission(voiceSessionId, scope);
-    const history = await this.journal.read(voiceSessionId, scope);
-    const segments = history
-      .filter((event) => event.kind === "segment")
-      .map((event) => event.payload)
-      .filter((segment) => segment.startMs < throughMs)
-      .sort((a, b) => a.channel.localeCompare(b.channel) || a.startMs - b.startMs);
+    const segmentsThrough = (events: readonly VoiceRecordingContinuationEvent[]) =>
+      events
+        .filter((event) => event.kind === "segment")
+        .map((event) => event.payload)
+        .filter((segment) => segment.startMs < throughMs)
+        .sort((a, b) => a.channel.localeCompare(b.channel) || a.startMs - b.startMs);
+    const covers = (segments: readonly RecorderSegment[]) => {
+      try {
+        assertBidirectionalCoverage(scope, segments, 0, throughMs);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let history = await this.journal.read(voiceSessionId, scope);
+    let segments = segmentsThrough(history);
+    // A pre-booking checkpoint is sealed before the call ends, when the
+    // ordinary end-of-call segment production (`subscribe`'s own `fork`
+    // callback, driven by a genuine ARI recording completion) has not run
+    // yet. `sealLiveSegments` is the one bridge that can still produce real
+    // segments in that window (paired-recording mode's own live capture
+    // read) -- skipped whenever the journal already covers `throughMs`, so
+    // a replayed/retried seal after the call ended never re-attempts a live
+    // read that would now correctly fail closed.
+    if (!covers(segments) && this.source.sealLiveSegments) {
+      await this.source.sealLiveSegments(voiceSessionId, scope, throughMs, signal);
+      history = await this.journal.read(voiceSessionId, scope);
+      segments = segmentsThrough(history);
+    }
     const manifests = new ConfirmedRecordingManifests(
       new ImmutableRecordingManifests(this.store), ledger,
     );
