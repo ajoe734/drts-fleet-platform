@@ -38,6 +38,7 @@ import type {
   PbxCallAdmission,
 } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import { composeNativeVoiceDuplexSessionFactory } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
 import type {
   PbxWebSocketEvent,
   PbxWebSocketFactory,
@@ -1169,16 +1170,30 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
+    // The transport opening alone is NOT this session's own readiness
+    // (review r4: `connect()` resolves on socket open, strictly before
+    // the provider's own `session.created`) -- only the session config
+    // itself has gone out so far, never the buffered caller audio.
+    expect(
+      transport.sentClientEvents().some((e) => e.type === "input_audio_buffer.append"),
+    ).toBe(false);
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+    await Promise.resolve();
 
     // The frame buffered before attach was confirmed reached the
-    // provider once the route was actually created and its own duplex
-    // session finished connecting -- never dropped.
+    // provider once the route was actually created and the provider's
+    // own session actually reported ready -- never dropped, and never
+    // sent early just because the socket opened.
     expect(transport.sentClientEvents().at(-1)).toMatchObject({
       type: "input_audio_buffer.append",
     });
   });
 
-  it("regression (UV-NATIVE-002 review r3, connect lifecycle): a route created through the real bridge queues caller audio instead of throwing while its own native duplex session is still connecting, and flushes it once connect() resolves", async () => {
+  it("regression (UV-NATIVE-002 review r3, connect lifecycle): a route created through the real bridge queues caller audio instead of throwing while its own native duplex session is still connecting, and flushes it once the provider's own session actually reports ready", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
     const { createDuplexSession, transports } =
@@ -1206,6 +1221,20 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     transport.open();
     await Promise.resolve();
     await Promise.resolve();
+    await Promise.resolve();
+    // Still queued (review r4): the socket opening alone is not this
+    // session's own readiness -- `connect()` resolves here, strictly
+    // before the provider's own `session.created`; only the session
+    // config itself has gone out so far.
+    expect(
+      transport.sentClientEvents().some((e) => e.type === "input_audio_buffer.append"),
+    ).toBe(false);
+
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
     await Promise.resolve();
 
     expect(transport.sentClientEvents().at(-1)).toMatchObject({
@@ -1292,6 +1321,297 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
       sentAudioMs: 20,
       queuedAudioMs: 0,
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r4, discard accounting): a barge-in flush while audio is still queued behind the real chan_websocket MEDIA_XOFF settles that chunk's own queuedAudioMs to zero, rather than leaving it reported as queued forever just because it was discarded instead of transmitted", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    const frame = new Uint8Array(160).fill(7);
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from(frame).toString("base64"),
+    });
+
+    const route = bridge.get("call-sess-1")!;
+    // Accepted into the fence but still behind MEDIA_XOFF -- never on the
+    // real wire yet.
+    expect(mediaSocket.sent).not.toContainEqual(frame);
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
+      queuedAudioMs: 20,
+    });
+
+    // The caller barge-in: no MEASURED playback cursor exists yet, so this
+    // takes `fence.localClear()`'s own path -- the real FLUSH_MEDIA wire
+    // command, discarding the still-queued chunk rather than ever sending
+    // it.
+    mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME });
+
+    expect(mediaSocket.sent).toContainEqual(buildFlushMediaCommand());
+    // Never reached the wire -- discarded, not transmitted.
+    expect(mediaSocket.sent).not.toContainEqual(frame);
+    // The discarded chunk's own 20ms settles out of `queuedAudioMs`
+    // instead of staying reported as queued forever (the prior
+    // regression: it stayed at 20 here even though the chunk could never
+    // transmit) -- and is never credited to `sentAudioMs` either.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
+      queuedAudioMs: 0,
+      outcome: "cleared",
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r4, bounded-queue eviction accounting): a chunk evicted from the real chan_websocket's own bounded backpressure queue settles its own queuedAudioMs to zero instead of staying reported as queued after the remaining frames reach the wire", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+
+    const route = bridge.get("call-sess-1")!;
+    const frame = new Uint8Array(160).fill(9);
+    // One more than `ExternalMediaSocket`'s own `MAX_QUEUED_AUDIO_FRAMES`
+    // (200) -- the 201st push evicts the OLDEST still-queued frame to make
+    // room, all while MEDIA_XOFF stays asserted so none of them ever
+    // reach the wire on their own.
+    for (let i = 0; i < 201; i += 1) {
+      transport.serverEvent({
+        event_id: `evt_audio_${i}`,
+        type: "response.output_audio.delta",
+        response_id: "resp_1",
+        item_id: "item_1",
+        output_index: 0,
+        content_index: 0,
+        delta: Buffer.from(frame).toString("base64"),
+      });
+    }
+    // The evicted (oldest) frame's own 20ms already settled out of
+    // `queuedAudioMs` -- 200 * 20ms remain queued, not 201 * 20ms (the
+    // prior regression: the evicted frame's 20ms stayed stuck as queued
+    // even after it could never reach the wire).
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
+      queuedAudioMs: 4_000,
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XON" });
+
+    // Only the 200 frames that survived eviction actually drained to the
+    // real wire, and only those are counted as sent -- queuedAudioMs
+    // settles fully to zero rather than leaving the evicted frame's own
+    // 20ms stranded there.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 4_000,
+      queuedAudioMs: 0,
+    });
+  });
+});
+
+describe("UV-NATIVE-002: NativeVoiceCallRoute session-ready drain (review r4)", () => {
+  it("caller audio arriving after the transport's own 'open' but before the provider's own 'session.created' is buffered, and drains in order the instant the provider's session actually reports ready -- never flushed early just because connect() resolved on socket open, and never dropped once ready", async () => {
+    const order: string[] = [];
+    const pbx = new FakePbxPort(order);
+    const transports: OrderedFakeTransport[] = [];
+    let duplexSession!: OpenAiRealtimeDuplexSession;
+
+    const route = new NativeVoiceCallRoute({
+      sessionId: "call-sess-1",
+      scopeId: "scope-1",
+      principalId: "native_voice_provider",
+      pbx,
+      outputSampleRateHz: 8000,
+      createDuplexSession: (fence) => {
+        const factory: NativeVoiceTransportFactory = (url, headers) => {
+          const transport = new OrderedFakeTransport(url, headers, order);
+          transports.push(transport);
+          return transport;
+        };
+        duplexSession = new OpenAiRealtimeDuplexSession(
+          factory,
+          "wss://api.openai.test/v1/realtime?model=test",
+          "test-token",
+          DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+          { fence },
+        );
+        return duplexSession;
+      },
+    });
+
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // `connect()` has already resolved (the transport is open), but this
+    // route's own session is not actually ready yet -- `isConnected()`
+    // must reflect the provider's own `session.created`, never just the
+    // socket (review r4: `1012-session-ready-across-event-loop.json`).
+    expect(route.isConnected()).toBe(false);
+
+    // 0xFE/0xFD mu-law decode near-zero (quiet, like `QUIET_FRAME` above)
+    // -- deliberately chosen so this test exercises only the drain
+    // ordering, never this route's own VAD/barge-in path.
+    const firstFrame = new Uint8Array(160).fill(254);
+    route.handleInboundAudio(firstFrame);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Buffered, not sent -- only the session config itself (sent on
+    // 'open') has gone out; the provider has not reported its session
+    // ready yet, regardless of how many microtask turns pass.
+    expect(
+      transport
+        .sentClientEvents()
+        .some((e) => e.type === "input_audio_buffer.append"),
+    ).toBe(false);
+
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+    await Promise.resolve();
+
+    expect(route.isConnected()).toBe(true);
+    // The buffered frame reached the provider, in order, the instant the
+    // session actually became ready -- never dropped by the premature
+    // flush this review fixed (tied to the transport's own 'open').
+    const appendedAfterReady = transport
+      .sentClientEvents()
+      .filter((e) => e.type === "input_audio_buffer.append");
+    expect(appendedAfterReady).toHaveLength(1);
+    expect(
+      Buffer.from(appendedAfterReady[0]!.audio as string, "base64")[0],
+    ).toBe(254);
+
+    const secondFrame = new Uint8Array(160).fill(253);
+    route.handleInboundAudio(secondFrame);
+
+    const appendedAfterNextFrame = transport
+      .sentClientEvents()
+      .filter((e) => e.type === "input_audio_buffer.append");
+    expect(appendedAfterNextFrame).toHaveLength(2);
+    expect(
+      Buffer.from(appendedAfterNextFrame[1]!.audio as string, "base64")[0],
+    ).toBe(253);
+  });
+});
+
+describe("UV-NATIVE-002: composeNativeVoiceDuplexSessionFactory (the CLI entry point's own provider factory, review r4)", () => {
+  it("stays unconfigured (undefined) with no transport factory injected, even with every env var set -- the real CLI entry point supplies none today", () => {
+    const factory = composeNativeVoiceDuplexSessionFactory({
+      env: { VOICE_NATIVE_REALTIME_API_KEY: "sk-test-token" },
+    });
+    expect(factory).toBeUndefined();
+  });
+
+  it("stays unverified (undefined) with a transport factory injected but no authorization token configured", () => {
+    const order: string[] = [];
+    const transportFactory: NativeVoiceTransportFactory = (url, headers) =>
+      new OrderedFakeTransport(url, headers, order);
+    const factory = composeNativeVoiceDuplexSessionFactory({
+      env: {},
+      transportFactory,
+    });
+    expect(factory).toBeUndefined();
+  });
+
+  it("composes a real OpenAiRealtimeDuplexSession once BOTH a transport factory and an authorization token are explicitly configured -- proven by substituting an in-memory transport, never a live network one -- with the provider's own VAD auto-interruption explicitly disabled while normal end-of-turn response creation stays on", async () => {
+    const order: string[] = [];
+    const transports: OrderedFakeTransport[] = [];
+    const transportFactory: NativeVoiceTransportFactory = (url, headers) => {
+      const transport = new OrderedFakeTransport(url, headers, order);
+      transports.push(transport);
+      return transport;
+    };
+    const factory = composeNativeVoiceDuplexSessionFactory({
+      env: { VOICE_NATIVE_REALTIME_API_KEY: "sk-test-token" },
+      transportFactory,
+    });
+    expect(factory).toBeDefined();
+
+    const sink: VoiceMediaOutputSink = { clear: () => {}, write: () => {} };
+    const fence = new VoiceMediaOutputFence({
+      sessionId: "sess-1",
+      scopeId: "scope-1",
+      sink,
+      maxBufferedAudioMs: 10_000,
+      initialOwner: "ai",
+      initialPrincipalId: "native_voice_provider",
+    });
+    const session = factory!("call-sess-1", fence);
+    expect(session).toBeInstanceOf(OpenAiRealtimeDuplexSession);
+
+    const connectPromise = session.connect();
+    const transport = transports[0]!;
+    transport.open();
+    await connectPromise;
+
+    // The explicit `session.update` this composition's own profile sends
+    // -- never the provider's own documented `interrupt_response: true`
+    // default (`first-observation.json`), which would let the provider
+    // independently auto-cancel on its own VAD and race this worker's own
+    // fence-ordered barge-in; `create_response` stays on so normal
+    // end-of-turn response creation is never also suppressed by that same
+    // change.
+    const sessionUpdate = transport.sentClientEvents()[0];
+    expect(sessionUpdate).toMatchObject({ type: "session.update" });
+    expect(
+      (sessionUpdate as { session: { audio: { input: { turn_detection: unknown } } } })
+        .session.audio.input.turn_detection,
+    ).toMatchObject({
+      type: "server_vad",
+      create_response: true,
+      interrupt_response: false,
     });
   });
 });

@@ -28,19 +28,26 @@ export interface VoiceMediaOutputSink {
    *
    * Returns `"queued"` when this exact chunk was accepted but has NOT yet
    * reached the wire (e.g. held behind a PBX leg's own `MEDIA_XOFF`
-   * backpressure) -- in that case `onTransmitted`, if given, must be
-   * called exactly once, later, the instant this exact chunk actually
-   * transmits, and never otherwise. Any other return (including `void`,
-   * every sink's contract before this) means the chunk was already handed
-   * off; `onTransmitted` must then never be called (the fence already
-   * counts it as sent). UV-NATIVE-002: "XOFF 尚未出 socket 的音訊應保留為
-   * queued，等實際傳送後才計 sent" -- a sink that cannot distinguish the
-   * two still satisfies this by simply never returning `"queued"`.
+   * backpressure) -- in that case exactly ONE of `onTransmitted`/
+   * `onDiscarded`, if given, must be called exactly once, later: `onTransmitted`
+   * the instant this exact chunk actually transmits, `onDiscarded` if it
+   * is instead dropped without ever reaching the wire (e.g. a barge-in
+   * flush, or bounded-queue eviction under sustained backpressure) --
+   * never both, and never neither (UV-NATIVE-002 review r4: a discarded
+   * queued chunk must settle out of `queuedAudioMs` too, not stay
+   * reported as queued forever just because it was never sent). Any other
+   * return (including `void`, every sink's contract before this) means
+   * the chunk was already handed off; neither callback must then ever be
+   * called (the fence already counts it as sent). UV-NATIVE-002: "XOFF
+   * 尚未出 socket 的音訊應保留為 queued，等實際傳送後才計 sent" -- a sink
+   * that cannot distinguish the two still satisfies this by simply never
+   * returning `"queued"`.
    */
   write(
     chunk: Uint8Array,
     access: VoiceMediaAccess,
     onTransmitted?: () => void,
+    onDiscarded?: () => void,
   ): void | "queued";
 }
 
@@ -275,12 +282,30 @@ export class VoiceMediaOutputFence {
       );
       trackedPlayback.sentAudioMs += durationMs;
     };
+    // The discard counterpart: fires at most once, later, if the sink
+    // instead drops this exact queued chunk without ever transmitting it
+    // (a barge-in flush, or bounded-queue eviction). Only ever releases
+    // `queuedAudioMs` -- a dropped chunk must never be credited to
+    // `sentAudioMs` just because it settled (UV-NATIVE-002 review r4).
+    const markDiscarded = () => {
+      if (settled) return;
+      settled = true;
+      trackedPlayback.queuedAudioMs = Math.max(
+        0,
+        trackedPlayback.queuedAudioMs - durationMs,
+      );
+    };
     let sinkResult: void | "queued";
     try {
       // This is immediately preceded by an access check.  The concrete sink
       // receives the same token so an async/provider-facing implementation can
       // apply its own final fence before it sends the chunk.
-      sinkResult = this.options.sink.write(bytes, access, markTransmitted);
+      sinkResult = this.options.sink.write(
+        bytes,
+        access,
+        markTransmitted,
+        markDiscarded,
+      );
     } catch {
       // A disconnected CTI cannot establish whether this chunk played. Keep
       // that uncertainty explicit and do not account it as queued audio.

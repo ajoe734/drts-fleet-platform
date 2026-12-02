@@ -53,6 +53,7 @@ export class ExternalMediaSocket {
   private readonly queue: Array<{
     chunk: Uint8Array;
     onTransmitted?: () => void;
+    onDiscarded?: () => void;
   }> = [];
   private closed = false;
 
@@ -133,17 +134,29 @@ export class ExternalMediaSocket {
    * socket immediately. `onTransmitted`, given only in the `"queued"`
    * case, fires later -- exactly once, from `flushQueue` -- the instant
    * THIS frame actually reaches the wire; a frame dropped by the
-   * bounded-queue eviction below, or one abandoned in `flush()`, never
-   * fires it (UV-NATIVE-002: a discarded frame must never be reported
-   * sent). */
-  sendAudio(chunk: Uint8Array, onTransmitted?: () => void): void | "queued" {
-    if (this.closed) return "queued";
+   * bounded-queue eviction below, or one abandoned in `flush()`, instead
+   * fires `onDiscarded` exactly once (never `onTransmitted` -- UV-NATIVE-002:
+   * a discarded frame must never be reported sent, but must still settle
+   * out of the caller's own "queued" accounting rather than staying
+   * reported as queued forever). */
+  sendAudio(
+    chunk: Uint8Array,
+    onTransmitted?: () => void,
+    onDiscarded?: () => void,
+  ): void | "queued" {
+    if (this.closed) {
+      onDiscarded?.();
+      return "queued";
+    }
     if (!this.ready || this.paused) {
-      this.queue.push(
-        onTransmitted ? { chunk, onTransmitted } : { chunk },
-      );
+      this.queue.push({
+        chunk,
+        ...(onTransmitted ? { onTransmitted } : {}),
+        ...(onDiscarded ? { onDiscarded } : {}),
+      });
       while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
-        this.queue.shift();
+        const evicted = this.queue.shift();
+        evicted?.onDiscarded?.();
       }
       return "queued";
     }
@@ -165,7 +178,8 @@ export class ExternalMediaSocket {
    * flush from one it could not verify.
    */
   flush(): void {
-    this.queue.length = 0;
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) entry.onDiscarded?.();
     if (this.closed) {
       throw new Error(
         "pbx_media_flush_failed: ExternalMediaSocket is already closed.",

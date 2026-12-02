@@ -47,11 +47,15 @@ export interface NativePbxAudioPort {
    * the `"queued"` case, fires later -- exactly once -- the instant this
    * exact frame actually reaches the wire (UV-NATIVE-002 XOFF/XON
    * sent-accounting: a queued frame must never be counted as sent until
-   * then). */
+   * then). `onDiscarded`, given only for the `"queued"` case, fires
+   * exactly once instead whenever this exact frame is dropped without
+   * ever reaching the wire (a barge-in flush, or bounded-queue eviction)
+   * -- never both, and never neither. */
   sendAudio(
     sessionId: string,
     chunk: Uint8Array,
     onTransmitted?: () => void,
+    onDiscarded?: () => void,
   ): void | "queued";
   /** Discards `sessionId`'s locally queued outbound audio and asks the PBX
    * to discard its own already-buffered audio for this leg. May throw if
@@ -120,8 +124,13 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => options.pbx.flush(options.sessionId),
-      write: (chunk, _access, onTransmitted) =>
-        options.pbx.sendAudio(options.sessionId, chunk, onTransmitted),
+      write: (chunk, _access, onTransmitted, onDiscarded) =>
+        options.pbx.sendAudio(
+          options.sessionId,
+          chunk,
+          onTransmitted,
+          onDiscarded,
+        ),
     };
     this.fence = new VoiceMediaOutputFence({
       sessionId: options.sessionId,
@@ -200,16 +209,30 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  /** Forwards every frame queued by `handleInboundAudio` while `connect()`
-   * was still pending, in order, once it resolves. A no-op if this route
-   * was already closed (or the session already terminated) by the time
-   * that happens -- never sends into a session that can no longer accept
-   * it. */
+  /** Forwards every frame queued by `handleInboundAudio` while the
+   * provider was not yet actually ready, in order, once it is. A no-op if
+   * this route was already closed (or the session already terminated) by
+   * the time that happens -- never sends into a session that can no
+   * longer accept it. Also a no-op if the session is not YET actually
+   * connected: this is called both from `connect()`'s own continuation
+   * (UV-NATIVE-002 review r3) -- which, for `OpenAiRealtimeDuplexSession`,
+   * resolves as soon as the transport socket itself opens, strictly
+   * BEFORE the provider's own `session.created`/`session_ready` (review
+   * r4: `1012-session-ready-across-event-loop.json` -- a premature flush
+   * here previously sent buffered audio the instant the socket opened,
+   * racing the provider's own session setup, and then never drained
+   * anything buffered in the gap once `session_ready` actually fired,
+   * since nothing re-triggered it) -- and from the `"session_ready"` event
+   * below, which is this route's own actual readiness signal. Checking
+   * `isConnected()` here, rather than trusting either caller's own timing,
+   * makes both call sites safe no-ops except the one where the provider
+   * is genuinely ready to receive audio. */
   private flushPendingInboundAudio(): void {
     if (this.closed || this.duplexSession.isTerminated()) {
       this.pendingInboundAudio.length = 0;
       return;
     }
+    if (!this.duplexSession.isConnected()) return;
     const frames = this.pendingInboundAudio.splice(
       0,
       this.pendingInboundAudio.length,
@@ -294,6 +317,14 @@ export class NativeVoiceCallRoute {
 
   private handleDuplexEvent(event: NativeVoiceDuplexEvent): void {
     switch (event.kind) {
+      case "session_ready":
+        // The provider's own actual readiness signal (UV-NATIVE-002
+        // review r4) -- distinct from `connect()` merely resolving (see
+        // `flushPendingInboundAudio`'s own doc). Drains, in order, any
+        // caller audio that arrived in the gap between the transport
+        // opening and the provider confirming its session.
+        this.flushPendingInboundAudio();
+        return;
       case "response_started":
         this.activeResponseId = event.responseId;
         return;

@@ -164,18 +164,24 @@ export class PbxGateway extends EventEmitter {
    * the wire (UV-NATIVE-002: "XOFF 尚未出 socket 的音訊應保留為
    * queued，等實際傳送後才計 sent" -- a caller (`VoiceMediaOutputFence.
    * writeEncoded`'s own sink) must never count a merely-queued frame as
-   * sent). */
+   * sent). `onDiscarded`, if given, fires exactly once instead whenever
+   * this exact frame is dropped without ever reaching the wire -- never
+   * both, and never neither, for a `"queued"` return. */
   sendAudio(
     sessionId: string,
     chunk: Uint8Array,
     onTransmitted?: () => void,
+    onDiscarded?: () => void,
   ): void | "queued" {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId
       ? this.mediaSockets.get(connectionId)
       : undefined;
-    if (!socket) return "queued";
-    return socket.sendAudio(chunk, onTransmitted);
+    if (!socket) {
+      onDiscarded?.();
+      return "queued";
+    }
+    return socket.sendAudio(chunk, onTransmitted, onDiscarded);
   }
 
   /** UV-NATIVE-002 barge-in: discards this session's locally queued
