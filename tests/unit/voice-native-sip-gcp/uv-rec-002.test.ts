@@ -2257,6 +2257,73 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     }
   });
 
+  it("never attempts a live paired read (or any new durable write) when the confirmation ledger has no receipt at all for this exact binding", async () => {
+    const channelId = "chan-live-checkpoint-no-receipt";
+    const sessionId = `session-${channelId}`;
+    const scope = { ...SCOPE, legId: `fixture-leg-${channelId}` };
+    const storage = new FakeGcsStorage();
+    const store = new ObjectStoreRecorderObjectStore(makeGcsClient(storage));
+    const rows: VoiceRecordingContinuationEvent[] = [];
+    const journal: RecordingContinuationJournal = {
+      read: async () => structuredClone(rows),
+      append: async (_id, event) => {
+        rows.push(structuredClone(event));
+        return event;
+      },
+    };
+    let reads = 0;
+    class PairedRecordingAriClient extends DirectionalRecordingAriClient {
+      async armPairedRecording() {}
+
+      async readPairedRecording(channelId: string, captureId: string) {
+        reads++;
+        return {
+          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
+          utcStart: START, utcEnd: END,
+          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+        };
+      }
+
+      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+        return {
+          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
+          utcStart: START, utcEnd: endedAt,
+          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+        };
+      }
+    }
+    const ari = new PairedRecordingAriClient();
+    const gateway = makeGateway(ari, undefined, true);
+    const source = createPbxRecordingContinuationSource(gateway, journal);
+    const continuation = new RecordingContinuation(store, journal, source);
+    const subscription = continuation.attach(sessionId, scope);
+    const origin = Date.parse(START);
+    const binding: ConfirmationBinding = {
+      scope, snapshotHash: "a".repeat(64), readbackPlaybackId: "fixture-readback", mediaEpoch: 4,
+    };
+    const ledger = { resolve: async () => null };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await attachCallMedia(ari, gateway, channelId, sessionId);
+      vi.setSystemTime(origin);
+      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
+      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
+      await continuation.recordAdmission(sessionId, scope, admission, "admission");
+      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+
+      vi.setSystemTime(origin + 1_000);
+      await expect(continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
+      )).rejects.toThrow("Missing trusted confirmation receipt");
+      expect(reads).toBe(0);
+      expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
+    } finally {
+      subscription.close();
+      gateway.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("seals both directions and closes once both ARI recordings genuinely finish and the call ends -- fork/closed activate for real, ingress rejects any other scope or credential", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-1";
