@@ -394,3 +394,108 @@
 +}
 +
 +#endif
+--- a/main/channel.c
++++ b/main/channel.c
+@@ -74,0 +75,3 @@
++#include "asterisk/alaw.h"
++#include "asterisk/ulaw.h"
++#include "asterisk/drts_carrier_write.h"
+@@ -5112,0 +5116,44 @@
++}
++
++static __thread struct drts_carrier_write *drts_carrier_write_probe;
++
++struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write)
++{
++	struct drts_carrier_write *previous = drts_carrier_write_probe;
++
++	drts_carrier_write_probe = write;
++	return previous;
++}
++
++struct drts_carrier_write *ast_drts_carrier_write_current(void)
++{
++	return drts_carrier_write_probe;
++}
++
++int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame)
++{
++	const unsigned char *payload;
++	int alaw;
++	unsigned int i;
++
++	if (!write->expected_outbound || frame->frametype != AST_FRAME_VOICE ||
++		frame->samples != DRTS_PAIRED_WINDOW_SAMPLES ||
++		frame->datalen != DRTS_PAIRED_WINDOW_SAMPLES || !frame->data.ptr) {
++		return 0;
++	}
++
++	alaw = ast_format_cmp(frame->subclass.format, ast_format_alaw) == AST_FORMAT_CMP_EQUAL;
++	if (!alaw && ast_format_cmp(frame->subclass.format, ast_format_ulaw) != AST_FORMAT_CMP_EQUAL) {
++		return 0;
++	}
++
++	payload = frame->data.ptr;
++	for (i = 0; i < DRTS_PAIRED_WINDOW_SAMPLES; ++i) {
++		unsigned char expected = alaw
++			? AST_LIN2A(write->expected_outbound[i]) : AST_LIN2MU(write->expected_outbound[i]);
++		if (payload[i] != expected) {
++			return 0;
++		}
++	}
++
++	return 1;
+--- a/res/res_rtp_asterisk.c
++++ b/res/res_rtp_asterisk.c
+@@ -37,0 +38 @@
++#include "asterisk/drts_carrier_write.h"
+@@ -5292,0 +5294,2 @@
++		struct drts_carrier_write *paired_write;
++		int paired_matches = 0;
+@@ -5339,0 +5343,8 @@
++		paired_write = ast_drts_carrier_write_current();
++		if (paired_write && strcmp(paired_write->carrier_id, ast_rtp_instance_get_channel_id(instance))) {
++			paired_write = NULL;
++		}
++		if (paired_write) {
++			/* Inspect the plaintext before the RTP/SRTP transport can change it. */
++			paired_matches = ast_drts_carrier_write_matches(paired_write, frame);
++		}
+@@ -5340,0 +5352,10 @@
++		if (paired_write && !ice && res >= packet_len) {
++			/* UDP accepted the carrier datagram. Short, deferred and failed writes
++			 * do not advance the witness for a pilot sample window. */
++			if (paired_write->observations < 2) {
++				paired_write->observations++;
++			}
++			paired_write->matched = paired_write->observations == 1 && paired_matches;
++			paired_write->sequence = seqno;
++			paired_write->timestamp = rtp->lastts;
++		}
+--- /dev/null
++++ b/include/asterisk/drts_carrier_write.h
+@@ -0,0 +1,24 @@
++#ifndef _ASTERISK_DRTS_CARRIER_WRITE_H
++#define _ASTERISK_DRTS_CARRIER_WRITE_H
++
++#include <stdint.h>
++#include "asterisk/drts_paired_clock.h"
++
++struct ast_frame;
++
++/* This stack-owned witness is scoped to one write on the carrier thread.
++ * The input PCM remains owned by the caller for the duration. */
++struct drts_carrier_write {
++	const char *carrier_id;
++	const int16_t *expected_outbound;
++	unsigned int observations;
++	uint32_t timestamp;
++	uint16_t sequence;
++	int matched;
++};
++
++struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write);
++struct drts_carrier_write *ast_drts_carrier_write_current(void);
++int ast_drts_carrier_write_matches(const struct drts_carrier_write *write, const struct ast_frame *frame);
++
++#endif
