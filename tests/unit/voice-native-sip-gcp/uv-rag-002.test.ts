@@ -37,6 +37,7 @@ import {
   sanitizePassengerKnowledgeToolResult,
   sourceVersionsOf,
   type PassengerKnowledgeAuditEntry,
+  type PassengerKnowledgeAuditSink,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-tool";
 import type {
   PassengerKnowledgeCandidate,
@@ -880,7 +881,7 @@ function buildGateway(opts: {
   session?: VoiceSessionRecord;
   resourceScope?: VoiceResourceScopeRecord;
   search?: ReturnType<typeof vi.fn>;
-  audit?: ReturnType<typeof vi.fn>;
+  audit?: PassengerKnowledgeAuditSink;
   headers?: Record<string, string | string[] | undefined>;
 }) {
   const session = opts.session ?? gatewaySession();
