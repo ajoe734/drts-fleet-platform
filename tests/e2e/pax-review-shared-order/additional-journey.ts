@@ -156,6 +156,20 @@ export async function prepareBooking(
   prerequisiteInfo?: TestInfo,
 ) {
   await page.goto(`${PAX}/`);
+  await fillBookingForm(
+    page,
+    paymentMethodId,
+    verifyPrerequisites,
+    prerequisiteInfo,
+  );
+}
+
+export async function fillBookingForm(
+  page: Page,
+  paymentMethodId: string,
+  verifyPrerequisites = false,
+  prerequisiteInfo?: TestInfo,
+) {
   const ack = page.getByRole("button", { name: "我已閱讀並同意", exact: true });
   // The plan header shows 建立乘車需求, or 費用與優惠說明 on the first-use
   // fee gate (附錄 E-19a). Settings load separately; wait for the actual
@@ -242,6 +256,10 @@ export async function book(
     verifyPrerequisites,
     prerequisiteInfo,
   );
+  return confirmBooking(page, unpaidRejection);
+}
+
+export async function confirmBooking(page: Page, unpaidRejection = false) {
   const created = page.waitForResponse(
     (r) =>
       r.url().endsWith("/passenger-app/rides") &&
