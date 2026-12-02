@@ -75,13 +75,11 @@ export interface RecordingSegmentReadyPayload {
   bytes: Uint8Array;
   /** Whole milliseconds covered by the stored PCM frames. */
   durationMs: number;
-  /** The single wall-clock instant this call's directional recordings were
-   * both armed, shared by both directions so `assertBidirectionalCoverage`'s
-   * "Discontinuous UTC mapping" check (both segments must resolve to the
-   * same `utcStart - startMs` origin) is satisfied by construction, not by
-   * coincidence of two independently-reported ARI timestamps. */
+  /** Sample zero reported by the paired recorder, or the legacy spool start. */
   recordingStartedAt: string;
   name: string;
+  /** Both tracks of this capture are raw mono 8 kHz PCM from one verified spool. */
+  pairedCaptureId?: string;
 }
 
 function toRecordingChannel(direction: "in" | "out"): RecordingChannel {
@@ -99,14 +97,19 @@ function remainingTrack(
   payload: RecordingSegmentReadyPayload,
   prefix: readonly RecorderSegment[],
 ): { startMs: number; bytes: Uint8Array } {
-  if (prefix.length === 0) return { startMs: 0, bytes: payload.bytes };
+  if (!payload.pairedCaptureId && prefix.length === 0) {
+    return { startMs: 0, bytes: payload.bytes };
+  }
 
-  const pcm = getAsteriskWavPcm(payload.bytes, "closed");
+  const pcm = payload.pairedCaptureId ? payload.bytes : getAsteriskWavPcm(payload.bytes, "closed");
   const bytesPerMs = ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES / 1000;
   const origin = Date.parse(payload.recordingStartedAt);
   if (
-    !pcm || !Number.isFinite(origin) ||
-    Math.floor(pcm.byteLength / bytesPerMs) !== payload.durationMs
+    !pcm || !Number.isFinite(origin) || !Number.isSafeInteger(payload.durationMs) ||
+    payload.durationMs <= 0 ||
+    (payload.pairedCaptureId
+      ? pcm.byteLength !== payload.durationMs * bytesPerMs
+      : Math.floor(pcm.byteLength / bytesPerMs) !== payload.durationMs)
   ) throw new RecordingEvidenceError("Closed PBX recording timeline is invalid");
 
   let throughMs = 0;
@@ -120,7 +123,7 @@ function remainingTrack(
     ) throw new RecordingEvidenceError("Closed PBX recording conflicts with the sealed timeline");
 
     const recorded = pcm.subarray(startMs * bytesPerMs, endMs * bytesPerMs);
-    const legacyWholeWav = startMs === 0 && endMs === payload.durationMs &&
+    const legacyWholeWav = !payload.pairedCaptureId && startMs === 0 && endMs === payload.durationMs &&
       segment.byteLength === payload.bytes.byteLength &&
       segment.checksum === recordingChecksum(payload.bytes);
     if (!legacyWholeWav && (
@@ -139,6 +142,7 @@ function remainingTrack(
 
 interface TrackedSession {
   scope: RecordingScope;
+  pairedCaptureId?: string | null;
   callbacks: {
     fork(event: {
       credential: string;
@@ -376,6 +380,8 @@ export function createPbxRecordingContinuationSource(
           return;
         }
         tracked.recordingStartedAt ??= payload.recordingStartedAt;
+        const pairedCaptureId = payload.pairedCaptureId ?? null;
+        if (tracked.pairedCaptureId === undefined) tracked.pairedCaptureId = pairedCaptureId;
         const segment: TrackedSegment = {
           channel,
           endMs: payload.durationMs,
@@ -405,7 +411,8 @@ export function createPbxRecordingContinuationSource(
             const origin = Date.parse(payload.recordingStartedAt);
             if (
               sessions.get(voiceSessionId) !== tracked ||
-              tracked.recordingStartedAt !== payload.recordingStartedAt
+              tracked.recordingStartedAt !== payload.recordingStartedAt ||
+              tracked.pairedCaptureId !== pairedCaptureId
             ) throw new RecordingEvidenceError("Closed PBX recording source has changed");
             const tail = remainingTrack(payload, prefix);
             if (tail.startMs === payload.durationMs) return;

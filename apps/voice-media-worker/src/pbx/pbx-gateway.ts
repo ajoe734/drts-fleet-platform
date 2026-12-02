@@ -24,6 +24,7 @@ export interface PbxGatewayConfig {
   stasisAppName: string;
   carrierEndpointName: string;
   negotiatedFormat: string;
+  pairedRecording?: boolean;
   ariHttpBaseUrl: string;
   ariWsBaseUrl: string;
   ariUsername: string;
@@ -63,6 +64,7 @@ export class PbxGateway extends EventEmitter {
       stasisAppName: config.stasisAppName,
       carrierEndpointName: config.carrierEndpointName,
       negotiatedFormat: config.negotiatedFormat,
+      pairedRecording: config.pairedRecording ?? false,
       attachRecording,
     });
 
@@ -200,6 +202,10 @@ export class PbxGateway extends EventEmitter {
     this.mediaSockets.get(connectionId)?.close();
     this.mediaSockets.delete(connectionId);
     this.sessionToConnection.delete(sessionId);
+  }
+
+  readActivePairedRecording(sessionId: string, carrierLegId: string, signal: AbortSignal) {
+    return this.controller.readActivePairedRecording(sessionId, carrierLegId, signal);
   }
 
   /** Sends one outbound (worker -> carrier) audio frame for an attached
@@ -377,6 +383,7 @@ export function createPbxGatewayFromEnv(
       stasisAppName,
       carrierEndpointName,
       negotiatedFormat,
+      pairedRecording: env.VOICE_PBX_PAIRED_RECORDING === "true",
       ariHttpBaseUrl,
       ariWsBaseUrl,
       ariUsername,

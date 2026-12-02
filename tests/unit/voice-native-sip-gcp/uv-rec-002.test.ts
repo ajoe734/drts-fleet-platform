@@ -12,7 +12,7 @@ import type {
   RecordChannelParams,
 } from "../../../apps/voice-media-worker/src/pbx/ari-client";
 import type { AriChannel } from "../../../apps/voice-media-worker/src/pbx/ari-events";
-import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
+import { AriHttpClient, AriHttpError } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import {
   StasisCallController,
   type PbxAdmissionPort,
@@ -1745,6 +1745,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   function makeGateway(
     ari: DirectionalRecordingAriClient,
     attachRecording: PbxRecordingAttacher = async () => ({ close() {} }),
+    pairedRecording = false,
   ) {
     const admissionPort: PbxAdmissionPort = {
       admitCall: async ({ providerCallId }) => ({
@@ -1763,6 +1764,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     return new PbxGateway(
       {
         ...CONTROLLER_OPTIONS,
+        pairedRecording,
         ariHttpBaseUrl: "http://fixture-ari.invalid",
         ariWsBaseUrl: "ws://fixture-ari.invalid",
         ariUsername: "fixture-user",
@@ -1844,7 +1846,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
-  it.each(["matching", "rewritten-prefix", "different-origin"] as const)(
+  it.each(["matching", "rewritten-prefix", "different-origin", "paired", "paired-rewritten-prefix"] as const)(
     "keeps the pre-booking segment generations through a genuine hangup (%s)",
     async (mode) => {
       const channelId = "chan-prefix-finalization";
@@ -1865,8 +1867,46 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           return event;
         },
       };
-      const ari = new DirectionalRecordingAriClient();
-      const gateway = makeGateway(ari);
+      const paired = mode === "paired" || mode === "paired-rewritten-prefix";
+      const matchesPrefix = mode === "matching" || mode === "paired";
+      const fixture = {
+        armed: undefined as { channelId: string; captureId: string } | undefined,
+        terminalReads: 0,
+      };
+      class PairedRecordingAriClient extends DirectionalRecordingAriClient {
+        async armPairedRecording(channelId: string, captureId: string) {
+          fixture.armed = { channelId, captureId };
+        }
+
+        async readPairedRecording(channelId: string, captureId: string) {
+          expect(fixture.armed).toEqual({ channelId, captureId });
+          return {
+            carrierChannelId: channelId,
+            captureId,
+            startMs: 0,
+            endMs: 1_000,
+            utcStart: START,
+            utcEnd: END,
+            inbound: new Uint8Array(16_000).fill(17),
+            outbound: new Uint8Array(16_000).fill(29),
+          };
+        }
+
+        async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+          expect(fixture.armed).toEqual({ channelId, captureId });
+          expect(endedAt).toEqual(new Date(Date.parse(START) + 2_000).toISOString());
+          if (++fixture.terminalReads === 1) throw new AriHttpError(404, "waiting for provider sidecar");
+          const live = await this.readPairedRecording(channelId, captureId);
+          const inbound = new Uint8Array(32_000).fill(31);
+          const outbound = new Uint8Array(32_000).fill(43);
+          inbound.set(live.inbound);
+          outbound.set(live.outbound);
+          if (mode === "paired-rewritten-prefix") outbound[0] = 255;
+          return { ...live, endMs: 2_000, utcEnd: endedAt, inbound, outbound };
+        }
+      }
+      const ari = paired ? new PairedRecordingAriClient() : new DirectionalRecordingAriClient();
+      const gateway = makeGateway(ari, undefined, paired);
       const source = createPbxRecordingContinuationSource(gateway, journal);
       const continuation = new RecordingContinuation(store, journal, source);
       const subscription = continuation.attach(sessionId, scope);
@@ -1879,15 +1919,29 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         { track: "outbound", direction: "out", prefix: 29, tail: 43 },
       ] as const;
       vi.useFakeTimers({ toFake: ["Date"] });
-      const expectedFailure = mode !== "matching"
+      const expectedFailure = !matchesPrefix
         ? vi.spyOn(console, "warn").mockImplementation(() => {})
         : undefined;
       try {
         await attachCallMedia(ari, gateway, channelId, sessionId);
+        const readLive = (legId = scope.legId) =>
+          gateway.readActivePairedRecording(sessionId, legId, AbortSignal.timeout(1_000));
+        if (paired) {
+          expect(fixture.armed).toBeUndefined();
+          await expect(readLive()).rejects.toThrow("pbx_paired_recording_unavailable");
+        }
         vi.setSystemTime(mode === "different-origin" ? origin + 50 : origin);
         await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
-        expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
-        expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
+        let live: Awaited<ReturnType<typeof readLive>> | undefined;
+        if (paired) {
+          expect(fixture.armed).toMatchObject({ channelId });
+          expect(ari.calls.some((call) => call.startsWith("snoop:"))).toBe(false);
+          await expect(readLive("another-leg")).rejects.toThrow("pbx_paired_recording_unavailable");
+          live = await readLive();
+        } else {
+          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
+          expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
+        }
         vi.setSystemTime(origin + 1_000);
         const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
         await continuation.recordAdmission(sessionId, scope, admission, "admission");
@@ -1895,7 +1949,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         const saved = await Promise.all(inputs.map(({ track, prefix }) =>
           recorder.seal("fixture-live-prefix", {
             ...scope, channel: track, startMs: 0, endMs: 1_000, utcStart: START, utcEnd: END,
-            bytes: new Uint8Array(16_000).fill(prefix),
+            bytes: live?.[track] ?? new Uint8Array(16_000).fill(prefix),
           }),
         ));
         for (const segment of saved) {
@@ -1921,10 +1975,27 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           ari.storedFiles.set(`rec-${direction}-${sessionId}`, wav);
         }
         const endedAt = new Date(origin + 2_000).toISOString();
+        const carrier = { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` };
+        if (paired) {
+          await gateway.controller.handleEvent({
+            type: "ChannelHangupRequest",
+            application: CONTROLLER_OPTIONS.stasisAppName,
+            channel: carrier,
+            timestamp: endedAt,
+          });
+          await gateway.controller.handleEvent({
+            type: "StasisEnd",
+            application: CONTROLLER_OPTIONS.stasisAppName,
+            channel: { ...carrier, name: "PJSIP/foreign-channel" },
+            timestamp: endedAt,
+          });
+          expect(fixture.terminalReads).toBe(0);
+          await expect(readLive()).rejects.toThrow("pbx_paired_recording_unavailable");
+        }
         await gateway.controller.handleEvent({
           type: "StasisEnd",
           application: CONTROLLER_OPTIONS.stasisAppName,
-          channel: { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` },
+          channel: carrier,
           timestamp: endedAt,
         });
         for (const { direction } of inputs) {
@@ -1933,7 +2004,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           ));
         }
 
-        if (mode !== "matching") {
+        if (!matchesPrefix) {
           await vi.waitFor(() => expect(expectedFailure).toHaveBeenCalled());
           expect(rows.some((row) => row.kind === "closure")).toBe(false);
           await expect(continuation.finalize(sessionId, scope)).rejects.toThrow("Durable call closure unavailable");
@@ -1943,6 +2014,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         await vi.waitFor(() => expect(rows.find((row) => row.kind === "closure")?.payload)
           .toMatchObject({ endedAt, endMs: 2_000, checkpointRefs: [checkpointRef] }));
         const finalized = await continuation.finalize(sessionId, scope, admission);
+        if (paired) expect(fixture.terminalReads).toBe(2);
         const final = await manifests.read(scope, finalized.manifestRef);
         expect(final.finalization?.checkpointRefs).toEqual([checkpointRef]);
         expect(final.segments.filter((segment) => segment.startMs === 0)).toEqual(saved);
