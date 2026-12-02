@@ -204,7 +204,10 @@ class LoadedRuntimeStatusCliTests(unittest.TestCase):
                 if history:
                     reply = json.loads(output.getvalue())["hookSpecificOutput"]
                     self.assertEqual(reply.get("permissionDecision") if event == "PreToolUse" else reply["decision"]["behavior"], "deny")
-                    self.assertIn("Original refusal", output.getvalue())
+                    message = (reply["permissionDecisionReason"] if event == "PreToolUse"
+                               else reply["decision"]["message"])
+                    self.assertEqual(message, "Orchestrator approval denied-status denied the request before the tool ran.\n"
+                                     "The approval queue recorded this reason.\nOriginal refusal")
                     self.assertEqual(history["decision"], "deny")
                 elif event == "PreToolUse":
                     self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["permissionDecision"], "ask")
