@@ -316,7 +316,17 @@ export class VoiceMediaOutputFence {
       // (UV-NATIVE-002 review r6: the budget must bound currently-in-flight
       // audio, not every chunk ever admitted for the life of the call, or a
       // later turn starves on capacity a much earlier turn already drained).
-      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
+      // Guarded to THIS chunk's own admission generation: a barge-in bumps
+      // `this.generation` and resets `this.bufferedAudioMs` to 0 itself
+      // (`localClear`), so a settlement that arrives late for a now-stale
+      // generation must never again touch the counter -- it would release
+      // budget the CURRENT generation never spent, for a chunk the local
+      // queue it came from already drains synchronously on every barge-in
+      // anyway (this guard is the backstop for any sink that someday
+      // doesn't).
+      if (trackedPlayback.generation === this.generation) {
+        this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
+      }
     };
     // The discard counterpart: fires at most once, later, if the sink
     // instead drops this exact queued chunk without ever transmitting it
@@ -330,9 +340,12 @@ export class VoiceMediaOutputFence {
         0,
         trackedPlayback.queuedAudioMs - durationMs,
       );
-      // Same capacity release as `markTransmitted` -- a discarded chunk is
-      // also no longer outstanding (UV-NATIVE-002 review r6).
-      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
+      // Same capacity release (and same stale-generation guard) as
+      // `markTransmitted` -- a discarded chunk is also no longer
+      // outstanding (UV-NATIVE-002 review r6).
+      if (trackedPlayback.generation === this.generation) {
+        this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
+      }
     };
     // Tentatively queued/buffered BEFORE calling the sink below: a sink that
     // cannot actually hold this chunk (no leg attached, or already closed/
@@ -370,12 +383,22 @@ export class VoiceMediaOutputFence {
       return false;
     }
     if (sinkResult !== "queued" && !settled) {
-      // Handed off immediately -- this chunk was never actually queued (or
-      // outstanding), so undo the tentative credits above and book it
-      // straight to sent.
+      // Handed off immediately, with the sink never confirming either way
+      // through a callback -- per this interface's own contract, "already
+      // handed off" with no callback means the fence can never again learn
+      // whether this chunk actually reached (or was dropped by) whatever
+      // the sink does with it next. Book it straight to sent, but -- unlike
+      // a chunk the sink positively confirmed via `markTransmitted` --
+      // leave its `bufferedAudioMs` share permanently consumed: a sink that
+      // supports real settlement reporting (e.g. `ExternalMediaSocket`)
+      // calls `onTransmitted` itself even on an immediate send, which is
+      // what actually frees capacity; one that cannot (e.g. a bare mock)
+      // must stay bounded by cumulative admission, same as before this
+      // method tracked settlement at all (UV-EXEC-009's own established
+      // contract: a sink with no settlement reporting still throttles
+      // total admitted audio).
       playback.queuedAudioMs = Math.max(0, playback.queuedAudioMs - durationMs);
       playback.sentAudioMs += durationMs;
-      this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
     }
     return true;
   }

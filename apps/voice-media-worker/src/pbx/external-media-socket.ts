@@ -151,14 +151,18 @@ export class ExternalMediaSocket {
    * (including when this socket is already `closed`, which drops it
    * outright -- that frame will never transmit, so it must never be
    * reported as sent either); `undefined` means it was handed to the
-   * socket immediately. `onTransmitted`, given only in the `"queued"`
-   * case, fires later -- exactly once, from `flushQueue` -- the instant
-   * THIS frame actually reaches the wire; a frame dropped by the
-   * bounded-queue eviction below, or one abandoned in `flush()`, instead
-   * fires `onDiscarded` exactly once (never `onTransmitted` -- UV-NATIVE-002:
-   * a discarded frame must never be reported sent, but must still settle
-   * out of the caller's own "queued" accounting rather than staying
-   * reported as queued forever). */
+   * socket immediately -- `onTransmitted` still fires synchronously, right
+   * here, for that case too (UV-NATIVE-002 review r6: the caller's own
+   * transport-capacity accounting is released by that callback, not by the
+   * return value, so an immediate send must settle exactly the same as a
+   * queued one, never leaving its own share of capacity stuck as if it
+   * were still outstanding). `onTransmitted` otherwise fires later --
+   * exactly once, from `flushQueue` -- the instant THIS frame actually
+   * reaches the wire; a frame dropped by the bounded-queue eviction below,
+   * or one abandoned in `flush()`, instead fires `onDiscarded` exactly once
+   * (never `onTransmitted` -- UV-NATIVE-002: a discarded frame must never
+   * be reported sent, but must still settle out of the caller's own
+   * "queued" accounting rather than staying reported as queued forever). */
   sendAudio(
     chunk: Uint8Array,
     onTransmitted?: () => void,
@@ -181,6 +185,7 @@ export class ExternalMediaSocket {
       return "queued";
     }
     this.socket.send(chunk);
+    onTransmitted?.();
   }
 
   /**
