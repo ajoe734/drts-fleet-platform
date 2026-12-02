@@ -1631,7 +1631,7 @@ export async function runNormalPartnerJourney(
       for (const [index, stop] of (details.routeStops ?? []).entries()) {
         await expect(
           driver.getByRole("button", {
-            name: `Google navigation to waypoint-${index + 1}`,
+            name: `用 Google 導航到停靠點 ${index + 1}`,
             exact: true,
           }),
         ).toBeEnabled();
