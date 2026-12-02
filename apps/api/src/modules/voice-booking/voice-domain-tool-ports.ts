@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   bookingRequirementsSchema,
   type VoiceCapabilityTokenClaims,
@@ -24,6 +25,15 @@ import {
   rankByFrequentPlaces,
   type FrequentPickupPlace,
 } from "../callcenter-assist/frequent-places";
+import { PassengerKnowledgeRetrievalService } from "../voice-passenger-knowledge/passenger-knowledge-retrieval.service";
+import {
+  deriveTrustedPassengerKnowledgeScope,
+  defaultPassengerKnowledgeAuditSink,
+  sanitizePassengerKnowledgeToolResult,
+  sourceVersionsOf,
+  type PassengerKnowledgeAuditSink,
+} from "../voice-passenger-knowledge/passenger-knowledge-tool";
+import type { VoicePolicyService } from "./voice-policy.service";
 
 /** CALLCENTER-AI-ASSIST-20261111: the caller's frequent pickups, used only
  * to order the provider's candidates (never added or read out). */
@@ -49,6 +59,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       credential: string;
     },
     private readonly pickupHints?: VoicePickupHints,
+    /** UV-RAG-002: optional so existing call sites/tests that never pass it
+     * are unaffected; absent means `search_service_knowledge` fails closed
+     * with `VOICE_APPLICATION_DEPENDENCY_UNAVAILABLE`, the same pattern as
+     * `geo`/`dispatchProjection` above -- never a mock production fallback.
+     * `policy` is required (not optional) once this bag is supplied: the
+     * audit entry's `query` must always go through the existing voice
+     * policy sensitive-data masking (SD §13.3/UV-FR-024; `common/
+     * evidence-governance.ts`'s audit_log policy forbids raw spoken
+     * secrets in an audit surface) before it is ever handed to `audit`. */
+    private readonly knowledge?: {
+      retrieval: PassengerKnowledgeRetrievalService;
+      policy: VoicePolicyService;
+      audit?: PassengerKnowledgeAuditSink;
+    },
   ) {}
 
   async execute(
@@ -57,6 +81,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       claims: VoiceCapabilityTokenClaims;
       inputEpoch: number;
       boundOrderId: string | null;
+      verifiedCallScope?: {
+        lineBindingId: string;
+        resourceScope: {
+          brandId: string;
+          runtimeMapping: Record<string, unknown>;
+        };
+      } | null;
       signal: AbortSignal;
     },
   ): Promise<unknown> {
@@ -76,7 +107,82 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     ) {
       return this.prepareBooking(proposal.name, context);
     }
+    if (proposal.name === "search_service_knowledge") {
+      return this.searchServiceKnowledge(
+        proposal.args.query,
+        context.claims.voiceSessionId,
+        context.verifiedCallScope,
+        context.signal,
+      );
+    }
     return this.fallback.execute(proposal, context);
+  }
+
+  /**
+   * UV-RAG-002: the model only ever supplies `query`; `verifiedCallScope`
+   * comes exclusively from `VoiceToolGatewayService`'s own re-verified
+   * session/resourceScope (SD §4 step 1). A missing/incomplete source is
+   * `out_of_scope`, not an exception -- the turn continues and the
+   * decision is still audited, matching every other tool result here
+   * rather than aborting the whole call. Order/ETA/fare/live vehicle
+   * status are never reachable from this method: it only ever calls
+   * `PassengerKnowledgeRetrievalService.search`, which has no port to any
+   * of those domains.
+   */
+  private async searchServiceKnowledge(
+    query: string,
+    voiceSessionId: string,
+    verifiedCallScope:
+      | {
+          lineBindingId: string;
+          resourceScope: {
+            brandId: string;
+            runtimeMapping: Record<string, unknown>;
+          };
+        }
+      | null
+      | undefined,
+    signal: AbortSignal,
+  ) {
+    if (!this.knowledge)
+      throw new ApiRequestError(
+        500,
+        "VOICE_APPLICATION_DEPENDENCY_UNAVAILABLE",
+        "Voice application dependency 'passengerKnowledgeRetrievalService' is unavailable.",
+      );
+    const audit = this.knowledge.audit ?? defaultPassengerKnowledgeAuditSink;
+    const correlationId = randomUUID();
+    // Every audit entry carries only the masked query, never the raw
+    // spoken turn -- applied once here so neither branch below nor a
+    // caller-supplied `audit` sink can see the unmasked text.
+    const auditedQuery =
+      this.knowledge.policy.maskSensitiveData(query).maskedText;
+    const scope = deriveTrustedPassengerKnowledgeScope(
+      verifiedCallScope,
+      new Date(),
+    );
+    if (!scope) {
+      audit({
+        query: auditedQuery,
+        decision: "out_of_scope",
+        sourceVersions: [],
+        correlationId,
+        voiceSessionId,
+      });
+      return { status: "out_of_scope" as const, evidence: [], correlationId };
+    }
+    signal.throwIfAborted();
+    const result = await this.knowledge.retrieval.search(query, scope);
+    signal.throwIfAborted();
+    const sanitized = sanitizePassengerKnowledgeToolResult(result);
+    audit({
+      query: auditedQuery,
+      decision: sanitized.status,
+      sourceVersions: sourceVersionsOf(sanitized),
+      correlationId,
+      voiceSessionId,
+    });
+    return { ...sanitized, correlationId };
   }
 
   private async selectedLocation(

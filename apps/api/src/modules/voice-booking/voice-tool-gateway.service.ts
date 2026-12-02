@@ -20,6 +20,21 @@ export interface VoiceToolDomainPorts {
       claims: VoiceCapabilityTokenClaims;
       inputEpoch: number;
       boundOrderId: string | null;
+      /** The session/resourceScope `assertCurrent` just reverified against
+       * durable state, immediately before this call -- the only trusted
+       * source for deriving a passenger knowledge scope (UV-RAG-002; SD
+       * docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md
+       * §4 step 1). Optional so other tool handlers and existing test
+       * fixtures that never touch it are unaffected; a port must treat a
+       * missing value as an incomplete/unknown scope, never substitute a
+       * caller-supplied fallback. */
+      verifiedCallScope?: {
+        lineBindingId: string;
+        resourceScope: {
+          brandId: string;
+          runtimeMapping: Record<string, unknown>;
+        };
+      } | null;
       signal: AbortSignal;
     },
   ): Promise<unknown>;
@@ -127,6 +142,7 @@ export class VoiceToolGatewayService {
               if (!scope || scope.status !== "active")
                 throw new Error("voice_tool_scope_revoked");
               controller.signal.throwIfAborted();
+              return { session, scope };
             };
             await assertCurrent();
             if (this.policy) {
@@ -145,13 +161,15 @@ export class VoiceToolGatewayService {
                   ? "order_read_bound"
                   : proposal.name === "request_handoff"
                     ? "handoff_request"
-                    : "session_execute",
+                    : proposal.name === "search_service_knowledge"
+                      ? "knowledge_search"
+                      : "session_execute",
             );
             const bound =
               proposal.name === "get_bound_booking_status"
                 ? await this.authorization.getBoundBookingStatus(claims)
                 : null;
-            await assertCurrent();
+            const verified = await assertCurrent();
             const value =
               proposal.name === "get_bound_booking_status" && !bound
                 ? null
@@ -159,6 +177,13 @@ export class VoiceToolGatewayService {
                     claims,
                     inputEpoch: this.turn.inputEpoch,
                     boundOrderId: bound?.orderId ?? null,
+                    verifiedCallScope: {
+                      lineBindingId: verified.session.lineBindingId,
+                      resourceScope: {
+                        brandId: verified.scope.brandId,
+                        runtimeMapping: verified.scope.runtimeMapping,
+                      },
+                    },
                     signal: controller.signal,
                   });
             controller.signal.throwIfAborted();

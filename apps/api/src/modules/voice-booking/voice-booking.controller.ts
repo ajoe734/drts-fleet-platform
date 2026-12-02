@@ -69,6 +69,8 @@ import {
 import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-places.service";
 import { GeoService } from "../geo/geo.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
+import { PassengerKnowledgeRetrievalService } from "../voice-passenger-knowledge/passenger-knowledge-retrieval.service";
+import { VoicePolicyService } from "./voice-policy.service";
 
 const DEFAULT_TOOL_TURN_TIMEOUT_MS = 8_000;
 const MAX_TOOL_TURN_TIMEOUT_MS = 30_000;
@@ -109,6 +111,14 @@ export class VoiceBookingController {
     private readonly frequentPlaces?: CallcenterFrequentPlacesService,
     @Optional()
     private readonly voicePbxAdmissionService?: VoicePbxAdmissionService,
+    /** UV-RAG-002: forwarded into `VoiceDomainToolPorts` for the
+     * `search_service_knowledge` tool at `requestHandoff` below. Appended
+     * at the end so existing positional constructor calls in other test
+     * files are unaffected. */
+    @Optional()
+    private readonly passengerKnowledgeRetrievalService?: PassengerKnowledgeRetrievalService,
+    @Optional()
+    private readonly voicePolicyService?: VoicePolicyService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -420,10 +430,7 @@ export class VoiceBookingController {
       this.voicePbxAdmissionService,
       "voicePbxAdmissionService",
     );
-    const claims = service.verifyCallAuthorityToken(
-      body.token,
-      body.operation,
-    );
+    const claims = service.verifyCallAuthorityToken(body.token, body.operation);
     return toApiSuccessEnvelope({ claims }, requestId);
   }
 
@@ -826,6 +833,12 @@ export class VoiceBookingController {
             }
           : undefined,
         this.pickupHints(),
+        this.passengerKnowledgeRetrievalService && this.voicePolicyService
+          ? {
+              retrieval: this.passengerKnowledgeRetrievalService,
+              policy: this.voicePolicyService,
+            }
+          : undefined,
       ),
       {
         headers,
