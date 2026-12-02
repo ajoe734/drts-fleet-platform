@@ -1,0 +1,267 @@
+diff --git a/dist/backup-volatile-stat-cache-CCe7X9Xy.js b/dist/backup-volatile-stat-cache-CCe7X9Xy.js
+--- a/dist/backup-volatile-stat-cache-CCe7X9Xy.js
++++ b/dist/backup-volatile-stat-cache-CCe7X9Xy.js
+@@ -1,3 +1,4 @@
++import fs from "node:fs/promises";
+ //#region src/infra/backup-volatile-stat-cache.ts
+ const VOLATILE_BACKUP_SYNTHETIC_STAT = {
+ 	isBlockDevice: () => false,
+@@ -31,5 +32,35 @@
+ function createBackupLinkCache() {
+ 	return new BackupLinkCache();
+ }
++function createBackupTarFileSystem({ isVolatilePath, onRead } = {}) {
++	const regularFileStats = (stats) => {
++		if (stats.isFile()) stats.nlink = typeof stats.nlink === "bigint" ? 1n : 1;
++		return stats;
++	};
++	return {
++		async open(file, flags, mode) {
++			const handle = await fs.open(file, flags, mode);
++			return {
++				async read(...args) {
++					const result = await handle.read(...args);
++					if (result.bytesRead > 0) onRead?.(file, result.bytesRead);
++					return result;
++				},
++				write: (...args) => handle.write(...args),
++				stat: () => handle.stat(),
++				close: () => handle.close()
++			};
++		},
++		async lstat(file, options) {
++			if (isVolatilePath?.(file)) return VOLATILE_BACKUP_SYNTHETIC_STAT;
++			return regularFileStats(await fs.lstat(file, options));
++		},
++		async stat(file, options) {
++			return regularFileStats(await fs.stat(file, options));
++		},
++		readdir: fs.readdir,
++		readlink: fs.readlink
++	};
++}
+ //#endregion
+-export { createBackupVolatileStatCache as n, createBackupLinkCache as t };
++export { createBackupVolatileStatCache as n, createBackupLinkCache as t, createBackupTarFileSystem };
+diff --git a/dist/backup-DOTnEJSa.js b/dist/backup-DOTnEJSa.js
+--- a/dist/backup-DOTnEJSa.js
++++ b/dist/backup-DOTnEJSa.js
+@@ -32,7 +32,7 @@
+ import "./engine-storage-Dk7qCapl.js";
+ import { n as SYSTEM_AGENT_AUDIT_SCOPE } from "./audit-D3_LINzS.js";
+ import { n as isPathWithin } from "./cleanup-utils-BDhDB9DZ.js";
+-import { n as createBackupVolatileStatCache, t as createBackupLinkCache } from "./backup-volatile-stat-cache-CCe7X9Xy.js";
++import { createBackupTarFileSystem } from "./backup-volatile-stat-cache-CCe7X9Xy.js";
+ import { c as buildBackupArchiveRoot, h as isTransientSqliteBackupPath, l as canonicalizePathForContainment, o as buildBackupArchiveBasename, p as resolveBackupPlanFromDisk, s as buildBackupArchivePath, t as assertArchiveSymbolicLinkTarget, u as recordBackupOutcomeBestEffort } from "./backup-archive-path-policy-BwxoeKmU.js";
+ import { a as readLegacyAuditSourcePrefixSnapshotForBackup, d as prepareLegacyAuditRecords, f as serializePreparedAuditRecords, g as legacyAuditSourceGenerationKey, h as legacyAuditRawCheckpointKey, i as readLegacyAuditRecoverySourceForBackup, p as detectLegacyAuditLogs, r as findPreviousLegacyAuditRawCheckpoint, t as withLegacyAuditMigrationLease } from "./state-migrations.audit-coordination-CJaFTJ5E.js";
+ import fs, { createWriteStream, realpathSync } from "node:fs";
+@@ -40,7 +40,7 @@
+ import fs$1 from "node:fs/promises";
+ import os from "node:os";
+ import { createHash, randomUUID } from "node:crypto";
+-import { Transform } from "node:stream";
++import { Readable, Transform } from "node:stream";
+ import { pipeline as pipeline$1 } from "node:stream/promises";
+ //#region src/infra/sqlite-snapshot.ts
+ async function assertRegularSourceFile(sourcePath, requireNonEmptySource) {
+@@ -489,13 +489,6 @@
+ //#endregion
+ //#region src/infra/backup-create-stream.ts
+ const BACKUP_ARCHIVE_IDLE_TIMEOUT_MS = 3e5;
+-function observeBackupTarEntryProgress(entry, reportProgress) {
+-	const wasFlowing = entry.flowing;
+-	entry.on("data", (chunk) => {
+-		reportProgress(typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length);
+-	});
+-	if (!wasFlowing) entry.pause();
+-}
+ function removePreparedBackupArchive(prepared) {
+ 	let currentIdentity;
+ 	try {
+@@ -1474,12 +1467,14 @@
+ 				archiveSymlinkViolation = void 0;
+ 				const prepared = await writeArchiveStreamToFile({
+ 					archivePath: attemptTempArchivePath,
+-					createArchiveStream: (reportProgress) => tar.c({
++					createArchiveStream: (reportProgress) => Readable.fromWeb(tar.c({
+ 						gzip: true,
+ 						portable: true,
+ 						preservePaths: true,
+-						linkCache: createBackupLinkCache(),
+-						statCache: createBackupVolatileStatCache(plan.inventory.isVolatile),
++						fs: createBackupTarFileSystem({
++							isVolatilePath: plan.inventory.isVolatile,
++							onRead: (entryPath, bytes) => reportProgress({ phase: "raw", entryPath, bytes })
++						}),
+ 						filter: (entryPath, entryStat) => {
+ 							reportProgress({
+ 								phase: "traversal",
+@@ -1492,13 +1487,6 @@
+ 							reportProgress({
+ 								phase: "entry",
+ 								entryPath: sourceEntryPath
+-							});
+-							if (entry.type === "File" && (entry.stat?.size ?? 0) > 0) observeBackupTarEntryProgress(entry, (bytes) => {
+-								reportProgress({
+-									phase: "raw",
+-									entryPath: sourceEntryPath,
+-									bytes
+-								});
+ 							});
+ 							const archiveEntryPath = remapArchiveEntryPath({
+ 								entryPath: entry.path,
+@@ -1529,7 +1517,7 @@
+ 						...stateSqliteBackup.snapshots.map((snapshot) => snapshot.sourcePath),
+ 						...legacyAuditSnapshots.map((snapshot) => snapshot.sourcePath),
+ 						...result.assets.map((asset) => asset.sourcePath)
+-					]),
++					])),
+ 					onPartialArchive: (partialArchive) => {
+ 						publication.pendingCleanupArchives.push(partialArchive);
+ 					}
+diff --git a/dist/commands.runtime-Dvcesx50.js b/dist/commands.runtime-Dvcesx50.js
+--- a/dist/commands.runtime-Dvcesx50.js
++++ b/dist/commands.runtime-Dvcesx50.js
+@@ -17,7 +17,7 @@
+ import { i as ArchiveSecurityError, n as ArchiveFormatError, r as ArchiveLimitError, t as ARCHIVE_LIMIT_ERROR_CODE, u as extractArchive } from "./archive-BfjFIxAJ.js";
+ import { n as renderTable, t as getTerminalTableWidth } from "./table-DzN9OC44.js";
+ import { _ as parseEnvAssignments, a as FLEET_GATEWAY_PORT, b as validateFleetImage, c as allocateHostPort, d as buildCellRunArgs, f as cellAuthSecretDir, g as cellOwnerId, h as cellNetworkName, i as FLEET_ENV_KEYS_LABEL, l as buildCellCreateArgs, m as cellDataDir, n as FLEET_ATTEMPT_LABEL, o as FLEET_OWNER_LABEL, p as cellContainerName, r as FLEET_DISK_LIMIT_LABEL, s as FLEET_TENANT_LABEL, u as buildCellEnvironment, v as validateCellContainerProfile, x as validateTenantId, y as validateDiskSize } from "./cell-profile-C89hQfv6.js";
+-import { t as createBackupLinkCache } from "./backup-volatile-stat-cache-CCe7X9Xy.js";
++import { createBackupTarFileSystem } from "./backup-volatile-stat-cache-CCe7X9Xy.js";
+ import { createWriteStream } from "node:fs";
+ import path from "node:path";
+ import fs$1 from "node:fs/promises";
+@@ -656,7 +656,7 @@
+ 			gzip: true,
+ 			portable: true,
+ 			preservePaths: true,
+-			linkCache: createBackupLinkCache(),
++			fs: createBackupTarFileSystem(),
+ 			filter,
+ 			onWriteEntry: (entry) => {
+ 				entry.path = remapArchivePath(entry.path, manifestPath, dataTarget, authTarget);
+diff --git a/dist/backup-verify-BcCCwhcS.js b/dist/backup-verify-BcCCwhcS.js
+--- a/dist/backup-verify-BcCCwhcS.js
++++ b/dist/backup-verify-BcCCwhcS.js
+@@ -145,13 +145,14 @@
+ 		maxDecompressionRatio: BACKUP_MAX_DECOMPRESSION_RATIO,
+ 		filter: (entryPath) => entryPath === params.manifestEntryPath,
+ 		onReadEntry: (entry) => {
+-			manifestContentPromise = entry.size > MAX_MANIFEST_BYTES ? Promise.resolve(limitError) : entry.concat().catch((error) => toStringifiedError(error));
++			manifestContentPromise = entry.size > MAX_MANIFEST_BYTES ? Promise.resolve(limitError) : entry.bytes().catch((error) => toStringifiedError(error));
++			return manifestContentPromise;
+ 		}
+ 	});
+ 	if (!manifestContentPromise) throw new Error(`Archive is missing manifest entry: ${params.manifestEntryPath}`);
+ 	const content = await manifestContentPromise;
+ 	if (content instanceof Error) throw content;
+-	return content.toString("utf8");
++	return Buffer.from(content).toString("utf8");
+ }
+ function formatResult(result) {
+ 	return [
+diff --git a/dist/bootstrap-CysxhrWL.js b/dist/bootstrap-CysxhrWL.js
+--- a/dist/bootstrap-CysxhrWL.js
++++ b/dist/bootstrap-CysxhrWL.js
+@@ -254,8 +254,8 @@
+ 			noMtime: true,
+ 			portable: true,
+ 			strict: true,
+-			onWriteEntry: ({ stat }) => {
+-				if (stat) stat.mode = stat.mode & -512 | 448;
++			onWriteEntry: (entry) => {
++				if (typeof entry.mode === "number") entry.mode = entry.mode & -512 | 448;
+ 			}
+ 		}, params.entries.map((entry) => entry.path));
+ 		try {
+diff --git a/dist/worker-bundle-archive-BeoTON-C.js b/dist/worker-bundle-archive-BeoTON-C.js
+--- a/dist/worker-bundle-archive-BeoTON-C.js
++++ b/dist/worker-bundle-archive-BeoTON-C.js
+@@ -1,6 +1,8 @@
+ import { a as compareWorkerBundlePaths, o as hashWorkerBundleManifest } from "./worker-bundle-hash-CxAJivBJ.js";
+ import path from "node:path";
++import { createReadStream } from "node:fs";
+ import fs from "node:fs/promises";
++import { Readable } from "node:stream";
+ import { createHash } from "node:crypto";
+ import * as tar from "tar";
+ //#region src/shared/worker-bundle-archive.ts
+@@ -22,53 +24,43 @@
+ 	return hash.digest("hex");
+ }
+ async function readWorkerBundleArchiveManifest(tarballPath, limits) {
+-	const pending = [];
+-	const paths = /* @__PURE__ */ new Set();
++	const entries = [];
++	const paths = new Set();
+ 	let expandedBytes = 0;
+-	await tar.list({
+-		file: tarballPath,
+-		strict: true,
+-		maxDepth: MAX_ARCHIVE_DEPTH,
+-		maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
+-		onReadEntry(entry) {
++	const source = createReadStream(tarballPath);
++	try {
++		for await (const entry of tar.entries(Readable.toWeb(source), {
++			strict: true,
++			maxDecompressionRatio: MAX_DECOMPRESSION_RATIO
++		})) {
+ 			const entryPath = requireArchivePath(entry.path);
++			if (entryPath.split("/").length > MAX_ARCHIVE_DEPTH) throw new Error("Worker bundle archive exceeds its depth limit");
+ 			if (paths.has(entryPath)) throw new Error(`Duplicate worker bundle archive path: ${entryPath}`);
+ 			paths.add(entryPath);
+ 			if (paths.size > limits.maxEntries) throw new Error("Worker bundle archive exceeds its entry limit");
+ 			if (!Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error(`Invalid worker bundle archive size: ${entryPath}`);
+ 			expandedBytes += entry.size;
+ 			if (!Number.isSafeInteger(expandedBytes) || expandedBytes > limits.maxExpandedBytes) throw new Error("Worker bundle archive exceeds its expanded byte limit");
++			if (entry.type !== "File" || entry.mode === void 0) throw new Error(`Invalid worker bundle tar entry: ${entryPath}`);
++
+ 			const hash = createHash("sha256");
+-			const item = {
++			let actualSize = 0;
++			for await (const chunk of entry.body) {
++				actualSize += chunk.byteLength;
++				hash.update(chunk);
++			}
++			if (actualSize !== entry.size) throw new Error(`Invalid worker bundle tar entry: ${entryPath}`);
++			entries.push({
+ 				path: entryPath,
+-				mode: entry.mode,
+-				headerSize: entry.size,
+-				actualSize: 0,
+-				type: entry.type
+-			};
+-			pending.push(item);
+-			entry.on("data", (chunk) => {
+-				item.actualSize += chunk.byteLength;
+-				hash.update(chunk);
+-			});
+-			entry.on("end", () => {
+-				item.sha256 = hash.digest("hex");
+-			});
+-			entry.on("error", (error) => {
+-				item.error = error instanceof Error ? error : new Error(String(error));
++				mode: process.platform === "win32" ? 448 : entry.mode,
++				size: actualSize,
++				sha256: hash.digest("hex")
+ 			});
+ 		}
+-	});
+-	return pending.map((entry) => {
+-		if (entry.error) throw entry.error;
+-		if (entry.type !== "File" || entry.mode === void 0 || entry.actualSize !== entry.headerSize || entry.sha256 === void 0) throw new Error(`Invalid worker bundle tar entry: ${entry.path}`);
+-		return {
+-			path: entry.path,
+-			mode: process.platform === "win32" ? 448 : entry.mode,
+-			size: entry.actualSize,
+-			sha256: entry.sha256
+-		};
+-	}).toSorted((left, right) => compareWorkerBundlePaths(left.path, right.path));
++	} finally {
++		source.destroy();
++	}
++	return entries.toSorted((left, right) => compareWorkerBundlePaths(left.path, right.path));
+ }
+ async function readWorkerBundleDirectoryManifest(params) {
+ 	const root = await fs.realpath(params.root);
