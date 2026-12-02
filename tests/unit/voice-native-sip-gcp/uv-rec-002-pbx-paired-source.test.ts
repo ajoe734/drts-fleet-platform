@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import { describe, expect, it } from "vitest";
 
+import { ASTERISK_REQUIRED_MODULES } from "../../../infra/gcp/voice-pbx/lib/constants";
+
 import {
   decodePairedRecordingCapture,
   pairedRecordingCaptureBytes,
@@ -66,6 +68,16 @@ function feedNormalFrames(capture: PairedRecordingCapture, count: number): void 
 }
 
 describe("UV-REC-002-PBX-PAIRED-SOURCE: paired recording producer", () => {
+  it("ships the pinned modules that encode and expose the authenticated raw spool", () => {
+    expect(ASTERISK_REQUIRED_MODULES).toEqual(expect.arrayContaining([
+      "res_ari_recordings.so",
+      "res_stasis_recording.so",
+      "format_sln.so",
+      "codec_alaw.so",
+      "codec_ulaw.so",
+    ]));
+  });
+
   it("rejects evidence entirely when nothing gap-free has been committed (empty source)", () => {
     const capture = armFixture();
     expect(capture.cursor()).toBeNull();
