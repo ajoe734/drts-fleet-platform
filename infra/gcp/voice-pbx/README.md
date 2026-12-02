@@ -27,6 +27,19 @@
   `{ ok: true, files }` 或 `{ ok: false, errors }`。
 - `fixtures/` — 合成的正向試點設定與各類負向（fail-closed）設定，供
   `tests/unit/voice-native-sip-gcp/uv-pbx-001.test.ts` 使用。
+- `lib/paired-recording-producer.ts` / `lib/paired-recording-contract.ts` —
+  UV-REC-002-PBX-PAIRED-SOURCE：`DRTS_PAIRED_RECORDING()` provider 的離線
+  TypeScript 參考模型（同腿雙向 capture 的 sample cursor／digest／consent／
+  gap／retransmit 狀態機），以及 SHA-pinned 重現的 worker 端 wire contract
+  （對應 sibling branch commit `16f368d055c1eb1ce9493106c78a892e26313ceb`
+  的 apps/voice-media-worker 錄音模組；該 commit 尚未合併，其路徑在本樹
+  不存在，故以此處重現取代直接 import，避免文件引用一個目前樹中不存在的
+  路徑）。驗證見
+  `tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts`。
+- `asterisk-modules/` — 上述參考模型 1:1 移植成的真實可安裝 Asterisk C
+  module 原始碼（`func_drts_paired_recording.c` / `format_drts_paired.c`）
+  與其 pinned-source build 說明；本 VM 未編譯/未載入，詳見該目錄的
+  README 的「VERIFICATION BOUNDARY」。
 
 ## 秘密處理
 

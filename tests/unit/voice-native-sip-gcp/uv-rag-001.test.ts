@@ -1318,12 +1318,16 @@ describe.skipIf(
     let committedHold = false;
     try {
       await chunkClient.query("BEGIN");
-      const chunkInsert = chunkClient.query(
-        `INSERT INTO passenger_knowledge.chunk (
-           document_id, version, ordinal, heading, body, aliases, content_hash
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [documentId, version, 0, null, "chunk racing the real approve write path", [], `sha256:${RUN}-race-chunk`],
-      );
+      // Observe the query right away. After COMMIT releases the lock its
+      // rejection can arrive before the approval promise resumes.
+      const chunkInsert = Promise.allSettled([
+        chunkClient.query(
+          `INSERT INTO passenger_knowledge.chunk (
+             document_id, version, ordinal, heading, body, aliases, content_hash
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [documentId, version, 0, null, "chunk racing the real approve write path", [], `sha256:${RUN}-race-chunk`],
+        ),
+      ]);
 
       // Review round 4 fix (F7): instead of inferring "still blocked" from
       // elapsed wall-clock time (which a delayed query that starts *after*
@@ -1357,7 +1361,13 @@ describe.skipIf(
       committedHold = true;
       await approvePromise;
 
-      await expect(chunkInsert).rejects.toThrow(/already sealed/);
+      const [insertion] = await chunkInsert;
+      expect(insertion).toMatchObject({
+        status: "rejected",
+        reason: expect.objectContaining({
+          message: expect.stringMatching(/already sealed/),
+        }),
+      });
     } finally {
       // Review round 4 fix (F7): if an assertion above threw before
       // `holdCommit.resolve()` ran, the real approve transaction would
