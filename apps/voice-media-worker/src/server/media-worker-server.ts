@@ -1,5 +1,10 @@
 import type { RecordingContinuation } from "../recording/recording-continuation";
-import type { VoiceRecordingAdmission } from "@drts/contracts";
+import {
+  voiceRecordingManifestRefSchema,
+  voiceRecordingScopeSchema,
+  type VoiceRecordingAdmission,
+} from "@drts/contracts";
+import type { RecordingConfirmationLedger } from "../recording/confirmed-manifest";
 import {
   createServer,
   type IncomingMessage,
@@ -49,6 +54,7 @@ export interface MediaWorkerServerConfig {
   serviceVersion?: string | undefined;
   recordingAdapter?: MediaRecordingAdapter | undefined;
   recordingContinuation?: RecordingContinuation | undefined;
+  recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
   /** Shared secret callers must present via the `x-drts-internal-key` header
    * to reach `/drain`, `/sessions`, `/recording/finalize`, or open a
    * WebSocket session. Defaults to `VOICE_MEDIA_INTERNAL_KEY`. */
@@ -135,6 +141,7 @@ export class MediaWorkerServer extends EventEmitter {
   private isRunning = false;
   private recordingAdapter?: MediaRecordingAdapter | undefined;
   private readonly recordingContinuation?: RecordingContinuation | undefined;
+  private readonly recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
   private readonly callAuthorityVerifier:
     | VoiceCallAuthorityVerifier
     | undefined;
@@ -147,6 +154,7 @@ export class MediaWorkerServer extends EventEmitter {
     super();
     this.recordingAdapter = config?.recordingAdapter;
     this.recordingContinuation = config?.recordingContinuation;
+    this.recordingConfirmationLedger = config?.recordingConfirmationLedger;
     this.callAuthorityVerifier = config?.callAuthorityVerifier;
     this.sessionComposer = config?.sessionComposer;
     this.sessionBindingResolver = config?.sessionBindingResolver;
@@ -960,6 +968,11 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/recording/checkpoints/read") {
+      void this.readRecordingCheckpoint(req, res);
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/recording/finalize") {
       try {
         this.authenticateCaller(req.headers);
@@ -1180,6 +1193,90 @@ export class MediaWorkerServer extends EventEmitter {
 
     res.statusCode = 404;
     res.end(JSON.stringify({ error: "Not Found", path: pathname }));
+  }
+
+  private async readRecordingCheckpoint(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const continuation = this.recordingContinuation;
+    const ledger = this.recordingConfirmationLedger;
+    if (
+      this.isDraining ||
+      !this.config.internalKey?.trim() ||
+      !continuation ||
+      !ledger
+    ) {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }));
+      return;
+    }
+    try {
+      this.authenticateCaller(req.headers);
+    } catch (error) {
+      this.respondAuthError(res, error);
+      return;
+    }
+    const authorization = req.headers.authorization;
+    const credential = typeof authorization === "string" ? authorization.trim() : "";
+    if (!/^Bearer\s+\S+$/i.test(credential)) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ code: "VOICE_RECORDING_CREDENTIAL_REQUIRED" }));
+      return;
+    }
+    let input: {
+      binding?: {
+        scope?: unknown;
+        snapshotHash?: unknown;
+        readbackPlaybackId?: unknown;
+        mediaEpoch?: unknown;
+      };
+      manifest?: unknown;
+    } | null;
+    try {
+      input = JSON.parse(await this.readBoundedBody(req, this.config.maxHttpBodyBytes));
+    } catch (error) {
+      res.statusCode = error instanceof PayloadTooLargeError ? 413 : 400;
+      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
+      return;
+    }
+    const binding = input?.binding;
+    const scope = voiceRecordingScopeSchema.safeParse(binding?.scope);
+    const manifest = voiceRecordingManifestRefSchema.safeParse(input?.manifest);
+    if (
+      !scope.success ||
+      !manifest.success ||
+      typeof binding?.snapshotHash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(binding.snapshotHash) ||
+      typeof binding.readbackPlaybackId !== "string" ||
+      !binding.readbackPlaybackId.trim() ||
+      binding.readbackPlaybackId.length > 500 ||
+      typeof binding.mediaEpoch !== "number" ||
+      !Number.isSafeInteger(binding.mediaEpoch) ||
+      binding.mediaEpoch < 0
+    ) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
+      return;
+    }
+    try {
+      const result = await continuation.readConfirmedCheckpoint(
+        ledger,
+        credential,
+        {
+          scope: scope.data,
+          snapshotHash: binding.snapshotHash,
+          readbackPlaybackId: binding.readbackPlaybackId,
+          mediaEpoch: binding.mediaEpoch,
+        },
+        manifest.data,
+      );
+      res.statusCode = 200;
+      res.end(JSON.stringify(result));
+    } catch {
+      res.statusCode = 409;
+      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNVERIFIED" }));
+    }
   }
 
   private async handleUpgrade(

@@ -14,6 +14,8 @@ import type {
   RecordingContinuationJournal,
 } from "./recording/recording-continuation";
 import type { VoiceCallAuthorityVerifier } from "./server/call-authority";
+import type { RecordingConfirmationLedger } from "./recording/confirmed-manifest";
+import { attachAuthorizedPbxRecording } from "./server/pbx-recording-attachment";
 import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
 import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
@@ -68,6 +70,7 @@ export function createVoiceSessionBindingResolver(
 async function main(
   options: {
     recordingSource?: RecordingContinuationSource;
+    recordingConfirmationLedger?: RecordingConfirmationLedger;
     callAuthorityVerifier?: VoiceCallAuthorityVerifier;
     /** Builds this call's own native (speech-to-speech) duplex session
      * for `attachNativeVoiceCallBridge` below. Absent in every real
@@ -184,7 +187,20 @@ async function main(
   // the pilot GCE/Asterisk host is actually provisioned and pointed at
   // it (UV-LIVE-002), same posture as every other unconfigured provider
   // seam here.
-  const pbxGateway = createPbxGatewayFromEnv();
+  const pbxGateway = createPbxGatewayFromEnv(
+    process.env,
+    async (sessionId, carrierLegId, token, isCurrent) =>
+      callAuthorityVerifier && recordingContinuation
+        ? attachAuthorizedPbxRecording(
+            callAuthorityVerifier,
+            recordingContinuation,
+            sessionId,
+            carrierLegId,
+            token,
+            isCurrent,
+          )
+        : undefined,
+  );
   pbxGateway?.on("ari_stream.error", (error: Error) => {
     console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
   });
@@ -207,7 +223,7 @@ async function main(
     process.env,
     options.recordingSource ??
       (pbxGateway
-        ? createPbxRecordingContinuationSource(pbxGateway)
+        ? createPbxRecordingContinuationSource(pbxGateway, recordingJournal)
         : undefined),
     recordingJournal,
   );
@@ -257,6 +273,8 @@ async function main(
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
+    recordingConfirmationLedger: options.recordingConfirmationLedger ??
+      (voiceApiClient ? { resolve: (credential, binding) => voiceApiClient.readPbxRecordingConfirmation(credential, binding) } : undefined),
     callAuthorityVerifier,
     voiceRuntimeProductionCapable: composition.productionCapable,
     voiceRuntimeNotCapableReason: composition.notCapableReason,

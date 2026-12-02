@@ -8,7 +8,10 @@ import {
   type RecordingScope,
 } from "./sealed-recorder";
 import type { RecordingClosureLedger } from "./final-manifest";
-import type { RecordingContinuationSource } from "./recording-continuation";
+import type {
+  RecordingContinuationJournal,
+  RecordingContinuationSource,
+} from "./recording-continuation";
 
 /**
  * The PBX/ARI event surface this source actually has to work with
@@ -178,6 +181,7 @@ class PbxRecorderIngress implements RecorderIngress {
 class PbxRecordingClosureLedger implements RecordingClosureLedger {
   constructor(
     private readonly closureCredentials: Map<string, ClosureCredentialEntry>,
+    private readonly journal?: Pick<RecordingContinuationJournal, "read">,
   ) {}
 
   async resolve(
@@ -186,26 +190,17 @@ class PbxRecordingClosureLedger implements RecordingClosureLedger {
   ): ReturnType<RecordingClosureLedger["resolve"]> {
     const entry = this.closureCredentials.get(credential);
     if (!entry || !isDeepStrictEqual(entry.scope, scope)) return null;
+    const events = await this.journal?.read(entry.voiceSessionId, scope) ?? [];
+    if (this.closureCredentials.get(credential) !== entry) return null;
+    const checkpointRefs = events
+      .filter((event) => event.kind === "checkpoint")
+      .filter((event) => isDeepStrictEqual(event.scope, scope))
+      .map((event) => event.payload);
     return {
       closedEventId: entry.closedEventId,
       endedAt: entry.endedAt,
       endMs: entry.endMs,
-      // No real checkpoint-reader composition exists yet on the apps/api
-      // side for this call's own mid-call checkpoints (a SEPARATE,
-      // documented gap -- `VOICE_EVIDENCE_ACCESS`/`VOICE_EVIDENCE_READER`
-      // wiring, `apps/api/src/modules/voice-booking/voice-evidence.
-      // service.ts`), so this PBX-rooted source has no way to learn of any
-      // checkpoint this call might have recorded. Claiming an empty index
-      // here is honest, not fabricated, as long as it is also true: today
-      // nothing in this worker's own HTTP surface
-      // (`../server/media-worker-server.ts`) ever reaches
-      // `RecordingContinuation.recordCheckpoint`, so the real journal's own
-      // checkpoint events are always empty too. The day a real checkpoint
-      // caller is wired in, this empty index would start failing
-      // `RecordingContinuation.recordClosure`'s "Trusted closure checkpoint
-      // index mismatch" check -- loudly, not silently -- rather than ever
-      // fabricating a checkpoint index it cannot independently verify.
-      checkpointRefs: [],
+      checkpointRefs,
     };
   }
 }
@@ -230,6 +225,7 @@ class PbxRecordingClosureLedger implements RecordingClosureLedger {
  */
 export function createPbxRecordingContinuationSource(
   pbxGateway: PbxGatewayRecordingEvents,
+  journal?: Pick<RecordingContinuationJournal, "read">,
 ): RecordingContinuationSource {
   const forkCredentials = new Map<string, ForkCredentialEntry>();
   const closureCredentials = new Map<string, ClosureCredentialEntry>();
@@ -287,7 +283,7 @@ export function createPbxRecordingContinuationSource(
 
   return {
     ingress: new PbxRecorderIngress(forkCredentials),
-    closure: new PbxRecordingClosureLedger(closureCredentials),
+    closure: new PbxRecordingClosureLedger(closureCredentials, journal),
     subscribe(voiceSessionId, scope, callbacks) {
       const tracked: TrackedSession = {
         scope,

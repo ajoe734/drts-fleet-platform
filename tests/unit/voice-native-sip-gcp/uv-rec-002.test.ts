@@ -1442,6 +1442,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const admissionPort: PbxAdmissionPort = {
       admitCall: async ({ providerCallId }) => ({
         sessionId: `session-${providerCallId}`,
+        carrierLegId: `fixture-leg-${providerCallId}`,
         callAuthorityToken: `token-${providerCallId}`,
         lineCapability: FIXTURE_LINE_CAPABILITY,
         recordingEligible: true,
@@ -1464,6 +1465,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       admissionPort,
       noopSocketFactory,
       noopSocketFactory,
+      async () => ({ close() {} }),
     );
   }
 

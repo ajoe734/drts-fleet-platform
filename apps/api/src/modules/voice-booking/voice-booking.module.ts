@@ -1,11 +1,13 @@
 import {
   createVoiceMediaRecordingAdapter,
+  createVoiceMediaEvidenceReader,
   VOICE_RECORDING_FINALIZE_AUTHORITY,
   type VoiceRecordingFinalizeAuthority,
 } from "./voice-media-recording.adapter";
 import {
   VOICE_MEDIA_RECORDING_ADAPTER,
   VOICE_EVIDENCE_ACCESS,
+  VOICE_EVIDENCE_READER,
   createVoiceEvidenceAccess,
 } from "./voice-evidence.service";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -153,6 +155,10 @@ import {
       provide: VOICE_EVIDENCE_ACCESS,
       inject: [VoiceCapabilityGuard, VoiceBookingRepository],
       useFactory: createVoiceEvidenceAccess,
+    },
+    {
+      provide: VOICE_EVIDENCE_READER,
+      useFactory: () => createVoiceMediaEvidenceReader(),
     },
     /**
      * UV-REC-002: the production `VOICE_RECORDING_FINALIZE_AUTHORITY` --

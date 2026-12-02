@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { Injectable, Logger } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
-import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import type { VoiceCapabilityTokenClaims, VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
@@ -17,6 +17,11 @@ import {
   JwtUnknownKeyError,
   SigningKeyRing,
 } from "../../common/auth/signing-key-ring";
+import {
+  PBX_RECORDING_CONSENT,
+  PBX_RECORDING_EVIDENCE_SOURCE,
+  PBX_RECORDING_NOTICE,
+} from "./voice-evidence.service";
 import {
   VoiceBookingRepository,
   type VoiceQueryExecutor,
@@ -127,6 +132,17 @@ export interface VoicePbxRecordingScope {
   legId: string;
 }
 
+interface PbxConsentGrantRow {
+  call_id: string;
+  brand_id: string;
+  provider_account_id: string;
+  line_binding_id: string;
+  leg_id: string;
+  recording_policy: VoiceRecordingEligibilityPolicy;
+  notice: Record<string, unknown>;
+  consent: Record<string, unknown>;
+}
+
 export interface VoicePbxCallAuthorityTokenClaims {
   iss: string;
   aud: typeof VOICE_PBX_CALL_AUTHORITY_AUDIENCE;
@@ -157,6 +173,9 @@ export interface VoicePbxCallAdmissionResult {
   expiresIn: number;
   lineBindingId: string;
   brandId: string;
+  /** Canonical carrier leg for this session. An unknown or retired binding
+   * does not carry recording authority. */
+  carrierLegId?: string;
   /** The same `voice-tool-gateway` capability every other authenticated
    * workload call site mints via `VoiceCapabilityService.issue`/
    * `VoiceCapabilityGuard` -- bound to this call's real, canonical
@@ -249,7 +268,7 @@ function matchesRecordingScopeList(value: unknown, actual: string): boolean {
 
 /**
  * UV-REC-002: the single, pure decision point for whether an admitted PBX
- * call may have directional recording armed -- deliberately fail-closed on
+ * call's line is eligible to offer recording -- deliberately fail-closed on
  * every unrecognized shape rather than defaulting to "record". `recording
  * Policy` is the exact `voice.route_profile.recording_policy` jsonb value
  * pinned to this call's session (via `readRouteProfileRecordingPolicy`);
@@ -553,8 +572,12 @@ export class VoicePbxAdmissionService {
 
     const resolved = await this.lineScope.resolveLineScope(admission);
 
-    const session = await this.repository.withTransaction((tx) =>
-      this.admitWithinTransaction(tx, admission, resolved),
+    const { session, carrierLegId } = await this.repository.withTransaction(
+      async (tx) => {
+        const session = await this.admitWithinTransaction(tx, admission, resolved);
+        const carrierLegId = await this.ensureCarrierLeg(tx, session.sessionId, admission);
+        return { session, carrierLegId };
+      },
     );
 
     // Every call id resolves to exactly one `voice.session` row (the
@@ -618,9 +641,38 @@ export class VoicePbxAdmissionService {
       expiresIn: ttlSeconds,
       lineBindingId: resolved.lineBinding.lineBindingId,
       brandId: resolved.resourceScope.brandId,
+      ...(carrierLegId ? { carrierLegId } : {}),
       lineCapability,
       recordingEligible: recordingEligibility.eligible,
     };
+  }
+
+  private async ensureCarrierLeg(
+    tx: VoiceQueryExecutor,
+    voiceSessionId: string,
+    admission: PbxTrustedCallAdmission,
+  ): Promise<string | undefined> {
+    const identity = [admission.providerAccountId, admission.providerCallId, voiceSessionId];
+    const inserted = await tx.query<{ leg_id: string }>(
+      `INSERT INTO voice.call_leg
+        (provider_account_id, provider_leg_id, voice_session_id, leg_role, started_at)
+       VALUES ($1, $2, $3, 'inbound_carrier', clock_timestamp())
+       ON CONFLICT (provider_account_id, provider_leg_id) DO NOTHING
+       RETURNING leg_id`,
+      identity,
+    );
+    if (inserted.rows[0]) return inserted.rows[0].leg_id;
+
+    // A separate statement can see an insertion which won the concurrent
+    // conflict. Scope, role and live status are immutable for a replay.
+    const existing = await tx.query<{ leg_id: string }>(
+      `SELECT leg_id FROM voice.call_leg
+       WHERE provider_account_id = $1 AND provider_leg_id = $2
+         AND voice_session_id = $3 AND leg_role = 'inbound_carrier'
+         AND ended_at IS NULL`,
+      identity,
+    );
+    return existing.rows[0]?.leg_id;
   }
 
   private getRouteProfileId(): string {
@@ -690,34 +742,21 @@ export class VoicePbxAdmissionService {
     return { profileId, version };
   }
 
-  /**
-   * UV-REC-002: reads back the `recording_policy` jsonb a published
-   * `voice.route_profile` row carries -- NEVER published or mutated here
-   * (same append-only authority `ensureRouteProfile` already defers to).
-   * Always keyed on `getRouteProfileId()` + the version actually PINNED to
-   * this session (`session.routeProfileVersion`, read from the `voice.
-   * session` row for a retried/existing call, or the just-validated
-   * version for a new one) -- never this process's current env version,
-   * which could have moved on since the session was created. `voice.
-   * route_profile` is immutable once published, so re-reading it outside
-   * the original admission transaction that first validated its existence
-   * is safe; missing here (deleted/never published) degrades to the same
-   * `{}` "not configured" shape `resolveRecordingEligibility` already
-   * treats as zero recording, rather than failing the whole admission --
-   * a route profile disappearing after a session already pinned to it must
-   * never retroactively block an otherwise-valid call from proceeding
-   * unrecorded.
-   */
+  /** Reads the complete route-profile identity already pinned to this session. */
   private async readRouteProfileRecordingPolicy(
     tx: VoiceQueryExecutor,
-    routeProfileVersion: number,
+    voiceSessionId: string,
   ): Promise<unknown> {
     const result = await tx.query<{ recording_policy: unknown }>(
       `
-        SELECT recording_policy FROM voice.route_profile
-        WHERE profile_id = $1 AND version = $2
+        SELECT profile.recording_policy
+        FROM voice.session AS session
+        JOIN voice.route_profile AS profile
+          ON profile.profile_id = session.route_profile_id
+         AND profile.version = session.route_profile_version
+        WHERE session.voice_session_id = $1
       `,
-      [this.getRouteProfileId(), routeProfileVersion],
+      [voiceSessionId],
     );
     return result.rows[0]?.recording_policy ?? {};
   }
@@ -1035,7 +1074,7 @@ export class VoicePbxAdmissionService {
     }
     sessionRow.recordingPolicy = await this.readRouteProfileRecordingPolicy(
       tx,
-      sessionRow.routeProfileVersion,
+      sessionRow.sessionId,
     );
     return sessionRow;
   }
@@ -1130,7 +1169,7 @@ export class VoicePbxAdmissionService {
 
     session.recordingPolicy = await this.readRouteProfileRecordingPolicy(
       tx,
-      session.routeProfileVersion,
+      session.sessionId,
     );
 
     if (mode === "update") {
@@ -1397,6 +1436,102 @@ export class VoicePbxAdmissionService {
    * caller's say-so. Requires the session's latest admission to have a
    * matching consumed attachment and a trusted closure for this exact scope.
    */
+  async issueRecordingAuthority(
+    claims: VoiceCapabilityTokenClaims,
+    legId: string,
+    mediaEpoch: number,
+    consentEventSourceId: string,
+  ): Promise<string | undefined> {
+    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId)) return undefined;
+    const grant = await this.repository.withTransaction(async (tx) => {
+      const result = await tx.query<PbxConsentGrantRow>(
+        `
+          SELECT s.call_id, scope.brand_id, s.provider_account_id, s.line_binding_id,
+                 leg.leg_id, profile.recording_policy, notice.payload AS notice,
+                 consent.payload AS consent
+          FROM voice.session AS s
+          JOIN voice.resource_scope AS scope ON scope.scope_id = s.resource_scope_id
+          JOIN voice.line_binding AS line ON line.line_binding_id = s.line_binding_id
+            AND line.brand_id = scope.brand_id AND line.provider_account_id = s.provider_account_id
+          JOIN voice.route_profile AS profile ON profile.profile_id = s.route_profile_id
+            AND profile.version = s.route_profile_version
+          JOIN voice.call_leg AS leg ON leg.voice_session_id = s.voice_session_id
+            AND leg.provider_account_id = s.provider_account_id
+            AND leg.provider_leg_id = s.provider_call_id
+            AND leg.leg_role = 'inbound_carrier' AND leg.ended_at IS NULL
+          JOIN voice.session_event AS consent ON consent.voice_session_id = s.voice_session_id
+            AND consent.leg_id = leg.leg_id AND consent.media_epoch = leg.media_epoch
+            AND consent.lease_epoch = s.lease_epoch AND consent.provider_account_id = s.provider_account_id
+            AND consent.source = $8 AND consent.event_type = $9 AND consent.source_event_id = $7
+          JOIN voice.session_event AS notice ON notice.voice_session_id = s.voice_session_id
+            AND notice.leg_id = leg.leg_id AND notice.media_epoch = leg.media_epoch
+            AND notice.lease_epoch = s.lease_epoch AND notice.provider_account_id = s.provider_account_id
+            AND notice.source = $8 AND notice.event_type = $10
+            AND notice.source_event_id = consent.payload->>'noticeSourceEventId'
+          WHERE s.voice_session_id = $1 AND s.lease_epoch = $2 AND s.resource_scope_id = $3
+            AND s.route_profile_version = $4 AND leg.leg_id = $5 AND leg.media_epoch = $6
+            AND line.enabled AND scope.status = 'active' AND s.control_owner = 'ai'
+            AND s.dialog_state <> 'closed' AND s.media_state <> 'ended'
+            AND notice.sequence < consent.sequence AND consent.sequence <= s.last_applied_control_sequence
+            AND notice.occurred_at >= leg.started_at AND consent.occurred_at > notice.occurred_at
+            AND NOT EXISTS (
+              SELECT 1 FROM voice.session_event AS newer
+              WHERE newer.voice_session_id = s.voice_session_id
+                AND newer.media_epoch = leg.media_epoch AND newer.lease_epoch = s.lease_epoch
+                AND newer.sequence > notice.sequence
+                AND newer.sequence <= s.last_applied_control_sequence
+                AND (
+                  newer.event_type IN ('clear', 'playback_cleared', 'owner_switch', 'language_switch', 'input_unknown')
+                  OR (newer.event_type IN ($9, $10) AND newer.sequence > consent.sequence)
+                )
+            )
+          FOR UPDATE OF s, leg
+        `,
+        [
+          claims.voiceSessionId, claims.leaseEpoch, claims.resourceScopeId, claims.routeProfileVersion,
+          legId, mediaEpoch, consentEventSourceId, PBX_RECORDING_EVIDENCE_SOURCE,
+          PBX_RECORDING_CONSENT, PBX_RECORDING_NOTICE,
+        ],
+      );
+      const row = result.rows[0];
+      if (!row?.notice || !row.consent || !resolveRecordingEligibility(
+        row.recording_policy,
+        { brandId: row.brand_id, providerAccountId: row.provider_account_id, lineBindingId: row.line_binding_id },
+        new Date(),
+      ).eligible) return undefined;
+
+      const { notice, consent } = row;
+      if (
+        notice.outcome !== "completed" ||
+        notice.completionSource !== "provider_playback" ||
+        !isNonEmptyString(notice.playbackMarkerId) ||
+        notice.consentEvidenceRef !== row.recording_policy.consentEvidenceRef ||
+        notice.disclosureTextVersion !== row.recording_policy.disclosureTextVersion ||
+        typeof notice.expectedDigit !== "string" || !/^[0-9#*]$/.test(notice.expectedDigit) ||
+        consent.digit !== notice.expectedDigit || consent.timingSource !== "provider" ||
+        consent.replay !== false
+      ) return undefined;
+      const history = await this.repository.readRecordingContinuation(
+        claims.voiceSessionId, undefined, tx,
+      );
+      if (history.some((event) => event.kind === "closure" || event.kind === "finalized")) {
+        return undefined;
+      }
+      const recordingId = createHash("sha256")
+        .update(JSON.stringify([claims.voiceSessionId, row.leg_id])).digest("hex");
+      return { brandId: row.brand_id, callId: row.call_id, legId: row.leg_id, recordingId };
+    });
+    if (!grant) return undefined;
+    return this.signToken({
+      principalId: claims.servicePrincipalId,
+      sessionId: claims.voiceSessionId,
+      epoch: 1,
+      operation: "admit",
+      ttlSeconds: 30,
+      scope: grant,
+    });
+  }
+
   async issueFinalizeAuthority(
     voiceSessionId: string,
     scope: VoicePbxRecordingScope,

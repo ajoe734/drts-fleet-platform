@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
@@ -42,6 +43,7 @@ export interface PbxTrustedCallAdmission {
 
 export interface PbxCallAdmission {
   sessionId: string;
+  carrierLegId?: string;
   callAuthorityToken: string;
   /** The real `voice-tool-gateway` line capability apps/api's
    * `VoicePbxAdmissionService.admitCall` mints for this call's canonical
@@ -147,6 +149,17 @@ interface DirectionalRecordingOwner {
 
 type CarrierChannelIdentity = Pick<AriChannel, "name" | "creationtime">;
 
+export interface PbxCarrierDtmfEvent {
+  sessionId: string;
+  carrierChannelId: string;
+  carrierLegId?: string;
+  sourceEventId: string;
+  digit: string;
+  /** The ARI event timestamp is emitted after the tone ends. */
+  occurredAt: string;
+  durationMs: number;
+}
+
 interface PendingRecordingEnd {
   carrierChannel: CarrierChannelIdentity;
   sessionId: string;
@@ -154,6 +167,7 @@ interface PendingRecordingEnd {
 }
 
 const RECORDING_END_GRACE_MS = 30_000;
+const RECORDING_DRAIN_MS = 60_000;
 const MAX_PENDING_RECORDING_ENDS = 1_024;
 const ARI_TIME =
   /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
@@ -179,6 +193,7 @@ interface CallState {
   ani: string | undefined;
   phase: CallPhase;
   sessionId?: string;
+  carrierLegId?: string;
   callAuthorityToken?: string;
   lineCapability?: VoiceCapabilityTokenEnvelope;
   /** UV-REC-002: the admission-time recording decision, copied verbatim
@@ -190,6 +205,7 @@ interface CallState {
   externalMediaChannelId?: string;
   externalMediaConnectionId?: string;
   mediaStartConsumed?: boolean;
+  recordingAttachment?: PbxRecordingAttachment;
   /** ExternalMedia `StasisStart` channel ids that arrived claiming this
    * call's sessionId correlator before `createExternalMediaChannel`'s own
    * response resolved -- parked, unconfirmed, until that response's own
@@ -214,6 +230,17 @@ interface CallState {
   };
 }
 
+export interface PbxRecordingAttachment {
+  close(): void;
+}
+
+export type PbxRecordingAttacher = (
+  sessionId: string,
+  carrierLegId: string,
+  callAuthorityToken: string,
+  isCurrent: () => boolean,
+) => Promise<PbxRecordingAttachment | undefined>;
+
 export interface StasisCallControllerOptions {
   stasisAppName: string;
   /** The exact PJSIP endpoint name this pilot's dialplan routes inbound
@@ -226,6 +253,7 @@ export interface StasisCallControllerOptions {
    * (this pilot's single carrier-trunk endpoint allows exactly one codec
    * set at a time, per infra/gcp/voice-pbx/lib/validate.ts). */
   negotiatedFormat: string;
+  attachRecording?: PbxRecordingAttacher | undefined;
 }
 
 /**
@@ -437,6 +465,7 @@ export class StasisCallController extends EventEmitter {
     }
 
     call.sessionId = admission.sessionId;
+    if (admission.carrierLegId) call.carrierLegId = admission.carrierLegId;
     call.callAuthorityToken = admission.callAuthorityToken;
     if (admission.lineCapability) {
       call.lineCapability = admission.lineCapability;
@@ -732,6 +761,7 @@ export class StasisCallController extends EventEmitter {
     this.emit("call.media_attached", {
       channelId: inboundChannelId,
       sessionId: call.sessionId,
+      ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
     });
     if (!call.recordingEligible) {
       // Admission itself never granted a recording decision for this call
@@ -770,8 +800,28 @@ export class StasisCallController extends EventEmitter {
     if (!this.ariClient.createSnoopChannel || !this.ariClient.recordChannel) {
       return;
     }
-    const sessionId = call.sessionId;
-    if (!sessionId) return;
+    const { sessionId, carrierLegId, callAuthorityToken } = call;
+    const attachRecording = this.options.attachRecording;
+    if (!sessionId || !carrierLegId || !callAuthorityToken || !attachRecording) return;
+
+    const isCurrent = () => this.calls.get(call.channelId) === call;
+    let attachment: PbxRecordingAttachment | undefined;
+    try {
+      attachment = await attachRecording(sessionId, carrierLegId, callAuthorityToken, isCurrent);
+    } catch {
+      this.emit("call.recording_setup_failed", {
+        channelId: call.channelId,
+        sessionId,
+        reason: "recording_attachment_unavailable",
+      });
+      return;
+    }
+    if (!attachment) return;
+    if (!isCurrent()) {
+      attachment.close();
+      return;
+    }
+    call.recordingAttachment = attachment;
     const startedAt = new Date().toISOString();
     call.directionalRecording = { startedAt };
     for (const direction of ["in", "out"] as const) {
@@ -1021,6 +1071,38 @@ export class StasisCallController extends EventEmitter {
       sessionId: call.sessionId,
       digit: event.digit,
     });
+
+    const eventTime = parseAriTime(event.timestamp);
+    const creationTime = parseAriTime(call.carrierChannel.creationtime);
+    const durationMs = event.duration_ms;
+    if (
+      event.application !== this.options.stasisAppName ||
+      !isSameCarrierChannel(call.carrierChannel, event.channel) ||
+      !Number.isFinite(eventTime) ||
+      !Number.isFinite(creationTime) ||
+      typeof durationMs !== "number" ||
+      !Number.isSafeInteger(durationMs) ||
+      durationMs < 1 ||
+      eventTime - durationMs < creationTime ||
+      typeof event.digit !== "string" ||
+      !/^[0-9A-E#*]$/.test(event.digit)
+    ) return;
+
+    const occurredAt = new Date(eventTime).toISOString();
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      call.sessionId, call.channelId, call.carrierChannel.creationtime,
+      occurredAt, event.digit,
+    ])).digest("hex");
+    const evidence: PbxCarrierDtmfEvent = {
+      sessionId: call.sessionId,
+      carrierChannelId: call.channelId,
+      ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
+      sourceEventId: `asterisk-dtmf:${fingerprint}`,
+      occurredAt,
+      durationMs,
+      digit: event.digit,
+    };
+    this.emit("call.carrier_dtmf", evidence);
   }
 
   private async endCall(call: CallState, reason: string): Promise<void> {
@@ -1035,6 +1117,13 @@ export class StasisCallController extends EventEmitter {
   private async teardownCall(call: CallState): Promise<void> {
     if (this.calls.get(call.channelId) !== call) return;
     this.calls.delete(call.channelId);
+    const recordingAttachment = call.recordingAttachment;
+    if (recordingAttachment) {
+      // Keep the subscription through the carrier-end grace period and
+      // bounded ARI/storage work. Closing the media socket does not close
+      // the recording journal.
+      setTimeout(() => recordingAttachment.close(), RECORDING_DRAIN_MS).unref();
+    }
     if (call.sessionId) {
       this.sessionIdToCall.delete(call.sessionId);
     }

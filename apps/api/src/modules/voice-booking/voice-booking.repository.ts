@@ -806,6 +806,56 @@ export class VoiceBookingRepository {
     return result.rows.map(mapSessionEventRow);
   }
 
+  async resolvePbxRecordingLeg(
+    session: VoiceSessionRecord,
+    principalId: string,
+    mediaEpoch: number,
+  ): Promise<string | null> {
+    const events = await this.readRecordingContinuation(session.voiceSessionId);
+    const admission = events
+      .filter((event) => event.kind === "admission")
+      .sort((left, right) => right.payload.epoch - left.payload.epoch)[0];
+    if (
+      !admission ||
+      admission.payload.principalId !== principalId ||
+      admission.scope.callId !== session.callId ||
+      !events.some((event) =>
+        event.kind === "attachment" &&
+        isDeepStrictEqual(event.scope, admission.scope) &&
+        isDeepStrictEqual(event.payload, admission.payload)
+      ) ||
+      events.some((event) =>
+        event.kind === "closure" && isDeepStrictEqual(event.scope, admission.scope)
+      )
+    ) {
+      return null;
+    }
+    const resource = await this.findResourceScopeById(session.resourceScopeId);
+    if (resource?.brandId !== admission.scope.brandId) return null;
+    const legId = await this.findCurrentPbxCarrierLeg(session, mediaEpoch, admission.scope.legId);
+    return legId === admission.scope.legId ? legId : null;
+  }
+
+  async findCurrentPbxCarrierLeg(
+    session: VoiceSessionRecord,
+    mediaEpoch: number,
+    attachedLegId?: string,
+  ): Promise<string | null> {
+    if (
+      session.dialogState === "closed" ||
+      session.mediaState === "ended" ||
+      session.controlOwner !== "ai"
+    ) return null;
+    const result = await this.requireDatabase().query<{ leg_id: string }>(
+      `SELECT leg_id FROM voice.call_leg
+       WHERE ($1::uuid IS NULL OR leg_id = $1) AND voice_session_id = $2
+         AND provider_account_id = $3 AND provider_leg_id = $4 AND media_epoch = $5
+         AND leg_role = 'inbound_carrier' AND ended_at IS NULL`,
+      [attachedLegId ?? null, session.voiceSessionId, session.providerAccountId, session.providerCallId, mediaEpoch],
+    );
+    return result.rows[0]?.leg_id ?? null;
+  }
+
   async readRecordingContinuation(
     voiceSessionId: string,
     scope?: {

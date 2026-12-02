@@ -20,7 +20,12 @@ import {
 } from "./sealed-recorder";
 import { MediaRecordingAdapter } from "./media-recording-adapter";
 import type { RecordingClosureLedger } from "./final-manifest";
-import type { RecordingManifestRef } from "./immutable-manifest";
+import { ImmutableRecordingManifests, type RecordingManifestRef } from "./immutable-manifest";
+import {
+  ConfirmedRecordingManifests,
+  type RecordingConfirmationLedger,
+} from "./confirmed-manifest";
+import type { ConfirmationBinding } from "./confirmation-coverage";
 
 export interface RecordingContinuationJournal {
   append(
@@ -180,6 +185,26 @@ export class RecordingContinuation {
       throw new RecordingEvidenceError("Recording segment identity changed");
     return segment;
   }
+  async readConfirmedCheckpoint(
+    ledger: RecordingConfirmationLedger,
+    credential: string,
+    binding: ConfirmationBinding,
+    ref: RecordingManifestRef,
+  ) {
+    const manifest = await new ConfirmedRecordingManifests(
+      new ImmutableRecordingManifests(this.store),
+      ledger,
+    ).readTrusted(credential, binding, ref);
+    if (manifest.finalization) {
+      throw new RecordingEvidenceError("Final recording cannot be a checkpoint");
+    }
+    return {
+      startMs: manifest.startMs,
+      endMs: manifest.endMs,
+      confirmationReceipt: manifest.confirmationReceipt,
+    };
+  }
+
   async recordCheckpoint(
     voiceSessionId: string,
     scope: RecordingScope,
@@ -190,8 +215,6 @@ export class RecordingContinuation {
     // Only a readable immutable manifest for this exact scope may join the
     // closure's checkpoint index. Confirmation proof remains a separate gate.
     // The immutable checkpoint reader is shared with final verification.
-    const { ImmutableRecordingManifests } =
-      await import("./immutable-manifest");
     await new ImmutableRecordingManifests(this.store).read(scope, ref);
     await this.journal.append(voiceSessionId, {
       kind: "checkpoint",

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
@@ -264,6 +264,11 @@ function createFakeVoiceDb() {
   const crmCalls = new Map<string, Record<string, unknown>>();
   const sessions = new Map<string, FakeSessionRow>();
   const ledger = new Map<string, FakeLedgerRow>();
+  const legs = new Map<string, {
+    leg_id: string;
+    voice_session_id: string;
+    active: boolean;
+  }>();
   const pairKey = (a: string, b: string) => `${a}:${b}`;
 
   const query = async (sql: string, values: unknown[] = []) => {
@@ -351,6 +356,23 @@ function createFakeVoiceDb() {
       return { rows: [], rowCount: row ? 1 : 0 };
     }
 
+    if (text.startsWith("INSERT INTO voice.call_leg")) {
+      const [accountId, providerLegId, sessionId] = values as [string, string, string];
+      const key = pairKey(accountId, providerLegId);
+      if (legs.has(key)) return { rows: [], rowCount: 0 };
+      const leg = { leg_id: randomUUID(), voice_session_id: sessionId, active: true };
+      legs.set(key, leg);
+      return { rows: [{ leg_id: leg.leg_id }], rowCount: 1 };
+    }
+
+    if (text.startsWith("SELECT leg_id FROM voice.call_leg")) {
+      const [accountId, providerLegId, sessionId] = values as [string, string, string];
+      const leg = legs.get(pairKey(accountId, providerLegId));
+      return leg?.active && leg.voice_session_id === sessionId
+        ? { rows: [{ leg_id: leg.leg_id }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+
     if (text.startsWith("INSERT INTO voice.call_admission")) {
       const [admissionId, providerAccountId, providerCallId, lineBindingId, brandId, voiceSessionId] =
         values as [string, string, string, string, string, string];
@@ -371,7 +393,7 @@ function createFakeVoiceDb() {
     throw new Error(`createFakeVoiceDb: unhandled SQL: ${text}`);
   };
 
-  return { query, routeProfiles, crmCalls, sessions, ledger };
+  return { query, routeProfiles, crmCalls, sessions, ledger, legs };
 }
 
 type FakeVoiceDb = ReturnType<typeof createFakeVoiceDb>;
@@ -671,6 +693,35 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     );
 
     expect(secondResult.sessionId).toBe(firstResult.sessionId);
+    expect(firstResult.carrierLegId).toBeTruthy();
+    expect(secondResult.carrierLegId).toBe(firstResult.carrierLegId);
+  });
+
+  it.each(["foreign session", "retired leg"])("preserves ordinary admission without using a %s recording leg", async (conflict) => {
+    const db = createFakeVoiceDb();
+    const repository = fakeRepository({ bindings: [LINE_BINDING], resourceScope: RESOURCE_SCOPE, db });
+    const service = new VoicePbxAdmissionService(
+      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      repository as unknown as VoiceBookingRepository,
+      capabilityIssuer,
+    );
+    const request = {
+      providerAccountId: "carrier-trunk",
+      providerCallId: "leg-conflict",
+      dnis: "0288001000",
+    };
+    const first = await service.admitCall(systemIdentity("ari-controller-1"), request);
+    const leg = db.legs.get("carrier-trunk:leg-conflict")!;
+    if (conflict === "foreign session") leg.voice_session_id = "unrelated-session";
+    else leg.active = false;
+    const retried = await service.admitCall(systemIdentity("ari-controller-1"), request);
+
+    expect(retried.sessionId).toBe(first.sessionId);
+    expect(retried.carrierLegId).toBeUndefined();
+    expect(db.legs.get("carrier-trunk:leg-conflict")).toBe(leg);
+    expect(
+      service.verifyCallAuthorityToken(retried.callAuthorityToken, "admit").scope,
+    ).toBeUndefined();
   });
 
   it("fails closed on an existing ledger row that already recorded a non-admitted outcome (e.g. a kill-switch/queue 'overflow') for this exact call -- never mints a token", async () => {

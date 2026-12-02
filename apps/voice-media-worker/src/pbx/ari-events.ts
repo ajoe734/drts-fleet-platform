@@ -76,6 +76,7 @@ export interface AriChannelDtmfReceivedEvent {
   channel: AriChannel;
   digit: string;
   duration_ms?: number;
+  timestamp?: string;
 }
 
 /** ARI's `LiveRecording` object (https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Asterisk_REST_Interface/,

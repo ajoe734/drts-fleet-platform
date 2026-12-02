@@ -15,6 +15,7 @@ import {
 import {
   StasisCallController,
   type PbxAdmissionPort,
+  type PbxRecordingAttacher,
 } from "./stasis-call-controller";
 import type { AriClient } from "./ari-client";
 
@@ -54,12 +55,14 @@ export class PbxGateway extends EventEmitter {
     admissionPort: PbxAdmissionPort,
     private readonly mediaSocketFactory: PbxWebSocketFactory,
     eventStreamSocketFactory: PbxWebSocketFactory,
+    attachRecording?: PbxRecordingAttacher,
   ) {
     super();
     this.controller = new StasisCallController(ariClient, admissionPort, {
       stasisAppName: config.stasisAppName,
       carrierEndpointName: config.carrierEndpointName,
       negotiatedFormat: config.negotiatedFormat,
+      attachRecording,
     });
 
     this.controller.on(
@@ -115,10 +118,13 @@ export class PbxGateway extends EventEmitter {
     // event, not a `StasisCallController`-level one.
     this.controller.on(
       "call.media_attached",
-      (payload: { channelId: string; sessionId?: string }) => {
+      (payload: { channelId: string; sessionId?: string; carrierLegId?: string }) => {
         this.emit("call.media_attached", payload);
       },
     );
+    this.controller.on("call.carrier_dtmf", (evidence: unknown) => {
+      this.emit("call.carrier_dtmf", evidence);
+    });
     this.controller.on(
       "media.started",
       (payload: {
@@ -297,6 +303,7 @@ export class PbxGateway extends EventEmitter {
  */
 export function createPbxGatewayFromEnv(
   env: NodeJS.ProcessEnv = process.env,
+  attachRecording?: PbxRecordingAttacher,
 ): PbxGateway | undefined {
   const ariHttpBaseUrl = env.VOICE_PBX_ARI_HTTP_BASE_URL?.trim();
   const ariWsBaseUrl = env.VOICE_PBX_ARI_WS_BASE_URL?.trim();
@@ -341,5 +348,6 @@ export function createPbxGatewayFromEnv(
     admissionPort,
     wsFactory,
     wsFactory,
+    attachRecording,
   );
 }

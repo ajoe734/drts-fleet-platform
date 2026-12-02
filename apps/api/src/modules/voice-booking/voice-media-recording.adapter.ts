@@ -1,11 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   voiceRecordingFinalizationSchema,
+  voiceRecordingManifestRefSchema,
+  voiceRecordingScopeSchema,
   type VoiceRecordingFinalization,
 } from "@drts/contracts";
 import { VoiceBookingRepository } from "./voice-booking.repository";
 import type {
+  EvidenceBinding,
+  EvidenceManifestRef,
   FinalizeRecordingParams,
+  VoiceEvidenceReader,
   VoiceMediaRecordingAdapter,
 } from "./voice-evidence.service";
 
@@ -140,4 +145,78 @@ export function createVoiceMediaRecordingAdapter(
     baseUrl,
     internalKey,
   });
+}
+
+
+/** The media worker owns the bucket credentials and validates the read
+ * against its independent receipt ledger. Forward the live session's
+ * credential unchanged so the worker can verify that authority again. */
+export function createVoiceMediaEvidenceReader(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): VoiceEvidenceReader | undefined {
+  const baseUrl = env.VOICE_MEDIA_WORKER_BASE_URL?.trim();
+  const internalKey = env.VOICE_MEDIA_INTERNAL_KEY?.trim();
+  if (!baseUrl || !internalKey) return undefined;
+
+  return {
+    async readTrusted(
+      credential: string,
+      binding: EvidenceBinding,
+      ref: EvidenceManifestRef,
+    ) {
+      const response = await fetchImpl(
+        new URL("/recording/checkpoints/read", baseUrl),
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-drts-internal-key": internalKey,
+            authorization: credential,
+          },
+          body: JSON.stringify({
+            binding,
+            manifest: voiceRecordingManifestRefSchema.parse(ref),
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(8_000),
+        },
+      );
+      if (!response.ok) {
+        throw new Error("voice_recording_checkpoint_unreadable");
+      }
+      const result = (await response.json()) as {
+        startMs?: unknown;
+        endMs?: unknown;
+        confirmationReceipt?: {
+          scope?: unknown;
+          snapshotHash?: unknown;
+          readbackPlaybackId?: unknown;
+          mediaEpoch?: unknown;
+        };
+      } | null;
+      const receipt = result?.confirmationReceipt;
+      const scope = voiceRecordingScopeSchema.safeParse(receipt?.scope);
+      if (
+        typeof result?.startMs !== "number" ||
+        !Number.isSafeInteger(result.startMs) ||
+        result.startMs < 0 ||
+        typeof result.endMs !== "number" ||
+        !Number.isSafeInteger(result.endMs) ||
+        result.endMs <= result.startMs ||
+        !scope.success ||
+        !isDeepStrictEqual(scope.data, binding.scope) ||
+        receipt?.snapshotHash !== binding.snapshotHash ||
+        receipt.readbackPlaybackId !== binding.readbackPlaybackId ||
+        receipt.mediaEpoch !== binding.mediaEpoch
+      ) {
+        throw new Error("voice_recording_checkpoint_binding_mismatch");
+      }
+      return {
+        startMs: result.startMs,
+        endMs: result.endMs,
+        confirmationReceipt: receipt,
+      };
+    },
+  };
 }
