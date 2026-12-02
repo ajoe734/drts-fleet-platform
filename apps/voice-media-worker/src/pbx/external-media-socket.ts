@@ -66,13 +66,33 @@ export class ExternalMediaSocket {
     this.socket.addEventListener("message", (event) =>
       this.handleMessage(event),
     );
-    this.socket.addEventListener("close", () => {
-      this.closed = true;
-      this.callbacks.onClosed?.("socket_closed");
-    });
-    this.socket.addEventListener("error", () => {
-      this.callbacks.onClosed?.("socket_error");
-    });
+    this.socket.addEventListener("close", () =>
+      this.handleTransportDetach("socket_closed"),
+    );
+    this.socket.addEventListener("error", () =>
+      this.handleTransportDetach("socket_error"),
+    );
+  }
+
+  /** The transport itself going away -- distinct from this worker's own
+   * `close()` (which also tries to notify Asterisk first via `HANGUP`).
+   * Whatever is still queued locally can never reach a wire that no
+   * longer exists, so it is discarded here the same way a caller-
+   * initiated `flush()` would discard it, rather than left reported as
+   * queued forever (UV-NATIVE-002 review r5: "transport close"
+   * settlement -- the prior code marked `closed` but never drained
+   * `this.queue`, so any chunk still waiting behind `MEDIA_XOFF`/pre-
+   * `MEDIA_START` at the moment the carrier dropped stayed stuck as
+   * queued with no further event ever able to settle it). Safe to call
+   * more than once (e.g. both "error" and the "close" that typically
+   * follows it) -- `this.queue.splice` leaves nothing to drain the
+   * second time.
+   */
+  private handleTransportDetach(reason: string): void {
+    this.closed = true;
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) entry.onDiscarded?.();
+    this.callbacks.onClosed?.(reason);
   }
 
   private handleMessage(event: PbxWebSocketEvent): void {

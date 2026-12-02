@@ -331,6 +331,25 @@ describe("UV-NATIVE-002: VoiceMediaOutputFence barge-in order and timing", () =>
     });
   });
 
+  it("regression (UV-NATIVE-002 review r5, generated/recorded evidence states): generatedAudioMs stays the full admitted total even after a chunk is discarded instead of sent, and recordedAudioMs stays null absent any wired recording evidence", () => {
+    const order: string[] = [];
+    const { fence } = buildFence(order);
+    const access = fence.issueAccess("provider-1")!;
+    fence.writeEncoded(access, "pb-6", new Uint8Array(160), 20);
+    fence.writeEncoded(access, "pb-6", new Uint8Array(160), 20);
+    fence.markCompleted("pb-6", 17);
+
+    // `generated` never moves between buckets the way `sent`/`queued` do --
+    // it stays the full admitted total regardless of outcome, and is
+    // never inferred from (or equal to a running total of) `sentAudioMs`.
+    expect(fence.getPlaybackTiming("pb-6")).toMatchObject({
+      generatedAudioMs: 40,
+      sentAudioMs: 40,
+      confirmedAudioMs: 17,
+      recordedAudioMs: null,
+    });
+  });
+
   it("when the PBX sink.clear() throws (disconnect), localClear reports 'unknown' and never calls the provider aborter as if the flush were confirmed", () => {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
@@ -1451,6 +1470,116 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     // 20ms stranded there.
     expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
       sentAudioMs: 4_000,
+      queuedAudioMs: 0,
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r5, missing-leg discard accounting): PbxGateway.sendAudio for a session with no ready media socket at all discards synchronously without leaving queuedAudioMs stuck at that chunk's own duration", () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "call-sess-1",
+      callAuthorityToken: "token-1",
+    }));
+    const gateway = new PbxGateway(
+      GATEWAY_CONFIG,
+      ari,
+      admission,
+      fakePbxWebSocketFactory([]),
+      fakePbxWebSocketFactory([]),
+    );
+
+    // No call was ever admitted for this session id -- `PbxGateway.
+    // sendAudio` takes its own "no socket" branch, which discards
+    // synchronously (`onDiscarded?.()`) before even returning "queued" to
+    // the fence's `admitChunk`. The prior regression: that synchronous
+    // discard fired before `queuedAudioMs` had been incremented at all, so
+    // the later increment (keyed off the "queued" return value) stuck
+    // permanently with nothing left to settle it.
+    const sink: VoiceMediaOutputSink = {
+      clear: () => gateway.flush("never-admitted-session"),
+      write: (chunk, _access, onTransmitted, onDiscarded) =>
+        gateway.sendAudio(
+          "never-admitted-session",
+          chunk,
+          onTransmitted,
+          onDiscarded,
+        ),
+    };
+    const fence = new VoiceMediaOutputFence({
+      sessionId: "never-admitted-session",
+      scopeId: "scope-1",
+      sink,
+      maxBufferedAudioMs: 10_000,
+      initialOwner: "ai",
+      initialPrincipalId: "provider-1",
+    });
+    const access = fence.issueAccess("provider-1")!;
+    fence.writeEncoded(access, "pb-missing-leg-write", new Uint8Array([1]), 20);
+
+    expect(fence.getPlaybackTiming("pb-missing-leg-write")).toMatchObject({
+      generatedAudioMs: 20,
+      sentAudioMs: 0,
+      queuedAudioMs: 0,
+    });
+  });
+
+  it("regression (UV-NATIVE-002 review r5, transport-close accounting): the real chan_websocket's own 'close' event settles any still-queued audio to zero instead of leaving it stuck once the transport is gone", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } =
+      buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    await attachExternalMediaLeg(gateway);
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    const frame = new Uint8Array(160).fill(7);
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from(frame).toString("base64"),
+    });
+
+    const route = bridge.get("call-sess-1")!;
+    // Accepted into the fence but still behind MEDIA_XOFF -- never on the
+    // real wire yet.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
+      queuedAudioMs: 20,
+    });
+
+    // The carrier/transport itself drops -- never this worker's own
+    // `close()`/`flush()` -- so nothing ever sends `FLUSH_MEDIA` or
+    // `HANGUP`. The chunk sitting in `ExternalMediaSocket`'s own
+    // backpressure queue can never reach a wire that no longer exists.
+    mediaSocket.fire("close", {});
+
+    // The prior regression: `ExternalMediaSocket`'s "close" listener
+    // marked itself closed but never drained `this.queue`, so this
+    // chunk's own 20ms stayed reported as queued forever with no further
+    // event able to settle it.
+    expect(route.fence.getPlaybackTiming("resp_1")).toMatchObject({
+      sentAudioMs: 0,
       queuedAudioMs: 0,
     });
   });

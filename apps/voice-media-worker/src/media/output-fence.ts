@@ -60,6 +60,16 @@ export interface VoicePlaybackTiming {
   playbackId: string;
   generation: number;
   outcome: "playing" | "completed" | "cleared" | "unknown";
+  /** Every chunk the provider generated for this playback and the fence
+   * admitted, regardless of what later happened to it -- unlike
+   * `sentAudioMs`/`queuedAudioMs`, which move a chunk's duration between
+   * each other (or settle it out entirely on discard), this only ever
+   * grows. "Generated" is a distinct evidence state from "sent"/"played"/
+   * "recorded" (UV-NATIVE-002 architecture doc §: 分開 generated/sent/
+   * played/recorded) -- a chunk discarded before transmission still
+   * counts here even though it leaves both `sentAudioMs` and
+   * `queuedAudioMs` at zero. */
+  generatedAudioMs: number;
   /** Confirmed handed to the wire -- never incremented for a chunk the
    * sink reported `"queued"` until that chunk's own `onTransmitted` fires
    * (UV-NATIVE-002: never infer "sent" from a mere local hand-off). */
@@ -68,7 +78,17 @@ export interface VoicePlaybackTiming {
    * PBX leg's own `MEDIA_XOFF`). Moves into `sentAudioMs` as each queued
    * chunk's own `onTransmitted` fires; never used to infer playback. */
   queuedAudioMs: number;
+  /** "Played", not merely "sent": only set when `markCompleted` is given a
+   * measured provider cursor. A PBX wire marker proves this chunk crossed
+   * that boundary, never that the passenger actually heard or understood
+   * it, and `sentAudioMs` must never be used to infer this value. */
   confirmedAudioMs: number | null;
+  /** "Recorded" is a distinct evidence state this fence has no wired
+   * source for (the call-recording pipeline, UV-REC-002, is a separate
+   * consent/manifest surface) -- always `null` here rather than inferred
+   * from `sentAudioMs`/`confirmedAudioMs`, which would falsely imply this
+   * fence can confirm what the recorder actually captured. */
+  recordedAudioMs: number | null;
   timingPrecision: TimingPrecision;
 }
 
@@ -250,9 +270,11 @@ export class VoiceMediaOutputFence {
         playbackId,
         generation: this.generation,
         outcome: "playing",
+        generatedAudioMs: 0,
         sentAudioMs: 0,
         queuedAudioMs: 0,
         confirmedAudioMs: null,
+        recordedAudioMs: null,
         timingPrecision: "estimated",
         access,
       };
@@ -295,6 +317,21 @@ export class VoiceMediaOutputFence {
         trackedPlayback.queuedAudioMs - durationMs,
       );
     };
+    // The provider generated this chunk regardless of what the sink below
+    // does with it -- tracked once, monotonically, and never moved between
+    // buckets the way sent/queued are (UV-NATIVE-002: "generated" is a
+    // distinct evidence state from "sent"/"played"/"recorded").
+    playback.generatedAudioMs += durationMs;
+    // Tentatively queued BEFORE calling the sink below: a sink that cannot
+    // actually hold this chunk (no leg attached, or already closed/
+    // detached) may call `markDiscarded` synchronously, from inside
+    // `write`, before this function ever sees its return value. Crediting
+    // `queuedAudioMs` here first lets that synchronous settlement net out
+    // to zero instead of settling an increment that had not happened yet
+    // (UV-NATIVE-002 review r5: a missing-leg/transport-detach discard was
+    // observed earlier than this admission, leaving `queuedAudioMs`
+    // permanently stuck at this chunk's own duration).
+    playback.queuedAudioMs += durationMs;
     let sinkResult: void | "queued";
     try {
       // This is immediately preceded by an access check.  The concrete sink
@@ -309,13 +346,18 @@ export class VoiceMediaOutputFence {
     } catch {
       // A disconnected CTI cannot establish whether this chunk played. Keep
       // that uncertainty explicit and do not account it as queued audio.
+      playback.queuedAudioMs = Math.max(
+        0,
+        playback.queuedAudioMs - durationMs,
+      );
       playback.outcome = "unknown";
       playback.timingPrecision = "unknown";
       return false;
     }
-    if (sinkResult === "queued") {
-      playback.queuedAudioMs += durationMs;
-    } else {
+    if (sinkResult !== "queued" && !settled) {
+      // Handed off immediately -- this chunk was never actually queued, so
+      // undo the tentative credit above and book it straight to sent.
+      playback.queuedAudioMs = Math.max(0, playback.queuedAudioMs - durationMs);
       playback.sentAudioMs += durationMs;
     }
     this.bufferedAudioMs += durationMs;
@@ -378,9 +420,11 @@ export class VoiceMediaOutputFence {
       playbackId: playback.playbackId,
       generation: playback.generation,
       outcome: playback.outcome,
+      generatedAudioMs: playback.generatedAudioMs,
       sentAudioMs: playback.sentAudioMs,
       queuedAudioMs: playback.queuedAudioMs,
       confirmedAudioMs: playback.confirmedAudioMs,
+      recordedAudioMs: playback.recordedAudioMs,
       timingPrecision: playback.timingPrecision,
     };
   }
