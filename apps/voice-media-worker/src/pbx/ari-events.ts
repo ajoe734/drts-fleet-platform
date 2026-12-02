@@ -66,8 +66,47 @@ export interface AriChannelDtmfReceivedEvent {
   duration_ms?: number;
 }
 
+/** ARI's `LiveRecording` object (https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Asterisk_REST_Interface/,
+ * `recordings.json`) -- only the fields this controller actually reads.
+ * `duration` has whole-SECOND precision only (Asterisk's own documented
+ * granularity for this field, UV-REC-002: `1321-rec-002-asterisk-22-6-ari-
+ * reference.md`); `target_uri` identifies the exact channel/bridge that was
+ * recorded (`channel:<id>` or `bridge:<id>`) and must be cross-checked
+ * against the specific snoop channel this controller itself created before
+ * a completion is ever trusted -- a recording `name` alone is not evidence
+ * of which channel actually produced it. */
+export interface AriLiveRecording {
+  name: string;
+  format: string;
+  target_uri?: string;
+  state?: string;
+  duration?: number;
+  cause?: string;
+}
+
+/** Fired once a `POST /channels/{id}/record` recording is stopped and its
+ * stored file is durably written -- the trusted completion signal
+ * `../recording/pbx-recording-source.ts` uses to fetch that file's real
+ * bytes via `AriClient.getStoredRecordingFile`. */
+export interface AriRecordingFinishedEvent {
+  type: "RecordingFinished";
+  application: string;
+  recording: AriLiveRecording;
+}
+
+/** Fired when a recording could not be stored (e.g. the channel hung up
+ * before any audio reached disk) -- never treated as a completion; no
+ * stored file is fetched. */
+export interface AriRecordingFailedEvent {
+  type: "RecordingFailed";
+  application: string;
+  recording: AriLiveRecording;
+}
+
 export type AriEvent =
   | AriStasisStartEvent
   | AriStasisEndEvent
   | AriChannelHangupRequestEvent
-  | AriChannelDtmfReceivedEvent;
+  | AriChannelDtmfReceivedEvent
+  | AriRecordingFinishedEvent
+  | AriRecordingFailedEvent;

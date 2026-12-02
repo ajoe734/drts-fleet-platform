@@ -1,5 +1,10 @@
 import type { AriChannel } from "./ari-events";
-import type { AriClient, CreateExternalMediaChannelParams } from "./ari-client";
+import type {
+  AriClient,
+  CreateExternalMediaChannelParams,
+  CreateSnoopChannelParams,
+  RecordChannelParams,
+} from "./ari-client";
 
 export class AriHttpError extends Error {
   constructor(
@@ -122,5 +127,82 @@ export class AriHttpClient implements AriClient {
       );
     }
     return result;
+  }
+
+  async createSnoopChannel(
+    params: CreateSnoopChannelParams,
+  ): Promise<AriChannel> {
+    const result = (await this.call(
+      "POST",
+      `/channels/${encodeURIComponent(params.sourceChannelId)}/snoop`,
+      {
+        spy: params.spy,
+        whisper: "none",
+        app: params.app,
+        snoopId: params.snoopId,
+      },
+    )) as AriChannel | undefined;
+    if (!result?.id || !result.name) {
+      throw new AriHttpError(
+        502,
+        "ARI snoop response did not include a channel id/name",
+      );
+    }
+    return result;
+  }
+
+  async recordChannel(
+    channelId: string,
+    params: RecordChannelParams,
+  ): Promise<{ name: string }> {
+    const result = (await this.call(
+      "POST",
+      `/channels/${encodeURIComponent(channelId)}/record`,
+      {
+        name: params.name,
+        format: params.format,
+        ifExists: params.ifExists ?? "fail",
+      },
+    )) as { name?: string } | undefined;
+    if (!result?.name) {
+      throw new AriHttpError(
+        502,
+        "ARI record response did not include a recording name",
+      );
+    }
+    return { name: result.name };
+  }
+
+  async stopRecording(name: string): Promise<void> {
+    await this.call(
+      "POST",
+      `/recordings/live/${encodeURIComponent(name)}/stop`,
+    );
+  }
+
+  async getStoredRecordingFile(name: string): Promise<Uint8Array> {
+    const url = new URL(
+      `/ari/recordings/stored/${encodeURIComponent(name)}/file`,
+      this.config.baseUrl,
+    );
+    const fetchImpl = this.config.fetchImpl ?? fetch;
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        headers: { authorization: this.authHeader() },
+      });
+    } catch (err) {
+      throw new AriHttpError(
+        502,
+        `ARI GET /recordings/stored/${name}/file unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!response.ok) {
+      throw new AriHttpError(
+        response.status,
+        `ARI GET /recordings/stored/${name}/file failed with HTTP ${response.status}`,
+      );
+    }
+    return new Uint8Array(await response.arrayBuffer());
   }
 }

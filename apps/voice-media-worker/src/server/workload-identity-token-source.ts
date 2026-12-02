@@ -174,27 +174,24 @@ export interface GoogleMetadataGcsTokenSourceConfig {
  * same reason: this worker must never substitute a silent "proceed without
  * credentials" for a genuinely missing/denied workload identity.
  *
- * The `scopes` query parameter below is requested on every token fetch,
- * but is NOT itself a downscoping guarantee on a plain GCE VM: Google's own
- * docs (https://docs.cloud.google.com/compute/docs/metadata/querying-metadata)
- * document `scopes` as honored only on App Engine, Cloud Run functions,
- * Cloud Run and Knative serving -- a GCE VM's `default` service account
- * always returns a token carrying every scope actually attached to that
- * service account at the VM level, regardless of what this request asks
- * for. The pinned pilot template
- * (`infra/gcp/voice-pbx/templates/gce-instance.yaml.template`, outside this
- * task's `write_scopes`) currently attaches the broad `cloud-platform`
- * scope, so real least-privilege enforcement for this token is an
- * infra-level change to that template's own scope list, not something this
- * client can force by request shape alone (UV-REC-002 review finding
- * `1249-rec-002-gce-token-scope-pre-review.json`: "cannot yet substantiate
- * strict GCE token downscoping"). Requesting `GCS_OBJECT_ACCESS_SCOPE`
- * here is kept anyway: it is still the documented, correct request shape
- * (and is the behavior an App Engine/Cloud Run/Knative deployment of this
- * same worker would actually rely on to downscope), and a narrower request
- * is never *more* permissive than a broader one even where it is not
- * enforced -- it is simply not, by itself, a guarantee on this specific
- * pilot's GCE VM today.
+ * The `scopes` query parameter alone is NOT a downscoping guarantee on a
+ * plain GCE VM -- Google's own docs
+ * (https://docs.cloud.google.com/compute/docs/metadata/querying-metadata#obtain_specific_oauth2_access_tokens,
+ * "Obtain specific OAuth2 access tokens") document that Compute Engine
+ * still returns a token carrying every scope attached to the VM's service
+ * account unless the request ALSO sets `enforce_scopes=true`, which this
+ * client now does (UV-REC-002 review finding
+ * `1334-rec-002-gce-enforced-scope-contract.json`: a prior round's comment
+ * here incorrectly claimed GCE could not restrict the token by request
+ * shape at all -- it can, via this exact documented parameter pair). The
+ * requested scope must still be a subset of whatever scope list is actually
+ * attached to the VM's service account (`infra/gcp/voice-pbx/templates/
+ * gce-instance.yaml.template`, outside this task's `write_scopes`) --
+ * `enforce_scopes=true` downscopes the returned token to exactly the
+ * requested list, it does not widen it; a VM whose attached scopes do not
+ * already cover `GCS_OBJECT_ACCESS_SCOPE` will have this request rejected
+ * by the metadata server, which this client already treats as a fail-closed
+ * error (the `!response.ok` branch below), never a silent fallback.
  */
 export class GoogleMetadataGcsAccessTokenSource
   implements GcsAccessTokenSource
@@ -215,7 +212,7 @@ export class GoogleMetadataGcsAccessTokenSource
     const fetchImpl = this.config.fetchImpl ?? fetch;
     const base =
       this.config.metadataAccessTokenUrl ?? DEFAULT_METADATA_ACCESS_TOKEN_URL;
-    const url = `${base}?scopes=${encodeURIComponent(GCS_OBJECT_ACCESS_SCOPE)}`;
+    const url = `${base}?scopes=${encodeURIComponent(GCS_OBJECT_ACCESS_SCOPE)}&enforce_scopes=true`;
 
     let response: Response;
     try {

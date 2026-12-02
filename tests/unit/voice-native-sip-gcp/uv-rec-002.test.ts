@@ -7,6 +7,8 @@ import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 import type {
   AriClient,
   CreateExternalMediaChannelParams,
+  CreateSnoopChannelParams,
+  RecordChannelParams,
 } from "../../../apps/voice-media-worker/src/pbx/ari-client";
 import type { AriChannel } from "../../../apps/voice-media-worker/src/pbx/ari-events";
 import {
@@ -441,6 +443,11 @@ describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-id
     expect(first).toBe("token-1");
     expect(requests).toHaveLength(1);
     expect(requests[0]!.searchParams.get("scopes")).toBe(GCS_DEVSTORAGE_SCOPE);
+    // UV-REC-002 review finding `1334-rec-002-gce-enforced-scope-
+    // contract.json`: `scopes` alone is not a downscoping guarantee on a
+    // GCE VM -- the documented Compute Engine contract additionally
+    // requires `enforce_scopes=true` on the same request.
+    expect(requests[0]!.searchParams.get("enforce_scopes")).toBe("true");
 
     // A still-fresh cached token is reused without a second fetch.
     const second = await source.getAccessToken();
@@ -1281,6 +1288,384 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
     });
 
     expect(closed).not.toHaveBeenCalled();
+    handle.close();
+  });
+});
+
+/**
+ * UV-REC-002 review finding `1345-rec-002-11029f20-published-exact-
+ * review.json`: "normal main constructs a recording source but the source
+ * rejects all ingress, emits no recording callbacks, and returns no
+ * closure". This suite drives a REAL `StasisCallController`/`PbxGateway`
+ * all the way to `media_attached` (reusing the same admission/bridge/
+ * ExternalMedia fixtures as the "PBX lifecycle signals" suite above, plus
+ * one more step: the ExternalMedia leg's own `StasisStart`, which those
+ * tests never reach) with an `AriClient` double that DOES implement the
+ * four optional directional-recording methods, then delivers real ARI
+ * `RecordingFinished`/`RecordingFailed` events through `handleEvent` --
+ * never calling `createPbxRecordingContinuationSource`'s own internals
+ * directly -- to prove `ingress.authorize`/`subscribe`'s `fork`/`closed`
+ * now activate for a genuinely-completed PBX recording, while every
+ * existing fail-closed fixture above (unknown credential, no recording
+ * capability on the `AriClient`) is untouched and still passes.
+ */
+describe("UV-REC-002: createPbxRecordingContinuationSource over a real directional-recording PbxGateway", () => {
+  class DirectionalRecordingAriClient extends FakeAriClient {
+    readonly storedFiles = new Map<string, Uint8Array>();
+
+    async createExternalMediaChannel(
+      params: CreateExternalMediaChannelParams,
+    ): Promise<AriChannel> {
+      this.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+      return {
+        id: "em-dir-1",
+        name: "WebSocket/conn-dir-1/1",
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-dir-1" },
+      };
+    }
+
+    async createSnoopChannel(
+      params: CreateSnoopChannelParams,
+    ): Promise<AriChannel> {
+      this.calls.push(
+        `snoop:${params.sourceChannelId}:${params.spy}:${params.snoopId}`,
+      );
+      return {
+        id: params.snoopId,
+        name: `Snoop/${params.sourceChannelId}-${params.snoopId}`,
+      };
+    }
+
+    async recordChannel(
+      channelId: string,
+      params: RecordChannelParams,
+    ): Promise<{ name: string }> {
+      this.calls.push(`record:${channelId}:${params.name}`);
+      return { name: params.name };
+    }
+
+    async stopRecording(name: string): Promise<void> {
+      this.calls.push(`stopRecording:${name}`);
+    }
+
+    async getStoredRecordingFile(name: string): Promise<Uint8Array> {
+      const bytes = this.storedFiles.get(name);
+      if (!bytes) throw new Error(`no stored file fixture for ${name}`);
+      return bytes;
+    }
+  }
+
+  function recordingFinishedEvent(
+    name: string,
+    targetUri: string,
+    durationSec: number,
+  ) {
+    return {
+      type: "RecordingFinished" as const,
+      application: "drts-voice",
+      recording: {
+        name,
+        format: "wav",
+        target_uri: targetUri,
+        duration: durationSec,
+      },
+    };
+  }
+
+  function recordingFailedEvent(name: string, targetUri: string) {
+    return {
+      type: "RecordingFailed" as const,
+      application: "drts-voice",
+      recording: { name, format: "wav", target_uri: targetUri, cause: "hangup" },
+    };
+  }
+
+  /** Drives a fresh call all the way through admission, bridge-create, and
+   * ExternalMedia pairing/attach -- the one extra real ARI event (the
+   * ExternalMedia leg's own `StasisStart`) the "PBX lifecycle signals"
+   * suite above deliberately never reaches, since `media_attached` (and
+   * therefore `startDirectionalRecording`) only fires from it. */
+  async function admitAndAttach(
+    ari: DirectionalRecordingAriClient,
+    gateway: PbxGateway,
+    channelId: string,
+    sessionId: string,
+  ) {
+    await gateway.controller.handleEvent(
+      inboundStasisStart(channelId, "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain(`createExternalMedia:${sessionId}:ulaw`);
+    });
+    await gateway.controller.handleEvent({
+      type: "StasisStart",
+      application: "drts-voice",
+      args: [sessionId],
+      channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
+    });
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
+      expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
+    });
+  }
+
+  function makeGateway(ari: DirectionalRecordingAriClient) {
+    const admissionPort: PbxAdmissionPort = {
+      admitCall: async ({ providerCallId }) => ({
+        sessionId: `session-${providerCallId}`,
+        callAuthorityToken: `token-${providerCallId}`,
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }),
+    };
+    const noopSocketFactory = () => ({
+      send: () => {},
+      close: () => {},
+      addEventListener: () => {},
+    });
+    return new PbxGateway(
+      {
+        ...CONTROLLER_OPTIONS,
+        ariHttpBaseUrl: "http://fixture-ari.invalid",
+        ariWsBaseUrl: "ws://fixture-ari.invalid",
+        ariUsername: "fixture-user",
+        ariPassword: "fixture-pass",
+      },
+      ari,
+      admissionPort,
+      noopSocketFactory,
+      noopSocketFactory,
+    );
+  }
+
+  it("seals both directions and closes once both ARI recordings genuinely finish and the call ends -- fork/closed activate for real, ingress rejects any other scope or credential", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-1";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1, 2, 3, 4));
+    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(5, 6, 7, 8, 9));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const checkpoint = vi.fn();
+    const closed = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-1",
+      recordingId: "recording-dir-1",
+      legId: "leg-dir-1",
+    };
+    const handle = source.subscribe(sessionId, scope, { fork, checkpoint, closed });
+
+    await admitAndAttach(ari, gateway, "chan-dir-1", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        30,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+    expect(closed).not.toHaveBeenCalled();
+
+    const firstForkCall = fork.mock.calls[0]![0] as {
+      credential: string;
+      input: { channel: string; bytes: Uint8Array; endMs: number };
+    };
+    expect(firstForkCall.input.channel).toBe("inbound");
+    expect(firstForkCall.input.endMs).toBe(30_000);
+    expect([...firstForkCall.input.bytes]).toEqual([1, 2, 3, 4]);
+
+    // ingress.authorize must accept this exact, genuinely-minted credential
+    // for its own exact scope/channel, and reject it for any other scope.
+    await expect(
+      source.ingress.authorize(firstForkCall.credential, scope),
+    ).resolves.toEqual({ source: "recording_fork", channels: ["inbound"] });
+    await expect(
+      source.ingress.authorize(firstForkCall.credential, {
+        ...scope,
+        recordingId: "wrong-recording",
+      }),
+    ).rejects.toThrow(RecordingEvidenceError);
+    // An entirely unknown credential remains rejected, exactly as before.
+    await expect(
+      source.ingress.authorize("forged-credential", scope),
+    ).rejects.toThrow(RecordingEvidenceError);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+        28,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
+    // Both directions recorded but the call has not ended yet -- never
+    // close early just because recording happens to finish first.
+    expect(closed).not.toHaveBeenCalled();
+
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: { id: "chan-dir-1", name: "PJSIP/carrier-trunk-chan-dir-1" },
+    });
+
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+    const closureCredential = closed.mock.calls[0]![0] as string;
+    // The shorter of the two directions (28s outbound) defines the agreed
+    // closure boundary -- never the longer 30s inbound one.
+    await expect(
+      source.closure.resolve(closureCredential, scope),
+    ).resolves.toEqual({
+      closedEventId: "closure:outbound",
+      endedAt: expect.any(String),
+      endMs: 28_000,
+      checkpointRefs: [],
+    });
+    await expect(
+      source.closure.resolve(closureCredential, { ...scope, legId: "other-leg" }),
+    ).resolves.toBeNull();
+
+    handle.close();
+    // Every credential this subscription minted is discarded on close --
+    // never usable for a different, later call that happens to reuse them.
+    await expect(
+      source.ingress.authorize(firstForkCall.credential, scope),
+    ).rejects.toThrow(RecordingEvidenceError);
+    await expect(
+      source.closure.resolve(closureCredential, scope),
+    ).resolves.toBeNull();
+  });
+
+  it("never closes when only one direction's recording ever finishes, even after the call ends -- missing-track fails closed", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-2";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1, 2, 3));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const closed = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-2",
+      recordingId: "recording-dir-2",
+      legId: "leg-dir-2",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed,
+    });
+
+    await admitAndAttach(ari, gateway, "chan-dir-2", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        10,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+
+    // The outbound direction never finishes (e.g. ARI never delivers its
+    // RecordingFinished at all) -- simulated here as simply never
+    // delivering that event.
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: { id: "chan-dir-2", name: "PJSIP/carrier-trunk-chan-dir-2" },
+    });
+
+    expect(closed).not.toHaveBeenCalled();
+    handle.close();
+  });
+
+  it("never seals a fork for a RecordingFinished whose target_uri does not match the snoop channel this controller itself created (wrong-scope/spoofed completion)", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-3";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(9, 9, 9));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const failed = vi.fn();
+    gateway.on("call.recording_segment_failed", failed);
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-3",
+      recordingId: "recording-dir-3",
+      legId: "leg-dir-3",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed: vi.fn(),
+    });
+
+    await admitAndAttach(ari, gateway, "chan-dir-3", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        "channel:some-unrelated-foreign-channel",
+        10,
+      ),
+    );
+
+    expect(fork).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+    expect(failed.mock.calls[0]![0]).toMatchObject({
+      reason: "recording_target_uri_mismatch",
+    });
+    handle.close();
+  });
+
+  it("never seals a fork for a RecordingFailed completion, and a replayed duplicate RecordingFinished for an already-sealed direction is ignored rather than re-forked", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-4";
+    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(4, 4, 4));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-4",
+      recordingId: "recording-dir-4",
+      legId: "leg-dir-4",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed: vi.fn(),
+    });
+
+    await admitAndAttach(ari, gateway, "chan-dir-4", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFailedEvent(`rec-out-${sessionId}`, `channel:snoop-out-${sessionId}`),
+    );
+    expect(fork).not.toHaveBeenCalled();
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        12,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+
+    // A replayed duplicate of the exact same completion (same name) is
+    // ignored outright by `StasisCallController` itself (the name was
+    // already consumed), so it never even reaches this source a second
+    // time -- fork stays called exactly once.
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        12,
+      ),
+    );
+    expect(fork).toHaveBeenCalledTimes(1);
     handle.close();
   });
 });

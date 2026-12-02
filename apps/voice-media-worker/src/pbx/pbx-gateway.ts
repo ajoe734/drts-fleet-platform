@@ -127,6 +127,21 @@ export class PbxGateway extends EventEmitter {
         this.emit("media.started", payload);
       },
     );
+    // UV-REC-002: re-emitted verbatim, same convention as every other
+    // `StasisCallController` lifecycle event above, for
+    // `../recording/pbx-recording-source.ts`'s own real
+    // `RecordingContinuationSource` -- the only consumer of this call's
+    // directional-recording completion facts.
+    for (const name of [
+      "call.recording_armed",
+      "call.recording_setup_failed",
+      "call.recording_segment_ready",
+      "call.recording_segment_failed",
+    ] as const) {
+      this.controller.on(name, (payload: unknown) => {
+        this.emit(name, payload);
+      });
+    }
 
     this.eventStream = new AriEventStreamClient(
       {

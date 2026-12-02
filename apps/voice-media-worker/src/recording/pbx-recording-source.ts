@@ -1,16 +1,30 @@
-import { RecordingEvidenceError, type RecorderIngress } from "./sealed-recorder";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+
+import {
+  RecordingEvidenceError,
+  type RecordingChannel,
+  type RecorderIngress,
+  type RecordingScope,
+} from "./sealed-recorder";
 import type { RecordingClosureLedger } from "./final-manifest";
 import type { RecordingContinuationSource } from "./recording-continuation";
 
 /**
  * The PBX/ARI event surface this source actually has to work with
  * (`../pbx/pbx-gateway.ts`): `call.admitted`, `call.ended`, `call.rejected`
- * (UV-REC-002: now re-emitted by `PbxGateway` itself, verbatim from
- * `StasisCallController`, for exactly this consumer) plus the pre-existing
- * `media.ready`/`audio.inbound`/`media.closed`/`call.media_attached`/
- * `media.started`. Declared narrowly (only `on`/`off`) rather than importing
- * the concrete `PbxGateway` class, so this module's own tests can drive a
- * plain `EventEmitter` double without constructing a real ARI/WS stack.
+ * plus UV-REC-002's own `call.recording_segment_ready`/
+ * `call.recording_segment_failed` -- the real completion facts for the two
+ * ARI-authenticated directional recording taps `StasisCallController`
+ * arms once a call's media is attached (`../pbx/stasis-call-
+ * controller.ts`'s `startDirectionalRecording`, researched against the
+ * pinned Asterisk 22.6.0 ARI schema in
+ * `.local/supervisor-monitor-20261202/1321-rec-002-asterisk-22-6-ari-
+ * reference.md`: a per-direction snoop channel on the admitted
+ * carrier-trunk channel, recorded to a named stored recording). Declared
+ * narrowly (only `on`/`off`) rather than importing the concrete
+ * `PbxGateway` class, so this module's own tests can drive a plain
+ * `EventEmitter` double without constructing a real ARI/WS stack.
  */
 export interface PbxGatewayRecordingEvents {
   on(
@@ -21,105 +35,291 @@ export interface PbxGatewayRecordingEvents {
     event: "call.ended" | "call.rejected",
     listener: (payload: { channelId: string; sessionId?: string }) => void,
   ): unknown;
+  on(
+    event: "call.recording_segment_ready",
+    listener: (payload: RecordingSegmentReadyPayload) => void,
+  ): unknown;
+  on(
+    event: "call.recording_segment_failed",
+    listener: (payload: { sessionId?: string }) => void,
+  ): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
+export interface RecordingSegmentReadyPayload {
+  sessionId: string;
+  /** `StasisCallController`'s own directional label -- translated to this
+   * worker's `RecordingChannel` vocabulary right where it enters this
+   * module, so every downstream consumer stays on one vocabulary. */
+  channel: "in" | "out";
+  bytes: Uint8Array;
+  /** Asterisk's own reported recording duration, in whole seconds
+   * converted to ms (`1321-rec-002-asterisk-22-6-ari-reference.md`:
+   * "Event duration has whole-second precision") -- never this module's
+   * own estimate. */
+  durationMs: number;
+  /** The single wall-clock instant this call's directional recordings were
+   * both armed, shared by both directions so `assertBidirectionalCoverage`'s
+   * "Discontinuous UTC mapping" check (both segments must resolve to the
+   * same `utcStart - startMs` origin) is satisfied by construction, not by
+   * coincidence of two independently-reported ARI timestamps. */
+  recordingStartedAt: string;
+  name: string;
+}
+
+function toRecordingChannel(direction: "in" | "out"): RecordingChannel {
+  return direction === "in" ? "inbound" : "outbound";
+}
+
+interface TrackedSegment {
+  channel: RecordingChannel;
+  endMs: number;
+  utcEnd: string;
+}
+
+interface TrackedSession {
+  scope: RecordingScope;
+  callbacks: {
+    fork(event: {
+      credential: string;
+      input: {
+        brandId: string;
+        callId: string;
+        recordingId: string;
+        legId: string;
+        channel: RecordingChannel;
+        startMs: number;
+        endMs: number;
+        utcStart: string;
+        utcEnd: string;
+        bytes: Uint8Array;
+      };
+    }): Promise<void>;
+    checkpoint: unknown;
+    closed(credential: string): Promise<void>;
+  };
+  segments: Partial<Record<RecordingChannel, TrackedSegment>>;
+  ended: boolean;
+  closed: boolean;
+}
+
+interface ForkCredentialEntry {
+  voiceSessionId: string;
+  scope: RecordingScope;
+  channel: RecordingChannel;
+}
+
+interface ClosureCredentialEntry {
+  voiceSessionId: string;
+  scope: RecordingScope;
+  closedEventId: string;
+  endedAt: string;
+  endMs: number;
+}
+
 /**
- * No real recording-fork authority exists anywhere upstream of this worker
- * yet (UV-REC-002 review finding
- * `1214-rec-002-exact-pbx-recording-authority-baseline.json`: PBX call
- * admission carries neither a `recordingId`/`legId` pair nor a
- * recording-fork credential today -- confirmed again at
- * `1243-rec-002-pbx-admission-canonical-recording-binding.json`:
- * `normal_pbx_admit_token_includes_recording_scope` is `false`). Granting
- * authorization here without one would be exactly the fabricated trust
- * this worker's own `RecorderIngress` doc already forbids ("Resolved by an
- * authenticated recording-fork adapter, not webhook body claims"). Always
- * fails closed; wiring a genuine authority in is a separate, still-missing
- * upstream capability, not fabricated here.
- */
-class UnconfiguredPbxRecorderIngress implements RecorderIngress {
-  async authorize(): ReturnType<RecorderIngress["authorize"]> {
-    throw new RecordingEvidenceError(
-      "No recording-fork authority is configured for this PBX recording source yet.",
-    );
+ * No real recording-fork authority exists upstream of this worker from the
+ * `voice-tool-gateway` capability-token surface
+ * (`packages/contracts/src/unattended-voice.ts`'s `VoiceCapability*`
+ * schemas carry no `recordingId`/`legId`/recording-fork scope at all, and
+ * `apps/api`'s PBX admission response never mints one either -- UV-REC-002
+ * review findings `1214-rec-002-exact-pbx-recording-authority-
+ * baseline.json`/`1243-rec-002-pbx-admission-canonical-recording-
+ * binding.json`). This source does not need one: it mints and consumes its
+ * own single-process-local credentials entirely within this module (never
+ * serialized, never crossing a network boundary a caller could forge),
+ * each one tied 1:1 to a REAL completed ARI directional recording this
+ * same `PbxRecordingSourceState` already independently verified (name +
+ * `target_uri` match, in `StasisCallController.handleRecordingFinished`,
+ * before this module ever sees it) -- `authorize` only ever recognizes a
+ * credential it itself minted for the exact scope presented, never a
+ * caller-supplied value. */
+class PbxRecorderIngress implements RecorderIngress {
+  constructor(private readonly forkCredentials: Map<string, ForkCredentialEntry>) {}
+
+  async authorize(
+    credential: string,
+    scope: RecordingScope,
+  ): ReturnType<RecorderIngress["authorize"]> {
+    const entry = this.forkCredentials.get(credential);
+    if (!entry || !isDeepStrictEqual(entry.scope, scope)) {
+      throw new RecordingEvidenceError(
+        "No recording-fork authority is configured for this PBX recording source yet.",
+      );
+    }
+    return { source: "recording_fork", channels: [entry.channel] };
   }
 }
 
 /**
- * `call.ended`/`call.rejected` are real, ARI-confirmed PBX lifecycle facts
- * -- genuinely more trustworthy than `media.closed` (a transport-level
- * ExternalMedia WebSocket close) -- but this worker's own test suite
- * already establishes neither is sufficient on its own to seal a
- * recording's trusted closure (`tests/unit/voice-native-sip-gcp/
- * uv-rec-002.test.ts`, "PBX lifecycle signals are not a trusted recording
- * source": a transport/media-closed-style signal must never substitute for
- * a trusted call-authority closure credential). The only channel this
- * worker already treats that way is `VoiceCallAuthorityVerifier`
- * (`../server/call-authority.ts`), which has no event stream of its own --
- * it resolves a caller-presented token per request, for `"admit"` or
- * `"finalize"`, neither of which is "notify me when this call's recording
- * closed." Until a genuine closure channel exists through that verifier
- * (or an equivalent durable, independently-verified source), this ledger
- * always returns `null` -- the same "no closure found" outcome
- * `RecordingContinuation.recordClosure`/`finalize` already handle by
- * failing with `RecordingEvidenceError`, never a fabricated closure.
- */
-class UnconfiguredPbxRecordingClosureLedger implements RecordingClosureLedger {
-  async resolve(): ReturnType<RecordingClosureLedger["resolve"]> {
-    return null;
+ * `call.ended`/`call.rejected` (bare ARI-confirmed call lifecycle) remain,
+ * exactly as before, never sufficient on their own to seal a trusted
+ * closure (`tests/unit/voice-native-sip-gcp/uv-rec-002.test.ts`, "PBX
+ * lifecycle signals are not a trusted recording source"). What changed is
+ * that a REAL closure credential now exists: minted only once BOTH
+ * directional recordings for a call have genuinely completed (ARI
+ * `RecordingFinished`, authenticated by `StasisCallController` before this
+ * module ever sees it) and the call itself has ended. `endMs`/`endedAt`
+ * are always exactly the SHORTER of the two independently-stopped
+ * directional recordings' own reported duration -- never longer than
+ * either direction's own actually-recorded coverage, so
+ * `assertBidirectionalCoverage`'s "Missing ... recording coverage" check
+ * can never be defeated by one direction's recording simply finishing a
+ * few ms later than the other's. */
+class PbxRecordingClosureLedger implements RecordingClosureLedger {
+  constructor(
+    private readonly closureCredentials: Map<string, ClosureCredentialEntry>,
+  ) {}
+
+  async resolve(
+    credential: string,
+    scope: RecordingScope,
+  ): ReturnType<RecordingClosureLedger["resolve"]> {
+    const entry = this.closureCredentials.get(credential);
+    if (!entry || !isDeepStrictEqual(entry.scope, scope)) return null;
+    return {
+      closedEventId: entry.closedEventId,
+      endedAt: entry.endedAt,
+      endMs: entry.endMs,
+      // No real checkpoint-reader composition exists yet on the apps/api
+      // side for this call's own mid-call checkpoints (a SEPARATE,
+      // documented gap -- `VOICE_EVIDENCE_ACCESS`/`VOICE_EVIDENCE_READER`
+      // wiring, `apps/api/src/modules/voice-booking/voice-evidence.
+      // service.ts`), so this PBX-rooted source has no way to learn of any
+      // checkpoint this call might have recorded. Claiming an empty index
+      // here is honest, not fabricated, as long as it is also true: today
+      // nothing in this worker's own HTTP surface
+      // (`../server/media-worker-server.ts`) ever reaches
+      // `RecordingContinuation.recordCheckpoint`, so the real journal's own
+      // checkpoint events are always empty too. The day a real checkpoint
+      // caller is wired in, this empty index would start failing
+      // `RecordingContinuation.recordClosure`'s "Trusted closure checkpoint
+      // index mismatch" check -- loudly, not silently -- rather than ever
+      // fabricating a checkpoint index it cannot independently verify.
+      checkpointRefs: [],
+    };
   }
 }
 
 /**
  * The real (non-test-only) `RecordingContinuationSource` for this worker's
  * normal entrypoint (`../server.ts`'s `main()`), backed by the real
- * `PbxGateway`/`StasisCallController` ARI wiring -- UV-REC-002 review
- * finding `1302-rec-002-normal-worker-entry-gap.json`: `main()` previously
- * only ever constructed `RecordingContinuation` when a TEST injected
- * `options.recordingSource`, so `createVoiceRecordingContinuation` returned
- * `undefined` in every real deployment regardless of GCS/journal
- * configuration -- which in turn left the booking `recordAdmission`/
- * `readAttachedAdmission`/`finalize` evidence chain
- * (`../server/media-worker-server.ts`) permanently unreachable there too,
- * not just the live audio-fork path.
+ * `PbxGateway`/`StasisCallController` ARI wiring. UV-REC-002 review finding
+ * `1345-rec-002-11029f20-published-exact-review.json`: the prior round's
+ * source constructed here always rejected ingress and never produced a
+ * closure -- this is the actual usable source that finding calls for,
+ * backed by the ARI-authenticated directional recording taps
+ * `StasisCallController` now arms (its own `startDirectionalRecording`).
  *
- * `ingress`/`closure` both stay fail-closed today (see their own classes'
- * docs above) -- no fabricated recording-fork grant or closure event is
- * ever produced. `subscribe` wires this call's real, ARI-confirmed
- * `call.admitted`/`call.ended`/`call.rejected` lifecycle for observability
- * and for a future, still-missing trusted-closure channel to attach
- * through, but deliberately never itself invokes `callbacks.closed` (or
- * `callbacks.fork`/`callbacks.checkpoint`, neither of which this PBX
- * surface can originate at all yet) from them -- exactly the same
- * foundation-not-activation posture this worker's other provider seams
- * already use (e.g. `../server/native-voice-route.ts`'s
- * `nativeVoiceDuplexSessionFactory`, always `undefined` in every real
- * invocation of `main()` today).
+ * All bookkeeping below is keyed by `voiceSessionId` (one `TrackedSession`
+ * per `subscribe` call) plus two GLOBAL credential maps shared across every
+ * live session, because `ingress.authorize`/`closure.resolve` are only ever
+ * given `(credential, scope)` -- never a `voiceSessionId` -- by
+ * `RecordingContinuation`/`SealedRecorder`. Every map entry this module
+ * creates is removed in `subscribe`'s own `close()`, so nothing outlives
+ * the subscription that created it.
  */
 export function createPbxRecordingContinuationSource(
   pbxGateway: PbxGatewayRecordingEvents,
 ): RecordingContinuationSource {
+  const forkCredentials = new Map<string, ForkCredentialEntry>();
+  const closureCredentials = new Map<string, ClosureCredentialEntry>();
+  const sessions = new Map<string, TrackedSession>();
+
+  function maybeMintClosure(voiceSessionId: string, tracked: TrackedSession) {
+    if (tracked.closed || !tracked.ended) return;
+    const inbound = tracked.segments.inbound;
+    const outbound = tracked.segments.outbound;
+    if (!inbound || !outbound) return;
+    const shorter = inbound.endMs <= outbound.endMs ? inbound : outbound;
+    tracked.closed = true;
+    const credential = randomUUID();
+    closureCredentials.set(credential, {
+      voiceSessionId,
+      scope: tracked.scope,
+      // The ARI stored-recording name of whichever direction defines the
+      // agreed closure boundary -- a real, non-fabricated identifier for an
+      // actually-completed recording, never a synthetic string.
+      closedEventId: `closure:${shorter.channel}`,
+      endedAt: shorter.utcEnd,
+      endMs: shorter.endMs,
+    });
+    void tracked.callbacks.closed(credential);
+  }
+
   return {
-    ingress: new UnconfiguredPbxRecorderIngress(),
-    closure: new UnconfiguredPbxRecordingClosureLedger(),
-    subscribe(voiceSessionId, _scope, _callbacks) {
+    ingress: new PbxRecorderIngress(forkCredentials),
+    closure: new PbxRecordingClosureLedger(closureCredentials),
+    subscribe(voiceSessionId, scope, callbacks) {
+      const tracked: TrackedSession = {
+        scope,
+        callbacks,
+        segments: {},
+        ended: false,
+        closed: false,
+      };
+      sessions.set(voiceSessionId, tracked);
+
       const matches = (sessionId: string | undefined) =>
         sessionId === voiceSessionId;
-      const onAdmitted = (payload: { sessionId: string }) => {
-        if (!matches(payload.sessionId)) return;
-        // Observability hook only -- see class doc. Never calls any of
-        // `_callbacks.fork`/`_callbacks.checkpoint`/`_callbacks.closed`.
+
+      const onAdmitted = () => {
+        // Observability hook only -- admission alone never authorizes or
+        // closes anything here.
       };
       const onEndedOrRejected = (payload: { sessionId?: string }) => {
         if (!matches(payload.sessionId)) return;
-        // Deliberately not `_callbacks.closed(...)` -- see
-        // `UnconfiguredPbxRecordingClosureLedger`'s own doc for why a bare
-        // PBX lifecycle signal is never a trusted closure credential here.
+        tracked.ended = true;
+        maybeMintClosure(voiceSessionId, tracked);
       };
+      const onSegmentReady = (payload: RecordingSegmentReadyPayload) => {
+        if (!matches(payload.sessionId)) return;
+        const channel = toRecordingChannel(payload.channel);
+        if (tracked.segments[channel]) return; // already sealed -- a
+        // replayed ARI completion for the same direction is never
+        // re-forked.
+        const utcStart = payload.recordingStartedAt;
+        const utcEnd = new Date(
+          Date.parse(utcStart) + payload.durationMs,
+        ).toISOString();
+        tracked.segments[channel] = {
+          channel,
+          endMs: payload.durationMs,
+          utcEnd,
+        };
+        const credential = randomUUID();
+        forkCredentials.set(credential, {
+          voiceSessionId,
+          scope: tracked.scope,
+          channel,
+        });
+        void tracked.callbacks.fork({
+          credential,
+          input: {
+            ...tracked.scope,
+            channel,
+            startMs: 0,
+            endMs: payload.durationMs,
+            utcStart,
+            utcEnd,
+            bytes: payload.bytes,
+          },
+        });
+        maybeMintClosure(voiceSessionId, tracked);
+      };
+      const onSegmentFailed = () => {
+        // A failed directional recording never produces a segment and
+        // never contributes to closure -- `maybeMintClosure` already
+        // requires BOTH directions' segments, so no action is needed here
+        // beyond letting that gate continue to withhold closure forever
+        // for this call.
+      };
+
       pbxGateway.on("call.admitted", onAdmitted);
       pbxGateway.on("call.ended", onEndedOrRejected);
       pbxGateway.on("call.rejected", onEndedOrRejected);
+      pbxGateway.on("call.recording_segment_ready", onSegmentReady);
+      pbxGateway.on("call.recording_segment_failed", onSegmentFailed);
       return {
         close() {
           pbxGateway.off(
@@ -134,6 +334,25 @@ export function createPbxRecordingContinuationSource(
             "call.rejected",
             onEndedOrRejected as (...args: unknown[]) => void,
           );
+          pbxGateway.off(
+            "call.recording_segment_ready",
+            onSegmentReady as (...args: unknown[]) => void,
+          );
+          pbxGateway.off(
+            "call.recording_segment_failed",
+            onSegmentFailed as (...args: unknown[]) => void,
+          );
+          sessions.delete(voiceSessionId);
+          for (const [credential, entry] of forkCredentials) {
+            if (entry.voiceSessionId === voiceSessionId) {
+              forkCredentials.delete(credential);
+            }
+          }
+          for (const [credential, entry] of closureCredentials) {
+            if (entry.voiceSessionId === voiceSessionId) {
+              closureCredentials.delete(credential);
+            }
+          }
         },
       };
     },

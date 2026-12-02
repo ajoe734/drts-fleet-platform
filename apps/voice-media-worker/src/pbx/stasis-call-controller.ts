@@ -7,6 +7,8 @@ import type {
   AriChannelDtmfReceivedEvent,
   AriChannelHangupRequestEvent,
   AriEvent,
+  AriRecordingFailedEvent,
+  AriRecordingFinishedEvent,
   AriStasisEndEvent,
   AriStasisStartEvent,
 } from "./ari-events";
@@ -95,6 +97,19 @@ interface CallState {
    * vice versa) just by arriving in some order -- every candidate that
    * showed up before the response is checked against it individually. */
   pendingExternalMediaChannelIds?: Set<string> | undefined;
+  /** UV-REC-002: the two ARI-authenticated directional snoop/record taps
+   * armed on this call's own admitted carrier-trunk channel once media is
+   * attached -- `in` is that channel's read hook (the caller's own voice),
+   * `out` its write hook (this worker's own outbound audio). Absent
+   * entirely whenever the configured `AriClient` does not implement the
+   * optional recording methods, or whenever arming either direction
+   * failed (`call.recording_setup_failed`) -- never a partial fabricated
+   * entry for a direction that was never actually armed. */
+  directionalRecording?: {
+    startedAt: string;
+    in?: { name: string; snoopChannelId: string };
+    out?: { name: string; snoopChannelId: string };
+  };
 }
 
 export interface StasisCallControllerOptions {
@@ -144,6 +159,25 @@ export class StasisCallController extends EventEmitter {
    * such legitimately-early event as "unpaired"; the sessionId correlator
    * has no such ordering dependency. */
   private readonly sessionIdToCall = new Map<string, string>();
+  /** UV-REC-002: maps an ARI stored-recording `name` (this controller's own
+   * choosing, never caller-supplied) back to the exact call/direction it
+   * belongs to, so a `RecordingFinished`/`RecordingFailed` event can be
+   * authenticated before its stored file is ever fetched or trusted. Holds
+   * every fact `handleRecordingFinished`/`handleRecordingFailed` need
+   * directly (never re-reads `this.calls`, which `teardownCall` already
+   * clears by the time a call's own final recording completion typically
+   * arrives) -- removed once a terminal event (finished or failed) is
+   * delivered for that name, so a replayed duplicate is safely ignored
+   * rather than re-processed. */
+  private readonly recordingNameToCall = new Map<
+    string,
+    {
+      sessionId: string;
+      direction: "in" | "out";
+      snoopChannelId: string;
+      recordingStartedAt: string;
+    }
+  >();
 
   constructor(
     private readonly ariClient: AriClient,
@@ -172,6 +206,12 @@ export class StasisCallController extends EventEmitter {
       case "ChannelDtmfReceived":
         this.handleDtmf(event);
         return;
+      case "RecordingFinished":
+        await this.handleRecordingFinished(event);
+        return;
+      case "RecordingFailed":
+        this.handleRecordingFailed(event);
+        return;
       default:
         return;
     }
@@ -179,6 +219,17 @@ export class StasisCallController extends EventEmitter {
 
   private isExternalMediaChannelName(name: string): boolean {
     return name.startsWith("WebSocket/");
+  }
+
+  /** UV-REC-002: a directional snoop channel's own `StasisStart` -- this
+   * controller already knows everything it needs about it from its own
+   * synchronous `createSnoopChannel` call (`recordingNameToCall`/
+   * `call.directionalRecording` are populated from that response, not from
+   * this event), so this is acknowledged and otherwise ignored, never
+   * treated as an unknown peer (which would hang up the very recording tap
+   * this controller itself just armed) or as an ExternalMedia leg. */
+  private isSnoopChannelName(name: string): boolean {
+    return name.startsWith("Snoop/");
   }
 
   private isCarrierTrunkChannelName(name: string): boolean {
@@ -191,6 +242,10 @@ export class StasisCallController extends EventEmitter {
 
     if (this.isExternalMediaChannelName(channelName)) {
       await this.handleExternalMediaStasisStart(event);
+      return;
+    }
+
+    if (this.isSnoopChannelName(channelName)) {
       return;
     }
 
@@ -569,6 +624,175 @@ export class StasisCallController extends EventEmitter {
       channelId: inboundChannelId,
       sessionId: call.sessionId,
     });
+    // UV-REC-002: fire-and-forget -- directional recording is independent
+    // of the live conversation bridge above (`../recording/sealed-recorder.ts`'s
+    // own doc: "A recording fork is independent of the bidirectional
+    // conversation stream"). Its own errors are reported via
+    // `call.recording_setup_failed`, never thrown into this caller.
+    void this.startDirectionalRecording(call);
+  }
+
+  /** UV-REC-002: arms the two ARI-authenticated directional recording taps
+   * (`1321-rec-002-asterisk-22-6-ari-reference.md`'s own researched
+   * mechanism) on this call's admitted carrier-trunk channel -- a snoop
+   * channel per direction (`spy: "in"` for the caller's own voice,
+   * `spy: "out"` for this worker's own outbound audio), each immediately
+   * recorded to a deterministically-named stored recording
+   * (`rec-<direction>-<sessionId>`) this controller itself chose, so a
+   * later `RecordingFinished` can be authenticated by name and
+   * `target_uri` alone, with no correlation race. A no-op entirely when
+   * the configured `AriClient` does not implement the optional recording
+   * methods (the same fail-closed-unless-configured posture every other
+   * optional provider seam in this worker already uses) -- the live
+   * conversation never depends on this succeeding. */
+  private async startDirectionalRecording(call: CallState): Promise<void> {
+    if (!this.ariClient.createSnoopChannel || !this.ariClient.recordChannel) {
+      return;
+    }
+    const sessionId = call.sessionId;
+    if (!sessionId) return;
+    const startedAt = new Date().toISOString();
+    call.directionalRecording = { startedAt };
+    for (const direction of ["in", "out"] as const) {
+      if (this.calls.get(call.channelId) !== call) return;
+      const snoopId = `snoop-${direction}-${sessionId}`;
+      const recordingName = `rec-${direction}-${sessionId}`;
+      try {
+        const snoopChannel = await this.ariClient.createSnoopChannel({
+          sourceChannelId: call.channelId,
+          app: this.options.stasisAppName,
+          spy: direction,
+          snoopId,
+        });
+        if (this.calls.get(call.channelId) !== call) {
+          await this.safeHangup(snoopChannel.id);
+          continue;
+        }
+        await this.ariClient.recordChannel(snoopChannel.id, {
+          name: recordingName,
+          format: "wav",
+        });
+        if (this.calls.get(call.channelId) !== call) {
+          await this.safeStopRecording(recordingName);
+          await this.safeHangup(snoopChannel.id);
+          continue;
+        }
+        this.recordingNameToCall.set(recordingName, {
+          sessionId,
+          direction,
+          snoopChannelId: snoopChannel.id,
+          recordingStartedAt: startedAt,
+        });
+        call.directionalRecording[direction] = {
+          name: recordingName,
+          snoopChannelId: snoopChannel.id,
+        };
+        this.emit("call.recording_armed", {
+          channelId: call.channelId,
+          sessionId,
+          direction,
+          name: recordingName,
+        });
+      } catch (err) {
+        this.emit("call.recording_setup_failed", {
+          channelId: call.channelId,
+          sessionId,
+          direction,
+          name: recordingName,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  /** UV-REC-002 authentication for a `RecordingFinished` completion: the
+   * recording `name` must be one this controller itself minted
+   * (`recordingNameToCall`) for a call that is still tracked, AND the
+   * event's own `target_uri` must name the EXACT snoop channel this
+   * controller created for that direction -- a name match alone is not
+   * sufficient (a stale or foreign recording could coincidentally reuse a
+   * name after this controller's own bookkeeping was cleared and reused
+   * for a new call sharing the same sessionId-derived name, however
+   * unlikely). Fetches and emits the real stored bytes only once both
+   * checks pass; otherwise emits `call.recording_segment_failed` and never
+   * fetches anything. */
+  private async handleRecordingFinished(
+    event: AriRecordingFinishedEvent,
+  ): Promise<void> {
+    const owner = this.recordingNameToCall.get(event.recording.name);
+    if (!owner) return;
+    this.recordingNameToCall.delete(event.recording.name);
+    const expectedTargetUri = `channel:${owner.snoopChannelId}`;
+    if (event.recording.target_uri !== expectedTargetUri) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "recording_target_uri_mismatch",
+      });
+      return;
+    }
+    const durationSec = event.recording.duration;
+    if (!Number.isFinite(durationSec) || (durationSec as number) <= 0) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "missing_recording_duration",
+      });
+      return;
+    }
+    if (!this.ariClient.getStoredRecordingFile) return;
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.ariClient.getStoredRecordingFile(
+        event.recording.name,
+      );
+    } catch (err) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    this.emit("call.recording_segment_ready", {
+      sessionId: owner.sessionId,
+      // Raw ARI spy direction -- translated to this worker's own
+      // `RecordingChannel` ("inbound"/"outbound") vocabulary by the
+      // consumer (`../recording/pbx-recording-source.ts`'s
+      // `toRecordingChannel`), not here, so there is exactly one place
+      // that mapping happens.
+      channel: owner.direction,
+      bytes,
+      durationMs: Math.round((durationSec as number) * 1000),
+      recordingStartedAt: owner.recordingStartedAt,
+      name: event.recording.name,
+    });
+  }
+
+  /** Never a trusted completion -- no stored file is ever fetched for a
+   * failed recording. */
+  private handleRecordingFailed(event: AriRecordingFailedEvent): void {
+    const owner = this.recordingNameToCall.get(event.recording.name);
+    if (!owner) return;
+    this.recordingNameToCall.delete(event.recording.name);
+    this.emit("call.recording_segment_failed", {
+      sessionId: owner.sessionId,
+      direction: owner.direction,
+      name: event.recording.name,
+      reason: event.recording.cause ?? "recording_failed",
+    });
+  }
+
+  private async safeStopRecording(name: string): Promise<void> {
+    if (!this.ariClient.stopRecording) return;
+    try {
+      await this.ariClient.stopRecording(name);
+    } catch {
+      // Already stopped/gone -- cleanup must still proceed.
+    }
   }
 
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
@@ -637,6 +861,17 @@ export class StasisCallController extends EventEmitter {
     }
     if (call.externalMediaConnectionId) {
       this.connectionIdToCall.delete(call.externalMediaConnectionId);
+    }
+    if (call.directionalRecording) {
+      for (const direction of ["in", "out"] as const) {
+        const armed = call.directionalRecording[direction];
+        if (!armed) continue;
+        // Stop first (best-effort) so the recording's own completion event
+        // is a genuine fact about a finished recording, not a side effect
+        // of hanging up its snoop channel out from under it.
+        await this.safeStopRecording(armed.name);
+        await this.safeHangup(armed.snoopChannelId);
+      }
     }
 
     if (call.bridgeId) {
