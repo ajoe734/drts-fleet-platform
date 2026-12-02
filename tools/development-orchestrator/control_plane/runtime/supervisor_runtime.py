@@ -3342,6 +3342,7 @@ def expire_provider_pauses(
 ) -> list[str]:
     pauses = provider_pause_registry(state)
     expired: list[str] = []
+    quota_resets_by_lane: dict[str, float] = {}
     now_ts = datetime.now(timezone.utc).timestamp()
     for pause_key, entry in list(pauses.items()):
         agent_id = str(entry.get("lane_id") or pause_key)
@@ -3355,10 +3356,28 @@ def expire_provider_pauses(
         resume_at = entry.get("resume_at")
         if resume_at is None:
             resume_at = _hydrate_reason_hint_resume_at(state, agent_id, entry)
-        if resume_at is not None and float(resume_at) <= now_ts:
+        if resume_at is not None:
+            resume_at = float(resume_at)
+        if resume_at is not None and resume_at <= now_ts:
             pauses.pop(pause_key, None)
             expired.append(pause_key)
+            if kind == "quota":
+                for lane in lanes_covered_by_pause(config, provider_report, entry):
+                    quota_resets_by_lane[lane] = max(resume_at, quota_resets_by_lane.get(lane, resume_at))
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
+
+    # A quota failure also holds the task for reassignment. Remove failures from
+    # the expired quota period so normal dispatch can retry the current assignment.
+    if quota_resets_by_lane:
+        failures = failure_streak_registry(state)
+        for key, failure in list(failures.items()):
+            if not isinstance(failure, dict) or failure.get("last_failure_kind") != "quota_terminal":
+                continue
+            lane = normalize_agent_id(str(failure.get("agent") or ""))
+            reset_at = quota_resets_by_lane.get(lane)
+            failed_at = parse_runtime_timestamp(str(failure.get("last_failure_at") or ""))
+            if reset_at is not None and failed_at is not None and failed_at.timestamp() < reset_at:
+                failures.pop(key)
     return expired
 
 
