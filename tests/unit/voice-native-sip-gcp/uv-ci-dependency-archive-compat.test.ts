@@ -15,7 +15,7 @@
 // surface, so the call shape is reproduced here rather than imported). tar
 // itself is never mocked.
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
