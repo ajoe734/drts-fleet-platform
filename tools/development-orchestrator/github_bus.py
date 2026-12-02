@@ -777,6 +777,53 @@ def run_ai_status(
         raise GitHubBusError(trim_text(result.error, 600))
 
 
+def recover_workflow_runs(
+    repo: str,
+    head: str,
+    runs: list[dict[str, Any]],
+    missing_run_ids: set[int],
+) -> list[dict[str, Any]]:
+    """Resolve omitted jobs without overlooking a newer, unobserved Actions suite."""
+    recovered = list(runs)
+    for run_id in sorted(missing_run_ids):
+        entry = gh_json(["api", f"repos/{repo}/actions/runs/{run_id}"])
+        if not isinstance(entry, dict) or entry.get("id") != run_id or entry.get("head_sha") != head:
+            raise GitHubBusError("Missing or foreign-head workflow run")
+        recovered.append(entry)
+
+    payload = gh_json([
+        "api", f"repos/{repo}/commits/{head}/check-suites?per_page=100",
+        "--paginate", "--slurp",
+    ])
+    pages = payload if isinstance(payload, list) else [payload]
+    if not pages or any(not isinstance(page, dict) or not isinstance(page.get("check_suites"), list) for page in pages):
+        raise GitHubBusError("GitHub did not return check-suite metadata")
+    suites = [suite for page in pages for suite in page["check_suites"]]
+    if (
+        any(page.get("total_count") != len(suites) for page in pages)
+        or any(
+            not isinstance(suite, dict)
+            or not isinstance(suite.get("id"), int)
+            or suite.get("head_sha") != head
+            or not isinstance(suite.get("app"), dict)
+            or not suite["app"].get("slug")
+            for suite in suites
+        )
+        or len({suite["id"] for suite in suites}) != len(suites)
+    ):
+        raise GitHubBusError("Check-suite metadata is incomplete")
+
+    actions_suite_ids = {suite["id"] for suite in suites if suite["app"]["slug"] == "github-actions"}
+    if any(
+        not isinstance(run, dict)
+        or run.get("head_sha") != head
+        or not isinstance(run.get("check_suite_id"), int)
+        for run in recovered
+    ) or {run["check_suite_id"] for run in recovered} != actions_suite_ids:
+        raise GitHubBusError("Workflow runs do not account for every GitHub Actions check suite")
+    return recovered
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -793,9 +840,11 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
     data["number"] = number
     checks = data.get("statusCheckRollup") or []
-    if str(data.get("state") or "").upper() == "OPEN" and isinstance(checks, list) and any(
-        isinstance(check, dict) and action_run_id(check) is not None for check in checks
-    ):
+    observed_run_ids = {
+        run_id for check in checks
+        if isinstance(check, dict) and (run_id := action_run_id(check)) is not None
+    } if isinstance(checks, list) else set()
+    if str(data.get("state") or "").upper() == "OPEN" and observed_run_ids:
         head = str(data.get("headRefOid") or "")
         if not re.fullmatch(r"[0-9a-f]{40}", head):
             data["workflowRunLookupFailed"] = True
@@ -808,7 +857,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             pages = payload if isinstance(payload, list) else [payload]
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
-            data["workflowRuns"] = [run for page in pages for run in page["workflow_runs"]]
+            runs = [run for page in pages for run in page["workflow_runs"]]
+            known_ids = {run["id"] for run in runs if isinstance(run, dict) and isinstance(run.get("id"), int)}
+            missing_run_ids = observed_run_ids - known_ids
+            data["workflowRuns"] = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True

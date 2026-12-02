@@ -1345,6 +1345,39 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["workflowRuns"].append(self.run_record(2))
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
 
+    def exact_head_suite(self, suite_id):
+        return {"id": suite_id, "head_sha": self.HEAD, "head_branch": self.BRANCH,
+                "app": {"slug": "github-actions"}}
+
+    def test_empty_sha_filtered_list_recovers_observed_runs_with_exact_suite_coverage(self):
+        observation = self.observation()
+        observation.pop("workflowRuns")
+        observation["statusCheckRollup"] = [self.check(1, "Smoke acceptance"),
+                                         self.check(2, "Integration")]
+        runs = [self.run_record(1, check_suite_id=101), self.run_record(2, check_suite_id=102)]
+        suites = [{"total_count": 2, "check_suites": [self.exact_head_suite(101),
+                                                    self.exact_head_suite(102)]}]
+        responses = [observation, [{"workflow_runs": []}], *runs, suites]
+        with mock.patch.object(github_bus, "gh_json", side_effect=responses) as gh:
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertEqual(result["workflowRuns"], runs)
+        self.assertEqual(github_bus.candidate_ci_status(result)[0], "success")
+        self.assertEqual(gh.call_args.args[0], ["api", f"repos/example/repo/commits/{self.HEAD}/check-suites?per_page=100", "--paginate", "--slurp"])
+
+    def test_unreported_new_actions_suite_from_exact_head_keeps_ci_pending(self):
+        observation = self.observation()
+        observation.pop("workflowRuns")
+        observation["statusCheckRollup"] = [self.check(1, "Smoke acceptance")]
+        run = self.run_record(1, check_suite_id=101)
+        suites = [{"total_count": 2, "check_suites": [self.exact_head_suite(101),
+                                                    self.exact_head_suite(102)]}]
+        with mock.patch.object(github_bus, "gh_json", side_effect=[
+            observation, [{"workflow_runs": []}], run, suites,
+        ]):
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertTrue(result["workflowRunLookupFailed"])
+        self.assertEqual(github_bus.candidate_ci_status(result)[0], "running")
+
     def test_metadata_lookup_failure_stays_pending(self):
         observation = self.observation()
         observation.pop("workflowRuns")
