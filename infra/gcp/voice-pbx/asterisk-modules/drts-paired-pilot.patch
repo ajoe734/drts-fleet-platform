@@ -21,8 +21,8 @@
 +		} else if (!strcmp(requested_type, "mixing")) {
 @@ -881,0 +891,4 @@
 +		if (drts_paired) {
-+			ast_bridge_set_internal_sample_rate(bridge, 8000);
-+			ast_bridge_set_mixing_interval(bridge, 20);
++			ast_bridge_set_internal_sample_rate(bridge, DRTS_PAIRED_RATE_HZ);
++			ast_bridge_set_mixing_interval(bridge, DRTS_PAIRED_INTERVAL_MS);
 +		}
 @@ -1132,0 +1146 @@
 +	struct timeval ended_at;
@@ -33,6 +33,125 @@
 +		"timestamp", ast_json_timeval(ended_at, NULL)
 @@ -1151,0 +1167 @@
 +		ast_drts_paired_recording_stasis_end(chan, &ended_at);
+--- a/bridges/bridge_softmix.c
++++ b/bridges/bridge_softmix.c
+@@ -41,0 +42 @@
++#include "asterisk/drts_paired_recording.h"
+@@ -184 +185 @@
+-static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples)
++static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples, int *samples_read)
+@@ -186,2 +187,5 @@
+-	if ((ast_slinfactory_available(&sc->factory) >= num_samples) &&
+-		ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples)) {
++	*samples_read = 0;
++	if (ast_slinfactory_available(&sc->factory) >= num_samples) {
++		*samples_read = ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples);
++	}
++	if (*samples_read) {
+@@ -1745,0 +1750,27 @@
++/* A valid pair must be from the current collection pass. A suspended
++ * peer can retain have_audio and old PCM from an earlier tick. */
++static void softmix_report_paired_slot(const char *bridge_id,
++	struct ast_bridge_channel *channel, struct ast_bridge_channel *peer,
++	const struct drts_paired_clock_window *window, struct softmix_channel *sc,
++	struct ast_format *format)
++{
++	const char *channel_id = ast_channel_uniqueid(channel->chan);
++	const char *peer_id = ast_channel_uniqueid(peer->chan);
++
++	if (ast_drts_paired_recording_is_armed(bridge_id, channel_id, peer_id) <= 0) {
++		return;
++	}
++	if (!sc->have_audio || sc->binaural ||
++		sc->write_frame.frametype != AST_FRAME_VOICE ||
++		sc->write_frame.subclass.format != format ||
++		sc->write_frame.data.ptr != sc->final_buf ||
++		sc->write_frame.samples != DRTS_PAIRED_WINDOW_SAMPLES ||
++		sc->write_frame.datalen != sizeof(int16_t) * DRTS_PAIRED_WINDOW_SAMPLES) {
++		ast_drts_paired_recording_mixed_slot(bridge_id, NULL, NULL, window, NULL, NULL);
++		return;
++	}
++
++	ast_drts_paired_recording_mixed_slot(bridge_id, channel_id, peer_id,
++		window, sc->our_buf, sc->final_buf);
++}
++
+@@ -1758,0 +1790,3 @@
++	struct drts_paired_clock paired_clock = { .fd = -1 };
++	struct drts_paired_clock_window paired_window = { 0 };
++	int paired_window_ready = 0;
+@@ -1774 +1808,12 @@
+-	ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
++	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
++		if (softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
++			softmix_data->internal_mixing_interval == DRTS_PAIRED_INTERVAL_MS &&
++			!drts_paired_clock_open(&paired_clock)) {
++			timingfd = paired_clock.fd;
++		} else {
++			ast_drts_paired_recording_mixed_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL);
++		}
++	}
++	if (paired_clock.fd < 0) {
++		ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
++	}
+@@ -1787,0 +1833,3 @@
++		struct ast_bridge_channel *paired_contributors[2] = { NULL, NULL };
++		unsigned int paired_contributor_count = 0;
++		int paired_two_party_window;
+@@ -1839,0 +1888,4 @@
++		paired_two_party_window = paired_window_ready && bridge->num_channels == 2 &&
++			!bridge->softmix.binaural_active && softmix_data->internal_rate == DRTS_PAIRED_RATE_HZ &&
++			softmix_samples == DRTS_PAIRED_WINDOW_SAMPLES;
++
+@@ -1842,0 +1895 @@
++			int samples_read;
+@@ -1867 +1920,5 @@
+-			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples))) {
++			if ((mixing_array.buffers[mixing_array.used_entries] = softmix_process_read_audio(sc, softmix_samples, &samples_read))) {
++				if (paired_two_party_window && samples_read == (int) softmix_samples &&
++					!sc->binaural && paired_contributor_count < ARRAY_LEN(paired_contributors)) {
++					paired_contributors[paired_contributor_count++] = bridge_channel;
++				}
+@@ -1891,0 +1949,4 @@
++		if (paired_window_ready && paired_contributor_count != ARRAY_LEN(paired_contributors)) {
++			ast_drts_paired_recording_mixed_slot(bridge->uniqueid, NULL, NULL, &paired_window, NULL, NULL);
++		}
++
+@@ -1922,0 +1984,7 @@
++			if (paired_contributor_count == ARRAY_LEN(paired_contributors)) {
++				struct ast_bridge_channel *peer = paired_contributors[0] == bridge_channel
++					? paired_contributors[1] : paired_contributors[0];
++				softmix_report_paired_slot(bridge->uniqueid, bridge_channel, peer,
++					&paired_window, sc, cur_slin);
++			}
++
+@@ -1950,2 +2018,6 @@
+-		ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
+-		if (ast_timer_ack(timer, 1) < 0) {
++		if (paired_clock.fd >= 0) {
++			paired_window_ready = !drts_paired_clock_wait(&paired_clock, &paired_window);
++		} else {
++			ast_waitfor_n_fd(&timingfd, 1, &timeout, NULL);
++		}
++		if (paired_clock.fd < 0 && ast_timer_ack(timer, 1) < 0) {
+@@ -1957,0 +2030,6 @@
++		if (paired_clock.fd >= 0 && !paired_window_ready) {
++			ast_drts_paired_recording_mixed_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL);
++			drts_paired_clock_close(&paired_clock);
++			timingfd = ast_timer_fd(timer);
++			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
++		}
+@@ -1963 +2041,7 @@
+-			ast_timer_set_rate(timer, (1000 / softmix_data->internal_mixing_interval));
++			if (paired_clock.fd >= 0) {
++				ast_drts_paired_recording_mixed_slot(bridge->uniqueid, NULL, NULL, NULL, NULL, NULL);
++				drts_paired_clock_close(&paired_clock);
++				paired_window_ready = 0;
++				timingfd = ast_timer_fd(timer);
++			}
++			ast_timer_set_rate(timer, 1000 / softmix_data->internal_mixing_interval);
+@@ -1970,0 +2055 @@
++	drts_paired_clock_close(&paired_clock);
 --- a/rest-api/api-docs/bridges.json
 +++ b/rest-api/api-docs/bridges.json
 @@ -42 +42 @@
@@ -43,10 +162,11 @@
 +							"description": "Comma separated list of bridge type attributes (mixing, holding, dtmf_events, proxy_media, video_sfu, video_single, sdp_label). On the DRTS pilot build, the standalone drts_paired type selects a fixed 8 kHz, 20 ms softmix bridge.",
 --- /dev/null
 +++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,66 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
 +#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
++#include "asterisk/drts_paired_clock.h"
 +#include "asterisk/optional_api.h"
 +
 +struct ast_channel;
@@ -62,7 +182,44 @@
 +AST_OPTIONAL_API(void, ast_drts_paired_recording_stasis_end,
 +	(struct ast_channel *channel, const struct timeval *timestamp),
 +	{ (void) channel; (void) timestamp; });
++
++/* A provider positively matches an armed post-consent carrier and peer
++ * before the bridge exposes any PCM to the recorder. */
++AST_OPTIONAL_API(int, ast_drts_paired_recording_is_armed,
++	(const char *bridge_id, const char *carrier_id, const char *peer_id),
++	{ (void) bridge_id; (void) carrier_id; (void) peer_id; return 0; });
++
++/* Current raw input and mixed output of the nominated two-party window.
++ * Runs under the bridge and softmix-channel locks. Consumers must copy any
++ * retained data without blocking. This callback precedes channel output.
++ * A null channel identifies a missing pair, and a null window identifies
++ * a lost clock. A consumer must not seal a gap as continuous recording. */
++AST_OPTIONAL_API(void, ast_drts_paired_recording_mixed_slot,
++	(const char *bridge_id, const char *channel_id, const char *peer_id,
++		const struct drts_paired_clock_window *window, const int16_t *inbound,
++		const int16_t *outbound),
++	{ (void) bridge_id; (void) channel_id; (void) peer_id;
++		(void) window; (void) inbound; (void) outbound; });
 +#else
++static inline int ast_drts_paired_recording_is_armed(
++	const char *bridge_id, const char *carrier_id, const char *peer_id)
++{
++	(void) bridge_id;
++	(void) carrier_id;
++	(void) peer_id;
++	return 0;
++}
++static inline void ast_drts_paired_recording_mixed_slot(
++	const char *bridge_id, const char *channel_id, const char *peer_id,
++	const struct drts_paired_clock_window *window, const int16_t *inbound, const int16_t *outbound)
++{
++	(void) bridge_id;
++	(void) channel_id;
++	(void) peer_id;
++	(void) window;
++	(void) inbound;
++	(void) outbound;
++}
 +static inline void ast_drts_paired_recording_stasis_end(
 +	struct ast_channel *channel, const struct timeval *timestamp)
 +{
@@ -70,5 +227,170 @@
 +	(void) timestamp;
 +}
 +#endif
++
++#endif
+--- /dev/null
++++ b/include/asterisk/drts_paired_clock.h
+@@ -0,0 +1,162 @@
++#ifndef _ASTERISK_DRTS_PAIRED_CLOCK_H
++#define _ASTERISK_DRTS_PAIRED_CLOCK_H
++
++#include <errno.h>
++#include <poll.h>
++#include <stdint.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifdef HAVE_TIMERFD
++#include <sys/timerfd.h>
++#endif
++
++enum {
++	DRTS_PAIRED_RATE_HZ = 8000,
++	DRTS_PAIRED_INTERVAL_MS = 20,
++	DRTS_PAIRED_WINDOW_SAMPLES = DRTS_PAIRED_RATE_HZ * DRTS_PAIRED_INTERVAL_MS / 1000,
++};
++
++struct drts_paired_clock {
++	int fd;
++	struct timeval utc_epoch;
++	uint64_t elapsed_windows;
++};
++
++struct drts_paired_clock_window {
++	uint64_t first_sample;
++	struct timeval utc_epoch;
++	struct timeval utc_start;
++	uint64_t expirations;
++};
++
++/* Anchor the epoch to the precise absolute deadline armed on the kernel
++ * timer. A wakeup delayed by the mixer does not move that deadline. */
++static inline int drts_paired_clock_open(struct drts_paired_clock *clock)
++{
++#if defined(HAVE_TIMERFD) && defined(TFD_TIMER_CANCEL_ON_SET)
++	const long period_ns = DRTS_PAIRED_INTERVAL_MS * 1000000L;
++	struct itimerspec timer_spec = { 0 };
++	struct timespec next;
++	int fd;
++
++	if (clock_gettime(CLOCK_REALTIME, &next)) {
++		return -1;
++	}
++	next.tv_nsec = (next.tv_nsec / period_ns + 1) * period_ns;
++	if (next.tv_nsec == 1000000000L) {
++		next.tv_sec++;
++		next.tv_nsec = 0;
++	}
++	timer_spec.it_value = next;
++	timer_spec.it_interval.tv_nsec = period_ns;
++
++	fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
++	if (fd < 0) {
++		return -1;
++	}
++	if (timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &timer_spec, NULL)) {
++		int error = errno;
++		close(fd);
++		errno = error;
++		return -1;
++	}
++
++	*clock = (struct drts_paired_clock) {
++		.fd = fd,
++		.utc_epoch = { .tv_sec = next.tv_sec, .tv_usec = next.tv_nsec / 1000 },
++	};
++	return 0;
++#else
++	(void) clock;
++	errno = ENOTSUP;
++	return -1;
++#endif
++}
++
++static inline void drts_paired_clock_close(struct drts_paired_clock *clock)
++{
++	if (clock->fd >= 0) {
++		close(clock->fd);
++		clock->fd = -1;
++	}
++}
++
++/* Advance to the newest due window. Earlier missed windows leave a hole
++ * in the index so a recorder cannot mistake catch-up for continuity. */
++static inline int drts_paired_clock_advance(struct drts_paired_clock *clock,
++	uint64_t expirations, struct drts_paired_clock_window *window)
++{
++	const uint64_t period_us = DRTS_PAIRED_INTERVAL_MS * 1000;
++	const uint64_t epoch_us = (uint64_t) clock->utc_epoch.tv_usec;
++	const uint64_t max_windows = (UINT64_MAX - epoch_us) / period_us + 1;
++	uint64_t sample_window;
++	uint64_t utc_us;
++
++	if (!expirations || clock->elapsed_windows > max_windows ||
++		expirations > max_windows - clock->elapsed_windows) {
++		errno = EOVERFLOW;
++		return -1;
++	}
++
++	clock->elapsed_windows += expirations;
++	sample_window = clock->elapsed_windows - 1;
++	utc_us = epoch_us + sample_window * period_us;
++	window->first_sample = sample_window * DRTS_PAIRED_WINDOW_SAMPLES;
++	window->utc_epoch = clock->utc_epoch;
++	window->utc_start.tv_sec = clock->utc_epoch.tv_sec + (time_t) (utc_us / 1000000);
++	window->utc_start.tv_usec = (suseconds_t) (utc_us % 1000000);
++	window->expirations = expirations;
++	return 0;
++}
++
++/* Return ECANCELED for a discontinuous realtime adjustment, preserving
++ * the kernel notification for the caller to invalidate the recording. */
++static inline int drts_paired_clock_read(struct drts_paired_clock *clock,
++	struct drts_paired_clock_window *window)
++{
++	uint64_t expirations;
++	ssize_t size;
++	do {
++		size = read(clock->fd, &expirations, sizeof(expirations));
++	} while (size < 0 && errno == EINTR);
++
++	if (size < 0) {
++		return -1;
++	}
++	if (size != sizeof(expirations)) {
++		errno = size ? EIO : ECANCELED;
++		return -1;
++	}
++	return drts_paired_clock_advance(clock, expirations, window);
++}
++
++/* Called while the bridge lock is released. The kernel fd is nonblocking
++ * so an interrupted or spurious read can return to the wait. */
++static inline int drts_paired_clock_wait(struct drts_paired_clock *clock,
++	struct drts_paired_clock_window *window)
++{
++	struct pollfd descriptor = { .fd = clock->fd, .events = POLLIN };
++
++	for (;;) {
++		if (poll(&descriptor, 1, -1) < 0) {
++			if (errno == EINTR) {
++				continue;
++			}
++			return -1;
++		}
++		if (descriptor.revents & POLLNVAL) {
++			errno = EBADF;
++			return -1;
++		}
++		if (!drts_paired_clock_read(clock, window)) {
++			return 0;
++		}
++		if (errno != EAGAIN) {
++			return -1;
++		}
++	}
++}
 +
 +#endif
