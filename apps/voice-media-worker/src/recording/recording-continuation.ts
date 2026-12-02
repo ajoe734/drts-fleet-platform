@@ -25,10 +25,7 @@ import {
   ConfirmedRecordingManifests,
   type RecordingConfirmationLedger,
 } from "./confirmed-manifest";
-import type {
-  ConfirmationBinding,
-  RecordedConfirmationReceipt,
-} from "./confirmation-coverage";
+import type { ConfirmationBinding } from "./confirmation-coverage";
 
 export interface RecordingContinuationJournal {
   append(
@@ -236,28 +233,32 @@ export class RecordingContinuation {
     // callback, driven by a genuine ARI recording completion) has not run
     // yet. `sealLiveSegments` is the one bridge that can still produce real
     // segments in that window (paired-recording mode's own live capture
-    // read) -- skipped whenever the journal already covers `throughMs`, so
-    // a replayed/retried seal after the call ended never re-attempts a live
-    // read that would now correctly fail closed. Also skipped outright when
-    // the ledger has no receipt at all for this exact binding, the ledger
-    // lookup itself fails, or the resolved receipt does not fully match this
-    // request's own binding (scope/snapshot/playback/epoch) -- `manifests.
-    // seal` below rejects all of those cases either way (via its own fresh
-    // ledger lookup), so there is no reason to pay for a live ARI read and a
-    // durable PCM write on a request this ledger was never going to honor.
-    let receipt: RecordedConfirmationReceipt | null = null;
-    try {
-      receipt = await ledger.resolve(credential, binding);
-    } catch {
-      receipt = null;
-    }
-    const receiptMatchesBinding =
-      receipt !== null &&
-      isDeepStrictEqual(receipt.scope, binding.scope) &&
-      receipt.snapshotHash === binding.snapshotHash &&
-      receipt.readbackPlaybackId === binding.readbackPlaybackId &&
-      receipt.mediaEpoch === binding.mediaEpoch;
-    if (receiptMatchesBinding && !covers(segments) && this.source.sealLiveSegments) {
+    // read). A retry whose window is already durable needs only the
+    // ledger and manifest verification below.
+    if (!covers(segments) && this.source.sealLiveSegments) {
+      signal.throwIfAborted();
+      let receipt: Awaited<ReturnType<RecordingConfirmationLedger["resolve"]>>;
+      try {
+        receipt = await ledger.resolve(credential, binding);
+      } catch {
+        throw new RecordingEvidenceError("Trusted confirmation ledger unavailable");
+      }
+      if (!receipt) throw new RecordingEvidenceError("Missing trusted confirmation receipt");
+      if (!isDeepStrictEqual(receipt.scope, scope))
+        throw new RecordingEvidenceError("Confirmation scope mismatch");
+      const requiredEnd = receipt.confirmation.method === "speech"
+        ? receipt.confirmation.affirmation.endMs
+        : receipt.readback.endMs;
+      if (
+        receipt.snapshotHash !== binding.snapshotHash ||
+        receipt.readbackPlaybackId !== binding.readbackPlaybackId ||
+        receipt.mediaEpoch !== binding.mediaEpoch ||
+        receipt.readback.outcome !== "completed" ||
+        receipt.readback.completionSource !== "provider_playback" ||
+        !Number.isSafeInteger(requiredEnd) || requiredEnd <= 0 || throughMs < requiredEnd
+      ) throw new RecordingEvidenceError("Live checkpoint does not cover a verified confirmation");
+      // The manifest seal checks the current receipt again after the writes.
+      signal.throwIfAborted();
       await this.source.sealLiveSegments(voiceSessionId, scope, throughMs, signal);
       history = await this.journal.read(voiceSessionId, scope);
       segments = segmentsThrough(history);

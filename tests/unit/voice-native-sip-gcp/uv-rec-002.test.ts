@@ -2211,6 +2211,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       await continuation.recordAdmission(sessionId, scope, admission, "attachment");
 
       vi.setSystemTime(origin + 1_000);
+      await expect(continuation.sealConfirmedCheckpoint(
+        sessionId, ledger, "fixture-confirmation-ledger", binding, 600, AbortSignal.timeout(1_000),
+      )).rejects.toThrow();
+      expect(reads).toBe(0);
+      expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
       const ref = await continuation.sealConfirmedCheckpoint(
         sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
       );
