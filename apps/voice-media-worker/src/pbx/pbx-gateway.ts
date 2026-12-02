@@ -129,12 +129,30 @@ export class PbxGateway extends EventEmitter {
    * outbound audio and asks Asterisk to discard its own already-buffered
    * audio for this leg (`ExternalMediaSocket.flush`) -- the PBX side of a
    * caller barge-in, which must run before any provider-side response
-   * cancellation (see `../media/output-fence.ts` `localClear`). A no-op for
-   * a session with no ready media socket, same posture as `sendAudio`. */
+   * cancellation (see `../media/output-fence.ts` `localClear`).
+   *
+   * Deliberately NOT the same no-op-when-missing posture `sendAudio` uses:
+   * `NativePbxAudioPort.flush` (`../server/native-voice-route.ts`)
+   * documents this call as throwing whenever the leg cannot currently
+   * confirm the flush, exactly mirroring `VoiceMediaOutputSink.clear()`'s
+   * own contract -- `VoiceMediaOutputFence.localClear()` only reports its
+   * physical result as "cleared" when `sink.clear()` returns without
+   * throwing, and "unknown" otherwise. A missing media socket (this leg
+   * was never attached, or already closed and reaped) can never confirm
+   * anything was actually discarded; silently succeeding here would let
+   * that fence report a confirmed "cleared" for a leg that was never
+   * touched. */
   flush(sessionId: string): void {
     const connectionId = this.sessionToConnection.get(sessionId);
-    if (!connectionId) return;
-    this.mediaSockets.get(connectionId)?.flush();
+    const mediaSocket = connectionId
+      ? this.mediaSockets.get(connectionId)
+      : undefined;
+    if (!mediaSocket) {
+      throw new Error(
+        "pbx_media_flush_failed: no ready media socket for this session.",
+      );
+    }
+    mediaSocket.flush();
   }
 
   start(): void {

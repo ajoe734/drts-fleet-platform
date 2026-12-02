@@ -9,17 +9,40 @@ import type {
   NativeVoiceTransportFactory,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import type { OpenAiRealtimeGaServerEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/types";
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 import {
   VoiceMediaOutputFence,
-  type VoiceMediaAccess,
   type VoiceMediaOutputSink,
   type VoiceSynthesisAborter,
 } from "../../../apps/voice-media-worker/src/media/output-fence";
 import {
   NativeVoiceCallRoute,
   composeNativeVoiceRoute,
+  attachNativeVoiceCallBridge,
   type NativePbxAudioPort,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type {
+  AriChannel,
+  AriStasisStartEvent,
+} from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import type {
+  AriClient,
+  CreateExternalMediaChannelParams,
+} from "../../../apps/voice-media-worker/src/pbx/ari-client";
+import {
+  MEDIA_WEBSOCKET_CONNECTION_ID_VAR,
+  buildFlushMediaCommand,
+} from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
+import type {
+  PbxAdmissionPort,
+  PbxCallAdmission,
+} from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketFactory,
+  PbxWebSocketLike,
+} from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
 
 /**
  * UV-NATIVE-002: wires UV-NATIVE-001's verified native duplex session onto
@@ -308,7 +331,6 @@ describe("UV-NATIVE-002: VoiceMediaOutputFence barge-in order and timing", () =>
   });
 
   it("when the PBX sink.clear() throws (disconnect), localClear reports 'unknown' and never calls the provider aborter as if the flush were confirmed", () => {
-    const order: string[] = [];
     const sink: VoiceMediaOutputSink = {
       clear: () => {
         throw new Error("socket closed");
@@ -382,11 +404,39 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     expect(toolEvents).toHaveLength(1);
   });
 
-  it("caller barge-in: issues the PBX flush and blocks stale output before cancelling the provider's in-flight response, through the real truncate() entry point", async () => {
+  it("regression (UV-NATIVE-002 review r2): barge-in while a response's audio was already delivered, but with no MEASURED playback cursor, flushes the PBX and cancels the response WITHOUT fabricating a truncate boundary from sent bytes", async () => {
     const order: string[] = [];
     const { route, pbx, transport } = await buildRoute(order);
     startResponse(transport, "resp_1");
     deliverAudio(transport, "resp_1", "item_1", [1, 2, 3], "evt_audio_1");
+
+    route.handleInboundAudio(LOUD_FRAME);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // `fence.getPlaybackTiming("resp_1")` only ever has `timingPrecision:
+    // "estimated"` on this path (no mid-flight measured marker exists) --
+    // the same safe "unsupported truncate" order the no-itemId case below
+    // already uses, never a wire `conversation.item.truncate` built from
+    // that estimate.
+    expect(order).toEqual(["pbx:flush", "wire:response.cancel"]);
+    expect(
+      transport.sentClientEvents().some((e) => e.type === "conversation.item.truncate"),
+    ).toBe(false);
+    expect(pbx.flushCalls).toEqual(["call-sess-1"]);
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_1" });
+  });
+
+  it("a genuinely MEASURED playback cursor (never fabricated from sent bytes) drives the real truncate() wire call, still strictly before the provider cancel", async () => {
+    const order: string[] = [];
+    const { route, pbx, transport } = await buildRoute(order);
+    startResponse(transport, "resp_1");
+    deliverAudio(transport, "resp_1", "item_1", [1, 2, 3], "evt_audio_1");
+    // Simulates whatever future mechanism eventually supplies a confirmed
+    // mid-flight playback position for "resp_1" -- `markCompleted`'s
+    // `providerCursorMs` is the only API that ever sets
+    // `timingPrecision: "measured"` on a fence-tracked playback today.
+    route.fence.markCompleted("resp_1", 17);
 
     route.handleInboundAudio(LOUD_FRAME);
     // truncate()'s own bridge clears the fence synchronously; cancelResponse
@@ -396,7 +446,52 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
 
     expect(order).toEqual(["pbx:flush", "wire:conversation.item.truncate", "wire:response.cancel"]);
     expect(pbx.flushCalls).toEqual(["call-sess-1"]);
+    expect(
+      transport.sentClientEvents().find((e) => e.type === "conversation.item.truncate"),
+    ).toMatchObject({ item_id: "item_1", audio_end_ms: 17 });
     expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_1" });
+  });
+
+  it("regression (UV-NATIVE-002 review r2, old-output/new-response race): a barge-in's own async cancellation settling late must never corrupt this route's tracking of a NEWER response that started in the meantime", async () => {
+    const order: string[] = [];
+    const { route, pbx, transport } = await buildRoute(order);
+    startResponse(transport, "resp_1");
+    deliverAudio(transport, "resp_1", "item_1", [1, 2, 3], "evt_audio_1");
+    // Puts this barge-in on the async `truncate().then(cancel)` path (the
+    // one with a real async gap for a race to land in) -- the untrusted/
+    // no-cursor path (the regression test above) settles synchronously and
+    // cannot race at all.
+    route.fence.markCompleted("resp_1", 17);
+
+    route.handleInboundAudio(LOUD_FRAME);
+    // Before the pending truncate()/cancelActiveResponse chain for resp_1
+    // has settled, a NEWER response starts and delivers its own audio --
+    // exactly the race `cancelActiveResponse` must not clobber.
+    startResponse(transport, "resp_2");
+    deliverAudio(transport, "resp_2", "item_2", [4, 5, 6], "evt_audio_2");
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // resp_2's audio must have reached the PBX leg, and this route's own
+    // tracking of it as the active response must have survived resp_1's
+    // stale cancellation attempt settling afterward (the duplex session
+    // itself refuses that stale attempt -- NATIVE_VOICE_STALE_RESPONSE_ID
+    // -- but only this route's OWN `activeResponseId` bookkeeping, fixed
+    // here, is what protects resp_2's audio forwarding).
+    expect(pbx.sentAudio.at(-1)).toMatchObject({ chunk: new Uint8Array([4, 5, 6]) });
+    deliverAudio(transport, "resp_2", "item_2", [7, 8], "evt_audio_3");
+    expect(pbx.sentAudio.at(-1)).toMatchObject({ chunk: new Uint8Array([7, 8]) });
+
+    // A genuine new barge-in must still be able to cancel resp_2 -- it
+    // would silently no-op if the stale resp_1 settlement had wiped
+    // `activeResponseId` back to null instead of leaving resp_2 in place.
+    route.handleInboundAudio(QUIET_FRAME);
+    route.handleInboundAudio(LOUD_FRAME);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_2" });
   });
 
   it("unsupported truncate stays safe: a barge-in with an active response but no audio emitted yet skips the truncate wire call but still flushes the PBX and cancels the response", async () => {
@@ -526,5 +621,494 @@ describe("UV-NATIVE-002: composeNativeVoiceRoute default-off gate", () => {
     expect(
       composeNativeVoiceRoute({ DRTS_ENV: "staging", VOICE_NATIVE_ROUTE_ENABLED: "true" }),
     ).toMatchObject({ enabled: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// attachNativeVoiceCallBridge: the real worker execution-entry wiring
+// (PbxGateway's own ARI/ExternalMedia leg -> NativeVoiceCallRoute) --
+// review round 2's own finding ("正式 server / VoiceSessionComposer 未呼叫新
+// native route，現有指名的 normal-entry 測試直接建立 route"): every test
+// above constructs `NativeVoiceCallRoute` directly; these drive the exact
+// same production composition function `server.ts`'s `main()` calls
+// (`attachNativeVoiceCallBridge`), through a REAL `PbxGateway` admitted via
+// its own real ARI/Stasis entry point -- the same "double only the ARI/WS
+// transport and the admission port" convention uv-pbx-002.test.ts's own
+// `PbxGateway` suite already uses, duplicated locally here (not imported)
+// since this task's write scope is this test file alone.
+// ---------------------------------------------------------------------------
+
+class FakeAriClient implements AriClient {
+  private nextExternalMediaChannelId = 1;
+
+  async answerChannel(): Promise<void> {}
+  async hangupChannel(): Promise<void> {}
+  async createBridge(bridgeId: string): Promise<{ id: string }> {
+    return { id: bridgeId };
+  }
+  async addChannelToBridge(): Promise<void> {}
+  async removeChannelFromBridge(): Promise<void> {}
+  async destroyBridge(): Promise<void> {}
+  async createExternalMediaChannel(
+    params: CreateExternalMediaChannelParams,
+  ): Promise<AriChannel> {
+    void params;
+    const id = `em-${this.nextExternalMediaChannelId++}`;
+    const connectionId = `conn-${id}`;
+    await Promise.resolve();
+    return {
+      id,
+      name: `WebSocket/${connectionId}/1`,
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: connectionId },
+    };
+  }
+}
+
+function fakeAdmissionPort(
+  impl: (dnis: string) => Promise<PbxCallAdmission> | PbxCallAdmission,
+): PbxAdmissionPort {
+  return {
+    admitCall: async ({ dnis }) => impl(dnis),
+  };
+}
+
+function inboundStasisStart(
+  channelId: string,
+  dnis: string,
+  ani: string,
+  endpoint = "carrier-trunk",
+): AriStasisStartEvent {
+  return {
+    type: "StasisStart",
+    application: "drts-voice",
+    args: [dnis, ani],
+    channel: { id: channelId, name: `PJSIP/${endpoint}-${channelId}` },
+  };
+}
+
+function buildMediaStartText(params: {
+  connectionId: string;
+  channel: string;
+  format: string;
+  optimalFrameSize: number;
+  ptimeMs: number;
+}): string {
+  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs}`;
+}
+
+class FakePbxWebSocket implements PbxWebSocketLike {
+  readonly sent: (string | Uint8Array)[] = [];
+  closed = false;
+  url = "";
+  private readonly listeners: Record<
+    string,
+    Array<(event: PbxWebSocketEvent) => void>
+  > = {};
+
+  send(data: string | Uint8Array): void {
+    this.sent.push(data);
+  }
+  close(code?: number, reason?: string): void {
+    this.closed = true;
+    this.fire("close", { code, reason });
+  }
+  addEventListener(
+    type: "open" | "message" | "close" | "error",
+    listener: (event: PbxWebSocketEvent) => void,
+  ): void {
+    (this.listeners[type] ??= []).push(listener);
+  }
+  fire(
+    type: "open" | "message" | "close" | "error",
+    event: PbxWebSocketEvent = {},
+  ): void {
+    for (const listener of this.listeners[type] ?? []) listener(event);
+  }
+}
+
+function fakePbxWebSocketFactory(
+  created: FakePbxWebSocket[],
+): PbxWebSocketFactory {
+  return (url: string) => {
+    const socket = new FakePbxWebSocket();
+    socket.url = url;
+    created.push(socket);
+    return socket;
+  };
+}
+
+/** A normal-shaped `voice-tool-gateway` line capability envelope -- without
+ * one, `StasisCallController.handleStasisStart` rejects the admission
+ * before ever answering/bridging/allocating ExternalMedia (same fixture
+ * uv-pbx-002.test.ts's own `FIXTURE_LINE_CAPABILITY` uses). */
+const FIXTURE_LINE_CAPABILITY: VoiceCapabilityTokenEnvelope = {
+  token: "fixture-line-capability-token",
+  tokenType: "Bearer" as const,
+  expiresIn: 120,
+  claims: {
+    iss: "fixture-issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: 2100000000,
+    iat: 1700000000,
+    servicePrincipalId: "fixture-admitter",
+    voiceSessionId: "call-sess-1",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
+    routeProfileVersion: 1,
+    leaseEpoch: 0,
+    scopes: ["session_execute"],
+  },
+};
+
+const GATEWAY_CONFIG = {
+  stasisAppName: "drts-voice",
+  carrierEndpointName: "carrier-trunk",
+  negotiatedFormat: "ulaw",
+  ariHttpBaseUrl: "http://pbx.local:8088",
+  ariWsBaseUrl: "ws://pbx.local:8088",
+  ariUsername: "ari-user",
+  ariPassword: "ari-pass",
+};
+
+/** Admits one call through a real `PbxGateway`'s own real ARI/Stasis entry
+ * point (`controller.handleEvent`, exactly like uv-pbx-002.test.ts's own
+ * `admittedControllerAndConnection` helper) -- this creates the call's
+ * ExternalMedia leg's media socket, but deliberately stops short of its
+ * `MEDIA_START` handshake so a caller can attach
+ * `attachNativeVoiceCallBridge` first and only THEN fire `MEDIA_START`
+ * (below), so the bridge's own "media.ready" listener is already
+ * subscribed before the real event it must react to actually fires. */
+async function buildAdmittedGateway(): Promise<{
+  gateway: PbxGateway;
+  mediaSocket: FakePbxWebSocket;
+}> {
+  const ari = new FakeAriClient();
+  const admission = fakeAdmissionPort(() => ({
+    sessionId: "call-sess-1",
+    callAuthorityToken: "token-1",
+    lineCapability: FIXTURE_LINE_CAPABILITY,
+  }));
+  const mediaSockets: FakePbxWebSocket[] = [];
+  const ariSockets: FakePbxWebSocket[] = [];
+  const gateway = new PbxGateway(
+    GATEWAY_CONFIG,
+    ari,
+    admission,
+    fakePbxWebSocketFactory(mediaSockets),
+    fakePbxWebSocketFactory(ariSockets),
+  );
+  await gateway.controller.handleEvent(
+    inboundStasisStart("chan-1", "0288001000", "0912345678"),
+  );
+  return { gateway, mediaSocket: mediaSockets[0]! };
+}
+
+function fireMediaStart(mediaSocket: FakePbxWebSocket): void {
+  mediaSocket.fire("message", {
+    data: buildMediaStartText({
+      connectionId: "conn-em-1",
+      channel: "WebSocket/conn-em-1/1",
+      format: "ulaw",
+      optimalFrameSize: 160,
+      ptimeMs: 20,
+    }),
+  });
+}
+
+/** Builds a `createDuplexSession` factory for `attachNativeVoiceCallBridge`
+ * -- the production call site's own seam (`server.ts`'s
+ * `nativeVoiceDuplexSessionFactory` option) -- backed by the same
+ * `OrderedFakeTransport` fixture the direct-construction suite above uses.
+ * Fires `.connect()` itself (never awaited here): `NativeVoiceCallRoute`
+ * never calls it, so whatever supplies this factory owns that, same as
+ * `buildRoute()` above driving it manually once the route exists. */
+function buildBridgeDuplexFactory(order: string[]) {
+  const transports: OrderedFakeTransport[] = [];
+  const sessions: OpenAiRealtimeDuplexSession[] = [];
+  const factory = (
+    _sessionId: string,
+    fence: VoiceMediaOutputFence,
+  ): OpenAiRealtimeDuplexSession => {
+    const transportFactory: NativeVoiceTransportFactory = (url, headers) => {
+      const transport = new OrderedFakeTransport(url, headers, order);
+      transports.push(transport);
+      return transport;
+    };
+    const session = new OpenAiRealtimeDuplexSession(
+      transportFactory,
+      "wss://api.openai.test/v1/realtime?model=test",
+      "test-token",
+      DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+      { fence },
+    );
+    // Fire-and-forget: a test that closes/tears down this route before the
+    // transport ever opens (e.g. the "media.closed" teardown test below)
+    // legitimately rejects this with a supersession/cancellation error
+    // (`terminate()` -> `cancelPendingTransport()`) -- swallow it here
+    // rather than leaving an unhandled rejection, since no test in this
+    // suite awaits this factory's own return value to observe it.
+    session.connect().catch(() => undefined);
+    sessions.push(session);
+    return session;
+  };
+  return { createDuplexSession: factory, transports, sessions };
+}
+
+/** 160 G.711 mu-law bytes decoding to a loud PCM16 constant -- a
+ * deterministic "caller is speaking" carrier frame, same construction as
+ * `LOUD_FRAME` above but built locally here to avoid depending on this
+ * describe block's own declaration order relative to it. */
+const BRIDGE_LOUD_FRAME = new Uint8Array(160).fill(0x00);
+const BRIDGE_QUIET_FRAME = new Uint8Array(160).fill(0xff);
+
+describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution entry point: PbxGateway -> NativeVoiceCallRoute)", () => {
+  it("wires a real admitted call's ARI/ExternalMedia leg onto a NativeVoiceCallRoute: inbound carrier audio reaches the provider, and the provider's own audio reaches the real chan_websocket wire, with no transcript anywhere on this path", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports, sessions } =
+      buildBridgeDuplexFactory(order);
+
+    attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+
+    // Firing the real MEDIA_START handshake now -- after the bridge is
+    // already subscribed -- is what actually creates the
+    // `NativeVoiceCallRoute` (via the gateway's own real "media.ready").
+    fireMediaStart(mediaSocket);
+    expect(transports).toHaveLength(1);
+    const transport = transports[0]!;
+    // A second listener on the SAME session instance `NativeVoiceCallRoute`
+    // itself subscribed to internally -- this route never exposes its own
+    // private `duplexSession`, so this is how the test observes the tool
+    // proposal below "surfacing on the duplex session's own event stream"
+    // without reaching into the route's private state.
+    const toolEvents: unknown[] = [];
+    sessions[0]!.onEvent((event) => {
+      if (event.kind === "tool_proposal") toolEvents.push(event);
+    });
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    // Real inbound carrier audio, through the real ExternalMediaSocket
+    // binary-frame entry point -- never a direct `route.handleInboundAudio`
+    // call.
+    mediaSocket.fire("message", { data: BRIDGE_QUIET_FRAME });
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "input_audio_buffer.append",
+    });
+
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from([10, 20, 30]).toString("base64"),
+    });
+
+    // The provider's own native audio output, through the real
+    // `PbxGateway.sendAudio` -> `ExternalMediaSocket` wire -- never a fake
+    // `NativePbxAudioPort` double.
+    expect(mediaSocket.sent).toContainEqual(new Uint8Array([10, 20, 30]));
+
+    // A tool proposal still surfaces on the duplex session's own event
+    // stream while this route is attached through the real bridge.
+    transport.serverEvent({
+      event_id: "evt_fn_done",
+      type: "response.function_call_arguments.done",
+      response_id: "resp_1",
+      item_id: "item_tool_1",
+      output_index: 0,
+      call_id: "call_1",
+      name: "check_booking_eligibility",
+      arguments: "{}",
+    });
+    expect(toolEvents).toHaveLength(1);
+  });
+
+  it("caller barge-in through the real entry point: the real chan_websocket FLUSH_MEDIA wire command is sent before the provider response is cancelled", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
+    attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from([1, 2, 3]).toString("base64"),
+    });
+    const sentBeforeBargeIn = mediaSocket.sent.length;
+
+    mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The real FLUSH_MEDIA wire command, built by the same
+    // `buildFlushMediaCommand` the `ExternalMediaSocket` production code
+    // itself uses -- never a fake pbx double's own order-tracking array.
+    expect(mediaSocket.sent.slice(sentBeforeBargeIn)).toContainEqual(
+      buildFlushMediaCommand(),
+    );
+    const flushIndex = mediaSocket.sent.indexOf(buildFlushMediaCommand());
+    const cancelWireIndex = transport
+      .sentClientEvents()
+      .findIndex((e) => e.type === "response.cancel");
+    expect(cancelWireIndex).toBeGreaterThanOrEqual(0);
+    expect(flushIndex).toBeGreaterThanOrEqual(sentBeforeBargeIn);
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "response.cancel",
+      response_id: "resp_1",
+    });
+  });
+
+  it("respects the real chan_websocket MEDIA_XOFF/MEDIA_XON backpressure contract for the provider's own native audio output", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
+    attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    fireMediaStart(mediaSocket);
+    const transport = transports[0]!;
+    transport.open();
+    await Promise.resolve();
+    transport.serverEvent({
+      event_id: "evt_session_created_1",
+      type: "session.created",
+      session: { type: "realtime", id: "sess_1" },
+    });
+
+    mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+    transport.serverEvent({
+      event_id: "evt_resp_created_1",
+      type: "response.created",
+      response: { id: "resp_1", status: "in_progress" },
+    });
+    transport.serverEvent({
+      event_id: "evt_audio_1",
+      type: "response.output_audio.delta",
+      response_id: "resp_1",
+      item_id: "item_1",
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from([7, 7]).toString("base64"),
+    });
+    // Queued inside the real `ExternalMediaSocket` while XOFF is asserted
+    // -- never actually written to the wire yet.
+    expect(mediaSocket.sent).not.toContainEqual(new Uint8Array([7, 7]));
+
+    mediaSocket.fire("message", { data: "MEDIA_XON" });
+    expect(mediaSocket.sent).toContainEqual(new Uint8Array([7, 7]));
+  });
+
+  it("missing PBX leg: PbxGateway.flush throws for a session with no ready media socket, reported by VoiceMediaOutputFence.localClear as an unknown (never a falsely-confirmed) result", () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "call-sess-1",
+      callAuthorityToken: "token-1",
+    }));
+    const gateway = new PbxGateway(
+      GATEWAY_CONFIG,
+      ari,
+      admission,
+      fakePbxWebSocketFactory([]),
+      fakePbxWebSocketFactory([]),
+    );
+
+    // No call was ever admitted for this session id -- no media socket
+    // exists at all, as distinct from the already-covered "leg exists but
+    // its own flush() throws" disconnect case above.
+    expect(() => gateway.flush("never-admitted-session")).toThrow(
+      /pbx_media_flush_failed/,
+    );
+
+    const sink: VoiceMediaOutputSink = {
+      clear: () => gateway.flush("never-admitted-session"),
+      write: () => {},
+    };
+    const fence = new VoiceMediaOutputFence({
+      sessionId: "never-admitted-session",
+      scopeId: "scope-1",
+      sink,
+      maxBufferedAudioMs: 10_000,
+      initialOwner: "ai",
+      initialPrincipalId: "provider-1",
+    });
+    const access = fence.issueAccess("provider-1")!;
+    fence.writeEncoded(access, "pb-missing-leg", new Uint8Array([1]), 10);
+    expect(fence.localClear().result).toBe("unknown");
+  });
+
+  it("is a safe no-op when disabled, and when enabled with no duplex-session factory configured (UV-EXEC-027/028 gate: no verified account/transport exists yet) -- the existing ASR/TTS path stays the only route reached", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+
+    const disabledBridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: false, reason: "not opted in" },
+      createDuplexSession: () => {
+        throw new Error("must never be called while disabled");
+      },
+    });
+    const noFactoryBridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+    });
+
+    expect(() => fireMediaStart(mediaSocket)).not.toThrow();
+    expect(disabledBridge.get("call-sess-1")).toBeUndefined();
+    expect(noFactoryBridge.get("call-sess-1")).toBeUndefined();
+
+    // Real inbound carrier audio must still be a safe no-op for both: no
+    // route was ever attached to forward it to.
+    expect(() =>
+      mediaSocket.fire("message", { data: BRIDGE_QUIET_FRAME }),
+    ).not.toThrow();
+  });
+
+  it("media.closed (the leg closing) tears down this bridge's own route for that session id", async () => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const order: string[] = [];
+    const { createDuplexSession } = buildBridgeDuplexFactory(order);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+    });
+    fireMediaStart(mediaSocket);
+    expect(bridge.get("call-sess-1")).toBeDefined();
+
+    mediaSocket.close();
+
+    expect(bridge.get("call-sess-1")).toBeUndefined();
   });
 });
