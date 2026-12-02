@@ -636,6 +636,50 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     ]);
   });
 
+  it.each([
+    [
+      "an explicit 簡訊驗證碼 mention",
+      "導盲犬是否可陪同。這是合成簡訊驗證碼 693172",
+    ],
+    [
+      "a plain 我的驗證碼是 mention with no 簡訊 prefix",
+      "導盲犬是否可陪同。我的驗證碼是 693172",
+    ],
+  ])(
+    "redacts a spoken verification code from the audited query for %s, through the real VoicePolicyService used at the audit call site",
+    async (_label, query) => {
+      const search = vi.fn(async () => ({
+        status: "grounded" as const,
+        evidence: [evidence()],
+      }));
+      const audit = vi.fn();
+      const ports = new VoiceDomainToolPorts(
+        buildFallback(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          retrieval: { search } as unknown as PassengerKnowledgeRetrievalService,
+          policy,
+          audit,
+        },
+      );
+
+      await ports.execute(
+        { name: "search_service_knowledge", args: { query } },
+        toolContext(),
+      );
+
+      // The retrieval service still sees the raw spoken turn -- only the
+      // audit trail is masked.
+      expect(search).toHaveBeenCalledWith(query, expect.anything());
+      const entry = audit.mock.calls[0]![0] as PassengerKnowledgeAuditEntry;
+      expect(entry.query).not.toContain("693172");
+      expect(entry.query).toContain("[REDACTED_OTP]");
+    },
+  );
+
   it("returns out_of_scope and audits it, without ever calling retrieval, when the verified call scope is missing", async () => {
     const search = vi.fn();
     const audit = vi.fn();

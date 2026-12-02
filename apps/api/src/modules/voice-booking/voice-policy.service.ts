@@ -301,9 +301,11 @@ export class VoicePolicyService {
       masked = masked.replace(pinRegex, "密碼: [REDACTED_SECRET]");
     }
 
-    // 5. One-time verification passwords (OTP)
+    // 5. One-time verification passwords (OTP). "簡訊" is optional so a
+    // plain "我的驗證碼是..." is masked the same as an explicit
+    // "簡訊驗證碼是..." -- the spoken digits are the secret either way.
     const otpRegex =
-      /(?:otp|動態密碼|簡訊驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
+      /(?:otp|動態密碼|(?:簡訊)?驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
     if (otpRegex.test(masked)) {
       detectedTypes.push("otp_code");
       masked = masked.replace(otpRegex, "驗證碼: [REDACTED_OTP]");
