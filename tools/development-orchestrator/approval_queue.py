@@ -365,6 +365,22 @@ def consume_resume_override(
     return None
 
 
+def approval_denial_message(result: dict[str, Any]) -> str:
+    """Keep a queue decision distinguishable from output of the requested tool."""
+    source = "Orchestrator approval"
+    if approval_id := result.get("approval_id"):
+        source += f" {approval_id}"
+    if result.get("status") == "timeout":
+        return f"{source} timed out before the tool ran."
+    if result.get("status") == "missing":
+        return f"{source} could not be found. The tool did not run."
+
+    message = f"{source} denied the request before the tool ran."
+    if note := result.get("note"):
+        message += f"\nThe approval queue recorded this reason.\n{note}"
+    return message
+
+
 def wait_for_decision(config: dict[str, Any], approval_id: str, *, poll_interval: float = 1.0, timeout_seconds: float | None = None) -> dict[str, Any]:
     started = time.time()
     while True:
