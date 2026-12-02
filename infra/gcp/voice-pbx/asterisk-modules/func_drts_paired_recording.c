@@ -3,63 +3,82 @@
  * that arms and reports a same-channel, dual-direction ("paired") audio
  * capture with a single shared sample cursor, for the DRTS voice pilot.
  *
- * UV-REC-002-PBX-PAIRED-SOURCE: the worker-side consumer (pinned at
- * apps/voice-media-worker/src/recording/{ari-http-client,pbx-paired-pcm}.ts
- * @ 16f368d055c1eb1ce9493106c78a892e26313ceb, a sibling not-yet-merged
- * branch) arms this function via ARI `POST /channels/{id}/variable` with
+ * UV-REC-002-PBX-PAIRED-SOURCE: the worker-side consumer
+ * (apps/voice-media-worker/src/pbx/ari-http-client.ts's armPairedRecording/
+ * readPairedRecording, on a sibling not-yet-merged branch) arms this
+ * function via ARI `POST /channels/{id}/variable` with
  * `variable=DRTS_PAIRED_RECORDING()` and `value=<captureId>` (a UUID), and
- * reads it back via `GET /channels/{id}/variable?variable=DRTS_PAIRED_RECORDING()`,
- * which Asterisk's own stasis control layer executes as this function's
- * write()/read() against that exact live channel (see
- * res/stasis/control.c's asynchronous Set, res/ari/resource_channels.c's
- * missing-channel 404 -- both cited in
- * .local/supervisor-monitor-20261202/1759-rec-002-paired-provider-ari-transport-replay.json).
+ * reads it back via `GET /channels/{id}/variable?variable=DRTS_PAIRED_RECORDING()`.
  *
- * VERIFICATION BOUNDARY (read before trusting this file as-is): this
- * module has NOT been compiled or loaded against real Asterisk 22.6.0
- * headers in this sandbox -- there is no vendored Asterisk source tree or
- * C toolchain available offline here, and this task must not start
- * Asterisk, a real call, or any product service on this VM (see
- * AGENTS.md's VM restriction). The capture/cursor/digest state machine
- * below is a direct, function-by-function port of the already
- * offline-tested TypeScript reference model at
- * ../lib/paired-recording-producer.ts and ../lib/paired-recording-contract.ts
+ * VERIFICATION BOUNDARY: this file has been syntax-checked (gcc -fsyntax-
+ * only, zero errors/warnings from this module's own code) against the
+ * actual pinned Asterisk 22.6.0 headers using this task's own offline
+ * native-validation harness
+ * (.local/supervisor-monitor-20261202/1821-asterisk-22.6.0-native-validation/
+ * syntax-check-module), and the vendored sha256.{c,h} digest
+ * implementation has been independently verified (17 one-shot vectors +
+ * 848 incremental frame-prefix checks against Python hashlib, see
+ * .local/supervisor-monitor-20261202/1819-rec-002-native-digest-fixture.json).
+ * It is NOT linked into a shared object or loaded into a running Asterisk
+ * process (this VM must not start Asterisk or a real call; see
+ * AGENTS.md). The capture/cursor/digest gating semantics (consent,
+ * truncation, the shared-timebase stereo commit, the DRTS_MAX_SAMPLES cap,
+ * the sidecar final-readback design) are a direct, function-by-function
+ * port of the already offline-tested TypeScript reference model at
+ * ../lib/paired-recording-producer.ts / ../lib/paired-recording-contract.ts
  * (tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts) --
- * that TS model, not this C file, is this task's verified source of truth
- * for the capture semantics. A follow-up task with real pinned-source
- * build access should compile this against the actual Asterisk 22.6.0
- * tree, fix any ABI mismatches, and replay the same fixture set against
- * the compiled module.
+ * that TS model remains this task's verified source of truth. Two of the
+ * TS model's rejection paths do not have a real analogue at this exact
+ * layer and are intentionally NOT ported here (see the comments at
+ * drts_capture_thread() and drts_paired_recording_write() below for why):
+ * "wrong leg" (an ast_audiohook is attached to one specific channel for
+ * its whole life -- there is no way for it to ever observe a frame
+ * "belonging" to a different channel) and byte-exact retransmit comparison
+ * (an audiohook's slinfactory already delivers each direction strictly in
+ * order; a retransmitted/duplicate frame is a worker-HTTP-transport
+ * concern, not something this audiohook ever sees).
  *
- * Design, mapped 1:1 onto the TS reference model:
+ * Design:
  *  - write(chan, "", captureId): checks a pre-existing post-consent
  *    channel variable (DRTS_RECORDING_CONSENT=="granted") on this exact
- *    channel, then attaches an AST_AUDIOHOOK_TYPE_SPY, direction BOTH,
- *    audiohook to capture RX ("inbound") and TX ("outbound") 20ms/160-
- *    sample frames -- mirrors PairedRecordingCapture.acceptFrame's gating
- *    (consent, wrong-channel, truncated-frame, gap, retransmit).
- *  - A committed stereo frame is only ever appended once BOTH directions
- *    have delivered the SAME frame index -- the shared sample timebase is
- *    enforced by construction, matching commitFrame() in the TS model
- *    exactly, including sampleZeroUtc = the EARLIER of the two legs'
- *    frame-0 arrival (never a later leg's time, and never Date.now() /
- *    file length computed at read time -- see commitFrame()'s own comment
- *    citing the false-common-origin-closure replay evidence).
+ *    channel; refuses to arm at all without it (stricter than, but
+ *    consistent with, the TS model's "freeze on first frame" -- there is
+ *    no reason to attach an audiohook and spawn a thread for a capture
+ *    that can never commit anything).
+ *  - Attaches an AST_AUDIOHOOK_TYPE_SPY (direction BOTH, TRIGGER_SYNC)
+ *    audiohook, then -- following the exact pull model
+ *    apps/app_mixmonitor.c's own recording thread uses, including its
+ *    MUXFLAG_INTERLEAVED ('D' option) stereo-interleave layout
+ *    (read_buf/write_buf -> stereo_buf[i*2]/stereo_buf[i*2+1]), the
+ *    closest real precedent in the pinned Asterisk source for this
+ *    module's own inbound/outbound interleaving -- spawns a dedicated
+ *    thread that calls ast_audiohook_read_frame_all() in a loop. A window
+ *    with EITHER direction missing (a genuine RTP/jitter-buffer gap below
+ *    this hook, not just late scheduling) freezes the capture at the last
+ *    committed boundary, exactly like the TS model's gap handling: nothing
+ *    already committed is ever discarded.
+ *  - sampleZeroUtc is the wall-clock moment the FIRST fully-paired window
+ *    was read back from the audiohook -- never Date.now() at read time,
+ *    and never inferred from either side's file length (the false-common-
+ *    origin-closure bug this task replaces -- see
+ *    .local/supervisor-monitor-20261202/1755-rec-002-false-common-origin-closure-replay.json).
  *  - read(chan, "", buf): serializes the current drts_paired_capture's
- *    cursor as the same JSON shape PairedRecordingCursorWire produces,
- *    returned via Asterisk's ast_copy_string into buf/len.
+ *    cursor as the same JSON shape PairedRecordingCursorWire produces.
  *  - The capture object is keyed by captureId in a module-global ao2
  *    container, NOT by the live `struct ast_channel *` -- it survives
- *    ast_audiohook_detach()/channel hangup. On every committed frame the
- *    SAME cursor JSON is also durably rewritten (atomically: write-temp +
- *    rename) to <captureId>.cursor in Asterisk's recording directory, and
- *    the interleaved PCM itself to <captureId>.drtsp (format registered by
- *    the companion format_drts_paired.c so ARI's existing, already-
- *    authenticated `GET /recordings/stored/{name}/file` route can serve
- *    both -- the "equivalent authenticated data endpoint" this task's
- *    acceptance text allows as an alternative to a worker-reachable live
- *    channel, since the live channel is, by definition, gone by the time
- *    a genuinely "final" read is needed).
+ *    the audiohook's own detach/channel teardown. On every committed
+ *    frame the same cursor JSON is also durably rewritten (atomically:
+ *    write-temp + rename) to <captureId>.cursor in Asterisk's recording
+ *    directory, and the interleaved PCM itself to <captureId>.drtsp
+ *    (format registered by the companion format_drts_paired.c so ARI's
+ *    existing, already-authenticated `GET /recordings/stored/{name}/file`
+ *    route can serve both) -- the "equivalent authenticated data endpoint"
+ *    this task's acceptance text allows as an alternative to a worker-
+ *    reachable live channel, since the live channel is, by definition,
+ *    gone by the time a genuinely "final" read is needed. See
+ *    asterisk-modules/README.md for the worker-side follow-up this still
+ *    needs (reading this sidecar instead of retrying the dead channel's
+ *    per-channel variable route).
  */
 
 #include "asterisk.h"
@@ -73,6 +92,8 @@
 #include "asterisk/app.h"
 #include "asterisk/config.h"
 #include "asterisk/paths.h"
+#include "asterisk/format_cache.h"
+#include "asterisk/frame.h"
 
 #include "sha256.h"
 
@@ -86,28 +107,17 @@
 #define DRTS_CAPTURE_ID_LEN 36			/* 8-4-4-4-12 hex UUID, no braces */
 #define DRTS_CONSENT_VAR "DRTS_RECORDING_CONSENT"
 #define DRTS_CONSENT_GRANTED_VALUE "granted"
+#define DRTS_ARMED_ID_VAR "DRTS_PAIRED_RECORDING_ID"
 
 struct drts_paired_capture {
 	char capture_id[DRTS_CAPTURE_ID_LEN + 1];
 	char carrier_channel_name[AST_CHANNEL_NAME];
-	int consent_granted;
 	int frozen;
 	int sample_zero_set;
 	char sample_zero_utc[25];		/* "YYYY-MM-DDTHH:MM:SS.mmmZ" + NUL */
 
 	long committed_samples;		/* always a multiple of DRTS_FRAME_SAMPLES */
 	struct drts_sha256_ctx digest;		/* running digest over the committed prefix */
-
-	/* 20ms staging for each direction until both sides of the SAME frame
-	 * index are present (see commitFrame() in the TS reference model). */
-	int16_t pending_inbound[DRTS_FRAME_SAMPLES];
-	int have_pending_inbound;
-	struct timeval pending_inbound_at;
-	int16_t pending_outbound[DRTS_FRAME_SAMPLES];
-	int have_pending_outbound;
-	struct timeval pending_outbound_at;
-	long next_inbound_offset;
-	long next_outbound_offset;
 
 	FILE *pcm_file;			/* <AST_RECORDING_DIR>/<captureId>.drtsp, append-only */
 	struct ast_audiohook audiohook;
@@ -132,6 +142,17 @@ static int drts_capture_cmp(void *obj, void *arg, int flags)
 	return !strcmp(capture->capture_id, key) ? (CMP_MATCH | CMP_STOP) : 0;
 }
 
+static void drts_capture_destructor(void *obj)
+{
+	struct drts_paired_capture *capture = obj;
+
+	if (capture->pcm_file) {
+		fclose(capture->pcm_file);
+	}
+	ast_audiohook_destroy(&capture->audiohook);
+	ast_mutex_destroy(&capture->lock);
+}
+
 static void drts_format_utc_ms(const struct timeval *tv, char out[25])
 {
 	struct tm tm_utc;
@@ -148,15 +169,80 @@ static void drts_format_utc_ms(const struct timeval *tv, char out[25])
 		tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, ms);
 }
 
-/* Appends one committed 160-sample stereo frame (640 bytes, inbound/
- * outbound interleaved per sample) to both the running digest and the
- * on-disk .drtsp spool file, and advances committed_samples -- mirrors
- * PairedRecordingCapture.commitFrame() exactly, including the
- * DRTS_MAX_SAMPLES cap (freeze instead of exceeding the consumer's own
- * MAX_PAIRED_CAPTURE_SAMPLES bound). Caller already holds capture->lock. */
-static void drts_commit_frame_locked(struct drts_paired_capture *capture,
+static void drts_digest_hex_locked(struct drts_paired_capture *capture, char hex[65])
+{
+	/* Finalize a *copy* of the running digest (never the live context) so
+	 * further committed frames can keep extending it afterward. */
+	unsigned char raw[32];
+	struct drts_sha256_ctx copy = capture->digest;
+	static const char hextab[] = "0123456789abcdef";
+	int i;
+
+	drts_sha256_final(&copy, raw);
+	for (i = 0; i < 32; i++) {
+		hex[i * 2] = hextab[raw[i] >> 4];
+		hex[i * 2 + 1] = hextab[raw[i] & 0x0f];
+	}
+	hex[64] = '\0';
+}
+
+static void drts_format_cursor_json_locked(struct drts_paired_capture *capture, char *buf, size_t len)
+{
+	char hex[65];
+
+	drts_digest_hex_locked(capture, hex);
+	/* Field order/shape matches PairedRecordingCursorWire /
+	 * parsePbxPairedCaptureCursor exactly: captureId, carrierChannelId,
+	 * rateHz, sampleZeroUtc, committedSamples, prefixSha256, gapFree. */
+	snprintf(buf, len,
+		"{\"captureId\":\"%s\",\"carrierChannelId\":\"%s\",\"rateHz\":%d,"
+		"\"sampleZeroUtc\":\"%s\",\"committedSamples\":%ld,\"prefixSha256\":\"%s\",\"gapFree\":true}",
+		capture->capture_id, capture->carrier_channel_name, DRTS_SAMPLE_RATE_HZ,
+		capture->sample_zero_utc, capture->committed_samples, hex);
+}
+
+/* Writes the current cursor JSON to <recordingDir>/<captureId>.cursor,
+ * atomically (temp file + rename), so it stays durably readable via the
+ * stored-recordings file route after this capture object and its carrier
+ * channel are both gone -- the task's "final readback, independent of
+ * carrier lifecycle" requirement. No-op while nothing gap-free has been
+ * committed yet (mirrors cursor() returning null in the TS model). Caller
+ * already holds capture->lock. */
+static void drts_publish_cursor_sidecar_locked(struct drts_paired_capture *capture)
+{
+	char json[1024];
+	char tmp_path[PATH_MAX];
+	char final_path[PATH_MAX];
+	FILE *f;
+
+	if (capture->committed_samples < DRTS_FRAME_SAMPLES || !capture->sample_zero_set) {
+		return;
+	}
+
+	drts_format_cursor_json_locked(capture, json, sizeof(json));
+	snprintf(tmp_path, sizeof(tmp_path), "%s/%s.cursor.tmp", ast_config_AST_RECORDING_DIR, capture->capture_id);
+	snprintf(final_path, sizeof(final_path), "%s/%s.cursor", ast_config_AST_RECORDING_DIR, capture->capture_id);
+
+	f = fopen(tmp_path, "w");
+	if (!f) {
+		return;
+	}
+	fputs(json, f);
+	fclose(f);
+	rename(tmp_path, final_path);
+}
+
+/* Commits one fully-paired 160-sample stereo window (640 bytes, inbound/
+ * outbound interleaved per sample, matching app_mixmonitor.c's own
+ * MUXFLAG_INTERLEAVED stereo_buf[i*2]/[i*2+1] layout) to both the running
+ * digest and the on-disk .drtsp spool file, and advances committed_samples
+ * -- mirrors PairedRecordingCapture.commitFrame() in the TS reference
+ * model, including the DRTS_MAX_SAMPLES cap (freeze instead of exceeding
+ * the consumer's own MAX_PAIRED_CAPTURE_SAMPLES bound). Caller already
+ * holds capture->lock. */
+static void drts_commit_window_locked(struct drts_paired_capture *capture,
 	const int16_t inbound[DRTS_FRAME_SAMPLES], const int16_t outbound[DRTS_FRAME_SAMPLES],
-	const struct timeval *earliest_at)
+	const struct timeval *read_at)
 {
 	unsigned char interleaved[DRTS_FRAME_SAMPLES * 4];
 	int i;
@@ -179,161 +265,87 @@ static void drts_commit_frame_locked(struct drts_paired_capture *capture,
 	}
 	drts_sha256_update(&capture->digest, interleaved, sizeof(interleaved));
 	capture->committed_samples += DRTS_FRAME_SAMPLES;
-	capture->next_inbound_offset += DRTS_FRAME_SAMPLES;
-	capture->next_outbound_offset += DRTS_FRAME_SAMPLES;
 
 	if (!capture->sample_zero_set) {
-		drts_format_utc_ms(earliest_at, capture->sample_zero_utc);
+		drts_format_utc_ms(read_at, capture->sample_zero_utc);
 		capture->sample_zero_set = 1;
 	}
+	drts_publish_cursor_sidecar_locked(capture);
 }
 
-/* Writes the current cursor JSON to <recordingDir>/<captureId>.cursor,
- * atomically (temp file + rename), so it stays durably readable via the
- * stored-recordings file route after this capture object and its carrier
- * channel are both gone -- the task's "final readback, independent of
- * carrier lifecycle" requirement. No-op while nothing gap-free has been
- * committed yet (mirrors cursor() returning null in the TS model). Caller
- * already holds capture->lock. */
-static void drts_publish_cursor_sidecar_locked(struct drts_paired_capture *capture)
+/*
+ * Dedicated capture thread, one per armed capture -- the same pull model
+ * apps/app_mixmonitor.c's own mixmonitor_thread() uses for a SPY-type
+ * audiohook (a manipulate_callback, by contrast, is only ever invoked for
+ * AST_AUDIOHOOK_TYPE_MANIPULATE hooks; main/audiohook.c's
+ * audiohook_list_internal() never calls it for a SPY hook's spy_list).
+ *
+ * "Wrong leg" has no analogue here: this audiohook is attached to exactly
+ * one channel (the one passed to write()) for its entire life, so every
+ * window this loop ever reads genuinely came from that same carrier
+ * channel. ast_audiohook_read_frame_all() already returns the two
+ * directions read from the SAME synchronized window (TRIGGER_SYNC keeps
+ * the read/write slinfactories from drifting apart); a window where only
+ * one side actually produced samples is a real gap below this hook, not a
+ * pairing mistake this code could make -- freezing on it is the "gap"
+ * fixture's real-system analogue.
+ */
+static void *drts_capture_thread(void *obj)
 {
-	char hex[65];
-	char tmp_path[PATH_MAX];
-	char final_path[PATH_MAX];
-	FILE *f;
+	struct drts_paired_capture *capture = obj;
+	struct ast_format *format_slin = ast_format_cache_get_slin_by_rate(DRTS_SAMPLE_RATE_HZ);
 
-	if (capture->committed_samples < DRTS_FRAME_SAMPLES || !capture->sample_zero_set) {
-		return;
-	}
+	ast_audiohook_lock(&capture->audiohook);
+	while (capture->audiohook.status == AST_AUDIOHOOK_STATUS_RUNNING) {
+		struct ast_frame *fr_read = NULL;
+		struct ast_frame *fr_write = NULL;
+		struct ast_frame *fr = ast_audiohook_read_frame_all(&capture->audiohook, DRTS_FRAME_SAMPLES,
+			format_slin, &fr_read, &fr_write);
 
-	{
-		/* digest over the prefix published so far: finalize a *copy* of
-		 * the running context so further frames can keep extending it. */
-		unsigned char raw[32];
-		struct drts_sha256_ctx copy = capture->digest;
-		drts_sha256_final(&copy, raw);
-		{
-			static const char hextab[] = "0123456789abcdef";
-			int i;
-			for (i = 0; i < 32; i++) {
-				hex[i * 2] = hextab[raw[i] >> 4];
-				hex[i * 2 + 1] = hextab[raw[i] & 0x0f];
+		if (!fr) {
+			ast_audiohook_trigger_wait(&capture->audiohook);
+			if (capture->audiohook.status != AST_AUDIOHOOK_STATUS_RUNNING) {
+				break;
 			}
-			hex[64] = '\0';
+			continue;
 		}
-	}
 
-	snprintf(tmp_path, sizeof(tmp_path), "%s/%s.cursor.tmp", ast_config_AST_RECORDING_DIR, capture->capture_id);
-	snprintf(final_path, sizeof(final_path), "%s/%s.cursor", ast_config_AST_RECORDING_DIR, capture->capture_id);
+		ast_audiohook_unlock(&capture->audiohook);
 
-	f = fopen(tmp_path, "w");
-	if (!f) {
-		return;
-	}
-	/* Field order/shape matches PairedRecordingCursorWire /
-	 * parsePbxPairedCaptureCursor exactly: captureId, carrierChannelId,
-	 * rateHz, sampleZeroUtc, committedSamples, prefixSha256, gapFree. */
-	fprintf(f,
-		"{\"captureId\":\"%s\",\"carrierChannelId\":\"%s\",\"rateHz\":%d,"
-		"\"sampleZeroUtc\":\"%s\",\"committedSamples\":%ld,\"prefixSha256\":\"%s\",\"gapFree\":true}",
-		capture->capture_id, capture->carrier_channel_name, DRTS_SAMPLE_RATE_HZ,
-		capture->sample_zero_utc, capture->committed_samples, hex);
-	fclose(f);
-	rename(tmp_path, final_path);
-}
-
-/* One direction's 20ms frame from the audiohook thread. Mirrors
- * PairedRecordingCapture.acceptFrame(): wrong-channel, truncated,
- * unconsented, gap, and exact-vs-corrupted retransmit are all rejected by
- * freezing (never by discarding what was already committed). Returns
- * nothing: a dropped/rejected frame simply does not advance the cursor. */
-static void drts_accept_frame(struct drts_paired_capture *capture, int is_inbound,
-	const int16_t pcm[DRTS_FRAME_SAMPLES], long sample_offset, const struct timeval *arrived_at,
-	const char *observed_channel_name)
-{
-	ast_mutex_lock(&capture->lock);
-
-	if (capture->frozen || !capture->consent_granted) {
-		capture->frozen = 1;
-		goto done;
-	}
-	if (strcmp(observed_channel_name, capture->carrier_channel_name)) {
-		capture->frozen = 1;
-		goto done;
-	}
-
-	{
-		long expected = is_inbound ? capture->next_inbound_offset : capture->next_outbound_offset;
-
-		if (sample_offset < expected) {
-			/* Retransmit path intentionally left to the companion offline
-			 * TS model's acceptRetransmit() semantics for exact-content
-			 * comparison; a real build should port that byte-for-byte
-			 * comparison here against the already-written .drtsp bytes
-			 * before accepting or freezing on mismatch. */
-			goto done;
+		ast_mutex_lock(&capture->lock);
+		if (!capture->frozen) {
+			if (!fr_read || !fr_write
+				|| fr_read->samples != DRTS_FRAME_SAMPLES || fr_write->samples != DRTS_FRAME_SAMPLES) {
+				/* One side produced nothing for this window: a genuine
+				 * gap below this hook. Freeze at the last committed
+				 * boundary; everything committed so far stays valid. */
+				capture->frozen = 1;
+			} else {
+				struct timeval read_at = ast_tvnow();
+				drts_commit_window_locked(capture, fr_read->data.ptr, fr_write->data.ptr, &read_at);
+			}
 		}
-		if (sample_offset != expected) {
-			capture->frozen = 1;
-			goto done;
+		ast_mutex_unlock(&capture->lock);
+
+		ast_frame_free(fr, 0);
+		if (fr_read) {
+			ast_frame_free(fr_read, 0);
 		}
+		if (fr_write) {
+			ast_frame_free(fr_write, 0);
+		}
+
+		ast_audiohook_lock(&capture->audiohook);
 	}
+	ast_audiohook_unlock(&capture->audiohook);
 
-	if (is_inbound) {
-		memcpy(capture->pending_inbound, pcm, sizeof(capture->pending_inbound));
-		capture->have_pending_inbound = 1;
-		capture->pending_inbound_at = *arrived_at;
-	} else {
-		memcpy(capture->pending_outbound, pcm, sizeof(capture->pending_outbound));
-		capture->have_pending_outbound = 1;
-		capture->pending_outbound_at = *arrived_at;
-	}
-
-	if (capture->have_pending_inbound && capture->have_pending_outbound) {
-		const struct timeval *earliest =
-			ast_tvcmp(capture->pending_inbound_at, capture->pending_outbound_at) <= 0
-				? &capture->pending_inbound_at : &capture->pending_outbound_at;
-		drts_commit_frame_locked(capture, capture->pending_inbound, capture->pending_outbound, earliest);
-		capture->have_pending_inbound = 0;
-		capture->have_pending_outbound = 0;
-		drts_publish_cursor_sidecar_locked(capture);
-	}
-
-done:
-	ast_mutex_unlock(&capture->lock);
-}
-
-/* ast_audiohook manipulate callback: observes RX/TX 20ms slin frames on
- * the armed carrier channel and feeds them to drts_accept_frame(). Frame
- * sequencing (sample_offset) is this audiohook slot's own running counter
- * per direction -- real Asterisk audio hooks deliver frames in order per
- * direction already; a dropped frame at the RTP/jitter-buffer layer below
- * this hook is exactly the "gap" fixture this module's logic (and its
- * verified TS twin) is written to freeze on rather than silently splice
- * over. */
-static int drts_audiohook_cb(struct ast_audiohook *audiohook, struct ast_channel *chan,
-	struct ast_frame *frame, enum ast_audiohook_direction direction)
-{
-	struct drts_paired_capture *capture = audiohook->data;
-	struct timeval now = ast_tvnow();
-
-	if (frame->frametype != AST_FRAME_VOICE || frame->samples != DRTS_FRAME_SAMPLES) {
-		return 0;
-	}
-
-	if (direction == AST_AUDIOHOOK_DIRECTION_READ) {
-		long offset = capture->next_inbound_offset;
-		drts_accept_frame(capture, 1, frame->data.ptr, offset, &now, ast_channel_name(chan));
-	} else {
-		long offset = capture->next_outbound_offset;
-		drts_accept_frame(capture, 0, frame->data.ptr, offset, &now, ast_channel_name(chan));
-	}
-	return 0;
+	ao2_ref(capture, -1);
+	return NULL;
 }
 
 static struct drts_paired_capture *drts_capture_alloc(const char *capture_id, const char *channel_name)
 {
-	struct drts_paired_capture *capture = ao2_alloc(sizeof(*capture), NULL);
+	struct drts_paired_capture *capture = ao2_alloc(sizeof(*capture), drts_capture_destructor);
 	char pcm_path[PATH_MAX];
 
 	if (!capture) {
@@ -354,25 +366,49 @@ static int drts_paired_recording_write(struct ast_channel *chan, const char *cmd
 {
 	const char *consent;
 	struct drts_paired_capture *capture;
+	pthread_t thread;
 
-	if (!chan || ast_strlen_zero(value)) {
+	(void) cmd;
+	(void) data;
+
+	if (!chan || ast_strlen_zero(value) || strlen(value) != DRTS_CAPTURE_ID_LEN) {
 		return -1;
 	}
-	if (strlen(value) != DRTS_CAPTURE_ID_LEN) {
-		return -1;
-	}
 
+	/* Consent is checked once, here, before anything is armed -- there is
+	 * no point attaching an audiohook and spawning a capture thread for a
+	 * capture that is never allowed to commit a single sample. This is
+	 * stricter than, but consistent with, the TS reference model's
+	 * "accept the arm request but freeze on the very first frame"
+	 * behaviour: both ways, zero audio is ever committed without consent. */
 	consent = pbx_builtin_getvar_helper(chan, DRTS_CONSENT_VAR);
+	if (!consent || strcmp(consent, DRTS_CONSENT_GRANTED_VALUE)) {
+		return -1;
+	}
+
 	capture = drts_capture_alloc(value, ast_channel_name(chan));
 	if (!capture) {
 		return -1;
 	}
-	capture->consent_granted = consent && !strcmp(consent, DRTS_CONSENT_GRANTED_VALUE);
 
-	ast_audiohook_init(&capture->audiohook, AST_AUDIOHOOK_TYPE_SPY, "DRTS_PAIRED_RECORDING", 0);
-	capture->audiohook.manipulate_callback = drts_audiohook_cb;
-	capture->audiohook.data = capture;
+	if (ast_audiohook_init(&capture->audiohook, AST_AUDIOHOOK_TYPE_SPY, "DRTS_PAIRED_RECORDING", 0)) {
+		ao2_ref(capture, -1);
+		return -1;
+	}
+	ast_set_flag(&capture->audiohook, AST_AUDIOHOOK_TRIGGER_SYNC);
 	if (ast_audiohook_attach(chan, &capture->audiohook)) {
+		ao2_ref(capture, -1);
+		return -1;
+	}
+
+	/* One extra reference for the capture thread; it drops it on exit
+	 * (drts_capture_thread's own ao2_ref(capture, -1)). */
+	ao2_ref(capture, +1);
+	if (ast_pthread_create_detached_background(&thread, NULL, drts_capture_thread, capture)) {
+		ao2_ref(capture, -1);
+		ast_audiohook_lock(&capture->audiohook);
+		ast_audiohook_detach(&capture->audiohook);
+		ast_audiohook_unlock(&capture->audiohook);
 		ao2_ref(capture, -1);
 		return -1;
 	}
@@ -381,7 +417,7 @@ static int drts_paired_recording_write(struct ast_channel *chan, const char *cmd
 	 * ARI's GET /channels/{id}/variable?variable=DRTS_PAIRED_RECORDING()
 	 * call shape); this is how it learns which ao2-keyed capture object
 	 * belongs to this channel. */
-	pbx_builtin_setvar_helper(chan, "DRTS_PAIRED_RECORDING_ID", value);
+	pbx_builtin_setvar_helper(chan, DRTS_ARMED_ID_VAR, value);
 
 	ao2_link(drts_paired_captures, capture);
 	ao2_ref(capture, -1);
@@ -393,19 +429,18 @@ static int drts_paired_recording_read(struct ast_channel *chan, const char *cmd,
 	struct drts_paired_capture *capture;
 	const char *armed_capture_id;
 
+	(void) cmd;
+	(void) data;
+
 	if (!chan) {
 		return -1;
 	}
-	/* The function's own write() stores the live captureId as a plain
-	 * channel variable too, purely so this read() -- which, like the real
-	 * ARI GET path, is only ever invoked with a chan and no argument --
-	 * knows which ao2-keyed capture object belongs to this channel. */
-	armed_capture_id = pbx_builtin_getvar_helper(chan, "DRTS_PAIRED_RECORDING_ID");
+	armed_capture_id = pbx_builtin_getvar_helper(chan, DRTS_ARMED_ID_VAR);
 	if (ast_strlen_zero(armed_capture_id)) {
 		return -1;
 	}
 
-	capture = ao2_find(drts_paired_captures, armed_capture_id, OBJ_KEY);
+	capture = ao2_find(drts_paired_captures, (void *) armed_capture_id, OBJ_SEARCH_KEY);
 	if (!capture) {
 		return -1;
 	}
@@ -416,30 +451,7 @@ static int drts_paired_recording_read(struct ast_channel *chan, const char *cmd,
 		ao2_ref(capture, -1);
 		return -1;
 	}
-	{
-		/* Finalize a *copy* of the running digest (never the live
-		 * context) so further committed frames can keep extending it
-		 * after this read -- same approach as
-		 * drts_publish_cursor_sidecar_locked(). */
-		unsigned char raw[32];
-		struct drts_sha256_ctx copy = capture->digest;
-		static const char hextab[] = "0123456789abcdef";
-		char hex[65];
-		int i;
-
-		drts_sha256_final(&copy, raw);
-		for (i = 0; i < 32; i++) {
-			hex[i * 2] = hextab[raw[i] >> 4];
-			hex[i * 2 + 1] = hextab[raw[i] & 0x0f];
-		}
-		hex[64] = '\0';
-
-		snprintf(buf, len,
-			"{\"captureId\":\"%s\",\"carrierChannelId\":\"%s\",\"rateHz\":%d,"
-			"\"sampleZeroUtc\":\"%s\",\"committedSamples\":%ld,\"prefixSha256\":\"%s\",\"gapFree\":true}",
-			capture->capture_id, capture->carrier_channel_name, DRTS_SAMPLE_RATE_HZ,
-			capture->sample_zero_utc, capture->committed_samples, hex);
-	}
+	drts_format_cursor_json_locked(capture, buf, len);
 	ast_mutex_unlock(&capture->lock);
 	ao2_ref(capture, -1);
 	return 0;
@@ -453,7 +465,8 @@ static struct ast_custom_function drts_paired_recording_function = {
 
 static int load_module(void)
 {
-	drts_paired_captures = ao2_container_alloc(1, drts_capture_hash, drts_capture_cmp);
+	drts_paired_captures = ao2_container_alloc_hash(AO2_ALLOC_OPT_LOCK_MUTEX, 0, 53,
+		drts_capture_hash, NULL, drts_capture_cmp);
 	if (!drts_paired_captures) {
 		return AST_MODULE_LOAD_DECLINE;
 	}

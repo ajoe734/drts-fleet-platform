@@ -1,4 +1,4 @@
-# DRTS paired-recording producer — Asterisk modules (not built/run here)
+# DRTS paired-recording producer — Asterisk modules (syntax-checked, not linked/run here)
 
 UV-REC-002-PBX-PAIRED-SOURCE's PBX-side producer for `DRTS_PAIRED_RECORDING()`
 — the same-channel, dual-direction capture with a shared sample cursor that
@@ -6,27 +6,45 @@ UV-REC-002-PBX-PAIRED-SOURCE's PBX-side producer for `DRTS_PAIRED_RECORDING()`
 `readPairedRecording` (pinned at commit `16f368d055c1eb1ce9493106c78a892e26313ceb`
 on a sibling, not-yet-merged branch) already assume exists.
 
-**Status: design + reviewable C source only, not compiled or loaded.** This
-VM must not start Asterisk, a real call, or any product/Docker service for
-this task (see `AGENTS.md`'s VM restriction), and no vendored Asterisk
-22.6.0 source tree or C toolchain is available offline here to actually
-build against. The verified source of truth for this task's capture/
-cursor/digest semantics is the offline-tested TypeScript reference model at
+**Status: syntax-checked against real pinned Asterisk 22.6.0 headers; not
+linked, loaded, or run.** This task's own offline native-validation harness
+(`.local/supervisor-monitor-20261202/1821-asterisk-22.6.0-native-validation/`,
+a vendored, extracted `asterisk-22.6.0` source tree + sysroot + a
+`syntax-check-module` script) compiles `func_drts_paired_recording.c` with
+`gcc -std=gnu11 -fsyntax-only` against the real headers — zero errors,
+zero warnings from this module's own code. `format_drts_paired.c` was
+checked the same way with an equivalent command (same include paths). The
+vendored `sha256.{c,h}` digest implementation was independently verified
+against Python's `hashlib` (17 one-shot vectors + 848 incremental
+frame-prefix checks; see
+`.local/supervisor-monitor-20261202/1819-rec-002-native-digest-fixture.json`).
+None of this links a `.so`, loads a module into Asterisk, or starts a real
+call — this VM must not do any of that (see `AGENTS.md`'s VM restriction).
+The first draft of this module used `manipulate_callback`, which Asterisk
+only ever invokes for `AST_AUDIOHOOK_TYPE_MANIPULATE` hooks (confirmed by
+reading `main/audiohook.c`'s own dispatch in the vendored source) — a
+`TYPE_SPY` hook like this one would silently capture nothing. It now uses
+the same thread + `ast_audiohook_read_frame_all()` pull model
+`apps/app_mixmonitor.c`'s own recording thread uses (confirmed against that
+same vendored source), including its `MUXFLAG_INTERLEAVED` stereo-interleave
+layout as the precedent for this module's own inbound/outbound
+interleaving. The offline-tested TypeScript reference model at
 `../lib/paired-recording-producer.ts` / `../lib/paired-recording-contract.ts`
 (`tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts`,
-18/18 passing). Every file below is a direct, commented port of that model
-into real Asterisk module code, for a future round with pinned-source build
-access to compile, load, and fixture-replay — not a claim that it has
-already passed that bar.
+18/18 passing) remains this task's verified source of truth for the
+capture/cursor/digest *semantics*; this C module is a real, header-checked
+implementation of them, not yet linked or run end-to-end.
 
 ## Files
 
-- `func_drts_paired_recording.c` — the dialplan function itself: arms an
-  `AST_AUDIOHOOK_TYPE_SPY` (direction BOTH) on the carrier channel, commits
-  one interleaved stereo frame only once both legs have delivered the same
-  160-sample/20ms frame index, keeps a running SHA-256 over the committed
-  prefix, and rejects (freezing, never un-committing) on missing consent,
-  wrong-channel delivery, a truncated frame, or a sample-offset gap.
+- `func_drts_paired_recording.c` — the dialplan function itself: checks
+  post-consent once at arm time, then attaches an `AST_AUDIOHOOK_TYPE_SPY`
+  (direction BOTH, `TRIGGER_SYNC`) audiohook on the carrier channel and
+  spawns a dedicated thread (the same `ast_audiohook_read_frame_all()` pull
+  model `apps/app_mixmonitor.c` uses) that commits one interleaved stereo
+  160-sample/20ms window per read, keeps a running SHA-256 over the
+  committed prefix, and freezes (never un-committing) on a window missing
+  either direction (a gap) or the `DRTS_MAX_SAMPLES` cap.
 - `format_drts_paired.c` — registers the `.drtsp` (interleaved PCM) and
   `.cursor` (sidecar JSON) file extensions with Asterisk's format registry
   purely so the existing, already ARI-authenticated
@@ -34,11 +52,13 @@ already passed that bar.
   function module writes directly via stdio.
 - `sha256.{c,h}` — vendored, public-domain SHA-256 (Asterisk core does not
   guarantee a public SHA-256 symbol across build configurations).
-- `Makefile` — the reproducible build command against a pinned, extracted
-  `asterisk-22.6.0-GCP-pilot` source tree (`ASTERISK_PINNED_VERSION`/
+- `Makefile` — the reproducible link/install build against a pinned,
+  extracted `asterisk-22.6.0-GCP-pilot` source tree (`ASTERISK_PINNED_VERSION`/
   `ASTERISK_PINNED_PACKAGE` in `../lib/constants.ts`); fails closed
   (`verify-pinned-source`) if `ASTERISK_SRC` isn't actually that release.
-  Not invoked by this task.
+  Not invoked by this task — the syntax-checking above used this task's
+  own evidence-dir harness and its own ad hoc gcc invocation, not this
+  Makefile, and did not link a `.so`.
 
 ## Final (post-hangup) readback
 
@@ -63,17 +83,25 @@ gone, instead of retrying the per-channel variable route.
 
 ## Open items for a real-build follow-up
 
-- Compile against the actual pinned Asterisk 22.6.0 headers and fix any
-  ABI mismatches (`ast_audiohook_init` argument shape, `ast_format_def`
-  vtable fields, `ao2_alloc`/`ao2_container_alloc` hash/cmp signatures for
-  that exact release) this sandbox cannot verify.
-- Port `PairedRecordingCapture.acceptRetransmit`'s exact-content comparison
-  (reject a corrupted/mismatching retransmit at an already-committed
-  offset) into `drts_accept_frame()` — the C file currently treats any
-  retransmit as a benign no-op and defers the byte-comparison to this
-  follow-up (see the comment at that call site).
-- Load the compiled module against a real (or emulated) Asterisk instance
-  and replay the same fixture set
+- Actually link (`gcc -shared`, via this directory's `Makefile`) and load
+  both modules into a real (or emulated) Asterisk 22.6.0 instance, and
+  replay the same fixture set
   (`tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts`)
   as a live/integration check — explicitly out of scope for this task's
-  bounded-repo verification.
+  bounded-repo verification (no Asterisk/real-call/product-service start
+  is allowed on this VM; see `AGENTS.md`). Syntax-checking against the real
+  headers (above) catches ABI mismatches but not link-time or runtime
+  behavior (thread scheduling, `ast_audiohook_read_frame_all`'s actual
+  pairing/flush behavior under `AST_AUDIOHOOK_TRIGGER_SYNC`, file I/O
+  errors).
+- "Wrong leg" and byte-exact retransmit rejection (both covered by the TS
+  reference model's fixtures) are deliberately NOT ported into this C
+  module — see the comment at the top of `func_drts_paired_recording.c`
+  for why neither has a real analogue at the audiohook layer. If a future
+  round finds a real failure mode these map to (e.g. a caller reusing one
+  captureId across two different channels), add a check for that specific
+  scenario rather than forcing the TS model's exact per-frame shape here.
+- The worker-side consumer does not yet read the `.cursor` sidecar this
+  module writes for the final (post-hangup) cursor — see "Final (post-
+  hangup) readback" above. That wiring is Claude2's worker/API task, not
+  in this task's `write_scopes`.

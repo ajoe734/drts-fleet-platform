@@ -8,9 +8,13 @@
  * that writer; they exist only to satisfy ast_format_def's required
  * vtable shape for format registration and read-path lookups.
  *
- * VERIFICATION BOUNDARY: same as func_drts_paired_recording.c -- this has
- * not been compiled against real Asterisk 22.6.0 headers in this sandbox.
- * The actual byte-level content these two extensions carry (interleaved
+ * VERIFICATION BOUNDARY: syntax-checked (gcc -fsyntax-only) against the
+ * real, pinned Asterisk 22.6.0 headers using this task's own offline
+ * native-validation harness
+ * (.local/supervisor-monitor-20261202/1821-asterisk-22.6.0-native-validation);
+ * not linked into a shared object or loaded into a running Asterisk (this
+ * VM must not start Asterisk or a real call -- see AGENTS.md). The actual
+ * byte-level content these two extensions carry (interleaved
  * stereo PCM; a small UTF-8 JSON cursor document) is deliberately NOT
  * Asterisk's native "slin" layout (which is mono) -- see this module's own
  * open()/read(), which treat the file as an opaque byte stream and never
@@ -37,11 +41,14 @@ static int drts_format_open(struct ast_filestream *s)
 	/* Opaque byte container: nothing to validate at open time (no header,
 	 * unlike the pilot's "wav" format -- see asterisk-wav.ts's own
 	 * header-check for the contrast). */
+	(void) s;
 	return 0;
 }
 
 static int drts_format_rewrite(struct ast_filestream *s, const char *comment)
 {
+	(void) s;
+	(void) comment;
 	return 0;
 }
 
@@ -55,6 +62,7 @@ static struct ast_frame *drts_format_read(struct ast_filestream *s, int *whennex
 	 * rather than attempt to frame arbitrary (possibly non-audio, in the
 	 * .cursor case) bytes as AST_FRAME_VOICE.
 	 */
+	(void) s;
 	*whennext = 0;
 	return NULL;
 }
@@ -64,21 +72,28 @@ static int drts_format_write(struct ast_filestream *s, struct ast_frame *f)
 	/* Not used: func_drts_paired_recording.c writes committed frames and
 	 * the cursor sidecar directly via stdio, not through this format's
 	 * write path. Present only so ast_format_def's vtable is complete. */
+	(void) s;
+	(void) f;
 	return -1;
 }
 
 static int drts_format_seek(struct ast_filestream *s, off_t sample_offset, int whence)
 {
+	(void) s;
+	(void) sample_offset;
+	(void) whence;
 	return -1;
 }
 
 static int drts_format_trunc(struct ast_filestream *s)
 {
+	(void) s;
 	return -1;
 }
 
 static off_t drts_format_tell(struct ast_filestream *s)
 {
+	(void) s;
 	return -1;
 }
 
