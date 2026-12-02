@@ -34,6 +34,7 @@ import {
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
+import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
 
 import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoiceSessionService } from "./voice-session.service";
@@ -71,6 +72,12 @@ import {
     forwardRef(() => OwnedMobilityModule),
     AuditNotificationModule,
     CallcenterAssistModule,
+    // UV-RAG-002: makes `PassengerKnowledgeRetrievalService` available for
+    // `@Optional()` constructor injection into `VoiceBookingController`,
+    // which builds `VoiceDomainToolPorts` by hand for the
+    // `search_service_knowledge` tool (see that controller's
+    // `requestHandoff`).
+    VoicePassengerKnowledgeModule,
   ],
   controllers: [VoiceBookingController, VoiceCallbackController],
   providers: [
