@@ -350,6 +350,7 @@ export class VoicePbxAdmissionService {
   async admitCall(
     identity: BootstrapRequestIdentity | null | undefined,
     admission: PbxTrustedCallAdmission,
+    idempotencyKey?: string,
   ): Promise<VoicePbxCallAdmissionResult> {
     if (!identity || identity.actorType !== "system") {
       throw new ApiRequestError(
@@ -371,6 +372,20 @@ export class VoicePbxAdmissionService {
         403,
         "VOICE_PBX_INVALID_ACTOR",
         "Workload principal has no resolvable principalId/actorId to bind this call's authority to.",
+      );
+    }
+
+    // Both explicit and legacy retries use the same durable provider-call
+    // ledger. Validate the explicit key without caching short-lived authority
+    // or skipping the current line and workload checks.
+    if (
+      idempotencyKey !== undefined &&
+      idempotencyKey !== this.deriveCallId(admission)
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_IDEMPOTENCY_KEY_MISMATCH",
+        "The idempotency key does not match the provider call.",
       );
     }
 

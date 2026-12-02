@@ -282,8 +282,18 @@ export class StasisCallController extends EventEmitter {
 
     try {
       await this.ariClient.answerChannel(channelId);
+      if (this.calls.get(channelId) !== call) return;
+
       const bridgeId = `bridge-${admission.sessionId}`;
       await this.ariClient.createBridge(bridgeId);
+      const liveCall = this.calls.get(channelId);
+      if (liveCall !== call) {
+        // Teardown could not claim the bridge while its creation was pending.
+        if (liveCall?.bridgeId !== bridgeId) {
+          await this.safeDestroyBridge(bridgeId);
+        }
+        return;
+      }
       // Recorded on `call` immediately, before `addChannelToBridge` below
       // -- if a concurrent StasisEnd/hangup races in during that call, its
       // own `teardownCall` must already be able to see this bridge (and
@@ -382,6 +392,7 @@ export class StasisCallController extends EventEmitter {
             reason: "stale_external_media_correlation",
           });
           await this.safeHangup(pendingChannelId);
+          if (this.calls.get(channelId) !== call) return;
         }
       }
       if (confirmedEarlyEvent) {
@@ -393,6 +404,7 @@ export class StasisCallController extends EventEmitter {
         );
       }
     } catch (err) {
+      if (this.calls.get(channelId) !== call) return;
       this.emit("call.rejected", {
         channelId,
         reason: "media_setup_failed",
@@ -402,7 +414,9 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    this.emit("call.admitted", { channelId, sessionId: admission.sessionId });
+    if (this.calls.get(channelId) === call) {
+      this.emit("call.admitted", { channelId, sessionId: admission.sessionId });
+    }
   }
 
   private async handleExternalMediaStasisStart(
@@ -531,6 +545,12 @@ export class StasisCallController extends EventEmitter {
     emChannelId: string,
   ): Promise<void> {
     const attached = await this.tryAddToBridge(call.bridgeId!, emChannelId);
+    if (
+      this.calls.get(inboundChannelId) !== call ||
+      this.externalMediaChannelToCall.get(emChannelId) !== inboundChannelId
+    ) {
+      return;
+    }
     if (!attached) {
       // ARI itself refused to bridge this leg -- the call cannot have
       // bidirectional media; tear the whole call down (bridge + both legs)
@@ -607,6 +627,7 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async teardownCall(call: CallState): Promise<void> {
+    if (this.calls.get(call.channelId) !== call) return;
     this.calls.delete(call.channelId);
     if (call.sessionId) {
       this.sessionIdToCall.delete(call.sessionId);

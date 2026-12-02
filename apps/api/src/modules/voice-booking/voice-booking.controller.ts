@@ -380,16 +380,21 @@ export class VoiceBookingController {
     @Body()
     body: { providerAccountId: string; dnis: string; providerCallId: string },
     @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
   ) {
     const service = this.requireVoiceApplicationDependency(
       this.voicePbxAdmissionService,
       "voicePbxAdmissionService",
     );
-    const result = await service.admitCall(identity, {
-      providerAccountId: body.providerAccountId,
-      dnis: body.dnis,
-      providerCallId: body.providerCallId,
-    });
+    const result = await service.admitCall(
+      identity,
+      {
+        providerAccountId: body.providerAccountId,
+        dnis: body.dnis,
+        providerCallId: body.providerCallId,
+      },
+      idempotencyKey,
+    );
     return toApiSuccessEnvelope(result, requestId);
   }
 

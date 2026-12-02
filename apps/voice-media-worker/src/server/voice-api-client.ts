@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   VoiceCapabilityScope,
   VoiceRecordingContinuationEvent,
@@ -430,11 +431,16 @@ export class VoiceApiClient {
      * `issueCapability` above already returns. */
     lineCapability: VoiceCapabilityTokenEnvelope;
   }> {
+    // Use the same provider-call key as the API admission ledger.
+    const idempotencyKey = createHash("sha256")
+      .update(`${admission.providerAccountId}\u0000${admission.providerCallId}`)
+      .digest("hex");
     return this.requestWithWorkloadIdentity(
       "POST",
       "/callcenter/voice/pbx/admissions",
       admission,
       signal,
+      idempotencyKey,
     );
   }
 
@@ -668,6 +674,7 @@ export class VoiceApiClient {
     path: string,
     body: unknown,
     signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<T> {
     signal?.throwIfAborted();
     const token = await this.raceAgainstAbort(
@@ -675,7 +682,14 @@ export class VoiceApiClient {
       this.workloadTokenSource.getToken(signal),
     );
     signal?.throwIfAborted();
-    return this.request<T>(method, path, token, body, signal);
+    return this.request<T>(
+      method,
+      path,
+      token,
+      body,
+      signal,
+      idempotencyKey,
+    );
   }
 
   private async request<T>(
@@ -684,6 +698,7 @@ export class VoiceApiClient {
     bearerToken: string,
     body: unknown,
     signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<T> {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
@@ -695,6 +710,9 @@ export class VoiceApiClient {
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${bearerToken}`,
+            ...(idempotencyKey === undefined
+              ? {}
+              : { "idempotency-key": idempotencyKey }),
           },
           body: JSON.stringify(body),
           signal: signal ?? null,

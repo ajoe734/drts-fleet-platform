@@ -1052,8 +1052,20 @@ class FakeAriClient implements AriClient {
    * an ARI event arriving while this call is still in flight. */
   onBeforeExternalMediaResponds?: (channel: AriChannel) => void;
 
+  /** Lets a test hold `answerChannel` open for a specific channel id until
+   * it resolves this gate -- simulates a hangup/StasisEnd racing in while
+   * this call's own `answerChannel` is still pending. Consumed (cleared)
+   * the first time it matches, so a later, unrelated call reusing the
+   * same channel id is never gated by a stale test setup. */
+  answerChannelGate?: { channelId: string; promise: Promise<void> };
+
   async answerChannel(channelId: string): Promise<void> {
     this.calls.push(`answer:${channelId}`);
+    if (this.answerChannelGate?.channelId === channelId) {
+      const gate = this.answerChannelGate;
+      this.answerChannelGate = undefined;
+      await gate.promise;
+    }
   }
 
   async hangupChannel(channelId: string): Promise<void> {
@@ -1061,22 +1073,38 @@ class FakeAriClient implements AriClient {
     this.hungUp.push(channelId);
   }
 
+  /** Same gating as `answerChannelGate`, for `createBridge` -- simulates a
+   * hangup/StasisEnd racing in while this call's own `createBridge` is
+   * still pending. Keyed by bridge id (unique per sessionId), one-shot. */
+  createBridgeGate?: { bridgeId: string; promise: Promise<void> };
+
   async createBridge(bridgeId: string): Promise<{ id: string }> {
     this.calls.push(`createBridge:${bridgeId}`);
     this.bridgeMembership.set(bridgeId, new Set());
+    if (this.createBridgeGate?.bridgeId === bridgeId) {
+      const gate = this.createBridgeGate;
+      this.createBridgeGate = undefined;
+      await gate.promise;
+    }
     return { id: bridgeId };
   }
 
   /** Lets a test hold `addChannelToBridge` open for a specific channel id
-   * until it resolves this gate -- simulates two concurrently-delivered
-   * `StasisStart` events for the same leg racing ahead of the first
-   * delivery's own outstanding ARI call. */
+   * until it resolves (or rejects) this gate -- simulates two
+   * concurrently-delivered `StasisStart` events for the same leg racing
+   * ahead of the first delivery's own outstanding ARI call, or a stale
+   * reservation's own join failing after it has already been superseded.
+   * Consumed (cleared) the first time it matches, so a later call reusing
+   * the same channel id (e.g. a brand new reservation after the first was
+   * torn down) is never gated by a stale test setup. */
   addToBridgeGate?: { channelId: string; promise: Promise<void> };
 
   async addChannelToBridge(bridgeId: string, channelId: string): Promise<void> {
     this.calls.push(`addToBridge:${bridgeId}:${channelId}`);
     if (this.addToBridgeGate?.channelId === channelId) {
-      await this.addToBridgeGate.promise;
+      const gate = this.addToBridgeGate;
+      this.addToBridgeGate = undefined;
+      await gate.promise;
     }
     this.bridgeMembership.get(bridgeId)?.add(channelId);
   }
@@ -1629,6 +1657,205 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       controller as unknown as { sessionIdToCall: Map<string, string> }
     ).sessionIdToCall;
     expect(internalSessionIdToCall.has("session-1")).toBe(false);
+  });
+
+  it("hangs up the carrier channel and never creates a bridge when StasisEnd races in while this call's own answerChannel is still pending (Codex review dd68d284d58c follow-up, finding 1)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.answerChannelGate = { channelId: "chan-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("answer:chan-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: the already-ended call must never go on to create a bridge
+    // just because `answerChannel` itself had not yet resolved.
+    expect(ari.calls.some((c) => c.startsWith("createBridge:"))).toBe(false);
+    expect(ari.hungUp).toEqual(["chan-1"]);
+    expect(admitted).not.toHaveBeenCalled();
+  });
+
+  it("destroys the bridge and never joins it when StasisEnd races in while this call's own createBridge is still pending (Codex review dd68d284d58c follow-up, finding 2)", async () => {
+    const ari = new FakeAriClient();
+    const gate = deferred<void>();
+    ari.createBridgeGate = { bridgeId: "bridge-session-1", promise: gate.promise };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admitted = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.admitted", admitted);
+    controller.on("call.ended", ended);
+
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("createBridge:bridge-session-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await started;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: a bridge created for an already-superseded reservation must be
+    // destroyed -- not leaked just because `createBridge` itself had not
+    // yet resolved when the call ended -- and the ended call must never
+    // go on to join it.
+    expect(ari.calls.some((c) => c.startsWith("addToBridge:"))).toBe(false);
+    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
+    expect(admitted).not.toHaveBeenCalled();
+  });
+
+  it("drops a stale reservation's own rejected addChannelToBridge without touching the brand new call that has since reused the same channel id (Codex review dd68d284d58c follow-up, finding 3)", async () => {
+    const ari = new FakeAriClient();
+    let rejectOldJoin!: (err: Error) => void;
+    const oldJoinGate = new Promise<void>((_resolve, reject) => {
+      rejectOldJoin = reject;
+    });
+    ari.addToBridgeGate = { channelId: "chan-1", promise: oldJoinGate };
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const dtmf = vi.fn();
+    controller.on("call.dtmf", dtmf);
+
+    const oldStarted = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    // Wait until the OLD reservation's own addChannelToBridge for "chan-1"
+    // is actually in flight (blocked on the gate) before ending it.
+    await vi.waitFor(() => {
+      expect(
+        ari.calls.filter((c) => c === "addToBridge:bridge-session-1:chan-1"),
+      ).toHaveLength(1);
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    // A brand new StasisStart reuses the exact same channel id -- its own
+    // admission, answer, bridge creation, and join all complete normally
+    // (the gate above was already consumed by the OLD reservation's own
+    // addChannelToBridge call, so this one is never gated).
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+    const checkpoint = ari.calls.length;
+
+    // Only now does the OLD (already-superseded) reservation's own join
+    // attempt reject.
+    rejectOldJoin(new Error("already-ended first bridge add"));
+    await oldStarted;
+
+    // FIX: the stale rejection must never destroy or otherwise touch the
+    // brand new call's own bridge/channels -- proven by (a) no further ARI
+    // calls at all, and (b) the new call's own session still forwards DTMF.
+    expect(ari.calls.slice(checkpoint)).toEqual([]);
+    await controller.handleEvent({
+      type: "ChannelDtmfReceived",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+      digit: "1",
+      duration_ms: 75,
+    });
+    expect(dtmf).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      digit: "1",
+    });
+  });
+
+  it("never reports call.media_attached for a bridge-attach that was still in flight when the inbound leg's own StasisEnd arrived (Codex review dd68d284d58c follow-up, finding 4)", async () => {
+    const ari = new FakeAriClient();
+    const admission = fakeAdmissionPort(() => ({
+      sessionId: "session-1",
+      callAuthorityToken: "token-1",
+      lineCapability: FIXTURE_LINE_CAPABILITY,
+    }));
+    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const attached = vi.fn();
+    const ended = vi.fn();
+    controller.on("call.media_attached", attached);
+    controller.on("call.ended", ended);
+
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
+
+    const gate = deferred<void>();
+    ari.addToBridgeGate = { channelId: "em-1", promise: gate.promise };
+    const mediaStarted = controller.handleEvent(
+      externalMediaStasisStart(
+        { id: "em-1", name: "WebSocket/conn-em-1/1" },
+        "session-1",
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(ari.calls).toContain("addToBridge:bridge-session-1:em-1");
+    });
+
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: { id: "chan-1", name: "PJSIP/carrier-trunk-chan-1" },
+    });
+    gate.resolve();
+    await mediaStarted;
+
+    expect(ended).toHaveBeenCalledWith({
+      channelId: "chan-1",
+      sessionId: "session-1",
+      reason: "inbound_stasis_end",
+    });
+    // FIX: must never report media attached for a call that already
+    // ended, even though ARI itself went on to accept the bridge join.
+    expect(attached).not.toHaveBeenCalled();
+    expect(ari.hungUp).toEqual(["em-1", "chan-1"]);
+    expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
   });
 
   it("validates negotiatedFormat against the carrier codec allowlist at construction time", () => {
