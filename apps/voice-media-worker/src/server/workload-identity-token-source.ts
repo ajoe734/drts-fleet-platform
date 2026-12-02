@@ -42,6 +42,27 @@ const GCS_OBJECT_ACCESS_SCOPE =
  * that is technically still valid but expires mid-request. */
 const TOKEN_REFRESH_SKEW_MS = 30_000;
 const FALLBACK_TOKEN_TTL_MS = 3_600_000;
+/** Bounded deadline for a metadata-server round trip (UV-REC-002 review
+ * finding `1255-rec-002-gcs-stalled-transport-pre-review.json`: neither this
+ * fetch nor `GcsObjectStoreClient`'s own XML API fetch previously carried
+ * any deadline at all, so a transport that simply never resolves -- a
+ * stalled TCP connection, a metadata-server proxy that accepts the
+ * connection but never answers -- left the caller's own `await` pending
+ * forever instead of ever reaching a concrete failure a retry/caller could
+ * evidence. Never consulted for an already-cached, still-fresh token. */
+const DEFAULT_METADATA_REQUEST_TIMEOUT_MS = 10_000;
+
+/** Combines a caller-supplied `AbortSignal` (if any) with a fresh bounded
+ * deadline, so a request this worker issues always eventually settles --
+ * either on the caller's own cancellation or this deadline, whichever comes
+ * first -- never on neither. */
+function withDeadline(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): AbortSignal {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
 
 export interface GoogleMetadataTokenSourceConfig {
   /** The target audience the minted token must assert -- apps/api's own
@@ -52,6 +73,9 @@ export interface GoogleMetadataTokenSourceConfig {
    * server URL above. */
   metadataIdentityUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Override for tests only; production always uses
+   * `DEFAULT_METADATA_REQUEST_TIMEOUT_MS`. */
+  requestTimeoutMs?: number;
 }
 
 function decodeUnverifiedExpiryMs(token: string): number | null {
@@ -93,7 +117,10 @@ export class GoogleMetadataIdentityTokenSource
     try {
       response = await fetchImpl(url, {
         headers: { "Metadata-Flavor": "Google" },
-        signal: signal ?? null,
+        signal: withDeadline(
+          signal,
+          this.config.requestTimeoutMs ?? DEFAULT_METADATA_REQUEST_TIMEOUT_MS,
+        ),
       });
     } catch (err) {
       throw new Error(
@@ -124,6 +151,9 @@ export interface GoogleMetadataGcsTokenSourceConfig {
    * server URL above. */
   metadataAccessTokenUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Override for tests only; production always uses
+   * `DEFAULT_METADATA_REQUEST_TIMEOUT_MS`. */
+  requestTimeoutMs?: number;
 }
 
 /**
@@ -143,6 +173,28 @@ export interface GoogleMetadataGcsTokenSourceConfig {
  * posture `GoogleMetadataIdentityTokenSource` already documents, for the
  * same reason: this worker must never substitute a silent "proceed without
  * credentials" for a genuinely missing/denied workload identity.
+ *
+ * The `scopes` query parameter below is requested on every token fetch,
+ * but is NOT itself a downscoping guarantee on a plain GCE VM: Google's own
+ * docs (https://docs.cloud.google.com/compute/docs/metadata/querying-metadata)
+ * document `scopes` as honored only on App Engine, Cloud Run functions,
+ * Cloud Run and Knative serving -- a GCE VM's `default` service account
+ * always returns a token carrying every scope actually attached to that
+ * service account at the VM level, regardless of what this request asks
+ * for. The pinned pilot template
+ * (`infra/gcp/voice-pbx/templates/gce-instance.yaml.template`, outside this
+ * task's `write_scopes`) currently attaches the broad `cloud-platform`
+ * scope, so real least-privilege enforcement for this token is an
+ * infra-level change to that template's own scope list, not something this
+ * client can force by request shape alone (UV-REC-002 review finding
+ * `1249-rec-002-gce-token-scope-pre-review.json`: "cannot yet substantiate
+ * strict GCE token downscoping"). Requesting `GCS_OBJECT_ACCESS_SCOPE`
+ * here is kept anyway: it is still the documented, correct request shape
+ * (and is the behavior an App Engine/Cloud Run/Knative deployment of this
+ * same worker would actually rely on to downscope), and a narrower request
+ * is never *more* permissive than a broader one even where it is not
+ * enforced -- it is simply not, by itself, a guarantee on this specific
+ * pilot's GCE VM today.
  */
 export class GoogleMetadataGcsAccessTokenSource
   implements GcsAccessTokenSource
@@ -169,7 +221,10 @@ export class GoogleMetadataGcsAccessTokenSource
     try {
       response = await fetchImpl(url, {
         headers: { "Metadata-Flavor": "Google" },
-        signal: signal ?? null,
+        signal: withDeadline(
+          signal,
+          this.config.requestTimeoutMs ?? DEFAULT_METADATA_REQUEST_TIMEOUT_MS,
+        ),
       });
     } catch (err) {
       throw new Error(

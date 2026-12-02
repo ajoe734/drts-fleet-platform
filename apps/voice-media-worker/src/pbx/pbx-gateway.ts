@@ -65,10 +65,33 @@ export class PbxGateway extends EventEmitter {
       },
     );
     for (const name of ["call.ended", "call.rejected"] as const) {
-      this.controller.on(name, (payload: { sessionId?: string }) => {
-        if (payload.sessionId) this.closeMediaSocket(payload.sessionId);
-      });
+      this.controller.on(
+        name,
+        (payload: { sessionId?: string; channelId: string; reason: string }) => {
+          if (payload.sessionId) this.closeMediaSocket(payload.sessionId);
+          // UV-REC-002: re-emitted verbatim (same convention
+          // `call.media_attached`/`media.started` below already use) so a
+          // real `RecordingContinuationSource`
+          // (`../recording/pbx-recording-source.ts`) can observe this
+          // call's own ARI-confirmed lifecycle end -- still never treated
+          // as a trusted recording-closure credential by that source: see
+          // its own doc for why `call.ended`/`call.rejected` (and
+          // `media.closed` below) are deliberately never sufficient for
+          // that on their own.
+          this.emit(name, payload);
+        },
+      );
     }
+    // UV-REC-002: same re-emission convention, for the same real
+    // `RecordingContinuationSource` consumer -- lets it track exactly which
+    // sessions this gateway has ever genuinely admitted, without inferring
+    // that from any transport-level signal of its own.
+    this.controller.on(
+      "call.admitted",
+      (payload: { channelId: string; sessionId: string }) => {
+        this.emit("call.admitted", payload);
+      },
+    );
     // UV-NATIVE-002: re-emitted verbatim so a caller (the native audio
     // route's own `attachNativeVoiceCallBridge`,
     // `../server/native-voice-route.ts`) can learn the VERIFIED leg state

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
@@ -41,6 +42,9 @@ import {
   createVoiceRecordingContinuation,
 } from "../../../apps/voice-media-worker/src/recording/recording-adapter-factory";
 import { GoogleMetadataGcsAccessTokenSource } from "../../../apps/voice-media-worker/src/server/workload-identity-token-source";
+import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import { createPbxRecordingContinuationSource } from "../../../apps/voice-media-worker/src/recording/pbx-recording-source";
+import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
 
 /**
  * UV-REC-002: this worker's shared `node_modules` tree on this VM has no
@@ -77,6 +81,75 @@ vi.mock(
     },
   }),
 );
+
+/**
+ * UV-REC-002 `main()`-wiring fixtures (review finding
+ * `1302-rec-002-normal-worker-entry-gap.json`). `main()` itself binds a
+ * real HTTP server and real SIGTERM/SIGINT handlers, neither of which these
+ * tests want to actually do -- `MediaWorkerServer` is replaced with a
+ * config-capturing double (same convention the S3 double above already
+ * uses), and `createPbxGatewayFromEnv`/`createVoiceApiClient` with
+ * per-test-settable fixtures, while every other export of their own
+ * modules (notably the real `PbxGateway` class other describes below
+ * construct directly) stays real via `vi.importActual`.
+ */
+const { pbxGatewayHolder, voiceApiClientHolder, mediaWorkerServerConfigs } =
+  vi.hoisted(() => ({
+    pbxGatewayHolder: { current: undefined as unknown },
+    voiceApiClientHolder: { current: undefined as unknown },
+    mediaWorkerServerConfigs: [] as unknown[],
+  }));
+vi.mock(
+  "../../../apps/voice-media-worker/src/pbx/pbx-gateway",
+  async () => {
+    const actual = await vi.importActual<
+      typeof import("../../../apps/voice-media-worker/src/pbx/pbx-gateway")
+    >("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
+    return {
+      ...actual,
+      createPbxGatewayFromEnv: () => pbxGatewayHolder.current,
+    };
+  },
+);
+vi.mock(
+  "../../../apps/voice-media-worker/src/server/media-worker-server",
+  () => ({
+    MediaWorkerServer: class FakeMediaWorkerServer {
+      constructor(config: unknown) {
+        mediaWorkerServerConfigs.push(config);
+      }
+      async start(): Promise<number> {
+        return 0;
+      }
+      async drain(): Promise<{ drainedSessions: number; timedOut: boolean }> {
+        return { drainedSessions: 0, timedOut: false };
+      }
+    },
+  }),
+);
+vi.mock(
+  "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
+  () => ({ createVoiceApiClient: () => voiceApiClientHolder.current }),
+);
+
+/** Minimal fixture satisfying everything `main()` itself calls directly on
+ * a configured `pbxGateway` (`.on`/`.start`/`.stop`) -- a real `PbxGateway`
+ * is deliberately NOT used here (its own real ARI/WS wiring is exercised
+ * by the "createPbxRecordingContinuationSource" describe below instead);
+ * these `main()`-level tests only care whether `createVoiceRecordingContinuation`
+ * is reached with a real `source`, not about ARI event delivery. */
+function createFixturePbxGateway(): EventEmitter & {
+  start(): void;
+  stop(): void;
+} {
+  const gateway = new EventEmitter() as EventEmitter & {
+    start(): void;
+    stop(): void;
+  };
+  gateway.start = () => {};
+  gateway.stop = () => {};
+  return gateway;
+}
 
 const FIXTURE_METADATA_TOKEN = "fixture-metadata-server-access-token";
 const GCS_DEVSTORAGE_SCOPE =
@@ -1011,5 +1084,289 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
     expect(
       (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
     ).toBe(0);
+  });
+});
+
+/**
+ * UV-REC-002 review findings `1249-rec-002-gce-token-scope-pre-review.json`
+ * and `1255-rec-002-gcs-stalled-transport-pre-review.json`: neither the
+ * metadata-server access-token fetch nor `GcsObjectStoreClient`'s own XML
+ * API fetch previously carried any deadline, so a transport that accepted
+ * the connection but never answered left the caller's own `await` pending
+ * forever. These fixtures model exactly that: a double that never settles
+ * its own promise unless the request's `signal` aborts, which is exactly
+ * how a real stalled `fetch` call behaves under a real `AbortSignal`.
+ */
+function stalledFetch(): typeof fetch {
+  return (async (_input, init) => {
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal as AbortSignal | undefined | null;
+      signal?.addEventListener("abort", () => {
+        reject(new Error(`stalled transport aborted: ${signal.reason}`));
+      });
+    });
+  }) as typeof fetch;
+}
+
+describe("UV-REC-002: bounded deadlines on the metadata-server and GCS XML API transports", () => {
+  it("GoogleMetadataGcsAccessTokenSource.getAccessToken fails closed on a stalled metadata-server transport instead of hanging forever", async () => {
+    const source = new GoogleMetadataGcsAccessTokenSource({
+      fetchImpl: stalledFetch(),
+      requestTimeoutMs: 20,
+    });
+    await expect(source.getAccessToken()).rejects.toThrow(
+      /Unable to reach the GCP metadata server for a GCS access token/,
+    );
+  });
+
+  it("GcsObjectStoreClient fails closed on a stalled GCS XML API transport instead of hanging forever, for both PUT and GET", async () => {
+    const client = new GcsObjectStoreClient(
+      { bucket: "voice-recording-test", maxAttempts: 1, requestTimeoutMs: 20 },
+      {
+        accessTokenSource: { getAccessToken: async () => FIXTURE_METADATA_TOKEN },
+        fetchImpl: stalledFetch(),
+      },
+    );
+    await expect(
+      client.putObjectVersion("key-1", Uint8Array.of(1, 2, 3), {}),
+    ).rejects.toThrow(/unable to reach storage for PUT/);
+    await expect(client.getObjectVersion("key-1", "1")).rejects.toThrow(
+      /unable to reach storage for GET/,
+    );
+  });
+});
+
+/**
+ * UV-REC-002: `createPbxRecordingContinuationSource`
+ * (`../../../apps/voice-media-worker/src/recording/pbx-recording-source.ts`)
+ * is the real, non-test-only `RecordingContinuationSource` `server.ts`'s
+ * `main()` now wires into `createVoiceRecordingContinuation`. `ingress`/
+ * `closure` must stay fail-closed (no fabricated recording-fork
+ * authorization or trusted call-closure exists anywhere upstream of this
+ * worker yet -- see `1214-rec-002-exact-pbx-recording-authority-
+ * baseline.json`/`1243-rec-002-pbx-admission-canonical-recording-
+ * binding.json`), and `subscribe` must never treat this call's own
+ * ARI-confirmed `call.ended`/`call.rejected` lifecycle as a trusted
+ * recording closure -- same invariant the "PBX lifecycle signals are not a
+ * trusted recording source" suite above already establishes for
+ * `RecordingContinuation` directly, now also asserted at this source's own
+ * boundary.
+ */
+describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
+  it("ingress.authorize always fails closed -- no fabricated recording-fork grant", async () => {
+    const source = createPbxRecordingContinuationSource(new EventEmitter());
+    await expect(source.ingress.authorize("any-credential", SCOPE)).rejects.toThrow(
+      RecordingEvidenceError,
+    );
+  });
+
+  it("closure.resolve always returns null -- no fabricated trusted closure", async () => {
+    const source = createPbxRecordingContinuationSource(new EventEmitter());
+    await expect(source.closure.resolve("any-credential", SCOPE)).resolves.toBeNull();
+  });
+
+  it("subscribe filters this call's own real PBX admitted/ended/rejected lifecycle by sessionId, but never calls fork/checkpoint/closed from it", async () => {
+    const gateway = new EventEmitter();
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const checkpoint = vi.fn();
+    const closed = vi.fn();
+    const handle = source.subscribe("session-mine", SCOPE, {
+      fork,
+      checkpoint,
+      closed,
+    });
+
+    gateway.emit("call.admitted", {
+      channelId: "chan-other",
+      sessionId: "session-other",
+    });
+    gateway.emit("call.admitted", {
+      channelId: "chan-mine",
+      sessionId: "session-mine",
+    });
+    gateway.emit("call.ended", {
+      channelId: "chan-other",
+      sessionId: "session-other",
+      reason: "hangup_request",
+    });
+    gateway.emit("call.ended", {
+      channelId: "chan-mine",
+      sessionId: "session-mine",
+      reason: "hangup_request",
+    });
+    gateway.emit("call.rejected", {
+      channelId: "chan-mine",
+      sessionId: "session-mine",
+      reason: "media_setup_failed",
+    });
+
+    expect(fork).not.toHaveBeenCalled();
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(closed).not.toHaveBeenCalled();
+
+    handle.close();
+    expect(gateway.listenerCount("call.admitted")).toBe(0);
+    expect(gateway.listenerCount("call.ended")).toBe(0);
+    expect(gateway.listenerCount("call.rejected")).toBe(0);
+  });
+
+  it("observes this call's real ARI-confirmed call.admitted and call.ended through a genuine PbxGateway/StasisCallController, still without ever calling closed", async () => {
+    class RelayFakeAriClient implements AriClient {
+      async answerChannel(): Promise<void> {}
+      async hangupChannel(): Promise<void> {}
+      async createBridge(bridgeId: string): Promise<{ id: string }> {
+        return { id: bridgeId };
+      }
+      async addChannelToBridge(): Promise<void> {}
+      async removeChannelFromBridge(): Promise<void> {}
+      async destroyBridge(): Promise<void> {}
+      async createExternalMediaChannel(
+        params: CreateExternalMediaChannelParams,
+      ): Promise<AriChannel> {
+        return {
+          id: "em-relay-1",
+          name: "WebSocket/conn-relay-1/1",
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-relay-1" },
+        };
+      }
+    }
+    const noopSocketFactory = () => ({
+      send: () => {},
+      close: () => {},
+      addEventListener: () => {},
+    });
+    const admissionPort: PbxAdmissionPort = {
+      admitCall: async () => ({
+        sessionId: "session-relay-1",
+        callAuthorityToken: "token-relay-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      }),
+    };
+    const gateway = new PbxGateway(
+      {
+        ...CONTROLLER_OPTIONS,
+        ariHttpBaseUrl: "http://fixture-ari.invalid",
+        ariWsBaseUrl: "ws://fixture-ari.invalid",
+        ariUsername: "fixture-user",
+        ariPassword: "fixture-pass",
+      },
+      new RelayFakeAriClient(),
+      admissionPort,
+      noopSocketFactory,
+      noopSocketFactory,
+    );
+    const source = createPbxRecordingContinuationSource(gateway);
+    const closed = vi.fn();
+    const handle = source.subscribe("session-relay-1", SCOPE, {
+      fork: vi.fn(),
+      checkpoint: vi.fn(),
+      closed,
+    });
+    const admitted = vi.fn();
+    gateway.on("call.admitted", admitted);
+
+    await gateway.controller.handleEvent(
+      inboundStasisStart("chan-relay-1", "0288001000", "0912345678"),
+    );
+    expect(admitted).toHaveBeenCalledWith({
+      channelId: "chan-relay-1",
+      sessionId: "session-relay-1",
+    });
+
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: { id: "chan-relay-1", name: "PJSIP/carrier-trunk-chan-relay-1" },
+    });
+
+    expect(closed).not.toHaveBeenCalled();
+    handle.close();
+  });
+});
+
+/**
+ * UV-REC-002 review finding `1302-rec-002-normal-worker-entry-gap.json`:
+ * `main()` previously only ever constructed `RecordingContinuation` when a
+ * TEST injected `options.recordingSource` -- in every real invocation
+ * (`options.recordingSource` always `undefined`), `createVoiceRecordingContinuation`
+ * returned `undefined` regardless of how the GCS object store or the
+ * recording journal were configured. These tests exercise the real
+ * `main()` (mocking only `MediaWorkerServer`, `createPbxGatewayFromEnv` and
+ * `createVoiceApiClient` -- never `createVoiceRecordingContinuation`,
+ * `RecordingContinuation` or `createPbxRecordingContinuationSource`
+ * themselves) to prove the construction gate now actually opens.
+ */
+describe("UV-REC-002: main() wires a real (non-test) RecordingContinuationSource backed by PbxGateway", () => {
+  beforeEach(() => {
+    mediaWorkerServerConfigs.length = 0;
+    pbxGatewayHolder.current = undefined;
+    voiceApiClientHolder.current = undefined;
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("VOICE_")) delete process.env[key];
+    }
+    process.env.VOICE_RECORDING_OBJECT_STORE_PROVIDER = "gcs";
+    process.env.VOICE_RECORDING_GCS_BUCKET = "fixture-private-recording";
+  });
+
+  async function runMainIsolated(): Promise<void> {
+    const priorSigterm = process.listeners("SIGTERM");
+    const priorSigint = process.listeners("SIGINT");
+    try {
+      const { main } = await import("../../../apps/voice-media-worker/src/server");
+      await main();
+    } finally {
+      for (const name of ["SIGTERM", "SIGINT"] as const) {
+        const prior = name === "SIGTERM" ? priorSigterm : priorSigint;
+        for (const listener of process.listeners(name)) {
+          if (!prior.includes(listener)) process.removeListener(name, listener);
+        }
+      }
+    }
+  }
+
+  it("constructs a real RecordingContinuation once GCS storage, the recording journal, and a PbxGateway are all configured", async () => {
+    pbxGatewayHolder.current = createFixturePbxGateway();
+    voiceApiClientHolder.current = {
+      appendRecordingEvent: async (_id: string, event: unknown) => ({ event }),
+      getRecordingEvents: async () => ({ events: [] }),
+    };
+
+    await runMainIsolated();
+
+    expect(mediaWorkerServerConfigs).toHaveLength(1);
+    expect(
+      (mediaWorkerServerConfigs[0] as { recordingContinuation?: unknown })
+        .recordingContinuation,
+    ).toBeDefined();
+  });
+
+  it("still returns no RecordingContinuation when no PbxGateway is configured, even with GCS storage and the journal both present", async () => {
+    pbxGatewayHolder.current = undefined;
+    voiceApiClientHolder.current = {
+      appendRecordingEvent: async (_id: string, event: unknown) => ({ event }),
+      getRecordingEvents: async () => ({ events: [] }),
+    };
+
+    await runMainIsolated();
+
+    expect(mediaWorkerServerConfigs).toHaveLength(1);
+    expect(
+      (mediaWorkerServerConfigs[0] as { recordingContinuation?: unknown })
+        .recordingContinuation,
+    ).toBeUndefined();
+  });
+
+  it("still returns no RecordingContinuation when the recording journal is unavailable (no voiceApiClient), even with GCS storage and a PbxGateway both present", async () => {
+    pbxGatewayHolder.current = createFixturePbxGateway();
+    voiceApiClientHolder.current = undefined;
+
+    await runMainIsolated();
+
+    expect(mediaWorkerServerConfigs).toHaveLength(1);
+    expect(
+      (mediaWorkerServerConfigs[0] as { recordingContinuation?: unknown })
+        .recordingContinuation,
+    ).toBeUndefined();
   });
 });

@@ -8,6 +8,7 @@ import {
   composeNativeVoiceDuplexSessionFactory,
 } from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
+import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
 import type {
   RecordingContinuationSource,
   RecordingContinuationJournal,
@@ -161,16 +162,6 @@ async function main(
             ),
         }
       : undefined;
-  const recordingContinuation = createVoiceRecordingContinuation(
-    process.env,
-    options.recordingSource,
-    recordingJournal,
-  );
-  const sessionComposer = new VoiceSessionComposer(
-    composition.providerFactory,
-    turnCoordinator,
-    recordingContinuation,
-  );
 
   // UV-PBX-002: the real production `VoiceCallAuthorityVerifier` --
   // delegates to apps/api's `VoicePbxAdmissionService` over the network
@@ -197,6 +188,34 @@ async function main(
   pbxGateway?.on("ari_stream.error", (error: Error) => {
     console.warn(`[voice-media-worker] ARI event stream error: ${error.message}`);
   });
+
+  // UV-REC-002 review `1302-rec-002-normal-worker-entry-gap.json`: this
+  // call previously only ever received `options.recordingSource` (always
+  // `undefined` outside a test), so `createVoiceRecordingContinuation`
+  // returned `undefined` here in every real deployment regardless of the
+  // GCS/journal configuration above, leaving the booking
+  // `recordAdmission`/`readAttachedAdmission`/`finalize` evidence chain in
+  // `./server/media-worker-server.ts` permanently unreachable too, not
+  // just the live audio-fork path. `createPbxRecordingContinuationSource`
+  // (`./recording/pbx-recording-source.ts`) is a real, non-test-only
+  // `RecordingContinuationSource` backed by this same `pbxGateway` --
+  // still fail-closed for `ingress`/`closure` (no fabricated
+  // authorization or closure exists upstream yet, see that module's own
+  // doc), but no longer `undefined` purely for lack of any real
+  // implementation at all.
+  const recordingContinuation = createVoiceRecordingContinuation(
+    process.env,
+    options.recordingSource ??
+      (pbxGateway
+        ? createPbxRecordingContinuationSource(pbxGateway)
+        : undefined),
+    recordingJournal,
+  );
+  const sessionComposer = new VoiceSessionComposer(
+    composition.providerFactory,
+    turnCoordinator,
+    recordingContinuation,
+  );
 
   // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
   // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
