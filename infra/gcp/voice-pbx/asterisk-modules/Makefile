@@ -39,7 +39,7 @@ verify-pinned-source:
 sha256.o: sha256.c sha256.h | verify-pinned-source
 	$(CC) $(CPPFLAGS) $(asterisk_cppflags) $(CFLAGS) -c -o $@ sha256.c
 
-func_drts_paired_recording.so: func_drts_paired_recording.c sha256.o sha256.h | verify-pinned-source
+func_drts_paired_recording.so: func_drts_paired_recording.c paired-capture-timeline.h paired-recording-grant.h sha256.o sha256.h | verify-pinned-source
 	$(CC) $(CPPFLAGS) $(asterisk_cppflags) $(module_cppflags) $(CFLAGS) $(LDFLAGS) -shared -o $@ func_drts_paired_recording.c sha256.o $(LDLIBS)
 
 format_drts_paired.so: format_drts_paired.c | verify-pinned-source

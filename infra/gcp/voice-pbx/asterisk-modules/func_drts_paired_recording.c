@@ -1,543 +1,606 @@
 /*
- * DRTS_PAIRED_RECORDING() -- a custom Asterisk 22.6.0 dialplan function
- * that arms and reports a same-channel, dual-direction ("paired") audio
- * capture with a single shared sample cursor, for the DRTS voice pilot.
- *
- * UV-REC-002-PBX-PAIRED-SOURCE: the worker-side consumer
- * (apps/voice-media-worker/src/pbx/ari-http-client.ts's armPairedRecording/
- * readPairedRecording, on a sibling not-yet-merged branch) arms this
- * function via ARI `POST /channels/{id}/variable` with
- * `variable=DRTS_PAIRED_RECORDING()` and `value=<captureId>` (a UUID), and
- * reads it back via `GET /channels/{id}/variable?variable=DRTS_PAIRED_RECORDING()`.
- *
- * VERIFICATION BOUNDARY: this file has been syntax-checked (gcc -fsyntax-
- * only, zero errors/warnings from this module's own code) against the
- * actual pinned Asterisk 22.6.0 headers using this task's own offline
- * native-validation harness
- * (.local/supervisor-monitor-20261202/1821-asterisk-22.6.0-native-validation/
- * syntax-check-module), and the vendored sha256.{c,h} digest
- * implementation has been independently verified (17 one-shot vectors +
- * 848 incremental frame-prefix checks against Python hashlib, see
- * .local/supervisor-monitor-20261202/1819-rec-002-native-digest-fixture.json).
- * It is NOT linked into a shared object or loaded into a running Asterisk
- * process (this VM must not start Asterisk or a real call; see
- * AGENTS.md). The capture/cursor/digest gating semantics (consent,
- * truncation, the shared-timebase stereo commit, the DRTS_MAX_SAMPLES cap,
- * the sidecar final-readback design) are a direct, function-by-function
- * port of the already offline-tested TypeScript reference model at
- * ../lib/paired-recording-producer.ts / ../lib/paired-recording-contract.ts
- * (tests/unit/voice-native-sip-gcp/uv-rec-002-pbx-paired-source.test.ts) --
- * that TS model remains this task's verified source of truth. Two of the
- * TS model's rejection paths do not have a real analogue at this exact
- * layer and are intentionally NOT ported here (see the comments at
- * drts_capture_thread() and drts_paired_recording_write() below for why):
- * "wrong leg" (an ast_audiohook is attached to one specific channel for
- * its whole life -- there is no way for it to ever observe a frame
- * "belonging" to a different channel) and byte-exact retransmit comparison
- * (an audiohook's slinfactory already delivers each direction strictly in
- * order; a retransmitted/duplicate frame is a worker-HTTP-transport
- * concern, not something this audiohook ever sees).
- *
- * Design:
- *  - write(chan, "", captureId): checks a pre-existing post-consent
- *    channel variable (DRTS_RECORDING_CONSENT=="granted") on this exact
- *    channel; refuses to arm at all without it (stricter than, but
- *    consistent with, the TS model's "freeze on first frame" -- there is
- *    no reason to attach an audiohook and spawn a thread for a capture
- *    that can never commit anything).
- *  - Attaches an AST_AUDIOHOOK_TYPE_SPY (direction BOTH, TRIGGER_SYNC)
- *    audiohook, then -- following the exact pull model
- *    apps/app_mixmonitor.c's own recording thread uses, including its
- *    MUXFLAG_INTERLEAVED ('D' option) stereo-interleave layout
- *    (read_buf/write_buf -> stereo_buf[i*2]/stereo_buf[i*2+1]), the
- *    closest real precedent in the pinned Asterisk source for this
- *    module's own inbound/outbound interleaving -- spawns a dedicated
- *    thread that calls ast_audiohook_read_frame_all() in a loop. A window
- *    with EITHER direction missing (a genuine RTP/jitter-buffer gap below
- *    this hook, not just late scheduling) freezes the capture at the last
- *    committed boundary, exactly like the TS model's gap handling: nothing
- *    already committed is ever discarded.
- *  - The capture adapter must establish sampleZeroUtc on the same verified
- *    PBX media timeline as both frame inputs. The current FIFO-based
- *    capture path still needs that shared-timeline verification.
- *  - read(chan, "", buf): serializes the current drts_paired_capture's
- *    cursor as the same JSON shape PairedRecordingCursorWire produces.
- *  - Both directions are interleaved in <captureId>.raw on the private
- *    recording spool. After the writer flushes and closes PCM, publish
- *    <captureId>-final.raw with terminal:true. The authenticated stored
- *    recording endpoint can serve both files after the carrier is gone.
+ * DRTS paired carrier recording for the pinned Asterisk pilot.
+ * Copyright (C) 2026 DRTS
+ * Distributed under the GNU General Public License, Version 2.
  */
 
 #include "asterisk.h"
 
-#include "asterisk/module.h"
-#include "asterisk/pbx.h"
-#include "asterisk/channel.h"
-#include "asterisk/audiohook.h"
 #include "asterisk/astobj2.h"
-#include "asterisk/lock.h"
-#include "asterisk/app.h"
-#include "asterisk/config.h"
+#include "asterisk/bridge.h"
+#include "asterisk/bridge_channel.h"
+#include "asterisk/bridge_technology.h"
+#include "asterisk/module.h"
 #include "asterisk/paths.h"
-#include "asterisk/format_cache.h"
-#include "asterisk/frame.h"
+#include "asterisk/pbx.h"
+#include "asterisk/utils.h"
+#define AST_API_MODULE
+#include "asterisk/drts_paired_recording.h"
 
+#include "paired-capture-timeline.h"
+#include "paired-recording-grant.h"
 #include "sha256.h"
 
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
-#define DRTS_FRAME_SAMPLES 160			/* 20ms @ 8kHz, matches PAIRED_RECORDING_FRAME_SAMPLES */
-#define DRTS_SAMPLE_RATE_HZ 8000		/* matches PAIRED_RECORDING_SAMPLE_RATE_HZ / ASTERISK_WAV_SAMPLE_RATE */
-#define DRTS_MAX_SAMPLES (DRTS_SAMPLE_RATE_HZ * 15 * 60)	/* matches PAIRED_RECORDING_MAX_SAMPLES */
-#define DRTS_CAPTURE_ID_LEN 36			/* 8-4-4-4-12 hex UUID, no braces */
-#define DRTS_CONSENT_VAR "DRTS_RECORDING_CONSENT"
-#define DRTS_CONSENT_GRANTED_VALUE "granted"
-#define DRTS_ARMED_ID_VAR "DRTS_PAIRED_RECORDING_ID"
+#define CAPTURE_UUID_LEN 36
+#define SLOT_QUEUE_LEN 32
+#define CAPTURE_TIMEOUT_SECONDS (16 * 60)
 
-struct drts_paired_capture {
-	char capture_id[DRTS_CAPTURE_ID_LEN + 1];
-	char carrier_channel_id[AST_MAX_UNIQUEID];
-	int frozen;
-	int io_failed;
-	int hook_initialized;
-	int sample_zero_set;
-	char sample_zero_utc[25];		/* "YYYY-MM-DDTHH:MM:SS.mmmZ" + NUL */
-
-	long committed_samples;		/* always a multiple of DRTS_FRAME_SAMPLES */
-	struct drts_sha256_ctx digest;		/* running digest over the committed prefix */
-
-	FILE *pcm_file;
-	struct ast_audiohook audiohook;
-	ast_mutex_t lock;
+struct drts_scope {
+	char bridge[AST_MAX_UNIQUEID];
+	char carrier[AST_MAX_UNIQUEID];
+	char peer[AST_MAX_UNIQUEID];
 };
 
-/* Keyed by capture_id; outlives ast_audiohook_detach()/channel teardown on
- * purpose (see this file's header comment on the final-readback design). */
-static struct ao2_container *drts_paired_captures;
+struct drts_pcm_slot {
+	int16_t inbound[DRTS_PAIRED_WINDOW_SAMPLES];
+	int16_t outbound[DRTS_PAIRED_WINDOW_SAMPLES];
+};
 
-static int drts_capture_hash(const void *obj, const int flags)
+struct drts_capture {
+	struct drts_scope scope;
+	char capture_id[CAPTURE_UUID_LEN + 1];
+	char pcm_path[PATH_MAX];
+	ast_mutex_t slot_lock;
+	ast_cond_t ready;
+	struct drts_capture_timeline timeline;
+	struct timeval stasis_end;
+	struct drts_pcm_slot slots[SLOT_QUEUE_LEN];
+	unsigned int first_pending;
+	unsigned int pending;
+	atomic_bool failed;
+	atomic_bool departed;
+	bool ending;
+	ast_mutex_t spool_lock;
+	FILE *pcm;
+	uint64_t committed;
+	struct drts_sha256_ctx digest;
+	char sample_zero[25];
+	bool published;
+};
+
+AST_RWLOCK_DEFINE_STATIC(registry_lock);
+static struct ao2_container *captures;
+
+static struct ao2_container *registry_ref(void)
 {
-	const struct drts_paired_capture *capture = obj;
-	const char *key = (flags & OBJ_KEY) ? obj : capture->capture_id;
-	return ast_str_hash(key);
+	struct ao2_container *value;
+	ast_rwlock_rdlock(&registry_lock);
+	value = ao2_bump(captures);
+	ast_rwlock_unlock(&registry_lock);
+	return value;
 }
 
-static int drts_capture_cmp(void *obj, void *arg, int flags)
+static int capture_hash(const void *obj, int flags)
 {
-	struct drts_paired_capture *capture = obj;
-	const char *key = (flags & OBJ_KEY) ? arg : ((struct drts_paired_capture *) arg)->capture_id;
-	return !strcmp(capture->capture_id, key) ? (CMP_MATCH | CMP_STOP) : 0;
+	const struct drts_capture *capture = obj;
+	return ast_str_hash((flags & OBJ_SEARCH_KEY) ? obj : capture->scope.bridge);
 }
 
-static void drts_capture_destructor(void *obj)
+static int capture_bridge_cmp(void *obj, void *arg, int flags)
 {
-	struct drts_paired_capture *capture = obj;
+	const struct drts_capture *capture = obj;
+	const struct drts_capture *other = arg;
+	const char *key = (flags & OBJ_SEARCH_KEY) ? arg : other->scope.bridge;
+	return strcmp(capture->scope.bridge, key) ? 0 : CMP_MATCH | CMP_STOP;
+}
 
-	if (capture->pcm_file) {
-		fclose(capture->pcm_file);
+static int capture_carrier_cmp(void *obj, void *arg, int flags)
+{
+	const struct drts_capture *capture = obj;
+	(void) flags;
+	return strcmp(capture->scope.carrier, arg) ? 0 : CMP_MATCH | CMP_STOP;
+}
+
+static struct drts_capture *find_bridge_capture(const char *bridge_id)
+{
+	RAII_VAR(struct ao2_container *, registry, registry_ref(), ao2_cleanup);
+	return registry ? ao2_find(registry, bridge_id, OBJ_SEARCH_KEY) : NULL;
+}
+
+static struct drts_capture *find_carrier_capture(const char *carrier_id)
+{
+	RAII_VAR(struct ao2_container *, registry, registry_ref(), ao2_cleanup);
+	return registry ? ao2_callback(registry, 0, capture_carrier_cmp, (void *) carrier_id) : NULL;
+}
+
+static int exact_slot_scope(const struct drts_capture *capture, const char *carrier_id, const char *peer_id)
+{
+	return carrier_id && peer_id &&
+		!strcmp(capture->scope.carrier, carrier_id) &&
+		!strcmp(capture->scope.peer, peer_id);
+}
+
+static void fail_capture(struct drts_capture *capture)
+{
+	atomic_store(&capture->failed, true);
+	ast_cond_signal(&capture->ready);
+}
+
+int AST_OPTIONAL_API_NAME(ast_drts_paired_recording_is_armed)(
+	const char *bridge_id, const char *carrier_id, const char *peer_id)
+{
+	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
+	return capture && exact_slot_scope(capture, carrier_id, peer_id) &&
+		!atomic_load(&capture->failed) && !atomic_load(&capture->departed);
+}
+
+void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_written_slot)(
+	const char *bridge_id, const char *carrier_id, const char *peer_id,
+	const struct drts_paired_clock_window *window, const int16_t *inbound,
+	const int16_t *outbound, uint16_t sequence, uint32_t timestamp)
+{
+	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
+	struct drts_pcm_slot *slot;
+
+	if (!capture || atomic_load(&capture->failed) || atomic_load(&capture->departed) ||
+		(carrier_id && !exact_slot_scope(capture, carrier_id, peer_id))) {
+		return;
 	}
-	if (capture->hook_initialized) {
-		ast_audiohook_destroy(&capture->audiohook);
+	if (ast_mutex_trylock(&capture->slot_lock)) {
+		fail_capture(capture);
+		return;
 	}
-	ast_mutex_destroy(&capture->lock);
-}
-
-static void drts_format_utc_ms(const struct timeval *tv, char out[25])
-{
-	struct tm tm_utc;
-	time_t seconds = tv->tv_sec;
-	int ms = (int) (tv->tv_usec / 1000);
-
-	gmtime_r(&seconds, &tm_utc);
-	/* Matches new Date(ms).toISOString() exactly: millisecond precision,
-	 * trailing "Z", zero-padded -- the same round-trip shape
-	 * parsePairedRecordingCursorWire()/parsePbxPairedCaptureCursor()
-	 * requires (24 characters, Date.parse(x) === x after reformat). */
-	snprintf(out, 25, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-		tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-		tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, ms);
-}
-
-static void drts_digest_hex_locked(struct drts_paired_capture *capture, char hex[65])
-{
-	/* Finalize a *copy* of the running digest (never the live context) so
-	 * further committed frames can keep extending it afterward. */
-	unsigned char raw[32];
-	struct drts_sha256_ctx copy = capture->digest;
-	static const char hextab[] = "0123456789abcdef";
-	int i;
-
-	drts_sha256_final(&copy, raw);
-	for (i = 0; i < 32; i++) {
-		hex[i * 2] = hextab[raw[i] >> 4];
-		hex[i * 2 + 1] = hextab[raw[i] & 0x0f];
+	if (!capture->timeline.carrier_departed && !capture->ending) {
+		if (!inbound || !outbound || !carrier_id) {
+			drts_capture_note_gap(&capture->timeline, window);
+		} else if (capture->pending == SLOT_QUEUE_LEN) {
+			capture->timeline.invalid = true;
+		} else if (drts_capture_accept_window(&capture->timeline, window, sequence, timestamp)) {
+			slot = &capture->slots[(capture->first_pending + capture->pending) % SLOT_QUEUE_LEN];
+			memcpy(slot->inbound, inbound, sizeof(slot->inbound));
+			memcpy(slot->outbound, outbound, sizeof(slot->outbound));
+			++capture->pending;
+		}
+		if (capture->timeline.invalid) {
+			fail_capture(capture);
+		}
 	}
-	hex[64] = '\0';
+	ast_cond_signal(&capture->ready);
+	ast_mutex_unlock(&capture->slot_lock);
 }
 
-static int drts_format_cursor_json_locked(struct drts_paired_capture *capture, char *buf, size_t len, int terminal)
+void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_leg_departed)(
+	const char *bridge_id, const char *channel_id)
 {
-	char hex[65];
+	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
+	bool carrier;
+
+	if (!capture) {
+		return;
+	}
+	carrier = !strcmp(channel_id, capture->scope.carrier);
+	if (!carrier && strcmp(channel_id, capture->scope.peer)) {
+		return;
+	}
+	ast_mutex_lock(&capture->slot_lock);
+	drts_capture_note_departure(&capture->timeline, carrier);
+	if (carrier) {
+		atomic_store(&capture->departed, true);
+	}
+	if (capture->timeline.invalid) {
+		fail_capture(capture);
+	}
+	ast_mutex_unlock(&capture->slot_lock);
+}
+
+void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_stasis_end)(
+	struct ast_channel *channel, const struct timeval *timestamp)
+{
+	RAII_VAR(struct drts_capture *, capture,
+		find_carrier_capture(ast_channel_uniqueid(channel)), ao2_cleanup);
+
+	if (!capture) {
+		return;
+	}
+	ast_mutex_lock(&capture->slot_lock);
+	if (!capture->ending) {
+		capture->stasis_end = *timestamp;
+		capture->ending = true;
+		if (!capture->timeline.carrier_departed) {
+			fail_capture(capture);
+		}
+		ast_cond_signal(&capture->ready);
+	}
+	ast_mutex_unlock(&capture->slot_lock);
+}
+
+static int format_utc_ms(struct timeval value, char out[25])
+{
+	struct tm utc;
+	size_t written;
+	unsigned int fraction;
+	if (value.tv_usec < 0 || value.tv_usec >= 1000000 ||
+		!gmtime_r(&value.tv_sec, &utc)) {
+		return -1;
+	}
+	written = strftime(out, 20, "%Y-%m-%dT%H:%M:%S", &utc);
+	if (written != 19) {
+		return -1;
+	}
+	fraction = (unsigned int) value.tv_usec / 1000;
+	return snprintf(out + written, 6, ".%03uZ", fraction) == 5 ? 0 : -1;
+}
+
+static int format_cursor(struct drts_capture *capture, char *out, size_t size,
+	uint64_t terminal_cutoff, const char *stasis_end)
+{
+	static const char hex[] = "0123456789abcdef";
+	struct drts_sha256_ctx sha = capture->digest;
+	unsigned char digest[32];
+	char text[65], suffix[160] = "";
+	unsigned int i;
 	int written;
 
-	drts_digest_hex_locked(capture, hex);
-	written = snprintf(buf, len,
+	if (terminal_cutoff) {
+		written = snprintf(suffix, sizeof(suffix),
+			",\"terminal\":true,\"terminalCutoff\":{\"carrierEndSample\":%" PRIu64 ",\"stasisEndAt\":\"%s\"}",
+			terminal_cutoff, stasis_end);
+		if (written < 0 || (size_t) written >= sizeof(suffix)) {
+			return -1;
+		}
+	}
+	drts_sha256_final(&sha, digest);
+	for (i = 0; i < sizeof(digest); ++i) {
+		text[i * 2] = hex[digest[i] >> 4];
+		text[i * 2 + 1] = hex[digest[i] & 15];
+	}
+	text[64] = '\0';
+	written = snprintf(out, size,
 		"{\"captureId\":\"%s\",\"carrierChannelId\":\"%s\",\"rateHz\":%d,"
-		"\"sampleZeroUtc\":\"%s\",\"committedSamples\":%ld,\"prefixSha256\":\"%s\",\"gapFree\":true%s}",
-		capture->capture_id, capture->carrier_channel_id, DRTS_SAMPLE_RATE_HZ,
-		capture->sample_zero_utc, capture->committed_samples, hex,
-		terminal ? ",\"terminal\":true" : "");
-	return written < 0 || (size_t) written >= len ? -1 : 0;
+		"\"sampleZeroUtc\":\"%s\",\"committedSamples\":%" PRIu64 ",\"prefixSha256\":\"%s\",\"gapFree\":true%s}",
+		capture->capture_id, capture->scope.carrier, DRTS_PAIRED_RATE_HZ,
+		capture->sample_zero, capture->committed, text, suffix);
+	return written < 0 || (size_t) written >= size ? -1 : 0;
 }
 
-/* Close and verify the PCM before making its immutable final cursor visible.
- * format_sln registers .raw with Asterisk's authenticated stored-file route. */
-static void drts_finish_capture_locked(struct drts_paired_capture *capture)
+static int append_slot(struct drts_capture *capture, const struct drts_pcm_slot *slot)
 {
-	char json[1024];
-	char tmp_path[PATH_MAX];
-	char final_path[PATH_MAX];
-	FILE *pcm = capture->pcm_file;
-	FILE *sidecar;
-	int failed;
-	int final_length;
-	int tmp_length;
-	int fd;
+	uint8_t pcm[DRTS_PAIRED_WINDOW_SAMPLES * 4];
+	unsigned int i;
 
-	if (!pcm) {
-		return;
+	for (i = 0; i < DRTS_PAIRED_WINDOW_SAMPLES; ++i) {
+		uint16_t in = (uint16_t) slot->inbound[i], out = (uint16_t) slot->outbound[i];
+		pcm[i * 4] = in & 255;
+		pcm[i * 4 + 1] = in >> 8;
+		pcm[i * 4 + 2] = out & 255;
+		pcm[i * 4 + 3] = out >> 8;
 	}
-	capture->pcm_file = NULL;
-	failed = capture->io_failed || fflush(pcm) || fsync(fileno(pcm));
-	if (fclose(pcm) || failed) {
-		capture->io_failed = 1;
-		return;
-	}
-	if (capture->committed_samples < DRTS_FRAME_SAMPLES || !capture->sample_zero_set ||
-		drts_format_cursor_json_locked(capture, json, sizeof(json), 1)) {
-		return;
-	}
-	tmp_length = snprintf(tmp_path, sizeof(tmp_path), "%s/%s-final.tmp.XXXXXX",
-		ast_config_AST_RECORDING_DIR, capture->capture_id);
-	final_length = snprintf(final_path, sizeof(final_path), "%s/%s-final.raw",
-		ast_config_AST_RECORDING_DIR, capture->capture_id);
-	if (tmp_length < 0 || (size_t) tmp_length >= sizeof(tmp_path) ||
-		final_length < 0 || (size_t) final_length >= sizeof(final_path)) {
-		return;
-	}
-	fd = mkstemp(tmp_path);
-	if (fd < 0) {
-		return;
-	}
-	sidecar = fdopen(fd, "w");
-	if (!sidecar) {
-		close(fd);
-		unlink(tmp_path);
-		return;
-	}
-	failed = fputs(json, sidecar) == EOF || fflush(sidecar) || fsync(fd);
-	if (!fclose(sidecar) && !failed) {
-		/* link publishes atomically and cannot overwrite a final cursor. */
-		if (link(tmp_path, final_path)) capture->io_failed = 1;
-	}
-	unlink(tmp_path);
-}
-
-/* Commits one fully-paired 160-sample stereo window (640 bytes, inbound/
- * outbound interleaved per sample, matching app_mixmonitor.c's own
- * MUXFLAG_INTERLEAVED stereo_buf[i*2]/[i*2+1] layout) to both the running
- * digest and the on-disk raw spool file, and advances committed_samples
- * -- mirrors PairedRecordingCapture.commitFrame() in the TS reference
- * model, including the DRTS_MAX_SAMPLES cap (freeze instead of exceeding
- * the consumer's own MAX_PAIRED_CAPTURE_SAMPLES bound). Caller already
- * holds capture->lock. */
-static void drts_commit_window_locked(struct drts_paired_capture *capture,
-	const int16_t inbound[DRTS_FRAME_SAMPLES], const int16_t outbound[DRTS_FRAME_SAMPLES],
-	const struct timeval *read_at)
-{
-	unsigned char interleaved[DRTS_FRAME_SAMPLES * 4];
-	int i;
-
-	if (capture->committed_samples + DRTS_FRAME_SAMPLES > DRTS_MAX_SAMPLES) {
-		capture->frozen = 1;
-		return;
-	}
-
-	for (i = 0; i < DRTS_FRAME_SAMPLES; i++) {
-		interleaved[i * 4] = (unsigned char) (inbound[i] & 0xff);
-		interleaved[i * 4 + 1] = (unsigned char) ((inbound[i] >> 8) & 0xff);
-		interleaved[i * 4 + 2] = (unsigned char) (outbound[i] & 0xff);
-		interleaved[i * 4 + 3] = (unsigned char) ((outbound[i] >> 8) & 0xff);
-	}
-
-	if (!capture->pcm_file || fwrite(interleaved, 1, sizeof(interleaved), capture->pcm_file) != sizeof(interleaved) ||
-		fflush(capture->pcm_file)) {
-		capture->io_failed = 1;
-		capture->frozen = 1;
-		return;
-	}
-	drts_sha256_update(&capture->digest, interleaved, sizeof(interleaved));
-	capture->committed_samples += DRTS_FRAME_SAMPLES;
-
-	if (!capture->sample_zero_set) {
-		drts_format_utc_ms(read_at, capture->sample_zero_utc);
-		capture->sample_zero_set = 1;
-	}
-}
-
-/*
- * Dedicated capture thread, one per armed capture -- the same pull model
- * apps/app_mixmonitor.c's own mixmonitor_thread() uses for a SPY-type
- * audiohook (a manipulate_callback, by contrast, is only ever invoked for
- * AST_AUDIOHOOK_TYPE_MANIPULATE hooks; main/audiohook.c's
- * audiohook_list_internal() never calls it for a SPY hook's spy_list).
- *
- * "Wrong leg" has no analogue here: this audiohook is attached to exactly
- * one channel (the one passed to write()) for its entire life, so every
- * window this loop ever reads genuinely came from that same carrier
- * channel. ast_audiohook_read_frame_all() already returns the two
- * directions read from the SAME synchronized window (TRIGGER_SYNC keeps
- * the read/write slinfactories from drifting apart); a window where only
- * one side actually produced samples is a real gap below this hook, not a
- * pairing mistake this code could make -- freezing on it is the "gap"
- * fixture's real-system analogue.
- */
-static void *drts_capture_thread(void *obj)
-{
-	struct drts_paired_capture *capture = obj;
-	struct ast_format *format_slin = ast_format_cache_get_slin_by_rate(DRTS_SAMPLE_RATE_HZ);
-
-	ast_audiohook_lock(&capture->audiohook);
-	while (capture->audiohook.status == AST_AUDIOHOOK_STATUS_RUNNING) {
-		struct ast_frame *fr_read = NULL;
-		struct ast_frame *fr_write = NULL;
-		struct ast_frame *fr = ast_audiohook_read_frame_all(&capture->audiohook, DRTS_FRAME_SAMPLES,
-			format_slin, &fr_read, &fr_write);
-
-		if (!fr) {
-			ast_audiohook_trigger_wait(&capture->audiohook);
-			if (capture->audiohook.status != AST_AUDIOHOOK_STATUS_RUNNING) {
-				break;
-			}
-			continue;
-		}
-
-		ast_audiohook_unlock(&capture->audiohook);
-
-		ast_mutex_lock(&capture->lock);
-		if (!capture->frozen) {
-			if (!fr_read || !fr_write
-				|| fr_read->samples != DRTS_FRAME_SAMPLES || fr_write->samples != DRTS_FRAME_SAMPLES) {
-				/* One side produced nothing for this window: a genuine
-				 * gap below this hook. Freeze at the last committed
-				 * boundary; everything committed so far stays valid. */
-				capture->frozen = 1;
-			} else {
-				struct timeval read_at = ast_tvnow();
-				drts_commit_window_locked(capture, fr_read->data.ptr, fr_write->data.ptr, &read_at);
-			}
-		}
-		ast_mutex_unlock(&capture->lock);
-
-		ast_frame_free(fr, 0);
-		if (fr_read) {
-			ast_frame_free(fr_read, 0);
-		}
-		if (fr_write) {
-			ast_frame_free(fr_write, 0);
-		}
-
-		ast_audiohook_lock(&capture->audiohook);
-	}
-	ast_audiohook_unlock(&capture->audiohook);
-
-	ast_mutex_lock(&capture->lock);
-	drts_finish_capture_locked(capture);
-	ast_mutex_unlock(&capture->lock);
-	ao2_ref(capture, -1);
-	return NULL;
-}
-
-static struct drts_paired_capture *drts_capture_alloc(const char *capture_id, const char *channel_id)
-{
-	struct drts_paired_capture *capture = ao2_alloc(sizeof(*capture), drts_capture_destructor);
-	char pcm_path[PATH_MAX];
-	int fd;
-	int path_length;
-
-	if (!capture) {
-		return NULL;
-	}
-	ast_copy_string(capture->capture_id, capture_id, sizeof(capture->capture_id));
-	ast_copy_string(capture->carrier_channel_id, channel_id, sizeof(capture->carrier_channel_id));
-	ast_mutex_init(&capture->lock);
-	drts_sha256_init(&capture->digest);
-
-	path_length = snprintf(pcm_path, sizeof(pcm_path), "%s/%s.raw", ast_config_AST_RECORDING_DIR, capture_id);
-	if (path_length < 0 || (size_t) path_length >= sizeof(pcm_path) ||
-		(fd = open(pcm_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0) {
-		ao2_ref(capture, -1);
-		return NULL;
-	}
-	capture->pcm_file = fdopen(fd, "wb");
-	if (!capture->pcm_file) {
-		close(fd);
-		unlink(pcm_path);
-		ao2_ref(capture, -1);
-		return NULL;
-	}
-
-	return capture;
-}
-
-static int drts_valid_capture_id(const char *value)
-{
-	size_t i;
-	if (!value || strlen(value) != DRTS_CAPTURE_ID_LEN) {
-		return 0;
-	}
-	for (i = 0; i < DRTS_CAPTURE_ID_LEN; ++i) {
-		char c = value[i];
-		if (i == 8 || i == 13 || i == 18 || i == 23) {
-			if (c != '-') return 0;
-		} else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-			return 0;
-		}
-	}
-	return 1;
-}
-
-static int drts_paired_recording_write(struct ast_channel *chan, const char *cmd, char *data, const char *value)
-{
-	const char *consent;
-	const char *channel_id;
-	struct drts_paired_capture *capture;
-	pthread_t thread;
-
-	(void) cmd;
-	(void) data;
-
-	if (!chan || !drts_valid_capture_id(value)) {
+	if (fwrite(pcm, 1, sizeof(pcm), capture->pcm) != sizeof(pcm) || fflush(capture->pcm)) {
 		return -1;
 	}
-	channel_id = ast_channel_uniqueid(chan);
-	/* Inbound carrier IDs are Asterisk-generated. Restrict this identifier to
-	 * its safe JSON alphabet rather than copying arbitrary Stasis args. */
-	if (ast_strlen_zero(channel_id) || strlen(channel_id) >= AST_MAX_UNIQUEID ||
-		channel_id[strspn(channel_id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")]) {
-		return -1;
-	}
-
-	/* Consent is checked once, here, before anything is armed -- there is
-	 * no point attaching an audiohook and spawning a capture thread for a
-	 * capture that is never allowed to commit a single sample. This is
-	 * stricter than, but consistent with, the TS reference model's
-	 * "accept the arm request but freeze on the very first frame"
-	 * behaviour: both ways, zero audio is ever committed without consent. */
-	consent = pbx_builtin_getvar_helper(chan, DRTS_CONSENT_VAR);
-	if (!consent || strcmp(consent, DRTS_CONSENT_GRANTED_VALUE)) {
-		return -1;
-	}
-
-	capture = drts_capture_alloc(value, channel_id);
-	if (!capture) {
-		return -1;
-	}
-
-	if (ast_audiohook_init(&capture->audiohook, AST_AUDIOHOOK_TYPE_SPY, "DRTS_PAIRED_RECORDING", 0)) {
-		ao2_ref(capture, -1);
-		return -1;
-	}
-	capture->hook_initialized = 1;
-	ast_set_flag(&capture->audiohook, AST_AUDIOHOOK_TRIGGER_SYNC);
-	if (ast_audiohook_attach(chan, &capture->audiohook)) {
-		ao2_ref(capture, -1);
-		return -1;
-	}
-
-	/* One extra reference for the capture thread; it drops it on exit
-	 * (drts_capture_thread's own ao2_ref(capture, -1)). */
-	ao2_ref(capture, +1);
-	if (ast_pthread_create_detached_background(&thread, NULL, drts_capture_thread, capture)) {
-		ao2_ref(capture, -1);
-		ast_audiohook_lock(&capture->audiohook);
-		ast_audiohook_detach(&capture->audiohook);
-		ast_audiohook_unlock(&capture->audiohook);
-		ao2_ref(capture, -1);
-		return -1;
-	}
-
-	/* read() is only ever invoked with a chan and no argument (matching
-	 * ARI's GET /channels/{id}/variable?variable=DRTS_PAIRED_RECORDING()
-	 * call shape); this is how it learns which ao2-keyed capture object
-	 * belongs to this channel. */
-	pbx_builtin_setvar_helper(chan, DRTS_ARMED_ID_VAR, value);
-
-	ao2_link(drts_paired_captures, capture);
-	ao2_ref(capture, -1);
+	drts_sha256_update(&capture->digest, pcm, sizeof(pcm));
+	capture->committed += DRTS_PAIRED_WINDOW_SAMPLES;
 	return 0;
 }
 
-static int drts_paired_recording_read(struct ast_channel *chan, const char *cmd, char *data, char *buf, size_t len)
+static int publish_cursor(struct drts_capture *capture, uint64_t cutoff, const char *stasis_end)
 {
-	struct drts_paired_capture *capture;
-	const char *armed_capture_id;
-	int result;
+	char json[1024], temp[PATH_MAX], final[PATH_MAX];
+	int fd, result, length;
+	FILE *file;
 
+	if (format_cursor(capture, json, sizeof(json), cutoff, stasis_end)) {
+		return -1;
+	}
+	length = snprintf(final, sizeof(final), "%s/%s-final.raw", ast_config_AST_RECORDING_DIR, capture->capture_id);
+	if (length < 0 || (size_t) length >= sizeof(final)) {
+		return -1;
+	}
+	length = snprintf(temp, sizeof(temp), "%s/%s-final.tmp.XXXXXX", ast_config_AST_RECORDING_DIR, capture->capture_id);
+	if (length < 0 || (size_t) length >= sizeof(temp) || (fd = mkstemp(temp)) < 0) {
+		return -1;
+	}
+	file = fdopen(fd, "w");
+	if (!file) {
+		close(fd);
+		unlink(temp);
+		return -1;
+	}
+	result = fputs(json, file) == EOF || fflush(file) || fsync(fd);
+	if (fclose(file) || result || link(temp, final)) {
+		unlink(temp);
+		return -1;
+	}
+	unlink(temp);
+	return 0;
+}
+
+static void finish_spool(struct drts_capture *capture,
+	const struct drts_capture_timeline *timeline, const struct timeval *observed_end)
+{
+	uint64_t cutoff;
+	char stasis_end[25];
+	int failed;
+
+	failed = atomic_load(&capture->failed) ||
+		!drts_capture_terminal_cutoff(timeline, capture->committed, observed_end, &cutoff) ||
+		format_utc_ms(*observed_end, stasis_end) ||
+		fflush(capture->pcm) || fsync(fileno(capture->pcm));
+	if (fclose(capture->pcm) || failed || publish_cursor(capture, cutoff, stasis_end)) {
+		atomic_store(&capture->failed, true);
+	} else {
+		capture->published = true;
+	}
+	capture->pcm = NULL;
+}
+
+static void *capture_writer(void *arg)
+{
+	struct drts_capture *capture = arg;
+	const time_t deadline = time(NULL) + CAPTURE_TIMEOUT_SECONDS;
+	struct ao2_container *registry;
+	struct drts_capture_timeline sealed_timeline;
+	struct timeval sealed_stasis_end;
+
+	for (;;) {
+		struct drts_pcm_slot slot;
+		struct timeval first_utc;
+
+		ast_mutex_lock(&capture->slot_lock);
+		while (!capture->pending && !capture->ending && !atomic_load(&capture->failed)) {
+			struct timespec check = { .tv_sec = time(NULL) + 1 };
+			if (check.tv_sec > deadline) {
+				fail_capture(capture);
+				break;
+			}
+			ast_cond_timedwait(&capture->ready, &capture->slot_lock, &check);
+		}
+		if (atomic_load(&capture->failed) || (!capture->pending && capture->ending)) {
+			capture->ending = true;
+			sealed_timeline = capture->timeline;
+			sealed_stasis_end = capture->stasis_end;
+			ast_mutex_unlock(&capture->slot_lock);
+			break;
+		}
+		slot = capture->slots[capture->first_pending];
+		first_utc = capture->timeline.first_utc;
+		capture->first_pending = (capture->first_pending + 1) % SLOT_QUEUE_LEN;
+		--capture->pending;
+		ast_mutex_unlock(&capture->slot_lock);
+
+		ast_mutex_lock(&capture->spool_lock);
+		if ((!capture->committed && format_utc_ms(first_utc, capture->sample_zero)) ||
+			append_slot(capture, &slot)) {
+			fail_capture(capture);
+		}
+		ast_mutex_unlock(&capture->spool_lock);
+	}
+
+	ast_mutex_lock(&capture->spool_lock);
+	finish_spool(capture, &sealed_timeline, &sealed_stasis_end);
+	ast_mutex_unlock(&capture->spool_lock);
+	registry = registry_ref();
+	if (registry) {
+		ao2_unlink(registry, capture);
+		ao2_ref(registry, -1);
+	}
+	ao2_ref(capture, -1);
+	ast_module_unref(AST_MODULE_SELF);
+	return NULL;
+}
+
+static bool safe_channel_id(const char *id)
+{
+	return id && *id && strlen(id) < AST_MAX_UNIQUEID &&
+		!id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")];
+}
+
+static bool valid_capture_id(const char *value)
+{
+	unsigned int i;
+	if (!value || strlen(value) != CAPTURE_UUID_LEN) {
+		return false;
+	}
+	for (i = 0; i < CAPTURE_UUID_LEN; ++i) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (value[i] != '-') {
+				return false;
+			}
+		} else if (!strchr("0123456789abcdef", value[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* The caller holds the bridge lock. Confirm the actual carrier and the
+ * exact ExternalMedia channel are both participating. */
+static int read_bridge_scope(struct ast_bridge *bridge, struct ast_channel *channel, struct drts_scope *out)
+{
+	struct ast_bridge_channel *leg;
+	const char *carrier = NULL, *peer = NULL;
+
+	if (!ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED) ||
+		bridge->num_channels != 2 || strcmp(bridge->technology->name, "softmix") ||
+		!safe_channel_id(bridge->uniqueid)) {
+		return -1;
+	}
+	AST_LIST_TRAVERSE(&bridge->channels, leg, entry) {
+		const struct ast_channel_tech *tech = ast_channel_tech(leg->chan);
+
+		if (!safe_channel_id(ast_channel_uniqueid(leg->chan)) || !tech || leg->suspended) {
+			return -1;
+		}
+		if (leg->chan == channel && !strcmp(tech->type, "PJSIP")) {
+			carrier = ast_channel_uniqueid(leg->chan);
+		} else if (leg->chan != channel && !strcasecmp(tech->type, "WebSocket")) {
+			peer = ast_channel_uniqueid(leg->chan);
+		}
+	}
+	if (!carrier || !peer || !strcmp(carrier, peer)) {
+		return -1;
+	}
+	ast_copy_string(out->bridge, bridge->uniqueid, sizeof(out->bridge));
+	ast_copy_string(out->carrier, carrier, sizeof(out->carrier));
+	ast_copy_string(out->peer, peer, sizeof(out->peer));
+	return 0;
+}
+
+static void capture_destroy(void *data)
+{
+	struct drts_capture *capture = data;
+
+	if (capture->pcm) {
+		fclose(capture->pcm);
+	}
+	if (!capture->published && capture->pcm_path[0]) {
+		unlink(capture->pcm_path);
+	}
+	ast_mutex_destroy(&capture->spool_lock);
+	ast_cond_destroy(&capture->ready);
+	ast_mutex_destroy(&capture->slot_lock);
+}
+
+static struct drts_capture *capture_alloc(const struct drts_scope *scope, const char *id)
+{
+	struct drts_capture *capture = ao2_alloc(sizeof(*capture), capture_destroy);
+	int fd, length;
+	if (!capture) {
+		return NULL;
+	}
+	ast_mutex_init(&capture->slot_lock);
+	ast_cond_init(&capture->ready, NULL);
+	ast_mutex_init(&capture->spool_lock);
+	atomic_init(&capture->failed, false);
+	atomic_init(&capture->departed, false);
+	capture->scope = *scope;
+	ast_copy_string(capture->capture_id, id, sizeof(capture->capture_id));
+	drts_sha256_init(&capture->digest);
+	length = snprintf(capture->pcm_path, sizeof(capture->pcm_path), "%s/%s.raw", ast_config_AST_RECORDING_DIR, id);
+	if (length < 0 || (size_t) length >= sizeof(capture->pcm_path) ||
+		(fd = open(capture->pcm_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0) {
+		capture->pcm_path[0] = '\0';
+		ao2_ref(capture, -1);
+		return NULL;
+	}
+	capture->pcm = fdopen(fd, "wb");
+	if (!capture->pcm) {
+		close(fd);
+		ao2_ref(capture, -1);
+		return NULL;
+	}
+	return capture;
+}
+
+static int link_unique_carrier(struct ao2_container *registry, struct drts_capture *capture)
+{
+	struct drts_capture *existing;
+	int linked;
+
+	ao2_lock(registry);
+	existing = ao2_callback(registry, OBJ_NOLOCK, capture_carrier_cmp, capture->scope.carrier);
+	linked = !existing && ao2_link_flags(registry, capture, OBJ_NOLOCK);
+	ao2_unlock(registry);
+	ao2_cleanup(existing);
+	return linked ? 0 : -1;
+}
+
+static int recording_write(struct ast_channel *channel, const char *cmd, char *data, const char *id)
+{
+	RAII_VAR(struct ao2_container *, registry, registry_ref(), ao2_cleanup);
+	RAII_VAR(struct ast_bridge *, bridge, NULL, ao2_cleanup);
+	RAII_VAR(struct drts_capture *, capture, NULL, ao2_cleanup);
+	struct drts_scope scope, rechecked;
+	pthread_t thread;
+	int result;
 	(void) cmd;
 	(void) data;
 
-	if (!chan) {
+	if (!registry || !channel || !valid_capture_id(id) || !(bridge = ast_channel_get_bridge(channel))) {
 		return -1;
 	}
-	armed_capture_id = pbx_builtin_getvar_helper(chan, DRTS_ARMED_ID_VAR);
-	if (ast_strlen_zero(armed_capture_id)) {
+	ast_bridge_lock(bridge);
+	result = read_bridge_scope(bridge, channel, &scope);
+	ast_bridge_unlock(bridge);
+	if (result) {
 		return -1;
 	}
-
-	capture = ao2_find(drts_paired_captures, (void *) armed_capture_id, OBJ_SEARCH_KEY);
-	if (!capture) {
+	capture = ao2_find(registry, scope.bridge, OBJ_SEARCH_KEY);
+	if (capture) {
+		return strcmp(capture->capture_id, id) || !exact_slot_scope(capture, scope.carrier, scope.peer)
+			|| atomic_load(&capture->failed) || atomic_load(&capture->departed) ? -1 : 0;
+	}
+	if (drts_take_paired_recording_grant(channel, id) || !(capture = capture_alloc(&scope, id))) {
 		return -1;
 	}
-
-	ast_mutex_lock(&capture->lock);
-	if (strcmp(ast_channel_uniqueid(chan), capture->carrier_channel_id) || !capture->pcm_file ||
-		capture->io_failed || capture->committed_samples < DRTS_FRAME_SAMPLES || !capture->sample_zero_set) {
-		ast_mutex_unlock(&capture->lock);
+	ast_bridge_lock(bridge);
+	result = read_bridge_scope(bridge, channel, &rechecked) ||
+		!exact_slot_scope(capture, rechecked.carrier, rechecked.peer) ||
+		link_unique_carrier(registry, capture);
+	ast_bridge_unlock(bridge);
+	if (result) {
+		return -1;
+	}
+	ast_module_ref(AST_MODULE_SELF);
+	ao2_ref(capture, +1);
+	if (ast_pthread_create_detached_background(&thread, NULL, capture_writer, capture)) {
+		fail_capture(capture);
+		ao2_unlink(registry, capture);
 		ao2_ref(capture, -1);
+		ast_module_unref(AST_MODULE_SELF);
 		return -1;
 	}
-	result = drts_format_cursor_json_locked(capture, buf, len, 0);
-	ast_mutex_unlock(&capture->lock);
-	ao2_ref(capture, -1);
+	return 0;
+}
+
+static int recording_read(struct ast_channel *channel, const char *cmd, char *data, char *out, size_t size)
+{
+	RAII_VAR(struct drts_capture *, capture, NULL, ao2_cleanup);
+	int result = -1;
+	(void) cmd;
+	(void) data;
+	if (!channel || !(capture = find_carrier_capture(ast_channel_uniqueid(channel)))) {
+		return -1;
+	}
+	ast_mutex_lock(&capture->spool_lock);
+	if (capture->pcm && capture->committed && !atomic_load(&capture->failed)) {
+		result = format_cursor(capture, out, size, 0, NULL);
+	}
+	ast_mutex_unlock(&capture->spool_lock);
 	return result;
 }
 
-static struct ast_custom_function drts_paired_recording_function = {
+static struct ast_custom_function paired_recording = {
 	.name = "DRTS_PAIRED_RECORDING",
-	.read = drts_paired_recording_read,
-	.write = drts_paired_recording_write,
+	.read = recording_read,
+	.write = recording_write,
 };
 
 static int load_module(void)
 {
-	drts_paired_captures = ao2_container_alloc_hash(AO2_ALLOC_OPT_LOCK_MUTEX, 0, 53,
-		drts_capture_hash, NULL, drts_capture_cmp);
-	if (!drts_paired_captures) {
+	struct ao2_container *registry = ao2_container_alloc_hash(
+		AO2_ALLOC_OPT_LOCK_MUTEX, AO2_CONTAINER_ALLOC_OPT_DUPS_REJECT, 53,
+		capture_hash, NULL, capture_bridge_cmp);
+	if (!registry) {
 		return AST_MODULE_LOAD_DECLINE;
 	}
-	return ast_custom_function_register(&drts_paired_recording_function);
+	if (ast_custom_function_register(&paired_recording)) {
+		ao2_ref(registry, -1);
+		return AST_MODULE_LOAD_DECLINE;
+	}
+	ast_rwlock_wrlock(&registry_lock);
+	captures = registry;
+	ast_rwlock_unlock(&registry_lock);
+	return AST_MODULE_LOAD_SUCCESS;
 }
 
 static int unload_module(void)
 {
-	ast_custom_function_unregister(&drts_paired_recording_function);
-	ao2_ref(drts_paired_captures, -1);
+	struct ao2_container *registry;
+	ast_custom_function_unregister(&paired_recording);
+	ast_rwlock_wrlock(&registry_lock);
+	registry = captures;
+	captures = NULL;
+	ast_rwlock_unlock(&registry_lock);
+	ao2_cleanup(registry);
 	return 0;
 }
 
-AST_MODULE_INFO_STANDARD(ASTERISK_GPL_KEY, "DRTS paired dual-leg recording cursor function");
+AST_MODULE_INFO_STANDARD(ASTERISK_GPL_KEY, "DRTS paired dual-leg RTP recording cursor");
