@@ -99,41 +99,56 @@ export class VoiceMediaOutputFence {
     };
   }
 
-  /** Barge-in: invalidate first, immediately issue CTI clear, then abort TTS elsewhere. */
+  /**
+   * Barge-in: invalidate the generation first, synchronously issue the CTI
+   * (PBX) clear, and only THEN abort any registered synthesis/provider
+   * callback for what was playing -- never the other order. A caller
+   * cancelled before its own already-in-flight audio is blocked from the
+   * outbound leg could still have that stale audio reach the caller; the PBX
+   * clear must always be observably ahead of the provider-cancel side
+   * effect (UV-NATIVE-002: "斷言先阻止舊輸出及發送 PBX flush，後取消供應商回應").
+   */
   localClear(): {
     clearedPlaybackIds: string[];
     result: "cleared" | "unknown";
   } {
     const clearedPlaybackIds: string[] = [];
+    const aborters: VoiceSynthesisAborter[] = [];
     this.generation += 1;
     for (const playback of this.playbacks.values()) {
       if (playback.outcome === "playing") {
         playback.outcome = "cleared";
         playback.timingPrecision = "unknown";
         clearedPlaybackIds.push(playback.playbackId);
-        // Do not await an HTTP cancellation ACK. Attach a rejection handler so
-        // a best-effort failure cannot become an unhandled rejection.
-        try {
-          const abortResult = playback.aborter?.abort();
-          if (abortResult instanceof Promise)
-            void abortResult.catch(() => undefined);
-        } catch {
-          // The playback outcome remains governed by the local CTI clear.
-        }
+        if (playback.aborter) aborters.push(playback.aborter);
       }
     }
     this.bufferedAudioMs = 0;
+    let result: "cleared" | "unknown";
     try {
       this.options.sink.clear();
-      return { clearedPlaybackIds, result: "cleared" };
+      result = "cleared";
     } catch {
       // CTI loss means the physical result is unknown, never "completed".
       for (const playbackId of clearedPlaybackIds) {
         const playback = this.playbacks.get(playbackId);
         if (playback) playback.outcome = "unknown";
       }
-      return { clearedPlaybackIds, result: "unknown" };
+      result = "unknown";
     }
+    // Only after the CTI/PBX clear above has been attempted: do not await an
+    // HTTP cancellation ACK. Attach a rejection handler so a best-effort
+    // failure cannot become an unhandled rejection.
+    for (const aborter of aborters) {
+      try {
+        const abortResult = aborter.abort();
+        if (abortResult instanceof Promise)
+          void abortResult.catch(() => undefined);
+      } catch {
+        // The playback outcome remains governed by the local CTI clear above.
+      }
+    }
+    return { clearedPlaybackIds, result };
   }
 
   /**
@@ -162,8 +177,39 @@ export class VoiceMediaOutputFence {
     chunk: Int16Array,
     format: PcmFormat,
   ): boolean {
-    if (!this.isCurrentAccess(access)) return false;
     const durationMs = pcmDurationMs(chunk.length, format);
+    const bytes = new Uint8Array(
+      chunk.buffer,
+      chunk.byteOffset,
+      chunk.byteLength,
+    );
+    return this.admitChunk(access, playbackId, bytes, durationMs);
+  }
+
+  /**
+   * Writes output bytes that are already wire-encoded in the owner's own
+   * format (e.g. G.711 for a PBX leg) -- unlike `writePcm16`, which assumes
+   * 16-bit PCM and derives duration from a `PcmFormat`, this accepts a
+   * caller-computed `durationMs` for whatever encoding `chunk` is already
+   * in. Shares every fence/buffer/generation check `writePcm16` applies;
+   * only the duration source and byte encoding differ.
+   */
+  writeEncoded(
+    access: VoiceMediaAccess,
+    playbackId: string,
+    chunk: Uint8Array,
+    durationMs: number,
+  ): boolean {
+    return this.admitChunk(access, playbackId, chunk, durationMs);
+  }
+
+  private admitChunk(
+    access: VoiceMediaAccess,
+    playbackId: string,
+    bytes: Uint8Array,
+    durationMs: number,
+  ): boolean {
+    if (!this.isCurrentAccess(access)) return false;
     if (this.bufferedAudioMs + durationMs > this.options.maxBufferedAudioMs) {
       return false;
     }
@@ -185,11 +231,6 @@ export class VoiceMediaOutputFence {
       playback.outcome !== "playing"
     )
       return false;
-    const bytes = new Uint8Array(
-      chunk.buffer,
-      chunk.byteOffset,
-      chunk.byteLength,
-    );
     try {
       // This is immediately preceded by an access check.  The concrete sink
       // receives the same token so an async/provider-facing implementation can

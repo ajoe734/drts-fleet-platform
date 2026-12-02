@@ -125,6 +125,18 @@ export class PbxGateway extends EventEmitter {
     this.mediaSockets.get(connectionId)?.sendAudio(chunk);
   }
 
+  /** UV-NATIVE-002 barge-in: discards this session's locally queued
+   * outbound audio and asks Asterisk to discard its own already-buffered
+   * audio for this leg (`ExternalMediaSocket.flush`) -- the PBX side of a
+   * caller barge-in, which must run before any provider-side response
+   * cancellation (see `../media/output-fence.ts` `localClear`). A no-op for
+   * a session with no ready media socket, same posture as `sendAudio`. */
+  flush(sessionId: string): void {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    if (!connectionId) return;
+    this.mediaSockets.get(connectionId)?.flush();
+  }
+
   start(): void {
     this.eventStream.connect();
   }

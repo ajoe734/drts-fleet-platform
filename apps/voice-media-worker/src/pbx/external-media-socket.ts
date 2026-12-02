@@ -2,7 +2,10 @@ import type {
   PbxWebSocketEvent,
   PbxWebSocketLike,
 } from "./pbx-websocket-transport";
-import { buildHangupCommand } from "./external-media-protocol";
+import {
+  buildFlushMediaCommand,
+  buildHangupCommand,
+} from "./external-media-protocol";
 import type {
   ExternalMediaTextFrameResult,
   StasisCallController,
@@ -124,6 +127,30 @@ export class ExternalMediaSocket {
       return;
     }
     this.socket.send(chunk);
+  }
+
+  /**
+   * UV-NATIVE-002 barge-in: discards every outbound frame this worker has
+   * queued locally (under `MEDIA_XOFF`, or before `MEDIA_START`) that was
+   * never actually handed to the socket, and separately asks Asterisk
+   * itself to discard whatever it has already received for this leg and
+   * may still be draining (`FLUSH_MEDIA`, ./external-media-protocol.ts) --
+   * the two distinct buffers a caller barge-in must clear, neither of which
+   * `sendAudio`'s own XOFF/XON queuing can see once a frame has left it.
+   * The local queue is always discarded synchronously, even when the wire
+   * command itself cannot be sent (already closed): the `VoiceMediaOutputSink.
+   * clear()` contract this backs documents that case as a thrown error, not
+   * a silent no-op, so a caller (the output fence) can tell a confirmed
+   * flush from one it could not verify.
+   */
+  flush(): void {
+    this.queue.length = 0;
+    if (this.closed) {
+      throw new Error(
+        "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
+      );
+    }
+    this.socket.send(buildFlushMediaCommand());
   }
 
   private flushQueue(): void {
