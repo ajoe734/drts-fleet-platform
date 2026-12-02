@@ -76,6 +76,44 @@ type CallPhase =
   | "media_attached"
   | "ended";
 
+// Asterisk's requested "wav" format writes a fixed 44-byte header followed
+// by 8 kHz, mono, signed 16-bit PCM. Measure the stored samples so a
+// rounded, whole-second ARI event `duration` field (`event.recording.
+// duration` -- self-reported, never independently checked against the
+// actual stored audio) can never overstate -- or understate -- the sealed
+// audio coverage `../recording/pbx-recording-source.ts`'s own closure
+// tolerance math relies on.
+function getAsteriskWavDurationMs(bytes: Uint8Array): number | null {
+  const headerSize = 44;
+  const sampleBytes = 2;
+  const sampleRate = 8_000;
+  const byteRate = sampleRate * sampleBytes;
+  const dataSize = bytes.byteLength - headerSize;
+  if (dataSize < byteRate / 1_000 || dataSize % sampleBytes !== 0) {
+    return null;
+  }
+
+  const wav = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (
+    wav.toString("latin1", 0, 4) !== "RIFF" ||
+    wav.readUInt32LE(4) !== wav.byteLength - 8 ||
+    wav.toString("latin1", 8, 16) !== "WAVEfmt " ||
+    wav.readUInt32LE(16) !== 16 ||
+    wav.readUInt16LE(20) !== 1 ||
+    wav.readUInt16LE(22) !== 1 ||
+    wav.readUInt32LE(24) !== sampleRate ||
+    wav.readUInt32LE(28) !== byteRate ||
+    wav.readUInt16LE(32) !== sampleBytes ||
+    wav.readUInt16LE(34) !== 16 ||
+    wav.toString("latin1", 36, 40) !== "data" ||
+    wav.readUInt32LE(40) !== dataSize
+  ) {
+    return null;
+  }
+
+  return Math.floor((dataSize * 1_000) / byteRate);
+}
+
 type AriRecordingTerminalEvent =
   | AriRecordingFinishedEvent
   | AriRecordingFailedEvent;
@@ -748,16 +786,6 @@ export class StasisCallController extends EventEmitter {
       });
       return;
     }
-    const durationSec = event.recording.duration;
-    if (!Number.isFinite(durationSec) || (durationSec as number) <= 0) {
-      this.emit("call.recording_segment_failed", {
-        sessionId: owner.sessionId,
-        direction: owner.direction,
-        name: event.recording.name,
-        reason: "missing_recording_duration",
-      });
-      return;
-    }
     if (!this.ariClient.getStoredRecordingFile) return;
     let bytes: Uint8Array;
     try {
@@ -773,6 +801,23 @@ export class StasisCallController extends EventEmitter {
       });
       return;
     }
+    // Derived from the actual stored PCM frames, never from `event.
+    // recording.duration` -- that field is whole-second-rounded and
+    // self-reported by Asterisk with no independent check against what
+    // was actually written, so a lost/truncated tap (or a merely
+    // optimistic envelope) could otherwise overstate real coverage by
+    // whole seconds while this module's own closure tolerance math (see
+    // `../recording/pbx-recording-source.ts`) trusts it as ground truth.
+    const durationMs = getAsteriskWavDurationMs(bytes);
+    if (durationMs === null) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "invalid_recording_wav",
+      });
+      return;
+    }
     this.emit("call.recording_segment_ready", {
       sessionId: owner.sessionId,
       // Raw ARI spy direction -- translated to this worker's own
@@ -782,7 +827,7 @@ export class StasisCallController extends EventEmitter {
       // that mapping happens.
       channel: owner.direction,
       bytes,
-      durationMs: Math.round((durationSec as number) * 1000),
+      durationMs,
       recordingStartedAt: owner.recordingStartedAt,
       name: event.recording.name,
     });
@@ -868,7 +913,21 @@ export class StasisCallController extends EventEmitter {
     // Only emitted for a call that actually reached admission (had a
     // sessionId); a call that never did also never has any directional
     // recording to close.
-    if (sessionId) {
+    //
+    // Only `"inbound_stasis_end"` (the carrier channel genuinely left the
+    // Stasis app -- Asterisk's own hard confirmation the call is over) is
+    // trusted here. `"hangup_request"` is a soft, advisory ARI event: it
+    // can arrive well before the real StasisEnd (or before the channel
+    // actually tears down at all), and a hangup REQUEST is not proof the
+    // carrier leg actually stopped. Treating it as the trusted call-end
+    // moment let a call that kept running for real seconds after a soft
+    // hangup request still seal as fully covered, silently discarding
+    // that real tail. If this call's own StasisEnd never follows (this
+    // same `teardownCall` already removed it from `this.calls`, so a
+    // later StasisEnd for this channel id is ignored as unknown), the
+    // closure below simply never mints -- fail closed, same posture as
+    // every other untrusted-signal case in this source.
+    if (sessionId && reason === "inbound_stasis_end") {
       this.emit("call.recording_call_ended", { sessionId, endedAt });
     }
   }

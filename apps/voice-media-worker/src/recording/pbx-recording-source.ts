@@ -110,6 +110,14 @@ interface TrackedSession {
     closed(credential: string): Promise<void>;
   };
   segments: Partial<Record<RecordingChannel, TrackedSegment>>;
+  /** Directions whose durable write (`callbacks.fork`) has been issued but
+   * not yet settled. A direction stays out of `segments` -- and so out of
+   * `maybeMintClosure`'s own bidirectional check -- until its own fork
+   * promise actually resolves, so a call that ends in the narrow window
+   * between a segment's ARI completion and its durable persist/journal
+   * write landing can never mint a closure claiming coverage that was not
+   * yet actually durable. */
+  pendingChannels: Set<RecordingChannel>;
   ended: boolean;
   closed: boolean;
   /** `StasisCallController`'s own `startedAt` for this call's directional
@@ -302,7 +310,21 @@ export function createPbxRecordingContinuationSource(
       endedAt: shorter.utcEnd,
       endMs: shorter.endMs,
     });
-    void tracked.callbacks.closed(credential);
+    // Reverted on failure rather than left permanently `closed`: a closure
+    // write that never actually persisted must not silently block every
+    // future closure attempt for this call (there will not be another one
+    // -- `tracked.closed` is this source's only gate), nor leave the
+    // credential mint resolvable against a closure that was never durably
+    // recorded.
+    void Promise.resolve()
+      .then(() => tracked.callbacks.closed(credential))
+      .catch(() => {
+        closureCredentials.delete(credential);
+        tracked.closed = false;
+        console.warn(
+          "[voice-media-worker] PBX recording closure was not persisted",
+        );
+      });
   }
 
   return {
@@ -313,6 +335,7 @@ export function createPbxRecordingContinuationSource(
         scope,
         callbacks,
         segments: {},
+        pendingChannels: new Set(),
         ended: false,
         closed: false,
       };
@@ -341,15 +364,18 @@ export function createPbxRecordingContinuationSource(
       const onSegmentReady = (payload: RecordingSegmentReadyPayload) => {
         if (!matches(payload.sessionId)) return;
         const channel = toRecordingChannel(payload.channel);
-        if (tracked.segments[channel]) return; // already sealed -- a
-        // replayed ARI completion for the same direction is never
-        // re-forked.
+        if (tracked.segments[channel] || tracked.pendingChannels.has(channel)) {
+          // Already sealed, or its own durable write is already in
+          // flight -- a replayed ARI completion for the same direction is
+          // never re-forked.
+          return;
+        }
         tracked.recordingStartedAt ??= payload.recordingStartedAt;
         const utcStart = payload.recordingStartedAt;
         const utcEnd = new Date(
           Date.parse(utcStart) + payload.durationMs,
         ).toISOString();
-        tracked.segments[channel] = {
+        const segment: TrackedSegment = {
           channel,
           endMs: payload.durationMs,
           utcEnd,
@@ -360,19 +386,41 @@ export function createPbxRecordingContinuationSource(
           scope: tracked.scope,
           channel,
         });
-        void tracked.callbacks.fork({
-          credential,
-          input: {
-            ...tracked.scope,
-            channel,
-            startMs: 0,
-            endMs: payload.durationMs,
-            utcStart,
-            utcEnd,
-            bytes: payload.bytes,
-          },
-        });
-        maybeMintClosure(voiceSessionId, tracked);
+        tracked.pendingChannels.add(channel);
+        // `tracked.segments[channel]` is only set, and `maybeMintClosure`
+        // only re-checked, once this direction's own durable write
+        // (immutable store + journal append) has actually settled -- not
+        // the instant its ARI completion is observed. Sealing the
+        // segment first and persisting after (the prior shape) let a
+        // call ending in that window mint a closure claiming coverage
+        // that had not actually landed durably yet.
+        void Promise.resolve()
+          .then(() =>
+            tracked.callbacks.fork({
+              credential,
+              input: {
+                ...tracked.scope,
+                channel,
+                startMs: 0,
+                endMs: payload.durationMs,
+                utcStart,
+                utcEnd,
+                bytes: payload.bytes,
+              },
+            }),
+          )
+          .then(() => {
+            if (sessions.get(voiceSessionId) !== tracked) return;
+            tracked.segments[channel] = segment;
+            maybeMintClosure(voiceSessionId, tracked);
+          })
+          .catch(() => {
+            forkCredentials.delete(credential);
+            console.warn(
+              "[voice-media-worker] PBX recording segment was not persisted",
+            );
+          })
+          .finally(() => tracked.pendingChannels.delete(channel));
       };
       const onSegmentFailed = () => {
         // A failed directional recording never produces a segment and

@@ -1380,6 +1380,29 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     };
   }
 
+  /** A genuine Asterisk-shaped "wav" stored recording -- 44-byte RIFF/WAVE
+   * header, 8 kHz mono 16-bit PCM -- so `StasisCallController`'s own
+   * `getAsteriskWavDurationMs` (which now measures real stored samples
+   * rather than trusting `event.recording.duration`) accepts it and
+   * derives exactly `durationMs` from the data it actually contains. */
+  function recordingWav(durationMs: number, firstSamples: number[] = []) {
+    const wav = Buffer.alloc(44 + durationMs * 16);
+    wav.write("RIFF", 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8_000, 24);
+    wav.writeUInt32LE(16_000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36);
+    wav.writeUInt32LE(wav.length - 44, 40);
+    wav.set(firstSamples, 44);
+    return wav;
+  }
+
   /** Drives a fresh call all the way through admission, bridge-create, and
    * ExternalMedia pairing/attach -- the one extra real ARI event (the
    * ExternalMedia leg's own `StasisStart`) the "PBX lifecycle signals"
@@ -1440,8 +1463,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   it("seals both directions and closes once both ARI recordings genuinely finish and the call ends -- fork/closed activate for real, ingress rejects any other scope or credential", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-1";
-    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1, 2, 3, 4));
-    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(5, 6, 7, 8, 9));
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(30_000, [1, 2, 3, 4]));
+    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(28_000, [5, 6, 7, 8, 9]));
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
@@ -1473,7 +1496,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     };
     expect(firstForkCall.input.channel).toBe("inbound");
     expect(firstForkCall.input.endMs).toBe(30_000);
-    expect([...firstForkCall.input.bytes]).toEqual([1, 2, 3, 4]);
+    expect(firstForkCall.input.bytes).toHaveLength(480_044);
+    expect([...firstForkCall.input.bytes.subarray(44, 48)]).toEqual([1, 2, 3, 4]);
 
     // ingress.authorize must accept this exact, genuinely-minted credential
     // for its own exact scope/channel, and reject it for any other scope.
@@ -1503,8 +1527,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     // close early just because recording happens to finish first.
     expect(closed).not.toHaveBeenCalled();
 
+    // The real ARI-confirmed call end -- `StasisEnd`, not the soft
+    // `ChannelHangupRequest` pre-signal -- is what a trusted recording
+    // closure is gated on (see the dedicated fail-closed fixture below for
+    // why `ChannelHangupRequest` alone is never trusted for this).
     await gateway.controller.handleEvent({
-      type: "ChannelHangupRequest",
+      type: "StasisEnd",
       application: "drts-voice",
       channel: { id: "chan-dir-1", name: "PJSIP/carrier-trunk-chan-dir-1" },
     });
@@ -1536,10 +1564,44 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     ).resolves.toBeNull();
   });
 
+  it("measures the stored PCM and rejects a truncated WAV, instead of trusting the ARI envelope's own self-reported duration", async () => {
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-wav";
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(500));
+    // Declares the same RIFF/data-size header as a genuine 500ms
+    // recording, but is missing its last 2 bytes (one PCM frame) -- a
+    // lost/truncated write, or a tap that stopped mid-sample. The ARI
+    // envelope's own `duration` field could still claim a full 500ms (or
+    // more) for either; only measuring the actual stored bytes catches
+    // this.
+    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(500).subarray(0, -2));
+    const gateway = makeGateway(ari);
+    const ready = vi.fn();
+    const failed = vi.fn();
+    gateway.on("call.recording_segment_ready", ready);
+    gateway.on("call.recording_segment_failed", failed);
+
+    await admitAndAttach(ari, gateway, "chan-dir-wav", sessionId);
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(`rec-in-${sessionId}`, `channel:snoop-in-${sessionId}`, 5),
+    );
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(`rec-out-${sessionId}`, `channel:snoop-out-${sessionId}`, 5),
+    );
+
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(ready).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: "in", durationMs: 500 }),
+    );
+    expect(failed).toHaveBeenCalledWith(
+      expect.objectContaining({ direction: "out", reason: "invalid_recording_wav" }),
+    );
+  });
+
   it("never closes when only one direction's recording ever finishes, even after the call ends -- missing-track fails closed", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-2";
-    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1, 2, 3));
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(10_000, [1, 2, 3]));
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
@@ -1583,8 +1645,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   it("fails closed -- never mints a closure -- when the real ARI-confirmed call end (the hangup's own envelope timestamp) arrives well after both directional recordings' own reported duration, so a short recording is never treated as covering the whole call", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-trunc";
-    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1));
-    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(2));
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(1_000, [1]));
+    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(1_000, [2]));
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
@@ -1626,12 +1688,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
     expect(closed).not.toHaveBeenCalled();
 
-    // The real hangup's own ARI timestamp lands 5 real seconds after
+    // The real StasisEnd's own ARI timestamp lands 5 real seconds after
     // recording was armed -- far beyond either direction's own reported
     // 1s duration, and well past the tolerance for Asterisk's own
     // whole-second rounding plus ARI stop round-trip.
     await gateway.controller.handleEvent({
-      type: "ChannelHangupRequest",
+      type: "StasisEnd",
       application: "drts-voice",
       channel: {
         id: "chan-dir-trunc",
@@ -1653,8 +1715,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   it("still mints a closure when the real hangup's own timestamp lands within Asterisk's own rounding/round-trip tolerance of the shorter recorded track", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-tol";
-    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(1));
-    ari.storedFiles.set(`rec-out-${sessionId}`, Uint8Array.of(2));
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(1_000, [1]));
+    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(1_000, [2]));
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
@@ -1691,11 +1753,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     );
     await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
 
-    // The real hangup lands only a little after recording was armed --
+    // The real StasisEnd lands only a little after recording was armed --
     // within whole-second rounding/ARI round-trip of the 1s tracks, never
     // the multi-second gap of the fail-closed fixture above.
     await gateway.controller.handleEvent({
-      type: "ChannelHangupRequest",
+      type: "StasisEnd",
       application: "drts-voice",
       channel: {
         id: "chan-dir-tol",
@@ -1714,6 +1776,101 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       endMs: 1000,
       checkpointRefs: [],
     });
+    handle.close();
+  });
+
+  it("never mints a closure off a soft ChannelHangupRequest, even when its own timestamp lands within tolerance of the recorded tracks -- and the real StasisEnd that follows 4 real seconds later is already too late to correct it, because this controller's own teardown already removed the channel", async () => {
+    // Regression for `.local/supervisor-monitor-20261202/1517-rec-002-
+    // 3abd24-exact-tail-coverage.json`'s `hangupRequestBeforeActualStasisEnd`
+    // finding: `ChannelHangupRequest` is a soft, advisory ARI event, not
+    // Asterisk's own hard confirmation that the carrier channel actually
+    // left Stasis. A prior fix (reverted here) let EITHER
+    // `ChannelHangupRequest` OR `StasisEnd` emit this source's own trusted
+    // `call.recording_call_ended` signal -- so a hangup REQUEST landing
+    // close to (i.e. within tolerance of) the recorded tracks' own
+    // duration still sealed a closure, even though the real call (its
+    // genuine `StasisEnd`) did not actually end until 4 more real seconds
+    // had passed, none of which were ever recorded. `StasisCallController`
+    // tears the call down on `ChannelHangupRequest` the same as it always
+    // has (so `call.ended`/UV-PBX-002's own assertions are unaffected);
+    // only the recording-closure trust signal changed.
+    const ari = new DirectionalRecordingAriClient();
+    const sessionId = "session-chan-dir-soft";
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(1_000, [1]));
+    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(1_000, [2]));
+    const gateway = makeGateway(ari);
+    const source = createPbxRecordingContinuationSource(gateway);
+    const fork = vi.fn();
+    const closed = vi.fn();
+    const scope: RecordingScope = {
+      brandId: "fixture-brand",
+      callId: "call-dir-soft",
+      recordingId: "recording-dir-soft",
+      legId: "leg-dir-soft",
+    };
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint: vi.fn(),
+      closed,
+    });
+
+    const armedAt = Date.now();
+    await admitAndAttach(ari, gateway, "chan-dir-soft", sessionId);
+
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+    await gateway.controller.handleEvent(
+      recordingFinishedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+        1,
+      ),
+    );
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
+
+    // A soft hangup request lands well within tolerance of the 1s
+    // tracks -- exactly the timing that, under the reverted fix, still
+    // minted a closure.
+    await gateway.controller.handleEvent({
+      type: "ChannelHangupRequest",
+      application: "drts-voice",
+      channel: {
+        id: "chan-dir-soft",
+        name: "PJSIP/carrier-trunk-chan-dir-soft",
+      },
+      timestamp: new Date(armedAt + 1_200).toISOString(),
+    });
+    expect(closed).not.toHaveBeenCalled();
+
+    // The real carrier channel does not actually leave Stasis until 4
+    // more real seconds pass -- 4 full seconds of call that was never
+    // recorded. Because `handleHangupRequest` already tore this call
+    // down, this later, genuinely-authoritative `StasisEnd` arrives for a
+    // channel id this controller no longer tracks as an active call, and
+    // is ignored as an unrelated/out-of-order event -- it can never
+    // retroactively correct a closure that was never minted.
+    await gateway.controller.handleEvent({
+      type: "StasisEnd",
+      application: "drts-voice",
+      channel: {
+        id: "chan-dir-soft",
+        name: "PJSIP/carrier-trunk-chan-dir-soft",
+      },
+      timestamp: new Date(armedAt + 5_000).toISOString(),
+    });
+
+    // No closure was ever minted for this call -- fail closed, exactly
+    // like every other untrusted-signal case this source already covers.
+    expect(closed).not.toHaveBeenCalled();
+    await expect(
+      source.closure.resolve("any-credential", scope),
+    ).resolves.toBeNull();
     handle.close();
   });
 
@@ -1759,7 +1916,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   it("never seals a fork for a RecordingFailed completion, and a replayed duplicate RecordingFinished for an already-sealed direction is ignored rather than re-forked", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-4";
-    ari.storedFiles.set(`rec-in-${sessionId}`, Uint8Array.of(4, 4, 4));
+    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(12_000, [4, 4, 4]));
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
