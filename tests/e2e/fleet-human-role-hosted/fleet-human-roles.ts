@@ -68,12 +68,16 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   assertDeactivatedMemberResponse,
+  assertDisabledPasswordLoginResponse,
   assertInvitationNotPendingInList,
   assertMembershipDisabledInHumanRoles,
   assertNoLeakedSecretsInEvidence,
   assertRevokedInvitationResponse,
+  assertRevokedSessionResponse,
+  buildFindingsReceipt,
   combineRunFailures,
   createScopedStaffCleanupHandle,
   isAcceptedPostMutationStatus,
@@ -101,7 +105,7 @@ const evidenceDir = path.resolve(".artifacts/fleet-human-role-hosted");
 const evidencePath = path.join(evidenceDir, "journey-evidence.json");
 const mailboxHelperPath = resolveSiblingScriptPath(import.meta.url, "./mailbox-invite.py");
 
-interface Config {
+export interface Config {
   candidateSha: string;
   apiOrigin: string;
   apiIdToken: string;
@@ -131,14 +135,14 @@ function mask(value: string | undefined | null): string | undefined {
   return value ?? undefined;
 }
 
-interface HttpCall {
+export interface HttpCall {
   stage: string;
   status: number;
   path: string;
 }
 const httpCalls: HttpCall[] = [];
 
-async function call(
+export async function call(
   config: Config,
   origin: string,
   invokerToken: string,
@@ -171,6 +175,7 @@ async function call(
     response.headers.get("x-drts-candidate-sha"),
     config.candidateSha,
   );
+  httpCalls.push({ stage, status: response.status, path: pathname });
   const text = await response.text();
   // Every real response (success or error) crosses the global
   // SnakeCaseInterceptor/SnakeCaseExceptionFilter; every parser below
@@ -190,7 +195,6 @@ async function call(
       `Non-JSON response body (status ${response.status}, length ${text.length})`,
     );
   }
-  httpCalls.push({ stage, status: response.status, path: pathname });
   return { status: response.status, body };
 }
 
@@ -389,7 +393,7 @@ async function revokeInvitation(
   assertRevokedInvitationResponse(result.status, result.body, input.invitationId);
 }
 
-async function deactivateMember(
+export async function deactivateMember(
   config: Config,
   adminToken: string,
   input: { fleetPartnerId: string; entrySlug: string; membershipId: string },
@@ -412,7 +416,7 @@ async function deactivateMember(
   assertDeactivatedMemberResponse(result.status, result.body, input.membershipId);
 }
 
-async function verifyInvitationNotPendingReadback(
+export async function verifyInvitationNotPendingReadback(
   config: Config,
   adminToken: string,
   input: { fleetPartnerId: string; entrySlug: string; invitationId: string },
@@ -428,7 +432,7 @@ async function verifyInvitationNotPendingReadback(
   assertInvitationNotPendingInList(result.status, result.body, input.invitationId);
 }
 
-async function verifyMembershipDisabledReadback(
+export async function verifyMembershipDisabledReadback(
   config: Config,
   adminToken: string,
   input: { fleetPartnerId: string; entrySlug: string; membershipId: string },
@@ -667,7 +671,7 @@ async function acceptRevokedInvitationExpectDenied(
     );
 }
 
-async function passwordLogin(
+export async function passwordLogin(
   config: Config,
   input: { email: string; password: string; partnerId: string },
 ): Promise<string> {
@@ -688,7 +692,7 @@ async function passwordLogin(
   return data.accessToken;
 }
 
-async function passwordLoginExpectDenied(
+export async function passwordLoginExpectDenied(
   config: Config,
   input: { email: string; password: string; partnerId: string },
 ): Promise<void> {
@@ -700,11 +704,10 @@ async function passwordLoginExpectDenied(
     "/api/auth/partner/password-login",
     { method: "POST", body: input },
   );
-  if (result.status < 400)
-    throw new Error(`Expected password-login to be denied after deactivation; got HTTP ${result.status}`);
+  assertDisabledPasswordLoginResponse(result.status, result.body);
 }
 
-async function getSession(config: Config, personaToken: string) {
+export async function getSession(config: Config, personaToken: string) {
   const result = await call(
     config,
     config.apiOrigin,
@@ -717,10 +720,16 @@ async function getSession(config: Config, personaToken: string) {
   return { status: result.status, identity: parseSessionResponse(result.body) };
 }
 
-async function getSessionExpectRejected(config: Config, personaToken: string): Promise<void> {
-  const { status } = await getSession(config, personaToken);
-  if (status < 400)
-    throw new Error(`Expected a stale/deactivated session to be rejected; got HTTP ${status}`);
+export async function getSessionExpectRejected(config: Config, personaToken: string): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "get session (expect denial after deactivate)",
+    "/api/auth/session",
+    { appToken: personaToken },
+  );
+  assertRevokedSessionResponse(result.status, result.body);
 }
 
 /** This run creates no second Fleet partner and no fourth persona (that
@@ -1112,7 +1121,7 @@ async function main(): Promise<void> {
     const afterChange = await inviteAcceptLogin(fleetPartnerId, changeRoleEntry, "fleet_partner_admin", afterChangePassword);
     await expectStatus(config, afterChange.token, { label: "change-role after: drivers (now allowed)", stage: "change-role-after-drivers", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [200]);
     findings.lifecycle_change_role =
-      "deactivate + re-invite with a new roleCode (no atomic change-role endpoint exists for this persona category): finance->403 drivers, then admin->200 drivers; old session rejected after deactivate";
+      "deactivate + re-invite with a new roleCode (no atomic change-role endpoint exists for this persona category): finance->403 drivers, then admin->200 drivers; revoked session rejected (401 JWT_INVALID) and disabled password-login denied (401 AUTHENTICATION_FAILED)";
 
     // Cleanup: deactivate every membership this run created and revoke any
     // invitation still pending, then read the final state back.
@@ -1123,7 +1132,7 @@ async function main(): Promise<void> {
     for (const token of [adminPersona.token!, opsPersona.token!, financePersona.token!, afterChange.token]) {
       await getSessionExpectRejected(config, token);
     }
-    findings.cleanup = "4/4 memberships deactivated; sessions rejected on readback";
+    findings.cleanup = "4/4 memberships deactivated; revoked sessions rejected on readback (401 JWT_INVALID)";
 
     const evidence = { findings, httpCalls, candidateSha: config.candidateSha, runId };
     assertNoLeakedSecretsInEvidence(evidence, secretsToMask);
@@ -1141,22 +1150,36 @@ async function main(): Promise<void> {
   // Written as "findings.json" (not a separate "cleanup-evidence.json")
   // because that is the name ci-integ.yml's secret scan and
   // upload-artifact allowlist already carry for this job; a mid-run abort
-  // whose cleanup itself fails must still have its cleanup results reach
-  // the downloadable CI artifact.
+  // or denial-contract failure must still have its safe failure status,
+  // reason, and LIFO cleanup results reach the downloadable CI artifact.
   const cleanupResults = await runBoundedCleanup(cleanup);
   const maskFile = path.join(evidenceDir, "mask-registration.txt");
   writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
-  assertNoLeakedSecretsInEvidence(cleanupResults, secretsToMask);
+  const findingsReceipt = buildFindingsReceipt({
+    candidateSha: config.candidateSha,
+    runId,
+    primaryError,
+    cleanupResults,
+    httpCalls,
+    forbiddenSecrets: secretsToMask,
+  });
+  assertNoLeakedSecretsInEvidence(findingsReceipt, secretsToMask);
   writeFileSync(
     path.join(evidenceDir, "findings.json"),
-    JSON.stringify(cleanupResults, null, 2) + "\n",
+    JSON.stringify(findingsReceipt, null, 2) + "\n",
   );
 
   const failureMessage = combineRunFailures(primaryError, cleanupResults);
   if (failureMessage) throw new Error(failureMessage);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+const isDirectExecution =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}
