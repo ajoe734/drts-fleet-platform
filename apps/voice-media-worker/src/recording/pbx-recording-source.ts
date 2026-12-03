@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import {
@@ -21,6 +22,8 @@ import type {
   RecordingContinuationSource,
 } from "./recording-continuation";
 import type { PbxPairedCapture } from "./pbx-paired-pcm";
+
+const CLOSURE_RETRY_DELAYS_MS = [0, 250, 1_000, 4_000] as const;
 
 /**
  * The PBX/ARI event surface this source actually has to work with
@@ -189,6 +192,7 @@ interface TrackedSession {
    * is still writing the same direction, instead of silently dropping the
    * one authoritative completion for that direction. */
   pendingWrites: Partial<Record<RecordingChannel, Promise<void>>>;
+  stop: AbortController;
   ended: boolean;
   closed: boolean;
   /** `StasisCallController`'s own `startedAt` for this call's directional
@@ -337,21 +341,32 @@ export function createPbxRecordingContinuationSource(
       endedAt: new Date(endedAt).toISOString(),
       endMs: realEndMs,
     });
-    // Reverted on failure rather than left permanently `closed`: a closure
-    // write that never actually persisted must not silently block every
-    // future closure attempt for this call (there will not be another one
-    // -- `tracked.closed` is this source's only gate), nor leave the
-    // credential mint resolvable against a closure that was never durably
-    // recorded.
-    void Promise.resolve()
-      .then(() => tracked.callbacks.closed(credential))
-      .catch(() => {
-        closureCredentials.delete(credential);
-        tracked.closed = false;
-        console.warn(
-          "[voice-media-worker] PBX recording closure was not persisted",
-        );
-      });
+    // ARI can send the verified carrier cutoff only once. Retry the same
+    // closure while its subscription can still verify both stored tracks.
+    void persistClosure(voiceSessionId, tracked, credential);
+  }
+
+  async function persistClosure(voiceSessionId: string, tracked: TrackedSession, credential: string) {
+    const signal = tracked.stop.signal;
+    try {
+      for (const retryDelay of CLOSURE_RETRY_DELAYS_MS) {
+        if (retryDelay > 0) await delay(retryDelay, undefined, { signal, ref: false });
+        if (signal.aborted || sessions.get(voiceSessionId) !== tracked) break;
+        try {
+          await tracked.callbacks.closed(credential);
+          return;
+        } catch {
+          // The callback verifies GCS readback and appends an immutable event.
+        }
+      }
+    } catch {
+      // Subscription teardown cancels a pending retry delay.
+    }
+    closureCredentials.delete(credential);
+    if (!signal.aborted && sessions.get(voiceSessionId) === tracked) {
+      tracked.closed = false;
+      console.warn("[voice-media-worker] PBX recording closure was not persisted");
+    }
   }
 
   /** UV-REC-002: the `sealLiveSegments` capability `RecordingContinuation.
@@ -472,6 +487,7 @@ export function createPbxRecordingContinuationSource(
         callbacks,
         segments: {},
         pendingWrites: {},
+        stop: new AbortController(),
         ended: false,
         closed: false,
       };
@@ -598,6 +614,7 @@ export function createPbxRecordingContinuationSource(
       pbxGateway.on("call.recording_segment_failed", onSegmentFailed);
       return {
         close() {
+          tracked.stop.abort();
           pbxGateway.off(
             "call.admitted",
             onAdmitted as (...args: unknown[]) => void,

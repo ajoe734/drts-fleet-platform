@@ -496,7 +496,7 @@ describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-id
 });
 
 describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize over a real GcsObjectStoreClient", () => {
-  function makeHarness(session = "session-fixture") {
+  function makeHarness(session = "session-fixture", gateway?: EventEmitter) {
     const storage = new FakeGcsStorage();
     const client = makeGcsClient(storage);
     const store = new ObjectStoreRecorderObjectStore(client);
@@ -535,7 +535,9 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
         },
       },
     };
-    const continuation = new RecordingContinuation(store, journal, source);
+    const continuation = new RecordingContinuation(
+      store, journal, gateway ? createPbxRecordingContinuationSource(gateway, journal) : source,
+    );
     const fork = (
       channel: "inbound" | "outbound",
       sample: number,
@@ -900,6 +902,40 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       h.closeWith("pbx-media-closed-or-outbound-sent-signal"),
     ).rejects.toThrow(/closure unavailable/i);
     expect(h.count("closure")).toBe(0);
+  });
+
+  it("seals after GCS recovers from a failed read at hangup without a second PBX event", async () => {
+    const gateway = new EventEmitter();
+    const h = makeHarness("pbx-closure-retry", gateway);
+    const sessionId = h.session;
+    const recorder = h.continuation.attach(sessionId, SCOPE);
+    try {
+      for (const [channel, sample] of [["in", 7], ["out", 9]] as const) {
+        gateway.emit("call.recording_segment_ready", {
+          sessionId,
+          channel,
+          bytes: new Uint8Array(16_000).fill(sample),
+          durationMs: 1_000,
+          recordingStartedAt: START,
+          name: `terminal-${channel}`,
+          pairedCaptureId: "fixture-terminal",
+        });
+      }
+      await vi.waitFor(() => expect(h.count("segment")).toBe(2));
+      const callsBeforeClose = h.storage.calls.length;
+      h.storage.forceTransientFailures(2);
+      gateway.emit("call.ended", { channelId: "fixture-carrier", sessionId });
+      gateway.emit("call.recording_call_ended", { sessionId, endedAt: END });
+
+      await vi.waitFor(() => expect(h.storage.calls.length).toBeGreaterThanOrEqual(callsBeforeClose + 2));
+      expect(h.count("closure")).toBe(0);
+      await vi.waitFor(() => expect(h.count("closure")).toBe(1), { timeout: 2_000 });
+      await expect(h.continuation.finalize(sessionId, SCOPE))
+        .resolves.toMatchObject({ coverage: { endMs: 1_000, channels: ["inbound", "outbound"] } });
+      expect(h.count("closure")).toBe(1);
+    } finally {
+      recorder.close();
+    }
   });
 
   it("seals the trusted close once both directions are covered, finalizes with a versioned manifest ref and sha256 checksum, never rewrites on finalize replay, and rejects a substituted readback generation", async () => {
