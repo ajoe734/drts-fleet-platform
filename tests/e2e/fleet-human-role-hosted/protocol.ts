@@ -154,3 +154,79 @@ export function requireCandidateShaHeader(
     );
   }
 }
+
+export interface CleanupTask {
+  label: string;
+  run: () => Promise<void>;
+}
+
+export interface CleanupOutcome {
+  label: string;
+  outcome: "cleaned" | "failed";
+  error?: string;
+}
+
+/**
+ * Runs every registered cleanup task in reverse-of-registration (LIFO)
+ * order, so an object created later in the run (e.g. a membership) is
+ * cleaned before the object it depends on (e.g. its entry or Fleet
+ * partner). Each task's own failure is caught and recorded instead of
+ * aborting the remaining cleanup, so one broken task cannot strand this
+ * run's other disposable objects. Call this from a `finally` block so it
+ * also runs when the main journey aborts partway through.
+ */
+export async function runBoundedCleanup(
+  tasks: readonly CleanupTask[],
+): Promise<CleanupOutcome[]> {
+  const results: CleanupOutcome[] = [];
+  for (const task of [...tasks].reverse()) {
+    try {
+      await task.run();
+      results.push({ label: task.label, outcome: "cleaned" });
+    } catch (error) {
+      results.push({
+        label: task.label,
+        outcome: "failed",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return results;
+}
+
+export function cleanupAllSucceeded(
+  results: readonly CleanupOutcome[],
+): boolean {
+  return results.every((result) => result.outcome === "cleaned");
+}
+
+export function describeCleanupFailures(
+  results: readonly CleanupOutcome[],
+): string {
+  return results
+    .filter((result) => result.outcome === "failed")
+    .map((result) => `${result.label}: ${result.error ?? "unknown error"}`)
+    .join("; ");
+}
+
+/**
+ * Combines the main journey's own failure (if any) with any cleanup
+ * failure into a single message, so a cleanup failure is never silently
+ * absorbed by an otherwise-successful journey and never hides a real
+ * journey failure behind a `finally` block's own throw.
+ */
+export function combineRunFailures(
+  primaryError: unknown,
+  cleanupResults: readonly CleanupOutcome[],
+): string | null {
+  const parts: string[] = [];
+  if (primaryError) {
+    parts.push(
+      `primary failure: ${primaryError instanceof Error ? primaryError.message : String(primaryError)}`,
+    );
+  }
+  if (!cleanupAllSucceeded(cleanupResults)) {
+    parts.push(`cleanup failure: ${describeCleanupFailures(cleanupResults)}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}

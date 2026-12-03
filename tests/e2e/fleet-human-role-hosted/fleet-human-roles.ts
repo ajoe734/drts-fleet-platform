@@ -40,20 +40,31 @@
  *   role" the only way the product actually supports for this persona
  *   category: deactivate the old membership, then invite the same mailbox
  *   into the same entry with a different roleCode.
+ * - Cross-fleet isolation is proven against a second, real, run-created
+ *   Fleet partner (not a fabricated id -- see expectOtherFleetDashboardDenied),
+ *   with a real, content-bearing positive read first (expectOwnFleetDashboardOwned),
+ *   and every pending invitation/membership/entry/Fleet partner this run
+ *   creates is registered for cleanup at the moment it is created, so a
+ *   mid-run abort still runs bounded cleanup from `main`'s `finally` (see
+ *   runBoundedCleanup in protocol.ts); a cleanup failure fails this run
+ *   independently of whether the journey itself passed.
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   assertNoLeakedSecretsInEvidence,
+  combineRunFailures,
   maskLines,
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
   resolveSiblingScriptPath,
+  runBoundedCleanup,
   syntheticEntrySlug,
   syntheticRunId,
   syntheticStaffPassword,
+  type CleanupTask,
   type InviteIssuedShape,
 } from "./protocol";
 
@@ -109,6 +120,7 @@ async function call(
     body?: unknown;
     appToken?: string;
     stepUpReference?: string;
+    fleetPartnerIdHeader?: string;
   } = {},
 ): Promise<{ status: number; body: unknown }> {
   const headers: Record<string, string> = {
@@ -118,6 +130,8 @@ async function call(
   if (init.appToken) headers["x-drts-authorization"] = `Bearer ${init.appToken}`;
   if (init.stepUpReference)
     headers["x-drts-step-up-reference"] = init.stepUpReference;
+  if (init.fleetPartnerIdHeader)
+    headers["x-fleet-partner-id"] = init.fleetPartnerIdHeader;
   const response = await fetch(new URL(pathname, origin), {
     method: init.method ?? "GET",
     headers,
@@ -347,6 +361,98 @@ async function deactivateMember(
   if (result.status !== 200) throw new Error(`Deactivating the membership returned HTTP ${result.status}`);
 }
 
+/** Final bounded cleanup for a disposable partner entry: deactivate then
+ * revoke (this run's entries are one-shot disposable, so the stronger,
+ * terminal revoke is always authorized), then read the platform-admin
+ * entry list back to confirm the real record now reports status=revoked. */
+async function deactivateAndRevokeEntry(
+  config: Config,
+  adminToken: string,
+  entrySlug: string,
+): Promise<void> {
+  const deactivateStepUp = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    `/api/platform-admin/partner-entries/${entrySlug}/deactivate`,
+    "Deactivate disposable partner entry",
+  );
+  const deactivated = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "deactivate partner entry",
+    `/api/platform-admin/partner-entries/${entrySlug}/deactivate`,
+    { method: "POST", appToken: adminToken, stepUpReference: deactivateStepUp },
+  );
+  if (deactivated.status !== 200)
+    throw new Error(`Deactivating the disposable partner entry returned HTTP ${deactivated.status}`);
+
+  const revokeStepUp = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    `/api/platform-admin/partner-entries/${entrySlug}/revoke`,
+    "Revoke disposable partner entry",
+  );
+  const revoked = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "revoke partner entry",
+    `/api/platform-admin/partner-entries/${entrySlug}/revoke`,
+    { method: "POST", appToken: adminToken, stepUpReference: revokeStepUp },
+  );
+  if (revoked.status !== 200)
+    throw new Error(`Revoking the disposable partner entry returned HTTP ${revoked.status}`);
+
+  const readback = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "partner entry cleanup readback",
+    "/api/platform-admin/partner-entries",
+    { appToken: adminToken },
+  );
+  const items = (readback.body as { data?: { items?: Array<{ entrySlug?: string; status?: string; activeFlag?: boolean }> } })
+    ?.data?.items;
+  const found = items?.find((item) => item.entrySlug === entrySlug);
+  if (readback.status !== 200 || !found || found.status !== "revoked" || found.activeFlag !== false)
+    throw new Error("Partner entry cleanup did not read back status=revoked");
+}
+
+/** Final bounded cleanup for a disposable Fleet partner: set active=false,
+ * then read the record back to confirm the real record now reports
+ * active=false. No step-up rule covers this route (see step-up.policy.ts). */
+async function deactivateFleetPartner(
+  config: Config,
+  adminToken: string,
+  fleetPartnerId: string,
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "deactivate fleet partner",
+    `/api/admin/fleet-partners/${fleetPartnerId}`,
+    { method: "PUT", appToken: adminToken, body: { active: false } },
+  );
+  if (result.status !== 200)
+    throw new Error(`Deactivating the disposable Fleet partner returned HTTP ${result.status}`);
+
+  const readback = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "fleet partner cleanup readback",
+    `/api/admin/fleet-partners/${fleetPartnerId}`,
+    { appToken: adminToken },
+  );
+  const active = (readback.body as { data?: { active?: boolean } })?.data?.active;
+  if (readback.status !== 200 || active !== false)
+    throw new Error("Fleet partner cleanup did not read back active=false");
+}
+
 /** Proves manageFleetHumanRole is correctly scoped to OIDC-linked principals
  * only; invite+accept-with-password staff have no partner_user_identity_link
  * and must always be denied here (see module header). */
@@ -518,6 +624,58 @@ async function getSessionExpectRejected(config: Config, personaToken: string): P
     throw new Error(`Expected a stale/deactivated session to be rejected; got HTTP ${status}`);
 }
 
+/** Proves a persona reading its own real, run-created Fleet partner gets
+ * back a real record carrying that exact fleetPartnerId -- a positive,
+ * content-bearing ownership proof, not merely "no error" on an empty list
+ * (dashboard always echoes fleetPartnerId, even with zero onboarded supply:
+ * see FleetPartnerPortalDashboardRecord in @drts/contracts). */
+async function expectOwnFleetDashboardOwned(
+  config: Config,
+  personaToken: string,
+  fleetPartnerId: string,
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "own-fleet dashboard",
+    "/api/fleet-partner/dashboard",
+    { appToken: personaToken, fleetPartnerIdHeader: fleetPartnerId },
+  );
+  const owned = (result.body as { data?: { fleetPartnerId?: string } })?.data?.fleetPartnerId;
+  if (result.status !== 200 || owned !== fleetPartnerId)
+    throw new Error(
+      `Expected a persona's own Fleet partner dashboard to read back its own real fleetPartnerId; got HTTP ${result.status}`,
+    );
+}
+
+/** Proves the fleet-scope guard denies a persona an explicit, real, and
+ * different Fleet partner's record -- not an unknown/fabricated id, whose
+ * 404 cannot distinguish "missing" from "someone else's", and not merely a
+ * same-fleet role denial or an empty-but-200 list. See
+ * bootstrap-auth.guard.ts assertScopesAllowed: a mismatched
+ * x-fleet-partner-id header against a real other-fleet id is rejected at
+ * the guard, before any subject lookup, with a dedicated error code. */
+async function expectOtherFleetDashboardDenied(
+  config: Config,
+  personaToken: string,
+  otherFleetPartnerId: string,
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "cross-fleet dashboard (expect denial)",
+    "/api/fleet-partner/dashboard",
+    { appToken: personaToken, fleetPartnerIdHeader: otherFleetPartnerId },
+  );
+  const code = (result.body as { error?: { code?: string } })?.error?.code;
+  if (result.status !== 403 || code !== "FLEET_SCOPE_DENIED")
+    throw new Error(
+      `Expected a real, different Fleet partner's dashboard to be denied with 403 FLEET_SCOPE_DENIED; got HTTP ${result.status} ${code ?? ""}`,
+    );
+}
+
 interface Probe {
   label: string;
   stage: string;
@@ -551,10 +709,19 @@ async function main(): Promise<void> {
   const findings: Record<string, string> = {};
   mkdirSync(evidenceDir, { recursive: true });
 
+  const cleanup: CleanupTask[] = [];
+  function registerCleanup(label: string, run: () => Promise<void>): void {
+    cleanup.push({ label, run });
+  }
+
+  let primaryError: unknown = null;
   try {
     const recipientEmail = resolveRecipientEmail();
     const adminToken = await mintAdminSession(config);
     const fleetPartnerId = await createDisposableFleetPartner(config, adminToken, runId);
+    registerCleanup(`deactivate fleet partner (${fleetPartnerId})`, () =>
+      deactivateFleetPartner(config, adminToken, fleetPartnerId),
+    );
     const adminEntry = syntheticEntrySlug(runId, "admin");
     const opsEntry = syntheticEntrySlug(runId, "ops");
     const financeEntry = syntheticEntrySlug(runId, "finance");
@@ -568,6 +735,9 @@ async function main(): Promise<void> {
         fleetPartnerId,
         requestId: `${runId}-${entrySlug}`,
       });
+      registerCleanup(`deactivate+revoke entry ${entrySlug}`, () =>
+        deactivateAndRevokeEntry(config, adminToken, entrySlug),
+      );
     }
     findings.disposable_fixture = `fleetPartnerId=${fleetPartnerId} entries=5`;
 
@@ -589,16 +759,31 @@ async function main(): Promise<void> {
 
     let minUid = 0;
     async function inviteAcceptLogin(
+      targetFleetPartnerId: string,
       entrySlug: string,
       roleCode: string,
       password: string,
     ): Promise<{ token: string; principalId: string; membershipId: string }> {
       const issued = await inviteFleetStaff(config, adminToken, {
-        fleetPartnerId,
+        fleetPartnerId: targetFleetPartnerId,
         entrySlug,
         email: recipientEmail,
         roleCode,
       });
+      // Registered immediately on issuance (membership/invitation already
+      // exist server-side at this point) so a failure anywhere below --
+      // including after accept but before login resolves a session -- still
+      // leaves this persona's pending invitation/membership/sessions bounded
+      // for cleanup. deactivateFleetStaffMembership revokes all three in one
+      // transaction regardless of acceptance state, so calling it is safe
+      // even if this persona never advances past this line.
+      registerCleanup(`deactivate member (${roleCode} @ ${entrySlug})`, () =>
+        deactivateMember(config, adminToken, {
+          fleetPartnerId: targetFleetPartnerId,
+          entrySlug,
+          membershipId: issued.membershipId,
+        }),
+      );
       if (issued.deliveryOutcome !== "sent")
         throw new Error(`Invitation for ${roleCode} at ${entrySlug} was not sent (outcome=${issued.deliveryOutcome})`);
       const observation = pollInvitationMailbox(minUid);
@@ -616,7 +801,7 @@ async function main(): Promise<void> {
     }
 
     for (const persona of personas) {
-      const result = await inviteAcceptLogin(persona.entrySlug, persona.roleCode, persona.password);
+      const result = await inviteAcceptLogin(fleetPartnerId, persona.entrySlug, persona.roleCode, persona.password);
       persona.token = result.token;
       persona.principalId = result.principalId;
       persona.membershipId = result.membershipId;
@@ -639,19 +824,38 @@ async function main(): Promise<void> {
     await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
     findings.role_differences = "admin/ops/finance positive+negative read checks passed";
 
-    for (const persona of personas) {
-      await expectStatus(
-        config,
-        persona.token!,
-        {
-          label: `${persona.label} cross-partner readiness`,
-          stage: `${persona.label}-cross-partner`,
-          pathname: `/api/fleet-partner/readiness/drivers/${runId}-not-a-real-driver`,
-        },
-        [403, 404],
-      );
-    }
-    findings.cross_partner_denied = "3/3 personas denied an out-of-scope driver id";
+    // Cross-fleet isolation, proven against a real second Fleet partner
+    // rather than a fabricated driver id: a fabricated id's 404 cannot
+    // distinguish "missing" from "owned by another real Fleet partner" (see
+    // the gap this replaces). Fleet B is this run's own newly-created,
+    // isolated synthetic fixture -- its ownership is verified first by its
+    // own persona successfully reading its own scope -- before Fleet A's
+    // existing authorized persona is denied that same real record. An
+    // unknown id, a same-fleet role denial, or a merely-empty list would
+    // not count; this asserts the dedicated fleet-scope error code instead.
+    const fleetPartnerIdB = await createDisposableFleetPartner(config, adminToken, `${runId}-b`);
+    registerCleanup(`deactivate fleet partner (${fleetPartnerIdB})`, () =>
+      deactivateFleetPartner(config, adminToken, fleetPartnerIdB),
+    );
+    const entryB = syntheticEntrySlug(runId, "b-admin");
+    await createDisposableEntry(config, adminToken, {
+      tenantId,
+      programId,
+      entrySlug: entryB,
+      fleetPartnerId: fleetPartnerIdB,
+      requestId: `${runId}-${entryB}`,
+    });
+    registerCleanup(`deactivate+revoke entry ${entryB}`, () =>
+      deactivateAndRevokeEntry(config, adminToken, entryB),
+    );
+    const personaBPassword = syntheticStaffPassword();
+    mask(personaBPassword);
+    const personaB = await inviteAcceptLogin(fleetPartnerIdB, entryB, "fleet_partner_admin", personaBPassword);
+
+    await expectOwnFleetDashboardOwned(config, personaB.token, fleetPartnerIdB);
+    await expectOtherFleetDashboardDenied(config, adminPersona.token!, fleetPartnerIdB);
+    findings.cross_partner_denied =
+      "fleet B's own persona read back its own real, content-bearing fleetPartnerId (200); fleet A's persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
 
     await probeManageFleetHumanRoleDenial(config, adminToken, {
       fleetPartnerId,
@@ -671,6 +875,13 @@ async function main(): Promise<void> {
       email: recipientEmail,
       roleCode: "fleet_partner_ops",
     });
+    registerCleanup(`deactivate member (revoke-lifecycle @ ${revokeEntry})`, () =>
+      deactivateMember(config, adminToken, {
+        fleetPartnerId,
+        entrySlug: revokeEntry,
+        membershipId: revokeIssued.membershipId,
+      }),
+    );
     const revokeObservation = pollInvitationMailbox(minUid);
     minUid = revokeObservation.uid;
     await revokeInvitation(config, adminToken, {
@@ -691,14 +902,14 @@ async function main(): Promise<void> {
     // the admin persona's still-needed session above.
     const changeRolePassword = syntheticStaffPassword();
     mask(changeRolePassword);
-    const beforeChange = await inviteAcceptLogin(changeRoleEntry, "fleet_partner_finance", changeRolePassword);
+    const beforeChange = await inviteAcceptLogin(fleetPartnerId, changeRoleEntry, "fleet_partner_finance", changeRolePassword);
     await expectStatus(config, beforeChange.token, { label: "change-role before: drivers (denied)", stage: "change-role-before-drivers", pathname: "/api/fleet-partner/drivers" }, [403]);
     await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: changeRoleEntry, membershipId: beforeChange.membershipId });
     await getSessionExpectRejected(config, beforeChange.token);
     await passwordLoginExpectDenied(config, { email: recipientEmail, password: changeRolePassword, partnerId: changeRoleEntry });
     const afterChangePassword = syntheticStaffPassword();
     mask(afterChangePassword);
-    const afterChange = await inviteAcceptLogin(changeRoleEntry, "fleet_partner_admin", afterChangePassword);
+    const afterChange = await inviteAcceptLogin(fleetPartnerId, changeRoleEntry, "fleet_partner_admin", afterChangePassword);
     await expectStatus(config, afterChange.token, { label: "change-role after: drivers (now allowed)", stage: "change-role-after-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
     findings.lifecycle_change_role =
       "deactivate + re-invite with a new roleCode (no atomic change-role endpoint exists for this persona category): finance->403 drivers, then admin->200 drivers; old session rejected after deactivate";
@@ -717,10 +928,27 @@ async function main(): Promise<void> {
     const evidence = { findings, httpCalls, candidateSha: config.candidateSha, runId };
     assertNoLeakedSecretsInEvidence(evidence, secretsToMask);
     writeFileSync(evidencePath, JSON.stringify(evidence, null, 2) + "\n");
-  } finally {
-    const maskFile = path.join(evidenceDir, "mask-registration.txt");
-    writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
+  } catch (error) {
+    primaryError = error;
   }
+
+  // Runs on every exit path -- success, an assertion failure above, or an
+  // abort mid-invite/mid-accept/mid-login -- so this run's own pending
+  // invitations, memberships, sessions, entries and Fleet partner(s) are
+  // always bounded, never left behind for a later run to collide with. Kept
+  // outside a `finally` so this function's own throw below is never an
+  // unsafe-finally throw masking the try block's real exception.
+  const cleanupResults = await runBoundedCleanup(cleanup);
+  assertNoLeakedSecretsInEvidence(cleanupResults, secretsToMask);
+  writeFileSync(
+    path.join(evidenceDir, "cleanup-evidence.json"),
+    JSON.stringify(cleanupResults, null, 2) + "\n",
+  );
+  const maskFile = path.join(evidenceDir, "mask-registration.txt");
+  writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
+
+  const failureMessage = combineRunFailures(primaryError, cleanupResults);
+  if (failureMessage) throw new Error(failureMessage);
 }
 
 main().catch((error) => {

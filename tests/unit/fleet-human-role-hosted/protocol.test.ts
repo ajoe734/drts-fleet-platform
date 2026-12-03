@@ -2,14 +2,19 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   assertNoLeakedSecretsInEvidence,
+  cleanupAllSucceeded,
+  combineRunFailures,
+  describeCleanupFailures,
   maskLines,
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
   resolveSiblingScriptPath,
+  runBoundedCleanup,
   syntheticEntrySlug,
   syntheticRunId,
   syntheticStaffPassword,
+  type CleanupTask,
 } from "../../e2e/fleet-human-role-hosted/protocol";
 
 describe("syntheticRunId / syntheticEntrySlug", () => {
@@ -167,5 +172,133 @@ describe("requireCandidateShaHeader", () => {
   it("rejects a missing or drifted header", () => {
     expect(() => requireCandidateShaHeader(null, "a".repeat(40))).toThrow(/candidate SHA/);
     expect(() => requireCandidateShaHeader("b".repeat(40), "a".repeat(40))).toThrow(/candidate SHA/);
+  });
+});
+
+describe("runBoundedCleanup", () => {
+  function recordingTask(order: string[], label: string): CleanupTask {
+    return {
+      label,
+      run: async () => {
+        order.push(label);
+      },
+    };
+  }
+
+  it("runs tasks in reverse-of-registration (LIFO) order", async () => {
+    const order: string[] = [];
+    const tasks: CleanupTask[] = [
+      recordingTask(order, "fleet-partner"),
+      recordingTask(order, "entry"),
+      recordingTask(order, "membership"),
+    ];
+    const results = await runBoundedCleanup(tasks);
+    expect(order).toEqual(["membership", "entry", "fleet-partner"]);
+    expect(results.map((result) => result.label)).toEqual([
+      "membership",
+      "entry",
+      "fleet-partner",
+    ]);
+    expect(results.every((result) => result.outcome === "cleaned")).toBe(true);
+  });
+
+  it("records a failing task without skipping the rest, in either order", async () => {
+    const order: string[] = [];
+    const tasks: CleanupTask[] = [
+      recordingTask(order, "first-created"),
+      {
+        label: "second-created (broken)",
+        run: async () => {
+          order.push("second-created (broken)");
+          throw new Error("membership deactivate returned HTTP 500");
+        },
+      },
+      recordingTask(order, "third-created"),
+    ];
+    const results = await runBoundedCleanup(tasks);
+    // Every task still ran, in LIFO order, despite the middle one throwing.
+    expect(order).toEqual([
+      "third-created",
+      "second-created (broken)",
+      "first-created",
+    ]);
+    expect(results).toEqual([
+      { label: "third-created", outcome: "cleaned" },
+      {
+        label: "second-created (broken)",
+        outcome: "failed",
+        error: "membership deactivate returned HTTP 500",
+      },
+      { label: "first-created", outcome: "cleaned" },
+    ]);
+  });
+
+  it("stringifies a non-Error throw instead of losing it", async () => {
+    const results = await runBoundedCleanup([
+      { label: "broken", run: async () => { throw "not an Error instance"; } },
+    ]);
+    expect(results).toEqual([
+      { label: "broken", outcome: "failed", error: "not an Error instance" },
+    ]);
+  });
+
+  it("returns an empty result for no registered tasks", async () => {
+    expect(await runBoundedCleanup([])).toEqual([]);
+  });
+});
+
+describe("cleanupAllSucceeded / describeCleanupFailures", () => {
+  it("is true only when every task cleaned", () => {
+    expect(cleanupAllSucceeded([{ label: "a", outcome: "cleaned" }])).toBe(true);
+    expect(
+      cleanupAllSucceeded([
+        { label: "a", outcome: "cleaned" },
+        { label: "b", outcome: "failed", error: "boom" },
+      ]),
+    ).toBe(false);
+    expect(cleanupAllSucceeded([])).toBe(true);
+  });
+
+  it("describes only the failed tasks, each with its own error", () => {
+    expect(
+      describeCleanupFailures([
+        { label: "a", outcome: "cleaned" },
+        { label: "b", outcome: "failed", error: "HTTP 500" },
+        { label: "c", outcome: "failed" },
+      ]),
+    ).toBe("b: HTTP 500; c: unknown error");
+  });
+
+  it("is empty when nothing failed", () => {
+    expect(describeCleanupFailures([{ label: "a", outcome: "cleaned" }])).toBe("");
+  });
+});
+
+describe("combineRunFailures", () => {
+  it("returns null when the journey succeeded and cleanup fully succeeded", () => {
+    expect(combineRunFailures(null, [{ label: "a", outcome: "cleaned" }])).toBeNull();
+  });
+
+  it("surfaces a cleanup failure even when the primary journey succeeded", () => {
+    const message = combineRunFailures(null, [
+      { label: "a", outcome: "failed", error: "HTTP 500" },
+    ]);
+    expect(message).toBe("cleanup failure: a: HTTP 500");
+  });
+
+  it("preserves the primary failure's own message", () => {
+    const message = combineRunFailures(new Error("invite denied"), [
+      { label: "a", outcome: "cleaned" },
+    ]);
+    expect(message).toBe("primary failure: invite denied");
+  });
+
+  it("never lets a cleanup failure hide the primary failure, or vice versa", () => {
+    const message = combineRunFailures(new Error("invite denied"), [
+      { label: "a", outcome: "failed", error: "HTTP 500" },
+    ]);
+    expect(message).toBe(
+      "primary failure: invite denied; cleanup failure: a: HTTP 500",
+    );
   });
 });
