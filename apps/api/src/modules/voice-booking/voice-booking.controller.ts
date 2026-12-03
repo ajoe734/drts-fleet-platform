@@ -867,7 +867,7 @@ export class VoiceBookingController {
     );
   }
 
-  @Post("recording-confirmation-evidence")
+  @Post("recording-confirmation-evidence/query")
   @OpenRoute()
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,

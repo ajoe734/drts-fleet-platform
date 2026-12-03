@@ -403,7 +403,7 @@ export class VoiceApiClient {
     if (!token) return null;
     const result = await this.request<{ receipt: RecordedConfirmationReceipt | null }>(
       "POST",
-      "/callcenter/voice/recording-confirmation-evidence",
+      "/callcenter/voice/recording-confirmation-evidence/query",
       token,
       binding,
       AbortSignal.timeout(5_000),
