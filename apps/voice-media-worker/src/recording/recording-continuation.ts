@@ -191,16 +191,35 @@ export class RecordingContinuation {
       return recorded;
     }
     const segment = await this.recorder.seal(credential, input);
-    const event = await this.journal.append(voiceSessionId, {
+    await this.appendSealedEvent(voiceSessionId, {
       kind: "segment",
-      eventKey: `segment:${segment.channel}:${segment.startMs}:${segment.endMs}`,
-      scope: { ...scope },
-      payload: { ...segment },
+      eventKey,
+      scope,
+      payload: segment,
     });
-    if (!isDeepStrictEqual(event.payload, segment))
-      throw new RecordingEvidenceError("Recording segment identity changed");
     return segment;
   }
+
+  private async appendSealedEvent(
+    voiceSessionId: string,
+    event: Extract<VoiceRecordingContinuationEvent, { kind: "segment" | "checkpoint" | "closure" }>,
+    retryAfterUnconfirmedWrite?: (error: unknown) => Promise<void>,
+  ): Promise<void> {
+    let saved: VoiceRecordingContinuationEvent;
+    try {
+      saved = await this.journal.append(voiceSessionId, event);
+    } catch (error) {
+      // Read back the exact event when an append loses its reply. This
+      // covers the single delivery of hangup evidence without rewriting audio.
+      const history = await this.journal.read(voiceSessionId, event.scope);
+      if (history.some((row) => isDeepStrictEqual(row, event))) return;
+      if (retryAfterUnconfirmedWrite) return retryAfterUnconfirmedWrite(error);
+      throw error;
+    }
+    if (!isDeepStrictEqual(saved, event))
+      throw new RecordingEvidenceError("Recording journal acknowledgement mismatch");
+  }
+
   async sealConfirmedCheckpoint(
     voiceSessionId: string,
     ledger: RecordingConfirmationLedger,
@@ -306,7 +325,7 @@ export class RecordingContinuation {
     // closure's checkpoint index. Confirmation proof remains a separate gate.
     // The immutable checkpoint reader is shared with final verification.
     await new ImmutableRecordingManifests(this.store).read(scope, ref);
-    await this.journal.append(voiceSessionId, {
+    await this.appendSealedEvent(voiceSessionId, {
       kind: "checkpoint",
       eventKey: `checkpoint:${ref.objectKey}:${ref.objectVersion}`,
       scope: { ...scope },
@@ -347,9 +366,7 @@ export class RecordingContinuation {
       };
     };
     const event = await snapshot();
-    try {
-      await this.journal.append(voiceSessionId, event);
-    } catch (error) {
+    await this.appendSealedEvent(voiceSessionId, event, async (error) => {
       const refreshed = await snapshot();
       const { checkpointRefs: before, ...originalClose } = event.payload;
       const { checkpointRefs: after, ...currentClose } = refreshed.payload;
@@ -362,8 +379,8 @@ export class RecordingContinuation {
       ) {
         throw error;
       }
-      await this.journal.append(voiceSessionId, refreshed);
-    }
+      await this.appendSealedEvent(voiceSessionId, refreshed);
+    });
   }
   async finalize(
     voiceSessionId: string,
@@ -386,57 +403,79 @@ export class RecordingContinuation {
       voiceRecordingContinuationEventSchema.parse(e),
     );
     const closure = events.find((e) => e.kind === "closure");
-    if (!closure || closure.kind !== "closure")
+    if (!closure || closure.kind !== "closure" || closure.eventKey !== "closure" ||
+        !isDeepStrictEqual(closure.scope, scope))
       throw new RecordingEvidenceError("Durable call closure unavailable");
     const adapter = new MediaRecordingAdapter(this.store, {
       resolve: async () => structuredClone(closure.payload),
     });
-    const saved = events.find((e) => e.kind === "finalized");
-    if (saved?.kind === "finalized") {
-      await adapter.readFinalRecording(scope, saved.payload.manifestRef);
-      await assertAdmission();
-      return voiceRecordingFinalizationSchema.parse(saved.payload);
-    }
     const segments = events
       .filter((e) => e.kind === "segment")
       .map((e) => e.payload as RecorderSegment);
+    const { endMs, ...terminalEvidence } = closure.payload;
+    const coverage: VoiceRecordingFinalization["coverage"] = {
+      startMs: 0,
+      endMs,
+      channels: ["inbound", "outbound"],
+      closedEventId: terminalEvidence.closedEventId,
+      endedAt: terminalEvidence.endedAt,
+    };
+    const mismatch = "Durable recording finalization does not match closure";
+    const verifyManifest = async (ref: RecordingManifestRef) => {
+      const manifest = await adapter.readFinalRecording(scope, ref);
+      if (manifest.endMs !== endMs ||
+          !isDeepStrictEqual(manifest.finalization, terminalEvidence) ||
+          !isDeepStrictEqual(manifest.segments, segments))
+        throw new RecordingEvidenceError(mismatch);
+    };
+    const verifySaved = async (
+      saved: Extract<VoiceRecordingContinuationEvent, { kind: "finalized" }>,
+    ) => {
+      const payload = voiceRecordingFinalizationSchema.parse(saved.payload);
+      if (saved.eventKey !== "finalized" ||
+          !isDeepStrictEqual(saved.scope, scope) ||
+          !isDeepStrictEqual(payload.scope, scope) ||
+          payload.recordingId !== scope.recordingId ||
+          !isDeepStrictEqual(payload.coverage, coverage))
+        throw new RecordingEvidenceError(mismatch);
+      await verifyManifest(payload.manifestRef);
+      await assertAdmission();
+      return payload;
+    };
+    const saved = events.find((e) => e.kind === "finalized");
+    if (saved?.kind === "finalized") return verifySaved(saved);
+
     const result = await adapter.sealFinalRecording({ scope, segments });
     // seal() includes immutable manifest/audio readback. Re-read the final
     // version before persisting its fixed identity for response-loss recovery.
-    const manifest = await adapter.readFinalRecording(
-      scope,
-      result.manifestRef,
-    );
+    await verifyManifest(result.manifestRef);
     const final = voiceRecordingFinalizationSchema.parse({
       scope,
       recordingId: scope.recordingId,
       manifestRef: result.manifestRef,
-      coverage: {
-        startMs: 0,
-        endMs: manifest.endMs,
-        channels: ["inbound", "outbound"],
-        closedEventId: result.closedEventId,
-        endedAt: result.endedAt,
-      },
+      coverage,
       verifiedAt: new Date().toISOString(),
     });
+    const event: VoiceRecordingContinuationEvent = {
+      kind: "finalized",
+      eventKey: "finalized",
+      scope: { ...scope },
+      payload: final,
+      ...(authority ? { authority } : {}),
+    };
+    let acknowledged: VoiceRecordingContinuationEvent;
     try {
-      await this.journal.append(voiceSessionId, {
-        kind: "finalized",
-        eventKey: "finalized",
-        scope: { ...scope },
-        payload: final,
-        ...(authority ? { authority } : {}),
-      });
+      acknowledged = await this.journal.append(voiceSessionId, event);
     } catch (error) {
       const recovered = (await this.journal.read(voiceSessionId, scope)).find(
         (e) => e.kind === "finalized",
       );
       if (!recovered || recovered.kind !== "finalized") throw error;
-      await adapter.readFinalRecording(scope, recovered.payload.manifestRef);
-      await assertAdmission();
-      return voiceRecordingFinalizationSchema.parse(recovered.payload);
+      return verifySaved(recovered);
     }
+    if (!isDeepStrictEqual(acknowledged, event))
+      throw new RecordingEvidenceError("Recording journal acknowledgement mismatch");
+    await assertAdmission();
     return final;
   }
 }

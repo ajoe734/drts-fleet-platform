@@ -30,6 +30,7 @@ import {
 import type { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceCheckpointRepository } from "../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
 import { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import { FirstPartyVoiceMediaRecordingAdapter } from "../../../apps/api/src/modules/voice-booking/voice-media-recording.adapter";
 
 import { GcsObjectStoreClient } from "../../../apps/voice-media-worker/src/recording/gcs-object-store-client";
 import { ObjectStoreRecorderObjectStore } from "../../../apps/voice-media-worker/src/recording/object-store-recorder";
@@ -495,6 +496,70 @@ describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-id
   });
 });
 
+describe("UV-REC-002 API finalize work boundary", () => {
+  it.each(["valid", "different authority session", "different closure key", "different closure scope",
+    "different finalized key", "different finalized scope"] as const)("validates the API finalization boundary (%s)", async (scenario) => {
+    const sessionId = "fixture-finalize-session";
+    const wrongScope = { ...SCOPE, legId: "fixture-other-leg" };
+    const expected = {
+      scope: SCOPE,
+      recordingId: SCOPE.recordingId,
+      manifestRef: {
+        objectKey: "fixture-private/manifest",
+        objectVersion: "4",
+        checksum: "a".repeat(64),
+        byteLength: 500,
+        durableAt: END,
+      },
+      coverage: { startMs: 0, endMs: 1_000, channels: ["inbound", "outbound"], closedEventId: "fixture-close-1", endedAt: END },
+      verifiedAt: END,
+    };
+    const readRecordingContinuation = vi.fn()
+      .mockResolvedValueOnce([{
+        kind: "closure",
+        eventKey: scenario === "different closure key" ? "other-close" : "closure",
+        scope: scenario === "different closure scope" ? wrongScope : SCOPE,
+        payload: { endMs: 1_000, closedEventId: "fixture-close-1", endedAt: END, checkpointRefs: [] },
+      }])
+      .mockResolvedValueOnce([{
+        kind: "finalized",
+        eventKey: scenario === "different finalized key" ? "other-final" : "finalized",
+        scope: scenario === "different finalized scope" ? wrongScope : SCOPE,
+        payload: expected,
+      }]);
+    const repository = {
+      resolveRecordingContinuationScope: async () => SCOPE,
+      readRecordingContinuation,
+    } as unknown as VoiceBookingRepository;
+    const authority = { resolve: vi.fn(async () => ({
+      sessionId: scenario === "different authority session" ? "fixture-other-session" : sessionId,
+      callAuthorityToken: "test-finalize-token",
+    })) };
+    const fetchImpl = vi.fn(async () => Response.json(expected));
+    const adapter = new FirstPartyVoiceMediaRecordingAdapter(repository, authority, {
+      baseUrl: "https://recording-worker.example.invalid",
+      internalKey: "test-internal-key",
+      fetchImpl,
+    });
+    const finalization = adapter.finalizeRecording({ voiceSessionId: sessionId, scope: SCOPE });
+    if (scenario === "valid") {
+      await expect(finalization).resolves.toEqual(expected);
+      expect(fetchImpl).toHaveBeenCalledWith(new URL("https://recording-worker.example.invalid/recording/finalize"),
+        expect.objectContaining({ redirect: "error", body: JSON.stringify({ sessionId, callAuthorityToken: "test-finalize-token" }) }));
+      expect(readRecordingContinuation).toHaveBeenCalledTimes(2);
+    } else if (scenario === "different authority session") {
+      await expect(finalization).rejects.toThrow("voice_recording_finalize_session_mismatch");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } else if (scenario === "different closure key" || scenario === "different closure scope") {
+      await expect(finalization).rejects.toThrow("voice_recording_closure_unavailable");
+      expect(authority.resolve).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } else {
+      await expect(finalization).rejects.toThrow("voice_recording_final_manifest_not_journaled");
+    }
+  });
+});
+
 describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize over a real GcsObjectStoreClient", () => {
   function makeHarness(session = "session-fixture", gateway?: EventEmitter) {
     const storage = new FakeGcsStorage();
@@ -562,6 +627,7 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       (rows as { kind: string }[]).filter((event) => event.kind === kind).length;
     return {
       storage,
+      journal,
       continuation,
       session,
       fork,
@@ -904,6 +970,60 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     expect(h.count("closure")).toBe(0);
   });
 
+  it("closes both tracks after a committed segment loses its append reply, without a second PBX event", async () => {
+    const gateway = new EventEmitter();
+    const h = makeHarness("pbx-lost-segment-reply", gateway);
+    const append = h.journal.append.bind(h.journal);
+    let lostReplies = 0;
+    vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
+      const saved = await append(id, event);
+      if (event.kind === "segment" && event.payload.channel === "outbound") {
+        lostReplies++;
+        throw new Error("segment append response lost");
+      }
+      return saved;
+    });
+    const sessionId = h.session;
+    const recorder = h.continuation.attach(sessionId, SCOPE);
+    try {
+      for (const [channel, sample] of [["in", 3], ["out", 7]] as const) {
+        gateway.emit("call.recording_segment_ready", {
+          sessionId, channel, bytes: new Uint8Array(16_000).fill(sample),
+          durationMs: 1_000, recordingStartedAt: START,
+          name: `terminal-${channel}`, pairedCaptureId: "fixture-terminal",
+        });
+      }
+      gateway.emit("call.ended", { channelId: "fixture-carrier", sessionId });
+      gateway.emit("call.recording_call_ended", { sessionId, endedAt: END });
+      await vi.waitFor(() => expect(h.count("closure")).toBe(1));
+      expect(lostReplies).toBe(1);
+      expect(h.count("segment")).toBe(2);
+      expect(h.writes()).toBe(2);
+      await expect(h.continuation.finalize(sessionId, SCOPE)).resolves.toMatchObject({
+        coverage: { endMs: 1_000, channels: ["inbound", "outbound"] },
+      });
+    } finally {
+      recorder.close();
+    }
+  });
+
+  it.each(["absent", "other generation", "wrong ACK key"] as const)(
+    "does not acknowledge a segment without the exact journal event (%s)", async (scenario) => {
+      const h = makeHarness();
+      const append = h.journal.append.bind(h.journal);
+      vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
+        if (event.kind !== "segment") throw new Error("unexpected event kind");
+        if (scenario === "wrong ACK key") return { ...event, eventKey: "different-key" };
+        if (scenario === "other generation") {
+          await append(id, { ...event, payload: { ...event.payload, objectVersion: "other" } });
+        }
+        throw new Error("segment append response lost");
+      });
+      await expect(h.fork("inbound", 7)).rejects.toThrow();
+      expect(h.count("closure")).toBe(0);
+    },
+  );
+
   it("seals after GCS recovers from a failed read at hangup without a second PBX event", async () => {
     const gateway = new EventEmitter();
     const h = makeHarness("pbx-closure-retry", gateway);
@@ -964,7 +1084,106 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     expect(h.count("finalized")).toBe(1);
   });
 
-  it.each(["published before closure", "published during closure", "closure identity changed"])("joins the trusted closure to its API-recorded checkpoint index (%s)", async (scenario) => {
+  it.each(["different ACK", "different coverage", "matching concurrent"] as const)(
+    "validates the final journal acknowledgement and recovery (%s)",
+    async (scenario) => {
+      const h = makeHarness();
+      h.setAuthorizedChannels(["inbound", "outbound"]);
+      await h.fork("inbound", 1);
+      await h.fork("outbound", 9);
+      h.setClosureCredential("fixture-verified-close");
+      await h.closeWith("fixture-verified-close");
+      const append = h.journal.append.bind(h.journal);
+      const verifiedAt = "2026-12-02T12:00:00.000Z";
+      vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
+        if (event.kind !== "finalized") return append(id, event);
+        if (scenario === "different ACK") return { ...event, eventKey: "other-finalized" };
+        const payload = scenario === "different coverage"
+          ? { ...event.payload, coverage: { ...event.payload.coverage, closedEventId: "other-close" } }
+          : { ...event.payload, verifiedAt };
+        await append(id, { ...event, payload });
+        throw new Error("final journal append response lost");
+      });
+      const final = h.continuation.finalize(h.session, SCOPE);
+      if (scenario === "matching concurrent") {
+        await expect(final).resolves.toMatchObject({
+          verifiedAt, coverage: { closedEventId: "fixture-close-1" },
+        });
+        expect(h.count("finalized")).toBe(1);
+      } else {
+        await expect(final).rejects.toThrow(
+          scenario === "different ACK"
+            ? "Recording journal acknowledgement mismatch"
+            : "Durable recording finalization does not match closure",
+        );
+      }
+    },
+  );
+
+  it("validates final journal replay against the closure inside the immutable manifest", async () => {
+    const h = makeHarness();
+    h.setAuthorizedChannels(["inbound", "outbound"]);
+    const segments = [await h.fork("inbound", 1), await h.fork("outbound", 9)];
+    h.setClosureCredential("fixture-verified-close");
+    await h.closeWith("fixture-verified-close");
+    await h.continuation.finalize(h.session, SCOPE);
+    const manifestRef = await new ImmutableRecordingManifests(
+      new ObjectStoreRecorderObjectStore(makeGcsClient(h.storage)),
+    ).seal({
+      schemaVersion: 1,
+      scope: SCOPE,
+      segments,
+      startMs: 0,
+      endMs: 1_000,
+      finalization: { closedEventId: "other-close", endedAt: END, checkpointRefs: [] },
+    });
+    const history = await h.journal.read(h.session, SCOPE);
+    vi.spyOn(h.journal, "read").mockResolvedValue(history.map((event) =>
+      event.kind === "finalized" ? { ...event, payload: { ...event.payload, manifestRef } } : event,
+    ));
+    const writes = h.writes();
+    await expect(h.continuation.finalize(h.session, SCOPE))
+      .rejects.toThrow("Durable recording finalization does not match closure");
+    expect(h.writes()).toBe(writes);
+  });
+
+  it.each(["durable", "absent", "different close", "wrong ACK key"] as const)(
+    "requires the exact journal event after a closure append incident (%s)",
+    async (incident) => {
+      const h = makeHarness();
+      h.setAuthorizedChannels(["inbound", "outbound"]);
+      await h.fork("inbound", 1);
+      await h.fork("outbound", 9);
+      h.setClosureCredential("fixture-verified-close");
+      const append = h.journal.append.bind(h.journal);
+      const appendSpy = vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
+        if (event.kind !== "closure") return append(id, event);
+        if (incident === "wrong ACK key") return { ...event, eventKey: "other-close" };
+        if (incident === "durable") await append(id, event);
+        if (incident === "different close") {
+          await append(id, { ...event, payload: { ...event.payload, closedEventId: "other-close" } });
+        }
+        throw new Error("closure append response lost");
+      });
+
+      const writes = h.writes();
+      const closing = h.closeWith("fixture-verified-close");
+      if (incident === "durable") {
+        await expect(closing).resolves.toBeUndefined();
+        expect(h.count("closure")).toBe(1);
+      } else {
+        await expect(closing).rejects.toThrow(
+          incident === "wrong ACK key"
+            ? "Recording journal acknowledgement mismatch"
+            : "closure append response lost",
+        );
+      }
+      expect(appendSpy).toHaveBeenCalledTimes(1);
+      expect(h.writes()).toBe(writes);
+    },
+  );
+
+  it.each(["published before closure", "checkpoint reply lost", "published during closure", "closure retry reply lost", "closure identity changed"])("joins the trusted closure to its API-recorded checkpoint index (%s)", async (scenario) => {
     const storage = new FakeGcsStorage();
     const client = makeGcsClient(storage);
     const store = new ObjectStoreRecorderObjectStore(client);
@@ -980,6 +1199,9 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
           throw new Error("voice_recording_closure_checkpoint_index_changed");
         }
         rows.push(structuredClone(event));
+        if ((scenario === "checkpoint reply lost" && event.kind === "checkpoint") ||
+          (scenario === "closure retry reply lost" && event.kind === "closure"))
+          throw new Error("journal append response lost");
         return structuredClone(event) as never;
       },
     };
@@ -1043,7 +1265,7 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
     ).toBe(0);
 
-    if (scenario === "published before closure") {
+    if (scenario === "published before closure" || scenario === "checkpoint reply lost") {
       await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
     } else {
       closureCheckpointRefs = [];

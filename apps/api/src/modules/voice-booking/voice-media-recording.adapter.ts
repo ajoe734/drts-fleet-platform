@@ -76,10 +76,10 @@ export class FirstPartyVoiceMediaRecordingAdapter implements VoiceMediaRecording
   async finalizeRecording(
     params: FinalizeRecordingParams,
   ): Promise<VoiceRecordingFinalization> {
-    if (!params.voiceSessionId)
-      throw new Error("voice_recording_session_required");
+    const sessionId = params.voiceSessionId;
+    if (!sessionId) throw new Error("voice_recording_session_required");
     const scope = await this.repository.resolveRecordingContinuationScope(
-      params.voiceSessionId,
+      sessionId,
     );
     if (
       scope.brandId !== params.scope.brandId ||
@@ -89,25 +89,30 @@ export class FirstPartyVoiceMediaRecordingAdapter implements VoiceMediaRecording
       (params.scope.legId && scope.legId !== params.scope.legId)
     )
       throw new Error("voice_recording_context_mismatch");
-    const events = await this.repository.readRecordingContinuation(
-      params.voiceSessionId,
-      scope,
-    );
+    const events = await this.repository.readRecordingContinuation(sessionId, scope);
     const closed = events.find((e) => e.kind === "closure");
-    if (!closed || closed.kind !== "closure")
+    if (
+      !closed ||
+      closed.kind !== "closure" ||
+      closed.eventKey !== "closure" ||
+      !isDeepStrictEqual(closed.scope, scope)
+    )
       throw new Error("voice_recording_closure_unavailable");
-    const access = await this.authority.resolve({ ...params, scope });
+    const access = await this.authority.resolve({ ...params, voiceSessionId: sessionId, scope });
+    if (access.sessionId !== sessionId)
+      throw new Error("voice_recording_finalize_session_mismatch");
     const response = await (this.config.fetchImpl ?? fetch)(
       new URL("/recording/finalize", this.config.baseUrl),
       {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           "x-drts-internal-key": this.config.internalKey,
         },
         // Segments and closure come from the durable producer journal, not body.
         body: JSON.stringify({
-          sessionId: access.sessionId,
+          sessionId,
           callAuthorityToken: access.callAuthorityToken,
         }),
         signal: AbortSignal.timeout(8000),
@@ -123,12 +128,14 @@ export class FirstPartyVoiceMediaRecordingAdapter implements VoiceMediaRecording
     )
       throw new Error("voice_recording_closure_mismatch");
     const durable = (
-      await this.repository.readRecordingContinuation(
-        params.voiceSessionId,
-        scope,
-      )
+      await this.repository.readRecordingContinuation(sessionId, scope)
     ).find((e) => e.kind === "finalized");
-    if (!durable || !isDeepStrictEqual(durable.payload, final))
+    if (
+      !durable ||
+      durable.eventKey !== "finalized" ||
+      !isDeepStrictEqual(durable.scope, scope) ||
+      !isDeepStrictEqual(durable.payload, final)
+    )
       throw new Error("voice_recording_final_manifest_not_journaled");
     return final;
   }
