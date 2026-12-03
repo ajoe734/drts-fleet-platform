@@ -72,15 +72,96 @@ export function assertNoLeakedSecretsInEvidence(
   }
 }
 
+/**
+ * Every real API response crosses the global SnakeCaseInterceptor
+ * (apps/api/src/common/snake-case.interceptor.ts, registered as an
+ * APP_INTERCEPTOR, so it applies to every route and every error envelope
+ * via SnakeCaseExceptionFilter): `actorType` becomes `actor_type`,
+ * `fleetPartnerId` becomes `fleet_partner_id`, and so on, recursively.
+ * Every parser in this module reads camelCase, so this must run on every
+ * response body before any field access -- same idiom as
+ * tests/e2e/system-remediation/sr-live-map-001/wire-response.ts's
+ * normalizeApiResponse. The regex only matches an underscore followed by
+ * a lowercase letter, so an already-camelCase body (or a plain string
+ * value) passes through unchanged -- safe to apply unconditionally.
+ */
+export function normalizeApiResponse(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeApiResponse);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        key.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+        normalizeApiResponse(item),
+      ]),
+    );
+  }
+  return value;
+}
+
+export interface DriverFleetAffiliationRef {
+  driverId: string;
+  fleetPartnerId: string;
+  effectiveFrom: string;
+  effectiveUntil: string | null;
+}
+
+/** Mirrors supply-readiness.service.ts's own isAffiliationActive check for
+ * the driver shape (DriverFleetAffiliationRecord has no `status` field,
+ * only effectiveFrom/effectiveUntil): the admin driver-affiliation list
+ * can include rows whose window has not started yet or has already
+ * ended, so matching only on ids would accept a real but currently
+ * inactive affiliation as "owned," when the real readiness scoping would
+ * not. */
+export function isDriverAffiliationCurrentlyActive(
+  affiliation: DriverFleetAffiliationRef,
+  now: string,
+): boolean {
+  if (affiliation.effectiveFrom > now) return false;
+  if (affiliation.effectiveUntil !== null && affiliation.effectiveUntil < now) return false;
+  return true;
+}
+
 export interface InviteIssuedShape {
   invitationId: string;
   membershipId: string;
   principalId: string;
   roleCode: string;
+  expiresAt: string;
   deliveryOutcome: "sent" | "unavailable" | "failed";
 }
 
-/** Validates the real inviteFleetStaff envelope shape against its contract. */
+export interface InviteIssuedIds {
+  invitationId: string;
+  membershipId: string;
+}
+
+/** Lenient extraction of just the ids a 201 response already proves were
+ * created, usable even when the full envelope (parseInviteIssuedResponse)
+ * would reject the same response for a missing/invalid field elsewhere
+ * (e.g. expiresAt): the server already created a real invitation and
+ * membership once 201 is returned, so cleanup must be registrable from
+ * these ids before the stricter shape check runs, not only after it
+ * succeeds -- otherwise a shape defect in an unrelated field would leak
+ * the real invitation/membership this run caused to exist. */
+export function parseInviteIssuedIds(body: unknown): InviteIssuedIds | null {
+  const data = (body as { data?: Record<string, unknown> } | null)?.data;
+  const invitation = data?.invitation as Record<string, unknown> | undefined;
+  const member = data?.member as Record<string, unknown> | undefined;
+  if (
+    typeof invitation?.invitationId !== "string" ||
+    !invitation.invitationId ||
+    typeof member?.membershipId !== "string" ||
+    !member.membershipId
+  )
+    return null;
+  return { invitationId: invitation.invitationId, membershipId: member.membershipId };
+}
+
+/** Validates the real inviteFleetStaff envelope shape against its contract.
+ * `expiresAt` is required: the mailbox observer binds the mail it selects
+ * to this exact value (see requireMatchingInvitationExpiry), so a stale
+ * mail left over from an earlier aborted run -- which carries a different,
+ * already-past expiresAt -- is rejected instead of silently accepted. */
 export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
   const data = (body as { data?: Record<string, unknown> } | null)?.data;
   const invitation = data?.invitation as Record<string, unknown> | undefined;
@@ -91,6 +172,8 @@ export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
     typeof invitation.invitationId !== "string" ||
     !invitation.invitationId ||
     typeof invitation.roleCode !== "string" ||
+    typeof invitation.expiresAt !== "string" ||
+    !invitation.expiresAt ||
     !member ||
     typeof member.membershipId !== "string" ||
     !member.membershipId ||
@@ -106,8 +189,51 @@ export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
     membershipId: member.membershipId,
     principalId: member.principalId,
     roleCode: invitation.roleCode,
+    expiresAt: invitation.expiresAt,
     deliveryOutcome: data.deliveryOutcome as InviteIssuedShape["deliveryOutcome"],
   };
+}
+
+export type SecondFleetFixtureResolution =
+  | { ok: true; fleetPartnerId: string; readinessDriverId: string }
+  | { ok: false; missing: string[] };
+
+/** This run creates no second Fleet partner and no fourth persona (that
+ * would be a new account, which this task's own prompt forbids); a real
+ * cross-fleet negative control instead needs an already-existing,
+ * already-approved second Fleet partner id and one of its real readiness
+ * subjects (a driver id) supplied from outside this run. Pure so the
+ * caller can run this deterministic check -- and fail closed on it --
+ * before resolving the invite mailbox or minting an admin session, let
+ * alone writing anything. Returns which named input is missing rather
+ * than throwing, so the caller can report it concretely. */
+export function resolveSecondFleetFixtureRefs(
+  fleetPartnerId: string | undefined,
+  readinessDriverId: string | undefined,
+): SecondFleetFixtureResolution {
+  const normalizedFleetPartnerId = fleetPartnerId?.trim();
+  const normalizedDriverId = readinessDriverId?.trim();
+  const missing: string[] = [];
+  if (!normalizedFleetPartnerId) missing.push("FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID");
+  if (!normalizedDriverId) missing.push("FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID");
+  if (missing.length > 0) return { ok: false, missing };
+  return { ok: true, fleetPartnerId: normalizedFleetPartnerId!, readinessDriverId: normalizedDriverId! };
+}
+
+/** Binds a polled mailbox observation to the specific invitation that was
+ * just issued, by its server-assigned expiresAt, instead of trusting IMAP
+ * UID order alone: a stale, already-expired invitation mail left over from
+ * an earlier aborted run would carry a different expiresAt and must never
+ * be accepted in this run's place. */
+export function requireMatchingInvitationExpiry(
+  observedExpiresAt: string,
+  expectedExpiresAt: string,
+): void {
+  if (observedExpiresAt !== expectedExpiresAt) {
+    throw new Error(
+      "Mailbox observation's invitation does not match this run's own issued invitation (expiresAt mismatch) -- refusing a possibly stale mail",
+    );
+  }
 }
 
 export interface SessionIdentityShape {
@@ -153,4 +279,80 @@ export function requireCandidateShaHeader(
       "Deployed candidate SHA changed mid-run; aborting rather than trusting stale evidence",
     );
   }
+}
+
+export interface CleanupTask {
+  label: string;
+  run: () => Promise<void>;
+}
+
+export interface CleanupOutcome {
+  label: string;
+  outcome: "cleaned" | "failed";
+  error?: string;
+}
+
+/**
+ * Runs every registered cleanup task in reverse-of-registration (LIFO)
+ * order, so an object created later in the run (e.g. a membership) is
+ * cleaned before the object it depends on (e.g. its entry or Fleet
+ * partner). Each task's own failure is caught and recorded instead of
+ * aborting the remaining cleanup, so one broken task cannot strand this
+ * run's other disposable objects. Call this from a `finally` block so it
+ * also runs when the main journey aborts partway through.
+ */
+export async function runBoundedCleanup(
+  tasks: readonly CleanupTask[],
+): Promise<CleanupOutcome[]> {
+  const results: CleanupOutcome[] = [];
+  for (const task of [...tasks].reverse()) {
+    try {
+      await task.run();
+      results.push({ label: task.label, outcome: "cleaned" });
+    } catch (error) {
+      results.push({
+        label: task.label,
+        outcome: "failed",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return results;
+}
+
+export function cleanupAllSucceeded(
+  results: readonly CleanupOutcome[],
+): boolean {
+  return results.every((result) => result.outcome === "cleaned");
+}
+
+export function describeCleanupFailures(
+  results: readonly CleanupOutcome[],
+): string {
+  return results
+    .filter((result) => result.outcome === "failed")
+    .map((result) => `${result.label}: ${result.error ?? "unknown error"}`)
+    .join("; ");
+}
+
+/**
+ * Combines the main journey's own failure (if any) with any cleanup
+ * failure into a single message, so a cleanup failure is never silently
+ * absorbed by an otherwise-successful journey and never hides a real
+ * journey failure behind a `finally` block's own throw.
+ */
+export function combineRunFailures(
+  primaryError: unknown,
+  cleanupResults: readonly CleanupOutcome[],
+): string | null {
+  const parts: string[] = [];
+  if (primaryError) {
+    parts.push(
+      `primary failure: ${primaryError instanceof Error ? primaryError.message : String(primaryError)}`,
+    );
+  }
+  if (!cleanupAllSucceeded(cleanupResults)) {
+    parts.push(`cleanup failure: ${describeCleanupFailures(cleanupResults)}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
 }
