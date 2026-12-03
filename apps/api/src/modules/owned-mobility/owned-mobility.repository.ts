@@ -1617,6 +1617,7 @@ export class OwnedMobilityRepository {
         : null;
     return {
       order: current.order,
+      aggregateVersion: current.aggregateVersion,
       assignmentVersion: Number(versions.rows[0]!.count),
       referralPassengerSubjectRef:
         referralRoute?.rows[0]?.passenger_subject_ref ?? null,
@@ -1884,9 +1885,11 @@ export class OwnedMobilityRepository {
       "ops.phase1_dispatch_jobs",
     );
 
-    const orderResult = await executor.query<JsonRecordRow>(
+    const orderResult = await executor.query<
+      JsonRecordRow & { aggregate_version?: number }
+    >(
       `
-        SELECT record
+        SELECT record, aggregate_version
         FROM ops.phase1_owned_orders
         WHERE order_id = $1
         LIMIT 1
@@ -1900,10 +1903,14 @@ export class OwnedMobilityRepository {
         `Owned order ${task.orderId} missing for driver task ${taskId}.`,
       );
     }
-    const order = this.parseRecord<OwnedOrderRecord>(
+    const parsedOrder = this.parseRecord<OwnedOrderRecord>(
       orderRow.record,
       "ops.phase1_owned_orders",
     );
+    const order =
+      orderRow.aggregate_version != null
+        ? { ...parsedOrder, aggregateVersion: orderRow.aggregate_version }
+        : parsedOrder;
 
     if (
       order.orderId !== assignment.orderId ||

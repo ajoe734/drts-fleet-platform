@@ -4,6 +4,7 @@ import {
   type DriverTaskRecord,
   type OwnedOrderRecord,
   type WaypointRecord,
+  type WaypointRouteRevision,
 } from "@drts/contracts";
 
 export type DriverNavigationTarget =
@@ -438,6 +439,138 @@ export function getDriverRouteAuthorityCopy(
   };
 }
 
+function matchesOwnedTravelRoute(
+  task: DriverTaskRecord | null,
+  waypoints: WaypointRecord[],
+  places: Array<AddressPayload | undefined>,
+  canonicalOrder: OwnedOrderRecord | null,
+): boolean {
+  const samePlace = (
+    point: Pick<WaypointRecord, "address" | "lat" | "lng">,
+    place:
+      | AddressPayload
+      | Pick<WaypointRecord, "address" | "lat" | "lng">
+      | undefined,
+  ) =>
+    place != null &&
+    point.address === place.address &&
+    point.lat === place.lat &&
+    point.lng === place.lng;
+
+  const hasHistory =
+    task?.routeRevision !== undefined ||
+    task?.routeHistory !== undefined ||
+    waypoints.some((point) => point?.routeRevision !== undefined) ||
+    canonicalOrder?.routeRevision !== undefined ||
+    canonicalOrder?.routeHistory !== undefined;
+  if (!hasHistory) {
+    // Legacy tasks retain their original exact-current-route reconciliation.
+    return (
+      waypoints.length === places.length &&
+      waypoints.every(
+        (point, index) =>
+          point.sequence === index && samePlace(point, places[index]),
+      )
+    );
+  }
+  const revision = task?.routeRevision;
+  const history = task?.routeHistory;
+  if (
+    !task?.routeProvided ||
+    !Number.isSafeInteger(revision) ||
+    revision == null ||
+    revision < 1 ||
+    !Array.isArray(history) ||
+    history.length !== revision ||
+    waypoints.length !== places.length
+  ) {
+    return false;
+  }
+
+  const completeSnapshot = (snapshot: WaypointRouteRevision, index: number) =>
+    snapshot?.revision === index + 1 &&
+    Array.isArray(snapshot.waypoints) &&
+    snapshot.waypoints.length === places.length &&
+    snapshot.waypoints.every(
+      (point, sequence) =>
+        point != null &&
+        point.sequence === sequence &&
+        typeof point.label === "string" &&
+        typeof point.address === "string" &&
+        typeof point.lat === "number" &&
+        Number.isFinite(point.lat) &&
+        Math.abs(point.lat) <= 90 &&
+        typeof point.lng === "number" &&
+        Number.isFinite(point.lng) &&
+        Math.abs(point.lng) <= 180,
+    );
+  if (!history.every(completeSnapshot)) return false;
+
+  if (
+    (canonicalOrder?.routeRevision !== undefined) !==
+    (canonicalOrder?.routeHistory !== undefined)
+  ) {
+    return false;
+  }
+  if (
+    canonicalOrder?.routeRevision !== undefined &&
+    canonicalOrder.routeRevision !== revision
+  ) {
+    return false;
+  }
+  if (canonicalOrder?.routeHistory !== undefined) {
+    if (
+      !Array.isArray(canonicalOrder.routeHistory) ||
+      canonicalOrder.routeHistory.length !== history.length ||
+      canonicalOrder.routeHistory.some(
+        (entry, index) =>
+          !entry ||
+          entry.revision !== history[index]!.revision ||
+          !Array.isArray(entry.waypoints) ||
+          entry.waypoints.length !== history[index]!.waypoints.length ||
+          entry.waypoints.some(
+            (point, seq) =>
+              !point ||
+              point.sequence !== history[index]!.waypoints[seq]!.sequence ||
+              point.label !== history[index]!.waypoints[seq]!.label ||
+              !samePlace(point, history[index]!.waypoints[seq]),
+          ),
+      )
+    ) {
+      return false;
+    }
+  }
+
+  const latest = history[history.length - 1];
+  if (
+    !latest ||
+    !latest.waypoints.every((point, index) => samePlace(point, places[index]))
+  ) {
+    return false;
+  }
+
+  return waypoints.every((point, index) => {
+    const boundRevision = point?.routeRevision;
+    if (
+      !point ||
+      point.sequence !== index ||
+      !Number.isSafeInteger(boundRevision) ||
+      boundRevision == null ||
+      boundRevision < 1 ||
+      boundRevision > revision
+    ) {
+      return false;
+    }
+    const visited = point.arrivedAt != null || point.departedAt != null;
+    if (!visited && boundRevision !== revision) return false;
+    const snapshot = visited ? history[boundRevision - 1] : latest;
+    const place = snapshot?.waypoints[index];
+    return (
+      place != null && point.label === place.label && samePlace(point, place)
+    );
+  });
+}
+
 export function buildDriverTripNavigationModel({
   task,
   order,
@@ -488,18 +621,12 @@ export function buildDriverTripNavigationModel({
       ...(routeStops ?? []),
       canonicalOrder?.dropoff,
     ];
-    const routeMatches =
-      sortedWaypoints.length === places.length &&
-      sortedWaypoints.every((waypoint, index) => {
-        const place = places[index];
-        return (
-          waypoint.sequence === index &&
-          place != null &&
-          waypoint.address === place.address &&
-          waypoint.lat === place.lat &&
-          waypoint.lng === place.lng
-        );
-      });
+    const routeMatches = matchesOwnedTravelRoute(
+      task,
+      sortedWaypoints,
+      places,
+      canonicalOrder,
+    );
     waypointProgress.unavailable = !routeMatches;
     if (routeMatches && task?.status === "on_trip") {
       const pickupWaypoint = sortedWaypoints[0];

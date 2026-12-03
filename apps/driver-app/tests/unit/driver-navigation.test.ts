@@ -888,3 +888,255 @@ describe("driver root tab bar navigation", () => {
     expect(isDriverTabRoute("sos")).toBe(false);
   });
 });
+
+// Normal persisted task/order readback shapes for same-task route edits.
+function routeHistoryFixture(mirrorOrderHistory = false) {
+  const { task, order } = buildCanonicalMetadataFixture();
+  task.status = "on_trip";
+  task.waypoints.sort((a, b) => a.sequence - b.sequence);
+  task.routeRevision = 1;
+  task.routeHistory = [
+    {
+      revision: 1,
+      waypoints: task.waypoints.map(
+        ({ sequence, label, address, lat, lng }) => ({
+          sequence,
+          label,
+          address,
+          lat,
+          lng,
+        }),
+      ),
+    },
+  ];
+  for (const point of task.waypoints) point.routeRevision = 1;
+  if (mirrorOrderHistory) {
+    order.routeRevision = 1;
+    order.routeHistory = structuredClone(task.routeHistory);
+  }
+  const pickup = task.waypoints[0];
+  if (!pickup) throw new Error("Expected fixture pickup");
+  pickup.arrivedAt = "2026-11-14T00:00:00.000Z";
+  pickup.departedAt = "2026-11-14T00:01:00.000Z";
+  return { task, order };
+}
+
+function projectEditedRouteReadback(
+  task: DriverTaskRecord,
+  order: OwnedOrderRecord,
+  mirrorOrderHistory = false,
+) {
+  const details = order.partnerBookingDetails;
+  if (
+    details?.subtype !== "travel_agency_transfer" ||
+    !details.routeStops ||
+    !task.routeHistory ||
+    !task.routeRevision
+  ) {
+    throw new Error("Expected complete fixture travel route history");
+  }
+  const places = [order.pickup, ...details.routeStops, order.dropoff];
+  const revision = task.routeRevision + 1;
+  const waypoints = task.waypoints.map((point, index) => {
+    const place = places[index];
+    if (!place) throw new Error("Expected fixture canonical place");
+    return {
+      sequence: index,
+      label: point.label,
+      address: place.address,
+      lat: place.lat ?? null,
+      lng: place.lng ?? null,
+    };
+  });
+  task.routeHistory.push({ revision, waypoints });
+  task.routeRevision = revision;
+  task.waypoints = task.waypoints.map((point, index) => {
+    const current = waypoints[index];
+    if (!current) throw new Error("Expected fixture current waypoint");
+    return point.arrivedAt != null || point.departedAt != null
+      ? point
+      : { ...point, ...current, routeRevision: revision };
+  });
+  if (mirrorOrderHistory) {
+    order.routeRevision = revision;
+    order.routeHistory = structuredClone(task.routeHistory);
+  }
+}
+
+function applyProjectedVisit(
+  task: DriverTaskRecord,
+  sequence: number,
+  action: "arrived" | "depart",
+) {
+  const point = task.waypoints.find((entry) => entry.sequence === sequence);
+  if (!point) throw new Error("Expected fixture projected waypoint");
+  point[action === "arrived" ? "arrivedAt" : "departedAt"] =
+    "2026-11-14T00:02:00.000Z";
+}
+
+describe("same-task route history in the normal Driver navigation and phase reader", () => {
+  it.each([false, true])(
+    "retains visited pickup at its immutable route revision and advances through remaining stops to updated dropoff (mirrorOrderHistory=%s)",
+    (mirrorOrderHistory) => {
+      const { task, order } = routeHistoryFixture(mirrorOrderHistory);
+      const pickupBefore = JSON.stringify(task.waypoints[0]);
+      order.pickup = {
+        ...order.pickup,
+        address: "SIM revised pickup",
+        lat: 25.1,
+        lng: 121.6,
+      };
+      order.dropoff = {
+        ...order.dropoff,
+        address: "SIM revised dropoff",
+        lat: 25.12,
+        lng: 121.62,
+      };
+      projectEditedRouteReadback(task, order, mirrorOrderHistory);
+
+      for (const [sequence, action] of [
+        [1, "arrived"],
+        [1, "depart"],
+        [2, "arrived"],
+        [2, "depart"],
+        [3, "arrived"],
+      ] as const) {
+        const before = JSON.stringify({ task, order });
+        const model = buildDriverTripNavigationModel({ task, order });
+        expect(model.waypointProgress).toMatchObject({
+          required: true,
+          complete: false,
+          unavailable: false,
+          next: { sequence, action },
+        });
+        expect(model.stops.pickup.address).toBe("台北車站");
+        expect(model.stops.pickup.coordinate).toEqual({
+          latitude: 25.0478,
+          longitude: 121.517,
+        });
+        expect(model.stops.dropoff.address).toBe("SIM revised dropoff");
+        expect(model.stops.dropoff.coordinate).toEqual({
+          latitude: 25.12,
+          longitude: 121.62,
+        });
+        expect(JSON.stringify({ task, order })).toBe(before);
+        applyProjectedVisit(task, sequence, action);
+      }
+
+      const completedModel = buildDriverTripNavigationModel({ task, order });
+      expect(completedModel.waypointProgress).toEqual({
+        required: true,
+        complete: true,
+        unavailable: false,
+        next: null,
+      });
+      expect(JSON.stringify(task.waypoints[0])).toBe(pickupBefore);
+    },
+  );
+
+  it("keeps the same navigation model on notes-only edits without mutating inputs", () => {
+    const { task, order } = routeHistoryFixture(true);
+    const model = buildDriverTripNavigationModel({ task, order });
+    order.notes = "SIM notes-only edit";
+    const before = JSON.stringify({ task, order });
+    expect(buildDriverTripNavigationModel({ task, order })).toEqual(model);
+    expect(JSON.stringify({ task, order })).toBe(before);
+  });
+
+  it.each([
+    "missing-task-revision",
+    "missing-history",
+    "zero-task-revision",
+    "non-array-history",
+    "duplicate-history-revision",
+    "missing-history-point",
+    "invalid-history-coordinate",
+    "latest-not-current",
+    "missing-point-revision",
+    "unknown-point-revision",
+    "visited-bound-geometry",
+    "visited-bound-label",
+    "future-bound-old-revision",
+    "future-bound-label",
+    "order-revision-mismatch",
+    "order-history-mismatch",
+    "order-partial-history-metadata",
+  ] as const)(
+    "keeps the normal phase reader unavailable for malformed or mismatched history: %s",
+    (issue) => {
+      const { task, order } = routeHistoryFixture(true);
+      const history = task.routeHistory;
+      const pickup = task.waypoints[0];
+      const future = task.waypoints[1];
+      const first = history?.[0];
+      const firstPlace = first?.waypoints[0];
+      if (!history || !first || !firstPlace || !pickup || !future) {
+        throw new Error("Expected fixture route snapshot");
+      }
+      if (issue === "missing-task-revision") delete task.routeRevision;
+      if (issue === "missing-history") delete task.routeHistory;
+      if (issue === "zero-task-revision") task.routeRevision = 0;
+      if (issue === "non-array-history") Reflect.set(task, "routeHistory", {});
+      if (issue === "duplicate-history-revision") {
+        task.routeRevision = 2;
+        history.push(structuredClone(first));
+      }
+      if (issue === "missing-history-point") first.waypoints.pop();
+      if (issue === "invalid-history-coordinate") firstPlace.lat = 91;
+      if (issue === "latest-not-current") {
+        firstPlace.address = "SIM stale current route";
+      }
+      if (issue === "missing-point-revision") delete pickup.routeRevision;
+      if (issue === "unknown-point-revision") pickup.routeRevision = 2;
+      if (issue === "visited-bound-geometry") {
+        pickup.lng = (pickup.lng ?? 0) + 0.1;
+      }
+      if (issue === "visited-bound-label") {
+        pickup.label = "SIM not its bound label";
+      }
+      if (issue === "future-bound-old-revision") {
+        projectEditedRouteReadback(task, order, true);
+        future.routeRevision = 1;
+        task.waypoints[1] = future;
+      }
+      if (issue === "future-bound-label") {
+        future.label = "SIM not the latest label";
+      }
+      if (issue === "order-revision-mismatch") {
+        order.routeRevision = 99;
+      }
+      if (issue === "order-history-mismatch") {
+        order.routeHistory![0]!.waypoints[0]!.address = "SIM stale order rev1";
+      }
+      if (issue === "order-partial-history-metadata") {
+        delete order.routeHistory;
+      }
+      const before = JSON.stringify({ task, order });
+      expect(
+        buildDriverTripNavigationModel({ task, order }).waypointProgress,
+      ).toEqual({
+        required: true,
+        complete: false,
+        unavailable: true,
+        next: null,
+      });
+      expect(JSON.stringify({ task, order })).toBe(before);
+    },
+  );
+
+  it("does not turn a legacy current-route mismatch into accepted historical progress", () => {
+    const { task, order } = buildCanonicalMetadataFixture();
+    task.status = "on_trip";
+    order.pickup = { ...order.pickup, address: "SIM different legacy pickup" };
+    expect(
+      buildDriverTripNavigationModel({ task, order }).waypointProgress,
+    ).toEqual({
+      required: true,
+      complete: false,
+      unavailable: true,
+      next: null,
+    });
+    expect(task.routeHistory).toBeUndefined();
+    expect(task.routeRevision).toBeUndefined();
+  });
+});

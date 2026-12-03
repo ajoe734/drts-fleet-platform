@@ -3701,6 +3701,14 @@ export interface OwnedOrderRecord {
   // (`ops.phase1_owned_orders.aggregate_version`, a generated column derived
   // from this same field) treats a missing value as version 1.
   aggregateVersion?: number;
+  // Monotonic route version for an owned travel order with an active Driver
+  // task, bumped only when an ordinary booking edit changes route geometry
+  // with valid coordinates (never on a no-op, failed, or retried edit).
+  // Absent on legacy or non-dispatched orders; mirrored atomically onto the
+  // paired Driver task's `routeRevision`/`routeHistory` in the same durable
+  // transaction so Driver task list/get and restricted order readback agree.
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   recordingId: string | null;
   reservationWindowStart: string | null;
   reservationWindowEnd: string | null;
@@ -4154,7 +4162,16 @@ export interface DispatchAssignmentRecord {
   updatedAt: string;
 }
 
+/** Immutable geometry for one same-task route revision; visits retain their original revision. */
+export interface WaypointRouteRevision {
+  revision: number;
+  waypoints: Array<
+    Pick<WaypointRecord, "sequence" | "label" | "address" | "lat" | "lng">
+  >;
+}
+
 export interface WaypointRecord {
+  routeRevision?: number;
   sequence: number;
   label: string;
   address: string;
@@ -4177,6 +4194,8 @@ export interface DriverTaskRecord extends Partial<DriverDeclaredSurnameSnapshot>
   vehicleId: string;
   sourcePlatform: string | null;
   routeProvided: boolean;
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   waypoints: WaypointRecord[];
   status: DriverTaskStatus;
   acceptedAt: string | null;
