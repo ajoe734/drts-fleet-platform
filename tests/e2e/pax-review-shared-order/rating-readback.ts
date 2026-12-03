@@ -40,19 +40,64 @@ export interface PlatformAdminRatingListItem {
   updatedAt: string;
 }
 
+/** The exact de-identified field set this task is authorized to read back
+ * and attach as evidence. Raw rows from the real API also carry
+ * driverDisplayName, tags, commentExcerpt/comment and passengerSubjectMasked
+ * (apps/platform-admin-web/app/p5-ratings/rating-api.ts parseReviewRow /
+ * getRatingReview); projecting through this fixed key list, rather than
+ * passing the raw parsed object through, keeps those out of the JSON
+ * checkpoints this suite attaches to the test report. */
+function projectRatingListItem(raw: Record<string, unknown>): PlatformAdminRatingListItem {
+  return {
+    ratingId: raw.ratingId as string,
+    orderId: raw.orderId as string,
+    tripId: raw.tripId as string,
+    driverId: raw.driverId as string,
+    score: raw.score as 1 | 2 | 3 | 4 | 5,
+    status: raw.status as string,
+    submittedAt: raw.submittedAt as string,
+    updatedAt: raw.updatedAt as string,
+  };
+}
+
+/** Exact, de-identified record of a non-200 Platform Admin rating-read
+ * response: the HTTP status and, where the real API's error envelope
+ * (apps/api/src/common/api-envelope.ts toApiErrorEnvelope) carries one, its
+ * error code. No message/details are kept, since those may echo back
+ * caller-supplied identifiers. */
+export interface RatingApiReadGap {
+  status: number;
+  code: string | null;
+}
+
+/** Pure parse of a non-200 response body's error code, tolerant of a body
+ * that failed to parse as JSON (passed in as null) or that doesn't carry the
+ * real API's `{ error: { code } }` shape. */
+export function parseRatingApiErrorCode(raw: unknown): string | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const body = camel(raw) as { error?: { code?: unknown } };
+  return typeof body.error?.code === "string" ? body.error.code : null;
+}
+
 export interface PlatformAdminRatingListReadback {
   requestedTripId: string;
   totalItems: number;
   items: PlatformAdminRatingListItem[];
   uiRowVisible: boolean;
+  /** Set instead of throwing when the real API answered this exact request
+   * with a non-200 status (for example this runner's realm/account lacking
+   * multi_taxi_ratings:read scope); null on an ordinary 200 read. */
+  readFailure: RatingApiReadGap | null;
 }
 
 export interface PlatformAdminRatingDetailReadback {
   ratingId: string;
-  rating: PlatformAdminRatingListItem;
+  rating: PlatformAdminRatingListItem | null;
   orderNo: string | null;
   uiDetailVisible: boolean;
   uiScoreVisible: boolean;
+  /** See PlatformAdminRatingListReadback.readFailure. */
+  readFailure: RatingApiReadGap | null;
 }
 
 export interface ParsedRatingListEnvelope {
@@ -60,19 +105,20 @@ export interface ParsedRatingListEnvelope {
   totalItems: number;
 }
 
-/** Pure parse of the real snake_case list envelope into the camelCase shape
- * this helper and the Platform Admin frontend both operate on. Kept apart
- * from the browser-driving functions below so it has its own direct,
- * socket-free regression coverage against a captured wire fact. */
+/** Pure parse of the real snake_case list envelope into the camelCase,
+ * de-identified shape this helper and the Platform Admin frontend both
+ * operate on. Kept apart from the browser-driving functions below so it has
+ * its own direct, socket-free regression coverage against a captured wire
+ * fact. Only valid for a 200 envelope; callers must check status first. */
 export function parseRatingListEnvelope(raw: unknown): ParsedRatingListEnvelope {
   const body = camel(raw) as {
     data: {
-      items: PlatformAdminRatingListItem[];
+      items: Record<string, unknown>[];
       pageInfo: { totalItems: number };
     };
   };
   return {
-    items: body.data.items,
+    items: body.data.items.map(projectRatingListItem),
     totalItems: body.data.pageInfo.totalItems,
   };
 }
@@ -88,32 +134,35 @@ export function parseRatingDetailEnvelope(
   raw: unknown,
 ): ParsedRatingDetailEnvelope {
   const body = camel(raw) as {
-    data: { rating: PlatformAdminRatingListItem; orderNo: string | null };
+    data: { rating: Record<string, unknown>; orderNo: string | null };
   };
   return {
-    rating: body.data.rating,
+    rating: projectRatingListItem(body.data.rating),
     orderNo: body.data.orderNo,
   };
 }
 
-async function openRatingQueue(ops: Page, platformAdminOrigin: string) {
-  await ops.goto(`${platformAdminOrigin}/p5-ratings`);
+async function openRatingQueue(page: Page, platformAdminOrigin: string) {
+  await page.goto(`${platformAdminOrigin}/p5-ratings`);
   await expect(
-    ops.locator(`main[data-screen-id="${QUEUE_SCREEN_ID}"]`),
+    page.locator(`main[data-screen-id="${QUEUE_SCREEN_ID}"]`),
   ).toBeVisible();
 }
 
 /** Drive the real ordinary Platform Admin queue search (fill + apply), the
  * same control an operator uses, and read back its actual API response and
- * rendered row for one trip or order identifier. */
+ * rendered row for one trip or order identifier.
+ *
+ * `page` must be a dedicated page (not the caller's primary ops tab): see
+ * verifyPlatformAdminOriginalTripReadback / verifyHistoricalPlatformAdminReadback. */
 export async function readPlatformAdminRatingListByTrip(
-  ops: Page,
+  page: Page,
   platformAdminOrigin: string,
   tripId: string,
 ): Promise<PlatformAdminRatingListReadback> {
-  await openRatingQueue(ops, platformAdminOrigin);
-  await ops.getByLabel(TRIP_FILTER_LABEL, { exact: true }).fill(tripId);
-  const listResponse = ops.waitForResponse(
+  await openRatingQueue(page, platformAdminOrigin);
+  await page.getByLabel(TRIP_FILTER_LABEL, { exact: true }).fill(tripId);
+  const listResponse = page.waitForResponse(
     (response) => {
       const url = new URL(response.url());
       return (
@@ -124,66 +173,121 @@ export async function readPlatformAdminRatingListByTrip(
     },
     { timeout: 30_000 },
   );
-  await ops
+  await page
     .getByRole("button", { name: APPLY_FILTER_LABEL, exact: true })
     .click();
   const response = await listResponse;
-  expect(response.status(), await response.text()).toBe(200);
+  if (response.status() !== 200) {
+    const code = parseRatingApiErrorCode(
+      await response.json().catch(() => null),
+    );
+    return {
+      requestedTripId: tripId,
+      totalItems: 0,
+      items: [],
+      uiRowVisible: false,
+      readFailure: { status: response.status(), code },
+    };
+  }
   const { items, totalItems } = parseRatingListEnvelope(
     await response.json(),
   );
   const firstItem = items[0];
-  const uiRowVisible = firstItem
-    ? await ops
-        .getByRole("table")
-        .getByText(firstItem.tripId, { exact: true })
-        .first()
-        .isVisible()
-        .catch(() => false)
-    : false;
+  let uiRowVisible = false;
+  if (firstItem) {
+    const row = page
+      .getByRole("table")
+      .locator("tr", { hasText: firstItem.tripId })
+      .filter({ hasText: firstItem.orderId });
+    try {
+      await expect(row.first()).toBeVisible({ timeout: 10_000 });
+      uiRowVisible = true;
+    } catch {
+      uiRowVisible = false;
+    }
+  }
   return {
     requestedTripId: tripId,
     totalItems,
     items,
     uiRowVisible,
+    readFailure: null,
   };
 }
 
 /** Open the real ordinary Platform Admin review-detail screen for one rating
- * and read back its actual API response and rendered fields. */
+ * and read back its actual API response and rendered fields.
+ *
+ * `page` must be a dedicated page (not the caller's primary ops tab): see
+ * verifyPlatformAdminOriginalTripReadback / verifyHistoricalPlatformAdminReadback. */
 export async function readPlatformAdminRatingDetail(
-  ops: Page,
+  page: Page,
   platformAdminOrigin: string,
   ratingId: string,
 ): Promise<PlatformAdminRatingDetailReadback> {
-  const detailResponse = ops.waitForResponse(
+  const encodedRatingId = encodeURIComponent(ratingId);
+  const detailResponse = page.waitForResponse(
     (response) =>
       new URL(response.url()).pathname ===
-        `${RATING_LIST_PATH}/${ratingId}` &&
+        `${RATING_LIST_PATH}/${encodedRatingId}` &&
       response.request().method() === "GET",
     { timeout: 30_000 },
   );
-  await ops.goto(`${platformAdminOrigin}/p5-ratings/${ratingId}`);
+  await page.goto(`${platformAdminOrigin}/p5-ratings/${encodedRatingId}`);
   const response = await detailResponse;
-  expect(response.status(), await response.text()).toBe(200);
+  if (response.status() !== 200) {
+    const code = parseRatingApiErrorCode(
+      await response.json().catch(() => null),
+    );
+    return {
+      ratingId,
+      rating: null,
+      orderNo: null,
+      uiDetailVisible: false,
+      uiScoreVisible: false,
+      readFailure: { status: response.status(), code },
+    };
+  }
   const { rating, orderNo } = parseRatingDetailEnvelope(await response.json());
-  const uiDetailVisible = await ops
-    .locator(`main[data-screen-id="${DETAIL_SCREEN_ID}"]`)
-    .isVisible()
-    .catch(() => false);
+  const main = page.locator(`main[data-screen-id="${DETAIL_SCREEN_ID}"]`);
+  // apps/platform-admin-web/app/p5-ratings/components/rating-review-detail.tsx
+  // keeps rendering this main element through loading/error states, so its
+  // mere presence doesn't prove the real detail loaded; wait for the actual
+  // rendered facts (ratingId, tripId, orderNo ?? orderId) instead, with
+  // Playwright's own auto-waiting rather than a single synchronous isVisible().
+  let uiDetailVisible = false;
+  try {
+    await expect(main.getByText(rating.ratingId, { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(main.getByText(rating.tripId, { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(
+      main.getByText(orderNo ?? rating.orderId, { exact: true }).first(),
+    ).toBeVisible({ timeout: 10_000 });
+    uiDetailVisible = true;
+  } catch {
+    uiDetailVisible = false;
+  }
   // apps/platform-admin-web/app/p5-ratings/components/rating-review-detail.tsx
   // renders the score as the literal "{score} ★" text, same as the queue row.
-  const uiScoreVisible = await ops
-    .getByText(`${rating.score} ★`, { exact: true })
-    .first()
-    .isVisible()
-    .catch(() => false);
+  let uiScoreVisible = false;
+  try {
+    await expect(
+      main.getByText(`${rating.score} ★`, { exact: true }).first(),
+    ).toBeVisible({ timeout: 10_000 });
+    uiScoreVisible = true;
+  } catch {
+    uiScoreVisible = false;
+  }
   return {
     ratingId,
     rating,
     orderNo,
     uiDetailVisible,
     uiScoreVisible,
+    readFailure: null,
   };
 }
 
@@ -203,9 +307,23 @@ export interface OriginalTripReadbackResult {
   found: boolean;
   totalItems: number;
   matchedRatingId: string | null;
+  matchedScore: (1 | 2 | 3 | 4 | 5) | null;
   list: PlatformAdminRatingListReadback;
   detail: PlatformAdminRatingDetailReadback | null;
   tripIdDistinctFromAssignmentId: boolean;
+  /** Set, instead of asserting a match, when this runner's Platform Admin
+   * read came back non-200 (for example missing multi_taxi_ratings:read
+   * scope for this realm/account) rather than a real defect in the
+   * synthetic order this run just created. */
+  gap: string | null;
+}
+
+function readGapMessage(tripId: string, failure: RatingApiReadGap): string {
+  return (
+    `Platform Admin read for tripOrOrder=${tripId} returned HTTP ${failure.status}` +
+    (failure.code ? ` (${failure.code})` : "") +
+    "; this runner may lack multi_taxi_ratings:read scope or realm access."
+  );
 }
 
 /** Verify that the ordinary Platform Admin /p5-ratings search and detail
@@ -214,52 +332,91 @@ export interface OriginalTripReadbackResult {
  * task id persisted on the rating; see apps/api/src/modules/multi-taxi
  * resolveRatingTripIdentity), not the dispatch assignment id that preceded
  * it. Asserts an exact, unique match; callers must only use this for an
- * identifier that is known to exist. */
+ * identifier that is known to exist.
+ *
+ * Drives a dedicated page opened from `ops`'s own browser context (same
+ * session/cookies) rather than navigating `ops` itself, so the caller's own
+ * ops tab stays on whatever ordinary-workspace screen it was already on
+ * (compare visitActualAuditDestination in the demo spec, which does the
+ * same for its own Platform Admin audit tab). */
 export async function verifyPlatformAdminOriginalTripReadback(
   ops: Page,
   platformAdminOrigin: string,
   expectation: OriginalTripReadbackExpectation,
 ): Promise<OriginalTripReadbackResult> {
   expect(expectation.tripId).not.toBe(expectation.assignmentId);
-  const list = await readPlatformAdminRatingListByTrip(
-    ops,
-    platformAdminOrigin,
-    expectation.tripId,
-  );
-  expect(list.totalItems, JSON.stringify(list)).toBe(1);
-  expect(list.items).toHaveLength(1);
-  const row = list.items[0]!;
-  expect(row).toMatchObject({
-    tripId: expectation.tripId,
-    orderId: expectation.orderId,
-    driverId: expectation.driverId,
-    score: expectation.score,
-  });
-  expect(row.tripId).not.toBe(expectation.assignmentId);
-  expect(list.uiRowVisible).toBe(true);
-  const detail = await readPlatformAdminRatingDetail(
-    ops,
-    platformAdminOrigin,
-    row.ratingId,
-  );
-  expect(detail.rating).toMatchObject({
-    ratingId: row.ratingId,
-    tripId: expectation.tripId,
-    orderId: expectation.orderId,
-    driverId: expectation.driverId,
-    score: expectation.score,
-  });
-  expect(detail.uiDetailVisible).toBe(true);
-  expect(detail.uiScoreVisible).toBe(true);
-  return {
-    tripId: expectation.tripId,
-    found: true,
-    totalItems: list.totalItems,
-    matchedRatingId: row.ratingId,
-    list,
-    detail,
-    tripIdDistinctFromAssignmentId: row.tripId !== expectation.assignmentId,
-  };
+  const page = await ops.context().newPage();
+  try {
+    const list = await readPlatformAdminRatingListByTrip(
+      page,
+      platformAdminOrigin,
+      expectation.tripId,
+    );
+    if (list.readFailure) {
+      return {
+        tripId: expectation.tripId,
+        found: false,
+        totalItems: 0,
+        matchedRatingId: null,
+        matchedScore: null,
+        list,
+        detail: null,
+        tripIdDistinctFromAssignmentId: false,
+        gap: readGapMessage(expectation.tripId, list.readFailure),
+      };
+    }
+    expect(list.totalItems, JSON.stringify(list)).toBe(1);
+    expect(list.items).toHaveLength(1);
+    const row = list.items[0]!;
+    expect(row).toMatchObject({
+      tripId: expectation.tripId,
+      orderId: expectation.orderId,
+      driverId: expectation.driverId,
+      score: expectation.score,
+    });
+    expect(row.tripId).not.toBe(expectation.assignmentId);
+    expect(list.uiRowVisible).toBe(true);
+    const detail = await readPlatformAdminRatingDetail(
+      page,
+      platformAdminOrigin,
+      row.ratingId,
+    );
+    if (detail.readFailure) {
+      return {
+        tripId: expectation.tripId,
+        found: true,
+        totalItems: list.totalItems,
+        matchedRatingId: row.ratingId,
+        matchedScore: row.score,
+        list,
+        detail,
+        tripIdDistinctFromAssignmentId: row.tripId !== expectation.assignmentId,
+        gap: readGapMessage(row.ratingId, detail.readFailure),
+      };
+    }
+    expect(detail.rating).toMatchObject({
+      ratingId: row.ratingId,
+      tripId: expectation.tripId,
+      orderId: expectation.orderId,
+      driverId: expectation.driverId,
+      score: expectation.score,
+    });
+    expect(detail.uiDetailVisible).toBe(true);
+    expect(detail.uiScoreVisible).toBe(true);
+    return {
+      tripId: expectation.tripId,
+      found: true,
+      totalItems: list.totalItems,
+      matchedRatingId: row.ratingId,
+      matchedScore: row.score,
+      list,
+      detail,
+      tripIdDistinctFromAssignmentId: row.tripId !== expectation.assignmentId,
+      gap: null,
+    };
+  } finally {
+    await page.close();
+  }
 }
 
 export interface HistoricalReadbackSample {
@@ -352,57 +509,94 @@ export async function verifyHistoricalPlatformAdminReadback(
   platformAdminOrigin: string,
 ): Promise<HistoricalReadbackSampleResult[]> {
   const results: HistoricalReadbackSampleResult[] = [];
-  for (const sample of readHistoricalReadbackSamples()) {
-    const list = await readPlatformAdminRatingListByTrip(
-      ops,
-      platformAdminOrigin,
-      sample.tripId,
-    );
-    if (list.totalItems === 0) {
+  const page = await ops.context().newPage();
+  try {
+    for (const sample of readHistoricalReadbackSamples()) {
+      const list = await readPlatformAdminRatingListByTrip(
+        page,
+        platformAdminOrigin,
+        sample.tripId,
+      );
+      if (list.readFailure) {
+        results.push({
+          label: sample.label,
+          tripId: sample.tripId,
+          found: false,
+          totalItems: 0,
+          matchedRatingId: null,
+          driverIdObserved: null,
+          driverIdMatchesExpectation: null,
+          scoreObserved: null,
+          scoreMatchesExpectation: null,
+          gap: `${readGapMessage(sample.tripId, list.readFailure)} (${sample.label}).`,
+        });
+        continue;
+      }
+      if (list.totalItems === 0) {
+        results.push({
+          label: sample.label,
+          tripId: sample.tripId,
+          found: false,
+          totalItems: 0,
+          matchedRatingId: null,
+          driverIdObserved: null,
+          driverIdMatchesExpectation: null,
+          scoreObserved: null,
+          scoreMatchesExpectation: null,
+          gap:
+            `Platform Admin search for tripOrOrder=${sample.tripId} ` +
+            `(${sample.label}) returned no rows; this authorized historical ` +
+            "sample may be outside this runner's realm or read scope.",
+        });
+        continue;
+      }
+      expect(list.totalItems, JSON.stringify(list)).toBe(1);
+      const row = list.items[0]!;
+      expect(row.tripId).toBe(sample.tripId);
+      expect(row.orderId).toBe(sample.orderId);
+      expect(list.uiRowVisible).toBe(true);
+      const detail = await readPlatformAdminRatingDetail(
+        page,
+        platformAdminOrigin,
+        row.ratingId,
+      );
+      if (detail.readFailure) {
+        results.push({
+          label: sample.label,
+          tripId: sample.tripId,
+          found: true,
+          totalItems: list.totalItems,
+          matchedRatingId: row.ratingId,
+          driverIdObserved: row.driverId,
+          driverIdMatchesExpectation:
+            sample.driverId === null ? null : row.driverId === sample.driverId,
+          scoreObserved: row.score,
+          scoreMatchesExpectation:
+            sample.score === null ? null : row.score === sample.score,
+          gap: `${readGapMessage(row.ratingId, detail.readFailure)} (${sample.label}).`,
+        });
+        continue;
+      }
+      expect(detail.rating!.tripId).toBe(sample.tripId);
+      expect(detail.rating!.orderId).toBe(sample.orderId);
+      expect(detail.uiDetailVisible).toBe(true);
       results.push({
         label: sample.label,
         tripId: sample.tripId,
-        found: false,
-        totalItems: 0,
-        matchedRatingId: null,
-        driverIdObserved: null,
-        driverIdMatchesExpectation: null,
-        scoreObserved: null,
-        scoreMatchesExpectation: null,
-        gap:
-          `Platform Admin search for tripOrOrder=${sample.tripId} ` +
-          `(${sample.label}) returned no rows; this authorized historical ` +
-          "sample may be outside this runner's realm or read scope.",
+        found: true,
+        totalItems: list.totalItems,
+        matchedRatingId: row.ratingId,
+        driverIdObserved: row.driverId,
+        driverIdMatchesExpectation:
+          sample.driverId === null ? null : row.driverId === sample.driverId,
+        scoreObserved: row.score,
+        scoreMatchesExpectation:
+          sample.score === null ? null : row.score === sample.score,
+        gap: null,
       });
-      continue;
     }
-    expect(list.totalItems, JSON.stringify(list)).toBe(1);
-    const row = list.items[0]!;
-    expect(row.tripId).toBe(sample.tripId);
-    expect(row.orderId).toBe(sample.orderId);
-    expect(list.uiRowVisible).toBe(true);
-    const detail = await readPlatformAdminRatingDetail(
-      ops,
-      platformAdminOrigin,
-      row.ratingId,
-    );
-    expect(detail.rating.tripId).toBe(sample.tripId);
-    expect(detail.rating.orderId).toBe(sample.orderId);
-    expect(detail.uiDetailVisible).toBe(true);
-    results.push({
-      label: sample.label,
-      tripId: sample.tripId,
-      found: true,
-      totalItems: list.totalItems,
-      matchedRatingId: row.ratingId,
-      driverIdObserved: row.driverId,
-      driverIdMatchesExpectation:
-        sample.driverId === null ? null : row.driverId === sample.driverId,
-      scoreObserved: row.score,
-      scoreMatchesExpectation:
-        sample.score === null ? null : row.score === sample.score,
-      gap: null,
-    });
+  } finally {
+    await page.close();
   }
   return results;
 }

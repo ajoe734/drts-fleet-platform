@@ -21,6 +21,7 @@ import {
   type BookingActor,
 } from "../pax-booking-history-20261009/native-booking-actions-fixture";
 import {
+  parseRatingApiErrorCode,
   parseRatingDetailEnvelope,
   parseRatingListEnvelope,
 } from "../../e2e/pax-review-shared-order/rating-readback";
@@ -225,6 +226,57 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: rating-readback env
       updatedAt: "2026-11-19T12:24:10.000Z",
     });
     expect(Object.keys(items[0]!)).not.toContain("rating_id");
+    // The real list row also carries driverDisplayName, tags and
+    // commentExcerpt (apps/platform-admin-web/app/p5-ratings/rating-api.ts
+    // parseReviewRow); this task's declared de-identified field set must not
+    // leak them into attached evidence checkpoints.
+    expect(Object.keys(items[0]!).sort()).toEqual(
+      [
+        "ratingId",
+        "orderId",
+        "tripId",
+        "driverId",
+        "score",
+        "status",
+        "submittedAt",
+        "updatedAt",
+      ].sort(),
+    );
+  });
+
+  it("projects away undeclared fields (driverDisplayName, tags, commentExcerpt) from a real list row", () => {
+    const wire = {
+      success: true,
+      data: {
+        items: [
+          {
+            rating_id: "rating-wire-002",
+            order_id: "order-wire-002",
+            trip_id: "trip-wire-002",
+            driver_id: "driver-wire-002",
+            driver_display_name: "林怡君",
+            score: 2,
+            tags: ["late_arrival"],
+            comment_excerpt: "司機遲到",
+            status: "active",
+            submitted_at: "2026-11-19T12:24:10.000Z",
+            updated_at: "2026-11-19T12:24:10.000Z",
+          },
+        ],
+        page_info: { page: 1, page_size: 20, total_items: 1, total_pages: 1 },
+        refresh: {
+          generated_at: "2026-12-03T00:00:00.000Z",
+          stale_after_ms: 300_000,
+          stale: false,
+        },
+      },
+      meta: { timestamp: "2026-12-03T00:00:00.000Z", request_id: "req-003" },
+    };
+
+    const { items } = parseRatingListEnvelope(wire);
+    expect(items[0]).not.toHaveProperty("driverDisplayName");
+    expect(items[0]).not.toHaveProperty("tags");
+    expect(items[0]).not.toHaveProperty("commentExcerpt");
   });
 
   it("parses a synthetic snake_case detail envelope into the camelCase fields the helper and UI rely on", () => {
@@ -277,5 +329,65 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: rating-readback env
       score: 5,
     });
     expect(Object.keys(rating)).not.toContain("trip_id");
+    // The real detail envelope's `rating` object also carries `tags` and
+    // `comment`, and the envelope itself carries driverDisplayName and
+    // passengerSubjectMasked alongside it; none of those are in this task's
+    // declared de-identified PlatformAdminRatingListItem field set.
+    expect(rating).not.toHaveProperty("tags");
+    expect(rating).not.toHaveProperty("comment");
+    expect(Object.keys(rating).sort()).toEqual(
+      [
+        "ratingId",
+        "orderId",
+        "tripId",
+        "driverId",
+        "score",
+        "status",
+        "submittedAt",
+        "updatedAt",
+      ].sort(),
+    );
+  });
+});
+
+// Pure, socket-free regression for the non-200 scope-gap path: per
+// prompt_zh, if this runner's realm/account lacks multi_taxi_ratings:read
+// scope, the readback helpers must record the exact de-identified
+// status/error code as a pending gap instead of throwing before any evidence
+// is attached. parseRatingApiErrorCode is the pure boundary of that path
+// (reading the real API's apps/api/src/common/api-envelope.ts
+// toApiErrorEnvelope shape off a captured error response body).
+describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: non-200 Platform Admin read failures are recorded, not thrown", () => {
+  it("extracts the de-identified error code from a real snake_case 403 error envelope", () => {
+    const wire = {
+      error: {
+        code: "RATING_SCOPE_FORBIDDEN",
+        message: "This account is not authorized to read ratings.",
+        details: { requiredScope: "multi_taxi_ratings:read" },
+        retryable: false,
+        trace_id: "trace-001",
+      },
+    };
+    expect(parseRatingApiErrorCode(wire)).toBe("RATING_SCOPE_FORBIDDEN");
+  });
+
+  it("extracts the de-identified error code from a real snake_case 401 error envelope", () => {
+    const wire = {
+      error: {
+        code: "UNAUTHENTICATED",
+        message: "No active session.",
+        retryable: false,
+        trace_id: "trace-002",
+      },
+    };
+    expect(parseRatingApiErrorCode(wire)).toBe("UNAUTHENTICATED");
+  });
+
+  it("returns null, rather than throwing, for a body that failed to parse or doesn't carry an error code", () => {
+    expect(parseRatingApiErrorCode(null)).toBeNull();
+    expect(parseRatingApiErrorCode(undefined)).toBeNull();
+    expect(parseRatingApiErrorCode("not json")).toBeNull();
+    expect(parseRatingApiErrorCode({})).toBeNull();
+    expect(parseRatingApiErrorCode({ error: {} })).toBeNull();
   });
 });
