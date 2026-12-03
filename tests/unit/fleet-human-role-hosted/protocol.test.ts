@@ -5,7 +5,9 @@ import {
   cleanupAllSucceeded,
   combineRunFailures,
   describeCleanupFailures,
+  isDriverAffiliationCurrentlyActive,
   maskLines,
+  normalizeApiResponse,
   parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
@@ -88,6 +90,113 @@ describe("assertNoLeakedSecretsInEvidence", () => {
     expect(() =>
       assertNoLeakedSecretsInEvidence({ note: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0" }, []),
     ).toThrow(/JWT/);
+  });
+});
+
+describe("normalizeApiResponse", () => {
+  it("converts a real mintAdminSession-shaped snake_case envelope to the camelCase this module reads", () => {
+    // Exactly what apps/api/src/common/snake-case.interceptor.ts's
+    // deepToSnakeCase produces for the control-plane-proxy token exchange.
+    const wire = {
+      data: {
+        token: "stub-token",
+        session_id: "sess_1",
+        principal_id: "prin_1",
+        realm: "platform",
+        actor_type: "platform_admin",
+      },
+    };
+    expect(normalizeApiResponse(wire)).toEqual({
+      data: {
+        token: "stub-token",
+        sessionId: "sess_1",
+        principalId: "prin_1",
+        realm: "platform",
+        actorType: "platform_admin",
+      },
+    });
+  });
+
+  it("converts a real inviteFleetStaff-shaped snake_case envelope, including nested arrays", () => {
+    const wire = {
+      data: {
+        invitation: { invitation_id: "inv_1", role_code: "fleet_partner_admin", expires_at: "2026-12-03T12:00:00.000Z" },
+        member: { membership_id: "mem_1", principal_id: "prin_1" },
+        delivery_outcome: "sent",
+      },
+    };
+    expect(normalizeApiResponse(wire)).toEqual({
+      data: {
+        invitation: { invitationId: "inv_1", roleCode: "fleet_partner_admin", expiresAt: "2026-12-03T12:00:00.000Z" },
+        member: { membershipId: "mem_1", principalId: "prin_1" },
+        deliveryOutcome: "sent",
+      },
+    });
+  });
+
+  it("converts a real admin driver-affiliation list, including the snake_case keys this check compares", () => {
+    const wire = {
+      data: {
+        items: [
+          { driver_id: "drv_1", fleet_partner_id: "fleet_b", effective_from: "2026-01-01T00:00:00.000Z", effective_until: null },
+        ],
+      },
+    };
+    expect(normalizeApiResponse(wire)).toEqual({
+      data: {
+        items: [
+          { driverId: "drv_1", fleetPartnerId: "fleet_b", effectiveFrom: "2026-01-01T00:00:00.000Z", effectiveUntil: null },
+        ],
+      },
+    });
+  });
+
+  it("leaves an already-camelCase body and plain string values unchanged", () => {
+    expect(normalizeApiResponse({ data: { fleetPartnerId: "fleet_a" } })).toEqual({
+      data: { fleetPartnerId: "fleet_a" },
+    });
+    expect(normalizeApiResponse("fleet_partner_admin")).toBe("fleet_partner_admin");
+    expect(normalizeApiResponse(null)).toBeNull();
+  });
+});
+
+describe("isDriverAffiliationCurrentlyActive", () => {
+  const base = { driverId: "drv_1", fleetPartnerId: "fleet_b" };
+
+  it("is active when now is inside an open-ended window", () => {
+    expect(
+      isDriverAffiliationCurrentlyActive(
+        { ...base, effectiveFrom: "2026-01-01T00:00:00.000Z", effectiveUntil: null },
+        "2026-12-03T12:00:00.000Z",
+      ),
+    ).toBe(true);
+  });
+
+  it("is active when now is inside a closed window", () => {
+    expect(
+      isDriverAffiliationCurrentlyActive(
+        { ...base, effectiveFrom: "2026-01-01T00:00:00.000Z", effectiveUntil: "2026-12-31T00:00:00.000Z" },
+        "2026-12-03T12:00:00.000Z",
+      ),
+    ).toBe(true);
+  });
+
+  it("is not active before effectiveFrom", () => {
+    expect(
+      isDriverAffiliationCurrentlyActive(
+        { ...base, effectiveFrom: "2027-01-01T00:00:00.000Z", effectiveUntil: null },
+        "2026-12-03T12:00:00.000Z",
+      ),
+    ).toBe(false);
+  });
+
+  it("is not active after effectiveUntil -- the admin list includes already-expired rows", () => {
+    expect(
+      isDriverAffiliationCurrentlyActive(
+        { ...base, effectiveFrom: "2026-01-01T00:00:00.000Z", effectiveUntil: "2026-06-01T00:00:00.000Z" },
+        "2026-12-03T12:00:00.000Z",
+      ),
+    ).toBe(false);
   });
 });
 

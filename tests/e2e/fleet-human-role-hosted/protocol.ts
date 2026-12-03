@@ -72,6 +72,55 @@ export function assertNoLeakedSecretsInEvidence(
   }
 }
 
+/**
+ * Every real API response crosses the global SnakeCaseInterceptor
+ * (apps/api/src/common/snake-case.interceptor.ts, registered as an
+ * APP_INTERCEPTOR, so it applies to every route and every error envelope
+ * via SnakeCaseExceptionFilter): `actorType` becomes `actor_type`,
+ * `fleetPartnerId` becomes `fleet_partner_id`, and so on, recursively.
+ * Every parser in this module reads camelCase, so this must run on every
+ * response body before any field access -- same idiom as
+ * tests/e2e/system-remediation/sr-live-map-001/wire-response.ts's
+ * normalizeApiResponse. The regex only matches an underscore followed by
+ * a lowercase letter, so an already-camelCase body (or a plain string
+ * value) passes through unchanged -- safe to apply unconditionally.
+ */
+export function normalizeApiResponse(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeApiResponse);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        key.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+        normalizeApiResponse(item),
+      ]),
+    );
+  }
+  return value;
+}
+
+export interface DriverFleetAffiliationRef {
+  driverId: string;
+  fleetPartnerId: string;
+  effectiveFrom: string;
+  effectiveUntil: string | null;
+}
+
+/** Mirrors supply-readiness.service.ts's own isAffiliationActive check for
+ * the driver shape (DriverFleetAffiliationRecord has no `status` field,
+ * only effectiveFrom/effectiveUntil): the admin driver-affiliation list
+ * can include rows whose window has not started yet or has already
+ * ended, so matching only on ids would accept a real but currently
+ * inactive affiliation as "owned," when the real readiness scoping would
+ * not. */
+export function isDriverAffiliationCurrentlyActive(
+  affiliation: DriverFleetAffiliationRef,
+  now: string,
+): boolean {
+  if (affiliation.effectiveFrom > now) return false;
+  if (affiliation.effectiveUntil !== null && affiliation.effectiveUntil < now) return false;
+  return true;
+}
+
 export interface InviteIssuedShape {
   invitationId: string;
   membershipId: string;

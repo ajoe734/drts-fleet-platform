@@ -71,7 +71,9 @@ import path from "node:path";
 import {
   assertNoLeakedSecretsInEvidence,
   combineRunFailures,
+  isDriverAffiliationCurrentlyActive,
   maskLines,
+  normalizeApiResponse,
   parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
@@ -162,7 +164,11 @@ async function call(
     config.candidateSha,
   );
   const text = await response.text();
-  const body = text ? JSON.parse(text) : null;
+  // Every real response (success or error) crosses the global
+  // SnakeCaseInterceptor/SnakeCaseExceptionFilter; every parser below
+  // this point reads camelCase, so normalize here, once, at the HTTP
+  // boundary (see normalizeApiResponse in protocol.ts).
+  const body = text ? normalizeApiResponse(JSON.parse(text)) : null;
   httpCalls.push({ stage, status: response.status, path: pathname });
   return { status: response.status, body };
 }
@@ -698,11 +704,34 @@ async function verifySecondFleetReadinessOwnership(
   );
   const items = (
     result.body as {
-      data?: { items?: Array<{ driverId?: string; fleetPartnerId?: string }> };
+      data?: {
+        items?: Array<{
+          driverId?: string;
+          fleetPartnerId?: string;
+          effectiveFrom?: string;
+          effectiveUntil?: string | null;
+        }>;
+      };
     }
   )?.data?.items;
+  // The admin list is not filtered to currently-active rows (unlike
+  // supply-readiness.service.ts's own scopedDriverIds), so an id match
+  // alone could accept an already-expired or not-yet-started affiliation.
+  const now = new Date().toISOString();
   const owned = items?.some(
-    (item) => item.driverId === readinessDriverId && item.fleetPartnerId === secondFleetPartnerId,
+    (item) =>
+      item.driverId === readinessDriverId &&
+      item.fleetPartnerId === secondFleetPartnerId &&
+      typeof item.effectiveFrom === "string" &&
+      isDriverAffiliationCurrentlyActive(
+        {
+          driverId: item.driverId,
+          fleetPartnerId: item.fleetPartnerId,
+          effectiveFrom: item.effectiveFrom,
+          effectiveUntil: item.effectiveUntil ?? null,
+        },
+        now,
+      ),
   );
   if (result.status !== 200 || !owned)
     throw new Error(
