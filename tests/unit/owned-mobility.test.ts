@@ -3044,9 +3044,23 @@ describe("driver owned travel trip route revision, history, lock order, and read
     it(`reads back matching routeRevision and full routeHistory from Driver list/get task and order readback after normal edit (${mode})`, async () => {
       const f = await createAssignedTravelFixture(mode === "repository");
       await beginOnTrip(f);
-      const beforePickup = structuredClone(
-        (await f.service.getDriverTaskForRead(f.taskId)).waypoints[0],
-      );
+      const beforeTask = await f.service.getDriverTaskForRead(f.taskId);
+      const beforeOrder = await f.service.getOrderForRead(f.booking.orderId);
+      // Unedited assigned travel trips must preserve the exact legacy waypoint shape
+      // (no per-waypoint `routeRevision`, and no revision/history fields) until an
+      // ordinary booking route edit changes the route.
+      expect(beforeTask.routeProvided).toBe(true);
+      expect(beforeTask.routeRevision).toBeUndefined();
+      expect(beforeTask.routeHistory).toBeUndefined();
+      expect(beforeOrder.routeRevision).toBeUndefined();
+      expect(beforeOrder.routeHistory).toBeUndefined();
+      expect(
+        beforeTask.waypoints.every(
+          (point) =>
+            !Object.prototype.hasOwnProperty.call(point, "routeRevision"),
+        ),
+      ).toBe(true);
+      const beforePickup = structuredClone(beforeTask.waypoints[0]!);
 
       const newPickup = {
         address: "SIM revised pickup after visit",
@@ -3101,7 +3115,10 @@ describe("driver owned travel trip route revision, history, lock order, and read
       expect(orderResponse.data.dropoff).toMatchObject(newDropoff);
 
       // Visited pickup keeps its immutable rev-1 geometry & timestamps; future stops are at rev 2.
-      expect(taskResponse.data.waypoints[0]).toEqual(beforePickup);
+      expect(taskResponse.data.waypoints[0]).toEqual({
+        ...beforePickup,
+        routeRevision: 1,
+      });
       expect(taskResponse.data.waypoints.map((p) => p.routeRevision)).toEqual([
         1, 2, 2, 2,
       ]);
@@ -3153,7 +3170,10 @@ describe("driver owned travel trip route revision, history, lock order, and read
       // Same trip completes cleanly through the updated destination.
       const completed = await completeRemainingStops(f);
       expect(completed.status).toBe("completed");
-      expect(completed.waypoints[0]).toEqual(beforePickup);
+      expect(completed.waypoints[0]).toEqual({
+        ...beforePickup,
+        routeRevision: 1,
+      });
       expect(completed.waypoints[3]).toMatchObject({
         ...newDropoff,
         routeRevision: 2,
@@ -3206,10 +3226,12 @@ describe("driver owned travel trip route revision, history, lock order, and read
       }),
     ).rejects.toThrow(/version/i);
     expect(publishSpy).not.toHaveBeenCalled();
-    expect(fakeDb.snapshot().driverTasks.get(f.taskId)?.routeRevision).toBe(1);
+    expect(
+      fakeDb.snapshot().driverTasks.get(f.taskId)?.routeRevision,
+    ).toBeUndefined();
     expect(
       fakeDb.snapshot().orders.get(f.booking.orderId)?.record.routeRevision,
-    ).toBe(1);
+    ).toBeUndefined();
 
     // 3. Clean retry succeeds in one transaction with exact assignment -> task -> job -> order lock order.
     fakeDb.sqlLog.length = 0;
@@ -3328,9 +3350,27 @@ describe("driver owned travel trip route revision, history, lock order, and read
     const unlocatedTask = await textEdit.service.getDriverTaskForRead(
       textEdit.taskId,
     );
+    const unlocatedOrder = await textEdit.service.getOrderForRead(
+      textEdit.booking.orderId,
+    );
     expect(unlocatedTask.routeProvided).toBe(false);
     expect(unlocatedTask.routeRevision).toBe(1);
-    expect(unlocatedTask.routeHistory).toEqual(beforeTextEdit.routeHistory);
+    expect(unlocatedTask.routeHistory).toEqual([
+      {
+        revision: 1,
+        waypoints: beforeTextEdit.waypoints.map(
+          ({ sequence, label, address, lat, lng }) => ({
+            sequence,
+            label,
+            address,
+            lat,
+            lng,
+          }),
+        ),
+      },
+    ]);
+    expect(unlocatedOrder.routeRevision).toBe(1);
+    expect(unlocatedOrder.routeHistory).toEqual(unlocatedTask.routeHistory);
     await textEdit.service.updateTenantBooking(
       ROUTE_TENANT,
       textEdit.booking.bookingId,
@@ -3347,7 +3387,10 @@ describe("driver owned travel trip route revision, history, lock order, and read
     );
     expect(recoveredTask.routeProvided).toBe(true);
     expect(recoveredTask.routeRevision).toBe(2);
-    expect(recoveredTask.waypoints[0]).toEqual(beforeTextEdit.waypoints[0]);
+    expect(recoveredTask.waypoints[0]).toEqual({
+      ...beforeTextEdit.waypoints[0]!,
+      routeRevision: 1,
+    });
     expect(recoveredTask.waypoints[3]).toMatchObject({
       address: "SIM located destination",
       lat: 25.075,
@@ -3376,7 +3419,27 @@ describe("driver owned travel trip route revision, history, lock order, and read
       corruptBefore.driverTasks.get(corrupt.taskId),
     );
 
-    // D. Reassign keeps superseded task history untouched while new task starts at rev 1 with current route
+    // C2. Order-side stale/partial history on an unversioned task also fails closed
+    const orderMismatch = await createAssignedTravelFixture(true);
+    orderMismatch.fakeDb!.mutateCommittedOrder(
+      orderMismatch.booking.orderId,
+      (order) => {
+        order.routeRevision = 2;
+      },
+    );
+    await expect(
+      orderMismatch.service.updateTenantBooking(
+        ROUTE_TENANT,
+        orderMismatch.booking.bookingId,
+        {
+          pickup: { address: "SIM order mismatch", lat: 25.031, lng: 121.531 },
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: "TRAVEL_WAYPOINTS_RECONCILIATION_REQUIRED",
+    });
+
+    // D. Reassign keeps superseded task history untouched while new task & order start clean and unversioned with current route
     const reassign = await createAssignedTravelFixture(true);
     const editedPickup = {
       address: "SIM reassigned current pickup",
@@ -3406,16 +3469,53 @@ describe("driver owned travel trip route revision, history, lock order, and read
     const reassignedOrder = await reassign.service.getOrderForRead(
       reassign.booking.orderId,
     );
-    expect(newTask.routeRevision).toBe(1);
-    expect(newTask.waypoints[0]).toMatchObject({
-      ...editedPickup,
-      routeRevision: 1,
-    });
-    expect(reassignedOrder.routeRevision).toBe(1);
-    expect(reassignedOrder.routeHistory).toEqual(newTask.routeHistory);
+    expect(newTask.routeProvided).toBe(true);
+    expect(newTask.routeRevision).toBeUndefined();
+    expect(newTask.routeHistory).toBeUndefined();
+    expect(newTask.waypoints[0]).toMatchObject(editedPickup);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        newTask.waypoints[0],
+        "routeRevision",
+      ),
+    ).toBe(false);
+    expect(reassignedOrder.routeRevision).toBeUndefined();
+    expect(reassignedOrder.routeHistory).toBeUndefined();
+    expect(
+      buildDriverTripNavigationModel({
+        task: newTask,
+        order: reassignedOrder,
+      }).waypointProgress.unavailable,
+    ).toBe(false);
     expect(supersededTask.status).toBe("cancelled");
     expect(supersededTask.routeRevision).toBe(2);
     expect(supersededTask.routeHistory).toEqual(oldTask.routeHistory);
+    // Editing after reassignment cleanly versions the new task + order pair from its own rev 1 -> rev 2.
+    await reassign.service.updateTenantBooking(
+      ROUTE_TENANT,
+      reassign.booking.bookingId,
+      {
+        dropoff: {
+          address: "SIM post-reassign dropoff",
+          lat: 25.084,
+          lng: 121.584,
+        },
+      },
+    );
+    const postReassignTask = await reassign.service.getDriverTaskForRead(
+      replacement.taskId,
+    );
+    const postReassignOrder = await reassign.service.getOrderForRead(
+      reassign.booking.orderId,
+    );
+    expect(postReassignTask.routeRevision).toBe(2);
+    expect(postReassignOrder.routeRevision).toBe(2);
+    expect(postReassignTask.routeHistory).toEqual(
+      postReassignOrder.routeHistory,
+    );
+    expect(postReassignTask.routeHistory?.[0]?.waypoints[0]).toMatchObject(
+      editedPickup,
+    );
 
     // E. Legacy unlocated unvisited task initializes cleanly at rev 1 without fabricating past visits
     const legacyUnlocated = await createAssignedTravelFixture(true);
@@ -3511,7 +3611,11 @@ describe("driver owned travel trip route revision, history, lock order, and read
     const afterDropOrder = await visitedDrop.service.getOrderForRead(
       visitedDrop.booking.orderId,
     );
-    expect(afterDropEdit.waypoints).toEqual(beforeDropEdit.waypoints);
+    const expectedVisitedWaypoints = beforeDropEdit.waypoints.map((point) => ({
+      ...point,
+      routeRevision: 1,
+    }));
+    expect(afterDropEdit.waypoints).toEqual(expectedVisitedWaypoints);
     expect(afterDropEdit.routeRevision).toBe(2);
     expect(afterDropOrder.routeRevision).toBe(2);
     expect(afterDropEdit.routeHistory?.[1]?.waypoints[3]).toMatchObject(
@@ -3528,7 +3632,7 @@ describe("driver owned travel trip route revision, history, lock order, and read
       },
     );
     expect(completedLate.status).toBe("completed");
-    expect(completedLate.waypoints).toEqual(beforeDropEdit.waypoints);
+    expect(completedLate.waypoints).toEqual(expectedVisitedWaypoints);
 
     // G. Forwarded task is not locally rewritten on booking update
     const forwarded = await createAssignedTravelFixture(true);

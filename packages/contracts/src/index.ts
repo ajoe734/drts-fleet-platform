@@ -3702,11 +3702,12 @@ export interface OwnedOrderRecord {
   // from this same field) treats a missing value as version 1.
   aggregateVersion?: number;
   // Monotonic route version for an owned travel order with an active Driver
-  // task, bumped only when an ordinary booking edit changes route geometry
-  // with valid coordinates (never on a no-op, failed, or retried edit).
-  // Absent on legacy or non-dispatched orders; mirrored atomically onto the
-  // paired Driver task's `routeRevision`/`routeHistory` in the same durable
-  // transaction so Driver task list/get and restricted order readback agree.
+  // task, materialized and bumped only when an ordinary booking edit changes
+  // route geometry on an assigned task (never on initial assignment, no-op,
+  // failed, or retried edits). Absent on unedited, legacy, or non-dispatched
+  // orders; mirrored atomically onto the paired Driver task's
+  // `routeRevision`/`routeHistory` in the same durable transaction so Driver
+  // task list/get and restricted order readback agree.
   routeRevision?: number;
   routeHistory?: WaypointRouteRevision[];
   recordingId: string | null;

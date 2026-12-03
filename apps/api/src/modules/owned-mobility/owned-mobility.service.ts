@@ -9142,7 +9142,9 @@ export class OwnedMobilityService
     const hasHistory =
       task.routeRevision !== undefined ||
       task.routeHistory !== undefined ||
-      task.waypoints.some((point) => point?.routeRevision !== undefined);
+      task.waypoints.some((point) => point?.routeRevision !== undefined) ||
+      before.routeRevision !== undefined ||
+      before.routeHistory !== undefined;
     if (task.routeProvided) {
       route = this.getOwnedTravelWaypoints(task, before)!;
     } else if (hasHistory) {
@@ -9334,7 +9336,9 @@ export class OwnedMobilityService
     const hasHistory =
       task.routeRevision !== undefined ||
       task.routeHistory !== undefined ||
-      task.waypoints.some((point) => point?.routeRevision !== undefined);
+      task.waypoints.some((point) => point?.routeRevision !== undefined) ||
+      order.routeRevision !== undefined ||
+      order.routeHistory !== undefined;
     const history = task.routeHistory;
     if (
       hasHistory &&
@@ -9360,8 +9364,10 @@ export class OwnedMobilityService
       return fail();
     if (
       hasHistory &&
-      ((order.routeRevision !== undefined &&
-        order.routeRevision !== task.routeRevision) ||
+      ((order.routeRevision !== undefined) !==
+        (order.routeHistory !== undefined) ||
+        (order.routeRevision !== undefined &&
+          order.routeRevision !== task.routeRevision) ||
         (order.routeHistory !== undefined &&
           (!Array.isArray(order.routeHistory) ||
             order.routeHistory.length !== history!.length ||
@@ -14184,24 +14190,12 @@ export class OwnedMobilityService
       fare: null,
       proof: null,
     };
-    if (task.routeProvided) {
-      task.routeRevision = 1;
-      task.waypoints = task.waypoints.map((point) => ({
-        ...point,
-        routeRevision: 1,
-      }));
-      task.routeHistory = [
-        {
-          revision: 1,
-          waypoints: task.waypoints.map((point) => this.routeGeometry(point)),
-        },
-      ];
-      nextOrder.routeRevision = 1;
-      nextOrder.routeHistory = structuredClone(task.routeHistory);
-    } else if (selectedStops.length > 0) {
-      delete nextOrder.routeRevision;
-      delete nextOrder.routeHistory;
-    }
+    // Preserve the unedited legacy waypoint shape on initial assignment so
+    // existing readers/E2E assertions see unchanged waypoints until an
+    // ordinary booking route edit actually changes this task's route, and
+    // clear any superseded task's route history from `nextOrder` on reassign.
+    delete nextOrder.routeRevision;
+    delete nextOrder.routeHistory;
     const dispatchAttempt: DispatchAttemptRecord = {
       attemptId: randomUUID(),
       dispatchJobId: dispatchJob.dispatchJobId,
