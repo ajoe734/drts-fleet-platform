@@ -109,11 +109,15 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Passenger EAS connection check", () => {
-  function checkConnection(environment: NodeJS.ProcessEnv) {
+  function checkConnection(environment: Record<string, string>) {
     return spawnSync(
       process.execPath,
       [resolve(appRoot, "scripts/check-build-connection.cjs")],
-      { env: environment, encoding: "utf8", timeout: 5_000 },
+      {
+        env: { NODE_ENV: "test", ...environment },
+        encoding: "utf8",
+        timeout: 5_000,
+      },
     );
   }
 

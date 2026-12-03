@@ -42,4 +42,8 @@
 
 EAS `configured-preview` 已於 2026-11-30 02:45 UTC 完成 iPhone 簽名建置。回執確認內部分發版本為 **0.1.0 (5)**，提交為 `6c9bbfead9756184180382c819895717dbe5696a`。GitHub 建置已下載並核對安裝包大小與 SHA-256。[GitHub 建置 #46342251126](https://github.com/ajoe734/drts-fleet-platform/actions/runs/46342251126)、[EAS 建置回執](../../../.local/passenger-native-ui-20261129-check/hosted-ios-receipt/passenger-eas-build-receipt.json)
 
-實機驗收需要在已註冊的 iPhone 安裝「智行乘客」0.1.0 (5)，核對登入、預約首頁及日期與時間選擇畫面。目前待取得該 iPhone 的安裝和操作結果。
+### 實機啟動失敗（2026-12-03）
+
+- 「智行乘客」0.1.0 (6) 的 iPhone 實機回報顯示「應用程式設定尚未完成，請聯絡服務提供者。」App 停在初始化，乘客無法登入。原先只確認簽名和安裝檔，漏查包內的啟動設定。[第 6 版建置紀錄](https://github.com/ajoe734/drts-fleet-platform/actions/runs/47022712026)
+- 第 6 版的 EAS `preview` 沒有設定 API 網址和 App 回傳 URI。已補齊原專案的預覽環境，並確認共用測試 API 回傳 HTTP 200，提供手機及 Email 兩種登入方式。[預覽設定讀回](https://github.com/ajoe734/drts-fleet-platform/actions/runs/47034204918)
+- GitHub Actions 送出建置前和 EAS 工作者安裝相依套件前都會檢查設定。缺少必填項目時，建置直接失敗並指出欄位。重新封裝後須驗證包內設定，再於已註冊的 iPhone 上確認登入頁、驗證碼、預約首頁及日期時間選擇。[新版簽名建置](https://github.com/ajoe734/drts-fleet-platform/actions/runs/47034471430)
