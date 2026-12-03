@@ -648,7 +648,7 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
         published.push(body.manifest);
         return Response.json({ data: { checkpointId: "fixture-checkpoint" } });
       },
-    });
+    }, { getToken: async () => "fixture-workload" });
     const { MediaWorkerServer } = await vi.importActual<
       typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
     >("../../../apps/voice-media-worker/src/server/media-worker-server");
@@ -1522,8 +1522,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
         endMs: 500,
         utcStart: START,
         utcEnd: new Date(Date.parse(START) + 500).toISOString(),
-        inbound: new Uint8Array(8_000).fill(17),
-        outbound: new Uint8Array(8_000).fill(29),
+        inbound: Buffer.alloc(8_000, 17),
+        outbound: Buffer.alloc(8_000, 29),
       }),
     });
     const source = createPbxRecordingContinuationSource(gateway);
@@ -1639,9 +1639,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
       async addChannelToBridge(): Promise<void> {}
       async removeChannelFromBridge(): Promise<void> {}
       async destroyBridge(): Promise<void> {}
-      async createExternalMediaChannel(
-        params: CreateExternalMediaChannelParams,
-      ): Promise<AriChannel> {
+      async createExternalMediaChannel(): Promise<AriChannel> {
         return {
           id: "em-relay-1",
           name: "WebSocket/conn-relay-1/1",
@@ -1724,12 +1722,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   class DirectionalRecordingAriClient extends FakeAriClient {
     readonly storedFiles = new Map<string, Uint8Array>();
 
-    async verifyPairedRecordingBridge(
-      _bridgeId: string,
-      _carrierChannelId: string,
-      _mediaChannelId: string,
-      _signal: AbortSignal,
-    ): Promise<void> {}
+    verifyPairedRecordingBridge: NonNullable<AriClient["verifyPairedRecordingBridge"]> = async () => {};
 
     async createExternalMediaChannel(
       params: CreateExternalMediaChannelParams,
@@ -3217,7 +3210,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const legId = `fixture-leg-${channelId}`;
       const grant = "fixture-recording-authority";
       const activation: Promise<void>[] = [];
-      const resume = Promise.withResolvers<void>();
+      const resume = deferred<void>();
       const recordAdmission = vi.fn<RecordingContinuation["recordAdmission"]>(async () => {});
       const attach = vi.fn(() => ({ close() {} }));
       let responseSequence = 0;
@@ -4301,7 +4294,7 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
         return [...events.values()].filter((event) => event.sequence > sequence && event.mediaEpoch === epoch)
           .sort((a, b) => a.sequence - b.sequence).slice(0, limit);
       },
-      async casUpdateSessionControl(_id: string, version: number, patch: object, tx?: unknown) {
+      async casUpdateSessionControl(_id: string, version: number, patch: object) {
         if (version !== state.sessionVersion) return null;
         Object.assign(state, patch);
         state.sessionVersion += 1;
@@ -4361,6 +4354,12 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
       expect(events.get(3)?.eventType).toBe("speech_start");
       expect(state.inputEpoch).toBe(1);
       expect(lockedOpening).toEqual(["recording_notice_delivered", "recording_consent_received"]);
+      await expect(service.recordControlEvent({
+        ...events.get(3)!, sourceEventId: "reconstructed-speech-after-lost-response",
+      })).resolves.toMatchObject({ deduped: true, gap: false, appliedThroughSequence: 3 });
+      await expect(service.recordControlEvent({
+        ...opening, eventType: "recording_consent_received", sourceEventId: "different-pbx-observation", sequence: 2,
+      })).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
       await expect(service.recordControlEvent({
         ...opening, eventType: "recording_consent_received", sourceEventId: "future-answer", sequence: 5,
       })).resolves.toMatchObject({ gap: true, applied: false, appliedThroughSequence: 3 });

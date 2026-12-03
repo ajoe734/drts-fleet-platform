@@ -482,7 +482,8 @@ export class VoiceSessionService {
       deduped &&
       (event.sequence !== command.sequence ||
         event.source !== command.source ||
-        (event.sourceEventId ?? null) !== (command.sourceEventId ?? null) ||
+        ((isPbxOpeningEvent(event) || isPbxOpeningEvent(command)) &&
+          (event.sourceEventId ?? null) !== (command.sourceEventId ?? null)) ||
         event.mediaEpoch !== command.mediaEpoch ||
         event.eventType !== command.eventType ||
         !isDeepStrictEqual(event.payload ?? null, command.payload ?? null))
