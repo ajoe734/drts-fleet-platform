@@ -61,6 +61,7 @@ export interface NativePassengerApplicationState {
   receiptMessage: string;
   cancelConfirmation: boolean;
   pushMessage: string;
+  pushRideNotice: string;
 }
 export type NativePassengerNotifications =
   | { status: "disabled" | "unavailable" }
@@ -150,6 +151,7 @@ export class NativePassengerRuntime {
     receiptMessage: "",
     cancelConfirmation: false,
     pushMessage: "",
+    pushRideNotice: "",
   };
   constructor(readonly options: NativePassengerRuntimeOptions) {
     this.now = options.now ?? Date.now;
@@ -249,6 +251,7 @@ export class NativePassengerRuntime {
       route: { kind: "home" },
       message: "",
       pushMessage,
+      pushRideNotice: "",
     });
     await this.startPush();
   }
@@ -279,16 +282,31 @@ export class NativePassengerRuntime {
           fetchFn: this.options.fetchFn,
         }),
         onOwnedRide: (ride) => {
-          if (epoch === this.epoch)
-            void this.openRide(ride).catch(() =>
+          if (epoch !== this.epoch) return;
+          const opening = this.openRide(ride);
+          const navigation = this.navigationEpoch;
+          void opening.catch(() => {
+            if (epoch === this.epoch && navigation === this.navigationEpoch)
               this.publish({
-                pushMessage: "通知行程尚未讀取，請至乘車紀錄重試。",
-              }),
-            );
+                pushRideNotice: "通知行程尚未讀取，請至乘車紀錄重試。",
+              });
+          });
         },
         onResult: (result) => {
+          if (epoch !== this.epoch) return;
+          if (result.status === "click_unresolved") {
+            this.publish({
+              pushRideNotice: "通知行程尚未確認，請至乘車紀錄查看。",
+            });
+            return;
+          }
+          this.publish({ pushMessage: this.pushResultMessage(result.status) });
+        },
+        onNotificationError: () => {
           if (epoch === this.epoch)
-            this.publish({ pushMessage: this.pushResultMessage(result) });
+            this.publish({
+              pushRideNotice: "通知行程尚未確認，請至乘車紀錄查看。",
+            });
         },
         onError: () => {
           if (epoch === this.epoch)
@@ -302,7 +320,9 @@ export class NativePassengerRuntime {
       this.publish({ pushMessage: "推播裝置設定尚未完成，請重試。" });
     }
   }
-  private pushResultMessage(result: NativePassengerPushResult): string {
+  private pushResultMessage(
+    status: Exclude<NativePassengerPushResult["status"], "click_unresolved">,
+  ): string {
     return {
       disabled: "推播尚未啟用，已略過此步驟。",
       provider_unavailable: "原生 FCM 服務尚未設定，已略過此外部步驟。",
@@ -312,9 +332,8 @@ export class NativePassengerRuntime {
       registered: "推播裝置已登錄；實際送達仍依服務設定。",
       unregistered: "推播裝置已註銷。",
       unregister_unconfirmed: "推播裝置註銷尚未確認。",
-      click_unresolved: "通知行程尚未確認，請至乘車紀錄查看。",
       opened: "已讀取通知所屬行程。",
-    }[result.status];
+    }[status];
   }
   async requestNotifications() {
     try {
@@ -389,7 +408,7 @@ export class NativePassengerRuntime {
   navigate(kind: "home" | "history" | "payment" | "account") {
     if (this.state.phase !== "active") return;
     this.closeRide();
-    this.publish({ route: { kind }, message: "" });
+    this.publish({ route: { kind }, message: "", pushRideNotice: "" });
   }
   private closeRide() {
     ++this.manualRideRequestGeneration;
@@ -511,6 +530,7 @@ export class NativePassengerRuntime {
     this.publish({
       route: { kind: "ride", orderId: ride.order.orderId },
       message: "",
+      pushRideNotice: "",
     });
     if (this.options.receipts)
       this.downloads = new NativePassengerReceiptDownloads({
