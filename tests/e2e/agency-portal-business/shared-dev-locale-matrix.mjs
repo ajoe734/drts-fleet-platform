@@ -5,7 +5,7 @@
 // persistence, pager query preservation and invite-token query preservation.
 // Runs inside the same shared Cloud Run probe/session as shared-dev-locale.mjs;
 // no new deployment, mock, seeded data or second test service.
-/* global document, innerWidth */
+/* global document, getComputedStyle, innerWidth */
 import { api, check, visit } from "./shared-dev-trip-record.mjs";
 import { language } from "./shared-dev-locale.mjs";
 
@@ -64,15 +64,46 @@ export const AUTHENTICATED_PATHS = [
 // #3-#11 "applicable" state: the page loads under the bound session and the
 // bilingual heading renders for the given locale (reuses shared-dev-locale.mjs
 // language(), which already asserts <html lang> and route/query preservation).
+// This is the normal/happy-path shell only: this probe does not yet have a
+// live-data-independent way to force each of these 8 pages into its own
+// empty/error state (unlike /reports/operations's query-validation 400s,
+// already covered by shared-dev-locale.mjs's rejection()), so that gap is
+// named explicitly here rather than implied as covered.
 export async function pathApplicable(page, cfg, entry, locale, expectImpl) {
   await visit(page, entry.path, cfg);
   await language(page, locale, MATRIX_COPY[locale][entry.titleKey], expectImpl);
-  return { path: entry.path, locale, status: "applicable" };
+  return {
+    path: entry.path,
+    locale,
+    status: "applicable",
+    coverageGaps: ["empty", "error"],
+  };
 }
 
-// §3.3 narrow viewport: the page itself must not scroll horizontally, and the
-// language switch (and, for authenticated shell pages, the logout button)
-// must remain visible and in-bounds at the given width.
+// Real Tab-order keyboard focus, not just a bounding-box: focus the element,
+// Tab away and back, then read the actual post-focus DOM state. Mirrors the
+// existing /login,/invite viewportAndFocus() check in shared-dev-locale.mjs.
+async function focusedVisibleInBounds(page, locator) {
+  await locator.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  return locator.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const bounds = element.getBoundingClientRect();
+    return {
+      focused: document.activeElement === element,
+      outlineVisible:
+        (style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0) ||
+        (style.boxShadow && style.boxShadow !== "none"),
+      inBounds: bounds.left >= 0 && bounds.right <= innerWidth + 1,
+    };
+  });
+}
+
+// §3.3 narrow viewport + keyboard focus: the page itself must not scroll
+// horizontally, and the language switch (and, for authenticated shell pages,
+// the logout button) must stay reachable by keyboard and visibly focused at
+// the given width, not merely present somewhere in the DOM.
 export async function narrowShellViewport(
   page,
   width,
@@ -86,26 +117,20 @@ export async function narrowShellViewport(
   const switcher = page.getByRole("button", {
     name: /切換語言至|Switch language to/,
   });
-  const switcherBox = await switcher.boundingBox();
+  const switcherFocus = await focusedVisibleInBounds(page, switcher);
   check(
-    Boolean(switcherBox) &&
-      switcherBox.width > 0 &&
-      switcherBox.height > 0 &&
-      switcherBox.x >= 0 &&
-      switcherBox.x + switcherBox.width <= width + 1,
-    "language-switch-not-visible-in-viewport",
+    switcherFocus.focused &&
+      switcherFocus.outlineVisible &&
+      switcherFocus.inBounds,
+    "language-switch-not-visible-or-focusable-in-viewport",
   );
   const facts = { width, noHorizontalOverflow, languageSwitchVisible: true };
   if (requireLogout) {
     const logout = page.getByRole("button", { name: /^(登出|Sign out)$/ });
-    const logoutBox = await logout.boundingBox();
+    const logoutFocus = await focusedVisibleInBounds(page, logout);
     check(
-      Boolean(logoutBox) &&
-        logoutBox.width > 0 &&
-        logoutBox.height > 0 &&
-        logoutBox.x >= 0 &&
-        logoutBox.x + logoutBox.width <= width + 1,
-      "logout-button-not-visible-in-viewport",
+      logoutFocus.focused && logoutFocus.outlineVisible && logoutFocus.inBounds,
+      "logout-button-not-visible-or-focusable-in-viewport",
     );
     facts.logoutVisible = true;
   }
@@ -225,9 +250,11 @@ export async function inviteTokenPreservedAcrossLocale(page, cfg, expectImpl) {
 }
 
 // §3.4 item 8 (Pager, for the two paths newly covered here): only exercised
-// when the live agency dataset actually has a second page; a single-page
-// dataset is recorded as not-applicable with the observed total/pageSize,
-// never faked.
+// when the live agency dataset actually has a second page. A single-page
+// dataset means this specific requirement was not actually verified, so it
+// is recorded as `status: "pending"` (the one value probe()'s record()
+// treats specially, see shared-dev-trip-record.mjs) with the observed
+// total/pageSize, not faked or silently folded into "pass".
 export async function pagerQueryPreservation(
   page,
   cfg,
@@ -242,7 +269,8 @@ export async function pagerQueryPreservation(
   if (probeResult.total <= probeResult.page_size) {
     return {
       path: uiPath,
-      status: "not-applicable",
+      status: "pending",
+      subcaseStatus: "not-applicable",
       reason: "single-page-dataset",
       total: probeResult.total,
       pageSize: probeResult.page_size,

@@ -316,17 +316,31 @@ describe("AGENCY-SHARED-LOCALE-MATRIX-HARNESS-20261203 data integrity", () => {
 });
 
 describe("narrowShellViewport", () => {
+  type FocusOutcome = {
+    focused: boolean;
+    outlineVisible: boolean;
+    inBounds: boolean;
+  };
+
+  function createFocusLocator(outcome: FocusOutcome) {
+    return {
+      focus: async () => {},
+      evaluate: async () => outcome,
+    };
+  }
+
   function createViewportPageStub({
     overflow = false,
-    switchVisible = true,
-    logoutVisible = true,
+    switchFocus = { focused: true, outlineVisible: true, inBounds: true },
+    logoutFocus = { focused: true, outlineVisible: true, inBounds: true },
   }: {
     overflow?: boolean;
-    switchVisible?: boolean;
-    logoutVisible?: boolean;
+    switchFocus?: FocusOutcome;
+    logoutFocus?: FocusOutcome;
   }) {
     return {
       setViewportSize: async () => {},
+      keyboard: { press: async () => {} },
       evaluate: async () => !overflow,
       getByRole: (role: string, opts?: { name?: string | RegExp }) => {
         const name = opts?.name;
@@ -335,24 +349,20 @@ describe("narrowShellViewport", () => {
           /切換語言至|Switch language to/.test(name.source);
         const isLogout =
           name instanceof RegExp && /登出|Sign out/.test(name.source);
-        if (role === "button" && isSwitch) {
-          return {
-            boundingBox: async () =>
-              switchVisible ? { x: 10, y: 0, width: 40, height: 20 } : null,
-          };
-        }
-        if (role === "button" && isLogout) {
-          return {
-            boundingBox: async () =>
-              logoutVisible ? { x: 300, y: 0, width: 40, height: 20 } : null,
-          };
-        }
-        return { boundingBox: async () => null };
+        if (role === "button" && isSwitch)
+          return createFocusLocator(switchFocus);
+        if (role === "button" && isLogout)
+          return createFocusLocator(logoutFocus);
+        return createFocusLocator({
+          focused: false,
+          outlineVisible: false,
+          inBounds: false,
+        });
       },
     };
   }
 
-  it("passes when the page fits and both controls stay in viewport", async () => {
+  it("passes when the page fits and both controls stay keyboard-focusable in viewport", async () => {
     const page = createViewportPageStub({});
     await expect(
       narrowShellViewport(page, 360, { requireLogout: true }),
@@ -371,22 +381,37 @@ describe("narrowShellViewport", () => {
     );
   });
 
-  it("fails when the language switch is not visible in the viewport", async () => {
-    const page = createViewportPageStub({ switchVisible: false });
+  it("fails when the language switch cannot receive a visible keyboard focus", async () => {
+    const page = createViewportPageStub({
+      switchFocus: { focused: true, outlineVisible: false, inBounds: true },
+    });
     await expect(narrowShellViewport(page, 360)).rejects.toThrow(
-      "language-switch-not-visible-in-viewport",
+      "language-switch-not-visible-or-focusable-in-viewport",
     );
   });
 
-  it("fails when logout is required but not visible in the viewport", async () => {
-    const page = createViewportPageStub({ logoutVisible: false });
-    await expect(
-      narrowShellViewport(page, 360, { requireLogout: true }),
-    ).rejects.toThrow("logout-button-not-visible-in-viewport");
+  it("fails when the language switch sits outside the viewport bounds", async () => {
+    const page = createViewportPageStub({
+      switchFocus: { focused: true, outlineVisible: true, inBounds: false },
+    });
+    await expect(narrowShellViewport(page, 360)).rejects.toThrow(
+      "language-switch-not-visible-or-focusable-in-viewport",
+    );
   });
 
-  it("does not require logout visibility for public pages", async () => {
-    const page = createViewportPageStub({ logoutVisible: false });
+  it("fails when logout is required but cannot receive a visible keyboard focus", async () => {
+    const page = createViewportPageStub({
+      logoutFocus: { focused: false, outlineVisible: true, inBounds: true },
+    });
+    await expect(
+      narrowShellViewport(page, 360, { requireLogout: true }),
+    ).rejects.toThrow("logout-button-not-visible-or-focusable-in-viewport");
+  });
+
+  it("does not require logout focusability for public pages", async () => {
+    const page = createViewportPageStub({
+      logoutFocus: { focused: false, outlineVisible: false, inBounds: false },
+    });
     await expect(narrowShellViewport(page, 768)).resolves.toMatchObject({
       width: 768,
     });
@@ -576,7 +601,7 @@ describe("redirectUriBounce", () => {
 });
 
 describe("pagerQueryPreservation", () => {
-  it("reports not-applicable against the real paginate() boundary when the live dataset has one page", async () => {
+  it("reports pending (not pass) against the real paginate() boundary when the live dataset has one page", async () => {
     const items = Array.from({ length: 12 }, (_, index) => ({ index }));
     const singlePage = paginate(items, 1, 50);
     const page = {
@@ -606,7 +631,8 @@ describe("pagerQueryPreservation", () => {
       }),
     ).resolves.toEqual({
       path: "/qualifications/drivers",
-      status: "not-applicable",
+      status: "pending",
+      subcaseStatus: "not-applicable",
       reason: "single-page-dataset",
       total: singlePage.total,
       pageSize: 50,
@@ -677,6 +703,7 @@ describe("pathApplicable", () => {
       path: "/qualifications/vehicles",
       locale: "en",
       status: "applicable",
+      coverageGaps: ["empty", "error"],
     });
   });
 });
