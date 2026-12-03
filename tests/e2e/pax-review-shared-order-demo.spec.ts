@@ -10,6 +10,10 @@ import { trackInterruptedRehearsal } from "./pax-review-shared-order/interrupted
 import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
+import {
+  verifyHistoricalPlatformAdminReadback,
+  verifyPlatformAdminOriginalTripReadback,
+} from "./pax-review-shared-order/rating-readback";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import {
   observeSharedOrderDriverTasks,
@@ -1655,6 +1659,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
     await step("A Ops create dispatch", () =>
       createDispatch(ops, normal, info),
     );
+    let normalAssignment: Awaited<
+      ReturnType<typeof assignInOrdinaryWorkspace>
+    >;
     await step(
       "A Ops assign then reassign while Passenger offline",
       async () => {
@@ -1666,7 +1673,14 @@ test(threeRoleJourney, async ({ browser }, info) => {
           )
           .toBe("pax-review-driver-b");
         await pax.context().setOffline(true);
-        await assignInOrdinaryWorkspace(ops, OPS, normal, "a", true, info);
+        normalAssignment = await assignInOrdinaryWorkspace(
+          ops,
+          OPS,
+          normal,
+          "a",
+          true,
+          info,
+        );
         await pax.context().setOffline(false);
         await expect(
           pax.getByText("SIM-1001", { exact: false }).first(),
@@ -1721,6 +1735,49 @@ test(threeRoleJourney, async ({ browser }, info) => {
         await submitLostItemForCompletedRide(pax, ops, normal, info);
       },
     );
+    await step(
+      "A Platform Admin exact original-trip readback",
+      async () => {
+        // Obtain the same synthetic passenger's own completed-ride proof
+        // (E-04 receipt + rating) and confirm it already carries the exact
+        // completed-task tripId, distinct from the dispatch assignmentId,
+        // before asking Platform Admin to read the same identifier back.
+        const rideA = await authority(pax, normal);
+        expect(rideA.receipt.record.tripId).toBe(normalAssignment.taskId);
+        expect(rideA.receipt.record.tripId).not.toBe(
+          normalAssignment.assignmentId,
+        );
+        expect(rideA.rating).toMatchObject({
+          tripId: normalAssignment.taskId,
+          score: 5,
+        });
+        const result = await verifyPlatformAdminOriginalTripReadback(
+          ops,
+          PLATFORM_ADMIN,
+          {
+            tripId: normalAssignment.taskId,
+            assignmentId: normalAssignment.assignmentId,
+            orderId: normal,
+            driverId: "pax-review-driver-a",
+            score: 5,
+          },
+        );
+        if (!result.gap) {
+          expect(result.matchedRatingId).toBe(rideA.rating.ratingId);
+          expect(result.tripId).toBe(rideA.rating.tripId);
+          expect(result.matchedScore).toBe(rideA.rating.score);
+        }
+        await info.attach("A-platform-admin-original-trip-readback", {
+          contentType: "application/json",
+          body: JSON.stringify({
+            ...result,
+            passengerReceiptTripId: rideA.receipt.record.tripId,
+            passengerRatingId: rideA.rating.ratingId,
+            passengerRatingTripId: rideA.rating.tripId,
+          }),
+        });
+      },
+    );
 
     const retryMethod = await step("B bind retry-once simulated PSP", () =>
       bind(pax, "retry_once"),
@@ -1729,10 +1786,13 @@ test(threeRoleJourney, async ({ browser }, info) => {
       bookAndCheckPassengerRide(pax, retryMethod),
     );
     expect(retry).not.toBe(normal);
-    await step("B Ops create dispatch and assign", async () => {
-      await createDispatch(ops, retry);
-      await assign(ops);
-    });
+    const retryAssignment = await step(
+      "B Ops create dispatch and assign",
+      async () => {
+        await createDispatch(ops, retry);
+        return assign(ops);
+      },
+    );
     // Exercise the production mount and its real Driver BFF/SQLite/WASM headers.
     // Shared dev hosts it on private Ops; source CI keeps its private PAX mount.
     const mountedDriver = await newRole("driver");
@@ -1810,6 +1870,58 @@ test(threeRoleJourney, async ({ browser }, info) => {
           fullPage: true,
         });
         await download(pax, retry, info);
+      },
+    );
+    await step(
+      "B Platform Admin exact original-trip readback",
+      async () => {
+        const rideB = await authority(pax, retry);
+        expect(rideB.receipt.record.tripId).toBe(retryAssignment.taskId);
+        expect(rideB.receipt.record.tripId).not.toBe(
+          retryAssignment.assignmentId,
+        );
+        expect(rideB.rating).toMatchObject({
+          tripId: retryAssignment.taskId,
+          score: 1,
+        });
+        const result = await verifyPlatformAdminOriginalTripReadback(
+          ops,
+          PLATFORM_ADMIN,
+          {
+            tripId: retryAssignment.taskId,
+            assignmentId: retryAssignment.assignmentId,
+            orderId: retry,
+            driverId: "pax-review-driver-a",
+            score: 1,
+          },
+        );
+        if (!result.gap) {
+          expect(result.matchedRatingId).toBe(rideB.rating.ratingId);
+          expect(result.tripId).toBe(rideB.rating.tripId);
+          expect(result.matchedScore).toBe(rideB.rating.score);
+        }
+        await info.attach("B-platform-admin-original-trip-readback", {
+          contentType: "application/json",
+          body: JSON.stringify({
+            ...result,
+            passengerReceiptTripId: rideB.receipt.record.tripId,
+            passengerRatingId: rideB.rating.ratingId,
+            passengerRatingTripId: rideB.rating.tripId,
+          }),
+        });
+      },
+    );
+    await step(
+      "Platform Admin exact original-trip readback for a pre-existing historical order",
+      async () => {
+        const result = await verifyHistoricalPlatformAdminReadback(
+          ops,
+          PLATFORM_ADMIN,
+        );
+        await info.attach("historical-platform-admin-original-trip-readback", {
+          contentType: "application/json",
+          body: JSON.stringify(result),
+        });
       },
     );
 
