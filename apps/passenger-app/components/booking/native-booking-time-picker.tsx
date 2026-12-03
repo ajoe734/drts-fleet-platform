@@ -2,11 +2,10 @@ import React, { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { PassengerBookingSettingsResponse } from "@drts/contracts";
 import {
-  BOOKING_PROPOSAL_MARGIN_MINUTES,
   BOOKING_PROPOSAL_REFRESH_MS,
+  earliestBookingTime,
   fromLocalDateTime,
   isBookingTimeAllowed,
-  proposedBookingTime,
   toLocalDateTime,
 } from "@drts/passenger-client";
 import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
@@ -26,23 +25,13 @@ function monthStart(day: string) {
   return new Date(`${day.slice(0, 7)}-01T12:00`);
 }
 
-// The lead is checked again at the quote and at the submit. A time exactly on
-// the lead fails those checks a minute later, so the picker keeps the same
-// margin as the app's proposed time and never offers a time that cannot last
-// until the passenger taps 下一步.
-const PICK_MARGIN_MS = BOOKING_PROPOSAL_MARGIN_MINUTES * 60_000;
-
 function timeAllowed(
   value: string,
   settings: PassengerBookingSettingsResponse,
   now: number,
 ) {
   try {
-    return isBookingTimeAllowed(
-      fromLocalDateTime(value),
-      settings,
-      now + PICK_MARGIN_MS,
-    );
+    return isBookingTimeAllowed(fromLocalDateTime(value), settings, now);
   } catch {
     return false;
   }
@@ -113,7 +102,7 @@ export function NativeBookingTimePicker({
     return () => clearInterval(timer);
   }, [now]);
 
-  const earliest = proposedBookingTime(settings, clock);
+  const earliest = earliestBookingTime(settings, clock);
   const firstDate = earliest.slice(0, 10);
   const today = new Date(clock);
   const nearbyDates = nearbyLabels.map((label, offset) => {
