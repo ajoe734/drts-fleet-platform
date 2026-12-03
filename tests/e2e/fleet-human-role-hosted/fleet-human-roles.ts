@@ -1047,10 +1047,15 @@ async function main(): Promise<void> {
   // always bounded, never left behind for a later run to collide with. Kept
   // outside a `finally` so this function's own throw below is never an
   // unsafe-finally throw masking the try block's real exception.
+  // Written as "findings.json" (not a separate "cleanup-evidence.json")
+  // because that is the name ci-integ.yml's secret scan and
+  // upload-artifact allowlist already carry for this job; a mid-run abort
+  // whose cleanup itself fails must still have its cleanup results reach
+  // the downloadable CI artifact.
   const cleanupResults = await runBoundedCleanup(cleanup);
   assertNoLeakedSecretsInEvidence(cleanupResults, secretsToMask);
   writeFileSync(
-    path.join(evidenceDir, "cleanup-evidence.json"),
+    path.join(evidenceDir, "findings.json"),
     JSON.stringify(cleanupResults, null, 2) + "\n",
   );
   const maskFile = path.join(evidenceDir, "mask-registration.txt");
