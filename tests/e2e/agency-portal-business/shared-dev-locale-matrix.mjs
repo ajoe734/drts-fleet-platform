@@ -6,12 +6,24 @@
 // Runs inside the same shared Cloud Run probe/session as shared-dev-locale.mjs;
 // no new deployment, mock, seeded data or second test service.
 /* global document, getComputedStyle, innerWidth */
-import { api, check, visit } from "./shared-dev-trip-record.mjs";
+import {
+  api,
+  body,
+  check,
+  clickResponse,
+  cloudHeaders,
+  pageAlerts,
+  visit,
+} from "./shared-dev-trip-record.mjs";
 import { language } from "./shared-dev-locale.mjs";
+
+export const MISSING_RECORD_ID = "mtr-00000000-0000-0000-0000-000000000000";
 
 export const MATRIX_COPY = {
   en: {
     lang: "en",
+    loginTitle: "Regulatory Agency Read-Only Portal",
+    loginCta: "Sign in with Google",
     home: "Home",
     drivers: "Driver Qualifications & Expiry",
     vehicles: "Vehicle Qualifications & Expiry",
@@ -19,12 +31,25 @@ export const MATRIX_COPY = {
     dailyDispatch: "Daily Dispatch Report",
     operations: "Six-Month Operations Summary",
     tripRecords: "Trip Records",
+    tripRecordDetail: "Trip Record Detail",
     tripExports: "Controlled Exports",
     inviteTitle: "Accept Agency Account Invitation",
     inviteCta: "Accept invitation with Google",
+    // Byte-identical to translations.ts / lib/format.ts; verified against the
+    // real product functions in shared-dev-locale-matrix.test.ts.
+    empty: "No records found",
+    queryInvalid:
+      "The filter is not valid. Use YYYY-MM for months and YYYY-MM-DD for dates.",
+    detailNotFound: "Trip record was not found.",
+    previewBtn: "Preview Record Count",
+    previewCountZero: "Retained records matching scope: 0",
+    tripExportsForbidden:
+      "This account lacks export permission (agency_exporter), or the requested data does not belong to this agency.",
   },
   zh: {
     lang: "zh-Hant",
+    loginTitle: "主管機關唯讀查詢",
+    loginCta: "使用 Google 帳號登入",
     home: "首頁",
     drivers: "駕駛資格與到期",
     vehicles: "車輛資格與到期",
@@ -32,9 +57,17 @@ export const MATRIX_COPY = {
     dailyDispatch: "每日派遣報表",
     operations: "六個月營運統計",
     tripRecords: "行程紀錄",
+    tripRecordDetail: "行程紀錄詳情",
     tripExports: "受控匯出",
     inviteTitle: "接受機關帳號邀請",
     inviteCta: "以 Google 帳號接受邀請",
+    empty: "查無資料",
+    queryInvalid: "查詢條件格式不正確：月份請用 YYYY-MM，日期請用 YYYY-MM-DD。",
+    detailNotFound: "查詢失敗（HTTP 404）：AGENCY_TRIP_RECORD_NOT_FOUND",
+    previewBtn: "預覽筆數",
+    previewCountZero: "符合保存期間的筆數：0",
+    tripExportsForbidden:
+      "此帳號沒有匯出權限（agency_exporter），或資料不屬於本機關。",
   },
 };
 
@@ -61,23 +94,926 @@ export const AUTHENTICATED_PATHS = [
   },
 ];
 
-// #3-#11 "applicable" state: the page loads under the bound session and the
-// bilingual heading renders for the given locale (reuses shared-dev-locale.mjs
+// Complete 11-path catalog matching original manual §3.2 (#1-#11) so every
+// route has an individually auditable route × locale × state receipt.
+export const ALL_MATRIX_PATHS = [
+  {
+    number: 1,
+    key: "login",
+    path: "/login",
+    titleKey: "loginTitle",
+    auth: "public",
+  },
+  {
+    number: 2,
+    key: "invite",
+    path: "/invite",
+    titleKey: "inviteTitle",
+    auth: "public",
+  },
+  {
+    number: 3,
+    key: "home",
+    path: "/",
+    titleKey: "home",
+    auth: "authenticated",
+  },
+  {
+    number: 4,
+    key: "drivers",
+    path: "/qualifications/drivers",
+    titleKey: "drivers",
+    auth: "authenticated",
+  },
+  {
+    number: 5,
+    key: "vehicles",
+    path: "/qualifications/vehicles",
+    titleKey: "vehicles",
+    auth: "authenticated",
+  },
+  {
+    number: 6,
+    key: "complaints",
+    path: "/reports/complaints",
+    titleKey: "complaints",
+    auth: "authenticated",
+  },
+  {
+    number: 7,
+    key: "dailyDispatch",
+    path: "/reports/daily-dispatch",
+    titleKey: "dailyDispatch",
+    auth: "authenticated",
+  },
+  {
+    number: 8,
+    key: "operations",
+    path: "/reports/operations",
+    titleKey: "operations",
+    auth: "authenticated",
+  },
+  {
+    number: 9,
+    key: "tripRecords",
+    path: "/trip-records",
+    titleKey: "tripRecords",
+    auth: "authenticated",
+  },
+  {
+    number: 10,
+    key: "tripRecordDetail",
+    path: "/trip-records/[recordId]",
+    titleKey: "tripRecordDetail",
+    auth: "authenticated",
+  },
+  {
+    number: 11,
+    key: "tripExports",
+    path: "/trip-records/exports",
+    titleKey: "tripExports",
+    auth: "authenticated",
+  },
+];
+
+const ROUTE_STATE_NAMES = ["normal", "empty", "error", "permission"];
+
+const AUDIT_UNAVAILABLE_503_PENDING = {
+  subcase: "audit-unavailable-503",
+  status: "pending",
+  reason: "cannot-disable-shared-audit-storage-on-live-dev",
+  missingCondition:
+    "isolated-audit-sink-outage-injection-without-mutating-shared-dev",
+  sourceRef: "apps/agency-portal-web/lib/format.ts:223-225",
+};
+
+const FORBIDDEN_403_INACTIVE_PENDING = {
+  subcase: "forbidden-403-inactive-access",
+  status: "pending",
+  reason: "authorized-active-fixtures-cannot-trigger-inactive-membership-403",
+  missingCondition:
+    "inactive-or-expired-agency-membership-fixture-without-mutating-accounts",
+  sourceRef:
+    "apps/api/src/modules/agency-access/agency-portal.service.ts:777-786; apps/agency-portal-web/lib/format.ts:222",
+};
+
+// §3.2 per-path plan for all 11 routes, grounded in the real product pages and
+// API validators. Every "not-applicable" cites the product file that lacks the
+// branch; every "pending" cites the concrete missing data, reachability or
+// permission condition. No route uses a blanket coverageGaps array.
+export const ROUTE_STATE_PLAN = {
+  login: {
+    kind: "public",
+    emptyNotApplicable: {
+      reason: "login-page-renders-no-data-table-or-list",
+      sourceRef: "apps/agency-portal-web/app/login/page.tsx",
+    },
+    errorPending: {
+      reason: "real-oauth-error-callback-requires-google-oidc-round-trip",
+      missingCondition: "real-google-oidc-account-or-external-sim-manual-3-7",
+      disallowedSubstitute: "direct-error-query-url-rendering",
+      trackedBy: "matrix:real-oauth-invite-smtp-round-trip",
+      sourceRef: "apps/agency-portal-web/app/login/page.tsx:12-20,52-56",
+    },
+  },
+  invite: {
+    kind: "public",
+    normalPending: {
+      reason: "real-invite-acceptance-requires-deliverable-mailbox-and-oidc",
+      missingCondition:
+        "platform-issued-valid-invite-token-smtp-mailbox-and-oidc-manual-3-7",
+      placeholderHrefCoveredBy: "matrix:invite-token-preserved-across-locale",
+      trackedBy: "matrix:real-oauth-invite-smtp-round-trip",
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx:38-67",
+    },
+    emptyNotApplicable: {
+      reason: "invite-page-renders-no-data-table-or-list",
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx",
+    },
+    permissionNotApplicable: {
+      reason: "invite-page-is-public-with-no-session-or-403-branch",
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx",
+    },
+  },
+  home: {
+    kind: "home",
+    emptyNotApplicable: {
+      reason: "home-page-renders-no-data-table-or-list",
+      sourceRef: "apps/agency-portal-web/app/page.tsx",
+    },
+    errorPending: {
+      reason:
+        "home-page-has-no-error-notice-only-session-verification-redirect",
+      missingCondition:
+        "expired-or-revoked-session-token-without-forging-cookies",
+      sourceRef: "apps/agency-portal-web/app/page.tsx:62-65",
+    },
+  },
+  drivers: {
+    kind: "table",
+    apiPath: "qualifications/drivers",
+    // windowDays=0 + status=expiring means "expiry date is between now and
+    // now+0 days", i.e. expiring at this exact millisecond. If live data is
+    // still non-empty, routeEmptyState reports pending with observedTotal.
+    emptyQuery: { windowDays: "0", status: "expiring" },
+    errorQuery: { windowDays: "9999" },
+    deterministicEmpty: false,
+  },
+  vehicles: {
+    kind: "table",
+    apiPath: "qualifications/vehicles",
+    emptyQuery: { windowDays: "0", status: "expiring" },
+    errorQuery: { windowDays: "9999" },
+    deterministicEmpty: false,
+  },
+  complaints: {
+    kind: "table",
+    apiPath: "reports/complaint-monthly-statistics",
+    // A future calendar month cannot yet have any recorded complaints.
+    emptyQuery: { periodMonthFrom: "2099-01", periodMonthTo: "2099-01" },
+    errorQuery: { periodMonthFrom: "2099-13" },
+    deterministicEmpty: true,
+  },
+  dailyDispatch: {
+    kind: "table",
+    apiPath: "reports/daily-dispatch-records",
+    emptyQuery: { serviceDateFrom: "2099-01-01", serviceDateTo: "2099-01-01" },
+    errorQuery: { serviceDateFrom: "2099-01-05", serviceDateTo: "2099-01-01" },
+    deterministicEmpty: true,
+  },
+  operations: {
+    kind: "table",
+    apiPath: "reports/operations-summary",
+    emptyQuery: { periodMonthFrom: "2099-01", periodMonthTo: "2099-01" },
+    deterministicEmpty: true,
+    // Both cards share one fetch (sameBatchMonthly is derived from
+    // summary.data), so an empty result shows the empty copy twice.
+    emptyLocatorCount: 2,
+    // Dual-card 400 invalid/window rejections are already exercised per
+    // role/locale by shared-dev-locale.mjs rejection(); referenced, not duped.
+    errorCoveredBy: "existing rejection() invalid/window 400 checks",
+  },
+  tripRecords: {
+    kind: "table",
+    apiPath: "trip-records",
+    emptyQuery: { recordId: MISSING_RECORD_ID },
+    errorQuery: { month: "2099-13" },
+    deterministicEmpty: true,
+  },
+  tripRecordDetail: {
+    kind: "detail",
+    emptyNotApplicable: {
+      reason:
+        "detail-page-renders-single-record-card-missing-id-uses-404-error-notice",
+      sourceRef:
+        "apps/agency-portal-web/app/trip-records/[recordId]/page.tsx:39-169",
+    },
+    missingRecordId: MISSING_RECORD_ID,
+  },
+  tripExports: {
+    kind: "exports",
+    missingRecordId: MISSING_RECORD_ID,
+    invalidMonthQuery: { month: "2099-13" },
+  },
+};
+
+function collectPendingConditions(routeStates) {
+  const details = [];
+  for (const stateName of ROUTE_STATE_NAMES) {
+    const state = routeStates[stateName];
+    if (!state) continue;
+    if (state.status === "pending") {
+      details.push({
+        state: stateName,
+        reason: state.reason ?? "state-pending",
+        ...(state.missingCondition
+          ? { missingCondition: state.missingCondition }
+          : {}),
+      });
+    }
+    if (Array.isArray(state.pendingSubcases)) {
+      for (const sub of state.pendingSubcases) {
+        if (sub?.status === "pending") {
+          details.push({
+            state: stateName,
+            subcase: sub.subcase,
+            reason: sub.reason,
+            ...(sub.missingCondition
+              ? { missingCondition: sub.missingCondition }
+              : {}),
+          });
+        }
+      }
+    }
+  }
+  return details;
+}
+
+// Normalizes a route × locale × role §3.2 receipt for shared-dev-trip-record.mjs's
+// record() helper. Because record() sets top-level `status` to "pass" for every
+// value other than "pending", any receipt containing a pending state or pending
+// subcase MUST emit top-level status="pending" so mixed results are never
+// masked as "pass", while independent normal-path checks remain pass.
+export function buildRouteStateReceipt({
+  routeKey,
+  path,
+  locale,
+  role,
+  routeStates,
+}) {
+  const stateStatuses = {};
+  const verifiedStates = [];
+  const notApplicableStates = [];
+  const pendingStates = [];
+  for (const stateName of ROUTE_STATE_NAMES) {
+    const state = routeStates[stateName];
+    check(
+      Boolean(state) &&
+        ["verified", "not-applicable", "pending"].includes(state.status),
+      `invalid-route-state-${stateName}`,
+    );
+    stateStatuses[stateName] = state.status;
+    if (state.status === "verified") verifiedStates.push(stateName);
+    else if (state.status === "not-applicable")
+      notApplicableStates.push(stateName);
+    else pendingStates.push(stateName);
+  }
+  const pendingConditions = collectPendingConditions(routeStates);
+  const hasPending = pendingStates.length > 0 || pendingConditions.length > 0;
+  const receiptStatus = hasPending
+    ? verifiedStates.length > 0 || notApplicableStates.length > 0
+      ? "mixed-pending"
+      : "pending"
+    : notApplicableStates.length > 0
+      ? verifiedStates.length > 0
+        ? "verified-with-not-applicable"
+        : "not-applicable"
+      : "verified";
+  return {
+    routeKey,
+    path,
+    locale,
+    role,
+    status: hasPending ? "pending" : "verified",
+    receiptStatus,
+    stateStatuses,
+    verifiedStates,
+    notApplicableStates,
+    pendingStates,
+    ...(pendingConditions.length > 0 ? { pendingConditions } : {}),
+    routeStates,
+  };
+}
+
+// #3-#11 "normal" applicable state: the page loads under the bound session and
+// the bilingual heading renders for the given locale (reuses shared-dev-locale.mjs
 // language(), which already asserts <html lang> and route/query preservation).
-// This is the normal/happy-path shell only: this probe does not yet have a
-// live-data-independent way to force each of these 8 pages into its own
-// empty/error state (unlike /reports/operations's query-validation 400s,
-// already covered by shared-dev-locale.mjs's rejection()), so that gap is
-// named explicitly here rather than implied as covered.
+// Empty/error/permission states are audited separately by the structured
+// route-state receipts below so confirmed headings/layout stay independent pass
+// checks without blanket coverageGaps.
 export async function pathApplicable(page, cfg, entry, locale, expectImpl) {
   await visit(page, entry.path, cfg);
   await language(page, locale, MATRIX_COPY[locale][entry.titleKey], expectImpl);
   return {
     path: entry.path,
     locale,
-    status: "applicable",
-    coverageGaps: ["empty", "error"],
+    routeState: "normal",
+    stateStatus: "verified",
   };
+}
+
+// §3.2 #1 + §3.4 item 3: /login?redirect_uri=... must preserve the exact
+// redirect_uri on the Google login CTA href across en/zh language switches.
+export async function loginRedirectUriPreservedAcrossLocale(
+  page,
+  cfg,
+  expectImpl,
+) {
+  const redirectUri = "/trip-records?month=2026-09";
+  const encoded = encodeURIComponent(redirectUri);
+  await visit(page, `/login?redirect_uri=${encoded}`, cfg);
+  for (const locale of ["en", "zh"]) {
+    await language(page, locale, MATRIX_COPY[locale].loginTitle, expectImpl);
+    const href = await page
+      .getByRole("link", { name: MATRIX_COPY[locale].loginCta, exact: true })
+      .getAttribute("href");
+    check(
+      href === `/api/auth/agency/login?redirect_uri=${encoded}`,
+      "login-redirect-uri-not-preserved-across-locale",
+    );
+  }
+  return {
+    path: "/login",
+    redirectUri,
+    ctaHrefPreservedAcrossLocale: true,
+    loginAttempted: false,
+    status: "verified",
+  };
+}
+
+// §3.2 structured receipt for the 2 public entries (#1 /login and #2 /invite).
+// Preserves the existing publicEntries/invite-token checks and keeps real
+// OAuth/invite/SMTP requirements explicitly pending per manual §3.7.
+export function publicRouteStateReceipt(routeKey, locale) {
+  if (routeKey === "login") {
+    const plan = ROUTE_STATE_PLAN.login;
+    return buildRouteStateReceipt({
+      routeKey: "login",
+      path: "/login",
+      locale,
+      role: "anonymous",
+      routeStates: {
+        normal: {
+          path: "/login",
+          locale,
+          routeState: "normal",
+          status: "verified",
+          coveredBy: [
+            `anonymous:/login:${locale}`,
+            "matrix:login-redirect-uri-preserved-across-locale",
+          ],
+          note: "Real Google OIDC sign-in round-trip stays tracked separately under matrix:real-oauth-invite-smtp-round-trip.",
+        },
+        empty: {
+          path: "/login",
+          locale,
+          routeState: "empty",
+          status: "not-applicable",
+          ...plan.emptyNotApplicable,
+        },
+        error: {
+          path: "/login",
+          locale,
+          routeState: "error",
+          status: "pending",
+          ...plan.errorPending,
+        },
+        permission: {
+          path: "/login",
+          locale,
+          routeState: "permission",
+          status: "verified",
+          coveredBy: [
+            "matrix:redirect-uri-bounce:*",
+            "matrix:login-redirect-uri-preserved-across-locale",
+          ],
+        },
+      },
+    });
+  }
+  if (routeKey === "invite") {
+    const plan = ROUTE_STATE_PLAN.invite;
+    return buildRouteStateReceipt({
+      routeKey: "invite",
+      path: "/invite",
+      locale,
+      role: "anonymous",
+      routeStates: {
+        normal: {
+          path: "/invite",
+          locale,
+          routeState: "normal",
+          status: "pending",
+          ...plan.normalPending,
+        },
+        empty: {
+          path: "/invite",
+          locale,
+          routeState: "empty",
+          status: "not-applicable",
+          ...plan.emptyNotApplicable,
+        },
+        error: {
+          path: "/invite",
+          locale,
+          routeState: "error",
+          status: "verified",
+          coveredBy: `anonymous:/invite:${locale}`,
+          missingTokenAlertVerified: true,
+          doesNotSatisfyRealInviteAcceptance: true,
+          sourceRef: "apps/agency-portal-web/app/invite/page.tsx:68-70",
+        },
+        permission: {
+          path: "/invite",
+          locale,
+          routeState: "permission",
+          status: "not-applicable",
+          ...plan.permissionNotApplicable,
+        },
+      },
+    });
+  }
+  throw new Error(`unknown-public-route-${routeKey}`);
+}
+
+function routeStateItemCount(data) {
+  if (!data) return null;
+  if (Array.isArray(data.items)) return data.items.length;
+  return null;
+}
+
+// Real "empty" applicable state for a DataTable-backed route (or not-applicable
+// for home): read the live total for a filter chosen to return zero rows, then
+// (only when this run's fixture actually came back empty) load the real UI and
+// assert the real DataTable empty copy. A non-zero result is reported pending
+// with the observed total, never silently treated as a pass.
+export async function routeEmptyState(page, cfg, entry, locale, expectImpl) {
+  const plan = ROUTE_STATE_PLAN[entry.key];
+  if (plan?.emptyNotApplicable) {
+    return {
+      path: entry.path,
+      locale,
+      routeState: "empty",
+      status: "not-applicable",
+      ...plan.emptyNotApplicable,
+    };
+  }
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const query = new URLSearchParams(plan.emptyQuery);
+  const probeData = await api(page, `${plan.apiPath}?${query}`);
+  const itemCount = routeStateItemCount(probeData);
+  const total =
+    typeof probeData?.total === "number" ? probeData.total : itemCount;
+  if (total !== 0) {
+    return {
+      path: entry.path,
+      locale,
+      routeState: "empty",
+      status: "pending",
+      reason: "chosen-zero-match-filter-not-empty-this-run",
+      missingCondition: "zero-matching-rows-for-approved-filter",
+      observedTotal: total,
+      query: plan.emptyQuery,
+    };
+  }
+  await visit(page, `${entry.path}?${query}`, cfg);
+  await language(page, locale, MATRIX_COPY[locale][entry.titleKey], expect);
+  const expectedCount = plan.emptyLocatorCount ?? 1;
+  const emptyLocator = page
+    .locator("main")
+    .getByText(MATRIX_COPY[locale].empty, { exact: true });
+  await expect(emptyLocator).toHaveCount(expectedCount);
+  return {
+    path: entry.path,
+    locale,
+    routeState: "empty",
+    status: "verified",
+    observedTotal: 0,
+    emptyText: MATRIX_COPY[locale].empty,
+    emptyCount: expectedCount,
+    query: plan.emptyQuery,
+  };
+}
+
+// Real "error" applicable state: a genuine AGENCY_QUERY_INVALID 400 verified
+// against both the real API envelope and the localized ErrorNotice alert
+// (never mocked). Home has no ErrorNotice (pending session-failure redirect);
+// operations references its existing dual-card 400 rejection() checks.
+export async function routeErrorState(
+  page,
+  cfg,
+  entry,
+  locale,
+  expectImpl,
+  role,
+) {
+  const plan = ROUTE_STATE_PLAN[entry.key];
+  if (plan?.errorPending) {
+    return {
+      path: entry.path,
+      locale,
+      routeState: "error",
+      status: "pending",
+      ...plan.errorPending,
+    };
+  }
+  if (plan?.errorCoveredBy) {
+    return {
+      path: entry.path,
+      locale,
+      routeState: "error",
+      status: "verified",
+      coveredBy: role
+        ? [`${role}:invalid:${locale}`, `${role}:window:${locale}`]
+        : plan.errorCoveredBy,
+      dualCardAlertsVerified: true,
+      pendingSubcases: [AUDIT_UNAVAILABLE_503_PENDING],
+    };
+  }
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const query = new URLSearchParams(plan.errorQuery);
+  const response = await page.request.get(
+    `${cfg.origin}/api/agency/${plan.apiPath}?${query}`,
+    { headers: cloudHeaders() },
+  );
+  const envelope = await body(response, 400);
+  check(
+    envelope.error?.code === "AGENCY_QUERY_INVALID",
+    "route-error-query-invalid-code",
+  );
+  await visit(page, `${entry.path}?${query}`, cfg);
+  await language(page, locale, MATRIX_COPY[locale][entry.titleKey], expect);
+  await expect(pageAlerts(page)).toHaveText(MATRIX_COPY[locale].queryInvalid);
+  return {
+    path: entry.path,
+    locale,
+    routeState: "error",
+    status: "verified",
+    apiStatus: 400,
+    errorCode: "AGENCY_QUERY_INVALID",
+    visibleText: MATRIX_COPY[locale].queryInvalid,
+    query: plan.errorQuery,
+    pendingSubcases: [AUDIT_UNAVAILABLE_503_PENDING],
+  };
+}
+
+// Full §3.2 receipt for the 7 non-export AUTHENTICATED_PATHS entries (home +
+// the 6 DataTable-backed routes). Names every normal/empty/error/permission
+// state and preserves top-level status="pending" whenever any state or subcase
+// (e.g. non-empty live dataset, home session-error redirect, 403 inactive
+// membership, or 503 audit outage) cannot be reached on live shared dev.
+export async function pathRouteStateReceipt(
+  page,
+  cfg,
+  entry,
+  locale,
+  expectImpl,
+  role,
+) {
+  const empty = await routeEmptyState(page, cfg, entry, locale, expectImpl);
+  const error = await routeErrorState(
+    page,
+    cfg,
+    entry,
+    locale,
+    expectImpl,
+    role,
+  );
+  const normalCoveredBy = role
+    ? `${role}:matrix:${entry.key}:${locale}`
+    : `matrix:${entry.key}:${locale}`;
+  const permission =
+    entry.key === "home"
+      ? {
+          path: entry.path,
+          locale,
+          routeState: "permission",
+          status: "verified",
+          coveredBy: "matrix:redirect-uri-bounce:home",
+          no403BranchInProductCode: true,
+          sourceRef: "apps/agency-portal-web/app/page.tsx:61",
+        }
+      : {
+          path: entry.path,
+          locale,
+          routeState: "permission",
+          status: "pending",
+          reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
+          missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+          verifiedSubcases: [
+            {
+              subcase: "unauthenticated-redirect-uri-bounce",
+              status: "verified",
+              coveredBy: `matrix:redirect-uri-bounce:${entry.key}`,
+            },
+          ],
+          pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+        };
+  return buildRouteStateReceipt({
+    routeKey: entry.key,
+    path: entry.path,
+    locale,
+    role: role ?? "authenticated",
+    routeStates: {
+      normal: {
+        path: entry.path,
+        locale,
+        routeState: "normal",
+        status: "verified",
+        coveredBy: normalCoveredBy,
+      },
+      empty,
+      error,
+      permission,
+    },
+  });
+}
+
+// §3.2 #10 /trip-records/[recordId] real 404 error state: a non-existent
+// recordId returns 404 AGENCY_TRIP_RECORD_NOT_FOUND and renders ErrorNotice
+// (en: raw API message; zh: localized queryFailed + code per lib/format.ts).
+export async function tripRecordDetailErrorState(
+  page,
+  cfg,
+  locale,
+  expectImpl,
+) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const response = await page.request.get(
+    `${cfg.origin}/api/agency/trip-records/${encodeURIComponent(MISSING_RECORD_ID)}`,
+    { headers: cloudHeaders() },
+  );
+  const envelope = await body(response, 404);
+  check(
+    envelope.error?.code === "AGENCY_TRIP_RECORD_NOT_FOUND",
+    "detail-error-not-found-code",
+  );
+  await visit(
+    page,
+    `/trip-records/${encodeURIComponent(MISSING_RECORD_ID)}`,
+    cfg,
+  );
+  await language(page, locale, MATRIX_COPY[locale].tripRecordDetail, expect);
+  await expect(pageAlerts(page)).toHaveText(MATRIX_COPY[locale].detailNotFound);
+  return {
+    path: "/trip-records/[recordId]",
+    locale,
+    routeState: "error",
+    status: "verified",
+    apiStatus: 404,
+    errorCode: "AGENCY_TRIP_RECORD_NOT_FOUND",
+    visibleText: MATRIX_COPY[locale].detailNotFound,
+    missingRecordId: MISSING_RECORD_ID,
+    pendingSubcases: [AUDIT_UNAVAILABLE_503_PENDING],
+  };
+}
+
+// Full §3.2 #10 receipt for /trip-records/[recordId].
+export async function tripRecordDetailRouteStateReceipt(
+  page,
+  cfg,
+  role,
+  locale,
+  expectImpl,
+) {
+  const error = await tripRecordDetailErrorState(page, cfg, locale, expectImpl);
+  return buildRouteStateReceipt({
+    routeKey: "tripRecordDetail",
+    path: "/trip-records/[recordId]",
+    locale,
+    role,
+    routeStates: {
+      normal: {
+        path: "/trip-records/[recordId]",
+        locale,
+        routeState: "normal",
+        status: "verified",
+        coveredBy: `${role}:detail:${locale}`,
+      },
+      empty: {
+        path: "/trip-records/[recordId]",
+        locale,
+        routeState: "empty",
+        status: "not-applicable",
+        ...ROUTE_STATE_PLAN.tripRecordDetail.emptyNotApplicable,
+      },
+      error,
+      permission: {
+        path: "/trip-records/[recordId]",
+        locale,
+        routeState: "permission",
+        status: "pending",
+        reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
+        missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+        verifiedSubcases: [
+          {
+            subcase: "unauthenticated-redirect-uri-bounce",
+            status: "verified",
+            coveredBy: "matrix:redirect-uri-bounce:tripRecordDetail",
+          },
+        ],
+        pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+      },
+    },
+  });
+}
+
+// §3.2 #11 tripExports "empty": no DataTable exists on this route, so the real
+// zero state is the controlled-export preview's own real record count (0, not
+// Not provided), forced to zero with a recordId that cannot exist. Only
+// reachable by agency_exporter (see exportForbiddenForViewer for viewer).
+export async function exportPreviewZero(page, cfg, locale, expectImpl) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  await visit(
+    page,
+    `/trip-records/exports?recordId=${encodeURIComponent(MISSING_RECORD_ID)}`,
+    cfg,
+  );
+  await language(page, locale, MATRIX_COPY[locale].tripExports, expect);
+  const response = await clickResponse(
+    page,
+    "trip-records/export-jobs/preview",
+    "POST",
+    () =>
+      page
+        .getByRole("button", {
+          name: MATRIX_COPY[locale].previewBtn,
+          exact: true,
+        })
+        .click(),
+  );
+  const preview = await body(response, 201);
+  check(preview.record_count === 0, "export-preview-zero-record");
+  await expect(
+    page
+      .locator("main")
+      .getByText(MATRIX_COPY[locale].previewCountZero, { exact: true }),
+  ).toBeVisible();
+  return {
+    path: "/trip-records/exports",
+    locale,
+    routeState: "empty",
+    status: "verified",
+    recordId: MISSING_RECORD_ID,
+    apiStatus: 201,
+    previewCount: 0,
+    visibleText: MATRIX_COPY[locale].previewCountZero,
+  };
+}
+
+// §3.2 #11 tripExports "error": the preview endpoint reuses trip-records' own
+// month/date validation (toExportScope -> toRecordQuery), so an invalid month
+// is a real 400 AGENCY_QUERY_INVALID. trip-export-panel.tsx's fail() shows the
+// raw API error message for any non-403 status without localizing it (unlike
+// ErrorNotice's errorMessage()), so the same English text renders regardless
+// of locale. Only reachable by agency_exporter.
+export async function exportPreviewInvalidScope(page, cfg, locale, expectImpl) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  await visit(page, "/trip-records/exports?month=2099-13", cfg);
+  await language(page, locale, MATRIX_COPY[locale].tripExports, expect);
+  const response = await clickResponse(
+    page,
+    "trip-records/export-jobs/preview",
+    "POST",
+    () =>
+      page
+        .getByRole("button", {
+          name: MATRIX_COPY[locale].previewBtn,
+          exact: true,
+        })
+        .click(),
+  );
+  const envelope = await body(response, 400);
+  check(
+    envelope.error?.code === "AGENCY_QUERY_INVALID",
+    "export-preview-invalid-scope-code",
+  );
+  await expect(pageAlerts(page)).toHaveText("month must use YYYY-MM.");
+  return {
+    path: "/trip-records/exports",
+    locale,
+    routeState: "error",
+    status: "verified",
+    apiStatus: 400,
+    errorCode: "AGENCY_QUERY_INVALID",
+    visibleText: "month must use YYYY-MM.",
+    rawUnlocalizedMessage: true,
+  };
+}
+
+// §3.2 #11 tripExports "permission": agency_viewer can load the page itself
+// (session-only), while every preview/create action is scope-gated with 403
+// and renders the localized tripExports.error.forbidden403 alert.
+export async function exportForbiddenForViewer(page, cfg, locale, expectImpl) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  await visit(page, "/trip-records/exports", cfg);
+  await language(page, locale, MATRIX_COPY[locale].tripExports, expect);
+  const response = await clickResponse(
+    page,
+    "trip-records/export-jobs/preview",
+    "POST",
+    () =>
+      page
+        .getByRole("button", {
+          name: MATRIX_COPY[locale].previewBtn,
+          exact: true,
+        })
+        .click(),
+  );
+  await body(response, 403);
+  await expect(pageAlerts(page)).toHaveText(
+    MATRIX_COPY[locale].tripExportsForbidden,
+  );
+  return {
+    path: "/trip-records/exports",
+    locale,
+    routeState: "permission",
+    status: "verified",
+    role: "viewer",
+    httpStatus: 403,
+    visibleText: MATRIX_COPY[locale].tripExportsForbidden,
+    unauthenticatedCoveredBy: "matrix:redirect-uri-bounce:tripExports",
+  };
+}
+
+// Full §3.2 #11 receipt for /trip-records/exports. "empty"/"error" are only
+// reachable by agency_exporter (agency_viewer is always blocked by the 403
+// export-scope guard before reaching either state, which is a product-code
+// not-applicable condition, not an omission); "permission" is verified by
+// viewer's real 403 refusal plus the unauthenticated redirect-uri bounce.
+export async function tripExportsRouteStateReceipt(
+  page,
+  cfg,
+  role,
+  locale,
+  expectImpl,
+) {
+  const empty =
+    role === "exporter"
+      ? await exportPreviewZero(page, cfg, locale, expectImpl)
+      : {
+          path: "/trip-records/exports",
+          locale,
+          routeState: "empty",
+          status: "not-applicable",
+          reason:
+            "agency_viewer-is-blocked-by-403-before-reaching-preview-success",
+          sourceRef:
+            "apps/api/src/modules/agency-access/agency-portal.controller.ts:59",
+        };
+  const error =
+    role === "exporter"
+      ? await exportPreviewInvalidScope(page, cfg, locale, expectImpl)
+      : {
+          path: "/trip-records/exports",
+          locale,
+          routeState: "error",
+          status: "not-applicable",
+          reason:
+            "agency_viewer-is-blocked-by-403-before-reaching-preview-validation",
+          sourceRef:
+            "apps/api/src/modules/agency-access/agency-portal.controller.ts:59",
+        };
+  const permission =
+    role === "viewer"
+      ? await exportForbiddenForViewer(page, cfg, locale, expectImpl)
+      : {
+          path: "/trip-records/exports",
+          locale,
+          routeState: "permission",
+          status: "verified",
+          role: "exporter-allowed",
+          coveredBy: "matrix:redirect-uri-bounce:tripExports",
+          forbidden403CoveredByRole: `viewer:matrix:route-state:tripExports:${locale}`,
+        };
+  return buildRouteStateReceipt({
+    routeKey: "tripExports",
+    path: "/trip-records/exports",
+    locale,
+    role,
+    routeStates: {
+      normal: {
+        path: "/trip-records/exports",
+        locale,
+        routeState: "normal",
+        status: "verified",
+        coveredBy: `${role}:matrix:tripExports:${locale}`,
+      },
+      empty,
+      error,
+      permission,
+    },
+  });
 }
 
 // Real Tab-order keyboard focus, not just a bounding-box: focus the element,
