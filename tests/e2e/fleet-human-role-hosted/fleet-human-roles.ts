@@ -900,7 +900,7 @@ async function main(): Promise<void> {
         // never advances past this line (including after accept but
         // before login resolves a session).
         (ids) =>
-          registerCleanup(`deactivate member (${roleCode} @ ${entrySlug})`, () =>
+          registerCleanup(`deactivate member (${roleCode} in ${entrySlug})`, () =>
             deactivateMember(config, adminToken, {
               fleetPartnerId: targetFleetPartnerId,
               entrySlug,
@@ -983,7 +983,7 @@ async function main(): Promise<void> {
       adminToken,
       { fleetPartnerId, entrySlug: revokeEntry, email: recipientEmail, roleCode: "fleet_partner_ops" },
       (ids) =>
-        registerCleanup(`deactivate member (revoke-lifecycle @ ${revokeEntry})`, () =>
+        registerCleanup(`deactivate member (revoke-lifecycle in ${revokeEntry})`, () =>
           deactivateMember(config, adminToken, {
             fleetPartnerId,
             entrySlug: revokeEntry,
