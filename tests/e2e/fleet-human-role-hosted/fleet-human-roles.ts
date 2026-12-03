@@ -168,7 +168,20 @@ async function call(
   // SnakeCaseInterceptor/SnakeCaseExceptionFilter; every parser below
   // this point reads camelCase, so normalize here, once, at the HTTP
   // boundary (see normalizeApiResponse in protocol.ts).
-  const body = text ? normalizeApiResponse(JSON.parse(text)) : null;
+  let body: unknown;
+  try {
+    body = text ? normalizeApiResponse(JSON.parse(text)) : null;
+  } catch {
+    // Node's JSON.parse error quotes a prefix of the malformed input
+    // (e.g. an infra error page), which a cleanup-task failure would
+    // otherwise carry verbatim into cleanupResults and on into
+    // assertNoLeakedSecretsInEvidence -- aborting main() before
+    // findings.json is ever written if that page happened to contain an
+    // '@' or JWT-shaped string. Report shape, not content, instead.
+    throw new Error(
+      `Non-JSON response body (status ${response.status}, length ${text.length})`,
+    );
+  }
   httpCalls.push({ stage, status: response.status, path: pathname });
   return { status: response.status, body };
 }
