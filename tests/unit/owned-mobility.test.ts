@@ -3703,6 +3703,24 @@ describe("driver owned travel trip route revision, history, lock order, and read
       expect(persistedTask.status).toBe(
         phase === "depart" ? "enroute_pickup" : "accepted",
       );
+      if (phase === "eta") {
+        expect(persistedOrder.etaSnapshot?.etaMinutes).toBe(12);
+        const versionAfterEta = persistedOrder.aggregateVersion ?? 0;
+        expect(versionAfterEta).toBeGreaterThanOrEqual(3);
+        // Verify subsequent CAS booking edit still succeeds after persistOrderWorkflow ETA bump.
+        await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+          dropoff: {
+            address: "SIM post-eta CAS dropoff",
+            lat: 25.051,
+            lng: 121.551,
+          },
+        });
+        const postEtaOrder = await f.service.getOrderForRead(f.booking.orderId);
+        const postEtaTask = await f.service.getDriverTaskForRead(f.taskId);
+        expect(postEtaOrder.routeRevision).toBe(3);
+        expect(postEtaTask.routeRevision).toBe(3);
+        expect(postEtaOrder.aggregateVersion).toBe(versionAfterEta + 1);
+      }
     }
   });
 
