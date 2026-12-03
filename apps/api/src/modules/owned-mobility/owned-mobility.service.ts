@@ -9848,7 +9848,9 @@ export class OwnedMobilityService
     const repository = this.ownedMobilityRepository;
     const committed =
       repository?.isEnabled() &&
-      typeof repository.loadDriverTaskCompletionBundleForUpdate === "function"
+      typeof repository.loadDriverTaskCompletionBundleForUpdate ===
+        "function" &&
+      typeof repository.updateOrderWithCas === "function"
         ? await repository.withTransaction(async (tx) => {
             const bundle =
               await repository.loadDriverTaskCompletionBundleForUpdate(
@@ -9865,9 +9867,12 @@ export class OwnedMobilityService
             }
             const prepared = prepare(bundle.task, bundle.order);
             prepared.updatedOrder.aggregateVersion =
-              (bundle.order.aggregateVersion ?? 1) + 1;
+              await repository.updateOrderWithCas(
+                tx,
+                prepared.updatedOrder,
+                bundle.order.aggregateVersion ?? 1,
+              );
             await repository.persistOrderWorkflow(tx, {
-              orders: [prepared.updatedOrder],
               dispatchTraceLogs: [prepared.traceLog],
               ...(prepared.outbox
                 ? { consumerNotificationOutbox: [prepared.outbox] }

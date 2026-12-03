@@ -3679,6 +3679,7 @@ describe("driver owned travel trip route revision, history, lock order, and read
         });
       });
 
+      const sqlCountBeforePhase = f.fakeDb!.sqlLog.length;
       if (phase === "accept") {
         await f.service.acceptDriverTask(f.taskId, {
           acceptedAt: routeTime(0),
@@ -3690,6 +3691,7 @@ describe("driver owned travel trip route revision, history, lock order, and read
       } else {
         await f.service.updateDriverTaskEta(f.taskId, 12);
       }
+      const phaseSql = f.fakeDb!.sqlLog.slice(sqlCountBeforePhase);
 
       const persistedOrder = await f.service.getOrderForRead(f.booking.orderId);
       const persistedTask = await f.service.getDriverTaskForRead(f.taskId);
@@ -3707,7 +3709,18 @@ describe("driver owned travel trip route revision, history, lock order, and read
         expect(persistedOrder.etaSnapshot?.etaMinutes).toBe(12);
         const versionAfterEta = persistedOrder.aggregateVersion ?? 0;
         expect(versionAfterEta).toBeGreaterThanOrEqual(3);
-        // Verify subsequent CAS booking edit still succeeds after persistOrderWorkflow ETA bump.
+        const casOrderUpdates = phaseSql.filter(
+          (s) =>
+            s.startsWith("UPDATE ops.phase1_owned_orders SET") &&
+            s.includes("AND aggregate_version = $15"),
+        );
+        const unconditionalOrderUpserts = phaseSql.filter((s) =>
+          s.startsWith("INSERT INTO ops.phase1_owned_orders"),
+        );
+        // Both concurrent booking edit and updateDriverTaskEta must persist via CAS UPDATE.
+        expect(casOrderUpdates).toHaveLength(2);
+        expect(unconditionalOrderUpserts).toHaveLength(0);
+        // Verify subsequent CAS booking edit still succeeds after updateOrderWithCas ETA bump.
         await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
           dropoff: {
             address: "SIM post-eta CAS dropoff",
