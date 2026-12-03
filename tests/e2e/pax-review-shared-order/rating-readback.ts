@@ -27,7 +27,8 @@ const DETAIL_SCREEN_ID = "P5-RATE-UI-02";
 // apps/platform-admin-web/lib/platform-admin-client-factory.ts rewrites the
 // rating-api.ts paths (/api/platform-admin/...) onto this control-plane-proxy
 // prefix whenever the runtime api base URL starts with /control-plane-proxy.
-const RATING_LIST_PATH = "/control-plane-proxy/platform-admin/multi-taxi-ratings";
+const RATING_LIST_PATH =
+  "/control-plane-proxy/platform-admin/multi-taxi-ratings";
 
 export interface PlatformAdminRatingListItem {
   ratingId: string;
@@ -47,7 +48,9 @@ export interface PlatformAdminRatingListItem {
  * getRatingReview); projecting through this fixed key list, rather than
  * passing the raw parsed object through, keeps those out of the JSON
  * checkpoints this suite attaches to the test report. */
-function projectRatingListItem(raw: Record<string, unknown>): PlatformAdminRatingListItem {
+function projectRatingListItem(
+  raw: Record<string, unknown>,
+): PlatformAdminRatingListItem {
   return {
     ratingId: raw.ratingId as string,
     orderId: raw.orderId as string,
@@ -60,7 +63,7 @@ function projectRatingListItem(raw: Record<string, unknown>): PlatformAdminRatin
   };
 }
 
-/** Exact, de-identified record of a non-200 Platform Admin rating-read
+/** Exact, de-identified record of a 401/403 Platform Admin rating-read
  * response: the HTTP status and, where the real API's error envelope
  * (apps/api/src/common/api-envelope.ts toApiErrorEnvelope) carries one, its
  * error code. No message/details are kept, since those may echo back
@@ -70,13 +73,70 @@ export interface RatingApiReadGap {
   code: string | null;
 }
 
-/** Pure parse of a non-200 response body's error code, tolerant of a body
+/** Only this runner's realm/account lacking read authorization is a
+ * documented, authorized "pending gap"; any other non-200 (500, 404, a
+ * malformed response, ...) is a real defect in this task's own synthetic
+ * order or in the real API, and must fail the test like any other wrong
+ * response, not be swallowed as a permission gap. Matches
+ * apps/platform-admin-web/app/p5-ratings/rating-api.ts
+ * classifyRatingReadFailure's unauthenticated/forbidden mapping. */
+const SCOPE_GAP_STATUSES: ReadonlySet<number> = new Set([401, 403]);
+
+// The real error envelope's `code` is a static protocol constant
+// (apps/api/src/common/api-envelope.ts toApiErrorEnvelope callers only ever
+// pass fixed literals like "FORBIDDEN"/"UNAUTHENTICATED"). Restricting to
+// this shape, rather than accepting any string the wire sent, keeps a
+// dynamic/identifying value some other non-conforming responder might put in
+// `code` out of the de-identified evidence this suite attaches.
+const STATIC_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+/** Pure parse of a 401/403 response body's error code, tolerant of a body
  * that failed to parse as JSON (passed in as null) or that doesn't carry the
- * real API's `{ error: { code } }` shape. */
+ * real API's `{ error: { code } }` shape. Returns null for anything that
+ * isn't a static protocol-shaped code, rather than passing an arbitrary
+ * string through into attached evidence. */
 export function parseRatingApiErrorCode(raw: unknown): string | null {
   if (raw === null || typeof raw !== "object") return null;
   const body = camel(raw) as { error?: { code?: unknown } };
-  return typeof body.error?.code === "string" ? body.error.code : null;
+  const code = body.error?.code;
+  return typeof code === "string" && STATIC_ERROR_CODE_PATTERN.test(code)
+    ? code
+    : null;
+}
+
+export type RatingReadHttpDisposition =
+  | { kind: "ok" }
+  | { kind: "scope_gap"; failure: RatingApiReadGap }
+  | {
+      kind: "unexpected_error";
+      failure: RatingApiReadGap;
+      safeMessage: string;
+    };
+
+/** Pure split between 200 success, 401/403 authorized scope gaps, and any
+ * other non-200 failure (500, 404, 400, ...). Non-200 failure diagnostics
+ * include only the HTTP status and a static protocol-shaped error code — never
+ * raw response text, message, details, or caller/persisted identifiers. */
+export function classifyRatingReadHttpResponse(
+  operation: "list" | "detail",
+  status: number,
+  rawBody: unknown,
+): RatingReadHttpDisposition {
+  if (status === 200) {
+    return { kind: "ok" };
+  }
+  const code = parseRatingApiErrorCode(rawBody);
+  const failure: RatingApiReadGap = { status, code };
+  if (SCOPE_GAP_STATUSES.has(status)) {
+    return { kind: "scope_gap", failure };
+  }
+  return {
+    kind: "unexpected_error",
+    failure,
+    safeMessage:
+      `Unexpected Platform Admin rating ${operation} HTTP ${status}` +
+      (code ? ` (${code})` : ""),
+  };
 }
 
 export interface PlatformAdminRatingListReadback {
@@ -84,9 +144,11 @@ export interface PlatformAdminRatingListReadback {
   totalItems: number;
   items: PlatformAdminRatingListItem[];
   uiRowVisible: boolean;
-  /** Set instead of throwing when the real API answered this exact request
-   * with a non-200 status (for example this runner's realm/account lacking
-   * multi_taxi_ratings:read scope); null on an ordinary 200 read. */
+  /** Set instead of asserting a match when the real API answered this exact
+   * request with 401 or 403 (for example this runner's realm/account
+   * lacking multi_taxi_ratings:read scope); null on an ordinary 200 read.
+   * Any other non-200 status fails the read immediately instead, since it
+   * is not an authorized gap. */
   readFailure: RatingApiReadGap | null;
 }
 
@@ -110,7 +172,9 @@ export interface ParsedRatingListEnvelope {
  * operate on. Kept apart from the browser-driving functions below so it has
  * its own direct, socket-free regression coverage against a captured wire
  * fact. Only valid for a 200 envelope; callers must check status first. */
-export function parseRatingListEnvelope(raw: unknown): ParsedRatingListEnvelope {
+export function parseRatingListEnvelope(
+  raw: unknown,
+): ParsedRatingListEnvelope {
   const body = camel(raw) as {
     data: {
       items: Record<string, unknown>[];
@@ -178,20 +242,28 @@ export async function readPlatformAdminRatingListByTrip(
     .click();
   const response = await listResponse;
   if (response.status() !== 200) {
-    const code = parseRatingApiErrorCode(
+    const disposition = classifyRatingReadHttpResponse(
+      "list",
+      response.status(),
       await response.json().catch(() => null),
     );
-    return {
-      requestedTripId: tripId,
-      totalItems: 0,
-      items: [],
-      uiRowVisible: false,
-      readFailure: { status: response.status(), code },
-    };
+    if (disposition.kind === "scope_gap") {
+      return {
+        requestedTripId: tripId,
+        totalItems: 0,
+        items: [],
+        uiRowVisible: false,
+        readFailure: disposition.failure,
+      };
+    }
+    expect(
+      response.status(),
+      disposition.kind === "unexpected_error"
+        ? disposition.safeMessage
+        : `Unexpected Platform Admin rating list HTTP ${response.status()}`,
+    ).toBe(200);
   }
-  const { items, totalItems } = parseRatingListEnvelope(
-    await response.json(),
-  );
+  const { items, totalItems } = parseRatingListEnvelope(await response.json());
   const firstItem = items[0];
   let uiRowVisible = false;
   if (firstItem) {
@@ -236,17 +308,27 @@ export async function readPlatformAdminRatingDetail(
   await page.goto(`${platformAdminOrigin}/p5-ratings/${encodedRatingId}`);
   const response = await detailResponse;
   if (response.status() !== 200) {
-    const code = parseRatingApiErrorCode(
+    const disposition = classifyRatingReadHttpResponse(
+      "detail",
+      response.status(),
       await response.json().catch(() => null),
     );
-    return {
-      ratingId,
-      rating: null,
-      orderNo: null,
-      uiDetailVisible: false,
-      uiScoreVisible: false,
-      readFailure: { status: response.status(), code },
-    };
+    if (disposition.kind === "scope_gap") {
+      return {
+        ratingId,
+        rating: null,
+        orderNo: null,
+        uiDetailVisible: false,
+        uiScoreVisible: false,
+        readFailure: disposition.failure,
+      };
+    }
+    expect(
+      response.status(),
+      disposition.kind === "unexpected_error"
+        ? disposition.safeMessage
+        : `Unexpected Platform Admin rating detail HTTP ${response.status()}`,
+    ).toBe(200);
   }
   const { rating, orderNo } = parseRatingDetailEnvelope(await response.json());
   const main = page.locator(`main[data-screen-id="${DETAIL_SCREEN_ID}"]`);
@@ -257,10 +339,14 @@ export async function readPlatformAdminRatingDetail(
   // Playwright's own auto-waiting rather than a single synchronous isVisible().
   let uiDetailVisible = false;
   try {
-    await expect(main.getByText(rating.ratingId, { exact: true }).first()).toBeVisible({
+    await expect(
+      main.getByText(rating.ratingId, { exact: true }).first(),
+    ).toBeVisible({
       timeout: 10_000,
     });
-    await expect(main.getByText(rating.tripId, { exact: true }).first()).toBeVisible({
+    await expect(
+      main.getByText(rating.tripId, { exact: true }).first(),
+    ).toBeVisible({
       timeout: 10_000,
     });
     await expect(
@@ -312,9 +398,10 @@ export interface OriginalTripReadbackResult {
   detail: PlatformAdminRatingDetailReadback | null;
   tripIdDistinctFromAssignmentId: boolean;
   /** Set, instead of asserting a match, when this runner's Platform Admin
-   * read came back non-200 (for example missing multi_taxi_ratings:read
-   * scope for this realm/account) rather than a real defect in the
-   * synthetic order this run just created. */
+   * read came back 401/403 (for example missing multi_taxi_ratings:read
+   * scope for this realm/account). Any other non-200 status is a real
+   * defect in the synthetic order this run just created and fails the step
+   * directly instead of reaching this field. */
   gap: string | null;
 }
 
@@ -577,9 +664,12 @@ export async function verifyHistoricalPlatformAdminReadback(
         });
         continue;
       }
+      expect(detail.rating!.ratingId).toBe(row.ratingId);
       expect(detail.rating!.tripId).toBe(sample.tripId);
       expect(detail.rating!.orderId).toBe(sample.orderId);
+      expect(detail.rating!.score).toBe(row.score);
       expect(detail.uiDetailVisible).toBe(true);
+      expect(detail.uiScoreVisible).toBe(true);
       results.push({
         label: sample.label,
         tripId: sample.tripId,

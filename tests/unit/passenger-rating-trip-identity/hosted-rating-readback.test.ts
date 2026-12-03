@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { PLATFORM_CURRENCY } from "@drts/contracts";
 import {
   afterAll,
   afterEach,
@@ -16,11 +18,11 @@ import {
 import {
   assignedRide,
   bookedRide,
-  completeRide,
   startRide,
   type BookingActor,
 } from "../pax-booking-history-20261009/native-booking-actions-fixture";
 import {
+  classifyRatingReadHttpResponse,
   parseRatingApiErrorCode,
   parseRatingDetailEnvelope,
   parseRatingListEnvelope,
@@ -42,6 +44,8 @@ describe.skipIf(!hostedPaymentEnabled)(
   () => {
     const h = new PaymentPostgresHarness();
     const actors: BookingActor[] = [];
+    const ownedServices: Array<{ onModuleDestroy(): Promise<void> | void }> =
+      [];
     beforeAll(() => h.open(), 240000);
     beforeEach(async () => {
       accountSigningFixture();
@@ -52,6 +56,8 @@ describe.skipIf(!hostedPaymentEnabled)(
       await h.reset();
     }, 30000);
     afterEach(async () => {
+      for (const owned of ownedServices.splice(0))
+        await owned.onModuleDestroy();
       for (const actor of actors.splice(0)) await actor.owned.onModuleDestroy();
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
@@ -61,6 +67,24 @@ describe.skipIf(!hostedPaymentEnabled)(
       actors.push(actor);
       return actor;
     };
+
+    // Call the real OwnedMobilityService.completeDriverTask with canonical
+    // PLATFORM_CURRENCY ("TWD") so durable task_record.fare.currency matches
+    // the multi_taxi_certificate completion event verified by
+    // PaymentChargeSession.initialize (compare shared-order.hosted.test.ts).
+    async function complete(actor: BookingActor, taskId: string) {
+      return actor.owned.completeDriverTask(
+        taskId,
+        {
+          completedAt: new Date().toISOString(),
+          actualDistanceKm: 1.251,
+          actualDurationSec: 60,
+          fare: { amountMinor: 100, currency: PLATFORM_CURRENCY },
+          proof: { photos: [] },
+        },
+        `hosted-rating-complete-${randomUUID()}`,
+      );
+    }
 
     async function completionEvent(orderId: string) {
       const row = await h.pool!.query(
@@ -77,12 +101,13 @@ describe.skipIf(!hostedPaymentEnabled)(
       const assignment = await assignedRide(f.actor, f.orderId);
       expect(assignment.taskId).not.toBe(assignment.assignmentId);
       await startRide(f.actor, assignment.taskId);
-      await completeRide(f.actor, assignment.taskId);
+      await complete(f.actor, assignment.taskId);
       await h.chargeService.onTripCompleted(await completionEvent(f.orderId));
       await h.chargeService.processOrder(f.orderId);
       expect((await h.state(f.orderId)).billing.status).toBe("captured");
 
       const services = await h.receiptServices();
+      ownedServices.push(services.owned);
       await services.booking.rateRide(f.owner, f.orderId, {
         rideId: f.orderId,
         rating: 5,
@@ -143,13 +168,19 @@ describe.skipIf(!hostedPaymentEnabled)(
         tripOrOrder: f.orderId,
       });
       expect(byOrderId.pageInfo.totalItems).toBe(1);
-      expect(byOrderId.items[0]).toMatchObject({ ratingId, tripId: assignment.taskId });
+      expect(byOrderId.items[0]).toMatchObject({
+        ratingId,
+        tripId: assignment.taskId,
+      });
 
       const byOrderNo = await services.multi.listPassengerRatingReviews({
         tripOrOrder: order.orderNo,
       });
       expect(byOrderNo.pageInfo.totalItems).toBe(1);
-      expect(byOrderNo.items[0]).toMatchObject({ ratingId, tripId: assignment.taskId });
+      expect(byOrderNo.items[0]).toMatchObject({
+        ratingId,
+        tripId: assignment.taskId,
+      });
 
       const detail = await services.multi.getPassengerRatingReview(
         ratingId,
@@ -163,6 +194,18 @@ describe.skipIf(!hostedPaymentEnabled)(
         score: 5,
       });
       expect(detail.orderNo).toBe(order.orderNo);
+
+      // Dual-role correlation: the same passenger's authority readback reports
+      // the exact same ratingId, canonical tripId, driverId, and score.
+      const passengerRide = await services.booking.getRide(f.owner, f.orderId);
+      expect(passengerRide.rating).toMatchObject({
+        ratingId,
+        orderId: f.orderId,
+        tripId: assignment.taskId,
+        driverId: f.actor.candidate.driverId,
+        score: 5,
+      });
+      expect(passengerRide.rating!.tripId).not.toBe(assignment.assignmentId);
     }, 45000);
   },
 );
@@ -308,7 +351,9 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: rating-readback env
           calculated_at: "2026-12-03T00:00:00.000Z",
         },
         moderation_history: [],
-        available_actions: { invalidate: { enabled: true, disabled_reason: null } },
+        available_actions: {
+          invalidate: { enabled: true, disabled_reason: null },
+        },
         refresh: {
           generated_at: "2026-12-03T00:00:00.000Z",
           stale_after_ms: 300_000,
@@ -350,14 +395,19 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: rating-readback env
   });
 });
 
-// Pure, socket-free regression for the non-200 scope-gap path: per
+// Pure, socket-free regression for the 401/403 scope-gap path: per
 // prompt_zh, if this runner's realm/account lacks multi_taxi_ratings:read
 // scope, the readback helpers must record the exact de-identified
 // status/error code as a pending gap instead of throwing before any evidence
-// is attached. parseRatingApiErrorCode is the pure boundary of that path
-// (reading the real API's apps/api/src/common/api-envelope.ts
-// toApiErrorEnvelope shape off a captured error response body).
-describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: non-200 Platform Admin read failures are recorded, not thrown", () => {
+// is attached. Only 401/403 are an authorized gap, matching
+// apps/platform-admin-web/app/p5-ratings/rating-api.ts
+// classifyRatingReadFailure's unauthenticated/forbidden mapping; any other
+// non-200 (500, a malformed response, ...) is a real defect, not a
+// permission gap, and must keep failing the read. parseRatingApiErrorCode is
+// the pure boundary of the gap path's de-identified evidence (reading the
+// real API's apps/api/src/common/api-envelope.ts toApiErrorEnvelope shape
+// off a captured error response body).
+describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: 401/403 scope gaps vs 500/non-200 safe HTTP error handling", () => {
   it("extracts the de-identified error code from a real snake_case 403 error envelope", () => {
     const wire = {
       error: {
@@ -383,11 +433,109 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: non-200 Platform Ad
     expect(parseRatingApiErrorCode(wire)).toBe("UNAUTHENTICATED");
   });
 
+  it("extracts a 500 error envelope's code too (the pure parser doesn't itself decide gap-vs-defect)", () => {
+    const wire = {
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "Unexpected failure.",
+        retryable: true,
+        trace_id: "trace-003",
+      },
+    };
+    expect(parseRatingApiErrorCode(wire)).toBe("INTERNAL_ERROR");
+  });
+
+  it("rejects a non-static-shaped code (lowercase, punctuation, or overly long) instead of passing it through", () => {
+    expect(
+      parseRatingApiErrorCode({ error: { code: "forbidden" } }),
+    ).toBeNull();
+    expect(
+      parseRatingApiErrorCode({
+        error: { code: "Rating rating-wire-001 is forbidden for pas***001" },
+      }),
+    ).toBeNull();
+    expect(
+      parseRatingApiErrorCode({ error: { code: "FORBIDDEN!" } }),
+    ).toBeNull();
+    expect(
+      parseRatingApiErrorCode({ error: { code: "A".repeat(65) } }),
+    ).toBeNull();
+  });
+
   it("returns null, rather than throwing, for a body that failed to parse or doesn't carry an error code", () => {
     expect(parseRatingApiErrorCode(null)).toBeNull();
     expect(parseRatingApiErrorCode(undefined)).toBeNull();
     expect(parseRatingApiErrorCode("not json")).toBeNull();
     expect(parseRatingApiErrorCode({})).toBeNull();
     expect(parseRatingApiErrorCode({ error: {} })).toBeNull();
+  });
+
+  it("routes 200 to ok, 401/403 to scope_gap, and 500/404 to unexpected_error with only safe status/code", () => {
+    expect(classifyRatingReadHttpResponse("list", 200, null)).toEqual({
+      kind: "ok",
+    });
+
+    expect(
+      classifyRatingReadHttpResponse("list", 401, {
+        error: {
+          code: "UNAUTHENTICATED",
+          message: "No active session for passenger@example.com",
+        },
+      }),
+    ).toEqual({
+      kind: "scope_gap",
+      failure: { status: 401, code: "UNAUTHENTICATED" },
+    });
+
+    expect(
+      classifyRatingReadHttpResponse("detail", 403, {
+        error: {
+          code: "RATING_SCOPE_FORBIDDEN",
+          message: "Missing scope",
+          details: { subject: "pas***001" },
+        },
+      }),
+    ).toEqual({
+      kind: "scope_gap",
+      failure: { status: 403, code: "RATING_SCOPE_FORBIDDEN" },
+    });
+
+    const serverError = classifyRatingReadHttpResponse("list", 500, {
+      error: {
+        code: "INTERNAL_ERROR",
+        message: "DB error for phone 0912345678 and driver 林怡君",
+        details: { rawSql: "SELECT ..." },
+      },
+    });
+    expect(serverError).toEqual({
+      kind: "unexpected_error",
+      failure: { status: 500, code: "INTERNAL_ERROR" },
+      safeMessage:
+        "Unexpected Platform Admin rating list HTTP 500 (INTERNAL_ERROR)",
+    });
+    if (serverError.kind === "unexpected_error") {
+      expect(serverError.safeMessage).not.toContain("0912345678");
+      expect(serverError.safeMessage).not.toContain("林怡君");
+      expect(serverError.safeMessage).not.toContain("SELECT");
+    }
+
+    const unsafeCodeError = classifyRatingReadHttpResponse("detail", 502, {
+      error: {
+        code: "upstream-error-for-pas***001",
+        message: "Bad gateway with raw body",
+      },
+    });
+    expect(unsafeCodeError).toEqual({
+      kind: "unexpected_error",
+      failure: { status: 502, code: null },
+      safeMessage: "Unexpected Platform Admin rating detail HTTP 502",
+    });
+
+    const nonJson404 = classifyRatingReadHttpResponse("detail", 404, null);
+    expect(nonJson404).toEqual({
+      kind: "unexpected_error",
+      failure: { status: 404, code: null },
+      safeMessage: "Unexpected Platform Admin rating detail HTTP 404",
+    });
   });
 });
