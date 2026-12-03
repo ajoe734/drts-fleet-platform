@@ -281,6 +281,209 @@ export function requireCandidateShaHeader(
   }
 }
 
+/**
+ * NestJS bare `@Post(...)` handlers without `@HttpCode(...)` default to HTTP
+ * 201 Created (`RouterResponseController.getStatusByMethod`), while proxies or
+ * explicitly annotated POST endpoints may return HTTP 200 OK. Accept either
+ * 200 or 201 for POST mutation/action routes (such as invitation revoke,
+ * member deactivate, partner-entry deactivate/revoke, and auth POSTs) and
+ * reject every other status.
+ */
+export function isAcceptedPostMutationStatus(status: number): boolean {
+  return status === 200 || status === 201;
+}
+
+/**
+ * Verifies the real `POST .../invitations/:id/revoke` response envelope
+ * (`FleetStaffInvitationView` after `normalizeApiResponse`), accepting both
+ * HTTP 200 and NestJS bare `@Post` 201 and confirming `revokedAt` is set.
+ * Error messages omit raw response bodies so no email/token can leak.
+ */
+export function assertRevokedInvitationResponse(
+  status: number,
+  body: unknown,
+  expectedInvitationId: string,
+): void {
+  if (!isAcceptedPostMutationStatus(status)) {
+    throw new Error(`Revoking the invitation returned HTTP ${status}`);
+  }
+  const data = (
+    body as { data?: { invitationId?: unknown; revokedAt?: unknown } } | null
+  )?.data;
+  if (
+    !data ||
+    data.invitationId !== expectedInvitationId ||
+    typeof data.revokedAt !== "string" ||
+    !data.revokedAt.trim()
+  ) {
+    throw new Error(
+      `Revoking invitation ${expectedInvitationId} did not return a revoked timestamp (HTTP ${status})`,
+    );
+  }
+}
+
+/**
+ * Verifies the real `POST .../members/:id/deactivate` response envelope
+ * (`FleetStaffMemberView` after `normalizeApiResponse`), accepting both HTTP
+ * 200 and NestJS bare `@Post` 201 and confirming `status === "disabled"` for
+ * the exact target `membershipId`. Never echoes raw body or email fields.
+ */
+export function assertDeactivatedMemberResponse(
+  status: number,
+  body: unknown,
+  expectedMembershipId: string,
+): void {
+  if (!isAcceptedPostMutationStatus(status)) {
+    throw new Error(`Deactivating the membership returned HTTP ${status}`);
+  }
+  const data = (
+    body as { data?: { membershipId?: unknown; status?: unknown } } | null
+  )?.data;
+  if (
+    !data ||
+    data.membershipId !== expectedMembershipId ||
+    data.status !== "disabled"
+  ) {
+    throw new Error(
+      `Deactivating membership ${expectedMembershipId} did not return status=disabled (HTTP ${status})`,
+    );
+  }
+}
+
+/**
+ * Verifies from `GET /api/admin/fleet-partners/:id/invitations?entrySlug=...`
+ * that this run's specific `invitationId` is no longer pending (either
+ * `revokedAt` or `acceptedAt` is a non-empty timestamp string).
+ */
+export function assertInvitationNotPendingInList(
+  status: number,
+  body: unknown,
+  invitationId: string,
+): void {
+  if (status !== 200) {
+    throw new Error(
+      `Invitation cleanup readback returned HTTP ${status} for ${invitationId}`,
+    );
+  }
+  const items = (
+    body as {
+      data?: {
+        items?: Array<{
+          invitationId?: unknown;
+          acceptedAt?: unknown;
+          revokedAt?: unknown;
+        }>;
+      };
+    } | null
+  )?.data?.items;
+  const found = Array.isArray(items)
+    ? items.find((item) => item.invitationId === invitationId)
+    : undefined;
+  const hasRevokedAt =
+    typeof found?.revokedAt === "string" && found.revokedAt.trim().length > 0;
+  const hasAcceptedAt =
+    typeof found?.acceptedAt === "string" && found.acceptedAt.trim().length > 0;
+  if (!found || (!hasRevokedAt && !hasAcceptedAt)) {
+    throw new Error(
+      `Invitation ${invitationId} cleanup readback failed: invitation is still pending or missing`,
+    );
+  }
+}
+
+/**
+ * Verifies from `GET /api/admin/fleet-partners/:id/human-roles?entrySlug=...`
+ * that this run's specific `membershipId` reads back as `status === "disabled"`.
+ */
+export function assertMembershipDisabledInHumanRoles(
+  status: number,
+  body: unknown,
+  membershipId: string,
+): void {
+  if (status !== 200) {
+    throw new Error(
+      `Membership cleanup readback returned HTTP ${status} for ${membershipId}`,
+    );
+  }
+  const items = (
+    body as {
+      data?: {
+        items?: Array<{
+          membershipId?: unknown;
+          status?: unknown;
+        }>;
+      };
+    } | null
+  )?.data?.items;
+  const found = Array.isArray(items)
+    ? items.find((item) => item.membershipId === membershipId)
+    : undefined;
+  if (!found || found.status !== "disabled") {
+    throw new Error(
+      `Membership ${membershipId} cleanup readback failed: expected status=disabled`,
+    );
+  }
+}
+
+export interface ScopedStaffCleanupOps {
+  deactivateMember: (membershipId: string) => Promise<void>;
+  verifyInvitationNotPending: (invitationId: string) => Promise<void>;
+  verifyMembershipDisabled: (membershipId: string) => Promise<void>;
+  verifySessionRejected: (token: string) => Promise<void>;
+}
+
+export interface ScopedStaffCleanupHandle {
+  readonly invitationId: string;
+  readonly membershipId: string;
+  setIssuedToken(token: string): void;
+  getIssuedToken(): string | undefined;
+  toCleanupTask(label: string, ops: ScopedStaffCleanupOps): CleanupTask;
+}
+
+/**
+ * Tracks one invited Fleet staff lifecycle from the moment `inviteFleetStaff`
+ * returns HTTP 201 (`invitationId` + `membershipId`), and optionally records
+ * the `issuedToken` as soon as `passwordLogin` returns one. Its single LIFO
+ * cleanup task runs in strict order:
+ *   1. `deactivateMember(membershipId)` (disables membership, revokes pending
+ *      invitation and any active sessions server-side),
+ *   2. `verifyInvitationNotPending(invitationId)` (instance readback),
+ *   3. `verifyMembershipDisabled(membershipId)` (instance readback),
+ *   4. `verifySessionRejected(issuedToken)` when a session token was issued.
+ *
+ * This guarantees bounded cleanup + readback for all three mid-run abort
+ * windows: right after invite, after accept before login, and after login.
+ */
+export function createScopedStaffCleanupHandle(
+  ids: InviteIssuedIds,
+): ScopedStaffCleanupHandle {
+  let issuedToken: string | undefined;
+  return {
+    invitationId: ids.invitationId,
+    membershipId: ids.membershipId,
+    setIssuedToken(token: string): void {
+      if (token && token.trim()) {
+        issuedToken = token;
+      }
+    },
+    getIssuedToken(): string | undefined {
+      return issuedToken;
+    },
+    toCleanupTask(label: string, ops: ScopedStaffCleanupOps): CleanupTask {
+      return {
+        label,
+        run: async () => {
+          await ops.deactivateMember(ids.membershipId);
+          await ops.verifyInvitationNotPending(ids.invitationId);
+          await ops.verifyMembershipDisabled(ids.membershipId);
+          if (issuedToken) {
+            await ops.verifySessionRejected(issuedToken);
+          }
+        },
+      };
+    },
+  };
+}
+
 export interface CleanupTask {
   label: string;
   run: () => Promise<void>;

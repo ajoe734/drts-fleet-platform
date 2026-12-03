@@ -69,8 +69,14 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  assertDeactivatedMemberResponse,
+  assertInvitationNotPendingInList,
+  assertMembershipDisabledInHumanRoles,
   assertNoLeakedSecretsInEvidence,
+  assertRevokedInvitationResponse,
   combineRunFailures,
+  createScopedStaffCleanupHandle,
+  isAcceptedPostMutationStatus,
   isDriverAffiliationCurrentlyActive,
   maskLines,
   normalizeApiResponse,
@@ -86,7 +92,9 @@ import {
   syntheticRunId,
   syntheticStaffPassword,
   type CleanupTask,
+  type InviteIssuedIds,
   type InviteIssuedShape,
+  type ScopedStaffCleanupHandle,
 } from "./protocol";
 
 const evidenceDir = path.resolve(".artifacts/fleet-human-role-hosted");
@@ -203,10 +211,7 @@ async function mintAdminSession(config: Config) {
     actorType?: string;
   } | undefined;
   if (!data) throw new Error("Admin token exchange returned no data envelope");
-  if (
-    result.status !== 201 &&
-    result.status !== 200
-  )
+  if (!isAcceptedPostMutationStatus(result.status))
     throw new Error(`Admin token exchange returned HTTP ${result.status}`);
   if (
     typeof data.token !== "string" ||
@@ -381,7 +386,7 @@ async function revokeInvitation(
     `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations/${input.invitationId}/revoke?entrySlug=${encodeURIComponent(input.entrySlug)}`,
     { method: "POST", appToken: adminToken, stepUpReference },
   );
-  if (result.status !== 200) throw new Error(`Revoking the invitation returned HTTP ${result.status}`);
+  assertRevokedInvitationResponse(result.status, result.body, input.invitationId);
 }
 
 async function deactivateMember(
@@ -404,7 +409,39 @@ async function deactivateMember(
     `/api/admin/fleet-partners/${input.fleetPartnerId}/members/${input.membershipId}/deactivate?entrySlug=${encodeURIComponent(input.entrySlug)}`,
     { method: "POST", appToken: adminToken, stepUpReference },
   );
-  if (result.status !== 200) throw new Error(`Deactivating the membership returned HTTP ${result.status}`);
+  assertDeactivatedMemberResponse(result.status, result.body, input.membershipId);
+}
+
+async function verifyInvitationNotPendingReadback(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; invitationId: string },
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "invitation cleanup readback",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations?entrySlug=${encodeURIComponent(input.entrySlug)}`,
+    { appToken: adminToken },
+  );
+  assertInvitationNotPendingInList(result.status, result.body, input.invitationId);
+}
+
+async function verifyMembershipDisabledReadback(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; membershipId: string },
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "membership cleanup readback",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/human-roles?entrySlug=${encodeURIComponent(input.entrySlug)}`,
+    { appToken: adminToken },
+  );
+  assertMembershipDisabledInHumanRoles(result.status, result.body, input.membershipId);
 }
 
 /** Final bounded cleanup for a disposable partner entry: deactivate then
@@ -431,7 +468,7 @@ async function deactivateAndRevokeEntry(
     `/api/platform-admin/partner-entries/${entrySlug}/deactivate`,
     { method: "POST", appToken: adminToken, stepUpReference: deactivateStepUp },
   );
-  if (deactivated.status !== 200)
+  if (!isAcceptedPostMutationStatus(deactivated.status))
     throw new Error(`Deactivating the disposable partner entry returned HTTP ${deactivated.status}`);
 
   const revokeStepUp = await issueStepUp(
@@ -449,7 +486,7 @@ async function deactivateAndRevokeEntry(
     `/api/platform-admin/partner-entries/${entrySlug}/revoke`,
     { method: "POST", appToken: adminToken, stepUpReference: revokeStepUp },
   );
-  if (revoked.status !== 200)
+  if (!isAcceptedPostMutationStatus(revoked.status))
     throw new Error(`Revoking the disposable partner entry returned HTTP ${revoked.status}`);
 
   const readback = await call(
@@ -607,7 +644,7 @@ async function acceptWithPassword(
     "/api/auth/partner/invitation/accept-with-password",
     { method: "POST", body: { invitationToken: input.invitationToken, password: input.password } },
   );
-  if (result.status !== 201 && result.status !== 200)
+  if (!isAcceptedPostMutationStatus(result.status))
     throw new Error(`accept-with-password returned HTTP ${result.status}`);
 }
 
@@ -643,7 +680,7 @@ async function passwordLogin(
     { method: "POST", body: input },
   );
   const data = (result.body as { data?: { accessToken?: string; tokenType?: string } })?.data;
-  if (result.status !== 201 && result.status !== 200)
+  if (!isAcceptedPostMutationStatus(result.status))
     throw new Error(`password-login returned HTTP ${result.status}`);
   if (!data || typeof data.accessToken !== "string" || !data.accessToken || data.tokenType !== "Bearer")
     throw new Error("password-login did not return a Bearer access token");
@@ -786,6 +823,7 @@ interface Probe {
   pathname: string;
   method?: string;
   body?: unknown;
+  fleetPartnerIdHeader?: string;
 }
 
 async function expectStatus(
@@ -798,6 +836,7 @@ async function expectStatus(
     method: probe.method ?? "GET",
     appToken: personaToken,
     body: probe.body,
+    fleetPartnerIdHeader: probe.fleetPartnerIdHeader,
   });
   if (!expected.includes(result.status))
     throw new Error(
@@ -890,6 +929,40 @@ async function main(): Promise<void> {
     ];
     for (const persona of personas) mask(persona.password);
 
+    function registerStaffCleanup(
+      label: string,
+      targetFleetPartnerId: string,
+      entrySlug: string,
+      ids: InviteIssuedIds,
+    ): ScopedStaffCleanupHandle {
+      const handle = createScopedStaffCleanupHandle(ids);
+      cleanup.push(
+        handle.toCleanupTask(label, {
+          deactivateMember: (membershipId) =>
+            deactivateMember(config, adminToken, {
+              fleetPartnerId: targetFleetPartnerId,
+              entrySlug,
+              membershipId,
+            }),
+          verifyInvitationNotPending: (invitationId) =>
+            verifyInvitationNotPendingReadback(config, adminToken, {
+              fleetPartnerId: targetFleetPartnerId,
+              entrySlug,
+              invitationId,
+            }),
+          verifyMembershipDisabled: (membershipId) =>
+            verifyMembershipDisabledReadback(config, adminToken, {
+              fleetPartnerId: targetFleetPartnerId,
+              entrySlug,
+              membershipId,
+            }),
+          verifySessionRejected: (token) =>
+            getSessionExpectRejected(config, token),
+        }),
+      );
+      return handle;
+    }
+
     let minUid = 0;
     async function inviteAcceptLogin(
       targetFleetPartnerId: string,
@@ -897,6 +970,7 @@ async function main(): Promise<void> {
       roleCode: string,
       password: string,
     ): Promise<{ token: string; principalId: string; membershipId: string }> {
+      let cleanupHandle: ScopedStaffCleanupHandle | undefined;
       const issued = await inviteFleetStaff(
         config,
         adminToken,
@@ -907,19 +981,19 @@ async function main(): Promise<void> {
         // already exists server-side once 201 is returned, so cleanup
         // must be registered here, not after inviteFleetStaff's own
         // return, or a shape defect elsewhere would leak it uncleaned.
-        // deactivateFleetStaffMembership revokes the pending
-        // invitation/membership/sessions in one transaction regardless of
-        // acceptance state, so calling it is safe even if this persona
-        // never advances past this line (including after accept but
-        // before login resolves a session).
-        (ids) =>
-          registerCleanup(`deactivate member (${roleCode} in ${entrySlug})`, () =>
-            deactivateMember(config, adminToken, {
-              fleetPartnerId: targetFleetPartnerId,
-              entrySlug,
-              membershipId: ids.membershipId,
-            }),
-          ),
+        // The scoped handle tracks invitationId, membershipId, and (once
+        // passwordLogin succeeds) issuedToken, running deactivateMember ->
+        // invitation/membership readback -> session rejection in LIFO order
+        // across all mid-run abort windows (after invite, after accept
+        // before login, and after login).
+        (ids) => {
+          cleanupHandle = registerStaffCleanup(
+            `deactivate member (${roleCode} in ${entrySlug})`,
+            targetFleetPartnerId,
+            entrySlug,
+            ids,
+          );
+        },
       );
       if (issued.deliveryOutcome !== "sent")
         throw new Error(`Invitation for ${roleCode} at ${entrySlug} was not sent (outcome=${issued.deliveryOutcome})`);
@@ -927,6 +1001,7 @@ async function main(): Promise<void> {
       minUid = observation.uid;
       await acceptWithPassword(config, { invitationToken: observation.token, password });
       const token = await passwordLogin(config, { email: recipientEmail, password, partnerId: entrySlug });
+      cleanupHandle?.setIssuedToken(token);
       const session = await getSession(config, token);
       if (
         !session.identity ||
@@ -946,19 +1021,20 @@ async function main(): Promise<void> {
     findings.invited_and_logged_in = "3/3 personas";
 
     const [adminPersona, opsPersona, financePersona] = personas as [Persona, Persona, Persona];
+    const encodedFleetPartnerId = encodeURIComponent(fleetPartnerId);
 
-    await expectStatus(config, adminPersona.token!, { label: "admin drivers", stage: "admin-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
-    await expectStatus(config, adminPersona.token!, { label: "admin vehicles", stage: "admin-vehicles", pathname: "/api/fleet-partner/vehicles" }, [200]);
-    await expectStatus(config, adminPersona.token!, { label: "admin statements", stage: "admin-statements", pathname: "/api/fleet-partner/statements" }, [200]);
+    await expectStatus(config, adminPersona.token!, { label: "admin drivers", stage: "admin-drivers", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [200]);
+    await expectStatus(config, adminPersona.token!, { label: "admin vehicles", stage: "admin-vehicles", pathname: "/api/fleet-partner/vehicles", fleetPartnerIdHeader: fleetPartnerId }, [200]);
+    await expectStatus(config, adminPersona.token!, { label: "admin statements", stage: "admin-statements", pathname: "/api/fleet-partner/statements", fleetPartnerIdHeader: fleetPartnerId }, [200]);
 
-    await expectStatus(config, opsPersona.token!, { label: "ops drivers", stage: "ops-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
-    await expectStatus(config, opsPersona.token!, { label: "ops training summary", stage: "ops-training-summary", pathname: "/api/fleet-partner/training/summary" }, [200]);
-    await expectStatus(config, opsPersona.token!, { label: "ops training roster", stage: "ops-training-roster", pathname: "/api/fleet-partner/training/roster" }, [200]);
-    await expectStatus(config, opsPersona.token!, { label: "ops statements (denied)", stage: "ops-statements-denied", pathname: "/api/fleet-partner/statements" }, [403]);
+    await expectStatus(config, opsPersona.token!, { label: "ops drivers", stage: "ops-drivers", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops training summary", stage: "ops-training-summary", pathname: `/api/fleet-partner/training/summary?fleetPartnerId=${encodedFleetPartnerId}` }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops training roster", stage: "ops-training-roster", pathname: `/api/fleet-partner/training/roster?fleetPartnerId=${encodedFleetPartnerId}` }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops statements (denied)", stage: "ops-statements-denied", pathname: "/api/fleet-partner/statements", fleetPartnerIdHeader: fleetPartnerId }, [403]);
 
-    await expectStatus(config, financePersona.token!, { label: "finance statements", stage: "finance-statements", pathname: "/api/fleet-partner/statements" }, [200]);
-    await expectStatus(config, financePersona.token!, { label: "finance drivers (denied)", stage: "finance-drivers-denied", pathname: "/api/fleet-partner/drivers" }, [403]);
-    await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
+    await expectStatus(config, financePersona.token!, { label: "finance statements", stage: "finance-statements", pathname: "/api/fleet-partner/statements", fleetPartnerIdHeader: fleetPartnerId }, [200]);
+    await expectStatus(config, financePersona.token!, { label: "finance drivers (denied)", stage: "finance-drivers-denied", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [403]);
+    await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles", fleetPartnerIdHeader: fleetPartnerId }, [403]);
     findings.role_differences = "admin/ops/finance positive+negative read checks passed";
 
     // Cross-fleet isolation, proven against the real readiness record
@@ -995,14 +1071,14 @@ async function main(): Promise<void> {
       config,
       adminToken,
       { fleetPartnerId, entrySlug: revokeEntry, email: recipientEmail, roleCode: "fleet_partner_ops" },
-      (ids) =>
-        registerCleanup(`deactivate member (revoke-lifecycle in ${revokeEntry})`, () =>
-          deactivateMember(config, adminToken, {
-            fleetPartnerId,
-            entrySlug: revokeEntry,
-            membershipId: ids.membershipId,
-          }),
-        ),
+      (ids) => {
+        registerStaffCleanup(
+          `deactivate member (revoke-lifecycle in ${revokeEntry})`,
+          fleetPartnerId,
+          revokeEntry,
+          ids,
+        );
+      },
     );
     const revokeObservation = pollInvitationMailbox(minUid, revokeIssued.expiresAt);
     minUid = revokeObservation.uid;
@@ -1025,14 +1101,14 @@ async function main(): Promise<void> {
     const changeRolePassword = syntheticStaffPassword();
     mask(changeRolePassword);
     const beforeChange = await inviteAcceptLogin(fleetPartnerId, changeRoleEntry, "fleet_partner_finance", changeRolePassword);
-    await expectStatus(config, beforeChange.token, { label: "change-role before: drivers (denied)", stage: "change-role-before-drivers", pathname: "/api/fleet-partner/drivers" }, [403]);
+    await expectStatus(config, beforeChange.token, { label: "change-role before: drivers (denied)", stage: "change-role-before-drivers", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [403]);
     await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: changeRoleEntry, membershipId: beforeChange.membershipId });
     await getSessionExpectRejected(config, beforeChange.token);
     await passwordLoginExpectDenied(config, { email: recipientEmail, password: changeRolePassword, partnerId: changeRoleEntry });
     const afterChangePassword = syntheticStaffPassword();
     mask(afterChangePassword);
     const afterChange = await inviteAcceptLogin(fleetPartnerId, changeRoleEntry, "fleet_partner_admin", afterChangePassword);
-    await expectStatus(config, afterChange.token, { label: "change-role after: drivers (now allowed)", stage: "change-role-after-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
+    await expectStatus(config, afterChange.token, { label: "change-role after: drivers (now allowed)", stage: "change-role-after-drivers", pathname: "/api/fleet-partner/drivers", fleetPartnerIdHeader: fleetPartnerId }, [200]);
     findings.lifecycle_change_role =
       "deactivate + re-invite with a new roleCode (no atomic change-role endpoint exists for this persona category): finance->403 drivers, then admin->200 drivers; old session rejected after deactivate";
 
@@ -1066,13 +1142,13 @@ async function main(): Promise<void> {
   // whose cleanup itself fails must still have its cleanup results reach
   // the downloadable CI artifact.
   const cleanupResults = await runBoundedCleanup(cleanup);
+  const maskFile = path.join(evidenceDir, "mask-registration.txt");
+  writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
   assertNoLeakedSecretsInEvidence(cleanupResults, secretsToMask);
   writeFileSync(
     path.join(evidenceDir, "findings.json"),
     JSON.stringify(cleanupResults, null, 2) + "\n",
   );
-  const maskFile = path.join(evidenceDir, "mask-registration.txt");
-  writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
 
   const failureMessage = combineRunFailures(primaryError, cleanupResults);
   if (failureMessage) throw new Error(failureMessage);

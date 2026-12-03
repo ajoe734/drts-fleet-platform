@@ -1,10 +1,16 @@
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  assertDeactivatedMemberResponse,
+  assertInvitationNotPendingInList,
+  assertMembershipDisabledInHumanRoles,
   assertNoLeakedSecretsInEvidence,
+  assertRevokedInvitationResponse,
   cleanupAllSucceeded,
   combineRunFailures,
+  createScopedStaffCleanupHandle,
   describeCleanupFailures,
+  isAcceptedPostMutationStatus,
   isDriverAffiliationCurrentlyActive,
   maskLines,
   normalizeApiResponse,
@@ -500,6 +506,373 @@ describe("combineRunFailures", () => {
     ]);
     expect(message).toBe(
       "primary failure: invite denied; cleanup failure: a: HTTP 500",
+    );
+  });
+});
+
+describe("isAcceptedPostMutationStatus", () => {
+  it("accepts both HTTP 200 and NestJS bare @Post HTTP 201", () => {
+    expect(isAcceptedPostMutationStatus(200)).toBe(true);
+    expect(isAcceptedPostMutationStatus(201)).toBe(true);
+  });
+
+  it("rejects non-200/201 statuses", () => {
+    for (const status of [202, 204, 400, 401, 403, 404, 409, 500]) {
+      expect(isAcceptedPostMutationStatus(status)).toBe(false);
+    }
+  });
+});
+
+describe("assertRevokedInvitationResponse", () => {
+  const wireRevoked = normalizeApiResponse({
+    data: {
+      invitation_id: "inv_1",
+      membership_id: "mem_1",
+      email: "staff+invite@example.com",
+      revoked_at: "2026-12-03T14:00:00.000Z",
+      accepted_at: null,
+    },
+  });
+
+  it("accepts HTTP 201 (NestJS bare @Post) and HTTP 200 with a revokedAt timestamp", () => {
+    expect(() => assertRevokedInvitationResponse(201, wireRevoked, "inv_1")).not.toThrow();
+    expect(() => assertRevokedInvitationResponse(200, wireRevoked, "inv_1")).not.toThrow();
+  });
+
+  it("rejects non-200/201 status, missing revokedAt, or wrong invitationId without leaking email", () => {
+    expect(() => assertRevokedInvitationResponse(404, wireRevoked, "inv_1")).toThrow(/HTTP 404/);
+    expect(() =>
+      assertRevokedInvitationResponse(
+        201,
+        normalizeApiResponse({
+          data: { invitation_id: "inv_1", email: "staff+invite@example.com", revoked_at: null },
+        }),
+        "inv_1",
+      ),
+    ).toThrow(/revoked timestamp/);
+    expect(() => assertRevokedInvitationResponse(201, wireRevoked, "inv_other")).toThrow(
+      /revoked timestamp/,
+    );
+    try {
+      assertRevokedInvitationResponse(
+        201,
+        normalizeApiResponse({
+          data: { invitation_id: "inv_1", email: "staff+invite@example.com", revoked_at: null },
+        }),
+        "inv_1",
+      );
+    } catch (error) {
+      assertNoLeakedSecretsInEvidence({ error: (error as Error).message }, [
+        "staff+invite@example.com",
+      ]);
+    }
+  });
+});
+
+describe("assertDeactivatedMemberResponse", () => {
+  const wireDisabled = normalizeApiResponse({
+    data: {
+      membership_id: "mem_1",
+      principal_id: "prin_1",
+      email: "staff+invite@example.com",
+      status: "disabled",
+    },
+  });
+
+  it("accepts HTTP 201 (NestJS bare @Post) and HTTP 200 when status is disabled", () => {
+    expect(() => assertDeactivatedMemberResponse(201, wireDisabled, "mem_1")).not.toThrow();
+    expect(() => assertDeactivatedMemberResponse(200, wireDisabled, "mem_1")).not.toThrow();
+  });
+
+  it("rejects non-200/201 status, non-disabled status, or wrong membershipId without leaking email", () => {
+    expect(() => assertDeactivatedMemberResponse(500, wireDisabled, "mem_1")).toThrow(/HTTP 500/);
+    expect(() =>
+      assertDeactivatedMemberResponse(
+        201,
+        normalizeApiResponse({
+          data: { membership_id: "mem_1", email: "staff+invite@example.com", status: "active" },
+        }),
+        "mem_1",
+      ),
+    ).toThrow(/status=disabled/);
+    expect(() => assertDeactivatedMemberResponse(201, wireDisabled, "mem_other")).toThrow(
+      /status=disabled/,
+    );
+    try {
+      assertDeactivatedMemberResponse(
+        201,
+        normalizeApiResponse({
+          data: { membership_id: "mem_1", email: "staff+invite@example.com", status: "active" },
+        }),
+        "mem_1",
+      );
+    } catch (error) {
+      assertNoLeakedSecretsInEvidence({ error: (error as Error).message }, [
+        "staff+invite@example.com",
+      ]);
+    }
+  });
+});
+
+describe("assertInvitationNotPendingInList", () => {
+  it("accepts a revoked invitation (abort after invite before accept)", () => {
+    const wire = normalizeApiResponse({
+      data: {
+        items: [
+          {
+            invitation_id: "inv_1",
+            email: "staff+invite@example.com",
+            accepted_at: null,
+            revoked_at: "2026-12-03T14:00:00.000Z",
+          },
+        ],
+      },
+    });
+    expect(() => assertInvitationNotPendingInList(200, wire, "inv_1")).not.toThrow();
+  });
+
+  it("accepts an accepted invitation (abort after accept before login, or after login)", () => {
+    const wire = normalizeApiResponse({
+      data: {
+        items: [
+          {
+            invitation_id: "inv_1",
+            email: "staff+invite@example.com",
+            accepted_at: "2026-12-03T13:59:00.000Z",
+            revoked_at: null,
+          },
+        ],
+      },
+    });
+    expect(() => assertInvitationNotPendingInList(200, wire, "inv_1")).not.toThrow();
+  });
+
+  it("rejects a still-pending invitation, missing invitation, or non-200 status without leaking email", () => {
+    const pendingWire = normalizeApiResponse({
+      data: {
+        items: [
+          {
+            invitation_id: "inv_1",
+            email: "staff+invite@example.com",
+            accepted_at: null,
+            revoked_at: null,
+          },
+        ],
+      },
+    });
+    expect(() => assertInvitationNotPendingInList(200, pendingWire, "inv_1")).toThrow(
+      /still pending or missing/,
+    );
+    expect(() => assertInvitationNotPendingInList(200, pendingWire, "inv_missing")).toThrow(
+      /still pending or missing/,
+    );
+    expect(() => assertInvitationNotPendingInList(500, pendingWire, "inv_1")).toThrow(/HTTP 500/);
+    try {
+      assertInvitationNotPendingInList(200, pendingWire, "inv_1");
+    } catch (error) {
+      assertNoLeakedSecretsInEvidence({ error: (error as Error).message }, [
+        "staff+invite@example.com",
+      ]);
+    }
+  });
+});
+
+describe("assertMembershipDisabledInHumanRoles", () => {
+  it("accepts a matching membership whose status reads back as disabled", () => {
+    const wire = normalizeApiResponse({
+      data: {
+        items: [
+          {
+            membership_id: "mem_1",
+            principal_id: "prin_1",
+            role_code: "fleet_partner_admin",
+            status: "disabled",
+          },
+        ],
+      },
+    });
+    expect(() => assertMembershipDisabledInHumanRoles(200, wire, "mem_1")).not.toThrow();
+  });
+
+  it("rejects active/invited status, missing membership, or non-200 status", () => {
+    const activeWire = normalizeApiResponse({
+      data: { items: [{ membership_id: "mem_1", status: "active" }] },
+    });
+    expect(() => assertMembershipDisabledInHumanRoles(200, activeWire, "mem_1")).toThrow(
+      /status=disabled/,
+    );
+    expect(() => assertMembershipDisabledInHumanRoles(200, activeWire, "mem_missing")).toThrow(
+      /status=disabled/,
+    );
+    expect(() => assertMembershipDisabledInHumanRoles(502, activeWire, "mem_1")).toThrow(
+      /HTTP 502/,
+    );
+  });
+});
+
+describe("createScopedStaffCleanupHandle", () => {
+  function makeRecorder(steps: string[]) {
+    return {
+      deactivateMember: async (membershipId: string) => {
+        steps.push(`deactivate:${membershipId}`);
+      },
+      verifyInvitationNotPending: async (invitationId: string) => {
+        steps.push(`readback-invitation:${invitationId}`);
+      },
+      verifyMembershipDisabled: async (membershipId: string) => {
+        steps.push(`readback-membership:${membershipId}`);
+      },
+      verifySessionRejected: async (token: string) => {
+        steps.push(`verify-session-rejected:${token}`);
+      },
+    };
+  }
+
+  it("abort right after invite (before accept): deactivates and reads back invitation+membership without checking a session", async () => {
+    const steps: string[] = [];
+    const handle = createScopedStaffCleanupHandle({
+      invitationId: "inv_after_invite",
+      membershipId: "mem_after_invite",
+    });
+    expect(handle.getIssuedToken()).toBeUndefined();
+
+    const results = await runBoundedCleanup([
+      handle.toCleanupTask("deactivate member (fleet_partner_admin in entry-a)", makeRecorder(steps)),
+    ]);
+
+    expect(results).toEqual([
+      { label: "deactivate member (fleet_partner_admin in entry-a)", outcome: "cleaned" },
+    ]);
+    expect(steps).toEqual([
+      "deactivate:mem_after_invite",
+      "readback-invitation:inv_after_invite",
+      "readback-membership:mem_after_invite",
+    ]);
+  });
+
+  it("abort after accept before login: deactivates and reads back invitation+membership without checking a session", async () => {
+    const steps: string[] = [];
+    const handle = createScopedStaffCleanupHandle({
+      invitationId: "inv_after_accept",
+      membershipId: "mem_after_accept",
+    });
+    // Blank tokens are ignored; login never yielded a real session token.
+    handle.setIssuedToken("   ");
+    expect(handle.getIssuedToken()).toBeUndefined();
+
+    const results = await runBoundedCleanup([
+      handle.toCleanupTask("deactivate member (fleet_partner_ops in entry-b)", makeRecorder(steps)),
+    ]);
+
+    expect(results).toEqual([
+      { label: "deactivate member (fleet_partner_ops in entry-b)", outcome: "cleaned" },
+    ]);
+    expect(steps).toEqual([
+      "deactivate:mem_after_accept",
+      "readback-invitation:inv_after_accept",
+      "readback-membership:mem_after_accept",
+    ]);
+  });
+
+  it("abort after login: deactivates, reads back invitation+membership, then verifies the issued session token is rejected", async () => {
+    const steps: string[] = [];
+    const handle = createScopedStaffCleanupHandle({
+      invitationId: "inv_after_login",
+      membershipId: "mem_after_login",
+    });
+    handle.setIssuedToken("session-token-1");
+    expect(handle.getIssuedToken()).toBe("session-token-1");
+
+    const results = await runBoundedCleanup([
+      handle.toCleanupTask(
+        "deactivate member (fleet_partner_finance in entry-c)",
+        makeRecorder(steps),
+      ),
+    ]);
+
+    expect(results).toEqual([
+      { label: "deactivate member (fleet_partner_finance in entry-c)", outcome: "cleaned" },
+    ]);
+    expect(steps).toEqual([
+      "deactivate:mem_after_login",
+      "readback-invitation:inv_after_login",
+      "readback-membership:mem_after_login",
+      "verify-session-rejected:session-token-1",
+    ]);
+  });
+
+  it("runs LIFO across multiple personas, entries, and fleet partner even when one readback fails, without leaking secrets", async () => {
+    const steps: string[] = [];
+    const secretToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig";
+
+    const persona1 = createScopedStaffCleanupHandle({
+      invitationId: "inv_p1",
+      membershipId: "mem_p1",
+    });
+    persona1.setIssuedToken(secretToken);
+
+    const persona2 = createScopedStaffCleanupHandle({
+      invitationId: "inv_p2",
+      membershipId: "mem_p2",
+    });
+
+    const tasks: CleanupTask[] = [
+      {
+        label: "deactivate fleet partner (fp_1)",
+        run: async () => {
+          steps.push("deactivate-fleet-partner:fp_1");
+        },
+      },
+      {
+        label: "deactivate+revoke entry entry-1",
+        run: async () => {
+          steps.push("deactivate+revoke-entry:entry-1");
+        },
+      },
+      persona1.toCleanupTask("deactivate member (fleet_partner_admin in entry-1)", {
+        ...makeRecorder(steps),
+        verifySessionRejected: async () => {
+          steps.push("verify-session-rejected:persona1");
+        },
+      }),
+      persona2.toCleanupTask("deactivate member (fleet_partner_ops in entry-2)", {
+        ...makeRecorder(steps),
+        verifyInvitationNotPending: async (invitationId) => {
+          steps.push(`readback-invitation:${invitationId}`);
+          throw new Error(
+            `Invitation ${invitationId} cleanup readback failed: invitation is still pending or missing`,
+          );
+        },
+      }),
+    ];
+
+    const results = await runBoundedCleanup(tasks);
+
+    // LIFO: persona2 (fails at invitation readback) -> persona1 (full 4 steps) -> entry -> fleet partner
+    expect(steps).toEqual([
+      "deactivate:mem_p2",
+      "readback-invitation:inv_p2",
+      "deactivate:mem_p1",
+      "readback-invitation:inv_p1",
+      "readback-membership:mem_p1",
+      "verify-session-rejected:persona1",
+      "deactivate+revoke-entry:entry-1",
+      "deactivate-fleet-partner:fp_1",
+    ]);
+    expect(results).toEqual([
+      {
+        label: "deactivate member (fleet_partner_ops in entry-2)",
+        outcome: "failed",
+        error:
+          "Invitation inv_p2 cleanup readback failed: invitation is still pending or missing",
+      },
+      { label: "deactivate member (fleet_partner_admin in entry-1)", outcome: "cleaned" },
+      { label: "deactivate+revoke entry entry-1", outcome: "cleaned" },
+      { label: "deactivate fleet partner (fp_1)", outcome: "cleaned" },
+    ]);
+    expect(() => assertNoLeakedSecretsInEvidence(results, [secretToken])).not.toThrow();
+    expect(combineRunFailures(new Error("mailbox timeout"), results)).toBe(
+      "primary failure: mailbox timeout; cleanup failure: deactivate member (fleet_partner_ops in entry-2): Invitation inv_p2 cleanup readback failed: invitation is still pending or missing",
     );
   });
 });
