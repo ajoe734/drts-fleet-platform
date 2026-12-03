@@ -1,15 +1,31 @@
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  deactivateMember,
+  getSession,
+  getSessionExpectRejected,
+  passwordLogin,
+  passwordLoginExpectDenied,
+  verifyInvitationNotPendingReadback,
+  verifyMembershipDisabledReadback,
+  type Config,
+} from "../../e2e/fleet-human-role-hosted/fleet-human-roles";
 import {
   assertDeactivatedMemberResponse,
+  assertDisabledPasswordLoginResponse,
   assertInvitationNotPendingInList,
   assertMembershipDisabledInHumanRoles,
   assertNoLeakedSecretsInEvidence,
   assertRevokedInvitationResponse,
+  assertRevokedSessionResponse,
+  buildFindingsReceipt,
   cleanupAllSucceeded,
   combineRunFailures,
   createScopedStaffCleanupHandle,
   describeCleanupFailures,
+  DISABLED_PASSWORD_LOGIN_EXPECTED_CODE,
+  DISABLED_PASSWORD_LOGIN_EXPECTED_STATUS,
+  formatSafeErrorCode,
   isAcceptedPostMutationStatus,
   isDriverAffiliationCurrentlyActive,
   maskLines,
@@ -21,7 +37,10 @@ import {
   requireMatchingInvitationExpiry,
   resolveSecondFleetFixtureRefs,
   resolveSiblingScriptPath,
+  REVOKED_SESSION_EXPECTED_CODE,
+  REVOKED_SESSION_EXPECTED_STATUS,
   runBoundedCleanup,
+  sanitizeDiagnosticText,
   syntheticEntrySlug,
   syntheticRunId,
   syntheticStaffPassword,
@@ -874,5 +893,803 @@ describe("createScopedStaffCleanupHandle", () => {
     expect(combineRunFailures(new Error("mailbox timeout"), results)).toBe(
       "primary failure: mailbox timeout; cleanup failure: deactivate member (fleet_partner_ops in entry-2): Invitation inv_p2 cleanup readback failed: invitation is still pending or missing",
     );
+  });
+});
+
+describe("assertRevokedSessionResponse / assertDisabledPasswordLoginResponse", () => {
+  const revokedSessionWire = normalizeApiResponse({
+    error: {
+      code: "JWT_INVALID",
+      message: "Bearer token is invalid or expired.",
+      details: { route: "/api/auth/session" },
+      retryable: false,
+      trace_id: "00000000-0000-4000-8000-000000000001",
+    },
+  });
+
+  const disabledPasswordLoginWire = normalizeApiResponse({
+    error: {
+      code: "AUTHENTICATION_FAILED",
+      message: "The email or password is incorrect, or the account is not available.",
+      retryable: false,
+      trace_id: "00000000-0000-4000-8000-000000000002",
+    },
+  });
+
+  it("matches the live 1b9f3364 constants and accepts exact product 401 envelopes", () => {
+    expect(REVOKED_SESSION_EXPECTED_STATUS).toBe(401);
+    expect(REVOKED_SESSION_EXPECTED_CODE).toBe("JWT_INVALID");
+    expect(DISABLED_PASSWORD_LOGIN_EXPECTED_STATUS).toBe(401);
+    expect(DISABLED_PASSWORD_LOGIN_EXPECTED_CODE).toBe("AUTHENTICATION_FAILED");
+    expect(() => assertRevokedSessionResponse(401, revokedSessionWire)).not.toThrow();
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, disabledPasswordLoginWire),
+    ).not.toThrow();
+  });
+
+  it("rejects 429, 500, 503, 403, and 200 on both denial checks instead of faking revocation", () => {
+    const cases: Array<{ status: number; body: unknown; expectedCode: string }> = [
+      {
+        status: 429,
+        body: normalizeApiResponse({
+          status_code: 429,
+          message: "ThrottlerException: Too Many Requests",
+        }),
+        expectedCode: "<missing-error-envelope>",
+      },
+      {
+        status: 429,
+        body: normalizeApiResponse({
+          error: { code: "TOO_MANY_REQUESTS", message: "Too many requests", retryable: true },
+        }),
+        expectedCode: "TOO_MANY_REQUESTS",
+      },
+      {
+        status: 500,
+        body: normalizeApiResponse({
+          error: { code: "INTERNAL_SERVER_ERROR", message: "An unexpected error occurred.", retryable: false },
+        }),
+        expectedCode: "INTERNAL_SERVER_ERROR",
+      },
+      {
+        status: 503,
+        body: normalizeApiResponse({
+          error: { code: "SERVICE_UNAVAILABLE", message: "Unavailable", retryable: true },
+        }),
+        expectedCode: "SERVICE_UNAVAILABLE",
+      },
+      {
+        status: 403,
+        body: normalizeApiResponse({
+          error: { code: "AUTH_REALM_DENIED", message: "Forbidden", retryable: false },
+        }),
+        expectedCode: "AUTH_REALM_DENIED",
+      },
+      {
+        status: 403,
+        body: revokedSessionWire,
+        expectedCode: "JWT_INVALID",
+      },
+      {
+        status: 403,
+        body: disabledPasswordLoginWire,
+        expectedCode: "AUTHENTICATION_FAILED",
+      },
+      {
+        status: 200,
+        body: normalizeApiResponse({ data: { active: true } }),
+        expectedCode: "<missing-error-envelope>",
+      },
+    ];
+
+    for (const c of cases) {
+      expect(() => assertRevokedSessionResponse(c.status, c.body)).toThrow(
+        new RegExp(`got HTTP ${c.status} code=${c.expectedCode.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+      );
+      expect(() => assertDisabledPasswordLoginResponse(c.status, c.body)).toThrow(
+        new RegExp(`got HTTP ${c.status} code=${c.expectedCode.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+      );
+    }
+  });
+
+  it("rejects wrong 401 codes, missing fields, retryable errors, and mixed data+error envelopes", () => {
+    // Swapped or wrong 401 codes
+    expect(() =>
+      assertRevokedSessionResponse(401, disabledPasswordLoginWire),
+    ).toThrow(/got HTTP 401 code=AUTHENTICATION_FAILED/);
+    expect(() =>
+      assertRevokedSessionResponse(401, { error: { code: "AUTH_REQUIRED" } }),
+    ).toThrow(/got HTTP 401 code=AUTH_REQUIRED/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, revokedSessionWire),
+    ).toThrow(/got HTTP 401 code=JWT_INVALID/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, { error: { code: "AUTHENTICATION_REQUIRED" } }),
+    ).toThrow(/got HTTP 401 code=AUTHENTICATION_REQUIRED/);
+
+    // Missing envelope / missing code
+    for (const malformed of [null, {}, [], { error: null }, { error: [] }]) {
+      expect(() => assertRevokedSessionResponse(401, malformed)).toThrow(/missing_error_envelope/);
+      expect(() => assertDisabledPasswordLoginResponse(401, malformed)).toThrow(
+        /missing_error_envelope/,
+      );
+    }
+    for (const missingCode of [{ error: {} }, { error: { message: "denied" } }, { error: { code: "" } }]) {
+      expect(() => assertRevokedSessionResponse(401, missingCode)).toThrow(/code=<missing-error-code>/);
+      expect(() => assertDisabledPasswordLoginResponse(401, missingCode)).toThrow(
+        /code=<missing-error-code>/,
+      );
+    }
+
+    // Retryable, missing required envelope fields, or mixed data envelope
+    expect(() =>
+      assertRevokedSessionResponse(401, {
+        error: { code: "JWT_INVALID", message: "Bearer token is invalid or expired.", retryable: true, traceId: "t-1" },
+      }),
+    ).toThrow(/retryable_error/);
+    expect(() =>
+      assertRevokedSessionResponse(401, {
+        error: { code: "JWT_INVALID", message: "Bearer token is invalid or expired.", traceId: "t-1" },
+      }),
+    ).toThrow(/missing_or_invalid_retryable/);
+    expect(() =>
+      assertRevokedSessionResponse(401, {
+        error: { code: "JWT_INVALID", retryable: false, traceId: "t-1" },
+      }),
+    ).toThrow(/invalid_error_message/);
+    expect(() =>
+      assertRevokedSessionResponse(401, {
+        error: { code: "JWT_INVALID", message: "Bearer token is invalid or expired.", retryable: false },
+      }),
+    ).toThrow(/missing_trace_id/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, {
+        error: { code: "AUTHENTICATION_FAILED", message: "Denied", traceId: "t-2" },
+      }),
+    ).toThrow(/missing_or_invalid_retryable/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, {
+        error: { code: "AUTHENTICATION_FAILED", retryable: false, traceId: "t-2" },
+      }),
+    ).toThrow(/invalid_error_message/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, {
+        error: { code: "AUTHENTICATION_FAILED", message: "Denied", retryable: false },
+      }),
+    ).toThrow(/missing_trace_id/);
+    expect(() =>
+      assertDisabledPasswordLoginResponse(401, {
+        data: { accessToken: "unexpected" },
+        error: { code: "AUTHENTICATION_FAILED", message: "Denied", retryable: false, traceId: "t-3" },
+      }),
+    ).toThrow(/unexpected_data_envelope/);
+  });
+
+  it("redacts unsafe error codes carrying '@' or 'eyJ' in diagnostics", () => {
+    expect(formatSafeErrorCode({ error: { code: "user@example.com" } })).toBe(
+      "<redacted-error-code>",
+    );
+    expect(formatSafeErrorCode({ error: { code: "eyJhbGciOiJIUzI1NiJ9" } })).toBe(
+      "<redacted-error-code>",
+    );
+    try {
+      assertRevokedSessionResponse(401, {
+        error: { code: "leak@example.com", message: "eyJhbGciOiJIUzI1NiJ9.secret" },
+      });
+      expect.unreachable("should have thrown");
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toContain("code=<redacted-error-code>");
+      expect(message).not.toMatch(/@|eyJ/);
+      assertNoLeakedSecretsInEvidence({ error: message }, ["leak@example.com"]);
+    }
+  });
+});
+
+describe("buildFindingsReceipt / sanitizeDiagnosticText", () => {
+  it("preserves safe failure status and reason while scrubbing secrets, emails, and JWTs", () => {
+    const secretPassword = "Synthetic!Password99";
+    const secretJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig";
+    const receipt = buildFindingsReceipt({
+      candidateSha: "1b9f3364d854b9523b3ab5d68980bee58161f2cd",
+      runId: "fhrh-1b9f3364d854-test",
+      primaryError: new Error(
+        `Disabled-account password-login check must return HTTP 401 AUTHENTICATION_FAILED; got HTTP 429 code=TOO_MANY_REQUESTS (ref ${secretPassword} staff+invite@example.com ${secretJwt})`,
+      ),
+      cleanupResults: [
+        {
+          label: "deactivate member (fleet_partner_finance in entry-1)",
+          outcome: "failed",
+          error: "Revoked session check must return HTTP 401 JWT_INVALID; got HTTP 503 code=SERVICE_UNAVAILABLE",
+        },
+        {
+          label: "deactivate fleet partner (fp_1)",
+          outcome: "cleaned",
+        },
+      ],
+      httpCalls: [
+        { stage: "partner password login (expect denial after disable)", status: 429, path: "/api/auth/partner/password-login" },
+        { stage: "get session (expect denial after deactivate)", status: 503, path: "/api/auth/session" },
+      ],
+      forbiddenSecrets: [secretPassword, secretJwt, "staff+invite@example.com"],
+    });
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.primaryFailure).toContain("got HTTP 429 code=TOO_MANY_REQUESTS");
+    expect(receipt.cleanupFailure).toContain("got HTTP 503 code=SERVICE_UNAVAILABLE");
+    expect(receipt.cleanupResults).toHaveLength(2);
+    expect(receipt.httpCalls).toHaveLength(2);
+    const serialized = JSON.stringify(receipt);
+    expect(serialized).not.toMatch(/@|eyJ/);
+    expect(() =>
+      assertNoLeakedSecretsInEvidence(receipt, [secretPassword, secretJwt, "staff+invite@example.com"]),
+    ).not.toThrow();
+  });
+
+  it("reports passed status when primaryError is null and all cleanup tasks succeeded", () => {
+    expect(sanitizeDiagnosticText("ok", [])).toBe("ok");
+    const receipt = buildFindingsReceipt({
+      candidateSha: "1b9f3364d854b9523b3ab5d68980bee58161f2cd",
+      runId: "fhrh-1b9f3364d854-pass",
+      primaryError: null,
+      cleanupResults: [{ label: "deactivate fleet partner (fp_1)", outcome: "cleaned" }],
+      httpCalls: [{ stage: "get session (expect denial after deactivate)", status: 401, path: "/api/auth/session" }],
+      forbiddenSecrets: [],
+    });
+    expect(receipt.status).toBe("passed");
+    expect(receipt.primaryFailure).toBeNull();
+    expect(receipt.cleanupFailure).toBeNull();
+  });
+});
+
+describe("real runner helper synthetic in-process replay (socket-free)", () => {
+  const liveSha = "1b9f3364d854b9523b3ab5d68980bee58161f2cd";
+  const synthConfig: Config = {
+    candidateSha: liveSha,
+    apiOrigin: "https://api.synthetic.invalid",
+    apiIdToken: "synthetic-api-invoker-id-token",
+    adminOrigin: "https://admin.synthetic.invalid",
+    adminIdToken: "synthetic-admin-invoker-id-token",
+  };
+  const synthEmail = "synthetic+invite@example.invalid";
+  const synthPassword = "SynthPass!2026#Strong";
+  const synthEntrySlug = "fhrh-1b9f3364d854-change-role";
+  const synthFleetPartnerId = "fp_synth_1b9f3364";
+  const synthAdminToken = "synthetic-platform-admin-token";
+  const synthPersonaToken = "synthetic-partner-session-token";
+  const forbidden = [synthEmail, synthPassword, synthAdminToken, synthPersonaToken];
+
+  function jsonResponse(
+    status: number,
+    payload: unknown,
+    candidateSha: string | null = liveSha,
+  ): Response {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (candidateSha !== null) headers["x-drts-candidate-sha"] = candidateSha;
+    return new Response(payload === undefined ? "" : JSON.stringify(payload), {
+      status,
+      headers,
+    });
+  }
+
+  function rawResponse(
+    status: number,
+    text: string,
+    candidateSha: string | null = liveSha,
+  ): Response {
+    const headers: Record<string, string> = { "content-type": "text/html" };
+    if (candidateSha !== null) headers["x-drts-candidate-sha"] = candidateSha;
+    return new Response(text, { status, headers });
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves positive passwordLogin + getSession prior evidence with version header and snake_case normalization", async () => {
+    const requests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+        const url = input instanceof URL ? input.toString() : String(input);
+        const method = init?.method ?? "GET";
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        requests.push({ url, method, headers });
+        if (url.endsWith("/api/auth/partner/password-login")) {
+          return jsonResponse(201, {
+            data: {
+              access_token: synthPersonaToken,
+              token_type: "Bearer",
+              expires_in: "8h",
+            },
+          });
+        }
+        if (url.endsWith("/api/auth/session")) {
+          return jsonResponse(200, {
+            data: {
+              active: true,
+              identity: {
+                principal_id: "prin_synth_1",
+                realm: "partner",
+                actor_type: "partner_user",
+                partner_id: synthFleetPartnerId,
+                partner_entry_slug: synthEntrySlug,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }),
+    );
+
+    const token = await passwordLogin(synthConfig, {
+      email: synthEmail,
+      password: synthPassword,
+      partnerId: synthEntrySlug,
+    });
+    expect(token).toBe(synthPersonaToken);
+
+    const session = await getSession(synthConfig, token);
+    expect(session).toEqual({
+      status: 200,
+      identity: {
+        principalId: "prin_synth_1",
+        realm: "partner",
+        actorType: "partner_user",
+        partnerId: synthFleetPartnerId,
+        partnerEntrySlug: synthEntrySlug,
+      },
+    });
+    expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+      "POST /api/auth/partner/password-login",
+      "GET /api/auth/session",
+    ]);
+    expect(requests[1]?.headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
+  });
+
+  it("getSessionExpectRejected accepts exact 1b9f3364 401 JWT_INVALID and rejects 429, 500, 503, wrong 401/403, missing fields, drifted SHA, and non-JSON", async () => {
+    // 1. Exact product contract passes
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+        const url = input instanceof URL ? input.toString() : String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        expect(url).toBe("https://api.synthetic.invalid/api/auth/session");
+        expect(init?.method).toBe("GET");
+        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
+        return jsonResponse(401, {
+          error: {
+            code: "JWT_INVALID",
+            message: "Bearer token is invalid or expired.",
+            details: { route: "/api/auth/session" },
+            retryable: false,
+            trace_id: "00000000-0000-4000-8000-000000000101",
+          },
+        });
+      }),
+    );
+    await expect(getSessionExpectRejected(synthConfig, synthPersonaToken)).resolves.toBeUndefined();
+
+    // 2. Non-contract responses MUST all fail with safe diagnostics
+    const rejections: Array<{ label: string; makeResponse: () => Response; pattern: RegExp }> = [
+      {
+        label: "429 throttler",
+        makeResponse: () =>
+          jsonResponse(429, { status_code: 429, message: "ThrottlerException: Too Many Requests" }),
+        pattern: /got HTTP 429 code=<missing-error-envelope>/,
+      },
+      {
+        label: "500 internal error",
+        makeResponse: () =>
+          jsonResponse(500, {
+            error: { code: "INTERNAL_SERVER_ERROR", message: "An unexpected error occurred.", retryable: false, trace_id: "t-500" },
+          }),
+        pattern: /got HTTP 500 code=INTERNAL_SERVER_ERROR/,
+      },
+      {
+        label: "503 unavailable",
+        makeResponse: () =>
+          jsonResponse(503, {
+            error: { code: "SERVICE_UNAVAILABLE", message: "Upstream down", retryable: true, trace_id: "t-503" },
+          }),
+        pattern: /got HTTP 503 code=SERVICE_UNAVAILABLE/,
+      },
+      {
+        label: "401 wrong code (AUTHENTICATION_FAILED)",
+        makeResponse: () =>
+          jsonResponse(401, {
+            error: { code: "AUTHENTICATION_FAILED", message: "Wrong endpoint code", retryable: false, trace_id: "t-401a" },
+          }),
+        pattern: /got HTTP 401 code=AUTHENTICATION_FAILED/,
+      },
+      {
+        label: "401 wrong code (AUTH_REQUIRED)",
+        makeResponse: () =>
+          jsonResponse(401, {
+            error: { code: "AUTH_REQUIRED", message: "Bearer token required", retryable: false, trace_id: "t-401b" },
+          }),
+        pattern: /got HTTP 401 code=AUTH_REQUIRED/,
+      },
+      {
+        label: "401 missing error.code",
+        makeResponse: () => jsonResponse(401, { error: { message: "Unauthorized" } }),
+        pattern: /got HTTP 401 code=<missing-error-code>/,
+      },
+      {
+        label: "401 missing error.message",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "JWT_INVALID", retryable: false, trace_id: "t-nomsg" } }),
+        pattern: /got HTTP 401 code=JWT_INVALID reason=invalid_error_message/,
+      },
+      {
+        label: "401 missing error.retryable",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "JWT_INVALID", message: "Invalid", trace_id: "t-noretry" } }),
+        pattern: /got HTTP 401 code=JWT_INVALID reason=missing_or_invalid_retryable/,
+      },
+      {
+        label: "401 missing error.trace_id",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "JWT_INVALID", message: "Invalid", retryable: false } }),
+        pattern: /got HTTP 401 code=JWT_INVALID reason=missing_trace_id/,
+      },
+      {
+        label: "401 empty body",
+        makeResponse: () => jsonResponse(401, undefined),
+        pattern: /got HTTP 401 reason=missing_error_envelope/,
+      },
+      {
+        label: "403 forbidden",
+        makeResponse: () =>
+          jsonResponse(403, {
+            error: { code: "AUTH_REALM_DENIED", message: "Realm denied", retryable: false, trace_id: "t-403" },
+          }),
+        pattern: /got HTTP 403 code=AUTH_REALM_DENIED/,
+      },
+      {
+        label: "403 carrying JWT_INVALID",
+        makeResponse: () =>
+          jsonResponse(403, {
+            error: { code: "JWT_INVALID", message: "Status mismatch", retryable: false, trace_id: "t-403b" },
+          }),
+        pattern: /got HTTP 403 code=JWT_INVALID/,
+      },
+      {
+        label: "non-JSON 503 HTML page with sensitive markers",
+        makeResponse: () =>
+          rawResponse(503, `<html>503 ops@example.com eyJhbGciOiJIUzI1NiJ9.payload</html>`),
+        pattern: /Non-JSON response body \(status 503, length \d+\)/,
+      },
+      {
+        label: "non-JSON 401 text",
+        makeResponse: () => rawResponse(401, "Unauthorized"),
+        pattern: /Non-JSON response body \(status 401, length 12\)/,
+      },
+      {
+        label: "drifted candidate SHA even on 401 JWT_INVALID",
+        makeResponse: () =>
+          jsonResponse(
+            401,
+            { error: { code: "JWT_INVALID", message: "Bearer token is invalid or expired.", retryable: false, trace_id: "t-sha" } },
+            "0".repeat(40),
+          ),
+        pattern: /candidate SHA changed mid-run/,
+      },
+    ];
+
+    for (const r of rejections) {
+      vi.stubGlobal("fetch", vi.fn(async () => r.makeResponse()));
+      let caught: Error | undefined;
+      try {
+        await getSessionExpectRejected(synthConfig, synthPersonaToken);
+      } catch (error) {
+        caught = error as Error;
+      }
+      expect(caught, `${r.label} must reject`).toBeInstanceOf(Error);
+      expect(caught!.message, r.label).toMatch(r.pattern);
+      expect(caught!.message, `${r.label} must not leak @/eyJ`).not.toMatch(/@|eyJ/);
+      assertNoLeakedSecretsInEvidence({ error: caught!.message }, forbidden);
+    }
+  });
+
+  it("passwordLoginExpectDenied accepts exact 1b9f3364 401 AUTHENTICATION_FAILED and rejects 429, 500, 503, wrong 401/403, missing fields, drifted SHA, and non-JSON", async () => {
+    const loginInput = {
+      email: synthEmail,
+      password: synthPassword,
+      partnerId: synthEntrySlug,
+    };
+
+    // 1. Exact product contract passes
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+        const url = input instanceof URL ? input.toString() : String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        expect(url).toBe("https://api.synthetic.invalid/api/auth/partner/password-login");
+        expect(init?.method).toBe("POST");
+        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(JSON.parse(String(init?.body))).toEqual(loginInput);
+        return jsonResponse(401, {
+          error: {
+            code: "AUTHENTICATION_FAILED",
+            message: "The email or password is incorrect, or the account is not available.",
+            retryable: false,
+            trace_id: "00000000-0000-4000-8000-000000000201",
+          },
+        });
+      }),
+    );
+    await expect(passwordLoginExpectDenied(synthConfig, loginInput)).resolves.toBeUndefined();
+
+    // 2. Non-contract responses MUST all fail with safe diagnostics
+    const rejections: Array<{ label: string; makeResponse: () => Response; pattern: RegExp }> = [
+      {
+        label: "429 throttler",
+        makeResponse: () =>
+          jsonResponse(429, { status_code: 429, message: "ThrottlerException: Too Many Requests" }),
+        pattern: /got HTTP 429 code=<missing-error-envelope>/,
+      },
+      {
+        label: "500 internal error",
+        makeResponse: () =>
+          jsonResponse(500, {
+            error: { code: "INTERNAL_SERVER_ERROR", message: "An unexpected error occurred.", retryable: false, trace_id: "t-500" },
+          }),
+        pattern: /got HTTP 500 code=INTERNAL_SERVER_ERROR/,
+      },
+      {
+        label: "503 password login unavailable",
+        makeResponse: () =>
+          jsonResponse(503, {
+            error: { code: "PASSWORD_LOGIN_UNAVAILABLE", message: "Unavailable", retryable: false, trace_id: "t-503" },
+          }),
+        pattern: /got HTTP 503 code=PASSWORD_LOGIN_UNAVAILABLE/,
+      },
+      {
+        label: "401 wrong code (JWT_INVALID)",
+        makeResponse: () =>
+          jsonResponse(401, {
+            error: { code: "JWT_INVALID", message: "Wrong code for password login", retryable: false, trace_id: "t-401a" },
+          }),
+        pattern: /got HTTP 401 code=JWT_INVALID/,
+      },
+      {
+        label: "401 missing error.code",
+        makeResponse: () => jsonResponse(401, { error: { message: "Denied" } }),
+        pattern: /got HTTP 401 code=<missing-error-code>/,
+      },
+      {
+        label: "401 missing error.message",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "AUTHENTICATION_FAILED", retryable: false, trace_id: "t-nomsg" } }),
+        pattern: /got HTTP 401 code=AUTHENTICATION_FAILED reason=invalid_error_message/,
+      },
+      {
+        label: "401 missing error.retryable",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "AUTHENTICATION_FAILED", message: "Denied", trace_id: "t-noretry" } }),
+        pattern: /got HTTP 401 code=AUTHENTICATION_FAILED reason=missing_or_invalid_retryable/,
+      },
+      {
+        label: "401 missing error.trace_id",
+        makeResponse: () =>
+          jsonResponse(401, { error: { code: "AUTHENTICATION_FAILED", message: "Denied", retryable: false } }),
+        pattern: /got HTTP 401 code=AUTHENTICATION_FAILED reason=missing_trace_id/,
+      },
+      {
+        label: "401 empty body",
+        makeResponse: () => jsonResponse(401, undefined),
+        pattern: /got HTTP 401 reason=missing_error_envelope/,
+      },
+      {
+        label: "403 forbidden",
+        makeResponse: () =>
+          jsonResponse(403, {
+            error: { code: "FORBIDDEN", message: "Forbidden", retryable: false, trace_id: "t-403" },
+          }),
+        pattern: /got HTTP 403 code=FORBIDDEN/,
+      },
+      {
+        label: "403 carrying AUTHENTICATION_FAILED",
+        makeResponse: () =>
+          jsonResponse(403, {
+            error: { code: "AUTHENTICATION_FAILED", message: "Status mismatch", retryable: false, trace_id: "t-403b" },
+          }),
+        pattern: /got HTTP 403 code=AUTHENTICATION_FAILED/,
+      },
+      {
+        label: "201 unexpected login success",
+        makeResponse: () =>
+          jsonResponse(201, { data: { access_token: synthPersonaToken, token_type: "Bearer" } }),
+        pattern: /got HTTP 201 code=<missing-error-envelope>/,
+      },
+      {
+        label: "non-JSON 502 HTML page with sensitive markers",
+        makeResponse: () =>
+          rawResponse(502, `<html>502 ${synthEmail} ${synthPassword} eyJhbGciOiJIUzI1NiJ9</html>`),
+        pattern: /Non-JSON response body \(status 502, length \d+\)/,
+      },
+      {
+        label: "drifted candidate SHA even on 401 AUTHENTICATION_FAILED",
+        makeResponse: () =>
+          jsonResponse(
+            401,
+            { error: { code: "AUTHENTICATION_FAILED", message: "Denied", retryable: false, trace_id: "t-sha" } },
+            null,
+          ),
+        pattern: /candidate SHA changed mid-run/,
+      },
+    ];
+
+    for (const r of rejections) {
+      vi.stubGlobal("fetch", vi.fn(async () => r.makeResponse()));
+      let caught: Error | undefined;
+      try {
+        await passwordLoginExpectDenied(synthConfig, loginInput);
+      } catch (error) {
+        caught = error as Error;
+      }
+      expect(caught, `${r.label} must reject`).toBeInstanceOf(Error);
+      expect(caught!.message, r.label).toMatch(r.pattern);
+      expect(caught!.message, `${r.label} must not leak @/eyJ`).not.toMatch(/@|eyJ/);
+      assertNoLeakedSecretsInEvidence({ error: caught!.message }, forbidden);
+    }
+  });
+
+  it("preserves LIFO cleanup order and membership/invitation readbacks when a session denial check gets 503", async () => {
+    const trace: string[] = [];
+    const tokenP1 = "synth-token-p1";
+    const tokenP2 = "synth-token-p2";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+        const url = new URL(input instanceof URL ? input.toString() : String(input));
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (url.pathname === "/api/identity/step-up-proofs") {
+          return jsonResponse(201, {
+            data: { required: true, step_up_reference: "stepup_synth_1" },
+          });
+        }
+        if (url.pathname.endsWith("/deactivate")) {
+          const membershipId = url.pathname.split("/").slice(-2, -1)[0]!;
+          trace.push(`deactivate:${membershipId}`);
+          return jsonResponse(201, {
+            data: { membership_id: membershipId, status: "disabled" },
+          });
+        }
+        if (url.pathname.endsWith("/invitations")) {
+          const slug = url.searchParams.get("entrySlug");
+          const invId = slug === "entry-p1" ? "inv_p1" : "inv_p2";
+          trace.push(`readback-invitation:${invId}`);
+          return jsonResponse(200, {
+            data: {
+              items: [
+                {
+                  invitation_id: invId,
+                  accepted_at: "2026-12-03T15:00:00.000Z",
+                  revoked_at: null,
+                },
+              ],
+            },
+          });
+        }
+        if (url.pathname.endsWith("/human-roles")) {
+          const slug = url.searchParams.get("entrySlug");
+          const memId = slug === "entry-p1" ? "mem_p1" : "mem_p2";
+          trace.push(`readback-membership:${memId}`);
+          return jsonResponse(200, {
+            data: { items: [{ membership_id: memId, status: "disabled" }] },
+          });
+        }
+        if (url.pathname === "/api/auth/session") {
+          const bearer = headers["x-drts-authorization"];
+          if (bearer === `Bearer ${tokenP2}`) {
+            trace.push("verify-session:p2:503");
+            return jsonResponse(503, {
+              error: { code: "SERVICE_UNAVAILABLE", message: "Transient 503", retryable: true, trace_id: "t-503" },
+            });
+          }
+          trace.push("verify-session:p1:401");
+          return jsonResponse(401, {
+            error: {
+              code: "JWT_INVALID",
+              message: "Bearer token is invalid or expired.",
+              details: { route: "/api/auth/session" },
+              retryable: false,
+              trace_id: "t-401",
+            },
+          });
+        }
+        throw new Error(`Unexpected request: ${url.pathname}`);
+      }),
+    );
+
+    const handleP1 = createScopedStaffCleanupHandle({ invitationId: "inv_p1", membershipId: "mem_p1" });
+    handleP1.setIssuedToken(tokenP1);
+    const handleP2 = createScopedStaffCleanupHandle({ invitationId: "inv_p2", membershipId: "mem_p2" });
+    handleP2.setIssuedToken(tokenP2);
+
+    const makeRealOps = (entrySlug: string) => ({
+      deactivateMember: (membershipId: string) =>
+        deactivateMember(synthConfig, synthAdminToken, {
+          fleetPartnerId: synthFleetPartnerId,
+          entrySlug,
+          membershipId,
+        }),
+      verifyInvitationNotPending: (invitationId: string) =>
+        verifyInvitationNotPendingReadback(synthConfig, synthAdminToken, {
+          fleetPartnerId: synthFleetPartnerId,
+          entrySlug,
+          invitationId,
+        }),
+      verifyMembershipDisabled: (membershipId: string) =>
+        verifyMembershipDisabledReadback(synthConfig, synthAdminToken, {
+          fleetPartnerId: synthFleetPartnerId,
+          entrySlug,
+          membershipId,
+        }),
+      verifySessionRejected: (token: string) => getSessionExpectRejected(synthConfig, token),
+    });
+
+    const tasks: CleanupTask[] = [
+      {
+        label: `deactivate fleet partner (${synthFleetPartnerId})`,
+        run: async () => {
+          trace.push(`deactivate-fleet-partner:${synthFleetPartnerId}`);
+        },
+      },
+      {
+        label: "deactivate+revoke entry entry-p1",
+        run: async () => {
+          trace.push("deactivate+revoke-entry:entry-p1");
+        },
+      },
+      handleP1.toCleanupTask("deactivate member (admin in entry-p1)", makeRealOps("entry-p1")),
+      handleP2.toCleanupTask("deactivate member (ops in entry-p2)", makeRealOps("entry-p2")),
+    ];
+
+    const cleanupResults = await runBoundedCleanup(tasks);
+
+    // Persona 2 fails on 503 session denial, yet exact LIFO cleanup continues for Persona 1, entry, and fleet partner
+    expect(trace).toEqual([
+      "deactivate:mem_p2",
+      "readback-invitation:inv_p2",
+      "readback-membership:mem_p2",
+      "verify-session:p2:503",
+      "deactivate:mem_p1",
+      "readback-invitation:inv_p1",
+      "readback-membership:mem_p1",
+      "verify-session:p1:401",
+      "deactivate+revoke-entry:entry-p1",
+      `deactivate-fleet-partner:${synthFleetPartnerId}`,
+    ]);
+    expect(cleanupResults).toEqual([
+      {
+        label: "deactivate member (ops in entry-p2)",
+        outcome: "failed",
+        error: "Revoked session check must return HTTP 401 JWT_INVALID; got HTTP 503 code=SERVICE_UNAVAILABLE",
+      },
+      { label: "deactivate member (admin in entry-p1)", outcome: "cleaned" },
+      { label: "deactivate+revoke entry entry-p1", outcome: "cleaned" },
+      { label: `deactivate fleet partner (${synthFleetPartnerId})`, outcome: "cleaned" },
+    ]);
+
+    const receipt = buildFindingsReceipt({
+      candidateSha: liveSha,
+      runId: "fhrh-1b9f3364d854-replay",
+      primaryError: null,
+      cleanupResults,
+      httpCalls: [],
+      forbiddenSecrets: [...forbidden, tokenP1, tokenP2],
+    });
+    expect(receipt.status).toBe("failed");
+    expect(receipt.cleanupFailure).toContain("got HTTP 503 code=SERVICE_UNAVAILABLE");
+    expect(JSON.stringify(receipt)).not.toMatch(/@|eyJ/);
+    expect(() =>
+      assertNoLeakedSecretsInEvidence(receipt, [...forbidden, tokenP1, tokenP2]),
+    ).not.toThrow();
+    expect(combineRunFailures(null, cleanupResults)).toContain("got HTTP 503 code=SERVICE_UNAVAILABLE");
   });
 });

@@ -282,6 +282,138 @@ export function requireCandidateShaHeader(
 }
 
 /**
+ * Live 1b9f3364 / HEAD product denial contracts for a deactivated Fleet staff
+ * membership (verified against apps/api/src/common/auth/jwt-auth.service.ts
+ * `verifyAccessToken`, apps/api/src/common/auth/bootstrap-auth.guard.ts
+ * `activateNonIap`, apps/api/src/modules/auth/auth.controller.ts
+ * `denyPasswordLogin`, and apps/api/src/common/snake-case.exception-filter.ts):
+ * - Revoked managed JWT presented to `GET /api/auth/session` returns
+ *   HTTP 401 with `error.code === "JWT_INVALID"`.
+ * - Known valid password for a disabled membership presented to
+ *   `POST /api/auth/partner/password-login` returns HTTP 401 with
+ *   `error.code === "AUTHENTICATION_FAILED"`.
+ */
+export const REVOKED_SESSION_EXPECTED_STATUS = 401;
+export const REVOKED_SESSION_EXPECTED_CODE = "JWT_INVALID";
+export const DISABLED_PASSWORD_LOGIN_EXPECTED_STATUS = 401;
+export const DISABLED_PASSWORD_LOGIN_EXPECTED_CODE = "AUTHENTICATION_FAILED";
+
+const SAFE_DIAGNOSTIC_ERROR_CODE_RE = /^[A-Za-z0-9_:-]{1,64}$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Extracts a safe-to-log/persist diagnostic error code from a normalized
+ * error envelope. Never echoes raw response bodies, messages, emails, or
+ * JWT-like substrings.
+ */
+export function formatSafeErrorCode(body: unknown): string {
+  if (!isPlainObject(body) || !isPlainObject(body.error)) {
+    return "<missing-error-envelope>";
+  }
+  const code = body.error.code;
+  if (typeof code !== "string" || !code.trim()) {
+    return "<missing-error-code>";
+  }
+  const trimmed = code.trim();
+  if (
+    !SAFE_DIAGNOSTIC_ERROR_CODE_RE.test(trimmed) ||
+    trimmed.includes("@") ||
+    trimmed.includes("eyJ")
+  ) {
+    return "<redacted-error-code>";
+  }
+  return trimmed;
+}
+
+function assertExactDenialContract(
+  contextLabel: string,
+  status: number,
+  body: unknown,
+  expectedStatus: number,
+  expectedCode: string,
+): void {
+  const safeCode = formatSafeErrorCode(body);
+  if (status !== expectedStatus) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode}; got HTTP ${status} code=${safeCode}`,
+    );
+  }
+  if (!isPlainObject(body) || !isPlainObject(body.error)) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode}; got HTTP ${status} reason=missing_error_envelope`,
+    );
+  }
+  if (body.data !== undefined) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode}; got HTTP ${status} reason=unexpected_data_envelope code=${safeCode}`,
+    );
+  }
+  if (body.error.code !== expectedCode) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode}; got HTTP ${status} code=${safeCode}`,
+    );
+  }
+  if (body.error.retryable !== false) {
+    const reason =
+      body.error.retryable === true ? "retryable_error" : "missing_or_invalid_retryable";
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode} with retryable=false; got HTTP ${status} code=${safeCode} reason=${reason}`,
+    );
+  }
+  if (typeof body.error.message !== "string" || !body.error.message.trim()) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode} with valid error envelope; got HTTP ${status} code=${safeCode} reason=invalid_error_message`,
+    );
+  }
+  if (typeof body.error.traceId !== "string" || !body.error.traceId.trim()) {
+    throw new Error(
+      `${contextLabel} must return HTTP ${expectedStatus} ${expectedCode} with valid error envelope; got HTTP ${status} code=${safeCode} reason=missing_trace_id`,
+    );
+  }
+}
+
+/**
+ * Verifies that a revoked/deactivated Fleet staff session presented to
+ * `GET /api/auth/session` is rejected with the exact product contract
+ * (`401 JWT_INVALID`), rejecting 429, 5xx, 403, wrong 401 codes, and
+ * malformed/missing error envelopes.
+ */
+export function assertRevokedSessionResponse(
+  status: number,
+  body: unknown,
+): void {
+  assertExactDenialContract(
+    "Revoked session check",
+    status,
+    body,
+    REVOKED_SESSION_EXPECTED_STATUS,
+    REVOKED_SESSION_EXPECTED_CODE,
+  );
+}
+
+/**
+ * Verifies that password login for a disabled Fleet staff membership on
+ * `POST /api/auth/partner/password-login` is rejected with the exact product
+ * contract (`401 AUTHENTICATION_FAILED`), rejecting 429, 5xx, 403, wrong 401
+ * codes, and malformed/missing error envelopes.
+ */
+export function assertDisabledPasswordLoginResponse(
+  status: number,
+  body: unknown,
+): void {
+  assertExactDenialContract(
+    "Disabled-account password-login check",
+    status,
+    body,
+    DISABLED_PASSWORD_LOGIN_EXPECTED_STATUS,
+    DISABLED_PASSWORD_LOGIN_EXPECTED_CODE,
+  );
+}
+
+/**
  * NestJS bare `@Post(...)` handlers without `@HttpCode(...)` default to HTTP
  * 201 Created (`RouterResponseController.getStatusByMethod`), while proxies or
  * explicitly annotated POST endpoints may return HTTP 200 OK. Accept either
@@ -558,4 +690,91 @@ export function combineRunFailures(
     parts.push(`cleanup failure: ${describeCleanupFailures(cleanupResults)}`);
   }
   return parts.length > 0 ? parts.join("; ") : null;
+}
+
+export interface SafeHttpCallRecord {
+  stage: string;
+  status: number;
+  path: string;
+}
+
+export interface FindingsReceipt {
+  status: "passed" | "failed";
+  candidateSha: string;
+  runId: string;
+  primaryFailure: string | null;
+  cleanupFailure: string | null;
+  cleanupResults: CleanupOutcome[];
+  httpCalls: SafeHttpCallRecord[];
+}
+
+/**
+ * Scrubs any masked secret, email-shaped token (`@`), or JWT-shaped prefix
+ * (`eyJ...`) from a diagnostic string before persisting a failure receipt,
+ * while preserving safe HTTP status codes, application error codes, and
+ * structured failure reasons.
+ */
+export function sanitizeDiagnosticText(
+  text: string,
+  forbidden: readonly string[],
+): string {
+  let safe = text;
+  for (const secret of forbidden) {
+    if (secret && secret.trim()) {
+      safe = safe.split(secret).join("<redacted>");
+    }
+  }
+  safe = safe.replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted-jwt>");
+  safe = safe.replace(/\S*@\S*/g, "<redacted-email>");
+  return safe;
+}
+
+/**
+ * Builds the `findings.json` run receipt written on every exit path (both
+ * pass and failure), preserving safe status, failure reason, LIFO cleanup
+ * outcomes, and safe HTTP call metadata without leaking secrets.
+ */
+export function buildFindingsReceipt(input: {
+  candidateSha: string;
+  runId: string;
+  primaryError: unknown;
+  cleanupResults: readonly CleanupOutcome[];
+  httpCalls: readonly SafeHttpCallRecord[];
+  forbiddenSecrets: readonly string[];
+}): FindingsReceipt {
+  const sanitizedCleanupResults: CleanupOutcome[] = input.cleanupResults.map(
+    (item) => ({
+      label: sanitizeDiagnosticText(item.label, input.forbiddenSecrets),
+      outcome: item.outcome,
+      ...(item.error !== undefined
+        ? {
+            error: sanitizeDiagnosticText(item.error, input.forbiddenSecrets),
+          }
+        : {}),
+    }),
+  );
+  const primaryFailure = input.primaryError
+    ? sanitizeDiagnosticText(
+        input.primaryError instanceof Error
+          ? input.primaryError.message
+          : String(input.primaryError),
+        input.forbiddenSecrets,
+      )
+    : null;
+  const cleanupFailure = cleanupAllSucceeded(sanitizedCleanupResults)
+    ? null
+    : describeCleanupFailures(sanitizedCleanupResults);
+  return {
+    status: primaryFailure || cleanupFailure ? "failed" : "passed",
+    candidateSha: input.candidateSha,
+    runId: input.runId,
+    primaryFailure,
+    cleanupFailure,
+    cleanupResults: sanitizedCleanupResults,
+    httpCalls: input.httpCalls.map((entry) => ({
+      stage: sanitizeDiagnosticText(entry.stage, input.forbiddenSecrets),
+      status: entry.status,
+      path: sanitizeDiagnosticText(entry.path, input.forbiddenSecrets),
+    })),
+  };
 }
