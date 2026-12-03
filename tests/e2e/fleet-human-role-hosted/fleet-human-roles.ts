@@ -835,8 +835,10 @@ async function expectStatus(
   const result = await call(config, config.apiOrigin, config.apiIdToken, probe.stage, probe.pathname, {
     method: probe.method ?? "GET",
     appToken: personaToken,
-    body: probe.body,
-    fleetPartnerIdHeader: probe.fleetPartnerIdHeader,
+    ...(probe.body !== undefined ? { body: probe.body } : {}),
+    ...(probe.fleetPartnerIdHeader !== undefined
+      ? { fleetPartnerIdHeader: probe.fleetPartnerIdHeader }
+      : {}),
   });
   if (!expected.includes(result.status))
     throw new Error(
