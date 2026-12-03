@@ -4,6 +4,7 @@
   "private": true,
   "main": "expo-router/entry",
   "scripts": {
+    "eas-build-pre-install": "node scripts/check-build-connection.cjs",
     "dev": "expo start",
     "start": "expo start",
     "android": "expo start --android",

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,6 +107,71 @@ beforeEach(() => {
   for (const key of envKeys) vi.stubEnv(key, undefined);
 });
 afterEach(() => vi.unstubAllEnvs());
+
+describe("Passenger EAS connection check", () => {
+  function checkConnection(environment: NodeJS.ProcessEnv) {
+    return spawnSync(
+      process.execPath,
+      [resolve(appRoot, "scripts/check-build-connection.cjs")],
+      { env: environment, encoding: "utf8", timeout: 5_000 },
+    );
+  }
+
+  it.each(["configured-preview", "production"])(
+    "fails the %s build when its API URL or callback is missing",
+    (profile) => {
+      const configuredEnvironment = {
+        EAS_BUILD_PROFILE: profile,
+        EXPO_PUBLIC_PASSENGER_MODE: "configured",
+      };
+      const missingApi = checkConnection({
+        ...configuredEnvironment,
+        EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI:
+          "drtspassenger://oauth/callback",
+      });
+      expect(missingApi.status).toBe(1);
+      expect(missingApi.stderr).toContain("EXPO_PUBLIC_PASSENGER_API_BASE_URL");
+
+      const missingCallback = checkConnection({
+        ...configuredEnvironment,
+        EXPO_PUBLIC_PASSENGER_API_BASE_URL: "https://passenger.example.invalid",
+        EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: "  ",
+      });
+      expect(missingCallback.status).toBe(1);
+      expect(missingCallback.stderr).toContain(
+        "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI",
+      );
+
+      expect(
+        checkConnection({
+          ...configuredEnvironment,
+          EXPO_PUBLIC_PASSENGER_API_BASE_URL:
+            "https://passenger.example.invalid",
+          EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI:
+            "drtspassenger://oauth/callback",
+        }).status,
+      ).toBe(0);
+      expect(
+        checkConnection({
+          ...configuredEnvironment,
+          EXPO_PUBLIC_PASSENGER_MODE: "demo",
+        }).status,
+      ).toBe(1);
+    },
+  );
+
+  it.each(["preview", "preview-simulator"])(
+    "keeps the %s demo build independent of the API and callback",
+    (profile) => {
+      expect(
+        checkConnection({
+          EAS_BUILD_PROFILE: profile,
+          EXPO_PUBLIC_PASSENGER_MODE: "demo",
+        }).status,
+      ).toBe(0);
+    },
+  );
+});
 
 describe("GREEN-only native passenger build config and actual Firebase mod registration", () => {
   it("keeps ordinary no-file configuration valid and preserves identifiers, plugins and existing platform mods", () => {
