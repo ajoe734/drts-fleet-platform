@@ -47,13 +47,16 @@
  *   Fleet partner's real readiness record (never a fabricated id, and
  *   never a Fleet partner or persona created by this run -- that would be
  *   a new account; see resolveSecondFleetFixtureRefs/
- *   expectOtherFleetReadinessBusinessDenied). Ownership is verified via
- *   platform admin -- not fleet-scoped, so no persona is needed for that
- *   fleet -- before any write this run makes (including this run's own
- *   Fleet partner), and before even resolving the invite mailbox or
- *   minting an admin session: when that pre-approved fixture is not fully
- *   configured or it no longer verifies, the whole run ends there with
- *   concrete missing-input evidence instead of fabricating one.
+ *   verifySecondFleetReadinessOwnership/expectOtherFleetReadinessBusinessDenied).
+ *   `fleet-partner/readiness/*` only allows realms system/partner, so
+ *   ownership is instead verified via the admin-scoped driver-affiliation
+ *   list (`admin/fleet-partners/*` allows platform too; see auth.policy.ts
+ *   resolveRouteAuthPolicy) -- still no persona for that fleet, which
+ *   would be a new account -- before any write this run makes (including
+ *   this run's own Fleet partner), and before even resolving the invite
+ *   mailbox or minting an admin session: when that pre-approved fixture
+ *   is not fully configured or it no longer verifies, the whole run ends
+ *   there with concrete missing-input evidence instead of fabricating one.
  * - Every pending invitation/membership/entry/Fleet partner this run
  *   itself creates is registered for cleanup at the moment it is created,
  *   so a mid-run abort still runs bounded cleanup (see runBoundedCleanup in
@@ -676,22 +679,34 @@ async function verifySecondFleetReadinessOwnership(
   secondFleetPartnerId: string,
   readinessDriverId: string,
 ): Promise<void> {
-  // Platform admin is not subject to the partner-realm fleet-scope guard
-  // (bootstrap-auth.guard.ts assertScopesAllowed only gates identity.realm
-  // === "partner"), so this reads the real record under its own real
-  // scope without needing a persona for that fleet -- creating one would
-  // be a new account.
+  // fleet-partner/readiness/* only allows realms system/partner (see
+  // auth.policy.ts resolveRouteAuthPolicy); platform admin is denied there
+  // before scopes are even checked, so ownership must instead be read from
+  // an admin/fleet-partners/* route, which does allow platform (foundation:read).
+  // listFleetPartnerDrivers/listCanonicalFleetPartnerDrivers is the exact
+  // same driver-affiliation source supply-readiness.service.ts itself
+  // reads to build scopedDriverIds, so this is a real, authoritative
+  // ownership proof, not a header echo -- and still no persona is needed
+  // for that fleet, which would be a new account.
   const result = await call(
     config,
     config.apiOrigin,
     config.apiIdToken,
-    "second fleet readiness ownership readback",
-    `/api/fleet-partner/readiness/drivers/${readinessDriverId}`,
-    { appToken: adminToken, fleetPartnerIdHeader: secondFleetPartnerId },
+    "second fleet driver affiliation readback",
+    `/api/admin/fleet-partners/${secondFleetPartnerId}/drivers`,
+    { appToken: adminToken },
   );
-  if (result.status !== 200)
+  const items = (
+    result.body as {
+      data?: { items?: Array<{ driverId?: string; fleetPartnerId?: string }> };
+    }
+  )?.data?.items;
+  const owned = items?.some(
+    (item) => item.driverId === readinessDriverId && item.fleetPartnerId === secondFleetPartnerId,
+  );
+  if (result.status !== 200 || !owned)
     throw new Error(
-      `Pre-approved second Fleet partner's readiness fixture is not readable under its own real scope (HTTP ${result.status}); failing closed rather than fabricating ownership`,
+      `Pre-approved second Fleet partner's readiness driver fixture is not a real, owned affiliation (HTTP ${result.status}); failing closed rather than fabricating ownership`,
     );
 }
 
