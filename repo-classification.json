@@ -101,6 +101,12 @@
       "status": "active"
     },
     {
+      "id": "passenger-native-build-preflight",
+      "pattern": "^apps/passenger-app/scripts/check-build-connection\\.cjs$",
+      "classification": "product_operations",
+      "status": "active"
+    },
+    {
       "id": "app-tests",
       "pattern": "^apps/[^/]+/(?:tests?|__tests__)/|^apps/[^/]+/.*\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$",
       "classification": "test_only",
