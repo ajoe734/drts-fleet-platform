@@ -924,7 +924,12 @@ export async function probe(name, operation) {
   const record = async (label, action) => {
     try {
       const facts = await action();
-      const status = facts?.status === "pending" ? "pending" : "pass";
+      const status =
+        facts?.status === "fail"
+          ? "fail"
+          : facts?.status === "pending"
+            ? "pending"
+            : "pass";
       result.checks.push({ check: label, ...facts, status });
       return facts;
     } catch (error) {
@@ -940,6 +945,28 @@ export async function probe(name, operation) {
       save(name, result);
     }
   };
+  // Expose read-only access to the checks already recorded in this same run so
+  // route-state receipts can bind coveredBy references to actual recorder
+  // outcomes without re-running product actions or mutating result.checks.
+  Object.defineProperties(record, {
+    getCheck: {
+      value: (label) => {
+        const matches = result.checks.filter((entry) => entry.check === label);
+        if (matches.length === 0) return null;
+        const reversed = [...matches].reverse();
+        const failed = reversed.find((entry) => entry.status === "fail");
+        if (failed) return { ...failed };
+        const pending = reversed.find((entry) => entry.status === "pending");
+        if (pending) return { ...pending };
+        return { ...reversed[0] };
+      },
+      enumerable: false,
+    },
+    getChecks: {
+      value: () => result.checks.map((entry) => ({ ...entry })),
+      enumerable: false,
+    },
+  });
   try {
     await operation(browser, cfg, record);
   } catch {

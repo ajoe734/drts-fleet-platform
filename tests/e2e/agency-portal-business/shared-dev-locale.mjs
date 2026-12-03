@@ -22,6 +22,7 @@ import {
   MATRIX_COPY,
   MISSING_RECORD_ID,
   crossTabLocalePersistence,
+  exportForbiddenForViewer,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
   loginRedirectUriPreservedAcrossLocale,
@@ -212,12 +213,13 @@ async function unauthenticatedPathMatrix(browser, cfg, record) {
       return inviteTokenPreservedAcrossLocale(page, cfg, expect);
     });
     // §3.2 structured route-state receipts for the two public entries (#1 /login
-    // and #2 /invite), keeping real OAuth/invite/SMTP requirements pending.
+    // and #2 /invite), bound to the same-run recorder outcomes while keeping
+    // real OAuth/invite/SMTP requirements pending.
     for (const routeKey of ["login", "invite"]) {
       for (const locale of ["zh", "en"]) {
         await record(
           `anonymous:matrix:route-state:${routeKey}:${locale}`,
-          async () => publicRouteStateReceipt(routeKey, locale),
+          async () => publicRouteStateReceipt(routeKey, locale, record),
         );
       }
     }
@@ -626,6 +628,7 @@ export async function main() {
                     locale,
                     expect,
                     role,
+                    record,
                   );
                 },
               );
@@ -645,9 +648,19 @@ export async function main() {
                 role,
                 locale,
                 expect,
+                record,
               );
             },
           );
+          if (role === "viewer") {
+            await record(
+              `viewer:matrix:tripExports-forbidden:${locale}`,
+              async () => {
+                const { expect } = await import("@playwright/test");
+                return exportForbiddenForViewer(page, cfg, locale, expect);
+              },
+            );
+          }
           await record(
             `${role}:matrix:route-state:tripExports:${locale}`,
             async () => {
@@ -658,6 +671,7 @@ export async function main() {
                 role,
                 locale,
                 expect,
+                record,
               );
             },
           );

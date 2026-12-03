@@ -176,7 +176,181 @@ export const ALL_MATRIX_PATHS = [
   },
 ];
 
+export const REDIRECT_URI_BOUNCE_CHECKS = [
+  ...AUTHENTICATED_PATHS.map(
+    (entry) => `matrix:redirect-uri-bounce:${entry.key}`,
+  ),
+  "matrix:redirect-uri-bounce:tripRecordDetail",
+];
+
 const ROUTE_STATE_NAMES = ["normal", "empty", "error", "permission"];
+const ROUTE_STATE_ALLOWED_STATUSES = [
+  "verified",
+  "not-applicable",
+  "pending",
+  "fail",
+  "unobserved",
+];
+const ROUTE_STATE_RECEIPT_LABEL_PATTERN = /(^|:)matrix:route-state:/;
+const SAFE_REASON_PATTERN = /^[a-zA-Z0-9-]{1,100}$/;
+
+function sanitizeSafeReason(reason, fallback) {
+  return typeof reason === "string" && SAFE_REASON_PATTERN.test(reason)
+    ? reason
+    : fallback;
+}
+
+function isReceiptLabel(label, currentReceiptLabel) {
+  return (
+    typeof label !== "string" ||
+    label.length === 0 ||
+    (Boolean(currentReceiptLabel) && label === currentReceiptLabel) ||
+    ROUTE_STATE_RECEIPT_LABEL_PATTERN.test(label)
+  );
+}
+
+function isReceiptEntry(entry) {
+  return (
+    Boolean(entry) &&
+    typeof entry === "object" &&
+    ("routeStates" in entry || "receiptStatus" in entry)
+  );
+}
+
+function lookupRecordedCheck(sourceResults, label) {
+  if (sourceResults == null) return null;
+  if (typeof sourceResults.getCheck === "function") {
+    return sourceResults.getCheck(label);
+  }
+  if (sourceResults instanceof Map) {
+    return sourceResults.get(label) ?? null;
+  }
+  if (Array.isArray(sourceResults)) {
+    const matches = sourceResults.filter((entry) => entry?.check === label);
+    if (matches.length === 0) return null;
+    const reversed = [...matches].reverse();
+    return (
+      reversed.find((entry) => entry.status === "fail") ??
+      reversed.find((entry) => entry.status === "pending") ??
+      reversed[0]
+    );
+  }
+  if (
+    typeof sourceResults === "object" &&
+    Object.prototype.hasOwnProperty.call(sourceResults, label)
+  ) {
+    return sourceResults[label] ?? null;
+  }
+  return null;
+}
+
+// Binds single or multiple coveredBy references to actual same-run recorder
+// outcomes. A referenced state/subcase is "verified" ONLY when every
+// independent source check ran in this run and ended with status="pass".
+// Fails take precedence over missing/unobserved, which take precedence over
+// pending; route-state receipts themselves are never valid verification sources.
+export function resolveCoveredBy(sourceResults, coveredBy, options = {}) {
+  const { currentReceiptLabel } = options;
+  const refs = Array.isArray(coveredBy)
+    ? coveredBy
+    : typeof coveredBy === "string" && coveredBy.length > 0
+      ? [coveredBy]
+      : [];
+  if (refs.length === 0) {
+    return {
+      status: "unobserved",
+      reason: "covered-by-source-missing",
+      sourceChecks: [],
+    };
+  }
+  const sourceChecks = [];
+  for (const ref of refs) {
+    if (isReceiptLabel(ref, currentReceiptLabel)) {
+      sourceChecks.push({
+        check: typeof ref === "string" ? ref : "",
+        status: "fail",
+        reason: "receipt-cannot-reference-receipt-as-source",
+      });
+      continue;
+    }
+    const entry = lookupRecordedCheck(sourceResults, ref);
+    if (!entry) {
+      sourceChecks.push({
+        check: ref,
+        status: "not-executed",
+        reason:
+          sourceResults == null
+            ? "source-results-unavailable"
+            : "source-check-not-executed",
+      });
+      continue;
+    }
+    if (isReceiptEntry(entry)) {
+      sourceChecks.push({
+        check: ref,
+        status: "fail",
+        reason: "receipt-cannot-reference-receipt-as-source",
+      });
+      continue;
+    }
+    if (entry.status === "pass") {
+      sourceChecks.push({ check: ref, status: "pass" });
+    } else if (entry.status === "fail") {
+      sourceChecks.push({
+        check: ref,
+        status: "fail",
+        reason: sanitizeSafeReason(entry.reason, "source-check-failed"),
+      });
+    } else if (entry.status === "pending") {
+      sourceChecks.push({
+        check: ref,
+        status: "pending",
+        reason: sanitizeSafeReason(entry.reason, "source-check-pending"),
+      });
+    } else {
+      sourceChecks.push({
+        check: ref,
+        status: "fail",
+        reason: "source-check-invalid-status",
+      });
+    }
+  }
+  const failed = sourceChecks.filter((item) => item.status === "fail");
+  if (failed.length > 0) {
+    const receiptSourceRejected = failed.some(
+      (item) => item.reason === "receipt-cannot-reference-receipt-as-source",
+    );
+    return {
+      status: "fail",
+      reason: receiptSourceRejected
+        ? "receipt-cannot-reference-receipt-as-source"
+        : "source-check-failed",
+      sourceChecks,
+    };
+  }
+  const unobserved = sourceChecks.filter(
+    (item) => item.status === "not-executed",
+  );
+  if (unobserved.length > 0) {
+    return {
+      status: "unobserved",
+      reason:
+        sourceResults == null
+          ? "source-results-unavailable"
+          : "source-check-not-executed",
+      sourceChecks,
+    };
+  }
+  const pending = sourceChecks.filter((item) => item.status === "pending");
+  if (pending.length > 0) {
+    return {
+      status: "pending",
+      reason: "source-check-pending",
+      sourceChecks,
+    };
+  }
+  return { status: "verified", sourceChecks };
+}
 
 const AUDIT_UNAVAILABLE_503_PENDING = {
   subcase: "audit-unavailable-503",
@@ -317,6 +491,23 @@ export const ROUTE_STATE_PLAN = {
   },
 };
 
+function assertVerifiedCoveredByProven(item, errorCode) {
+  if (item?.coveredBy === undefined) return;
+  const refs = Array.isArray(item.coveredBy)
+    ? item.coveredBy
+    : typeof item.coveredBy === "string"
+      ? [item.coveredBy]
+      : [];
+  check(refs.length > 0 && Array.isArray(item.sourceChecks), errorCode);
+  for (const ref of refs) {
+    check(!isReceiptLabel(ref), errorCode);
+    const matched = item.sourceChecks.find(
+      (source) => source?.check === ref && source?.status === "pass",
+    );
+    check(Boolean(matched), errorCode);
+  }
+}
+
 function collectPendingConditions(routeStates) {
   const details = [];
   for (const stateName of ROUTE_STATE_NAMES) {
@@ -349,11 +540,53 @@ function collectPendingConditions(routeStates) {
   return details;
 }
 
+function collectIssueConditions(routeStates, targetStatus, subcaseField) {
+  const details = [];
+  for (const stateName of ROUTE_STATE_NAMES) {
+    const state = routeStates[stateName];
+    if (!state) continue;
+    if (state.status === targetStatus) {
+      details.push({
+        state: stateName,
+        reason:
+          state.reason ??
+          (targetStatus === "fail"
+            ? "source-check-failed"
+            : "source-check-not-executed"),
+        ...(Array.isArray(state.sourceChecks)
+          ? { sourceChecks: state.sourceChecks }
+          : {}),
+      });
+    }
+    if (Array.isArray(state[subcaseField])) {
+      for (const sub of state[subcaseField]) {
+        if (sub?.status === targetStatus) {
+          details.push({
+            state: stateName,
+            subcase: sub.subcase,
+            reason:
+              sub.reason ??
+              (targetStatus === "fail"
+                ? "source-check-failed"
+                : "source-check-not-executed"),
+            ...(Array.isArray(sub.sourceChecks)
+              ? { sourceChecks: sub.sourceChecks }
+              : {}),
+          });
+        }
+      }
+    }
+  }
+  return details;
+}
+
 // Normalizes a route × locale × role §3.2 receipt for shared-dev-trip-record.mjs's
-// record() helper. Because record() sets top-level `status` to "pass" for every
-// value other than "pending", any receipt containing a pending state or pending
-// subcase MUST emit top-level status="pending" so mixed results are never
-// masked as "pass", while independent normal-path checks remain pass.
+// record() helper. Because record() sets top-level `status` to "fail" for
+// status="fail", "pending" for status="pending", and "pass" otherwise, any
+// receipt containing a failed or unobserved coveredBy source MUST emit
+// top-level status="fail", and any receipt containing a pending state or
+// pending subcase (without fail/unobserved) MUST emit top-level status="pending"
+// so mixed or failed results are never masked as "pass".
 export function buildRouteStateReceipt({
   routeKey,
   path,
@@ -365,42 +598,94 @@ export function buildRouteStateReceipt({
   const verifiedStates = [];
   const notApplicableStates = [];
   const pendingStates = [];
+  const failedStates = [];
+  const unobservedStates = [];
   for (const stateName of ROUTE_STATE_NAMES) {
     const state = routeStates[stateName];
     check(
-      Boolean(state) &&
-        ["verified", "not-applicable", "pending"].includes(state.status),
+      Boolean(state) && ROUTE_STATE_ALLOWED_STATUSES.includes(state.status),
       `invalid-route-state-${stateName}`,
     );
+    if (state.status === "verified") {
+      assertVerifiedCoveredByProven(
+        state,
+        `unverified-covered-by-${stateName}`,
+      );
+    }
+    if (Array.isArray(state.verifiedSubcases)) {
+      for (const sub of state.verifiedSubcases) {
+        check(
+          sub?.status === "verified",
+          `unverified-subcase-covered-by-${stateName}`,
+        );
+        assertVerifiedCoveredByProven(
+          sub,
+          `unverified-subcase-covered-by-${stateName}`,
+        );
+      }
+    }
     stateStatuses[stateName] = state.status;
     if (state.status === "verified") verifiedStates.push(stateName);
     else if (state.status === "not-applicable")
       notApplicableStates.push(stateName);
+    else if (state.status === "fail") failedStates.push(stateName);
+    else if (state.status === "unobserved") unobservedStates.push(stateName);
     else pendingStates.push(stateName);
   }
   const pendingConditions = collectPendingConditions(routeStates);
+  const failedConditions = collectIssueConditions(
+    routeStates,
+    "fail",
+    "failedSubcases",
+  );
+  const unobservedConditions = collectIssueConditions(
+    routeStates,
+    "unobserved",
+    "unobservedSubcases",
+  );
+  const hasFailed = failedStates.length > 0 || failedConditions.length > 0;
+  const hasUnobserved =
+    unobservedStates.length > 0 || unobservedConditions.length > 0;
   const hasPending = pendingStates.length > 0 || pendingConditions.length > 0;
-  const receiptStatus = hasPending
-    ? verifiedStates.length > 0 || notApplicableStates.length > 0
-      ? "mixed-pending"
-      : "pending"
-    : notApplicableStates.length > 0
-      ? verifiedStates.length > 0
-        ? "verified-with-not-applicable"
-        : "not-applicable"
-      : "verified";
+  const receiptStatus = hasFailed
+    ? verifiedStates.length > 0 ||
+      notApplicableStates.length > 0 ||
+      pendingStates.length > 0 ||
+      unobservedStates.length > 0
+      ? "mixed-fail"
+      : "failed"
+    : hasUnobserved
+      ? verifiedStates.length > 0 ||
+        notApplicableStates.length > 0 ||
+        pendingStates.length > 0
+        ? "mixed-unobserved"
+        : "unobserved"
+      : hasPending
+        ? verifiedStates.length > 0 || notApplicableStates.length > 0
+          ? "mixed-pending"
+          : "pending"
+        : notApplicableStates.length > 0
+          ? verifiedStates.length > 0
+            ? "verified-with-not-applicable"
+            : "not-applicable"
+          : "verified";
   return {
     routeKey,
     path,
     locale,
     role,
-    status: hasPending ? "pending" : "verified",
+    status:
+      hasFailed || hasUnobserved ? "fail" : hasPending ? "pending" : "verified",
     receiptStatus,
     stateStatuses,
     verifiedStates,
     notApplicableStates,
     pendingStates,
+    failedStates,
+    unobservedStates,
     ...(pendingConditions.length > 0 ? { pendingConditions } : {}),
+    ...(failedConditions.length > 0 ? { failedConditions } : {}),
+    ...(unobservedConditions.length > 0 ? { unobservedConditions } : {}),
     routeStates,
   };
 }
@@ -452,11 +737,28 @@ export async function loginRedirectUriPreservedAcrossLocale(
 }
 
 // §3.2 structured receipt for the 2 public entries (#1 /login and #2 /invite).
-// Preserves the existing publicEntries/invite-token checks and keeps real
-// OAuth/invite/SMTP requirements explicitly pending per manual §3.7.
-export function publicRouteStateReceipt(routeKey, locale) {
+// Binds every coveredBy reference to the same-run recorder outcomes and keeps
+// real OAuth/invite/SMTP requirements explicitly pending per manual §3.7.
+export function publicRouteStateReceipt(routeKey, locale, sourceResults) {
   if (routeKey === "login") {
     const plan = ROUTE_STATE_PLAN.login;
+    const receiptLabel = `anonymous:matrix:route-state:login:${locale}`;
+    const normalCoveredBy = [
+      `anonymous:/login:${locale}`,
+      "matrix:login-redirect-uri-preserved-across-locale",
+    ];
+    const normalResolved = resolveCoveredBy(sourceResults, normalCoveredBy, {
+      currentReceiptLabel: receiptLabel,
+    });
+    const permissionCoveredBy = [
+      ...REDIRECT_URI_BOUNCE_CHECKS,
+      "matrix:login-redirect-uri-preserved-across-locale",
+    ];
+    const permissionResolved = resolveCoveredBy(
+      sourceResults,
+      permissionCoveredBy,
+      { currentReceiptLabel: receiptLabel },
+    );
     return buildRouteStateReceipt({
       routeKey: "login",
       path: "/login",
@@ -467,11 +769,10 @@ export function publicRouteStateReceipt(routeKey, locale) {
           path: "/login",
           locale,
           routeState: "normal",
-          status: "verified",
-          coveredBy: [
-            `anonymous:/login:${locale}`,
-            "matrix:login-redirect-uri-preserved-across-locale",
-          ],
+          status: normalResolved.status,
+          coveredBy: normalCoveredBy,
+          sourceChecks: normalResolved.sourceChecks,
+          ...(normalResolved.reason ? { reason: normalResolved.reason } : {}),
           note: "Real Google OIDC sign-in round-trip stays tracked separately under matrix:real-oauth-invite-smtp-round-trip.",
         },
         empty: {
@@ -492,17 +793,23 @@ export function publicRouteStateReceipt(routeKey, locale) {
           path: "/login",
           locale,
           routeState: "permission",
-          status: "verified",
-          coveredBy: [
-            "matrix:redirect-uri-bounce:*",
-            "matrix:login-redirect-uri-preserved-across-locale",
-          ],
+          status: permissionResolved.status,
+          coveredBy: permissionCoveredBy,
+          sourceChecks: permissionResolved.sourceChecks,
+          ...(permissionResolved.reason
+            ? { reason: permissionResolved.reason }
+            : {}),
         },
       },
     });
   }
   if (routeKey === "invite") {
     const plan = ROUTE_STATE_PLAN.invite;
+    const receiptLabel = `anonymous:matrix:route-state:invite:${locale}`;
+    const errorCoveredBy = `anonymous:/invite:${locale}`;
+    const errorResolved = resolveCoveredBy(sourceResults, errorCoveredBy, {
+      currentReceiptLabel: receiptLabel,
+    });
     return buildRouteStateReceipt({
       routeKey: "invite",
       path: "/invite",
@@ -527,11 +834,13 @@ export function publicRouteStateReceipt(routeKey, locale) {
           path: "/invite",
           locale,
           routeState: "error",
-          status: "verified",
-          coveredBy: `anonymous:/invite:${locale}`,
-          missingTokenAlertVerified: true,
+          status: errorResolved.status,
+          coveredBy: errorCoveredBy,
+          missingTokenAlertVerified: errorResolved.status === "verified",
           doesNotSatisfyRealInviteAcceptance: true,
           sourceRef: "apps/agency-portal-web/app/invite/page.tsx:68-70",
+          sourceChecks: errorResolved.sourceChecks,
+          ...(errorResolved.reason ? { reason: errorResolved.reason } : {}),
         },
         permission: {
           path: "/invite",
@@ -616,6 +925,7 @@ export async function routeErrorState(
   locale,
   expectImpl,
   role,
+  sourceResults,
 ) {
   const plan = ROUTE_STATE_PLAN[entry.key];
   if (plan?.errorPending) {
@@ -628,15 +938,23 @@ export async function routeErrorState(
     };
   }
   if (plan?.errorCoveredBy) {
+    const coveredBy = role
+      ? [`${role}:invalid:${locale}`, `${role}:window:${locale}`]
+      : [];
+    const resolved = resolveCoveredBy(sourceResults, coveredBy, {
+      currentReceiptLabel: role
+        ? `${role}:matrix:route-state:${entry.key}:${locale}`
+        : undefined,
+    });
     return {
       path: entry.path,
       locale,
       routeState: "error",
-      status: "verified",
-      coveredBy: role
-        ? [`${role}:invalid:${locale}`, `${role}:window:${locale}`]
-        : plan.errorCoveredBy,
-      dualCardAlertsVerified: true,
+      status: resolved.status,
+      coveredBy,
+      dualCardAlertsVerified: resolved.status === "verified",
+      sourceChecks: resolved.sourceChecks,
+      ...(resolved.reason ? { reason: resolved.reason } : {}),
       pendingSubcases: [AUDIT_UNAVAILABLE_503_PENDING],
     };
   }
@@ -667,11 +985,68 @@ export async function routeErrorState(
   };
 }
 
+function buildPermissionWithBounceSubcase({
+  path,
+  locale,
+  bounceCheck,
+  sourceResults,
+  currentReceiptLabel,
+}) {
+  const resolved = resolveCoveredBy(sourceResults, bounceCheck, {
+    currentReceiptLabel,
+  });
+  const subcase = {
+    subcase: "unauthenticated-redirect-uri-bounce",
+    status: resolved.status,
+    coveredBy: bounceCheck,
+    sourceChecks: resolved.sourceChecks,
+    ...(resolved.reason ? { reason: resolved.reason } : {}),
+  };
+  if (resolved.status === "verified") {
+    return {
+      path,
+      locale,
+      routeState: "permission",
+      status: "pending",
+      reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
+      missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+      verifiedSubcases: [subcase],
+      pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+    };
+  }
+  if (resolved.status === "pending") {
+    return {
+      path,
+      locale,
+      routeState: "permission",
+      status: "pending",
+      reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
+      missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+      verifiedSubcases: [],
+      pendingSubcases: [subcase, FORBIDDEN_403_INACTIVE_PENDING],
+    };
+  }
+  return {
+    path,
+    locale,
+    routeState: "permission",
+    status: resolved.status,
+    reason: resolved.reason,
+    missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+    verifiedSubcases: [],
+    ...(resolved.status === "fail"
+      ? { failedSubcases: [subcase] }
+      : { unobservedSubcases: [subcase] }),
+    pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+    sourceChecks: resolved.sourceChecks,
+  };
+}
+
 // Full §3.2 receipt for the 7 non-export AUTHENTICATED_PATHS entries (home +
 // the 6 DataTable-backed routes). Names every normal/empty/error/permission
-// state and preserves top-level status="pending" whenever any state or subcase
-// (e.g. non-empty live dataset, home session-error redirect, 403 inactive
-// membership, or 503 audit outage) cannot be reached on live shared dev.
+// state, binds every coveredBy reference to same-run recorder outcomes, and
+// preserves top-level status="pending" (or "fail" when a referenced source
+// failed/was not observed).
 export async function pathRouteStateReceipt(
   page,
   cfg,
@@ -679,7 +1054,11 @@ export async function pathRouteStateReceipt(
   locale,
   expectImpl,
   role,
+  sourceResults,
 ) {
+  const receiptLabel = role
+    ? `${role}:matrix:route-state:${entry.key}:${locale}`
+    : `matrix:route-state:${entry.key}:${locale}`;
   const empty = await routeEmptyState(page, cfg, entry, locale, expectImpl);
   const error = await routeErrorState(
     page,
@@ -688,37 +1067,40 @@ export async function pathRouteStateReceipt(
     locale,
     expectImpl,
     role,
+    sourceResults,
   );
   const normalCoveredBy = role
     ? `${role}:matrix:${entry.key}:${locale}`
     : `matrix:${entry.key}:${locale}`;
-  const permission =
-    entry.key === "home"
-      ? {
-          path: entry.path,
-          locale,
-          routeState: "permission",
-          status: "verified",
-          coveredBy: "matrix:redirect-uri-bounce:home",
-          no403BranchInProductCode: true,
-          sourceRef: "apps/agency-portal-web/app/page.tsx:61",
-        }
-      : {
-          path: entry.path,
-          locale,
-          routeState: "permission",
-          status: "pending",
-          reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
-          missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
-          verifiedSubcases: [
-            {
-              subcase: "unauthenticated-redirect-uri-bounce",
-              status: "verified",
-              coveredBy: `matrix:redirect-uri-bounce:${entry.key}`,
-            },
-          ],
-          pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
-        };
+  const normalResolved = resolveCoveredBy(sourceResults, normalCoveredBy, {
+    currentReceiptLabel: receiptLabel,
+  });
+  let permission;
+  if (entry.key === "home") {
+    const homeBounceCheck = "matrix:redirect-uri-bounce:home";
+    const homePermResolved = resolveCoveredBy(sourceResults, homeBounceCheck, {
+      currentReceiptLabel: receiptLabel,
+    });
+    permission = {
+      path: entry.path,
+      locale,
+      routeState: "permission",
+      status: homePermResolved.status,
+      coveredBy: homeBounceCheck,
+      no403BranchInProductCode: true,
+      sourceRef: "apps/agency-portal-web/app/page.tsx:61",
+      sourceChecks: homePermResolved.sourceChecks,
+      ...(homePermResolved.reason ? { reason: homePermResolved.reason } : {}),
+    };
+  } else {
+    permission = buildPermissionWithBounceSubcase({
+      path: entry.path,
+      locale,
+      bounceCheck: `matrix:redirect-uri-bounce:${entry.key}`,
+      sourceResults,
+      currentReceiptLabel: receiptLabel,
+    });
+  }
   return buildRouteStateReceipt({
     routeKey: entry.key,
     path: entry.path,
@@ -729,8 +1111,10 @@ export async function pathRouteStateReceipt(
         path: entry.path,
         locale,
         routeState: "normal",
-        status: "verified",
+        status: normalResolved.status,
         coveredBy: normalCoveredBy,
+        sourceChecks: normalResolved.sourceChecks,
+        ...(normalResolved.reason ? { reason: normalResolved.reason } : {}),
       },
       empty,
       error,
@@ -785,8 +1169,21 @@ export async function tripRecordDetailRouteStateReceipt(
   role,
   locale,
   expectImpl,
+  sourceResults,
 ) {
+  const receiptLabel = `${role}:matrix:route-state:tripRecordDetail:${locale}`;
   const error = await tripRecordDetailErrorState(page, cfg, locale, expectImpl);
+  const normalCoveredBy = `${role}:detail:${locale}`;
+  const normalResolved = resolveCoveredBy(sourceResults, normalCoveredBy, {
+    currentReceiptLabel: receiptLabel,
+  });
+  const permission = buildPermissionWithBounceSubcase({
+    path: "/trip-records/[recordId]",
+    locale,
+    bounceCheck: "matrix:redirect-uri-bounce:tripRecordDetail",
+    sourceResults,
+    currentReceiptLabel: receiptLabel,
+  });
   return buildRouteStateReceipt({
     routeKey: "tripRecordDetail",
     path: "/trip-records/[recordId]",
@@ -797,8 +1194,10 @@ export async function tripRecordDetailRouteStateReceipt(
         path: "/trip-records/[recordId]",
         locale,
         routeState: "normal",
-        status: "verified",
-        coveredBy: `${role}:detail:${locale}`,
+        status: normalResolved.status,
+        coveredBy: normalCoveredBy,
+        sourceChecks: normalResolved.sourceChecks,
+        ...(normalResolved.reason ? { reason: normalResolved.reason } : {}),
       },
       empty: {
         path: "/trip-records/[recordId]",
@@ -808,22 +1207,7 @@ export async function tripRecordDetailRouteStateReceipt(
         ...ROUTE_STATE_PLAN.tripRecordDetail.emptyNotApplicable,
       },
       error,
-      permission: {
-        path: "/trip-records/[recordId]",
-        locale,
-        routeState: "permission",
-        status: "pending",
-        reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
-        missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
-        verifiedSubcases: [
-          {
-            subcase: "unauthenticated-redirect-uri-bounce",
-            status: "verified",
-            coveredBy: "matrix:redirect-uri-bounce:tripRecordDetail",
-          },
-        ],
-        pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
-      },
+      permission,
     },
   });
 }
@@ -949,15 +1333,22 @@ export async function exportForbiddenForViewer(page, cfg, locale, expectImpl) {
 // Full §3.2 #11 receipt for /trip-records/exports. "empty"/"error" are only
 // reachable by agency_exporter (agency_viewer is always blocked by the 403
 // export-scope guard before reaching either state, which is a product-code
-// not-applicable condition, not an omission); "permission" is verified by
-// viewer's real 403 refusal plus the unauthenticated redirect-uri bounce.
+// not-applicable condition, not an omission); "permission" binds to the
+// independent viewer 403 check (never another route-state receipt) and the
+// unauthenticated redirect-uri bounce check.
 export async function tripExportsRouteStateReceipt(
   page,
   cfg,
   role,
   locale,
   expectImpl,
+  sourceResults,
 ) {
+  const receiptLabel = `${role}:matrix:route-state:tripExports:${locale}`;
+  const normalCoveredBy = `${role}:matrix:tripExports:${locale}`;
+  const normalResolved = resolveCoveredBy(sourceResults, normalCoveredBy, {
+    currentReceiptLabel: receiptLabel,
+  });
   const empty =
     role === "exporter"
       ? await exportPreviewZero(page, cfg, locale, expectImpl)
@@ -984,18 +1375,76 @@ export async function tripExportsRouteStateReceipt(
           sourceRef:
             "apps/api/src/modules/agency-access/agency-portal.controller.ts:59",
         };
-  const permission =
-    role === "viewer"
-      ? await exportForbiddenForViewer(page, cfg, locale, expectImpl)
-      : {
-          path: "/trip-records/exports",
-          locale,
-          routeState: "permission",
-          status: "verified",
-          role: "exporter-allowed",
-          coveredBy: "matrix:redirect-uri-bounce:tripExports",
-          forbidden403CoveredByRole: `viewer:matrix:route-state:tripExports:${locale}`,
-        };
+  const bounceCheck = "matrix:redirect-uri-bounce:tripExports";
+  const viewerForbiddenCheck = `viewer:matrix:tripExports-forbidden:${locale}`;
+  let permission;
+  if (role === "viewer") {
+    const recordedForbidden = lookupRecordedCheck(
+      sourceResults,
+      viewerForbiddenCheck,
+    );
+    if (recordedForbidden) {
+      const permCoveredBy = [bounceCheck, viewerForbiddenCheck];
+      const permResolved = resolveCoveredBy(sourceResults, permCoveredBy, {
+        currentReceiptLabel: receiptLabel,
+      });
+      const forbiddenPassed =
+        recordedForbidden.status === "pass" &&
+        !isReceiptEntry(recordedForbidden);
+      permission = {
+        path: "/trip-records/exports",
+        locale,
+        routeState: "permission",
+        status: permResolved.status,
+        role: "viewer",
+        coveredBy: permCoveredBy,
+        unauthenticatedCoveredBy: bounceCheck,
+        ...(forbiddenPassed
+          ? {
+              httpStatus: 403,
+              visibleText: MATRIX_COPY[locale].tripExportsForbidden,
+            }
+          : {}),
+        sourceChecks: permResolved.sourceChecks,
+        ...(permResolved.reason ? { reason: permResolved.reason } : {}),
+      };
+    } else {
+      const direct = await exportForbiddenForViewer(
+        page,
+        cfg,
+        locale,
+        expectImpl,
+      );
+      const bounceResolved = resolveCoveredBy(sourceResults, bounceCheck, {
+        currentReceiptLabel: receiptLabel,
+      });
+      permission = {
+        ...direct,
+        status: bounceResolved.status,
+        coveredBy: bounceCheck,
+        unauthenticatedCoveredBy: bounceCheck,
+        viewer403Verified: true,
+        sourceChecks: bounceResolved.sourceChecks,
+        ...(bounceResolved.reason ? { reason: bounceResolved.reason } : {}),
+      };
+    }
+  } else {
+    const permCoveredBy = [bounceCheck, viewerForbiddenCheck];
+    const permResolved = resolveCoveredBy(sourceResults, permCoveredBy, {
+      currentReceiptLabel: receiptLabel,
+    });
+    permission = {
+      path: "/trip-records/exports",
+      locale,
+      routeState: "permission",
+      status: permResolved.status,
+      role: "exporter-allowed",
+      coveredBy: permCoveredBy,
+      forbidden403CoveredBy: viewerForbiddenCheck,
+      sourceChecks: permResolved.sourceChecks,
+      ...(permResolved.reason ? { reason: permResolved.reason } : {}),
+    };
+  }
   return buildRouteStateReceipt({
     routeKey: "tripExports",
     path: "/trip-records/exports",
@@ -1006,8 +1455,10 @@ export async function tripExportsRouteStateReceipt(
         path: "/trip-records/exports",
         locale,
         routeState: "normal",
-        status: "verified",
-        coveredBy: `${role}:matrix:tripExports:${locale}`,
+        status: normalResolved.status,
+        coveredBy: normalCoveredBy,
+        sourceChecks: normalResolved.sourceChecks,
+        ...(normalResolved.reason ? { reason: normalResolved.reason } : {}),
       },
       empty,
       error,
