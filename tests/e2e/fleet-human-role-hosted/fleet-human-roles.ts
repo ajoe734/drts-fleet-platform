@@ -44,12 +44,14 @@
  *   category: deactivate the old membership, then invite the same mailbox
  *   into the same entry with a different roleCode.
  * - Cross-fleet isolation is proven against a real, pre-existing second
- *   Fleet partner (never a fabricated id, and never a Fleet partner or
- *   persona created by this run -- that would be a new account; see
- *   resolveSecondFleetPartnerId/expectOtherFleetDashboardDenied). Its
- *   ownership is verified via the authoritative platform-admin business
- *   record first, and before any write this run makes (including this
- *   run's own Fleet partner): when no such pre-approved fixture is
+ *   Fleet partner's real readiness record (never a fabricated id, and
+ *   never a Fleet partner or persona created by this run -- that would be
+ *   a new account; see resolveSecondFleetFixtureRefs/
+ *   expectOtherFleetReadinessBusinessDenied). Ownership is verified via
+ *   platform admin -- not fleet-scoped, so no persona is needed for that
+ *   fleet -- before any write this run makes (including this run's own
+ *   Fleet partner), and before even resolving the invite mailbox or
+ *   minting an admin session: when that pre-approved fixture is not fully
  *   configured or it no longer verifies, the whole run ends there with
  *   concrete missing-input evidence instead of fabricating one.
  * - Every pending invitation/membership/entry/Fleet partner this run
@@ -72,6 +74,7 @@ import {
   parseSessionResponse,
   requireCandidateShaHeader,
   requireMatchingInvitationExpiry,
+  resolveSecondFleetFixtureRefs,
   resolveSiblingScriptPath,
   runBoundedCleanup,
   syntheticEntrySlug,
@@ -661,71 +664,62 @@ async function getSessionExpectRejected(config: Config, personaToken: string): P
     throw new Error(`Expected a stale/deactivated session to be rejected; got HTTP ${status}`);
 }
 
-/** Proves a persona reading its own real, run-created Fleet partner gets
- * back a real record carrying that exact fleetPartnerId -- a positive,
- * content-bearing ownership proof, not merely "no error" on an empty list
- * (dashboard always echoes fleetPartnerId, even with zero onboarded supply:
- * see FleetPartnerPortalDashboardRecord in @drts/contracts). */
-
 /** This run creates no second Fleet partner and no fourth persona (that
- * would be a new account, which prompt_zh forbids). A real cross-fleet
- * negative control instead needs an already-existing, already-approved
- * second Fleet partner id from outside this run; it is never fabricated
- * or sampled from real operational data. */
-function resolveSecondFleetPartnerId(): string | null {
-  const value = process.env.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID?.trim();
-  return value || null;
-}
-
-/** Reads back the pre-approved second Fleet partner's own real business
- * record -- its authoritative FleetPartnerRecord, via the same
- * platform-admin GET used to create/read this run's own Fleet partner,
- * never created or guessed by this run -- confirming it still exists and
- * is active before it is used as the cross-fleet denial target below. */
-async function verifySecondFleetPartnerFixture(
+ * would be a new account, which this task's own prompt forbids). A real
+ * cross-fleet negative control instead needs an already-existing,
+ * already-approved second Fleet partner id and one of its real readiness
+ * subjects (a driver id) from outside this run; neither is fabricated or
+ * sampled from real operational data. */
+async function verifySecondFleetReadinessOwnership(
   config: Config,
   adminToken: string,
   secondFleetPartnerId: string,
+  readinessDriverId: string,
 ): Promise<void> {
+  // Platform admin is not subject to the partner-realm fleet-scope guard
+  // (bootstrap-auth.guard.ts assertScopesAllowed only gates identity.realm
+  // === "partner"), so this reads the real record under its own real
+  // scope without needing a persona for that fleet -- creating one would
+  // be a new account.
   const result = await call(
     config,
     config.apiOrigin,
     config.apiIdToken,
-    "second fleet partner fixture readback",
-    `/api/admin/fleet-partners/${secondFleetPartnerId}`,
-    { appToken: adminToken },
+    "second fleet readiness ownership readback",
+    `/api/fleet-partner/readiness/drivers/${readinessDriverId}`,
+    { appToken: adminToken, fleetPartnerIdHeader: secondFleetPartnerId },
   );
-  const record = (result.body as { data?: { fleetPartnerId?: string; active?: boolean } })?.data;
-  if (result.status !== 200 || record?.fleetPartnerId !== secondFleetPartnerId || record?.active !== true)
+  if (result.status !== 200)
     throw new Error(
-      "Pre-approved second Fleet partner fixture is not readable/active; failing closed rather than fabricating one",
+      `Pre-approved second Fleet partner's readiness fixture is not readable under its own real scope (HTTP ${result.status}); failing closed rather than fabricating ownership`,
     );
 }
 
-/** Proves the fleet-scope guard denies a persona an explicit, real, and
- * different Fleet partner's record -- not an unknown/fabricated id, whose
- * 404 cannot distinguish "missing" from "someone else's", and not merely a
- * same-fleet role denial or an empty-but-200 list. See
- * bootstrap-auth.guard.ts assertScopesAllowed: a mismatched
- * x-fleet-partner-id header against a real other-fleet id is rejected at
- * the guard, before any subject lookup, with a dedicated error code. */
-async function expectOtherFleetDashboardDenied(
+/** Proves the real business boundary -- not a header-selector mismatch --
+ * denies Fleet A's own persona, querying under its own real scope, the
+ * second fleet's real readiness record. READINESS_SUBJECT_NOT_FOUND here
+ * is a genuine cross-fleet isolation proof, not an ambiguous one, because
+ * verifySecondFleetReadinessOwnership already confirmed this exact id is
+ * real and belongs to a different, real Fleet partner; the fabricated id
+ * this replaces could never prove that, since its 404 could mean either. */
+async function expectOtherFleetReadinessBusinessDenied(
   config: Config,
   personaToken: string,
-  otherFleetPartnerId: string,
+  ownFleetPartnerId: string,
+  otherFleetsReadinessDriverId: string,
 ): Promise<void> {
   const result = await call(
     config,
     config.apiOrigin,
     config.apiIdToken,
-    "cross-fleet dashboard (expect denial)",
-    "/api/fleet-partner/dashboard",
-    { appToken: personaToken, fleetPartnerIdHeader: otherFleetPartnerId },
+    "cross-fleet readiness business denial (own scope)",
+    `/api/fleet-partner/readiness/drivers/${otherFleetsReadinessDriverId}`,
+    { appToken: personaToken, fleetPartnerIdHeader: ownFleetPartnerId },
   );
   const code = (result.body as { error?: { code?: string } })?.error?.code;
-  if (result.status !== 403 || code !== "FLEET_SCOPE_DENIED")
+  if (result.status !== 404 || code !== "READINESS_SUBJECT_NOT_FOUND")
     throw new Error(
-      `Expected a real, different Fleet partner's dashboard to be denied with 403 FLEET_SCOPE_DENIED; got HTTP ${result.status} ${code ?? ""}`,
+      `Expected a real readiness record owned by a different, real Fleet partner to be denied under this fleet's own scope with 404 READINESS_SUBJECT_NOT_FOUND; got HTTP ${result.status} ${code ?? ""}`,
     );
 }
 
@@ -769,24 +763,36 @@ async function main(): Promise<void> {
 
   let primaryError: unknown = null;
   try {
+    // Fail closed before any write, before even resolving the invite
+    // mailbox or minting an admin session: a real cross-fleet negative
+    // control needs an already-existing, already-approved second Fleet
+    // partner id and one of its real readiness subjects from outside this
+    // run (this run creates no second Fleet partner and no fourth persona
+    // -- that would be a new account, which this task's own prompt
+    // forbids). This is a pure, deterministic check -- it can run first.
+    const fixtureRefs = resolveSecondFleetFixtureRefs(
+      process.env.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID,
+      process.env.FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID,
+    );
+    if (!fixtureRefs.ok)
+      throw new Error(
+        `Missing input: pre-approved second Fleet partner fixture is not fully configured (${fixtureRefs.missing.join(", ")}); failing closed before any write rather than creating a new Fleet partner/account`,
+      );
+    const { fleetPartnerId: secondFleetPartnerId, readinessDriverId: secondFleetReadinessDriverId } = fixtureRefs;
+
     const recipientEmail = resolveRecipientEmail();
     const adminToken = await mintAdminSession(config);
 
-    // Fail closed before any write below: a real cross-fleet negative
-    // control needs an already-existing, already-approved second Fleet
-    // partner id from outside this run (this run creates no second Fleet
-    // partner and no fourth persona -- that would be a new account, which
-    // this task's own prompt forbids). If that pre-approved fixture is not
-    // configured or no longer verifies as a real, active business record,
-    // this ends the run here, before this run's own Fleet partner/entries/
-    // personas are created, with concrete missing-input evidence instead
-    // of silently proceeding without isolation coverage.
-    const secondFleetPartnerId = resolveSecondFleetPartnerId();
-    if (!secondFleetPartnerId)
-      throw new Error(
-        "Missing input: no pre-approved second Fleet partner fixture is configured (FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID unset); failing closed before any write rather than creating a new Fleet partner/account",
-      );
-    await verifySecondFleetPartnerFixture(config, adminToken, secondFleetPartnerId);
+    // Verified as soon as an admin session exists, still before this
+    // run's own Fleet partner/entries/personas are created: confirms the
+    // pre-approved fixture is still a real, existing readiness record
+    // under its own real scope, not merely a configured string.
+    await verifySecondFleetReadinessOwnership(
+      config,
+      adminToken,
+      secondFleetPartnerId,
+      secondFleetReadinessDriverId,
+    );
 
     const fleetPartnerId = await createDisposableFleetPartner(config, adminToken, runId);
     registerCleanup(`deactivate fleet partner (${fleetPartnerId})`, () =>
@@ -898,17 +904,23 @@ async function main(): Promise<void> {
     await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
     findings.role_differences = "admin/ops/finance positive+negative read checks passed";
 
-    // Cross-fleet isolation, proven against the real, pre-existing second
-    // Fleet partner whose ownership was already verified above (before any
-    // write this run makes) rather than a fabricated driver id: a
-    // fabricated id's 404 cannot distinguish "missing" from "owned by
-    // another real Fleet partner" (see the gap this replaces). Fleet A's
-    // existing admin persona is denied that same real, different-fleet
-    // record with the dedicated fleet-scope code -- never an unknown id, a
-    // same-fleet role denial, or a merely-empty list.
-    await expectOtherFleetDashboardDenied(config, adminPersona.token!, secondFleetPartnerId);
+    // Cross-fleet isolation, proven against the real readiness record
+    // whose ownership was already verified above (before any write this
+    // run makes) rather than a fabricated driver id: a fabricated id's 404
+    // cannot distinguish "missing" from "owned by another real Fleet
+    // partner" (see the gap this replaces). Fleet A's existing admin
+    // persona, querying under its own real scope (not a header mismatch),
+    // is denied that same real record with the real business boundary
+    // (READINESS_SUBJECT_NOT_FOUND) -- never an unknown id, a same-fleet
+    // role denial, or a merely-empty list.
+    await expectOtherFleetReadinessBusinessDenied(
+      config,
+      adminPersona.token!,
+      fleetPartnerId,
+      secondFleetReadinessDriverId,
+    );
     findings.cross_partner_denied =
-      "pre-approved second Fleet partner's real business record verified via platform-admin readback before any write; fleet A's existing persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
+      "pre-approved second Fleet partner's real readiness record verified under its own scope before any write; fleet A's existing persona denied that same real record under its own scope (404 READINESS_SUBJECT_NOT_FOUND)";
 
     await probeManageFleetHumanRoleDenial(config, adminToken, {
       fleetPartnerId,

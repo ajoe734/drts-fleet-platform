@@ -11,6 +11,7 @@ import {
   parseSessionResponse,
   requireCandidateShaHeader,
   requireMatchingInvitationExpiry,
+  resolveSecondFleetFixtureRefs,
   resolveSiblingScriptPath,
   runBoundedCleanup,
   syntheticEntrySlug,
@@ -155,6 +156,45 @@ describe("parseInviteIssuedIds", () => {
     expect(parseInviteIssuedIds({ data: {} })).toBeNull();
     expect(parseInviteIssuedIds(null)).toBeNull();
     expect(parseInviteIssuedIds({})).toBeNull();
+  });
+});
+
+describe("resolveSecondFleetFixtureRefs", () => {
+  it("resolves ok when both refs are present", () => {
+    expect(resolveSecondFleetFixtureRefs("fleet-b", "driver-b")).toEqual({
+      ok: true,
+      fleetPartnerId: "fleet-b",
+      readinessDriverId: "driver-b",
+    });
+  });
+
+  it("trims whitespace from both refs", () => {
+    expect(resolveSecondFleetFixtureRefs("  fleet-b  ", "  driver-b  ")).toEqual({
+      ok: true,
+      fleetPartnerId: "fleet-b",
+      readinessDriverId: "driver-b",
+    });
+  });
+
+  it("names exactly which env var is missing, not just that something is", () => {
+    expect(resolveSecondFleetFixtureRefs(undefined, "driver-b")).toEqual({
+      ok: false,
+      missing: ["FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID"],
+    });
+    expect(resolveSecondFleetFixtureRefs("fleet-b", undefined)).toEqual({
+      ok: false,
+      missing: ["FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID"],
+    });
+  });
+
+  it("lists both when both are missing or blank", () => {
+    expect(resolveSecondFleetFixtureRefs(undefined, "  ")).toEqual({
+      ok: false,
+      missing: [
+        "FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID",
+        "FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID",
+      ],
+    });
   });
 });
 

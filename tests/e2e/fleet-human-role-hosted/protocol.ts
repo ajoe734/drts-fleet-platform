@@ -145,6 +145,32 @@ export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
   };
 }
 
+export type SecondFleetFixtureResolution =
+  | { ok: true; fleetPartnerId: string; readinessDriverId: string }
+  | { ok: false; missing: string[] };
+
+/** This run creates no second Fleet partner and no fourth persona (that
+ * would be a new account, which this task's own prompt forbids); a real
+ * cross-fleet negative control instead needs an already-existing,
+ * already-approved second Fleet partner id and one of its real readiness
+ * subjects (a driver id) supplied from outside this run. Pure so the
+ * caller can run this deterministic check -- and fail closed on it --
+ * before resolving the invite mailbox or minting an admin session, let
+ * alone writing anything. Returns which named input is missing rather
+ * than throwing, so the caller can report it concretely. */
+export function resolveSecondFleetFixtureRefs(
+  fleetPartnerId: string | undefined,
+  readinessDriverId: string | undefined,
+): SecondFleetFixtureResolution {
+  const normalizedFleetPartnerId = fleetPartnerId?.trim();
+  const normalizedDriverId = readinessDriverId?.trim();
+  const missing: string[] = [];
+  if (!normalizedFleetPartnerId) missing.push("FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID");
+  if (!normalizedDriverId) missing.push("FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID");
+  if (missing.length > 0) return { ok: false, missing };
+  return { ok: true, fleetPartnerId: normalizedFleetPartnerId!, readinessDriverId: normalizedDriverId! };
+}
+
 /** Binds a polled mailbox observation to the specific invitation that was
  * just issued, by its server-assigned expiresAt, instead of trusting IMAP
  * UID order alone: a stale, already-expired invitation mail left over from
