@@ -17,24 +17,63 @@ import {
   type Locale,
 } from "../../../apps/agency-portal-web/lib/translations";
 
-// Mock only the external Playwright launcher so the real probe()/record()/save()
-// from shared-dev-trip-record.mjs can be exercised offline with zero browser or
-// socket usage.
-const { launchMock } = vi.hoisted(() => ({
+// Mock only the external Playwright launcher (and expect helper for offline
+// main() replay) so the real probe()/record()/save() from
+// shared-dev-trip-record.mjs and main() from shared-dev-locale.mjs can be
+// exercised offline with zero browser or socket usage.
+const { launchMock, playwrightExpectMock } = vi.hoisted(() => ({
   launchMock: vi.fn(async () => ({
     close: async () => {},
+  })),
+  playwrightExpectMock: vi.fn((target: Record<string, unknown>) => ({
+    toHaveAttribute: async (_attr: string, expected: string) => {
+      const actual = (target.__attr as (() => string) | undefined)?.();
+      if (actual !== expected) {
+        throw new Error(`expected lang "${actual}" to equal "${expected}"`);
+      }
+    },
+    toBeVisible: async () => {
+      if (target.__matches !== undefined) {
+        if (!target.__matches) {
+          throw new Error("heading-not-visible-or-mismatched");
+        }
+        return;
+      }
+      const count = (target.__count as (() => number) | undefined)?.();
+      if (!count) {
+        throw new Error("text-node-not-visible");
+      }
+    },
+    toHaveText: async (expected: string) => {
+      const actual = (target.__text as (() => string | null) | undefined)?.();
+      if (actual !== expected) {
+        throw new Error(
+          (target.__textErrorCode as string | undefined) ??
+            `expected alert text "${actual}" to equal "${expected}"`,
+        );
+      }
+    },
+    toHaveCount: async (expected: number) => {
+      const actual = (target.__count as (() => number) | undefined)?.();
+      if (actual !== expected) {
+        throw new Error(`expected count ${actual} to equal ${expected}`);
+      }
+    },
   })),
 }));
 vi.mock("@playwright/test", () => ({
   chromium: {
     launch: launchMock,
   },
+  expect: playwrightExpectMock,
 }));
 
 // The hosted probes run as standalone JavaScript. Use typed dynamic imports at
 // this boundary so the root TS project need not enable allowJs for E2E scripts.
 const matrixProbePath =
   "../../e2e/agency-portal-business/shared-dev-locale-matrix.mjs";
+const localeProbePath =
+  "../../e2e/agency-portal-business/shared-dev-locale.mjs";
 const tripRecordProbePath =
   "../../e2e/agency-portal-business/shared-dev-trip-record.mjs";
 
@@ -152,18 +191,37 @@ type RouteStatePlanEntry = {
   invalidMonthQuery?: Record<string, string>;
 };
 type RouteStateName = "normal" | "empty" | "error" | "permission";
+type SourceCheckObservation = {
+  check: string;
+  status: "pass" | "fail" | "pending" | "not-executed";
+  reason?: string;
+};
+type ResolveCoveredByResult = {
+  status: "verified" | "fail" | "pending" | "unobserved";
+  reason?: string;
+  sourceChecks: SourceCheckObservation[];
+};
+type ResolveCoveredBy = (
+  sourceResults: unknown,
+  coveredBy: string | string[],
+  options?: { currentReceiptLabel?: string },
+) => ResolveCoveredByResult;
 type RouteStateReceipt = {
   routeKey: string;
   path: string;
   locale: Locale;
   role: string;
-  status: "pending" | "verified";
+  status: "pending" | "verified" | "fail";
   receiptStatus: string;
   stateStatuses: Record<RouteStateName, string>;
   verifiedStates: RouteStateName[];
   notApplicableStates: RouteStateName[];
   pendingStates: RouteStateName[];
+  failedStates: RouteStateName[];
+  unobservedStates: RouteStateName[];
   pendingConditions?: Array<Record<string, unknown>>;
+  failedConditions?: Array<Record<string, unknown>>;
+  unobservedConditions?: Array<Record<string, unknown>>;
   routeStates: Record<RouteStateName, Record<string, unknown>>;
 };
 type BuildRouteStateReceipt = (args: {
@@ -176,6 +234,7 @@ type BuildRouteStateReceipt = (args: {
 type PublicRouteStateReceipt = (
   routeKey: "login" | "invite",
   locale: Locale,
+  sourceResults?: unknown,
 ) => RouteStateReceipt;
 type RouteEmptyState = (
   page: unknown,
@@ -191,6 +250,7 @@ type RouteErrorState = (
   locale: Locale,
   expectImpl?: unknown,
   role?: string,
+  sourceResults?: unknown,
 ) => Promise<Record<string, unknown>>;
 type PathRouteStateReceipt = (
   page: unknown,
@@ -199,6 +259,7 @@ type PathRouteStateReceipt = (
   locale: Locale,
   expectImpl?: unknown,
   role?: string,
+  sourceResults?: unknown,
 ) => Promise<RouteStateReceipt>;
 type TripRecordDetailErrorState = (
   page: unknown,
@@ -212,6 +273,7 @@ type TripRecordDetailRouteStateReceipt = (
   role: "viewer" | "exporter",
   locale: Locale,
   expectImpl?: unknown,
+  sourceResults?: unknown,
 ) => Promise<RouteStateReceipt>;
 type ExportStateHelper = (
   page: unknown,
@@ -225,16 +287,21 @@ type TripExportsRouteStateReceipt = (
   role: "viewer" | "exporter",
   locale: Locale,
   expectImpl?: unknown,
+  sourceResults?: unknown,
 ) => Promise<RouteStateReceipt>;
+type RealRecordFn = ((
+  label: string,
+  action: () => Promise<Record<string, unknown>>,
+) => Promise<Record<string, unknown> | null>) & {
+  getCheck: (label: string) => Record<string, unknown> | null;
+  getChecks: () => Array<Record<string, unknown>>;
+};
 type RealProbe = (
   name: string,
   operation: (
     browser: unknown,
     cfg: Record<string, unknown>,
-    record: (
-      label: string,
-      action: () => Promise<Record<string, unknown>>,
-    ) => Promise<Record<string, unknown> | null>,
+    record: RealRecordFn,
   ) => Promise<void>,
 ) => Promise<void>;
 
@@ -243,6 +310,7 @@ const {
   AUTHENTICATED_PATHS,
   MATRIX_COPY,
   MISSING_RECORD_ID,
+  REDIRECT_URI_BOUNCE_CHECKS,
   ROUTE_STATE_PLAN,
   buildRouteStateReceipt,
   crossTabLocalePersistence,
@@ -259,6 +327,7 @@ const {
   postLogoutLocalePersistence,
   publicRouteStateReceipt,
   redirectUriBounce,
+  resolveCoveredBy,
   routeEmptyState,
   routeErrorState,
   tripExportsRouteStateReceipt,
@@ -269,6 +338,7 @@ const {
   AUTHENTICATED_PATHS: PathEntry[];
   MATRIX_COPY: Record<Locale, MatrixCopyEntry>;
   MISSING_RECORD_ID: string;
+  REDIRECT_URI_BOUNCE_CHECKS: string[];
   ROUTE_STATE_PLAN: Record<string, RouteStatePlanEntry>;
   buildRouteStateReceipt: BuildRouteStateReceipt;
   crossTabLocalePersistence: CrossTabLocalePersistence;
@@ -285,6 +355,7 @@ const {
   postLogoutLocalePersistence: PostLogoutLocalePersistence;
   publicRouteStateReceipt: PublicRouteStateReceipt;
   redirectUriBounce: RedirectUriBounce;
+  resolveCoveredBy: ResolveCoveredBy;
   routeEmptyState: RouteEmptyState;
   routeErrorState: RouteErrorState;
   tripExportsRouteStateReceipt: TripExportsRouteStateReceipt;
@@ -292,9 +363,19 @@ const {
   tripRecordDetailRouteStateReceipt: TripRecordDetailRouteStateReceipt;
 };
 
+const { main: runLocaleProbeMain } = (await import(localeProbePath)) as {
+  main: () => Promise<void>;
+};
+
 const { probe } = (await import(tripRecordProbePath)) as {
   probe: RealProbe;
 };
+
+function createPassingSourceMap(labels: string[]) {
+  return new Map(
+    labels.map((label) => [label, { check: label, status: "pass" }]),
+  );
+}
 
 const RUNTIME_SHA = "b".repeat(40);
 const CFG = { origin: "https://fixture.invalid", runtimeSha: RUNTIME_SHA };
@@ -1134,8 +1215,13 @@ describe("loginRedirectUriPreservedAcrossLocale and publicRouteStateReceipt", ()
     ).rejects.toThrow("login-redirect-uri-not-preserved-across-locale");
   });
 
-  it("marks /login error pending (disallowing ?error= URL substitute) and empty not-applicable", () => {
-    const receipt = publicRouteStateReceipt("login", "zh");
+  it("marks /login error pending (disallowing ?error= URL substitute) and empty not-applicable when coveredBy sources pass", () => {
+    const sources = createPassingSourceMap([
+      "anonymous:/login:zh",
+      "matrix:login-redirect-uri-preserved-across-locale",
+      ...REDIRECT_URI_BOUNCE_CHECKS,
+    ]);
+    const receipt = publicRouteStateReceipt("login", "zh", sources);
     expect(receipt.status).toBe("pending");
     expect(receipt.receiptStatus).toBe("mixed-pending");
     expect(receipt.stateStatuses).toEqual({
@@ -1152,8 +1238,9 @@ describe("loginRedirectUriPreservedAcrossLocale and publicRouteStateReceipt", ()
     );
   });
 
-  it("marks /invite normal pending (SMTP/OAuth), error verified (missing token), and empty/permission not-applicable", () => {
-    const receipt = publicRouteStateReceipt("invite", "en");
+  it("marks /invite normal pending (SMTP/OAuth), error verified (missing token), and empty/permission not-applicable when anonymous:/invite:en passes", () => {
+    const sources = createPassingSourceMap(["anonymous:/invite:en"]);
+    const receipt = publicRouteStateReceipt("invite", "en", sources);
     expect(receipt.status).toBe("pending");
     expect(receipt.receiptStatus).toBe("mixed-pending");
     expect(receipt.stateStatuses).toEqual({
@@ -1162,6 +1249,7 @@ describe("loginRedirectUriPreservedAcrossLocale and publicRouteStateReceipt", ()
       error: "verified",
       permission: "not-applicable",
     });
+    expect(receipt.routeStates.error.missingTokenAlertVerified).toBe(true);
     expect(receipt.routeStates.error.doesNotSatisfyRealInviteAcceptance).toBe(
       true,
     );
@@ -1338,8 +1426,12 @@ describe("routeErrorState", () => {
     });
   });
 
-  it("references existing dual-card 400 checks for operations while keeping 503 audit outage pending", async () => {
+  it("references existing dual-card 400 checks for operations while keeping 503 audit outage pending when both sources pass", async () => {
     const { page } = createShellPageStub({ headings: {} });
+    const sources = createPassingSourceMap([
+      "viewer:invalid:en",
+      "viewer:window:en",
+    ]);
     const state = await routeErrorState(
       page,
       CFG,
@@ -1347,6 +1439,7 @@ describe("routeErrorState", () => {
       "en",
       createExpectImpl(),
       "viewer",
+      sources,
     );
     expect(state).toMatchObject({
       path: "/reports/operations",
@@ -1450,11 +1543,15 @@ describe("routeErrorState", () => {
 });
 
 describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
-  it("builds a mixed-pending receipt for home with empty=not-applicable, error=pending, permission=verified", async () => {
+  it("builds a mixed-pending receipt for home with empty=not-applicable, error=pending, permission=verified when sources pass", async () => {
     const homeEntry = AUTHENTICATED_PATHS.find(
       (candidate) => candidate.key === "home",
     ) as PathEntry;
     const { page } = createShellPageStub({ headings: {} });
+    const sources = createPassingSourceMap([
+      "viewer:matrix:home:en",
+      "matrix:redirect-uri-bounce:home",
+    ]);
     const receipt = await pathRouteStateReceipt(
       page,
       CFG,
@@ -1462,6 +1559,7 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
       "en",
       createExpectImpl(),
       "viewer",
+      sources,
     );
     expect(receipt.status).toBe("pending");
     expect(receipt.receiptStatus).toBe("mixed-pending");
@@ -1498,6 +1596,10 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
       textNodeCounts: { [MATRIX_COPY.en.empty]: 1 },
       alertText: MATRIX_COPY.en.queryInvalid,
     });
+    const sources = createPassingSourceMap([
+      "viewer:matrix:tripRecords:en",
+      "matrix:redirect-uri-bounce:tripRecords",
+    ]);
     const receipt = await pathRouteStateReceipt(
       page,
       CFG,
@@ -1505,6 +1607,7 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
       "en",
       createExpectImpl(),
       "viewer",
+      sources,
     );
     expect(receipt.status).toBe("pending");
     expect(receipt.receiptStatus).toBe("mixed-pending");
@@ -1521,6 +1624,12 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
         subcase: "unauthenticated-redirect-uri-bounce",
         status: "verified",
         coveredBy: "matrix:redirect-uri-bounce:tripRecords",
+        sourceChecks: [
+          {
+            check: "matrix:redirect-uri-bounce:tripRecords",
+            status: "pass",
+          },
+        ],
       },
     ]);
     expect(
@@ -1564,12 +1673,17 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
         errorCode: "AGENCY_TRIP_RECORD_NOT_FOUND",
         visibleText: MATRIX_COPY[locale].detailNotFound,
       });
+      const sources = createPassingSourceMap([
+        `viewer:detail:${locale}`,
+        "matrix:redirect-uri-bounce:tripRecordDetail",
+      ]);
       const receipt = await tripRecordDetailRouteStateReceipt(
         page,
         CFG,
         "viewer",
         locale,
         createExpectImpl(),
+        sources,
       );
       expect(receipt.status).toBe("pending");
       expect(receipt.receiptStatus).toBe("mixed-pending");
@@ -1681,7 +1795,7 @@ describe("tripExports route-state helpers (#11)", () => {
     }
   });
 
-  it("marks viewer tripExports receipt verified-with-not-applicable and exporter verified", async () => {
+  it("marks viewer tripExports receipt verified-with-not-applicable and exporter verified when independent sources pass", async () => {
     const { page: viewerPage } = createShellPageStub({
       headings: {
         "/trip-records/exports": {
@@ -1696,12 +1810,17 @@ describe("tripExports route-state helpers (#11)", () => {
         body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
       }),
     });
+    const viewerSources = createPassingSourceMap([
+      "viewer:matrix:tripExports:en",
+      "matrix:redirect-uri-bounce:tripExports",
+    ]);
     const viewerReceipt = await tripExportsRouteStateReceipt(
       viewerPage,
       CFG,
       "viewer",
       "en",
       createExpectImpl(),
+      viewerSources,
     );
     expect(viewerReceipt.status).toBe("verified");
     expect(viewerReceipt.receiptStatus).toBe("verified-with-not-applicable");
@@ -1735,12 +1854,18 @@ describe("tripExports route-state helpers (#11)", () => {
               body: { data: { record_count: 0 } },
             },
     });
+    const exporterSources = createPassingSourceMap([
+      "exporter:matrix:tripExports:en",
+      "matrix:redirect-uri-bounce:tripExports",
+      "viewer:matrix:tripExports-forbidden:en",
+    ]);
     const exporterReceipt = await tripExportsRouteStateReceipt(
       exporterPage,
       CFG,
       "exporter",
       "en",
       createExpectImpl(),
+      exporterSources,
     );
     expect(exporterReceipt.status).toBe("verified");
     expect(exporterReceipt.receiptStatus).toBe("verified");
@@ -1855,11 +1980,30 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
     const { serialized, caughtError } = await runRealProbe(
       "locale-mixed-regression",
       async (_browser, _cfg, record) => {
+        // Record independent prerequisite checks in this same probe run.
+        await record("anonymous:/login:en", async () => ({ locale: "en" }));
+        await record("anonymous:/invite:zh", async () => ({ locale: "zh" }));
+        for (const bounceCheck of REDIRECT_URI_BOUNCE_CHECKS) {
+          await record(bounceCheck, async () => ({ noSessionCookie: true }));
+        }
+        await record(
+          "matrix:login-redirect-uri-preserved-across-locale",
+          async () => ({ status: "verified" }),
+        );
         const { page: normalPage } = createShellPageStub({
           headings: {
+            "/": { zh: MATRIX_COPY.zh.home, en: MATRIX_COPY.en.home },
+            "/qualifications/drivers": {
+              zh: MATRIX_COPY.zh.drivers,
+              en: MATRIX_COPY.en.drivers,
+            },
             "/trip-records": {
               zh: MATRIX_COPY.zh.tripRecords,
               en: MATRIX_COPY.en.tripRecords,
+            },
+            "/trip-records/exports": {
+              zh: MATRIX_COPY.zh.tripExports,
+              en: MATRIX_COPY.en.tripExports,
             },
           },
         });
@@ -1872,11 +2016,35 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             createExpectImpl(),
           ),
         );
+        await record("viewer:matrix:home:en", () =>
+          pathApplicable(normalPage, CFG, homeEntry, "en", createExpectImpl()),
+        );
+        await record("viewer:matrix:drivers:en", () =>
+          pathApplicable(
+            normalPage,
+            CFG,
+            driversEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        const tripExportsEntry = AUTHENTICATED_PATHS.find(
+          (candidate) => candidate.key === "tripExports",
+        ) as PathEntry;
+        await record("viewer:matrix:tripExports:en", () =>
+          pathApplicable(
+            normalPage,
+            CFG,
+            tripExportsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
         await record("anonymous:matrix:route-state:login:en", async () =>
-          publicRouteStateReceipt("login", "en"),
+          publicRouteStateReceipt("login", "en", record),
         );
         await record("anonymous:matrix:route-state:invite:zh", async () =>
-          publicRouteStateReceipt("invite", "zh"),
+          publicRouteStateReceipt("invite", "zh", record),
         );
         const { page: homePage } = createShellPageStub({ headings: {} });
         await record("viewer:matrix:route-state:home:en", () =>
@@ -1887,6 +2055,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "en",
             createExpectImpl(),
             "viewer",
+            record,
           ),
         );
         const { page: nonEmptyDriversPage } = createShellPageStub({
@@ -1916,6 +2085,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "en",
             createExpectImpl(),
             "viewer",
+            record,
           ),
         );
         const { page: viewerExportsPage } = createShellPageStub({
@@ -1932,6 +2102,14 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
           }),
         });
+        await record("viewer:matrix:tripExports-forbidden:en", () =>
+          exportForbiddenForViewer(
+            viewerExportsPage,
+            CFG,
+            "en",
+            createExpectImpl(),
+          ),
+        );
         await record("viewer:matrix:route-state:tripExports:en", () =>
           tripExportsRouteStateReceipt(
             viewerExportsPage,
@@ -1939,6 +2117,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "viewer",
             "en",
             createExpectImpl(),
+            record,
           ),
         );
       },
@@ -2046,6 +2225,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "en",
             createExpectImpl(),
             "viewer",
+            record,
           ),
         );
       },
@@ -2095,10 +2275,28 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
     const { serialized, caughtError } = await runRealProbe(
       "locale-all-11-routes",
       async (_browser, _cfg, record) => {
+        await record("anonymous:/login:en", async () => ({ locale: "en" }));
+        await record("anonymous:/invite:en", async () => ({ locale: "en" }));
+        for (const bounceCheck of REDIRECT_URI_BOUNCE_CHECKS) {
+          await record(bounceCheck, async () => ({ noSessionCookie: true }));
+        }
+        await record(
+          "matrix:login-redirect-uri-preserved-across-locale",
+          async () => ({ status: "verified" }),
+        );
+        await record("viewer:detail:en", async () => ({ locale: "en" }));
+        await record("viewer:invalid:en", async () => ({ apiStatus: 400 }));
+        await record("viewer:window:en", async () => ({ apiStatus: 400 }));
+        const { page: normalPage } = createShellPageStub({ headings });
+        for (const entry of AUTHENTICATED_PATHS) {
+          await record(`viewer:matrix:${entry.key}:en`, () =>
+            pathApplicable(normalPage, CFG, entry, "en", createExpectImpl()),
+          );
+        }
         for (const routeKey of ["login", "invite"] as const) {
           await record(
             `anonymous:matrix:route-state:${routeKey}:en`,
-            async () => publicRouteStateReceipt(routeKey, "en"),
+            async () => publicRouteStateReceipt(routeKey, "en", record),
           );
         }
         for (const entry of AUTHENTICATED_PATHS) {
@@ -2135,6 +2333,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
               "en",
               createExpectImpl(),
               "viewer",
+              record,
             ),
           );
         }
@@ -2158,6 +2357,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "viewer",
             "en",
             createExpectImpl(),
+            record,
           ),
         );
         const { page: exportsPage } = createShellPageStub({
@@ -2169,6 +2369,9 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
           }),
         });
+        await record("viewer:matrix:tripExports-forbidden:en", () =>
+          exportForbiddenForViewer(exportsPage, CFG, "en", createExpectImpl()),
+        );
         await record("viewer:matrix:route-state:tripExports:en", () =>
           tripExportsRouteStateReceipt(
             exportsPage,
@@ -2176,24 +2379,35 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "viewer",
             "en",
             createExpectImpl(),
+            record,
           ),
         );
       },
     );
 
     expect(caughtError).toBeNull();
-    expect(serialized.checks).toHaveLength(11);
-    expect(serialized.checks.map((item) => item.routeKey)).toEqual(
+    const receipts = serialized.checks.filter((item) =>
+      String(item.check).includes(":matrix:route-state:"),
+    );
+    expect(receipts).toHaveLength(11);
+    expect(receipts.map((item) => item.routeKey)).toEqual(
       ALL_MATRIX_PATHS.map((entry) => entry.key),
     );
     expect(serialized.status).toBe("pending");
     expect(serialized.pendingChecks).toHaveLength(10);
   });
 
-  it("keeps probe status pass when only verified and verified-with-not-applicable receipts are recorded", async () => {
+  it("keeps probe status pass when only verified and verified-with-not-applicable receipts and passing sources are recorded", async () => {
+    let viewerForbiddenPreviewClicks = 0;
     const { serialized, caughtError } = await runRealProbe(
       "locale-verified-only",
       async (_browser, _cfg, record) => {
+        const tripExportsEntry = AUTHENTICATED_PATHS.find(
+          (candidate) => candidate.key === "tripExports",
+        ) as PathEntry;
+        await record("matrix:redirect-uri-bounce:tripExports", async () => ({
+          noSessionCookie: true,
+        }));
         const { page: viewerPage } = createShellPageStub({
           headings: {
             "/trip-records/exports": {
@@ -2201,13 +2415,28 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
               en: MATRIX_COPY.en.tripExports,
             },
           },
-          previewButtonBehavior: () => ({
-            kind: "setAlert",
-            text: MATRIX_COPY.en.tripExportsForbidden,
-            httpStatus: 403,
-            body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
-          }),
+          previewButtonBehavior: () => {
+            viewerForbiddenPreviewClicks += 1;
+            return {
+              kind: "setAlert",
+              text: MATRIX_COPY.en.tripExportsForbidden,
+              httpStatus: 403,
+              body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+            };
+          },
         });
+        await record("viewer:matrix:tripExports:en", () =>
+          pathApplicable(
+            viewerPage,
+            CFG,
+            tripExportsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        await record("viewer:matrix:tripExports-forbidden:en", () =>
+          exportForbiddenForViewer(viewerPage, CFG, "en", createExpectImpl()),
+        );
         await record("viewer:matrix:route-state:tripExports:en", () =>
           tripExportsRouteStateReceipt(
             viewerPage,
@@ -2215,8 +2444,454 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "viewer",
             "en",
             createExpectImpl(),
+            record,
           ),
         );
+        const { page: exporterPage } = createShellPageStub({
+          headings: {
+            "/trip-records/exports": {
+              zh: MATRIX_COPY.zh.tripExports,
+              en: MATRIX_COPY.en.tripExports,
+            },
+          },
+          previewButtonBehavior: (url) =>
+            url.searchParams.has("month")
+              ? {
+                  kind: "setAlert",
+                  text: "month must use YYYY-MM.",
+                  httpStatus: 400,
+                  body: { error: { code: "AGENCY_QUERY_INVALID" } },
+                }
+              : {
+                  kind: "setText",
+                  text: MATRIX_COPY.en.previewCountZero,
+                  httpStatus: 201,
+                  body: { data: { record_count: 0 } },
+                },
+        });
+        await record("exporter:matrix:tripExports:en", () =>
+          pathApplicable(
+            exporterPage,
+            CFG,
+            tripExportsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        await record("exporter:matrix:route-state:tripExports:en", () =>
+          tripExportsRouteStateReceipt(
+            exporterPage,
+            CFG,
+            "exporter",
+            "en",
+            createExpectImpl(),
+            record,
+          ),
+        );
+      },
+    );
+
+    // viewer:matrix:route-state:tripExports:en reused viewer:matrix:tripExports-forbidden:en
+    // without duplicating the preview button click.
+    expect(viewerForbiddenPreviewClicks).toBe(1);
+    expect(caughtError).toBeNull();
+    expect(serialized.status).toBe("pass");
+    expect(serialized.pendingChecks).toBeUndefined();
+    const byCheck = new Map(
+      serialized.checks.map((item) => [item.check as string, item]),
+    );
+    expect(
+      byCheck.get("viewer:matrix:route-state:tripExports:en"),
+    ).toMatchObject({
+      status: "pass",
+      receiptStatus: "verified-with-not-applicable",
+      notApplicableStates: ["empty", "error"],
+    });
+    expect(
+      byCheck.get("exporter:matrix:route-state:tripExports:en"),
+    ).toMatchObject({
+      status: "pass",
+      receiptStatus: "verified",
+      notApplicableStates: [],
+    });
+  });
+
+  it("buildRouteStateReceipt rejects unknown state statuses and unverified coveredBy claims", () => {
+    expect(() =>
+      buildRouteStateReceipt({
+        routeKey: "home",
+        path: "/",
+        locale: "en",
+        role: "viewer",
+        routeStates: {
+          normal: { status: "verified" },
+          empty: { status: "applicable" },
+          error: { status: "pending" },
+          permission: { status: "verified" },
+        },
+      }),
+    ).toThrow("invalid-route-state-empty");
+
+    expect(() =>
+      buildRouteStateReceipt({
+        routeKey: "invite",
+        path: "/invite",
+        locale: "zh",
+        role: "anonymous",
+        routeStates: {
+          normal: { status: "pending" },
+          empty: { status: "not-applicable" },
+          error: {
+            status: "verified",
+            coveredBy: "anonymous:/invite:zh",
+          },
+          permission: { status: "not-applicable" },
+        },
+      }),
+    ).toThrow("unverified-covered-by-error");
+
+    expect(() =>
+      buildRouteStateReceipt({
+        routeKey: "invite",
+        path: "/invite",
+        locale: "zh",
+        role: "anonymous",
+        routeStates: {
+          normal: { status: "pending" },
+          empty: { status: "not-applicable" },
+          error: {
+            status: "verified",
+            coveredBy: "anonymous:/invite:zh",
+            sourceChecks: [
+              {
+                check: "anonymous:/invite:zh",
+                status: "fail",
+                reason: "missing-token-alert-absent",
+              },
+            ],
+          },
+          permission: { status: "not-applicable" },
+        },
+      }),
+    ).toThrow("unverified-covered-by-error");
+
+    expect(() =>
+      buildRouteStateReceipt({
+        routeKey: "tripExports",
+        path: "/trip-records/exports",
+        locale: "en",
+        role: "exporter",
+        routeStates: {
+          normal: { status: "verified" },
+          empty: { status: "verified" },
+          error: { status: "verified" },
+          permission: {
+            status: "verified",
+            coveredBy: "viewer:matrix:route-state:tripExports:en",
+            sourceChecks: [
+              {
+                check: "viewer:matrix:route-state:tripExports:en",
+                status: "pass",
+              },
+            ],
+          },
+        },
+      }),
+    ).toThrow("unverified-covered-by-permission");
+  });
+
+  // Exact offline regression for 1405-agency-real-recorder-failed-reference.json:
+  // when anonymous:/invite:zh fails inside the real recorder, the invite receipt
+  // MUST NOT serialize error as verified or missingTokenAlertVerified=true.
+  it("reproduces and blocks the failed anonymous:/invite:zh reference from serializing as verified on disk", async () => {
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-failed-invite-repro",
+      async (_browser, _cfg, record) => {
+        await record("anonymous:/invite:zh", async () => {
+          throw new Error("missing-token-alert-absent");
+        });
+        await record("anonymous:matrix:route-state:invite:zh", async () =>
+          publicRouteStateReceipt("invite", "zh", record),
+        );
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    const byCheck = new Map(
+      serialized.checks.map((item) => [item.check as string, item]),
+    );
+    expect(byCheck.get("anonymous:/invite:zh")).toEqual({
+      check: "anonymous:/invite:zh",
+      status: "fail",
+      reason: "missing-token-alert-absent",
+    });
+    const receipt = byCheck.get("anonymous:matrix:route-state:invite:zh")!;
+    expect(receipt.status).toBe("fail");
+    expect(receipt.receiptStatus).toBe("mixed-fail");
+    expect(receipt.failedStates).toEqual(["error"]);
+    expect(receipt.pendingStates).toEqual(["normal"]);
+    expect(receipt.notApplicableStates).toEqual(["empty", "permission"]);
+    expect(receipt.verifiedStates).toEqual([]);
+    const routeStates = receipt.routeStates as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(routeStates.error).toEqual({
+      path: "/invite",
+      locale: "zh",
+      routeState: "error",
+      status: "fail",
+      coveredBy: "anonymous:/invite:zh",
+      missingTokenAlertVerified: false,
+      doesNotSatisfyRealInviteAcceptance: true,
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx:68-70",
+      reason: "source-check-failed",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "fail",
+          reason: "missing-token-alert-absent",
+        },
+      ],
+    });
+    expect(routeStates.normal).toMatchObject({
+      status: "pending",
+      trackedBy: "matrix:real-oauth-invite-smtp-round-trip",
+    });
+    expect(routeStates.empty).toMatchObject({
+      status: "not-applicable",
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx",
+    });
+    expect(routeStates.permission).toMatchObject({
+      status: "not-applicable",
+      sourceRef: "apps/agency-portal-web/app/invite/page.tsx",
+    });
+  });
+
+  it("refuses to serialize missing/unexecuted coveredBy sources as verified and fails the probe safely", async () => {
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-missing-source-repro",
+      async (_browser, _cfg, record) => {
+        await record("anonymous:matrix:route-state:invite:zh", async () =>
+          publicRouteStateReceipt("invite", "zh", record),
+        );
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    const receipt = serialized.checks[0]!;
+    expect(receipt.status).toBe("fail");
+    expect(receipt.receiptStatus).toBe("mixed-unobserved");
+    expect(receipt.unobservedStates).toEqual(["error"]);
+    expect(receipt.verifiedStates).toEqual([]);
+    expect(receipt.pendingStates).toEqual(["normal"]);
+    expect(receipt.notApplicableStates).toEqual(["empty", "permission"]);
+    const errorState = (
+      receipt.routeStates as Record<string, Record<string, unknown>>
+    ).error!;
+    expect(errorState.status).toBe("unobserved");
+    expect(errorState.missingTokenAlertVerified).toBe(false);
+    expect(errorState.reason).toBe("source-check-not-executed");
+    expect(errorState.sourceChecks).toEqual([
+      {
+        check: "anonymous:/invite:zh",
+        status: "not-executed",
+        reason: "source-check-not-executed",
+      },
+    ]);
+  });
+
+  it("propagates a pending coveredBy source as pending without marking verified or failing", async () => {
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-pending-source-repro",
+      async (_browser, _cfg, record) => {
+        await record("anonymous:/invite:zh", async () => ({
+          status: "pending",
+          reason: "invite-probe-deferred",
+        }));
+        await record("anonymous:matrix:route-state:invite:zh", async () =>
+          publicRouteStateReceipt("invite", "zh", record),
+        );
+      },
+    );
+
+    expect(caughtError).toBeNull();
+    expect(serialized.status).toBe("pending");
+    expect(serialized.pendingChecks).toEqual([
+      "anonymous:/invite:zh",
+      "anonymous:matrix:route-state:invite:zh",
+    ]);
+    const receipt = serialized.checks[1]!;
+    expect(receipt.status).toBe("pending");
+    expect(receipt.receiptStatus).toBe("mixed-pending");
+    expect(receipt.pendingStates).toEqual(["normal", "error"]);
+    expect(receipt.failedStates).toEqual([]);
+    expect(receipt.unobservedStates).toEqual([]);
+    const errorState = (
+      receipt.routeStates as Record<string, Record<string, unknown>>
+    ).error!;
+    expect(errorState.status).toBe("pending");
+    expect(errorState.missingTokenAlertVerified).toBe(false);
+    expect(errorState.sourceChecks).toEqual([
+      {
+        check: "anonymous:/invite:zh",
+        status: "pending",
+        reason: "invite-probe-deferred",
+      },
+    ]);
+  });
+
+  it("enforces all-pass multi-reference semantics on operations, login, path receipts, detail, and tripExports while keeping normal entries independent", async () => {
+    const operationsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "operations",
+    ) as PathEntry;
+    const tripRecordsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "tripRecords",
+    ) as PathEntry;
+
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-multi-ref-and-subcase-repro",
+      async (_browser, _cfg, record) => {
+        // 1. Login: normal passes (2/2), permission fails because 1 of 9 bounces fails.
+        await record("anonymous:/login:zh", async () => ({ locale: "zh" }));
+        await record(
+          "matrix:login-redirect-uri-preserved-across-locale",
+          async () => ({ status: "verified" }),
+        );
+        for (const bounceCheck of REDIRECT_URI_BOUNCE_CHECKS) {
+          if (bounceCheck === "matrix:redirect-uri-bounce:tripRecords") {
+            await record(bounceCheck, async () => {
+              throw new Error("redirect-bounce-uri-mismatch");
+            });
+          } else {
+            await record(bounceCheck, async () => ({ noSessionCookie: true }));
+          }
+        }
+        await record("anonymous:matrix:route-state:login:zh", async () =>
+          publicRouteStateReceipt("login", "zh", record),
+        );
+
+        // 2. Operations: normal passes, invalid passes, window fails -> dualCardAlertsVerified=false.
+        const { page: opsPage } = createShellPageStub({
+          headings: {
+            "/reports/operations": {
+              zh: MATRIX_COPY.zh.operations,
+              en: MATRIX_COPY.en.operations,
+            },
+          },
+          apiData: { items: [] },
+          textNodeCounts: { [MATRIX_COPY.en.empty]: 2 },
+        });
+        await record("viewer:matrix:operations:en", () =>
+          pathApplicable(
+            opsPage,
+            CFG,
+            operationsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        await record("viewer:invalid:en", async () => ({ apiStatus: 400 }));
+        await record("viewer:window:en", async () => {
+          throw new Error("report-rejection-code");
+        });
+        await record("viewer:matrix:route-state:operations:en", () =>
+          pathRouteStateReceipt(
+            opsPage,
+            CFG,
+            operationsEntry,
+            "en",
+            createExpectImpl(),
+            "viewer",
+            record,
+          ),
+        );
+
+        // 3. TripRecords: normal entry passes independently, bounce failed -> permission=fail,
+        // verifiedSubcases=[], failedSubcases populated, pendingSubcases preserved.
+        const { page: tripRecordsPage } = createShellPageStub({
+          headings: {
+            "/trip-records": {
+              zh: MATRIX_COPY.zh.tripRecords,
+              en: MATRIX_COPY.en.tripRecords,
+            },
+          },
+          apiGetHandler: (url) =>
+            url.searchParams.has("month")
+              ? {
+                  status: 400,
+                  body: { error: { code: "AGENCY_QUERY_INVALID" } },
+                }
+              : {
+                  status: 200,
+                  body: {
+                    data: { items: [], total: 0, page: 1, page_size: 50 },
+                  },
+                },
+          textNodeCounts: { [MATRIX_COPY.en.empty]: 1 },
+          alertText: MATRIX_COPY.en.queryInvalid,
+        });
+        await record("viewer:matrix:tripRecords:en", () =>
+          pathApplicable(
+            tripRecordsPage,
+            CFG,
+            tripRecordsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        await record("viewer:matrix:route-state:tripRecords:en", () =>
+          pathRouteStateReceipt(
+            tripRecordsPage,
+            CFG,
+            tripRecordsEntry,
+            "en",
+            createExpectImpl(),
+            "viewer",
+            record,
+          ),
+        );
+
+        // 4. TripRecordDetail: viewer:detail:en failed -> normal=fail while direct 404 error=verified.
+        await record("viewer:detail:en", async () => {
+          throw new Error("detail-locale-refresh-sha");
+        });
+        const { page: detailPage } = createShellPageStub({
+          headings: {
+            [`/trip-records/${MISSING_RECORD_ID}`]: {
+              zh: MATRIX_COPY.zh.tripRecordDetail,
+              en: MATRIX_COPY.en.tripRecordDetail,
+            },
+          },
+          apiGetHandler: () => ({
+            status: 404,
+            body: {
+              error: {
+                code: "AGENCY_TRIP_RECORD_NOT_FOUND",
+                message: "Trip record was not found.",
+              },
+            },
+          }),
+          alertText: MATRIX_COPY.en.detailNotFound,
+        });
+        await record("viewer:matrix:route-state:tripRecordDetail:en", () =>
+          tripRecordDetailRouteStateReceipt(
+            detailPage,
+            CFG,
+            "viewer",
+            "en",
+            createExpectImpl(),
+            record,
+          ),
+        );
+
+        // 5. TripExports: viewer:matrix:tripExports-forbidden:en never ran (e.g. viewer skipped),
+        // even if a fake passing viewer receipt existed -> exporter permission MUST be unobserved!
+        await record("exporter:matrix:tripExports:en", async () => ({
+          routeState: "normal",
+        }));
         const { page: exporterPage } = createShellPageStub({
           headings: {
             "/trip-records/exports": {
@@ -2246,41 +2921,631 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             "exporter",
             "en",
             createExpectImpl(),
+            record,
           ),
         );
       },
     );
 
-    expect(caughtError).toBeNull();
-    expect(serialized.status).toBe("pass");
-    expect(serialized.pendingChecks).toBeUndefined();
-    expect(serialized.checks[0]).toMatchObject({
-      status: "pass",
-      receiptStatus: "verified-with-not-applicable",
-      notApplicableStates: ["empty", "error"],
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    const byCheck = new Map(
+      serialized.checks.map((item) => [item.check as string, item]),
+    );
+
+    // Independent normal entries remain pass.
+    expect(byCheck.get("viewer:matrix:operations:en")?.status).toBe("pass");
+    expect(byCheck.get("viewer:matrix:tripRecords:en")?.status).toBe("pass");
+
+    // Login: normal verified (2/2), permission failed (1 of 9 bounces failed).
+    const loginReceipt = byCheck.get("anonymous:matrix:route-state:login:zh")!;
+    expect(loginReceipt.status).toBe("fail");
+    expect(loginReceipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "not-applicable",
+      error: "pending",
+      permission: "fail",
     });
-    expect(serialized.checks[1]).toMatchObject({
-      status: "pass",
-      receiptStatus: "verified",
-      notApplicableStates: [],
+
+    // Operations: error failed because 1 of 2 rejection checks failed; 503 pending preserved.
+    const opsReceipt = byCheck.get("viewer:matrix:route-state:operations:en")!;
+    expect(opsReceipt.status).toBe("fail");
+    expect(opsReceipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "verified",
+      error: "fail",
+      permission: "pending",
+    });
+    const opsError = (
+      opsReceipt.routeStates as Record<string, Record<string, unknown>>
+    ).error!;
+    expect(opsError.dualCardAlertsVerified).toBe(false);
+    expect(opsError.sourceChecks).toEqual([
+      { check: "viewer:invalid:en", status: "pass" },
+      {
+        check: "viewer:window:en",
+        status: "fail",
+        reason: "report-rejection-code",
+      },
+    ]);
+    expect(opsError.pendingSubcases).toHaveLength(1);
+
+    // TripRecords: bounce failed -> permission=fail, verifiedSubcases empty, 403 pending preserved.
+    const tripRecordsReceipt = byCheck.get(
+      "viewer:matrix:route-state:tripRecords:en",
+    )!;
+    expect(tripRecordsReceipt.status).toBe("fail");
+    expect(tripRecordsReceipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "verified",
+      error: "verified",
+      permission: "fail",
+    });
+    const tripRecordsPerm = (
+      tripRecordsReceipt.routeStates as Record<string, Record<string, unknown>>
+    ).permission!;
+    expect(tripRecordsPerm.verifiedSubcases).toEqual([]);
+    expect(tripRecordsPerm.failedSubcases).toEqual([
+      expect.objectContaining({
+        subcase: "unauthenticated-redirect-uri-bounce",
+        status: "fail",
+        coveredBy: "matrix:redirect-uri-bounce:tripRecords",
+      }),
+    ]);
+    expect(tripRecordsPerm.pendingSubcases).toHaveLength(1);
+
+    // TripRecordDetail: normal failed, direct 404 error still verified.
+    const detailReceipt = byCheck.get(
+      "viewer:matrix:route-state:tripRecordDetail:en",
+    )!;
+    expect(detailReceipt.status).toBe("fail");
+    expect(detailReceipt.stateStatuses).toEqual({
+      normal: "fail",
+      empty: "not-applicable",
+      error: "verified",
+      permission: "pending",
+    });
+
+    // Exporter tripExports: viewer 403 never executed -> permission unobserved, receipt fail.
+    const exporterReceipt = byCheck.get(
+      "exporter:matrix:route-state:tripExports:en",
+    )!;
+    expect(exporterReceipt.status).toBe("fail");
+    expect(exporterReceipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "verified",
+      error: "verified",
+      permission: "unobserved",
+    });
+    const exporterPerm = (
+      exporterReceipt.routeStates as Record<string, Record<string, unknown>>
+    ).permission!;
+    expect(exporterPerm.sourceChecks).toEqual([
+      { check: "matrix:redirect-uri-bounce:tripExports", status: "pass" },
+      {
+        check: "viewer:matrix:tripExports-forbidden:en",
+        status: "not-executed",
+        reason: "source-check-not-executed",
+      },
+    ]);
+  });
+
+  // End-to-end offline replay through the exact shared-dev-locale.mjs main()
+  // -> probe() -> publicEntries() -> unauthenticatedPathMatrix() -> save() ->
+  // readFileSync() path with only @playwright/test mocked.
+  it("replays shared-dev-locale.mjs main() offline and marks invite:zh receipt error fail when anonymous:/invite:zh fails", async () => {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-main-repro-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_main",
+      orderId: "order_fixture_main",
+      tripId: "trip_fixture_main",
+      serviceDate: "2026-11-20",
+    };
+    const nextEnv: Record<string, string | undefined> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990002",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+      OPS_DEV_TEST_INVITEE_EMAIL: undefined,
+      OPS_DEV_AGENCY_VIEWER_PASSWORD: undefined,
+      OPS_DEV_AGENCY_EXPORTER_PASSWORD: undefined,
+      AGENCY_ID_TOKEN: undefined,
+    };
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), { recursive: true });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: { agency: { origin: CFG.origin } },
+      }),
+    );
+    for (const [key, value] of Object.entries(nextEnv)) {
+      savedEnv[key] = process.env[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+
+    const createPublicPageStub = () => {
+      let currentUrl = new URL(CFG.origin);
+      let activeLocale: Locale = "zh";
+      const page: Record<string, unknown> = {
+        url: () => currentUrl.toString(),
+        goto: async (target: string) => {
+          const requested = new URL(target);
+          if (
+            requested.pathname !== "/login" &&
+            requested.pathname !== "/invite"
+          ) {
+            currentUrl = new URL(
+              `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+              CFG.origin,
+            );
+          } else {
+            currentUrl = requested;
+          }
+          return {
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          };
+        },
+        reload: async () => ({
+          status: () => 200,
+          headers: () => ({ "x-drts-candidate-sha": headSha }),
+        }),
+        setViewportSize: async () => {},
+        waitForTimeout: async () => {},
+        keyboard: { press: async () => {} },
+        evaluate: async () => true,
+        context: () => ({
+          addCookies: async (
+            cookies: Array<{ name: string; value: string }>,
+          ) => {
+            if (cookies.some((c) => c.name === "drts-locale-v2")) {
+              activeLocale = "zh";
+            }
+          },
+        }),
+        locator: (selector: string) => {
+          if (selector === "html") {
+            return {
+              __attr: () => toHtmlLang(activeLocale),
+              getAttribute: async (attr: string) =>
+                attr === "lang" ? toHtmlLang(activeLocale) : null,
+            };
+          }
+          if (selector === "main") {
+            return {
+              getByRole: (role: string) => {
+                if (role !== "alert") return { __count: () => 0 };
+                // Reproduce exact failure: /invite in zh misses the invalid-invite alert,
+                // while /invite in en renders the expected invalid-invite alert.
+                if (
+                  currentUrl.pathname === "/invite" &&
+                  activeLocale === "zh"
+                ) {
+                  return {
+                    __text: () => null,
+                    __textErrorCode: "missing-token-alert-absent",
+                  };
+                }
+                if (
+                  currentUrl.pathname === "/invite" &&
+                  activeLocale === "en"
+                ) {
+                  return {
+                    __text: () =>
+                      "Invalid invitation link. Please contact the platform administrator.",
+                  };
+                }
+                return { __text: () => null };
+              },
+            };
+          }
+          return {};
+        },
+        getByRole: (
+          role: string,
+          opts?: { name?: string | RegExp; exact?: boolean },
+        ) => {
+          const name = opts?.name;
+          if (role === "button") {
+            if (
+              name === "切換語言至 English" ||
+              name === "Switch language to Traditional Chinese"
+            ) {
+              return {
+                click: async () => {
+                  activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                },
+              };
+            }
+            return {
+              focus: async () => {},
+              evaluate: async () => ({
+                focused: true,
+                visible: true,
+                inViewport: true,
+              }),
+            };
+          }
+          if (role === "heading") {
+            const expectedHeading =
+              currentUrl.pathname === "/login"
+                ? MATRIX_COPY[activeLocale].loginTitle
+                : MATRIX_COPY[activeLocale].inviteTitle;
+            return { __matches: name === expectedHeading };
+          }
+          if (role === "link") {
+            if (currentUrl.pathname === "/login") {
+              const redirectUri =
+                currentUrl.searchParams.get("redirect_uri") ?? "/";
+              return {
+                getAttribute: async () =>
+                  `/api/auth/agency/login?redirect_uri=${encodeURIComponent(redirectUri)}`,
+              };
+            }
+            if (currentUrl.pathname === "/invite") {
+              const token = currentUrl.searchParams.get("token");
+              return {
+                getAttribute: async () =>
+                  token ? `/api/auth/agency/login?token=${token}` : null,
+              };
+            }
+            return { getAttribute: async () => null };
+          }
+          return {};
+        },
+      };
+      return page;
+    };
+
+    launchMock.mockImplementationOnce(async () => ({
+      newContext: async () => ({
+        setDefaultTimeout: () => {},
+        setDefaultNavigationTimeout: () => {},
+        newPage: async () => createPublicPageStub(),
+        close: async () => {},
+      }),
+      close: async () => {},
+    }));
+
+    let caughtError: Error | null = null;
+    try {
+      process.chdir(tmpDir);
+      try {
+        await runLocaleProbeMain();
+      } catch (error) {
+        caughtError = error as Error;
+      }
+      const raw = readFileSync(
+        join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+        "utf8",
+      );
+      const serialized = JSON.parse(raw) as {
+        status: string;
+        checks: Array<Record<string, unknown>>;
+      };
+      expect(caughtError?.message).toBe("probe-has-failed-checks");
+      expect(serialized.status).toBe("fail");
+
+      const byCheck = new Map(
+        serialized.checks.map((item) => [item.check as string, item]),
+      );
+      expect(byCheck.get("anonymous:/invite:zh")).toEqual({
+        check: "anonymous:/invite:zh",
+        status: "fail",
+        reason: "missing-token-alert-absent",
+      });
+      expect(byCheck.get("anonymous:/invite:en")?.status).toBe("pass");
+
+      // Failed anonymous:/invite:zh -> invite:zh receipt error is fail (never verified).
+      const inviteZhReceipt = byCheck.get(
+        "anonymous:matrix:route-state:invite:zh",
+      )!;
+      expect(inviteZhReceipt.status).toBe("fail");
+      expect(
+        (inviteZhReceipt.routeStates as Record<string, Record<string, unknown>>)
+          .error,
+      ).toMatchObject({
+        status: "fail",
+        coveredBy: "anonymous:/invite:zh",
+        missingTokenAlertVerified: false,
+        reason: "source-check-failed",
+        sourceChecks: [
+          {
+            check: "anonymous:/invite:zh",
+            status: "fail",
+            reason: "missing-token-alert-absent",
+          },
+        ],
+      });
+
+      // Passing anonymous:/invite:en -> invite:en receipt error stays verified.
+      const inviteEnReceipt = byCheck.get(
+        "anonymous:matrix:route-state:invite:en",
+      )!;
+      expect(inviteEnReceipt.status).toBe("pending");
+      expect(
+        (inviteEnReceipt.routeStates as Record<string, Record<string, unknown>>)
+          .error,
+      ).toMatchObject({
+        status: "verified",
+        coveredBy: "anonymous:/invite:en",
+        missingTokenAlertVerified: true,
+      });
+
+      // Passing login + all 9 bounces -> login:zh normal/permission stay verified.
+      const loginZhReceipt = byCheck.get(
+        "anonymous:matrix:route-state:login:zh",
+      )!;
+      expect(loginZhReceipt.status).toBe("pending");
+      expect(loginZhReceipt.stateStatuses).toEqual({
+        normal: "verified",
+        empty: "not-applicable",
+        error: "pending",
+        permission: "verified",
+      });
+    } finally {
+      process.chdir(originalCwd);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveCoveredBy cross-reference semantics", () => {
+  it("handles pass, fail, pending, not-executed, and missing sourceResults for single references", () => {
+    expect(
+      resolveCoveredBy(
+        createPassingSourceMap(["anonymous:/invite:zh"]),
+        "anonymous:/invite:zh",
+      ),
+    ).toEqual({
+      status: "verified",
+      sourceChecks: [{ check: "anonymous:/invite:zh", status: "pass" }],
+    });
+
+    expect(
+      resolveCoveredBy(
+        new Map([
+          [
+            "anonymous:/invite:zh",
+            {
+              check: "anonymous:/invite:zh",
+              status: "fail",
+              reason: "missing-token-alert-absent",
+            },
+          ],
+        ]),
+        "anonymous:/invite:zh",
+      ),
+    ).toEqual({
+      status: "fail",
+      reason: "source-check-failed",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "fail",
+          reason: "missing-token-alert-absent",
+        },
+      ],
+    });
+
+    expect(
+      resolveCoveredBy(
+        new Map([
+          [
+            "anonymous:/invite:zh",
+            {
+              check: "anonymous:/invite:zh",
+              status: "pending",
+              reason: "awaiting-sample",
+            },
+          ],
+        ]),
+        "anonymous:/invite:zh",
+      ),
+    ).toEqual({
+      status: "pending",
+      reason: "source-check-pending",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "pending",
+          reason: "awaiting-sample",
+        },
+      ],
+    });
+
+    expect(resolveCoveredBy(new Map(), "anonymous:/invite:zh")).toEqual({
+      status: "unobserved",
+      reason: "source-check-not-executed",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "not-executed",
+          reason: "source-check-not-executed",
+        },
+      ],
+    });
+
+    expect(resolveCoveredBy(undefined, "anonymous:/invite:zh")).toEqual({
+      status: "unobserved",
+      reason: "source-results-unavailable",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "not-executed",
+          reason: "source-results-unavailable",
+        },
+      ],
     });
   });
 
-  it("buildRouteStateReceipt rejects unknown state statuses instead of silently passing", () => {
-    expect(() =>
-      buildRouteStateReceipt({
-        routeKey: "home",
-        path: "/",
-        locale: "en",
-        role: "viewer",
-        routeStates: {
-          normal: { status: "verified" },
-          empty: { status: "applicable" },
-          error: { status: "pending" },
-          permission: { status: "verified" },
+  it("enforces fail > unobserved > pending > verified precedence for multi-reference coveredBy arrays", () => {
+    const refs = ["viewer:invalid:en", "viewer:window:en"];
+    expect(
+      resolveCoveredBy(
+        [
+          { check: "viewer:invalid:en", status: "pass" },
+          { check: "viewer:window:en", status: "pass" },
+        ],
+        refs,
+      ).status,
+    ).toBe("verified");
+
+    expect(
+      resolveCoveredBy(
+        [
+          { check: "viewer:invalid:en", status: "pass" },
+          {
+            check: "viewer:window:en",
+            status: "fail",
+            reason: "report-rejection-code",
+          },
+        ],
+        refs,
+      ).status,
+    ).toBe("fail");
+
+    expect(
+      resolveCoveredBy(
+        [
+          {
+            check: "viewer:invalid:en",
+            status: "fail",
+            reason: "report-rejection-code",
+          },
+        ],
+        refs,
+      ).status,
+    ).toBe("fail");
+
+    expect(
+      resolveCoveredBy(
+        [
+          {
+            check: "viewer:invalid:en",
+            status: "pending",
+            reason: "deferred-check",
+          },
+        ],
+        refs,
+      ).status,
+    ).toBe("unobserved");
+
+    expect(
+      resolveCoveredBy(
+        [
+          { check: "viewer:invalid:en", status: "pass" },
+          {
+            check: "viewer:window:en",
+            status: "pending",
+            reason: "deferred-check",
+          },
+        ],
+        refs,
+      ).status,
+    ).toBe("pending");
+
+    expect(resolveCoveredBy(new Map(), []).status).toBe("unobserved");
+  });
+
+  it("rejects route-state receipts as verification sources and sanitizes unsafe error text", () => {
+    const withReceiptPass = new Map<string, Record<string, unknown>>([
+      [
+        "viewer:matrix:route-state:tripExports:en",
+        {
+          check: "viewer:matrix:route-state:tripExports:en",
+          status: "pass",
+          routeStates: {},
         },
-      }),
-    ).toThrow("invalid-route-state-empty");
+      ],
+      [
+        "disguised-receipt-check",
+        {
+          check: "disguised-receipt-check",
+          status: "pass",
+          receiptStatus: "verified",
+        },
+      ],
+      [
+        "anonymous:/invite:zh",
+        {
+          check: "anonymous:/invite:zh",
+          status: "fail",
+          reason: "Error: Bearer secret_token https://internal.example/pii",
+        },
+      ],
+    ]);
+
+    expect(
+      resolveCoveredBy(
+        withReceiptPass,
+        "viewer:matrix:route-state:tripExports:en",
+      ),
+    ).toEqual({
+      status: "fail",
+      reason: "receipt-cannot-reference-receipt-as-source",
+      sourceChecks: [
+        {
+          check: "viewer:matrix:route-state:tripExports:en",
+          status: "fail",
+          reason: "receipt-cannot-reference-receipt-as-source",
+        },
+      ],
+    });
+
+    expect(
+      resolveCoveredBy(withReceiptPass, "disguised-receipt-check"),
+    ).toEqual({
+      status: "fail",
+      reason: "receipt-cannot-reference-receipt-as-source",
+      sourceChecks: [
+        {
+          check: "disguised-receipt-check",
+          status: "fail",
+          reason: "receipt-cannot-reference-receipt-as-source",
+        },
+      ],
+    });
+
+    const sanitized = resolveCoveredBy(withReceiptPass, "anonymous:/invite:zh");
+    expect(sanitized).toEqual({
+      status: "fail",
+      reason: "source-check-failed",
+      sourceChecks: [
+        {
+          check: "anonymous:/invite:zh",
+          status: "fail",
+          reason: "source-check-failed",
+        },
+      ],
+    });
+    expect(JSON.stringify(sanitized)).not.toContain("secret_token");
+    expect(JSON.stringify(sanitized)).not.toContain("internal.example");
   });
 });
 
