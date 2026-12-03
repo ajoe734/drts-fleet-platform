@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   assertNoLeakedSecretsInEvidence,
@@ -5,6 +6,7 @@ import {
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
+  resolveSiblingScriptPath,
   syntheticEntrySlug,
   syntheticRunId,
   syntheticStaffPassword,
@@ -140,6 +142,20 @@ describe("parseSessionResponse", () => {
     expect(() =>
       parseSessionResponse({ data: { active: false, identity: { principalId: "p", realm: "partner", actorType: "partner_user" } } }),
     ).toThrow(/contract shape/);
+  });
+});
+
+describe("resolveSiblingScriptPath", () => {
+  it("resolves a sibling file relative to the calling module's own URL", () => {
+    const moduleUrl = "file:///repo/tests/e2e/fleet-human-role-hosted/fleet-human-roles.ts";
+    expect(resolveSiblingScriptPath(moduleUrl, "./mailbox-invite.py")).toBe(
+      "/repo/tests/e2e/fleet-human-role-hosted/mailbox-invite.py",
+    );
+  });
+
+  it("matches fileURLToPath(import.meta.url) for this very test file, proving it needs no dirname global", () => {
+    const thisFile = fileURLToPath(import.meta.url);
+    expect(resolveSiblingScriptPath(import.meta.url, "./protocol.test.ts")).toBe(thisFile);
   });
 });
 
