@@ -6,6 +6,7 @@ import {
   combineRunFailures,
   describeCleanupFailures,
   maskLines,
+  parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
@@ -135,6 +136,25 @@ describe("parseInviteIssuedResponse", () => {
         },
       }),
     ).toThrow(/contract shape/);
+  });
+});
+
+describe("parseInviteIssuedIds", () => {
+  it("extracts ids even when the envelope is otherwise missing expiresAt -- cleanup must still register", () => {
+    expect(
+      parseInviteIssuedIds({
+        data: {
+          invitation: { invitationId: "inv_1" },
+          member: { membershipId: "mem_1" },
+        },
+      }),
+    ).toEqual({ invitationId: "inv_1", membershipId: "mem_1" });
+  });
+
+  it("returns null, not a throw, when there is genuinely no id to register", () => {
+    expect(parseInviteIssuedIds({ data: {} })).toBeNull();
+    expect(parseInviteIssuedIds(null)).toBeNull();
+    expect(parseInviteIssuedIds({})).toBeNull();
   });
 });
 

@@ -81,6 +81,33 @@ export interface InviteIssuedShape {
   deliveryOutcome: "sent" | "unavailable" | "failed";
 }
 
+export interface InviteIssuedIds {
+  invitationId: string;
+  membershipId: string;
+}
+
+/** Lenient extraction of just the ids a 201 response already proves were
+ * created, usable even when the full envelope (parseInviteIssuedResponse)
+ * would reject the same response for a missing/invalid field elsewhere
+ * (e.g. expiresAt): the server already created a real invitation and
+ * membership once 201 is returned, so cleanup must be registrable from
+ * these ids before the stricter shape check runs, not only after it
+ * succeeds -- otherwise a shape defect in an unrelated field would leak
+ * the real invitation/membership this run caused to exist. */
+export function parseInviteIssuedIds(body: unknown): InviteIssuedIds | null {
+  const data = (body as { data?: Record<string, unknown> } | null)?.data;
+  const invitation = data?.invitation as Record<string, unknown> | undefined;
+  const member = data?.member as Record<string, unknown> | undefined;
+  if (
+    typeof invitation?.invitationId !== "string" ||
+    !invitation.invitationId ||
+    typeof member?.membershipId !== "string" ||
+    !member.membershipId
+  )
+    return null;
+  return { invitationId: invitation.invitationId, membershipId: member.membershipId };
+}
+
 /** Validates the real inviteFleetStaff envelope shape against its contract.
  * `expiresAt` is required: the mailbox observer binds the mail it selects
  * to this exact value (see requireMatchingInvitationExpiry), so a stale

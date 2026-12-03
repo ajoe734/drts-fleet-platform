@@ -48,8 +48,10 @@
  *   persona created by this run -- that would be a new account; see
  *   resolveSecondFleetPartnerId/expectOtherFleetDashboardDenied). Its
  *   ownership is verified via the authoritative platform-admin business
- *   record first; when no such pre-approved fixture is configured, this
- *   check fails closed instead of fabricating one.
+ *   record first, and before any write this run makes (including this
+ *   run's own Fleet partner): when no such pre-approved fixture is
+ *   configured or it no longer verifies, the whole run ends there with
+ *   concrete missing-input evidence instead of fabricating one.
  * - Every pending invitation/membership/entry/Fleet partner this run
  *   itself creates is registered for cleanup at the moment it is created,
  *   so a mid-run abort still runs bounded cleanup (see runBoundedCleanup in
@@ -65,6 +67,7 @@ import {
   assertNoLeakedSecretsInEvidence,
   combineRunFailures,
   maskLines,
+  parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
@@ -296,10 +299,16 @@ async function createDisposableEntry(
     throw new Error(`Creating the disposable partner entry returned HTTP ${result.status}`);
 }
 
+/** `onIssued` fires with the lenient (ids-only) parse the moment a 201 is
+ * confirmed -- before the stricter `parseInviteIssuedResponse` below, which
+ * can still reject the response for an unrelated field. The caller uses it
+ * to register this real, server-created invitation/membership for cleanup
+ * immediately, so a later shape-validation failure never leaks it. */
 async function inviteFleetStaff(
   config: Config,
   adminToken: string,
   input: { fleetPartnerId: string; entrySlug: string; email: string; roleCode: string },
+  onIssued?: (ids: { invitationId: string; membershipId: string }) => void,
 ): Promise<InviteIssuedShape> {
   const stepUpReference = await issueStepUp(
     config,
@@ -322,6 +331,8 @@ async function inviteFleetStaff(
     },
   );
   if (result.status !== 201) throw new Error(`Inviting ${input.roleCode} returned HTTP ${result.status}`);
+  const ids = parseInviteIssuedIds(result.body);
+  if (ids) onIssued?.(ids);
   return parseInviteIssuedResponse(result.body);
 }
 
@@ -760,6 +771,23 @@ async function main(): Promise<void> {
   try {
     const recipientEmail = resolveRecipientEmail();
     const adminToken = await mintAdminSession(config);
+
+    // Fail closed before any write below: a real cross-fleet negative
+    // control needs an already-existing, already-approved second Fleet
+    // partner id from outside this run (this run creates no second Fleet
+    // partner and no fourth persona -- that would be a new account, which
+    // this task's own prompt forbids). If that pre-approved fixture is not
+    // configured or no longer verifies as a real, active business record,
+    // this ends the run here, before this run's own Fleet partner/entries/
+    // personas are created, with concrete missing-input evidence instead
+    // of silently proceeding without isolation coverage.
+    const secondFleetPartnerId = resolveSecondFleetPartnerId();
+    if (!secondFleetPartnerId)
+      throw new Error(
+        "Missing input: no pre-approved second Fleet partner fixture is configured (FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID unset); failing closed before any write rather than creating a new Fleet partner/account",
+      );
+    await verifySecondFleetPartnerFixture(config, adminToken, secondFleetPartnerId);
+
     const fleetPartnerId = await createDisposableFleetPartner(config, adminToken, runId);
     registerCleanup(`deactivate fleet partner (${fleetPartnerId})`, () =>
       deactivateFleetPartner(config, adminToken, fleetPartnerId),
@@ -806,25 +834,29 @@ async function main(): Promise<void> {
       roleCode: string,
       password: string,
     ): Promise<{ token: string; principalId: string; membershipId: string }> {
-      const issued = await inviteFleetStaff(config, adminToken, {
-        fleetPartnerId: targetFleetPartnerId,
-        entrySlug,
-        email: recipientEmail,
-        roleCode,
-      });
-      // Registered immediately on issuance (membership/invitation already
-      // exist server-side at this point) so a failure anywhere below --
-      // including after accept but before login resolves a session -- still
-      // leaves this persona's pending invitation/membership/sessions bounded
-      // for cleanup. deactivateFleetStaffMembership revokes all three in one
-      // transaction regardless of acceptance state, so calling it is safe
-      // even if this persona never advances past this line.
-      registerCleanup(`deactivate member (${roleCode} @ ${entrySlug})`, () =>
-        deactivateMember(config, adminToken, {
-          fleetPartnerId: targetFleetPartnerId,
-          entrySlug,
-          membershipId: issued.membershipId,
-        }),
+      const issued = await inviteFleetStaff(
+        config,
+        adminToken,
+        { fleetPartnerId: targetFleetPartnerId, entrySlug, email: recipientEmail, roleCode },
+        // Fires the instant the 201 is confirmed, before the stricter
+        // parseInviteIssuedResponse below can reject the response for an
+        // unrelated field (e.g. a missing expiresAt): the membership
+        // already exists server-side once 201 is returned, so cleanup
+        // must be registered here, not after inviteFleetStaff's own
+        // return, or a shape defect elsewhere would leak it uncleaned.
+        // deactivateFleetStaffMembership revokes the pending
+        // invitation/membership/sessions in one transaction regardless of
+        // acceptance state, so calling it is safe even if this persona
+        // never advances past this line (including after accept but
+        // before login resolves a session).
+        (ids) =>
+          registerCleanup(`deactivate member (${roleCode} @ ${entrySlug})`, () =>
+            deactivateMember(config, adminToken, {
+              fleetPartnerId: targetFleetPartnerId,
+              entrySlug,
+              membershipId: ids.membershipId,
+            }),
+          ),
       );
       if (issued.deliveryOutcome !== "sent")
         throw new Error(`Invitation for ${roleCode} at ${entrySlug} was not sent (outcome=${issued.deliveryOutcome})`);
@@ -866,29 +898,17 @@ async function main(): Promise<void> {
     await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
     findings.role_differences = "admin/ops/finance positive+negative read checks passed";
 
-    // Cross-fleet isolation, proven against a real, pre-existing second
-    // Fleet partner rather than a fabricated driver id: a fabricated id's
-    // 404 cannot distinguish "missing" from "owned by another real Fleet
-    // partner" (see the gap this replaces). This run creates no second
-    // Fleet partner and no fourth persona -- that would be a new account,
-    // which this task's own prompt forbids -- so the second fleet can only
-    // come from an already-approved fixture outside this run. Ownership is
-    // verified via the authoritative platform-admin business record (not
-    // merely an echoed selector) before Fleet A's existing admin persona is
-    // denied that same real record with the dedicated fleet-scope code. An
-    // unknown id, a same-fleet role denial, or a merely-empty list would
-    // not count as a pass; when no such fixture is configured, this fails
-    // closed before any write instead of fabricating ownership.
-    const secondFleetPartnerId = resolveSecondFleetPartnerId();
-    if (secondFleetPartnerId) {
-      await verifySecondFleetPartnerFixture(config, adminToken, secondFleetPartnerId);
-      await expectOtherFleetDashboardDenied(config, adminPersona.token!, secondFleetPartnerId);
-      findings.cross_partner_denied =
-        "pre-approved second Fleet partner's real business record verified via platform-admin readback; fleet A's existing persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
-    } else {
-      findings.cross_partner_denied =
-        "unavailable: no pre-approved second Fleet partner fixture is configured (FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID unset); failing closed rather than creating a new Fleet partner/account";
-    }
+    // Cross-fleet isolation, proven against the real, pre-existing second
+    // Fleet partner whose ownership was already verified above (before any
+    // write this run makes) rather than a fabricated driver id: a
+    // fabricated id's 404 cannot distinguish "missing" from "owned by
+    // another real Fleet partner" (see the gap this replaces). Fleet A's
+    // existing admin persona is denied that same real, different-fleet
+    // record with the dedicated fleet-scope code -- never an unknown id, a
+    // same-fleet role denial, or a merely-empty list.
+    await expectOtherFleetDashboardDenied(config, adminPersona.token!, secondFleetPartnerId);
+    findings.cross_partner_denied =
+      "pre-approved second Fleet partner's real business record verified via platform-admin readback before any write; fleet A's existing persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
 
     await probeManageFleetHumanRoleDenial(config, adminToken, {
       fleetPartnerId,
@@ -902,18 +922,18 @@ async function main(): Promise<void> {
     // accepted; the mailbox is still polled so the negative assertion
     // exercises the real accept-with-password rejection path, not just the
     // revoke call's own 200.
-    const revokeIssued = await inviteFleetStaff(config, adminToken, {
-      fleetPartnerId,
-      entrySlug: revokeEntry,
-      email: recipientEmail,
-      roleCode: "fleet_partner_ops",
-    });
-    registerCleanup(`deactivate member (revoke-lifecycle @ ${revokeEntry})`, () =>
-      deactivateMember(config, adminToken, {
-        fleetPartnerId,
-        entrySlug: revokeEntry,
-        membershipId: revokeIssued.membershipId,
-      }),
+    const revokeIssued = await inviteFleetStaff(
+      config,
+      adminToken,
+      { fleetPartnerId, entrySlug: revokeEntry, email: recipientEmail, roleCode: "fleet_partner_ops" },
+      (ids) =>
+        registerCleanup(`deactivate member (revoke-lifecycle @ ${revokeEntry})`, () =>
+          deactivateMember(config, adminToken, {
+            fleetPartnerId,
+            entrySlug: revokeEntry,
+            membershipId: ids.membershipId,
+          }),
+        ),
     );
     const revokeObservation = pollInvitationMailbox(minUid, revokeIssued.expiresAt);
     minUid = revokeObservation.uid;
