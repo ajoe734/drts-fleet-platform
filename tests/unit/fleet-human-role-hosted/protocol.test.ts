@@ -9,6 +9,7 @@ import {
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
+  requireMatchingInvitationExpiry,
   resolveSiblingScriptPath,
   runBoundedCleanup,
   syntheticEntrySlug,
@@ -91,7 +92,11 @@ describe("assertNoLeakedSecretsInEvidence", () => {
 describe("parseInviteIssuedResponse", () => {
   const valid = {
     data: {
-      invitation: { invitationId: "inv_1", roleCode: "fleet_partner_admin" },
+      invitation: {
+        invitationId: "inv_1",
+        roleCode: "fleet_partner_admin",
+        expiresAt: "2026-12-03T12:00:00.000Z",
+      },
       member: { membershipId: "mem_1", principalId: "prin_1" },
       deliveryOutcome: "sent",
     },
@@ -103,6 +108,7 @@ describe("parseInviteIssuedResponse", () => {
       membershipId: "mem_1",
       principalId: "prin_1",
       roleCode: "fleet_partner_admin",
+      expiresAt: "2026-12-03T12:00:00.000Z",
       deliveryOutcome: "sent",
     });
   });
@@ -117,6 +123,32 @@ describe("parseInviteIssuedResponse", () => {
     expect(() =>
       parseInviteIssuedResponse({ ...valid, data: { ...valid.data, deliveryOutcome: "queued" } }),
     ).toThrow(/contract shape/);
+  });
+
+  it("rejects an envelope missing expiresAt -- the mailbox binding needs it", () => {
+    expect(() =>
+      parseInviteIssuedResponse({
+        data: {
+          invitation: { invitationId: "inv_1", roleCode: "fleet_partner_admin" },
+          member: valid.data.member,
+          deliveryOutcome: "sent",
+        },
+      }),
+    ).toThrow(/contract shape/);
+  });
+});
+
+describe("requireMatchingInvitationExpiry", () => {
+  it("accepts an exact match between the mailbox observation and the issued invitation", () => {
+    expect(() =>
+      requireMatchingInvitationExpiry("2026-12-03T12:00:00.000Z", "2026-12-03T12:00:00.000Z"),
+    ).not.toThrow();
+  });
+
+  it("rejects a mismatch -- e.g. a stale mail left over from an earlier aborted run", () => {
+    expect(() =>
+      requireMatchingInvitationExpiry("2026-12-03T11:00:00.000Z", "2026-12-03T12:00:00.000Z"),
+    ).toThrow(/stale/);
   });
 });
 

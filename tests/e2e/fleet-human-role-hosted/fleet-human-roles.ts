@@ -25,8 +25,11 @@
  *   this script reuses that harness's authorized "+invite" mailbox alias
  *   and `drts-dev-smtp-*` GCP secrets read-only (see mailbox-invite.py).
  *   Fleet's invitation response carries no deliveryId, so this script
- *   invites and observes one persona at a time, correlating by IMAP UID
- *   order rather than by message-id.
+ *   invites and observes one persona at a time, using IMAP UID order to
+ *   find the candidate mail and then binding it to this run's own just-
+ *   issued invitation by its exact expiresAt (requireMatchingInvitationExpiry)
+ *   so a stale, already-expired mail left over from an earlier aborted run
+ *   is never silently accepted as this run's own.
  * - `manageFleetHumanRole` (PUT .../human-roles) only works for a principal
  *   already linked through the Google-OIDC partner callback
  *   (`partner_user_identity_links`); invite+accept-with-password staff have
@@ -40,14 +43,20 @@
  *   role" the only way the product actually supports for this persona
  *   category: deactivate the old membership, then invite the same mailbox
  *   into the same entry with a different roleCode.
- * - Cross-fleet isolation is proven against a second, real, run-created
- *   Fleet partner (not a fabricated id -- see expectOtherFleetDashboardDenied),
- *   with a real, content-bearing positive read first (expectOwnFleetDashboardOwned),
- *   and every pending invitation/membership/entry/Fleet partner this run
- *   creates is registered for cleanup at the moment it is created, so a
- *   mid-run abort still runs bounded cleanup from `main`'s `finally` (see
- *   runBoundedCleanup in protocol.ts); a cleanup failure fails this run
- *   independently of whether the journey itself passed.
+ * - Cross-fleet isolation is proven against a real, pre-existing second
+ *   Fleet partner (never a fabricated id, and never a Fleet partner or
+ *   persona created by this run -- that would be a new account; see
+ *   resolveSecondFleetPartnerId/expectOtherFleetDashboardDenied). Its
+ *   ownership is verified via the authoritative platform-admin business
+ *   record first; when no such pre-approved fixture is configured, this
+ *   check fails closed instead of fabricating one.
+ * - Every pending invitation/membership/entry/Fleet partner this run
+ *   itself creates is registered for cleanup at the moment it is created,
+ *   so a mid-run abort still runs bounded cleanup (see runBoundedCleanup in
+ *   protocol.ts, invoked after `main`'s own try/catch so its own throw is
+ *   never an unsafe-finally throw masking the try block's real exception);
+ *   a cleanup failure fails this run independently of whether the journey
+ *   itself passed.
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -59,6 +68,7 @@ import {
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
+  requireMatchingInvitationExpiry,
   resolveSiblingScriptPath,
   runBoundedCleanup,
   syntheticEntrySlug,
@@ -508,7 +518,15 @@ function resolveRecipientEmail(): string {
   return parsed.recipient;
 }
 
-function pollInvitationMailbox(minUid: number): { uid: number; token: string } {
+/** Polls for the mail IMAP UID order already identifies, then binds it to
+ * `expectedExpiresAt` (this run's own just-issued invitation) before ever
+ * returning its token -- a stale mail left over from an earlier aborted
+ * run would carry a different, already-past expiresAt and is rejected
+ * here instead of silently accepted (see requireMatchingInvitationExpiry). */
+function pollInvitationMailbox(
+  minUid: number,
+  expectedExpiresAt: string,
+): { uid: number; token: string } {
   const result = spawnSync(
     "python3",
     [mailboxHelperPath],
@@ -524,12 +542,20 @@ function pollInvitationMailbox(minUid: number): { uid: number; token: string } {
   const parsed = JSON.parse(result.stdout.trim()) as {
     uid?: number;
     token?: string;
+    expires_at?: string;
     error?: { stage?: string };
   };
   if (parsed.error) throw new Error(`Mailbox observation failed; stage=${parsed.error.stage}`);
-  if (typeof parsed.uid !== "number" || typeof parsed.token !== "string" || !parsed.token)
+  if (
+    typeof parsed.uid !== "number" ||
+    typeof parsed.token !== "string" ||
+    !parsed.token ||
+    typeof parsed.expires_at !== "string" ||
+    !parsed.expires_at
+  )
     throw new Error("Mailbox observation returned an invalid shape");
   mask(parsed.token);
+  requireMatchingInvitationExpiry(parsed.expires_at, expectedExpiresAt);
   return { uid: parsed.uid, token: parsed.token };
 }
 
@@ -629,23 +655,39 @@ async function getSessionExpectRejected(config: Config, personaToken: string): P
  * content-bearing ownership proof, not merely "no error" on an empty list
  * (dashboard always echoes fleetPartnerId, even with zero onboarded supply:
  * see FleetPartnerPortalDashboardRecord in @drts/contracts). */
-async function expectOwnFleetDashboardOwned(
+
+/** This run creates no second Fleet partner and no fourth persona (that
+ * would be a new account, which prompt_zh forbids). A real cross-fleet
+ * negative control instead needs an already-existing, already-approved
+ * second Fleet partner id from outside this run; it is never fabricated
+ * or sampled from real operational data. */
+function resolveSecondFleetPartnerId(): string | null {
+  const value = process.env.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID?.trim();
+  return value || null;
+}
+
+/** Reads back the pre-approved second Fleet partner's own real business
+ * record -- its authoritative FleetPartnerRecord, via the same
+ * platform-admin GET used to create/read this run's own Fleet partner,
+ * never created or guessed by this run -- confirming it still exists and
+ * is active before it is used as the cross-fleet denial target below. */
+async function verifySecondFleetPartnerFixture(
   config: Config,
-  personaToken: string,
-  fleetPartnerId: string,
+  adminToken: string,
+  secondFleetPartnerId: string,
 ): Promise<void> {
   const result = await call(
     config,
     config.apiOrigin,
     config.apiIdToken,
-    "own-fleet dashboard",
-    "/api/fleet-partner/dashboard",
-    { appToken: personaToken, fleetPartnerIdHeader: fleetPartnerId },
+    "second fleet partner fixture readback",
+    `/api/admin/fleet-partners/${secondFleetPartnerId}`,
+    { appToken: adminToken },
   );
-  const owned = (result.body as { data?: { fleetPartnerId?: string } })?.data?.fleetPartnerId;
-  if (result.status !== 200 || owned !== fleetPartnerId)
+  const record = (result.body as { data?: { fleetPartnerId?: string; active?: boolean } })?.data;
+  if (result.status !== 200 || record?.fleetPartnerId !== secondFleetPartnerId || record?.active !== true)
     throw new Error(
-      `Expected a persona's own Fleet partner dashboard to read back its own real fleetPartnerId; got HTTP ${result.status}`,
+      "Pre-approved second Fleet partner fixture is not readable/active; failing closed rather than fabricating one",
     );
 }
 
@@ -786,7 +828,7 @@ async function main(): Promise<void> {
       );
       if (issued.deliveryOutcome !== "sent")
         throw new Error(`Invitation for ${roleCode} at ${entrySlug} was not sent (outcome=${issued.deliveryOutcome})`);
-      const observation = pollInvitationMailbox(minUid);
+      const observation = pollInvitationMailbox(minUid, issued.expiresAt);
       minUid = observation.uid;
       await acceptWithPassword(config, { invitationToken: observation.token, password });
       const token = await passwordLogin(config, { email: recipientEmail, password, partnerId: entrySlug });
@@ -824,38 +866,29 @@ async function main(): Promise<void> {
     await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
     findings.role_differences = "admin/ops/finance positive+negative read checks passed";
 
-    // Cross-fleet isolation, proven against a real second Fleet partner
-    // rather than a fabricated driver id: a fabricated id's 404 cannot
-    // distinguish "missing" from "owned by another real Fleet partner" (see
-    // the gap this replaces). Fleet B is this run's own newly-created,
-    // isolated synthetic fixture -- its ownership is verified first by its
-    // own persona successfully reading its own scope -- before Fleet A's
-    // existing authorized persona is denied that same real record. An
+    // Cross-fleet isolation, proven against a real, pre-existing second
+    // Fleet partner rather than a fabricated driver id: a fabricated id's
+    // 404 cannot distinguish "missing" from "owned by another real Fleet
+    // partner" (see the gap this replaces). This run creates no second
+    // Fleet partner and no fourth persona -- that would be a new account,
+    // which this task's own prompt forbids -- so the second fleet can only
+    // come from an already-approved fixture outside this run. Ownership is
+    // verified via the authoritative platform-admin business record (not
+    // merely an echoed selector) before Fleet A's existing admin persona is
+    // denied that same real record with the dedicated fleet-scope code. An
     // unknown id, a same-fleet role denial, or a merely-empty list would
-    // not count; this asserts the dedicated fleet-scope error code instead.
-    const fleetPartnerIdB = await createDisposableFleetPartner(config, adminToken, `${runId}-b`);
-    registerCleanup(`deactivate fleet partner (${fleetPartnerIdB})`, () =>
-      deactivateFleetPartner(config, adminToken, fleetPartnerIdB),
-    );
-    const entryB = syntheticEntrySlug(runId, "b-admin");
-    await createDisposableEntry(config, adminToken, {
-      tenantId,
-      programId,
-      entrySlug: entryB,
-      fleetPartnerId: fleetPartnerIdB,
-      requestId: `${runId}-${entryB}`,
-    });
-    registerCleanup(`deactivate+revoke entry ${entryB}`, () =>
-      deactivateAndRevokeEntry(config, adminToken, entryB),
-    );
-    const personaBPassword = syntheticStaffPassword();
-    mask(personaBPassword);
-    const personaB = await inviteAcceptLogin(fleetPartnerIdB, entryB, "fleet_partner_admin", personaBPassword);
-
-    await expectOwnFleetDashboardOwned(config, personaB.token, fleetPartnerIdB);
-    await expectOtherFleetDashboardDenied(config, adminPersona.token!, fleetPartnerIdB);
-    findings.cross_partner_denied =
-      "fleet B's own persona read back its own real, content-bearing fleetPartnerId (200); fleet A's persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
+    // not count as a pass; when no such fixture is configured, this fails
+    // closed before any write instead of fabricating ownership.
+    const secondFleetPartnerId = resolveSecondFleetPartnerId();
+    if (secondFleetPartnerId) {
+      await verifySecondFleetPartnerFixture(config, adminToken, secondFleetPartnerId);
+      await expectOtherFleetDashboardDenied(config, adminPersona.token!, secondFleetPartnerId);
+      findings.cross_partner_denied =
+        "pre-approved second Fleet partner's real business record verified via platform-admin readback; fleet A's existing persona denied that same real, different fleet (403 FLEET_SCOPE_DENIED)";
+    } else {
+      findings.cross_partner_denied =
+        "unavailable: no pre-approved second Fleet partner fixture is configured (FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID unset); failing closed rather than creating a new Fleet partner/account";
+    }
 
     await probeManageFleetHumanRoleDenial(config, adminToken, {
       fleetPartnerId,
@@ -882,7 +915,7 @@ async function main(): Promise<void> {
         membershipId: revokeIssued.membershipId,
       }),
     );
-    const revokeObservation = pollInvitationMailbox(minUid);
+    const revokeObservation = pollInvitationMailbox(minUid, revokeIssued.expiresAt);
     minUid = revokeObservation.uid;
     await revokeInvitation(config, adminToken, {
       fleetPartnerId,

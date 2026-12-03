@@ -77,10 +77,15 @@ export interface InviteIssuedShape {
   membershipId: string;
   principalId: string;
   roleCode: string;
+  expiresAt: string;
   deliveryOutcome: "sent" | "unavailable" | "failed";
 }
 
-/** Validates the real inviteFleetStaff envelope shape against its contract. */
+/** Validates the real inviteFleetStaff envelope shape against its contract.
+ * `expiresAt` is required: the mailbox observer binds the mail it selects
+ * to this exact value (see requireMatchingInvitationExpiry), so a stale
+ * mail left over from an earlier aborted run -- which carries a different,
+ * already-past expiresAt -- is rejected instead of silently accepted. */
 export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
   const data = (body as { data?: Record<string, unknown> } | null)?.data;
   const invitation = data?.invitation as Record<string, unknown> | undefined;
@@ -91,6 +96,8 @@ export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
     typeof invitation.invitationId !== "string" ||
     !invitation.invitationId ||
     typeof invitation.roleCode !== "string" ||
+    typeof invitation.expiresAt !== "string" ||
+    !invitation.expiresAt ||
     !member ||
     typeof member.membershipId !== "string" ||
     !member.membershipId ||
@@ -106,8 +113,25 @@ export function parseInviteIssuedResponse(body: unknown): InviteIssuedShape {
     membershipId: member.membershipId,
     principalId: member.principalId,
     roleCode: invitation.roleCode,
+    expiresAt: invitation.expiresAt,
     deliveryOutcome: data.deliveryOutcome as InviteIssuedShape["deliveryOutcome"],
   };
+}
+
+/** Binds a polled mailbox observation to the specific invitation that was
+ * just issued, by its server-assigned expiresAt, instead of trusting IMAP
+ * UID order alone: a stale, already-expired invitation mail left over from
+ * an earlier aborted run would carry a different expiresAt and must never
+ * be accepted in this run's place. */
+export function requireMatchingInvitationExpiry(
+  observedExpiresAt: string,
+  expectedExpiresAt: string,
+): void {
+  if (observedExpiresAt !== expectedExpiresAt) {
+    throw new Error(
+      "Mailbox observation's invitation does not match this run's own issued invitation (expiresAt mismatch) -- refusing a possibly stale mail",
+    );
+  }
 }
 
 export interface SessionIdentityShape {
