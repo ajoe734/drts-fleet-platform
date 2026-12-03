@@ -50,6 +50,7 @@ import {
   parseInviteIssuedResponse,
   parseSessionResponse,
   requireCandidateShaHeader,
+  resolveSiblingScriptPath,
   syntheticEntrySlug,
   syntheticRunId,
   syntheticStaffPassword,
@@ -58,6 +59,7 @@ import {
 
 const evidenceDir = path.resolve(".artifacts/fleet-human-role-hosted");
 const evidencePath = path.join(evidenceDir, "journey-evidence.json");
+const mailboxHelperPath = resolveSiblingScriptPath(import.meta.url, "./mailbox-invite.py");
 
 interface Config {
   candidateSha: string;
@@ -388,7 +390,7 @@ async function probeManageFleetHumanRoleDenial(
 function resolveRecipientEmail(): string {
   const result = spawnSync(
     "python3",
-    [path.resolve(import.meta.dirname, "mailbox-invite.py")],
+    [mailboxHelperPath],
     { input: JSON.stringify({ mode: "resolve_recipient" }), encoding: "utf-8", timeout: 30_000 },
   );
   if (result.status !== 0 || !result.stdout.trim())
@@ -403,7 +405,7 @@ function resolveRecipientEmail(): string {
 function pollInvitationMailbox(minUid: number): { uid: number; token: string } {
   const result = spawnSync(
     "python3",
-    [path.resolve(import.meta.dirname, "mailbox-invite.py")],
+    [mailboxHelperPath],
     {
       input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90 }),
       encoding: "utf-8",
