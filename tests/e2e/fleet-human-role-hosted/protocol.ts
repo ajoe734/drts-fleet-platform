@@ -124,12 +124,12 @@ export function parseSessionResponse(body: unknown): SessionIdentityShape {
     principalId: identity.principalId,
     realm: identity.realm,
     actorType: identity.actorType,
-    partnerId:
-      typeof identity.partnerId === "string" ? identity.partnerId : undefined,
-    partnerEntrySlug:
-      typeof identity.partnerEntrySlug === "string"
-        ? identity.partnerEntrySlug
-        : undefined,
+    ...(typeof identity.partnerId === "string"
+      ? { partnerId: identity.partnerId }
+      : {}),
+    ...(typeof identity.partnerEntrySlug === "string"
+      ? { partnerEntrySlug: identity.partnerEntrySlug }
+      : {}),
   };
 }
 

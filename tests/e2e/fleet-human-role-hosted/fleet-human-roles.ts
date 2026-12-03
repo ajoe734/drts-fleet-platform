@@ -119,7 +119,7 @@ async function call(
   const response = await fetch(new URL(pathname, origin), {
     method: init.method ?? "GET",
     headers,
-    body: init.body ? JSON.stringify(init.body) : undefined,
+    body: init.body ? JSON.stringify(init.body) : null,
     signal: AbortSignal.timeout(20_000),
   });
   requireCandidateShaHeader(
@@ -621,7 +621,7 @@ async function main(): Promise<void> {
     }
     findings.invited_and_logged_in = "3/3 personas";
 
-    const [adminPersona, opsPersona, financePersona] = personas;
+    const [adminPersona, opsPersona, financePersona] = personas as [Persona, Persona, Persona];
 
     await expectStatus(config, adminPersona.token!, { label: "admin drivers", stage: "admin-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
     await expectStatus(config, adminPersona.token!, { label: "admin vehicles", stage: "admin-vehicles", pathname: "/api/fleet-partner/vehicles" }, [200]);
