@@ -494,6 +494,10 @@ export const VOICE_CAPABILITY_SCOPES = [
   "order_read_bound",
   "handoff_request",
   "cancel_bound",
+  // UV-RAG-002: gates `search_service_knowledge` -- a capability missing
+  // this scope cannot reach the passenger knowledge tool even though it
+  // may hold other, unrelated scopes (e.g. address_resolve).
+  "knowledge_search",
 ] as const;
 
 export const VoiceCapabilityScopeSchema = z.enum(VOICE_CAPABILITY_SCOPES);

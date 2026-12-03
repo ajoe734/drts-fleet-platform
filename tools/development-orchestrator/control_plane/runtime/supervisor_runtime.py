@@ -1422,7 +1422,8 @@ def ensure_execution_workspace(
         return destination.resolve(), branch, base_branch, "existing_path"
 
     branch_checked_out = _worktree_for_branch(repo_root, branch) is not None
-    if _branch_exists(repo_root, branch):
+    local_branch_exists = _branch_exists(repo_root, branch)
+    if local_branch_exists:
         command = ["worktree", "add"]
         if branch_checked_out:
             command.append("--force")
@@ -1447,6 +1448,25 @@ def ensure_execution_workspace(
             },
         )
         return repo_root, branch, base_branch, "fallback_canonical"
+    # An inactive branch can be behind a verified continuation already
+    # observed from origin. This new, unshared worktree is safe to advance
+    # before we deliver it. Leave existing worktrees and diverged refs alone.
+    if local_branch_exists and not branch_checked_out:
+        remote = _git_capture(
+            repo_root, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}^{{commit}}"],
+        )
+        if remote.returncode == 0:
+            tip = remote.stdout.strip()
+            ancestor = _git_capture(destination, ["merge-base", "--is-ancestor", "HEAD", tip])
+            if ancestor.returncode == 0:
+                merge = _git_capture(destination, ["merge", "--ff-only", "--quiet", tip])
+                if merge.returncode != 0:
+                    write_activity_log(config, {
+                        "type": "worker_workspace_fast_forward_failed",
+                        "task_id": request.task_id,
+                        "target_agent": display_name_for(config, request.agent_id),
+                        "message": f"Could not fast-forward the new worker worktree to {tip}.",
+                    })
     _provision_worktree_node_modules(repo_root, destination)
     return destination.resolve(), branch, base_branch, "created_worktree"
 
@@ -3322,6 +3342,7 @@ def expire_provider_pauses(
 ) -> list[str]:
     pauses = provider_pause_registry(state)
     expired: list[str] = []
+    quota_resets_by_lane: dict[str, float] = {}
     now_ts = datetime.now(timezone.utc).timestamp()
     for pause_key, entry in list(pauses.items()):
         agent_id = str(entry.get("lane_id") or pause_key)
@@ -3335,10 +3356,28 @@ def expire_provider_pauses(
         resume_at = entry.get("resume_at")
         if resume_at is None:
             resume_at = _hydrate_reason_hint_resume_at(state, agent_id, entry)
-        if resume_at is not None and float(resume_at) <= now_ts:
+        if resume_at is not None:
+            resume_at = float(resume_at)
+        if resume_at is not None and resume_at <= now_ts:
             pauses.pop(pause_key, None)
             expired.append(pause_key)
+            if kind == "quota":
+                for lane in lanes_covered_by_pause(config, provider_report, entry):
+                    quota_resets_by_lane[lane] = max(resume_at, quota_resets_by_lane.get(lane, resume_at))
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
+
+    # A quota failure also holds the task for reassignment. Remove failures from
+    # the expired quota period so normal dispatch can retry the current assignment.
+    if quota_resets_by_lane:
+        failures = failure_streak_registry(state)
+        for key, failure in list(failures.items()):
+            if not isinstance(failure, dict) or failure.get("last_failure_kind") != "quota_terminal":
+                continue
+            lane = normalize_agent_id(str(failure.get("agent") or ""))
+            reset_at = quota_resets_by_lane.get(lane)
+            failed_at = parse_runtime_timestamp(str(failure.get("last_failure_at") or ""))
+            if reset_at is not None and failed_at is not None and failed_at.timestamp() < reset_at:
+                failures.pop(key)
     return expired
 
 
@@ -3690,16 +3729,18 @@ def chair_review_needs_immediate_attention(
     status: dict[str, Any] | None = None,
     approval_state: dict[str, Any] | None = None,
 ) -> bool:
-    # Failure streaks carry an awaiting_chair flag that the chair clears, so a
-    # streak that is still awaiting review is always new information.
-    if repeated_failure_records(state, status):
-        return True
+    watermark = chair_attention_watermark(state)
+    # A reviewed streak can remain open while its lane is quota-paused or no
+    # eligible replacement exists. Only newer failures bypass the cooldown.
+    for failure in repeated_failure_records(state, status):
+        failed_at = parse_runtime_timestamp(failure.get("last_failure_at"))
+        if watermark is None or (failed_at is not None and failed_at > watermark):
+            return True
     # Approvals and pauses both persist until something else resolves them, so
     # both are judged against the same watermark: only a signal recorded since
     # the chair last looked is new information. Pending approvals previously had
     # no watermark at all, which made their bypass permanent while one sat in
     # the queue.
-    watermark = chair_attention_watermark(state)
     for item in pending_approval_items(approval_state or {}):
         created_at = parse_runtime_timestamp(str(item.get("created_at") or ""))
         if watermark is None or created_at is None or created_at > watermark:

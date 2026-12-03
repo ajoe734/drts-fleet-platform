@@ -21,6 +21,7 @@ import { IdempotencyModule } from "../../common/idempotency";
 import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import { VoiceBookingRepository } from "./voice-booking.repository";
 import { VoiceLineScopeService } from "./voice-line-scope.service";
+import { VoicePbxAdmissionService } from "./voice-pbx-admission.service";
 import { VoiceCheckpointRepository } from "./voice-checkpoint.repository";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
@@ -33,6 +34,7 @@ import {
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
+import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
 
 import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoiceSessionService } from "./voice-session.service";
@@ -70,6 +72,12 @@ import {
     forwardRef(() => OwnedMobilityModule),
     AuditNotificationModule,
     CallcenterAssistModule,
+    // UV-RAG-002: makes `PassengerKnowledgeRetrievalService` available for
+    // `@Optional()` constructor injection into `VoiceBookingController`,
+    // which builds `VoiceDomainToolPorts` by hand for the
+    // `search_service_knowledge` tool (see that controller's
+    // `requestHandoff`).
+    VoicePassengerKnowledgeModule,
   ],
   controllers: [VoiceBookingController, VoiceCallbackController],
   providers: [
@@ -133,6 +141,7 @@ import {
     VoiceBookingRepository,
     VoiceBookingAuthorizationService,
     VoiceLineScopeService,
+    VoicePbxAdmissionService,
     VoiceDispatchProjectionService,
     VoiceSessionRepository,
     VoiceSessionService,

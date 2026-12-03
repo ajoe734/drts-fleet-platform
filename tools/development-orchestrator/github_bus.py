@@ -777,6 +777,53 @@ def run_ai_status(
         raise GitHubBusError(trim_text(result.error, 600))
 
 
+def recover_workflow_runs(
+    repo: str,
+    head: str,
+    runs: list[dict[str, Any]],
+    missing_run_ids: set[int],
+) -> list[dict[str, Any]]:
+    """Resolve omitted jobs without overlooking a newer, unobserved Actions suite."""
+    recovered = list(runs)
+    for run_id in sorted(missing_run_ids):
+        entry = gh_json(["api", f"repos/{repo}/actions/runs/{run_id}"])
+        if not isinstance(entry, dict) or entry.get("id") != run_id or entry.get("head_sha") != head:
+            raise GitHubBusError("Missing or foreign-head workflow run")
+        recovered.append(entry)
+
+    payload = gh_json([
+        "api", f"repos/{repo}/commits/{head}/check-suites?per_page=100",
+        "--paginate", "--slurp",
+    ])
+    pages = payload if isinstance(payload, list) else [payload]
+    if not pages or any(not isinstance(page, dict) or not isinstance(page.get("check_suites"), list) for page in pages):
+        raise GitHubBusError("GitHub did not return check-suite metadata")
+    suites = [suite for page in pages for suite in page["check_suites"]]
+    if (
+        any(page.get("total_count") != len(suites) for page in pages)
+        or any(
+            not isinstance(suite, dict)
+            or not isinstance(suite.get("id"), int)
+            or suite.get("head_sha") != head
+            or not isinstance(suite.get("app"), dict)
+            or not suite["app"].get("slug")
+            for suite in suites
+        )
+        or len({suite["id"] for suite in suites}) != len(suites)
+    ):
+        raise GitHubBusError("Check-suite metadata is incomplete")
+
+    actions_suite_ids = {suite["id"] for suite in suites if suite["app"]["slug"] == "github-actions"}
+    if any(
+        not isinstance(run, dict)
+        or run.get("head_sha") != head
+        or not isinstance(run.get("check_suite_id"), int)
+        for run in recovered
+    ) or {run["check_suite_id"] for run in recovered} != actions_suite_ids:
+        raise GitHubBusError("Workflow runs do not account for every GitHub Actions check suite")
+    return recovered
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -791,10 +838,13 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     )
     if not isinstance(data, dict):
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
+    data["number"] = number
     checks = data.get("statusCheckRollup") or []
-    if str(data.get("state") or "").upper() == "OPEN" and isinstance(checks, list) and any(
-        isinstance(check, dict) and action_run_id(check) is not None for check in checks
-    ):
+    observed_run_ids = {
+        run_id for check in checks
+        if isinstance(check, dict) and (run_id := action_run_id(check)) is not None
+    } if isinstance(checks, list) else set()
+    if str(data.get("state") or "").upper() == "OPEN" and observed_run_ids:
         head = str(data.get("headRefOid") or "")
         if not re.fullmatch(r"[0-9a-f]{40}", head):
             data["workflowRunLookupFailed"] = True
@@ -807,7 +857,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             pages = payload if isinstance(payload, list) else [payload]
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
-            data["workflowRuns"] = [run for page in pages for run in page["workflow_runs"]]
+            runs = [run for page in pages for run in page["workflow_runs"]]
+            known_ids = {run["id"] for run in runs if isinstance(run, dict) and isinstance(run.get("id"), int)}
+            missing_run_ids = observed_run_ids - known_ids
+            data["workflowRuns"] = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
@@ -859,20 +912,35 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
-    # A rerun may have been created before any of its CheckRuns appear.
-    # Include equivalent newer runs from the head-specific API response too.
+    # Newly queued workflows and reruns can exist before their CheckRuns appear.
+    observed_workflow_ids = {context[0] for context in latest}
+    pr_number = observation.get("number")
     for run_id, run in by_id.items():
         if run_id in observed_ids or run.get("head_sha") != observation.get("headRefOid"):
             continue
-        if run.get("workflow_id") not in {context[0] for context in latest}:
-            continue
         prs = run.get("pull_requests")
+        is_pr_run = (
+            isinstance(pr_number, int)
+            and run.get("event") == "pull_request"
+            and run.get("head_branch") == observation.get("headRefName")
+            and isinstance(prs, list)
+            and any(isinstance(pr, dict) and pr.get("number") == pr_number for pr in prs)
+        )
+        if not is_pr_run and run.get("workflow_id") not in observed_workflow_ids:
+            continue
         created = _parse_iso(run.get("created_at"))
-        if not created or not isinstance(prs, list) or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
+        if (
+            not created
+            or not run.get("workflow_id")
+            or not isinstance(prs, list)
+            or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
+        ):
             raise ValueError("Incomplete newer workflow context")
         context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
         previous = latest.get(context)
-        if previous is not None and (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is None and not is_pr_run:
+            continue
+        if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
     retained = [
         check for check in checks
@@ -1039,20 +1107,19 @@ def reconcile_candidate_lifecycle(
             "CI_RUN_URL": ci_run_url,
             "MERGE_SHA": merge_sha,
         }
-        # Polling is intentionally frequent. Do not turn an unchanged GitHub
-        # observation into a second state transaction or another worker wakeup.
+        # Compare the fields the board transaction can persist. An empty URL
+        # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
-            "candidate_branch": env["CANDIDATE_BRANCH"],
-            "pr_url": env["PR_URL"],
-            "ci_run_url": ci_run_url,
-            "merge_sha": merge_sha,
         }
-        if candidate_sha == head_sha and all(
-            str(task.get(field) or "") == value
-            for field, value in observed_fields.items()
-        ):
+        for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
+                                ("CI_RUN_URL", "ci_run_url")):
+            if env[env_name]:
+                observed_fields[field] = env[env_name]
+        if task.get("status") == "integrating" and merge_sha:
+            observed_fields["merge_sha"] = merge_sha
+        if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
             continue
         run_ai_status(
             config,
@@ -1312,6 +1379,8 @@ def process_issue_command(
     task: dict[str, Any],
     command: GitHubCommand,
     actor: str,
+    *,
+    processed_key: str,
 ) -> bool:
     changed, reply_text = apply_bus_command(
         config,
@@ -1323,6 +1392,8 @@ def process_issue_command(
         task=task,
         issue_number=issue_number,
     )
+    # The board command has completed even if GitHub cannot receive its reply.
+    bus_state.setdefault("processed_comment_ids", []).append(processed_key)
     reply = f"{COMMENT_MARKER}\n{reply_text}"
 
     if reply:
@@ -1407,15 +1478,8 @@ COMMENT_POLL_SINCE_MARGIN = timedelta(minutes=10)
 
 
 def comment_poll_since(bus_state: dict[str, Any]) -> str | None:
-    """ISO `since` for the comments API, or None on the first sync.
-
-    GitHub filters issue comments by `updated_at >= since`, so after the first
-    full read each sync only has to look at what moved since the previous one.
-    The margin covers clock skew between GitHub and this host and a comment
-    updated during the previous sync; `processed_comment_ids` still de-dups
-    anything the window re-delivers, so a generous margin costs nothing.
-    """
-    last = _parse_iso(bus_state.get("last_sync_at"))
+    """Return the comment-specific watermark with a margin for overlap."""
+    last = _parse_iso(bus_state.get("last_issue_comments_sync_at", bus_state.get("last_sync_at")))
     if last is None:
         return None
     return (last - COMMENT_POLL_SINCE_MARGIN).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1424,19 +1488,41 @@ def comment_poll_since(bus_state: dict[str, Any]) -> str | None:
 def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
     changed = False
     seen = set(bus_state.get("processed_comment_ids", []))
+    poll_started_at = utc_now()
+    bus_state.setdefault("last_issue_comments_sync_at", bus_state.get("last_sync_at"))
     since = comment_poll_since(bus_state)
-    since_query = f"&since={since}" if since else ""
+    entries = bus_state.get("tasks") or {}
+    targets = []
     for task in status.get("tasks", []):
-        # Issue commands (approve, reopen, note, resume) all act on a task that
-        # is still open; a done task's issue thread is history.
+        # A done task's issue thread is history.
         if str(task.get("status") or "").lower() == "done":
             continue
-        entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
-        issue_ref = entry.get("ops_issue") or {}
-        number = issue_ref.get("number")
-        if not number:
-            continue
-        comments = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100{since_query}"])
+        issue_ref = (entries.get(task["id"]) or {}).get("ops_issue") or {}
+        if number := issue_ref.get("number"):
+            targets.append((task, str(number)))
+
+    comments_by_issue: dict[str, list[dict[str, Any]]] = {number: [] for _, number in targets}
+    if since and targets:
+        # GitHub returns all issue/PR comments for the window, in comment-ID
+        # order. Group them by tracked issue, preserving per-issue order.
+        pages = gh_json([
+            "api", "--paginate", "--slurp",
+            f"repos/{repo}/issues/comments?per_page=100&since={since}",
+        ])
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            raise GitHubBusError("Repository issue comment response was not paginated JSON.")
+        issue_prefix = f"/repos/{repo.casefold()}"
+        for page in pages:
+            for comment in page:
+                repo_url, _, number = (comment.get("issue_url") or "").casefold().rpartition("/issues/")
+                if repo_url.endswith(issue_prefix) and number in comments_by_issue:
+                    comments_by_issue[number].append(comment)
+
+    for task, number in targets:
+        if since:
+            comments = comments_by_issue[number]
+        else:
+            comments = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100"])
         if not isinstance(comments, list):
             continue
         allowed = allowed_logins(config, task)
@@ -1459,10 +1545,14 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
+            process_issue_command(
+                config, bus_state, status, repo, int(number), task, command, actor,
+                processed_key=key,
+            )
             seen.add(key)
             changed = True
     bus_state["processed_comment_ids"] = list(seen)
+    bus_state["last_issue_comments_sync_at"] = poll_started_at
     return changed
 
 

@@ -18,6 +18,7 @@ if str(THIS_DIR) not in sys.path:
 
 from approval_queue import (
     _approval_signature,
+    approval_denial_message,
     consume_resume_override,
     create_approval,
     find_resume_override,
@@ -2316,7 +2317,7 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
         command = str(tool_input.get("command") or tool_input.get("cmd") or tool_input.get("raw_command") or "")
         if tool_name == "Bash" and _mentions_status_cli(command) and decision["decision"] == "allow":
             if history_match and history_match.get("decision") == "deny":
-                decision = {**decision, "decision": "deny", "reason": history_match.get("note") or "This exact status request was denied."}
+                decision = {**decision, "decision": "deny", "reason": approval_denial_message(history_match)}
             elif pending_match:
                 decision = {**decision, "decision": "defer", "reason": "This exact status request is still pending approval."}
         effective_decision = decision["decision"]
@@ -2350,7 +2351,11 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
                 return 0
             if history_match:
                 behavior = "allow" if history_match.get("decision") == "allow" else "deny"
-                message = history_match.get("note") or decision["reason"]
+                message = (
+                    approval_denial_message(history_match)
+                    if behavior == "deny"
+                    else history_match.get("note") or decision["reason"]
+                )
                 effective_decision = behavior
                 effective_reason = message
                 matched_approval_id = history_match.get("approval_id")

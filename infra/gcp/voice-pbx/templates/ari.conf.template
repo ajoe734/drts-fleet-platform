@@ -1,0 +1,13 @@
+; DRTS Voice PBX pilot — ARI configuration (offline render template)
+; ARI is bound to a private/localhost address only via http.conf; the bind
+; address itself is never set here (see http.conf.template).
+
+[general]
+enabled = yes
+pretty = yes
+websocket_write_timeout = 100
+
+[{{ARI_USERNAME}}]
+type = user
+read_only = no
+password = ${SECRET:ariPassword}

@@ -977,6 +977,54 @@ class ChairmanFlowTests(unittest.TestCase):
             supervisor.chair_review_needs_immediate_attention(state, {"tasks": []})
         )
 
+    def test_seen_repeated_failure_respects_chair_cooldown(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T12:51:53Z",
+                },
+            },
+            "chair_review": {
+                "last_attempt_at": "2026-04-30T12:52:00Z",
+                "cooldown_until": "2099-01-01T00:00:00Z",
+            },
+        }
+
+        with (
+            mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": []}),
+            mock.patch.object(supervisor, "choose_chair_reviewer", return_value=None) as choose_reviewer,
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            queued = supervisor.queue_chair_review(
+                {"chair_review": {"enabled": True}},
+                state,
+                {"tasks": []},
+                provider_report={},
+            )
+
+        self.assertFalse(queued)
+        choose_reviewer.assert_not_called()
+        self.assertEqual(
+            supervisor.chair_review_reason(state, {"pending": []}),
+            "reassignment_triage",
+        )
+
+    def test_new_repeated_failure_remains_urgent(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T13:10:00Z",
+                },
+            },
+            "chair_review": {"last_attempt_at": "2026-04-30T12:52:00Z"},
+        }
+
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(state))
+
     def test_dependency_ready_blocked_task_does_not_bypass_cooldown(self) -> None:
         status = {
             "tasks": [
@@ -3597,6 +3645,69 @@ class ChairmanFlowTests(unittest.TestCase):
 
         self.assertEqual(expired, ["codex2"])
         self.assertNotIn("codex2", state["provider_pauses"])
+
+    def test_shared_quota_reset_releases_existing_owner_dispatch(self) -> None:
+        reset = datetime(2026, 12, 2, 20, tzinfo=timezone.utc)
+        before = datetime(2026, 12, 2, 19, 59, 59, tzinfo=timezone.utc)
+        agents = {"claude": "Claude", "claude2": "Claude2", "codex": "Codex"}
+        config = {
+            "agents": {
+                lane: {"id": lane, "display_name": agent, "provider": lane}
+                for lane, agent in agents.items()
+            },
+            "ready_dispatcher": {"helper_claim": {"enabled": False}},
+        }
+        pool = "claude:account-a:sonnet"
+        pool_key = f"pool:{pool}"
+        report = {"providers": {
+            lane: {"auth_ready": True, "identity": {"quota_pool": pool}}
+            for lane in ("claude", "claude2")
+        }}
+        tasks = [
+            {"id": "PBX-001", "owner": "Claude", "reviewer": "Claude2", "status": "in_progress"},
+            {"id": "VOICE-002", "owner": "Claude2", "reviewer": "Codex", "status": "in_progress"},
+        ]
+
+        def failure(agent: str, kind: str, at: str = "2026-12-02T19:15:00Z") -> dict:
+            return {"agent": agent, "last_failure_kind": kind, "last_failure_at": at, "awaiting_chair": True}
+
+        untouched = {
+            "UNRELATED:owner": failure("Codex", "quota_terminal"),
+            "NEWER:owner": failure("Claude2", "quota_terminal", "2026-12-02T20:01:00Z"),
+            "AUTH:owner": failure("Claude", "auth"),
+            "TERMINAL:reviewer": failure("Claude2", "terminal"),
+            "UNKNOWN:owner": failure("Claude", "quota_terminal", ""),
+        }
+        state = {
+            "provider_pauses": {pool_key: {
+                "kind": "quota", "scope": "quota_pool", "lane_id": "claude2",
+                "quota_pool": pool, "resume_at": reset.timestamp(), "resume_at_source": "reason_hint",
+            }},
+            "failure_streaks": {
+                **untouched,
+                "PBX-001:owner": failure("Claude", "quota_terminal"),
+                "VOICE-002:owner": failure("Claude2", "quota_terminal"),
+            },
+        }
+        with (
+            mock.patch.object(supervisor, "datetime", wraps=datetime) as clock,
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": tasks}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as queue,
+        ):
+            clock.now.return_value = before
+            self.assertEqual(supervisor.expire_provider_pauses(config, state, report), [])
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report=report))
+            queue.assert_not_called()
+
+            clock.now.return_value = reset
+            self.assertEqual(supervisor.expire_provider_pauses(config, state, report), [pool_key])
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report=report))
+            self.assertCountEqual(
+                [(call.args[1]["task_id"], call.args[1]["target_agent"]) for call in queue.call_args_list],
+                [("PBX-001", "Claude"), ("VOICE-002", "Claude2")],
+            )
+        self.assertEqual(state["failure_streaks"], untouched)
 
     def test_reason_hint_pause_stays_paused_until_probe_clears_it(self) -> None:
         config = {"agents": {"codex2": {"display_name": "Codex2", "provider": "codex2"}}}
