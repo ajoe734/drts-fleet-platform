@@ -26,6 +26,7 @@ import {
   type PassengerBookingClient,
   type PassengerPaymentClient,
   BOOKING_PROPOSAL_REFRESH_MS,
+  earliestBookingTime,
   PassengerApiError,
   fromLocalDateTime,
   isBookingTimeAllowed,
@@ -812,7 +813,7 @@ export function NativeBookingScreen({
             </Pressable>
             <Text testID="booking-lead-policy" style={styles.note}>
               最早可預約{" "}
-              {proposedBookingTime(settings, now()).replace("T", " ")}
+              {earliestBookingTime(settings, now()).replace("T", " ")}
               （需提前 {settings.minLeadTimeMinutes} 分鐘）
             </Text>
           </View>

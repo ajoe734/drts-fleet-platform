@@ -496,6 +496,7 @@ describe("mounted Native push integration", () => {
     expect(push.token).not.toHaveBeenCalled();
     expect(present(r, "app-enable-notifications")).toBe(false);
     expect(present(r, "app-push-status")).toBe(false);
+    expect(present(r, "app-push-notice")).toBe(false);
     await press(r, "app-nav-account");
     await press(r, "app-enable-notifications");
     expect(push.request).toHaveBeenCalledTimes(1);
@@ -510,6 +511,8 @@ describe("mounted Native push integration", () => {
     });
     expect(push.registration()?.deviceId).toBe("fixture-device");
     expect(text(r, "app-push-status")).toContain("已登錄");
+    await press(r, "app-nav-home");
+    expect(present(r, "app-push-notice")).toBe(false);
   });
   it("disabled flag makes zero platform subscriptions, permission prompts or API registrations", async () => {
     const push = notificationPorts(false);
@@ -580,14 +583,16 @@ describe("mounted Native push integration", () => {
     await press(r, "app-enable-notifications");
     await press(r, "app-nav-home");
     expect(present(r, "booking-reservation-only")).toBe(true);
+    expect(present(r, "app-push-notice")).toBe(false);
     await act(async () => {
       push.click({ ride_ref: "missing" });
       await flush();
     });
     expect(present(r, "app-ride")).toBe(false);
-    // The exact copy depends on where the push client gave up; what matters
-    // here is that the passenger sees it outside the account page.
-    expect(text(r, "app-push-notice")).toMatch(/\S/);
+    expect(text(r, "app-push-notice")).toContain("請至乘車紀錄查看");
+    await press(r, "app-nav-account");
+    expect(present(r, "app-push-notice")).toBe(false);
+    expect(text(r, "app-push-status")).toContain("已登錄");
   });
 });
 async function enter(r: any, id: string, value: string) {

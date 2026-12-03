@@ -325,12 +325,9 @@ function ApplicationBody() {
           {state.message}
         </Text>
       )}
-      {/* The account page shows push status next to its settings button.
-          Elsewhere, a tapped notice that could not open its ride must still
-          say so, wherever the passenger is. */}
-      {!!state.pushMessage && state.route.kind !== "account" && (
+      {!!state.pushRideNotice && (
         <Text testID="app-push-notice" accessibilityRole="alert">
-          {state.pushMessage}
+          {state.pushRideNotice}
         </Text>
       )}
       {state.route.kind !== "home" && (
