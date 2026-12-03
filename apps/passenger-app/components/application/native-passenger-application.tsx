@@ -266,19 +266,31 @@ function ApplicationBody() {
   if (state.phase === "restoring")
     return (
       <View testID="app-restoring" style={styles.screen}>
-        <ActivityIndicator />
-        <Text>正在恢復登入狀態…</Text>
+        <PassengerScreenHeader title="登入或註冊" />
+        <View style={styles.startupContent} accessibilityRole="progressbar">
+          <ActivityIndicator color={p5.brand} />
+          <Text style={styles.startupMessage}>正在恢復登入狀態…</Text>
+        </View>
       </View>
     );
   if (state.phase === "unavailable")
     return (
-      <View>
-        <Text testID="app-start-error">{state.message}</Text>
-        <Action
-          id="app-retry-start"
-          label="重新讀取帳號"
-          onPress={() => runtime.retryRestore()}
-        />
+      <View style={styles.screen}>
+        <PassengerScreenHeader title="登入或註冊" />
+        <View style={styles.startupContent}>
+          <Text
+            testID="app-start-error"
+            accessibilityRole="alert"
+            style={styles.startupMessage}
+          >
+            {state.message}
+          </Text>
+          <Action
+            id="app-retry-start"
+            label="重新讀取帳號"
+            onPress={() => runtime.retryRestore()}
+          />
+        </View>
       </View>
     );
   if (state.phase === "signed_out")
@@ -498,6 +510,8 @@ function ApplicationBody() {
 }
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: p5.bg },
+  startupContent: { padding: 16, gap: 12 },
+  startupMessage: { color: p5.ink, fontSize: 15 },
   accountActions: { gap: 8 },
   routeContent: { flex: 1 },
   action: {
