@@ -20,14 +20,20 @@ import {
 import {
   AUTHENTICATED_PATHS,
   MATRIX_COPY,
+  MISSING_RECORD_ID,
   crossTabLocalePersistence,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
+  loginRedirectUriPreservedAcrossLocale,
   narrowShellViewport,
   pagerQueryPreservation,
   pathApplicable,
+  pathRouteStateReceipt,
   postLogoutLocalePersistence,
+  publicRouteStateReceipt,
   redirectUriBounce,
+  tripExportsRouteStateReceipt,
+  tripRecordDetailRouteStateReceipt,
 } from "./shared-dev-locale-matrix.mjs";
 
 export const COPY = {
@@ -188,13 +194,33 @@ async function unauthenticatedPathMatrix(browser, cfg, record) {
         redirectUriBounce(page, cfg, entry.path),
       );
     }
+    await record("matrix:redirect-uri-bounce:tripRecordDetail", () =>
+      redirectUriBounce(page, cfg, `/trip-records/${MISSING_RECORD_ID}`),
+    );
     await record("matrix:illegal-locale-cookie-fallback", () =>
       illegalLocaleCookieFallback(page, cfg, "/login"),
+    );
+    await record(
+      "matrix:login-redirect-uri-preserved-across-locale",
+      async () => {
+        const { expect } = await import("@playwright/test");
+        return loginRedirectUriPreservedAcrossLocale(page, cfg, expect);
+      },
     );
     await record("matrix:invite-token-preserved-across-locale", async () => {
       const { expect } = await import("@playwright/test");
       return inviteTokenPreservedAcrossLocale(page, cfg, expect);
     });
+    // §3.2 structured route-state receipts for the two public entries (#1 /login
+    // and #2 /invite), keeping real OAuth/invite/SMTP requirements pending.
+    for (const routeKey of ["login", "invite"]) {
+      for (const locale of ["zh", "en"]) {
+        await record(
+          `anonymous:matrix:route-state:${routeKey}:${locale}`,
+          async () => publicRouteStateReceipt(routeKey, locale),
+        );
+      }
+    }
   } finally {
     await context.close();
   }
@@ -585,7 +611,56 @@ export async function main() {
               await page.setViewportSize({ width: 1280, height: 900 });
               return { ...applicable, narrow360, narrow768 };
             });
+            // §3.2 explicit per-state receipt (normal/empty/error/permission),
+            // named individually so confirmed headings/layout above stay pass
+            // while any pending or not-applicable state is preserved verbatim.
+            if (entry.key !== "tripExports") {
+              await record(
+                `${role}:matrix:route-state:${entry.key}:${locale}`,
+                async () => {
+                  const { expect } = await import("@playwright/test");
+                  return pathRouteStateReceipt(
+                    page,
+                    cfg,
+                    entry,
+                    locale,
+                    expect,
+                    role,
+                  );
+                },
+              );
+            }
           }
+        }
+        // §3.2 #10 (/trip-records/[recordId]) and #11 (/trip-records/exports)
+        // structured route-state receipts.
+        for (const locale of ["zh", "en"]) {
+          await record(
+            `${role}:matrix:route-state:tripRecordDetail:${locale}`,
+            async () => {
+              const { expect } = await import("@playwright/test");
+              return tripRecordDetailRouteStateReceipt(
+                page,
+                cfg,
+                role,
+                locale,
+                expect,
+              );
+            },
+          );
+          await record(
+            `${role}:matrix:route-state:tripExports:${locale}`,
+            async () => {
+              const { expect } = await import("@playwright/test");
+              return tripExportsRouteStateReceipt(
+                page,
+                cfg,
+                role,
+                locale,
+                expect,
+              );
+            },
+          );
         }
         // §3.4 item 8 (Pager) for the two paths newly covered here.
         await record(

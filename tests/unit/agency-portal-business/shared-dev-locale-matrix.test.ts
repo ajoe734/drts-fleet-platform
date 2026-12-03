@@ -1,16 +1,45 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 
 import { paginate } from "../../../apps/api/src/modules/agency-access/agency-projections";
+import { errorMessage } from "../../../apps/agency-portal-web/lib/format";
 import {
   t,
   type Locale,
 } from "../../../apps/agency-portal-web/lib/translations";
+
+// Mock only the external Playwright launcher so the real probe()/record()/save()
+// from shared-dev-trip-record.mjs can be exercised offline with zero browser or
+// socket usage.
+const { launchMock } = vi.hoisted(() => ({
+  launchMock: vi.fn(async () => ({
+    close: async () => {},
+  })),
+}));
+vi.mock("@playwright/test", () => ({
+  chromium: {
+    launch: launchMock,
+  },
+}));
+
 // The hosted probes run as standalone JavaScript. Use typed dynamic imports at
 // this boundary so the root TS project need not enable allowJs for E2E scripts.
 const matrixProbePath =
   "../../e2e/agency-portal-business/shared-dev-locale-matrix.mjs";
+const tripRecordProbePath =
+  "../../e2e/agency-portal-business/shared-dev-trip-record.mjs";
 
 const TITLE_KEY_TO_TRANSLATION_KEY = {
+  loginTitle: "login.title",
   home: "home.title",
   drivers: "qualifications.drivers.title",
   vehicles: "qualifications.vehicles.title",
@@ -18,18 +47,30 @@ const TITLE_KEY_TO_TRANSLATION_KEY = {
   dailyDispatch: "reports.dailyDispatch.title",
   operations: "reports.operations.title",
   tripRecords: "tripRecords.title",
+  tripRecordDetail: "tripRecordDetail.title",
   tripExports: "tripExports.title",
+  inviteTitle: "invite.title",
 } as const;
 type MatrixTitleKey = keyof typeof TITLE_KEY_TO_TRANSLATION_KEY;
 
 type PathEntry = { key: string; path: string; titleKey: MatrixTitleKey };
+type AllMatrixPathEntry = PathEntry & {
+  number: number;
+  auth: "public" | "authenticated";
+};
 // Named keys so dot access (MATRIX_COPY.zh.drivers) stays `string` under
 // noUncheckedIndexedAccess; the index signature only affects the dynamic
 // MATRIX_COPY[locale][someVariable] lookup used in the data-integrity test.
 interface MatrixCopyEntry extends Record<MatrixTitleKey, string> {
   lang: string;
-  inviteTitle: string;
+  loginCta: string;
   inviteCta: string;
+  empty: string;
+  queryInvalid: string;
+  detailNotFound: string;
+  previewBtn: string;
+  previewCountZero: string;
+  tripExportsForbidden: string;
   [key: string]: string;
 }
 type NarrowShellViewport = (
@@ -70,6 +111,11 @@ type InviteTokenPreservedAcrossLocale = (
   cfg: unknown,
   expectImpl: unknown,
 ) => Promise<Record<string, unknown>>;
+type LoginRedirectUriPreservedAcrossLocale = (
+  page: unknown,
+  cfg: unknown,
+  expectImpl: unknown,
+) => Promise<Record<string, unknown>>;
 type PagerQueryPreservation = (
   page: unknown,
   cfg: unknown,
@@ -82,28 +128,172 @@ type PagerQueryPreservation = (
     expectImpl: unknown;
   },
 ) => Promise<Record<string, unknown>>;
+type RouteStatePlanEntry = {
+  kind: "public" | "home" | "table" | "detail" | "exports";
+  emptyNotApplicable?: { reason: string; sourceRef: string };
+  errorPending?: {
+    reason: string;
+    missingCondition: string;
+    sourceRef: string;
+  };
+  normalPending?: {
+    reason: string;
+    missingCondition: string;
+    sourceRef: string;
+  };
+  permissionNotApplicable?: { reason: string; sourceRef: string };
+  apiPath?: string;
+  emptyQuery?: Record<string, string>;
+  errorQuery?: Record<string, string>;
+  errorCoveredBy?: string;
+  emptyLocatorCount?: number;
+  deterministicEmpty?: boolean;
+  missingRecordId?: string;
+  invalidMonthQuery?: Record<string, string>;
+};
+type RouteStateName = "normal" | "empty" | "error" | "permission";
+type RouteStateReceipt = {
+  routeKey: string;
+  path: string;
+  locale: Locale;
+  role: string;
+  status: "pending" | "verified";
+  receiptStatus: string;
+  stateStatuses: Record<RouteStateName, string>;
+  verifiedStates: RouteStateName[];
+  notApplicableStates: RouteStateName[];
+  pendingStates: RouteStateName[];
+  pendingConditions?: Array<Record<string, unknown>>;
+  routeStates: Record<RouteStateName, Record<string, unknown>>;
+};
+type BuildRouteStateReceipt = (args: {
+  routeKey: string;
+  path: string;
+  locale: Locale;
+  role: string;
+  routeStates: Record<RouteStateName, Record<string, unknown>>;
+}) => RouteStateReceipt;
+type PublicRouteStateReceipt = (
+  routeKey: "login" | "invite",
+  locale: Locale,
+) => RouteStateReceipt;
+type RouteEmptyState = (
+  page: unknown,
+  cfg: unknown,
+  entry: PathEntry,
+  locale: Locale,
+  expectImpl?: unknown,
+) => Promise<Record<string, unknown>>;
+type RouteErrorState = (
+  page: unknown,
+  cfg: unknown,
+  entry: PathEntry,
+  locale: Locale,
+  expectImpl?: unknown,
+  role?: string,
+) => Promise<Record<string, unknown>>;
+type PathRouteStateReceipt = (
+  page: unknown,
+  cfg: unknown,
+  entry: PathEntry,
+  locale: Locale,
+  expectImpl?: unknown,
+  role?: string,
+) => Promise<RouteStateReceipt>;
+type TripRecordDetailErrorState = (
+  page: unknown,
+  cfg: unknown,
+  locale: Locale,
+  expectImpl?: unknown,
+) => Promise<Record<string, unknown>>;
+type TripRecordDetailRouteStateReceipt = (
+  page: unknown,
+  cfg: unknown,
+  role: "viewer" | "exporter",
+  locale: Locale,
+  expectImpl?: unknown,
+) => Promise<RouteStateReceipt>;
+type ExportStateHelper = (
+  page: unknown,
+  cfg: unknown,
+  locale: Locale,
+  expectImpl?: unknown,
+) => Promise<Record<string, unknown>>;
+type TripExportsRouteStateReceipt = (
+  page: unknown,
+  cfg: unknown,
+  role: "viewer" | "exporter",
+  locale: Locale,
+  expectImpl?: unknown,
+) => Promise<RouteStateReceipt>;
+type RealProbe = (
+  name: string,
+  operation: (
+    browser: unknown,
+    cfg: Record<string, unknown>,
+    record: (
+      label: string,
+      action: () => Promise<Record<string, unknown>>,
+    ) => Promise<Record<string, unknown> | null>,
+  ) => Promise<void>,
+) => Promise<void>;
+
 const {
+  ALL_MATRIX_PATHS,
   AUTHENTICATED_PATHS,
   MATRIX_COPY,
+  MISSING_RECORD_ID,
+  ROUTE_STATE_PLAN,
+  buildRouteStateReceipt,
   crossTabLocalePersistence,
+  exportForbiddenForViewer,
+  exportPreviewInvalidScope,
+  exportPreviewZero,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
+  loginRedirectUriPreservedAcrossLocale,
   narrowShellViewport,
   pagerQueryPreservation,
   pathApplicable,
+  pathRouteStateReceipt,
   postLogoutLocalePersistence,
+  publicRouteStateReceipt,
   redirectUriBounce,
+  routeEmptyState,
+  routeErrorState,
+  tripExportsRouteStateReceipt,
+  tripRecordDetailErrorState,
+  tripRecordDetailRouteStateReceipt,
 } = (await import(matrixProbePath)) as {
+  ALL_MATRIX_PATHS: AllMatrixPathEntry[];
   AUTHENTICATED_PATHS: PathEntry[];
   MATRIX_COPY: Record<Locale, MatrixCopyEntry>;
+  MISSING_RECORD_ID: string;
+  ROUTE_STATE_PLAN: Record<string, RouteStatePlanEntry>;
+  buildRouteStateReceipt: BuildRouteStateReceipt;
   crossTabLocalePersistence: CrossTabLocalePersistence;
+  exportForbiddenForViewer: ExportStateHelper;
+  exportPreviewInvalidScope: ExportStateHelper;
+  exportPreviewZero: ExportStateHelper;
   illegalLocaleCookieFallback: IllegalLocaleCookieFallback;
   inviteTokenPreservedAcrossLocale: InviteTokenPreservedAcrossLocale;
+  loginRedirectUriPreservedAcrossLocale: LoginRedirectUriPreservedAcrossLocale;
   narrowShellViewport: NarrowShellViewport;
   pagerQueryPreservation: PagerQueryPreservation;
   pathApplicable: PathApplicable;
+  pathRouteStateReceipt: PathRouteStateReceipt;
   postLogoutLocalePersistence: PostLogoutLocalePersistence;
+  publicRouteStateReceipt: PublicRouteStateReceipt;
   redirectUriBounce: RedirectUriBounce;
+  routeEmptyState: RouteEmptyState;
+  routeErrorState: RouteErrorState;
+  tripExportsRouteStateReceipt: TripExportsRouteStateReceipt;
+  tripRecordDetailErrorState: TripRecordDetailErrorState;
+  tripRecordDetailRouteStateReceipt: TripRecordDetailRouteStateReceipt;
+};
+
+const { probe } = (await import(tripRecordProbePath)) as {
+  probe: RealProbe;
 };
 
 const RUNTIME_SHA = "b".repeat(40);
@@ -113,10 +303,16 @@ function toHtmlLang(locale: Locale): "zh-Hant" | "en" {
   return locale === "zh" ? "zh-Hant" : "en";
 }
 
-// Shared across pathApplicable / pager / post-logout / invite-token tests:
-// these all exercise the real language()/visit() helpers from
-// shared-dev-locale.mjs and shared-dev-trip-record.mjs, which only need
-// goto/url/locator("html")/getByRole/waitForURL/waitForTimeout on the page.
+type PreviewClickBehavior = {
+  kind: "setText" | "setAlert";
+  text: string;
+  httpStatus: number;
+  body: Record<string, unknown>;
+};
+
+// Shared across pathApplicable / route-state / pager / post-logout / invite /
+// login tests: exercises the real language()/visit()/clickResponse()/body()
+// helpers from shared-dev-locale.mjs and shared-dev-trip-record.mjs.
 function createShellPageStub({
   headings,
   logoutButton = false,
@@ -124,6 +320,13 @@ function createShellPageStub({
   logoutClearsLocale = false,
   pagerNextHrefBuilder = null,
   inviteCta = null,
+  loginCtaHrefBuilder = null,
+  apiData = {},
+  apiGetHandler = null,
+  alertText = null,
+  alertCount = 1,
+  textNodeCounts = {},
+  previewButtonBehavior = null,
 }: {
   headings: Record<string, Record<Locale, string>>;
   logoutButton?: boolean;
@@ -131,10 +334,49 @@ function createShellPageStub({
   logoutClearsLocale?: boolean;
   pagerNextHrefBuilder?: ((pageNo: number) => string) | null;
   inviteCta?: { tokenParam: string } | null;
+  loginCtaHrefBuilder?: ((url: URL) => string) | null;
+  apiData?: Record<string, unknown>;
+  apiGetHandler?:
+    | ((url: URL) => { status: number; body: Record<string, unknown> })
+    | null;
+  alertText?: string | null;
+  alertCount?: number;
+  textNodeCounts?: Record<string, number>;
+  previewButtonBehavior?: ((url: URL) => PreviewClickBehavior) | null;
 }) {
   let currentUrl = new URL(CFG.origin);
   let activeLocale: Locale = "zh";
   let loggedOut = false;
+  let liveAlertText: string | null = null;
+  const liveTextNodeCounts: Record<string, number> = { ...textNodeCounts };
+  const pendingResponseResolvers: Array<{
+    predicate: (res: {
+      url: () => string;
+      request: () => { method: () => string };
+    }) => boolean;
+    resolve: (res: unknown) => void;
+  }> = [];
+
+  const emitResponse = (
+    pathname: string,
+    method: string,
+    httpStatus: number,
+    payload: Record<string, unknown>,
+  ) => {
+    const res = {
+      url: () => `${CFG.origin}${pathname}`,
+      status: () => httpStatus,
+      json: async () => payload,
+      request: () => ({ method: () => method }),
+    };
+    const index = pendingResponseResolvers.findIndex((entry) =>
+      entry.predicate(res),
+    );
+    if (index >= 0) {
+      const [entry] = pendingResponseResolvers.splice(index, 1);
+      entry!.resolve(res);
+    }
+  };
 
   const headingFor = () => {
     const entry = headings[currentUrl.pathname];
@@ -144,9 +386,6 @@ function createShellPageStub({
 
   const page: Record<string, unknown> = {
     url: () => currentUrl.toString(),
-    // requireAgencyToken (lib/session.server.ts): once logged out, any
-    // protected path bounces to /login?redirect_uri=<path>, same as
-    // redirectUriBounce's own fixture simulates for a never-logged-in page.
     goto: async (target: string) => {
       const requested = new URL(target);
       currentUrl =
@@ -156,6 +395,7 @@ function createShellPageStub({
               CFG.origin,
             )
           : requested;
+      liveAlertText = null;
       return {
         status: () => 200,
         headers: () => ({ "x-drts-candidate-sha": RUNTIME_SHA }),
@@ -163,9 +403,6 @@ function createShellPageStub({
     },
     setViewportSize: async () => {},
     waitForTimeout: async () => {},
-    // Real Playwright resolves once navigation completes, after the click
-    // that triggers it; poll a few ticks so this stub tolerates the same
-    // `Promise.all([page.waitForURL(...), locator.click()])` ordering.
     waitForURL: async (target: string | ((url: URL) => boolean)) => {
       const matches = () =>
         typeof target === "string"
@@ -173,15 +410,33 @@ function createShellPageStub({
           : target(currentUrl);
       for (let attempt = 0; attempt < 20; attempt++) {
         if (matches()) return;
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolveFn) => setTimeout(resolveFn, 0));
       }
       throw new Error("wait-for-url-timeout");
     },
-    request: {
-      get: async () => ({
-        status: () => 200,
-        json: async () => ({ data: {} }),
+    waitForResponse: (
+      predicate: (res: {
+        url: () => string;
+        request: () => { method: () => string };
+      }) => boolean,
+    ) =>
+      new Promise((resolveFn) => {
+        pendingResponseResolvers.push({ predicate, resolve: resolveFn });
       }),
+    request: {
+      get: async (target: string) => {
+        if (apiGetHandler) {
+          const handled = apiGetHandler(new URL(target));
+          return {
+            status: () => handled.status,
+            json: async () => handled.body,
+          };
+        }
+        return {
+          status: () => 200,
+          json: async () => ({ data: apiData }),
+        };
+      },
     },
     locator: (selector: string) => {
       if (selector === "html") {
@@ -191,8 +446,25 @@ function createShellPageStub({
             attr === "lang" ? toHtmlLang(activeLocale) : null,
         };
       }
+      if (selector === "main") {
+        return {
+          getByRole: (role: string) => {
+            if (role !== "alert") return { __count: () => 0 };
+            return {
+              __text: () => liveAlertText ?? alertText,
+              __count: () => ((liveAlertText ?? alertText) ? alertCount : 0),
+            };
+          },
+          getByText: (text: string) => ({
+            __count: () => liveTextNodeCounts[text] ?? 0,
+          }),
+        };
+      }
       return { fill: async () => {}, click: async () => {} };
     },
+    getByText: (text: string) => ({
+      __count: () => liveTextNodeCounts[text] ?? 0,
+    }),
     getByRole: (
       role: string,
       opts?: { name?: string | RegExp; exact?: boolean },
@@ -218,12 +490,32 @@ function createShellPageStub({
         ) {
           return {
             click: async () => {
-              // Mirrors components/logout-button.tsx: it navigates to
-              // /login unconditionally, even when its own fetch call fails,
-              // so a broken server-side sign-out would not show up here.
               if (logoutInvalidatesSession) loggedOut = true;
               if (logoutClearsLocale) activeLocale = "zh";
               currentUrl = new URL("/login", CFG.origin);
+            },
+          };
+        }
+        if (
+          previewButtonBehavior &&
+          (name === MATRIX_COPY.en.previewBtn ||
+            name === MATRIX_COPY.zh.previewBtn)
+        ) {
+          return {
+            click: async () => {
+              const behavior = previewButtonBehavior(currentUrl);
+              if (behavior.kind === "setAlert") {
+                liveAlertText = behavior.text;
+              } else {
+                liveTextNodeCounts[behavior.text] =
+                  (liveTextNodeCounts[behavior.text] ?? 0) + 1;
+              }
+              emitResponse(
+                "/api/agency/trip-records/export-jobs/preview",
+                "POST",
+                behavior.httpStatus,
+                behavior.body,
+              );
             },
           };
         }
@@ -250,12 +542,23 @@ function createShellPageStub({
         if (inviteCta) {
           const label =
             activeLocale === "zh"
-              ? "以 Google 帳號接受邀請"
-              : "Accept invitation with Google";
+              ? MATRIX_COPY.zh.inviteCta
+              : MATRIX_COPY.en.inviteCta;
           if (name === label) {
             return {
               getAttribute: async () =>
                 `/api/auth/agency/login?token=${inviteCta.tokenParam}`,
+            };
+          }
+        }
+        if (loginCtaHrefBuilder) {
+          const label =
+            activeLocale === "zh"
+              ? MATRIX_COPY.zh.loginCta
+              : MATRIX_COPY.en.loginCta;
+          if (name === label) {
+            return {
+              getAttribute: async () => loginCtaHrefBuilder(currentUrl),
             };
           }
         }
@@ -277,15 +580,36 @@ function createExpectImpl() {
       }
     },
     toBeVisible: async () => {
-      if (!target.__matches) {
-        throw new Error("heading-not-visible-or-mismatched");
+      if (target.__matches !== undefined) {
+        if (!target.__matches) {
+          throw new Error("heading-not-visible-or-mismatched");
+        }
+        return;
+      }
+      const count = (target.__count as (() => number) | undefined)?.();
+      if (!count) {
+        throw new Error("text-node-not-visible");
+      }
+    },
+    toHaveText: async (expected: string) => {
+      const actual = (target.__text as (() => string | null) | undefined)?.();
+      if (actual !== expected) {
+        throw new Error(
+          `expected alert text "${actual}" to equal "${expected}"`,
+        );
+      }
+    },
+    toHaveCount: async (expected: number) => {
+      const actual = (target.__count as (() => number) | undefined)?.();
+      if (actual !== expected) {
+        throw new Error(`expected count ${actual} to equal ${expected}`);
       }
     },
   });
 }
 
-describe("AGENCY-SHARED-LOCALE-MATRIX-HARNESS-20261203 data integrity", () => {
-  it("keeps every matrix path title byte-identical to the real translation table", () => {
+describe("AGENCY-SHARED-LOCALE-ROUTE-STATE-EVIDENCE-20261203 data integrity", () => {
+  it("keeps every matrix path title and §3.2 copy byte-identical to real translations and errorMessage()", () => {
     for (const locale of ["en", "zh"] as const) {
       for (const titleKey of Object.keys(
         TITLE_KEY_TO_TRANSLATION_KEY,
@@ -295,6 +619,37 @@ describe("AGENCY-SHARED-LOCALE-MATRIX-HARNESS-20261203 data integrity", () => {
           t(translationKey, undefined, locale),
         );
       }
+      expect(MATRIX_COPY[locale].loginCta).toBe(
+        t("login.cta", undefined, locale),
+      );
+      expect(MATRIX_COPY[locale].inviteCta).toBe(
+        t("invite.cta", undefined, locale),
+      );
+      expect(MATRIX_COPY[locale].empty).toBe(
+        t("common.empty", undefined, locale),
+      );
+      expect(MATRIX_COPY[locale].queryInvalid).toBe(
+        t("common.error.queryInvalid", undefined, locale),
+      );
+      expect(MATRIX_COPY[locale].detailNotFound).toBe(
+        errorMessage(
+          {
+            code: "AGENCY_TRIP_RECORD_NOT_FOUND",
+            message: "Trip record was not found.",
+          },
+          404,
+          locale,
+        ),
+      );
+      expect(MATRIX_COPY[locale].previewBtn).toBe(
+        t("tripExports.previewBtn", undefined, locale),
+      );
+      expect(MATRIX_COPY[locale].previewCountZero).toBe(
+        t("tripExports.previewCount", { count: 0 }, locale),
+      );
+      expect(MATRIX_COPY[locale].tripExportsForbidden).toBe(
+        t("tripExports.error.forbidden403", undefined, locale),
+      );
     }
   });
 
@@ -307,11 +662,32 @@ describe("AGENCY-SHARED-LOCALE-MATRIX-HARNESS-20261203 data integrity", () => {
       expect(MATRIX_COPY.en[entry.titleKey]).toBeTruthy();
       expect(MATRIX_COPY.zh[entry.titleKey]).toBeTruthy();
     }
-    // Already covered elsewhere: /login, /invite (shared-dev-locale.mjs
-    // publicEntries) and /trip-records/[recordId] (its detail checks).
     expect(paths).not.toContain("/login");
     expect(paths).not.toContain("/invite");
     expect(paths.some((path) => path.includes("["))).toBe(false);
+  });
+
+  it("covers all 11 manual §3.2 paths with unique numbering and explicit ROUTE_STATE_PLAN entries", () => {
+    expect(ALL_MATRIX_PATHS).toHaveLength(11);
+    expect(ALL_MATRIX_PATHS.map((entry) => entry.number)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    ]);
+    expect(new Set(ALL_MATRIX_PATHS.map((entry) => entry.path)).size).toBe(11);
+    expect(new Set(ALL_MATRIX_PATHS.map((entry) => entry.key)).size).toBe(11);
+    for (const entry of ALL_MATRIX_PATHS) {
+      const plan = ROUTE_STATE_PLAN[entry.key];
+      expect(plan, `missing ROUTE_STATE_PLAN for ${entry.key}`).toBeDefined();
+      if (plan!.kind === "table") {
+        expect(typeof plan!.apiPath).toBe("string");
+        expect(plan!.emptyQuery).toBeTruthy();
+        expect(typeof plan!.deterministicEmpty).toBe("boolean");
+        if (plan!.errorCoveredBy) {
+          expect(plan!.errorQuery).toBeUndefined();
+        } else {
+          expect(plan!.errorQuery).toBeTruthy();
+        }
+      }
+    }
   });
 });
 
@@ -565,15 +941,19 @@ describe("redirectUriBounce", () => {
     };
   }
 
-  it("matches the exact literal redirect_uri for every newly-covered path", async () => {
-    for (const entry of AUTHENTICATED_PATHS) {
+  it("matches the exact literal redirect_uri for every authenticated path and trip detail path", async () => {
+    const targets = [
+      ...AUTHENTICATED_PATHS.map((entry) => entry.path),
+      `/trip-records/${MISSING_RECORD_ID}`,
+    ];
+    for (const targetPath of targets) {
       const page = createRedirectPageStub({
         buildRedirectTarget: (requestedPath) =>
           `/login?redirect_uri=${encodeURIComponent(requestedPath)}`,
       });
-      await expect(redirectUriBounce(page, CFG, entry.path)).resolves.toEqual({
-        path: entry.path,
-        redirectedTo: `/login?redirect_uri=${encodeURIComponent(entry.path)}`,
+      await expect(redirectUriBounce(page, CFG, targetPath)).resolves.toEqual({
+        path: targetPath,
+        redirectedTo: `/login?redirect_uri=${encodeURIComponent(targetPath)}`,
         noSessionCookie: true,
       });
     }
@@ -685,7 +1065,7 @@ describe("pagerQueryPreservation", () => {
 });
 
 describe("pathApplicable", () => {
-  it("visits the real path and confirms the bilingual heading renders", async () => {
+  it("visits the real path and confirms the bilingual heading renders without blanket coverageGaps", async () => {
     const { page } = createShellPageStub({
       headings: {
         "/qualifications/vehicles": {
@@ -697,14 +1077,1210 @@ describe("pathApplicable", () => {
     const entry = AUTHENTICATED_PATHS.find(
       (candidate) => candidate.key === "vehicles",
     ) as PathEntry;
-    await expect(
-      pathApplicable(page, CFG, entry, "en", createExpectImpl()),
-    ).resolves.toEqual({
+    const result = await pathApplicable(
+      page,
+      CFG,
+      entry,
+      "en",
+      createExpectImpl(),
+    );
+    expect(result).toEqual({
       path: "/qualifications/vehicles",
       locale: "en",
-      status: "applicable",
-      coverageGaps: ["empty", "error"],
+      routeState: "normal",
+      stateStatus: "verified",
     });
+    expect(result).not.toHaveProperty("coverageGaps");
+  });
+});
+
+describe("loginRedirectUriPreservedAcrossLocale and publicRouteStateReceipt", () => {
+  it("confirms /login preserves redirect_uri on the CTA href across en and zh switches", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/login": {
+          zh: MATRIX_COPY.zh.loginTitle,
+          en: MATRIX_COPY.en.loginTitle,
+        },
+      },
+      loginCtaHrefBuilder: (url) =>
+        `/api/auth/agency/login?redirect_uri=${encodeURIComponent(
+          url.searchParams.get("redirect_uri") ?? "/",
+        )}`,
+    });
+    await expect(
+      loginRedirectUriPreservedAcrossLocale(page, CFG, createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/login",
+      redirectUri: "/trip-records?month=2026-09",
+      ctaHrefPreservedAcrossLocale: true,
+      loginAttempted: false,
+      status: "verified",
+    });
+  });
+
+  it("fails if /login drops redirect_uri from the CTA href", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/login": {
+          zh: MATRIX_COPY.zh.loginTitle,
+          en: MATRIX_COPY.en.loginTitle,
+        },
+      },
+      loginCtaHrefBuilder: () => "/api/auth/agency/login?redirect_uri=%2F",
+    });
+    await expect(
+      loginRedirectUriPreservedAcrossLocale(page, CFG, createExpectImpl()),
+    ).rejects.toThrow("login-redirect-uri-not-preserved-across-locale");
+  });
+
+  it("marks /login error pending (disallowing ?error= URL substitute) and empty not-applicable", () => {
+    const receipt = publicRouteStateReceipt("login", "zh");
+    expect(receipt.status).toBe("pending");
+    expect(receipt.receiptStatus).toBe("mixed-pending");
+    expect(receipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "not-applicable",
+      error: "pending",
+      permission: "verified",
+    });
+    expect(receipt.routeStates.empty.sourceRef).toBe(
+      "apps/agency-portal-web/app/login/page.tsx",
+    );
+    expect(receipt.routeStates.error.disallowedSubstitute).toBe(
+      "direct-error-query-url-rendering",
+    );
+  });
+
+  it("marks /invite normal pending (SMTP/OAuth), error verified (missing token), and empty/permission not-applicable", () => {
+    const receipt = publicRouteStateReceipt("invite", "en");
+    expect(receipt.status).toBe("pending");
+    expect(receipt.receiptStatus).toBe("mixed-pending");
+    expect(receipt.stateStatuses).toEqual({
+      normal: "pending",
+      empty: "not-applicable",
+      error: "verified",
+      permission: "not-applicable",
+    });
+    expect(receipt.routeStates.error.doesNotSatisfyRealInviteAcceptance).toBe(
+      true,
+    );
+    expect(receipt.routeStates.permission.sourceRef).toBe(
+      "apps/agency-portal-web/app/invite/page.tsx",
+    );
+  });
+});
+
+describe("routeEmptyState", () => {
+  const driversEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "drivers",
+  ) as PathEntry;
+  const homeEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "home",
+  ) as PathEntry;
+  const operationsEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "operations",
+  ) as PathEntry;
+  const tripRecordsEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "tripRecords",
+  ) as PathEntry;
+
+  it("records not-applicable with product sourceRef for home without probing the API", async () => {
+    const { page } = createShellPageStub({ headings: {} });
+    await expect(
+      routeEmptyState(page, CFG, homeEntry, "en", createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/",
+      locale: "en",
+      routeState: "empty",
+      status: "not-applicable",
+      reason: "home-page-renders-no-data-table-or-list",
+      sourceRef: "apps/agency-portal-web/app/page.tsx",
+    });
+  });
+
+  it("verifies the real DataTable empty copy on tripRecords when the filter returns zero rows", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records": {
+          zh: MATRIX_COPY.zh.tripRecords,
+          en: MATRIX_COPY.en.tripRecords,
+        },
+      },
+      apiData: { items: [], total: 0, page: 1, page_size: 50 },
+      textNodeCounts: { [MATRIX_COPY.zh.empty]: 1 },
+    });
+    await expect(
+      routeEmptyState(page, CFG, tripRecordsEntry, "zh", createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/trip-records",
+      locale: "zh",
+      routeState: "empty",
+      status: "verified",
+      observedTotal: 0,
+      emptyText: MATRIX_COPY.zh.empty,
+      emptyCount: 1,
+      query: ROUTE_STATE_PLAN.tripRecords!.emptyQuery,
+    });
+  });
+
+  it("reports pending with the observed total when a live qualification filter is non-empty", async () => {
+    const { page } = createShellPageStub({
+      headings: {},
+      apiData: {
+        items: [{ driverId: "d1" }],
+        total: 7,
+        page: 1,
+        page_size: 50,
+      },
+    });
+    await expect(
+      routeEmptyState(page, CFG, driversEntry, "en", createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/qualifications/drivers",
+      locale: "en",
+      routeState: "empty",
+      status: "pending",
+      reason: "chosen-zero-match-filter-not-empty-this-run",
+      missingCondition: "zero-matching-rows-for-approved-filter",
+      observedTotal: 7,
+      query: ROUTE_STATE_PLAN.drivers!.emptyQuery,
+    });
+  });
+
+  it("requires both operations cards to show the empty copy and fails if only one renders", async () => {
+    const { page: twoCardsPage } = createShellPageStub({
+      headings: {
+        "/reports/operations": {
+          zh: MATRIX_COPY.zh.operations,
+          en: MATRIX_COPY.en.operations,
+        },
+      },
+      apiData: { items: [] },
+      textNodeCounts: { [MATRIX_COPY.zh.empty]: 2 },
+    });
+    await expect(
+      routeEmptyState(
+        twoCardsPage,
+        CFG,
+        operationsEntry,
+        "zh",
+        createExpectImpl(),
+      ),
+    ).resolves.toMatchObject({
+      status: "verified",
+      observedTotal: 0,
+      emptyCount: 2,
+    });
+
+    const { page: oneCardPage } = createShellPageStub({
+      headings: {
+        "/reports/operations": {
+          zh: MATRIX_COPY.zh.operations,
+          en: MATRIX_COPY.en.operations,
+        },
+      },
+      apiData: { items: [] },
+      textNodeCounts: { [MATRIX_COPY.zh.empty]: 1 },
+    });
+    await expect(
+      routeEmptyState(
+        oneCardPage,
+        CFG,
+        operationsEntry,
+        "zh",
+        createExpectImpl(),
+      ),
+    ).rejects.toThrow("expected count 1 to equal 2");
+  });
+
+  it("fails if the live run came back empty but the real empty copy never renders", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/qualifications/drivers": {
+          zh: MATRIX_COPY.zh.drivers,
+          en: MATRIX_COPY.en.drivers,
+        },
+      },
+      apiData: { items: [], total: 0, page: 1, page_size: 50 },
+    });
+    await expect(
+      routeEmptyState(page, CFG, driversEntry, "en", createExpectImpl()),
+    ).rejects.toThrow("expected count 0 to equal 1");
+  });
+});
+
+describe("routeErrorState", () => {
+  const tripRecordsEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "tripRecords",
+  ) as PathEntry;
+  const homeEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "home",
+  ) as PathEntry;
+  const operationsEntry = AUTHENTICATED_PATHS.find(
+    (candidate) => candidate.key === "operations",
+  ) as PathEntry;
+
+  it("records pending for home because app/page.tsx has no ErrorNotice, only a session-failure redirect", async () => {
+    const { page } = createShellPageStub({ headings: {} });
+    await expect(
+      routeErrorState(page, CFG, homeEntry, "zh", createExpectImpl(), "viewer"),
+    ).resolves.toEqual({
+      path: "/",
+      locale: "zh",
+      routeState: "error",
+      status: "pending",
+      reason:
+        "home-page-has-no-error-notice-only-session-verification-redirect",
+      missingCondition:
+        "expired-or-revoked-session-token-without-forging-cookies",
+      sourceRef: "apps/agency-portal-web/app/page.tsx:62-65",
+    });
+  });
+
+  it("references existing dual-card 400 checks for operations while keeping 503 audit outage pending", async () => {
+    const { page } = createShellPageStub({ headings: {} });
+    const state = await routeErrorState(
+      page,
+      CFG,
+      operationsEntry,
+      "en",
+      createExpectImpl(),
+      "viewer",
+    );
+    expect(state).toMatchObject({
+      path: "/reports/operations",
+      locale: "en",
+      routeState: "error",
+      status: "verified",
+      coveredBy: ["viewer:invalid:en", "viewer:window:en"],
+      dualCardAlertsVerified: true,
+    });
+    expect(state.pendingSubcases).toEqual([
+      expect.objectContaining({
+        subcase: "audit-unavailable-503",
+        status: "pending",
+      }),
+    ]);
+  });
+
+  it("verifies both the real API 400 envelope and localized ErrorNotice on tripRecords", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records": {
+          zh: MATRIX_COPY.zh.tripRecords,
+          en: MATRIX_COPY.en.tripRecords,
+        },
+      },
+      apiGetHandler: () => ({
+        status: 400,
+        body: {
+          error: {
+            code: "AGENCY_QUERY_INVALID",
+            message: "month must use YYYY-MM.",
+          },
+        },
+      }),
+      alertText: MATRIX_COPY.en.queryInvalid,
+    });
+    const state = await routeErrorState(
+      page,
+      CFG,
+      tripRecordsEntry,
+      "en",
+      createExpectImpl(),
+      "viewer",
+    );
+    expect(state).toMatchObject({
+      path: "/trip-records",
+      locale: "en",
+      routeState: "error",
+      status: "verified",
+      apiStatus: 400,
+      errorCode: "AGENCY_QUERY_INVALID",
+      visibleText: MATRIX_COPY.en.queryInvalid,
+      query: ROUTE_STATE_PLAN.tripRecords!.errorQuery,
+    });
+    expect(state.pendingSubcases).toHaveLength(1);
+  });
+
+  it("fails if the API returns 200 instead of 400 or if the alert text mismatches", async () => {
+    const { page: wrongApiPage } = createShellPageStub({
+      headings: {
+        "/trip-records": {
+          zh: MATRIX_COPY.zh.tripRecords,
+          en: MATRIX_COPY.en.tripRecords,
+        },
+      },
+      alertText: MATRIX_COPY.en.queryInvalid,
+    });
+    await expect(
+      routeErrorState(
+        wrongApiPage,
+        CFG,
+        tripRecordsEntry,
+        "en",
+        createExpectImpl(),
+      ),
+    ).rejects.toThrow("http-200-expected-400");
+
+    const { page: wrongAlertPage } = createShellPageStub({
+      headings: {
+        "/trip-records": {
+          zh: MATRIX_COPY.zh.tripRecords,
+          en: MATRIX_COPY.en.tripRecords,
+        },
+      },
+      apiGetHandler: () => ({
+        status: 400,
+        body: { error: { code: "AGENCY_QUERY_INVALID" } },
+      }),
+      alertText: "wrong text",
+    });
+    await expect(
+      routeErrorState(
+        wrongAlertPage,
+        CFG,
+        tripRecordsEntry,
+        "en",
+        createExpectImpl(),
+      ),
+    ).rejects.toThrow("expected alert text");
+  });
+});
+
+describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
+  it("builds a mixed-pending receipt for home with empty=not-applicable, error=pending, permission=verified", async () => {
+    const homeEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "home",
+    ) as PathEntry;
+    const { page } = createShellPageStub({ headings: {} });
+    const receipt = await pathRouteStateReceipt(
+      page,
+      CFG,
+      homeEntry,
+      "en",
+      createExpectImpl(),
+      "viewer",
+    );
+    expect(receipt.status).toBe("pending");
+    expect(receipt.receiptStatus).toBe("mixed-pending");
+    expect(receipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "not-applicable",
+      error: "pending",
+      permission: "verified",
+    });
+    expect(receipt.routeStates.permission.no403BranchInProductCode).toBe(true);
+  });
+
+  it("builds a mixed-pending receipt for tripRecords verifying empty+error400 while flagging 403/503 pending", async () => {
+    const tripRecordsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "tripRecords",
+    ) as PathEntry;
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records": {
+          zh: MATRIX_COPY.zh.tripRecords,
+          en: MATRIX_COPY.en.tripRecords,
+        },
+      },
+      apiGetHandler: (url) =>
+        url.searchParams.has("month")
+          ? {
+              status: 400,
+              body: { error: { code: "AGENCY_QUERY_INVALID" } },
+            }
+          : {
+              status: 200,
+              body: { data: { items: [], total: 0, page: 1, page_size: 50 } },
+            },
+      textNodeCounts: { [MATRIX_COPY.en.empty]: 1 },
+      alertText: MATRIX_COPY.en.queryInvalid,
+    });
+    const receipt = await pathRouteStateReceipt(
+      page,
+      CFG,
+      tripRecordsEntry,
+      "en",
+      createExpectImpl(),
+      "viewer",
+    );
+    expect(receipt.status).toBe("pending");
+    expect(receipt.receiptStatus).toBe("mixed-pending");
+    expect(receipt.stateStatuses).toEqual({
+      normal: "verified",
+      empty: "verified",
+      error: "verified",
+      permission: "pending",
+    });
+    expect(receipt.routeStates.empty.observedTotal).toBe(0);
+    expect(receipt.routeStates.error.apiStatus).toBe(400);
+    expect(receipt.routeStates.permission.verifiedSubcases).toEqual([
+      {
+        subcase: "unauthenticated-redirect-uri-bounce",
+        status: "verified",
+        coveredBy: "matrix:redirect-uri-bounce:tripRecords",
+      },
+    ]);
+    expect(
+      receipt.pendingConditions?.map((item) => item.subcase ?? item.state),
+    ).toEqual(
+      expect.arrayContaining([
+        "audit-unavailable-503",
+        "forbidden-403-inactive-access",
+      ]),
+    );
+  });
+
+  it("verifies real 404 ErrorNotice in both zh and en for /trip-records/[recordId] (#10)", async () => {
+    for (const locale of ["zh", "en"] as const) {
+      const { page } = createShellPageStub({
+        headings: {
+          [`/trip-records/${MISSING_RECORD_ID}`]: {
+            zh: MATRIX_COPY.zh.tripRecordDetail,
+            en: MATRIX_COPY.en.tripRecordDetail,
+          },
+        },
+        apiGetHandler: () => ({
+          status: 404,
+          body: {
+            error: {
+              code: "AGENCY_TRIP_RECORD_NOT_FOUND",
+              message: "Trip record was not found.",
+            },
+          },
+        }),
+        alertText: MATRIX_COPY[locale].detailNotFound,
+      });
+      await expect(
+        tripRecordDetailErrorState(page, CFG, locale, createExpectImpl()),
+      ).resolves.toMatchObject({
+        path: "/trip-records/[recordId]",
+        locale,
+        routeState: "error",
+        status: "verified",
+        apiStatus: 404,
+        errorCode: "AGENCY_TRIP_RECORD_NOT_FOUND",
+        visibleText: MATRIX_COPY[locale].detailNotFound,
+      });
+      const receipt = await tripRecordDetailRouteStateReceipt(
+        page,
+        CFG,
+        "viewer",
+        locale,
+        createExpectImpl(),
+      );
+      expect(receipt.status).toBe("pending");
+      expect(receipt.receiptStatus).toBe("mixed-pending");
+      expect(receipt.stateStatuses).toEqual({
+        normal: "verified",
+        empty: "not-applicable",
+        error: "verified",
+        permission: "pending",
+      });
+      expect(receipt.routeStates.empty.sourceRef).toBe(
+        "apps/agency-portal-web/app/trip-records/[recordId]/page.tsx:39-169",
+      );
+    }
+  });
+});
+
+describe("tripExports route-state helpers (#11)", () => {
+  it("exportPreviewZero verifies API 201 record_count=0 and localized zero count text", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records/exports": {
+          zh: MATRIX_COPY.zh.tripExports,
+          en: MATRIX_COPY.en.tripExports,
+        },
+      },
+      previewButtonBehavior: () => ({
+        kind: "setText",
+        text: MATRIX_COPY.en.previewCountZero,
+        httpStatus: 201,
+        body: { data: { record_count: 0 } },
+      }),
+    });
+    await expect(
+      exportPreviewZero(page, CFG, "en", createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/trip-records/exports",
+      locale: "en",
+      routeState: "empty",
+      status: "verified",
+      recordId: MISSING_RECORD_ID,
+      apiStatus: 201,
+      previewCount: 0,
+      visibleText: MATRIX_COPY.en.previewCountZero,
+    });
+  });
+
+  it("exportPreviewInvalidScope verifies API 400 AGENCY_QUERY_INVALID and raw alert text", async () => {
+    const { page } = createShellPageStub({
+      headings: {
+        "/trip-records/exports": {
+          zh: MATRIX_COPY.zh.tripExports,
+          en: MATRIX_COPY.en.tripExports,
+        },
+      },
+      previewButtonBehavior: () => ({
+        kind: "setAlert",
+        text: "month must use YYYY-MM.",
+        httpStatus: 400,
+        body: {
+          error: {
+            code: "AGENCY_QUERY_INVALID",
+            message: "month must use YYYY-MM.",
+          },
+        },
+      }),
+    });
+    await expect(
+      exportPreviewInvalidScope(page, CFG, "zh", createExpectImpl()),
+    ).resolves.toEqual({
+      path: "/trip-records/exports",
+      locale: "zh",
+      routeState: "error",
+      status: "verified",
+      apiStatus: 400,
+      errorCode: "AGENCY_QUERY_INVALID",
+      visibleText: "month must use YYYY-MM.",
+      rawUnlocalizedMessage: true,
+    });
+  });
+
+  it("exportForbiddenForViewer verifies API 403 and localized forbidden alert in zh and en", async () => {
+    for (const locale of ["zh", "en"] as const) {
+      const { page } = createShellPageStub({
+        headings: {
+          "/trip-records/exports": {
+            zh: MATRIX_COPY.zh.tripExports,
+            en: MATRIX_COPY.en.tripExports,
+          },
+        },
+        previewButtonBehavior: () => ({
+          kind: "setAlert",
+          text: MATRIX_COPY[locale].tripExportsForbidden,
+          httpStatus: 403,
+          body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+        }),
+      });
+      await expect(
+        exportForbiddenForViewer(page, CFG, locale, createExpectImpl()),
+      ).resolves.toEqual({
+        path: "/trip-records/exports",
+        locale,
+        routeState: "permission",
+        status: "verified",
+        role: "viewer",
+        httpStatus: 403,
+        visibleText: MATRIX_COPY[locale].tripExportsForbidden,
+        unauthenticatedCoveredBy: "matrix:redirect-uri-bounce:tripExports",
+      });
+    }
+  });
+
+  it("marks viewer tripExports receipt verified-with-not-applicable and exporter verified", async () => {
+    const { page: viewerPage } = createShellPageStub({
+      headings: {
+        "/trip-records/exports": {
+          zh: MATRIX_COPY.zh.tripExports,
+          en: MATRIX_COPY.en.tripExports,
+        },
+      },
+      previewButtonBehavior: () => ({
+        kind: "setAlert",
+        text: MATRIX_COPY.en.tripExportsForbidden,
+        httpStatus: 403,
+        body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+      }),
+    });
+    const viewerReceipt = await tripExportsRouteStateReceipt(
+      viewerPage,
+      CFG,
+      "viewer",
+      "en",
+      createExpectImpl(),
+    );
+    expect(viewerReceipt.status).toBe("verified");
+    expect(viewerReceipt.receiptStatus).toBe("verified-with-not-applicable");
+    expect(viewerReceipt.notApplicableStates).toEqual(["empty", "error"]);
+    expect(viewerReceipt.verifiedStates).toEqual(["normal", "permission"]);
+
+    const { page: exporterPage } = createShellPageStub({
+      headings: {
+        "/trip-records/exports": {
+          zh: MATRIX_COPY.zh.tripExports,
+          en: MATRIX_COPY.en.tripExports,
+        },
+      },
+      previewButtonBehavior: (url) =>
+        url.searchParams.has("month")
+          ? {
+              kind: "setAlert",
+              text: "month must use YYYY-MM.",
+              httpStatus: 400,
+              body: {
+                error: {
+                  code: "AGENCY_QUERY_INVALID",
+                  message: "month must use YYYY-MM.",
+                },
+              },
+            }
+          : {
+              kind: "setText",
+              text: MATRIX_COPY.en.previewCountZero,
+              httpStatus: 201,
+              body: { data: { record_count: 0 } },
+            },
+    });
+    const exporterReceipt = await tripExportsRouteStateReceipt(
+      exporterPage,
+      CFG,
+      "exporter",
+      "en",
+      createExpectImpl(),
+    );
+    expect(exporterReceipt.status).toBe("verified");
+    expect(exporterReceipt.receiptStatus).toBe("verified");
+    expect(exporterReceipt.verifiedStates).toEqual([
+      "normal",
+      "empty",
+      "error",
+      "permission",
+    ]);
+    expect(exporterReceipt.notApplicableStates).toEqual([]);
+  });
+});
+
+// Real recorder regression: invokes the actual exported probe() + record() +
+// save() JSON writer from shared-dev-trip-record.mjs (with only @playwright/test
+// mocked so no browser or socket is created) and reads back the serialized JSON
+// receipt from disk.
+describe("real probe()/record() receipt serialization and mixed-result preservation", () => {
+  async function runRealProbe(
+    probeName: string,
+    operation: Parameters<RealProbe>[1],
+  ) {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-recorder-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_recorder",
+      orderId: "order_fixture_recorder",
+      tripId: "trip_fixture_recorder",
+      serviceDate: "2026-11-20",
+    };
+    const nextEnv: Record<string, string> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990001",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+    };
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), { recursive: true });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: {
+          agency: { origin: CFG.origin },
+        },
+      }),
+    );
+    for (const [key, value] of Object.entries(nextEnv)) {
+      savedEnv[key] = process.env[key];
+      process.env[key] = value;
+    }
+    let caughtError: Error | null = null;
+    const callsBefore = launchMock.mock.calls.length;
+    try {
+      process.chdir(tmpDir);
+      try {
+        await probe(probeName, operation);
+      } catch (error) {
+        caughtError = error as Error;
+      }
+      expect(launchMock.mock.calls.length).toBe(callsBefore + 1);
+      const raw = readFileSync(
+        join(tmpDir, ".artifacts", "agency-shared", `${probeName}.json`),
+        "utf8",
+      );
+      return {
+        serialized: JSON.parse(raw) as {
+          status: string;
+          pendingChecks?: string[];
+          checks: Array<Record<string, unknown>>;
+        },
+        caughtError,
+      };
+    } finally {
+      process.chdir(originalCwd);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it("never collapses mixed pending receipts to pass, keeps confirmed normal checks pass, and preserves not-applicable reasons", async () => {
+    const homeEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "home",
+    ) as PathEntry;
+    const driversEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "drivers",
+    ) as PathEntry;
+    const tripRecordsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "tripRecords",
+    ) as PathEntry;
+
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-mixed-regression",
+      async (_browser, _cfg, record) => {
+        const { page: normalPage } = createShellPageStub({
+          headings: {
+            "/trip-records": {
+              zh: MATRIX_COPY.zh.tripRecords,
+              en: MATRIX_COPY.en.tripRecords,
+            },
+          },
+        });
+        await record("viewer:matrix:tripRecords:en", () =>
+          pathApplicable(
+            normalPage,
+            CFG,
+            tripRecordsEntry,
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        await record("anonymous:matrix:route-state:login:en", async () =>
+          publicRouteStateReceipt("login", "en"),
+        );
+        await record("anonymous:matrix:route-state:invite:zh", async () =>
+          publicRouteStateReceipt("invite", "zh"),
+        );
+        const { page: homePage } = createShellPageStub({ headings: {} });
+        await record("viewer:matrix:route-state:home:en", () =>
+          pathRouteStateReceipt(
+            homePage,
+            CFG,
+            homeEntry,
+            "en",
+            createExpectImpl(),
+            "viewer",
+          ),
+        );
+        const { page: nonEmptyDriversPage } = createShellPageStub({
+          headings: {
+            "/qualifications/drivers": {
+              zh: MATRIX_COPY.zh.drivers,
+              en: MATRIX_COPY.en.drivers,
+            },
+          },
+          apiGetHandler: (url) =>
+            url.searchParams.get("windowDays") === "9999"
+              ? {
+                  status: 400,
+                  body: { error: { code: "AGENCY_QUERY_INVALID" } },
+                }
+              : {
+                  status: 200,
+                  body: { data: { items: [{ driverId: "d1" }], total: 3 } },
+                },
+          alertText: MATRIX_COPY.en.queryInvalid,
+        });
+        await record("viewer:matrix:route-state:drivers:en", () =>
+          pathRouteStateReceipt(
+            nonEmptyDriversPage,
+            CFG,
+            driversEntry,
+            "en",
+            createExpectImpl(),
+            "viewer",
+          ),
+        );
+        const { page: viewerExportsPage } = createShellPageStub({
+          headings: {
+            "/trip-records/exports": {
+              zh: MATRIX_COPY.zh.tripExports,
+              en: MATRIX_COPY.en.tripExports,
+            },
+          },
+          previewButtonBehavior: () => ({
+            kind: "setAlert",
+            text: MATRIX_COPY.en.tripExportsForbidden,
+            httpStatus: 403,
+            body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+          }),
+        });
+        await record("viewer:matrix:route-state:tripExports:en", () =>
+          tripExportsRouteStateReceipt(
+            viewerExportsPage,
+            CFG,
+            "viewer",
+            "en",
+            createExpectImpl(),
+          ),
+        );
+      },
+    );
+
+    expect(caughtError).toBeNull();
+    expect(serialized.status).toBe("pending");
+    expect(serialized.pendingChecks).toEqual([
+      "anonymous:matrix:route-state:login:en",
+      "anonymous:matrix:route-state:invite:zh",
+      "viewer:matrix:route-state:home:en",
+      "viewer:matrix:route-state:drivers:en",
+    ]);
+
+    const byCheck = new Map(
+      serialized.checks.map((item) => [item.check as string, item]),
+    );
+    // Confirmed normal heading check stays independent pass with no coverageGaps.
+    expect(byCheck.get("viewer:matrix:tripRecords:en")).toMatchObject({
+      status: "pass",
+      routeState: "normal",
+      stateStatus: "verified",
+    });
+    expect(byCheck.get("viewer:matrix:tripRecords:en")).not.toHaveProperty(
+      "coverageGaps",
+    );
+
+    // Mixed receipts with pending items stay top-level "pending", never "pass".
+    const homeCheck = byCheck.get("viewer:matrix:route-state:home:en")!;
+    expect(homeCheck.status).toBe("pending");
+    expect(homeCheck.receiptStatus).toBe("mixed-pending");
+    expect(homeCheck.notApplicableStates).toEqual(["empty"]);
+    expect(homeCheck.pendingStates).toEqual(["error"]);
+    expect(
+      (homeCheck.routeStates as Record<string, Record<string, unknown>>).empty,
+    ).toMatchObject({
+      status: "not-applicable",
+      reason: "home-page-renders-no-data-table-or-list",
+      sourceRef: "apps/agency-portal-web/app/page.tsx",
+    });
+
+    const driversCheck = byCheck.get("viewer:matrix:route-state:drivers:en")!;
+    expect(driversCheck.status).toBe("pending");
+    expect(driversCheck.pendingStates).toEqual(["empty", "permission"]);
+    expect(
+      (driversCheck.routeStates as Record<string, Record<string, unknown>>)
+        .empty,
+    ).toMatchObject({
+      status: "pending",
+      observedTotal: 3,
+    });
+    expect(
+      (driversCheck.routeStates as Record<string, Record<string, unknown>>)
+        .error,
+    ).toMatchObject({
+      status: "verified",
+      apiStatus: 400,
+    });
+
+    // Verified + not-applicable (zero pending) keeps not-applicable explicit.
+    const viewerExportsCheck = byCheck.get(
+      "viewer:matrix:route-state:tripExports:en",
+    )!;
+    expect(viewerExportsCheck.status).toBe("pass");
+    expect(viewerExportsCheck.receiptStatus).toBe(
+      "verified-with-not-applicable",
+    );
+    expect(viewerExportsCheck.notApplicableStates).toEqual(["empty", "error"]);
+    expect(
+      (
+        viewerExportsCheck.routeStates as Record<
+          string,
+          Record<string, unknown>
+        >
+      ).empty,
+    ).toMatchObject({
+      status: "not-applicable",
+      sourceRef:
+        "apps/api/src/modules/agency-access/agency-portal.controller.ts:59",
+    });
+  });
+
+  it("propagates a real assertion failure as status=fail and rejects probe()", async () => {
+    const operationsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "operations",
+    ) as PathEntry;
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-fail-regression",
+      async (_browser, _cfg, record) => {
+        const { page } = createShellPageStub({
+          headings: {
+            "/reports/operations": {
+              zh: MATRIX_COPY.zh.operations,
+              en: MATRIX_COPY.en.operations,
+            },
+          },
+          apiData: { items: [] },
+          textNodeCounts: { [MATRIX_COPY.en.empty]: 1 }, // missing 2nd card empty
+        });
+        await record("viewer:matrix:route-state:operations:en", () =>
+          pathRouteStateReceipt(
+            page,
+            CFG,
+            operationsEntry,
+            "en",
+            createExpectImpl(),
+            "viewer",
+          ),
+        );
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    expect(serialized.checks[0]?.status).toBe("fail");
+  });
+
+  it("serializes all 11 manual §3.2 routes individually under the real probe()/record() writer", async () => {
+    const headings: Record<string, Record<Locale, string>> = {
+      "/": { zh: MATRIX_COPY.zh.home, en: MATRIX_COPY.en.home },
+      "/qualifications/drivers": {
+        zh: MATRIX_COPY.zh.drivers,
+        en: MATRIX_COPY.en.drivers,
+      },
+      "/qualifications/vehicles": {
+        zh: MATRIX_COPY.zh.vehicles,
+        en: MATRIX_COPY.en.vehicles,
+      },
+      "/reports/complaints": {
+        zh: MATRIX_COPY.zh.complaints,
+        en: MATRIX_COPY.en.complaints,
+      },
+      "/reports/daily-dispatch": {
+        zh: MATRIX_COPY.zh.dailyDispatch,
+        en: MATRIX_COPY.en.dailyDispatch,
+      },
+      "/reports/operations": {
+        zh: MATRIX_COPY.zh.operations,
+        en: MATRIX_COPY.en.operations,
+      },
+      "/trip-records": {
+        zh: MATRIX_COPY.zh.tripRecords,
+        en: MATRIX_COPY.en.tripRecords,
+      },
+      [`/trip-records/${MISSING_RECORD_ID}`]: {
+        zh: MATRIX_COPY.zh.tripRecordDetail,
+        en: MATRIX_COPY.en.tripRecordDetail,
+      },
+      "/trip-records/exports": {
+        zh: MATRIX_COPY.zh.tripExports,
+        en: MATRIX_COPY.en.tripExports,
+      },
+    };
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-all-11-routes",
+      async (_browser, _cfg, record) => {
+        for (const routeKey of ["login", "invite"] as const) {
+          await record(
+            `anonymous:matrix:route-state:${routeKey}:en`,
+            async () => publicRouteStateReceipt(routeKey, "en"),
+          );
+        }
+        for (const entry of AUTHENTICATED_PATHS) {
+          if (entry.key === "tripExports") continue;
+          const emptyCount = entry.key === "operations" ? 2 : 1;
+          const { page } = createShellPageStub({
+            headings,
+            apiGetHandler: (url) => {
+              const isError =
+                url.searchParams.get("windowDays") === "9999" ||
+                url.searchParams.get("periodMonthFrom") === "2099-13" ||
+                url.searchParams.get("serviceDateFrom") === "2099-01-05" ||
+                url.searchParams.get("month") === "2099-13";
+              return isError
+                ? {
+                    status: 400,
+                    body: { error: { code: "AGENCY_QUERY_INVALID" } },
+                  }
+                : {
+                    status: 200,
+                    body: {
+                      data: { items: [], total: 0, page: 1, page_size: 50 },
+                    },
+                  };
+            },
+            textNodeCounts: { [MATRIX_COPY.en.empty]: emptyCount },
+            alertText: MATRIX_COPY.en.queryInvalid,
+          });
+          await record(`viewer:matrix:route-state:${entry.key}:en`, () =>
+            pathRouteStateReceipt(
+              page,
+              CFG,
+              entry,
+              "en",
+              createExpectImpl(),
+              "viewer",
+            ),
+          );
+        }
+        const { page: detailPage } = createShellPageStub({
+          headings,
+          apiGetHandler: () => ({
+            status: 404,
+            body: {
+              error: {
+                code: "AGENCY_TRIP_RECORD_NOT_FOUND",
+                message: "Trip record was not found.",
+              },
+            },
+          }),
+          alertText: MATRIX_COPY.en.detailNotFound,
+        });
+        await record("viewer:matrix:route-state:tripRecordDetail:en", () =>
+          tripRecordDetailRouteStateReceipt(
+            detailPage,
+            CFG,
+            "viewer",
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        const { page: exportsPage } = createShellPageStub({
+          headings,
+          previewButtonBehavior: () => ({
+            kind: "setAlert",
+            text: MATRIX_COPY.en.tripExportsForbidden,
+            httpStatus: 403,
+            body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+          }),
+        });
+        await record("viewer:matrix:route-state:tripExports:en", () =>
+          tripExportsRouteStateReceipt(
+            exportsPage,
+            CFG,
+            "viewer",
+            "en",
+            createExpectImpl(),
+          ),
+        );
+      },
+    );
+
+    expect(caughtError).toBeNull();
+    expect(serialized.checks).toHaveLength(11);
+    expect(serialized.checks.map((item) => item.routeKey)).toEqual(
+      ALL_MATRIX_PATHS.map((entry) => entry.key),
+    );
+    expect(serialized.status).toBe("pending");
+    expect(serialized.pendingChecks).toHaveLength(10);
+  });
+
+  it("keeps probe status pass when only verified and verified-with-not-applicable receipts are recorded", async () => {
+    const { serialized, caughtError } = await runRealProbe(
+      "locale-verified-only",
+      async (_browser, _cfg, record) => {
+        const { page: viewerPage } = createShellPageStub({
+          headings: {
+            "/trip-records/exports": {
+              zh: MATRIX_COPY.zh.tripExports,
+              en: MATRIX_COPY.en.tripExports,
+            },
+          },
+          previewButtonBehavior: () => ({
+            kind: "setAlert",
+            text: MATRIX_COPY.en.tripExportsForbidden,
+            httpStatus: 403,
+            body: { error: { code: "MULTI_TAXI_EXPORT_FORBIDDEN" } },
+          }),
+        });
+        await record("viewer:matrix:route-state:tripExports:en", () =>
+          tripExportsRouteStateReceipt(
+            viewerPage,
+            CFG,
+            "viewer",
+            "en",
+            createExpectImpl(),
+          ),
+        );
+        const { page: exporterPage } = createShellPageStub({
+          headings: {
+            "/trip-records/exports": {
+              zh: MATRIX_COPY.zh.tripExports,
+              en: MATRIX_COPY.en.tripExports,
+            },
+          },
+          previewButtonBehavior: (url) =>
+            url.searchParams.has("month")
+              ? {
+                  kind: "setAlert",
+                  text: "month must use YYYY-MM.",
+                  httpStatus: 400,
+                  body: { error: { code: "AGENCY_QUERY_INVALID" } },
+                }
+              : {
+                  kind: "setText",
+                  text: MATRIX_COPY.en.previewCountZero,
+                  httpStatus: 201,
+                  body: { data: { record_count: 0 } },
+                },
+        });
+        await record("exporter:matrix:route-state:tripExports:en", () =>
+          tripExportsRouteStateReceipt(
+            exporterPage,
+            CFG,
+            "exporter",
+            "en",
+            createExpectImpl(),
+          ),
+        );
+      },
+    );
+
+    expect(caughtError).toBeNull();
+    expect(serialized.status).toBe("pass");
+    expect(serialized.pendingChecks).toBeUndefined();
+    expect(serialized.checks[0]).toMatchObject({
+      status: "pass",
+      receiptStatus: "verified-with-not-applicable",
+      notApplicableStates: ["empty", "error"],
+    });
+    expect(serialized.checks[1]).toMatchObject({
+      status: "pass",
+      receiptStatus: "verified",
+      notApplicableStates: [],
+    });
+  });
+
+  it("buildRouteStateReceipt rejects unknown state statuses instead of silently passing", () => {
+    expect(() =>
+      buildRouteStateReceipt({
+        routeKey: "home",
+        path: "/",
+        locale: "en",
+        role: "viewer",
+        routeStates: {
+          normal: { status: "verified" },
+          empty: { status: "applicable" },
+          error: { status: "pending" },
+          permission: { status: "verified" },
+        },
+      }),
+    ).toThrow("invalid-route-state-empty");
   });
 });
 
@@ -729,9 +2305,6 @@ describe("postLogoutLocalePersistence", () => {
     expect(isLoggedOut()).toBe(true);
   });
 
-  // en (not zh) is required so this check can actually distinguish
-  // "locale cookie correctly persisted" from "logout cleared the locale
-  // cookie too and SSR fell back to zh" (zh is also the fallback value).
   it("fails if logout also clears the locale cookie and SSR falls back to zh", async () => {
     const { page } = createShellPageStub({
       headings: HOME_HEADINGS,
@@ -743,8 +2316,6 @@ describe("postLogoutLocalePersistence", () => {
     ).rejects.toThrow("post-logout-locale-not-persisted");
   });
 
-  // logout-button.tsx navigates to /login even when its own fetch call
-  // fails; this must not be mistaken for the session actually ending.
   it("fails if the server-side session was not actually invalidated", async () => {
     const { page } = createShellPageStub({
       headings: HOME_HEADINGS,
