@@ -1,170 +1,83 @@
-name: Build Passenger App (Native, EAS)
-
-# Manual hosted packaging. Wait for the remote native build and preserve a
-# redacted receipt; success does not prove device installation or delivery.
-#
-# Logs and artifacts of this repository are public, and anyone who knows a build
-# page or artifact URL can download the app. Neither EAS output nor its JSON may
-# be published as is: the receipt holds no build id and no URL.
+name: Retrieve existing Passenger iPhone installation page
 on:
   workflow_dispatch:
     inputs:
       platform:
-        description: Native target platform
+        description: Target platform
         required: true
-        default: android
         type: choice
-        options:
-          - android
-          - ios
+        options: [android, ios]
       profile:
-        description: EAS profile; preview profiles are demo unless named configured
+        description: Existing build profile
         required: true
-        default: preview
         type: choice
-        options:
-          - preview
-          - preview-simulator
-          - configured-preview
-          - production
-
+        options: [preview, preview-simulator, configured-preview, production]
 permissions:
   contents: read
-
-concurrency:
-  group: build-passenger-native-${{ github.ref }}-${{ inputs.platform }}
-  cancel-in-progress: false
-
 jobs:
-  build:
-    name: Build ${{ inputs.platform }} (${{ inputs.profile }})
+  lookup:
+    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      BUILD_PLATFORM: ${{ inputs.platform }}
-      BUILD_PROFILE: ${{ inputs.profile }}
-      PASSENGER_APP_EAS_PROJECT_ID: ${{ vars.PASSENGER_APP_EAS_PROJECT_ID }}
-      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-    defaults:
-      run:
-        working-directory: apps/passenger-app
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.0
           run_install: false
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: .
-
-      - name: Pass project linkage to the hosted builder
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Read and encrypt the existing installation page
+        working-directory: apps/passenger-app
         shell: bash
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          PASSENGER_APP_EAS_PROJECT_ID: ${{ vars.PASSENGER_APP_EAS_PROJECT_ID }}
+          EXPO_NO_TELEMETRY: "1"
         run: |
           set -euo pipefail
-          jq --arg profile "$BUILD_PROFILE" \
-            --arg project_id "$PASSENGER_APP_EAS_PROJECT_ID" '
-              .build[$profile].env = ((.build[$profile].env // {}) +
-                {"PASSENGER_APP_EAS_PROJECT_ID": $project_id})
-            ' eas.json > eas.json.tmp
-          mv eas.json.tmp eas.json
-
-      - name: Resolve selected native build configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx --yes eas-cli@21.4.0 config \
-            --platform "$BUILD_PLATFORM" \
-            --profile "$BUILD_PROFILE" \
-            --non-interactive 2>&1 |
-            sed -E \
-              -e 's#(https?://|expo\.dev/)[^[:space:]"\\]+#[URL]#gI' \
-              -e 's/AIza[0-9A-Za-z_-]{20,}/[REDACTED_MAP_KEY]/g' |
-            tee "$RUNNER_TEMP/passenger-eas-config.log"
-
-      - name: Complete hosted native build without publishing the build page
-        shell: bash
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/passenger-eas-build.json"
-          log="$RUNNER_TEMP/passenger-eas-build.log"
-          receipt="$RUNNER_TEMP/passenger-eas-build-receipt.json"
-          redact() {
-            sed -E \
-              -e 's#(https?://|expo\.dev/)[^[:space:]"\\]+#[URL]#gI' \
-              -e 's/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/[ID]/g' \
-              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{16}/[DEVICE]/g' \
-              -e 's/AIza[0-9A-Za-z_-]{20,}/[REDACTED_MAP_KEY]/g'
-          }
-          build_exit=0
-          npx --yes eas-cli@21.4.0 build \
-            --platform "$BUILD_PLATFORM" \
-            --profile "$BUILD_PROFILE" \
-            --non-interactive \
-            --wait \
-            --json > "$result" 2> "$log" || build_exit=$?
-          if ! jq --exit-status 'type == "array" and length == 1' "$result" > /dev/null 2>&1; then
-            echo "::error::EAS returned no build (exit $build_exit)."
-            # The log also lists the Apple team and devices; print only errors.
-            { grep -viE 'apple team|udid|provisioned devices' "$log" |
-              grep -iE 'error|fail|cannot|could not|not supported|not set up|not configured|does not exist|required|missing|invalid|permission|denied|unauthorized|quota|\blimit\b' || true; } |
-              redact | sed -E 's/[0-9a-fA-F]{40}/[DEVICE]/g' | tail -n 15
+          umask 077
+          result="$RUNNER_TEMP/passenger-lookup.json"
+          errors="$RUNNER_TEMP/passenger-lookup-stderr.log"
+          trap 'rm -f "$result" "$errors"' EXIT
+          if ! npx --yes eas-cli@21.4.0 build:list --platform ios --distribution internal \
+            --status finished --build-profile configured-preview --app-version 0.1.0 \
+            --app-build-version 5 --git-commit-hash fe90a5812bbf9ee3f2c31f1f0c35b674d5fcf2b2 \
+            --json --non-interactive > "$result" 2> "$errors"; then
+            echo "::error::Expo could not read the existing signed build."
             exit 1
           fi
-          jq --argjson exit_code "$build_exit" '.[0] | {
-            exitCode: $exit_code,
-            platform, status, buildProfile, distribution, channel,
-            isForIosSimulator, sdkVersion,
-            runtimeVersion: (.runtimeVersion.version? // .runtimeVersion // null),
-            appVersion, appBuildVersion, gitCommitHash,
-            createdAt, completedAt,
-            error: (.error | if . == null then null else {errorCode, message} end)
-          }' "$result" | redact > "$receipt"
-          jq --raw-output 'to_entries[] | "\(.key)=\(.value)"' "$receipt"
-          if (( build_exit != 0 )); then
-            exit "$build_exit"
-          fi
-          [[ "$(jq --raw-output '.[0].status' "$result")" == "FINISHED" ]]
-          artifact_url="$(jq --raw-output '.[0].artifacts | .applicationArchiveUrl // .buildUrl // empty' "$result")"
-          if [[ -z "$artifact_url" ]]; then
-            echo "::error::The finished build has no artifact."
-            exit 1
-          fi
-          # Without a public artifact, the download may be a sign-in page.
-          magic=""
-          if curl --fail --silent --location --retry 3 --max-time 600 \
-            --output "$RUNNER_TEMP/passenger-artifact" "$artifact_url"; then
-            magic="$(head -c 2 "$RUNNER_TEMP/passenger-artifact" | od -An -tx1 | tr -d ' \n')"
-          fi
-          case "$magic" in
-            504b|1f8b)
-              jq \
-                --argjson bytes "$(stat --format=%s "$RUNNER_TEMP/passenger-artifact")" \
-                --arg sha256 "$(sha256sum "$RUNNER_TEMP/passenger-artifact" | cut -d' ' -f1)" \
-                '. + {artifact: {bytes: $bytes, sha256: $sha256}}' \
-                "$receipt" > "$receipt.tmp"
-              mv "$receipt.tmp" "$receipt"
-              jq --raw-output '"artifact_bytes=\(.artifact.bytes)\nartifact_sha256=\(.artifact.sha256)"' "$receipt"
-              ;;
-            *)
-              echo "::warning::The build finished; its file needs an Expo sign-in to download, so it was not hashed."
-              ;;
-          esac
-
-      - name: Preserve the redacted configuration and build receipt
-        if: ${{ always() }}
+          printf '%s' 'LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUF2THh3SThvR1gzNm1XcFdIbm80TwpjcjM2NWc0bVNyc3psWm5oV3hrMWZIY3phWkRZeDRDN2gwQ1RuUC94aVY5MFprTDR3eDBpQzVzSHZKNDZLSmRuClhqOU9GYzlqb3hqRmI5Q1Y4SGQ3NlZRZ3d2Unpndi9SWEExVGVsNU5wYUdZYWQwTkhUR2p5bm9TNkJ4WG5wMDMKRjNTcEdKZ0UyNGZjYjdEYnNZNkNzaHMrTjRNOGkyNGtNRHpzb3ZJZzBFZTJkdXNDZTVISU1JVURPeU1NTGYvVQp1TmRSeWpmMkpRK05tc0d2R0Y5WjhLOUw1dElPa2tJSFdxaHoyNktkQkpMQXdRdFhiU2VYaldaWU5oQnNsK1JNCmpFUEh4SlVHdHJsLzBEeFd3NWRaOWEvRmtlbVVvdFBGOVF3OTQwNnVJNGx1bHlQSjc5MVpRRXhyQ3g2Z1RXYXYKQXRtNklLcyt6TnN3aUNCTUJiWEJMQlRBM29ZcEUvWmZJTGpiZDk2NS9rcWk2cjFPczlWWVJyMzVvT1FsYzVrdwpxT09vSzNBUmoxbU5XajRnU0o2RHlab1pvQkE4aW9nYlk0U25kRWNncE04TEMwMlkwOUVMZnN2aC9qMWc5aGFTCnNhTGVwRGhHRy83b0s2ODlyNEtNMSt5WFhZZzFKWmpiaUVSSXlZWDZnVGxMQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==' | base64 --decode > "$RUNNER_TEMP/passenger-delivery-public.pem"
+          node - "$result" <<'NODE' |
+          const { readFileSync } = require('node:fs');
+          const builds = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          const exact = builds.filter((build) =>
+            build.status === 'FINISHED' &&
+            build.platform === 'IOS' &&
+            build.distribution === 'INTERNAL' &&
+            build.gitCommitHash === 'fe90a5812bbf9ee3f2c31f1f0c35b674d5fcf2b2' &&
+            build.appVersion === '0.1.0' &&
+            String(build.appBuildVersion) === '5' &&
+            Date.parse(build.completedAt) === Date.parse('2026-12-01T20:44:59.197Z') &&
+            (build.artifacts?.applicationArchiveUrl || build.artifacts?.buildUrl)
+          );
+          if (exact.length !== 1) throw new Error('Expected exactly one signed build matching the receipt.');
+          const { id, project } = exact[0];
+          if (!id || !project?.ownerAccount?.name || !project?.slug) throw new Error('Build page metadata missing.');
+          const route = [project.ownerAccount.name, project.slug, id].map(encodeURIComponent);
+          process.stdout.write('https://expo.dev/accounts/' + route[0] + '/projects/' + route[1] + '/builds/' + route[2]);
+          NODE
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/passenger-delivery-public.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+            -out "$RUNNER_TEMP/passenger-install-page.enc"
+      - name: Preserve the encrypted installation page
         uses: actions/upload-artifact@v4
         with:
-          name: passenger-eas-build-${{ inputs.platform }}-${{ inputs.profile }}-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/passenger-eas-config.log
-            ${{ runner.temp }}/passenger-eas-build-receipt.json
-          if-no-files-found: ignore
+          name: passenger-install-page-encrypted
+          path: ${{ runner.temp }}/passenger-install-page.enc
+          if-no-files-found: error
+          retention-days: 1
