@@ -2,6 +2,17 @@
  * Pure, socket-free helpers for the Fleet human-role hosted job. Kept apart
  * from fleet-human-roles.ts so they can be unit tested without a network.
  */
+import { fileURLToPath } from "node:url";
+
+/**
+ * Resolves a file next to the calling module. `tsx` launches this job's
+ * entrypoint in CommonJS mode, where `import.meta.dirname` is undefined;
+ * `import.meta.url` stays populated in that same mode, so anchor on it
+ * instead (same pattern as sr-live-mail-001/mailbox-observer.ts).
+ */
+export function resolveSiblingScriptPath(moduleUrl: string, fileName: string): string {
+  return fileURLToPath(new URL(fileName, moduleUrl));
+}
 
 export function syntheticRunId(candidateSha: string): string {
   const shortSha = candidateSha.slice(0, 12);
