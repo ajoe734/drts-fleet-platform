@@ -182,6 +182,8 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     path: string;
     status: number;
     contentType: string | null;
+    candidateShaHeader: string | null;
+    reason: string;
   }> = [];
   const pageErrors: string[] = [];
 
@@ -204,14 +206,36 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     const candidateShaHeader =
       response.headers()["x-drts-candidate-sha"] ?? null;
     if (status !== 200) {
-      failedTileResponses.push({ path: pathname, status, contentType });
+      failedTileResponses.push({
+        path: pathname,
+        status,
+        contentType,
+        candidateShaHeader,
+        reason: "unexpected_http_status",
+      });
+      return;
+    }
+    if (candidateShaHeader !== productSha) {
+      failedTileResponses.push({
+        path: pathname,
+        status,
+        contentType,
+        candidateShaHeader,
+        reason: "candidate_sha_mismatch",
+      });
       return;
     }
     try {
       const body = await response.text();
       const validSvg = isValidSchematicMapTileSvg(contentType, body);
       if (!validSvg) {
-        failedTileResponses.push({ path: pathname, status, contentType });
+        failedTileResponses.push({
+          path: pathname,
+          status,
+          contentType,
+          candidateShaHeader,
+          reason: "invalid_svg_body_or_content_type",
+        });
         return;
       }
       verifiedTiles.set(pathname, {
@@ -574,6 +598,9 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     expect(dispatchZoomReceiptsByLevel.size).toBe(16);
     expect(observedHistoricalMissingInDispatch.size).toBe(
       EXPECTED_HISTORICAL_MISSING_TOTAL,
+    );
+    expect(Array.from(observedHistoricalMissingInDispatch).sort()).toEqual(
+      Array.from(historicalMissingPathSet).sort(),
     );
 
     // 4-direction pan via real UI controls at zoom 8 and zoom 16
@@ -952,6 +979,9 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       `${opsOrigin}/mock-map-tiles/labels.svg`,
     );
     expect(nonCoordTileResponse.status()).toBe(404);
+    expect(nonCoordTileResponse.headers()["x-drts-candidate-sha"]).toBe(
+      productSha,
+    );
 
     const incompleteDownloadPath =
       "/downloads/receipt/banqiao-acceptance-probe?token=synthetic-signature&lang=zh-TW";
@@ -959,6 +989,9 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       `${opsOrigin}${incompleteDownloadPath}`,
     );
     expect(incompleteDownloadResponse.status()).toBe(400);
+    expect(incompleteDownloadResponse.headers()["x-drts-candidate-sha"]).toBe(
+      productSha,
+    );
     const incompleteDownloadJson =
       (await incompleteDownloadResponse.json()) as {
         error?: { code?: string };
@@ -973,6 +1006,9 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       `${opsOrigin}${invalidSigDownloadPath}`,
     );
     expect(invalidSigDownloadResponse.status()).toBe(403);
+    expect(invalidSigDownloadResponse.headers()["x-drts-candidate-sha"]).toBe(
+      productSha,
+    );
     const invalidSigDownloadJson =
       (await invalidSigDownloadResponse.json()) as {
         error?: { code?: string };
@@ -1055,16 +1091,24 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
         negativeNonCoordinateTile: {
           path: "/mock-map-tiles/labels.svg",
           status: nonCoordTileResponse.status(),
+          candidateShaHeader:
+            nonCoordTileResponse.headers()["x-drts-candidate-sha"] ?? null,
         },
         originalDownloadIncompleteProbe: {
           path: incompleteDownloadPath,
           status: incompleteDownloadResponse.status(),
           errorCode: incompleteDownloadJson.error?.code ?? null,
+          candidateShaHeader:
+            incompleteDownloadResponse.headers()["x-drts-candidate-sha"] ??
+            null,
         },
         originalDownloadSignatureProbe: {
           path: "/downloads/receipt/banqiao-acceptance-probe",
           status: invalidSigDownloadResponse.status(),
           errorCode: invalidSigDownloadJson.error?.code ?? null,
+          candidateShaHeader:
+            invalidSigDownloadResponse.headers()["x-drts-candidate-sha"] ??
+            null,
         },
       },
       networkSummary: {

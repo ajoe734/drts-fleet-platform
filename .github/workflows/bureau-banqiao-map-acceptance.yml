@@ -15,11 +15,15 @@ name: Bureau Banqiao Hosted Mock Tile Acceptance
 #      driver markers, schematic vs live map distinction, and /downloads rewrite.
 #   2. shared-dev-cloud-run-readback (opt-in, default true):
 #      Uses existing read-only WIF identity to describe drts-dev-ops-console-web
-#      and probe live headers, /api/map-provider-config, all 22 historical tile
-#      URLs, negative tile boundary, and /downloads rewrite. Never deploys or
-#      mutates IAM/DNS/services/secrets. Fails closed (non-zero) with an uploaded
-#      safe gap receipt whenever shared-dev lacks authorized identity or mock
-#      tile configuration; parent task acceptance remains governed separately.
+#      and its actual 100%-traffic serving revision before and after probing
+#      live headers, /api/map-provider-config, compiled /callcenter client
+#      bundle, all 22 unique historical tile URLs, negative tile boundary, and
+#      /downloads rewrite. Never deploys or mutates IAM/DNS/services/secrets.
+#      Always writes and uploads a redacted fail-closed gap receipt (including
+#      on WIF, gcloud, or network failure) and exits non-zero whenever
+#      authorized identity, revision consistency, same-version probes, or mock
+#      tile + browser-build configuration is absent; parent task acceptance
+#      remains governed separately.
 
 on:
   workflow_dispatch:
@@ -324,6 +328,8 @@ jobs:
       WORKFLOW_SHA: ${{ github.workflow_sha }}
       SHARED_DEV_EVIDENCE_DIR: .artifacts/bureau-banqiao-shared-dev-readback
       SHARED_DEV_RECEIPT_PATH: .artifacts/bureau-banqiao-shared-dev-readback/shared-dev-readback-receipt.json
+      SHARED_DEV_BEFORE_SNAPSHOT_PATH: .artifacts/bureau-banqiao-shared-dev-readback/cloud-run-before.json
+      SHARED_DEV_AFTER_SNAPSHOT_PATH: .artifacts/bureau-banqiao-shared-dev-readback/cloud-run-after.json
     steps:
       - name: Validate immutable SHA inputs for shared-dev readback
         run: |
@@ -405,7 +411,9 @@ jobs:
           fi
 
       - name: Authenticate to GCP via existing WIF (read-only Cloud Run describe)
+        id: gcp_wif_auth
         if: steps.auth_preflight.outputs.auth_ready == 'true'
+        continue-on-error: true
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
@@ -413,57 +421,39 @@ jobs:
           project_id: ${{ steps.auth_preflight.outputs.project_id }}
 
       - name: Setup Google Cloud SDK
-        if: steps.auth_preflight.outputs.auth_ready == 'true'
+        id: setup_gcloud
+        if: steps.auth_preflight.outputs.auth_ready == 'true' && steps.gcp_wif_auth.outcome == 'success'
+        continue-on-error: true
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Read Cloud Run service metadata and non-secret map env vars
-        id: cloud_run
-        if: steps.auth_preflight.outputs.auth_ready == 'true'
+      - name: Read Cloud Run service & 100%-traffic serving revision (before probes)
+        id: cloud_run_before
+        if: steps.auth_preflight.outputs.auth_ready == 'true' && steps.gcp_wif_auth.outcome == 'success' && steps.setup_gcloud.outcome == 'success'
+        continue-on-error: true
         env:
           GCP_PROJECT_ID: ${{ steps.auth_preflight.outputs.project_id }}
           GCP_REGION: ${{ steps.auth_preflight.outputs.region }}
-          OPS_SERVICE: ${{ steps.auth_preflight.outputs.ops_service }}
+          OPS_CONSOLE_SERVICE: ${{ steps.auth_preflight.outputs.ops_service }}
         run: |
           set -euo pipefail
-          gcloud run services describe "$OPS_SERVICE" \
-            --region "$GCP_REGION" \
-            --project "$GCP_PROJECT_ID" \
-            --format=json | python3 - <<'PY_PARSE' >> "$GITHUB_OUTPUT"
-          import json, sys
-          data = json.load(sys.stdin)
-          status = data.get("status", {})
-          spec = data.get("spec", {}).get("template", {}).get("spec", {})
-          containers = spec.get("containers", [])
-          container = containers[0] if containers else {}
-          env_map = {
-              item.get("name"): item.get("value", "")
-              for item in container.get("env", [])
-              if isinstance(item, dict) and "value" in item
-          }
-          def safe(v):
-              return str(v or "").replace("\n", " ").strip()
-          print(f"ops_console_url={safe(status.get('url'))}")
-          print(f"active_revision={safe(status.get('latestReadyRevisionName'))}")
-          print(f"image_uri={safe(container.get('image'))}")
-          print(f"runtime_map_provider_mode={safe(env_map.get('MAP_PROVIDER_MODE'))}")
-          print(f"runtime_map_provider_tile_template={safe(env_map.get('MAP_PROVIDER_TILE_URL_TEMPLATE'))}")
-          print(f"runtime_next_public_map_tile_url_template={safe(env_map.get('NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE'))}")
-          PY_PARSE
+          ./apps/api/node_modules/.bin/tsx tests/e2e/bureau-banqiao-map-acceptance/shared-dev-readback.ts --phase before
 
       - name: Mint private Ops Console WIF ID token (audience = Cloud Run URL)
         id: ops_invoker_wif
-        if: steps.auth_preflight.outputs.auth_ready == 'true' && steps.cloud_run.outputs.ops_console_url != ''
+        if: steps.auth_preflight.outputs.auth_ready == 'true' && steps.gcp_wif_auth.outcome == 'success' && steps.cloud_run_before.outputs.ops_console_url != ''
+        continue-on-error: true
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
           service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
           token_format: id_token
-          id_token_audience: ${{ steps.cloud_run.outputs.ops_console_url }}
+          id_token_audience: ${{ steps.cloud_run_before.outputs.ops_console_url }}
           id_token_include_email: true
           create_credentials_file: false
           export_environment_variables: false
 
-      - name: Probe Cloud Run private Ops Console and enforce fail-closed receipt
+      - name: Probe Cloud Run private Ops Console, verify after-state consistency, and enforce fail-closed receipt
+        if: ${{ !cancelled() && steps.auth_preflight.outcome == 'success' }}
         env:
           PRODUCT_REPO_ROOT: ${{ github.workspace }}
           GCP_PROJECT_ID: ${{ steps.auth_preflight.outputs.project_id }}
@@ -471,19 +461,18 @@ jobs:
           OPS_CONSOLE_SERVICE: ${{ steps.auth_preflight.outputs.ops_service }}
           SHARED_DEV_AUTH_AVAILABLE: ${{ steps.auth_preflight.outputs.auth_ready }}
           SHARED_DEV_AUTH_MISSING: ${{ steps.auth_preflight.outputs.missing_items }}
-          SHARED_DEV_OPS_URL: ${{ steps.cloud_run.outputs.ops_console_url }}
-          SHARED_DEV_ACTIVE_REVISION: ${{ steps.cloud_run.outputs.active_revision }}
-          SHARED_DEV_IMAGE_URI: ${{ steps.cloud_run.outputs.image_uri }}
-          SHARED_DEV_RUNTIME_MAP_PROVIDER_MODE: ${{ steps.cloud_run.outputs.runtime_map_provider_mode }}
-          SHARED_DEV_RUNTIME_MAP_PROVIDER_TILE_TEMPLATE: ${{ steps.cloud_run.outputs.runtime_map_provider_tile_template }}
-          SHARED_DEV_RUNTIME_NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE: ${{ steps.cloud_run.outputs.runtime_next_public_map_tile_url_template }}
+          SHARED_DEV_WIF_AUTH_OUTCOME: ${{ steps.gcp_wif_auth.outcome }}
+          SHARED_DEV_GCLOUD_SETUP_OUTCOME: ${{ steps.setup_gcloud.outcome }}
+          SHARED_DEV_CLOUD_RUN_BEFORE_OUTCOME: ${{ steps.cloud_run_before.outcome }}
+          SHARED_DEV_ID_TOKEN_OUTCOME: ${{ steps.ops_invoker_wif.outcome }}
+          SHARED_DEV_OPS_URL: ${{ steps.cloud_run_before.outputs.ops_console_url }}
           SHARED_DEV_OPS_ID_TOKEN: ${{ steps.ops_invoker_wif.outputs.id_token }}
         run: |
           set -euo pipefail
           if [ -n "${SHARED_DEV_OPS_ID_TOKEN:-}" ]; then
             echo "::add-mask::${SHARED_DEV_OPS_ID_TOKEN}"
           fi
-          ./apps/api/node_modules/.bin/tsx tests/e2e/bureau-banqiao-map-acceptance/shared-dev-readback.ts
+          ./apps/api/node_modules/.bin/tsx tests/e2e/bureau-banqiao-map-acceptance/shared-dev-readback.ts --phase probe
 
       - name: Upload shared-dev Cloud Run readback evidence (always, including fail-closed gap receipt)
         if: always()
