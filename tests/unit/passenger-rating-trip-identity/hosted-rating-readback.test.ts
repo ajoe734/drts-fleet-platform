@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { PLATFORM_CURRENCY } from "@drts/contracts";
 import {
@@ -21,11 +22,49 @@ import {
   startRide,
   type BookingActor,
 } from "../pax-booking-history-20261009/native-booking-actions-fixture";
+
+vi.mock("@playwright/test", async () => {
+  const { expect: vitestExpect } = await import("vitest");
+  const playwrightExpect = (actual: unknown, message?: string) => {
+    const base = vitestExpect(actual, message);
+    return {
+      toBe: (expected: unknown) => base.toBe(expected),
+      toHaveLength: (expected: number) => base.toHaveLength(expected),
+      toMatchObject: (expected: Record<string, unknown>) =>
+        base.toMatchObject(expected),
+      not: {
+        toBe: (expected: unknown) => base.not.toBe(expected),
+      },
+      toBeVisible: async () => {
+        const candidate = actual as {
+          isVisible?: () => boolean;
+          description?: string;
+        };
+        if (typeof candidate?.isVisible !== "function") {
+          throw new Error(
+            message ?? "Expected fake Playwright locator with isVisible()",
+          );
+        }
+        if (!candidate.isVisible()) {
+          throw new Error(
+            message ??
+              `Expected locator to be visible: ${candidate.description ?? "unknown"}`,
+          );
+        }
+      },
+    };
+  };
+  return { expect: playwrightExpect };
+});
+
 import {
   classifyRatingReadHttpResponse,
   parseRatingApiErrorCode,
   parseRatingDetailEnvelope,
   parseRatingListEnvelope,
+  readHistoricalReadbackSamples,
+  verifyHistoricalPlatformAdminReadback,
+  verifyPlatformAdminOriginalTripReadback,
 } from "../../e2e/pax-review-shared-order/rating-readback";
 
 // This is the "existing authorized journey" readback proof for the hosted,
@@ -537,5 +576,894 @@ describe("PAX-RATING-SHARED-ORIGINAL-TRIP-READBACK-20261203: 401/403 scope gaps 
       failure: { status: 404, code: null },
       safeMessage: "Unexpected Platform Admin rating detail HTTP 404",
     });
+  });
+});
+
+// Socket-free positive/negative controls exercising the ACTUAL Playwright
+// readback helpers (verifyHistoricalPlatformAdminReadback,
+// verifyPlatformAdminOriginalTripReadback, readPlatformAdminRatingListByTrip,
+// readPlatformAdminRatingDetail, readHistoricalReadbackSamples) with in-process
+// HTTP + DOM locator doubles. No server, browser, DB, or socket is opened.
+describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper socket-free positive/negative controls", () => {
+  const ORIGIN = "https://platform-admin.invalid";
+  const PROXY = "/control-plane-proxy/platform-admin/multi-taxi-ratings";
+  const PII_DRIVER_NAME = "林怡君";
+  const PII_COMMENT = "秘密乘客備註0912345678";
+  const PII_PASSENGER_MASKED = "pas***999";
+
+  interface WireRatingRow {
+    rating_id: string;
+    order_id: string;
+    trip_id: string;
+    driver_id: string;
+    driver_display_name: string;
+    score: 1 | 2 | 3 | 4 | 5;
+    tags: string[];
+    comment_excerpt?: string | null;
+    comment?: string | null;
+    status: string;
+    submitted_at: string;
+    updated_at: string;
+  }
+
+  interface MockHttpReply {
+    status: number;
+    body: unknown;
+    uiRowText?: string | null;
+    uiDetailTexts?: string[] | null;
+  }
+
+  function makeWireRow(overrides: Partial<WireRatingRow> = {}): WireRatingRow {
+    return {
+      rating_id: "synthetic-rating-001",
+      order_id: "synthetic-order-001",
+      trip_id: "synthetic-completed-task-001",
+      driver_id: "synthetic-original-driver",
+      driver_display_name: PII_DRIVER_NAME,
+      score: 5,
+      tags: ["clean_vehicle"],
+      comment_excerpt: PII_COMMENT,
+      comment: PII_COMMENT,
+      status: "active",
+      submitted_at: "2026-11-19T12:24:10.000Z",
+      updated_at: "2026-11-19T12:24:10.000Z",
+      ...overrides,
+    };
+  }
+
+  function listOk(
+    items: WireRatingRow[],
+    options: { totalItems?: number; uiRowText?: string | null } = {},
+  ): MockHttpReply {
+    const first = items[0];
+    const defaultRowText = first
+      ? `${first.score} ★ ${first.driver_display_name} ${first.driver_id} ${first.trip_id} ${first.order_id}`
+      : "";
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          items,
+          page_info: {
+            page: 1,
+            page_size: 20,
+            total_items: options.totalItems ?? items.length,
+            total_pages: items.length > 0 ? 1 : 0,
+          },
+        },
+      },
+      uiRowText:
+        options.uiRowText !== undefined ? options.uiRowText : defaultRowText,
+    };
+  }
+
+  function detailOk(
+    rating: WireRatingRow,
+    options: {
+      orderNo?: string | null;
+      uiDetailTexts?: string[] | null;
+    } = {},
+  ): MockHttpReply {
+    const orderNo =
+      options.orderNo !== undefined
+        ? options.orderNo
+        : "DRTS-PAX-20261119-SYNTH";
+    const defaultTexts = [
+      rating.rating_id,
+      rating.trip_id,
+      orderNo ?? rating.order_id,
+      rating.driver_id,
+      `${rating.score} ★`,
+    ];
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          rating,
+          order_no: orderNo,
+          driver_display_name: rating.driver_display_name,
+          passenger_subject_masked: PII_PASSENGER_MASKED,
+        },
+      },
+      uiDetailTexts:
+        options.uiDetailTexts !== undefined
+          ? options.uiDetailTexts
+          : defaultTexts,
+    };
+  }
+
+  function makeFakeOpsHarness(handlers: {
+    onList: (tripOrOrder: string) => MockHttpReply;
+    onDetail?: (ratingId: string) => MockHttpReply;
+  }) {
+    const requests: Array<{ kind: "list" | "detail"; target: string }> = [];
+    let opsNavigated = false;
+    let dedicatedPageOpened = false;
+    let dedicatedPageClosed = false;
+    let currentScreen: "queue" | "detail" | null = null;
+    let currentSearch = "";
+    let renderedQueueRowText = "";
+    let renderedDetailTexts: string[] = [];
+
+    function makeTextLocator(text: string, pool: () => string[]) {
+      const locator = {
+        description: `text(${text})`,
+        isVisible: () => pool().includes(text),
+        first: () => locator,
+      };
+      return locator;
+    }
+
+    function makeRowLocator(requiredSubstrings: string[]) {
+      const locator = {
+        description: `row(${requiredSubstrings.join(" & ")})`,
+        isVisible: () =>
+          currentScreen === "queue" &&
+          renderedQueueRowText.length > 0 &&
+          requiredSubstrings.every((sub) => renderedQueueRowText.includes(sub)),
+        filter: ({ hasText }: { hasText: string }) =>
+          makeRowLocator([...requiredSubstrings, hasText]),
+        first: () => locator,
+      };
+      return locator;
+    }
+
+    let pendingListReply: MockHttpReply | null = null;
+    let pendingDetailReply: { ratingId: string; reply: MockHttpReply } | null =
+      null;
+
+    const dedicatedPage = {
+      goto: async (url: string) => {
+        if (url === `${ORIGIN}/p5-ratings`) {
+          currentScreen = "queue";
+          renderedQueueRowText = "";
+          return;
+        }
+        const detailPrefix = `${ORIGIN}/p5-ratings/`;
+        if (url.startsWith(detailPrefix)) {
+          currentScreen = "detail";
+          const ratingId = decodeURIComponent(url.slice(detailPrefix.length));
+          const reply = handlers.onDetail
+            ? handlers.onDetail(ratingId)
+            : { status: 404, body: null };
+          pendingDetailReply = { ratingId, reply };
+          renderedDetailTexts =
+            reply.status === 200 ? (reply.uiDetailTexts ?? []) : [];
+          return;
+        }
+        throw new Error(`Unexpected navigation URL: ${url}`);
+      },
+      locator: (selector: string) => {
+        if (selector === 'main[data-screen-id="P5-RATE-UI-01"]') {
+          return {
+            description: selector,
+            isVisible: () => currentScreen === "queue",
+          };
+        }
+        if (selector === 'main[data-screen-id="P5-RATE-UI-02"]') {
+          return {
+            description: selector,
+            isVisible: () => currentScreen === "detail",
+            getByText: (text: string) =>
+              makeTextLocator(text, () => renderedDetailTexts),
+          };
+        }
+        throw new Error(`Unexpected locator selector: ${selector}`);
+      },
+      getByLabel: (label: string) => {
+        expect(label).toBe("行程或訂單");
+        return {
+          fill: async (value: string) => {
+            currentSearch = value;
+          },
+        };
+      },
+      getByRole: (role: string, options?: { name?: string }) => {
+        if (role === "button") {
+          expect(options?.name).toBe("套用篩選");
+          return {
+            click: async () => {
+              const reply = handlers.onList(currentSearch);
+              pendingListReply = reply;
+              renderedQueueRowText =
+                reply.status === 200 ? (reply.uiRowText ?? "") : "";
+            },
+          };
+        }
+        if (role === "table") {
+          return {
+            locator: (tag: string, opts?: { hasText?: string }) => {
+              expect(tag).toBe("tr");
+              return makeRowLocator(opts?.hasText ? [opts.hasText] : []);
+            },
+          };
+        }
+        throw new Error(`Unexpected getByRole(${role})`);
+      },
+      waitForResponse: async (
+        predicate: (response: {
+          url: () => string;
+          status: () => number;
+          request: () => { method: () => string };
+          json: () => Promise<unknown>;
+        }) => boolean,
+      ) => {
+        // Queue list response is prepared during click() which runs right after
+        // waitForResponse() is called; wait a microtask so click() populates
+        // pendingListReply or goto() populates pendingDetailReply.
+        await Promise.resolve();
+        await Promise.resolve();
+        if (pendingListReply !== null) {
+          const reply = pendingListReply;
+          pendingListReply = null;
+          const response = {
+            url: () =>
+              `${ORIGIN}${PROXY}?tripOrOrder=${encodeURIComponent(currentSearch)}`,
+            status: () => reply.status,
+            request: () => ({ method: () => "GET" }),
+            json: async () => {
+              if (reply.body === null) throw new Error("non-json body");
+              return reply.body;
+            },
+          };
+          expect(predicate(response)).toBe(true);
+          requests.push({ kind: "list", target: currentSearch });
+          return response;
+        }
+        if (pendingDetailReply !== null) {
+          const { ratingId, reply } = pendingDetailReply;
+          pendingDetailReply = null;
+          const response = {
+            url: () => `${ORIGIN}${PROXY}/${encodeURIComponent(ratingId)}`,
+            status: () => reply.status,
+            request: () => ({ method: () => "GET" }),
+            json: async () => {
+              if (reply.body === null) throw new Error("non-json body");
+              return reply.body;
+            },
+          };
+          expect(predicate(response)).toBe(true);
+          requests.push({ kind: "detail", target: ratingId });
+          return response;
+        }
+        throw new Error("No pending list or detail reply was triggered");
+      },
+      close: async () => {
+        dedicatedPageClosed = true;
+      },
+    };
+
+    const ops = {
+      goto: async () => {
+        opsNavigated = true;
+      },
+      context: () => ({
+        newPage: async () => {
+          dedicatedPageOpened = true;
+          return dedicatedPage;
+        },
+      }),
+    } as unknown as Page;
+
+    return {
+      ops,
+      requests,
+      state: () => ({
+        opsNavigated,
+        dedicatedPageOpened,
+        dedicatedPageClosed,
+      }),
+    };
+  }
+
+  function clearHistoricalOverrideEnv() {
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", "");
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", "");
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", "");
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", "");
+  }
+
+  beforeEach(() => {
+    clearHistoricalOverrideEnv();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("verifies a single authorized override when list, detail, UI, driverId, and score all match, while marking sampleSource=single_override (cannot pose as 2 defaults)", async () => {
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+
+    const harness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () => detailOk(fixture),
+    });
+
+    const results = await verifyHistoricalPlatformAdminReadback(
+      harness.ops,
+      ORIGIN,
+    );
+
+    expect(results).toHaveLength(1);
+    expect(results[0]).toEqual({
+      label: "chair-confirmed-equivalent-record",
+      sampleSource: "single_override",
+      configuredSampleCount: 1,
+      authorizedDefaultSampleCount: 2,
+      tripId: fixture.trip_id,
+      found: true,
+      totalItems: 1,
+      matchedRatingId: fixture.rating_id,
+      driverIdObserved: fixture.driver_id,
+      detailDriverIdObserved: fixture.driver_id,
+      driverIdMatchesExpectation: true,
+      scoreObserved: 5,
+      detailScoreObserved: 5,
+      scoreMatchesExpectation: true,
+      listAndDetailConsistent: true,
+      verified: true,
+      gap: null,
+    });
+    expect(harness.requests).toEqual([
+      { kind: "list", target: fixture.trip_id },
+      { kind: "detail", target: fixture.rating_id },
+    ]);
+    expect(harness.state()).toEqual({
+      opsNavigated: false,
+      dedicatedPageOpened: true,
+      dedicatedPageClosed: true,
+    });
+    const serialized = JSON.stringify(results);
+    expect(serialized).not.toContain(PII_DRIVER_NAME);
+    expect(serialized).not.toContain(PII_COMMENT);
+    expect(serialized).not.toContain(PII_PASSENGER_MASKED);
+  });
+
+  it("verifies both merged 2026-11-19 authorized default samples item-by-item when no override is configured", async () => {
+    const defaults = readHistoricalReadbackSamples();
+    expect(defaults).toHaveLength(2);
+    expect(defaults.map((s) => s.label)).toEqual([
+      "shared_A-20261119",
+      "shared_B-20261119",
+    ]);
+
+    const byTrip = new Map<string, WireRatingRow>();
+    const byRating = new Map<string, WireRatingRow>();
+    defaults.forEach((sample, index) => {
+      const row = makeWireRow({
+        rating_id: `rating-default-${index + 1}`,
+        trip_id: sample.tripId,
+        order_id: sample.orderId,
+        driver_id: sample.driverId!,
+        score: sample.score!,
+      });
+      byTrip.set(sample.tripId, row);
+      byRating.set(row.rating_id, row);
+    });
+
+    const harness = makeFakeOpsHarness({
+      onList: (trip) => listOk([byTrip.get(trip)!]),
+      onDetail: (ratingId) => detailOk(byRating.get(ratingId)!),
+    });
+
+    const results = await verifyHistoricalPlatformAdminReadback(
+      harness.ops,
+      ORIGIN,
+    );
+
+    expect(results).toHaveLength(2);
+    for (const receipt of results) {
+      expect(receipt.sampleSource).toBe("authorized_default");
+      expect(receipt.configuredSampleCount).toBe(2);
+      expect(receipt.authorizedDefaultSampleCount).toBe(2);
+      expect(receipt.found).toBe(true);
+      expect(receipt.listAndDetailConsistent).toBe(true);
+      expect(receipt.driverIdMatchesExpectation).toBe(true);
+      expect(receipt.scoreMatchesExpectation).toBe(true);
+      expect(receipt.verified).toBe(true);
+      expect(receipt.gap).toBeNull();
+    }
+    expect(harness.requests).toEqual([
+      { kind: "list", target: defaults[0]!.tripId },
+      { kind: "detail", target: "rating-default-1" },
+      { kind: "list", target: defaults[1]!.tripId },
+      { kind: "detail", target: "rating-default-2" },
+    ]);
+    expect(harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("fails with a safe concrete error when detail swaps in a different driver than list (fixes a7067a2d0f98 replay defect)", async () => {
+    const fixture = makeWireRow();
+    const swappedDetail = makeWireRow({ driver_id: "synthetic-other-driver" });
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+
+    const harness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () => detailOk(swappedDetail),
+    });
+
+    let caught: unknown = null;
+    try {
+      await verifyHistoricalPlatformAdminReadback(harness.ops, ORIGIN);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = String(caught);
+    expect(message).toContain("list/detail driverId mismatch");
+    expect(message).toContain("synthetic-original-driver");
+    expect(message).toContain("synthetic-other-driver");
+    expect(message).not.toContain(PII_DRIVER_NAME);
+    expect(message).not.toContain(PII_COMMENT);
+    expect(message).not.toContain(PII_PASSENGER_MASKED);
+    expect(harness.requests).toEqual([
+      { kind: "list", target: fixture.trip_id },
+      { kind: "detail", target: fixture.rating_id },
+    ]);
+    expect(harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("fails with a safe concrete error when both list and detail return a wrong known driver or wrong known score (never returns gap=null)", async () => {
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+
+    // Wrong expected driver in both list and detail
+    const wrongDriverRow = makeWireRow({ driver_id: "synthetic-other-driver" });
+    const driverHarness = makeFakeOpsHarness({
+      onList: () => listOk([wrongDriverRow]),
+      onDetail: () => detailOk(wrongDriverRow),
+    });
+    let driverError: unknown = null;
+    try {
+      await verifyHistoricalPlatformAdminReadback(driverHarness.ops, ORIGIN);
+    } catch (error) {
+      driverError = error;
+    }
+    expect(driverError).toBeInstanceOf(Error);
+    expect(String(driverError)).toContain("expected driverId mismatch");
+    expect(String(driverError)).toContain("synthetic-original-driver");
+    expect(String(driverError)).toContain("synthetic-other-driver");
+    expect(String(driverError)).not.toContain(PII_DRIVER_NAME);
+    expect(driverHarness.state().dedicatedPageClosed).toBe(true);
+
+    // Wrong expected score in both list and detail
+    const wrongScoreRow = makeWireRow({ score: 2 });
+    const scoreHarness = makeFakeOpsHarness({
+      onList: () => listOk([wrongScoreRow]),
+      onDetail: () => detailOk(wrongScoreRow),
+    });
+    let scoreError: unknown = null;
+    try {
+      await verifyHistoricalPlatformAdminReadback(scoreHarness.ops, ORIGIN);
+    } catch (error) {
+      scoreError = error;
+    }
+    expect(scoreError).toBeInstanceOf(Error);
+    expect(String(scoreError)).toContain("expected score mismatch");
+    expect(String(scoreError)).toContain("expected=5");
+    expect(String(scoreError)).toContain("list=2, detail=2");
+    expect(String(scoreError)).not.toContain(PII_COMMENT);
+    expect(scoreHarness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("fails when detail swaps ratingId, orderId, tripId (e.g. assignmentId), or score compared to list", async () => {
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+
+    const mutations: Array<{
+      label: string;
+      patch: Partial<WireRatingRow>;
+      expectedText: string;
+    }> = [
+      {
+        label: "ratingId",
+        patch: { rating_id: "synthetic-other-rating" },
+        expectedText: "list/detail ratingId mismatch",
+      },
+      {
+        label: "orderId",
+        patch: { order_id: "synthetic-other-order" },
+        expectedText: "list/detail orderId mismatch",
+      },
+      {
+        label: "tripId",
+        patch: { trip_id: "synthetic-assignment-id" },
+        expectedText: "list/detail tripId mismatch",
+      },
+      {
+        label: "score",
+        patch: { score: 3 },
+        expectedText: "list/detail score mismatch",
+      },
+    ];
+
+    for (const mutation of mutations) {
+      const harness = makeFakeOpsHarness({
+        onList: () => listOk([fixture]),
+        onDetail: () => detailOk(makeWireRow(mutation.patch)),
+      });
+      let caught: unknown = null;
+      try {
+        await verifyHistoricalPlatformAdminReadback(harness.ops, ORIGIN);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, `expected failure for ${mutation.label}`).toBeInstanceOf(
+        Error,
+      );
+      expect(String(caught)).toContain(mutation.expectedText);
+      expect(harness.state().dedicatedPageClosed).toBe(true);
+    }
+  });
+
+  it("keeps null expectations unchecked (verified=false with explicit gap) when list and detail match, but still fails if detail swaps driver", async () => {
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    // driverId and score deliberately unset -> null expectations
+
+    const consistentHarness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () => detailOk(fixture),
+    });
+    const results = await verifyHistoricalPlatformAdminReadback(
+      consistentHarness.ops,
+      ORIGIN,
+    );
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({
+      label: "chair-confirmed-equivalent-record",
+      sampleSource: "single_override",
+      configuredSampleCount: 1,
+      authorizedDefaultSampleCount: 2,
+      found: true,
+      driverIdObserved: fixture.driver_id,
+      detailDriverIdObserved: fixture.driver_id,
+      driverIdMatchesExpectation: null,
+      scoreObserved: 5,
+      detailScoreObserved: 5,
+      scoreMatchesExpectation: null,
+      listAndDetailConsistent: true,
+      verified: false,
+    });
+    expect(results[0]!.gap).toContain("not configured (null)");
+    expect(consistentHarness.state().dedicatedPageClosed).toBe(true);
+
+    // Even when expectation is null, list/detail driver mismatch MUST fail.
+    const swappedHarness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () =>
+        detailOk(makeWireRow({ driver_id: "synthetic-other-driver" })),
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(swappedHarness.ops, ORIGIN),
+    ).rejects.toThrow("list/detail driverId mismatch");
+    expect(swappedHarness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("checks both authorized default samples item-by-item before failing when sample 1 mismatches and sample 2 mismatches or has 0 rows", async () => {
+    const defaults = readHistoricalReadbackSamples();
+    const wrongA = makeWireRow({
+      rating_id: "rating-a",
+      trip_id: defaults[0]!.tripId,
+      order_id: defaults[0]!.orderId,
+      driver_id: "wrong-driver-a",
+      score: 5,
+    });
+    const wrongB = makeWireRow({
+      rating_id: "rating-b",
+      trip_id: defaults[1]!.tripId,
+      order_id: defaults[1]!.orderId,
+      driver_id: defaults[1]!.driverId!,
+      score: 1,
+    });
+
+    const harness = makeFakeOpsHarness({
+      onList: (trip) =>
+        listOk([trip === defaults[0]!.tripId ? wrongA : wrongB]),
+      onDetail: (ratingId) =>
+        detailOk(ratingId === "rating-a" ? wrongA : wrongB),
+    });
+
+    let caught: unknown = null;
+    try {
+      await verifyHistoricalPlatformAdminReadback(harness.ops, ORIGIN);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = String(caught);
+    expect(message).toContain("[shared_A-20261119] expected driverId mismatch");
+    expect(message).toContain("[shared_B-20261119] expected score mismatch");
+    // Both samples must have been queried item-by-item.
+    expect(harness.requests).toEqual([
+      { kind: "list", target: defaults[0]!.tripId },
+      { kind: "detail", target: "rating-a" },
+      { kind: "list", target: defaults[1]!.tripId },
+      { kind: "detail", target: "rating-b" },
+    ]);
+    expect(harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("preserves zero-row, 401/403 scope-gap, and 500 immediate-failure splits for historical readback", async () => {
+    // 1. Zero rows on both authorized defaults -> 2 gap receipts, no throw
+    const zeroHarness = makeFakeOpsHarness({
+      onList: () => listOk([]),
+    });
+    const zeroResults = await verifyHistoricalPlatformAdminReadback(
+      zeroHarness.ops,
+      ORIGIN,
+    );
+    expect(zeroResults).toHaveLength(2);
+    for (const receipt of zeroResults) {
+      expect(receipt.found).toBe(false);
+      expect(receipt.verified).toBe(false);
+      expect(receipt.listAndDetailConsistent).toBe(false);
+      expect(receipt.driverIdMatchesExpectation).toBeNull();
+      expect(receipt.scoreMatchesExpectation).toBeNull();
+      expect(receipt.gap).toContain("returned no rows");
+    }
+    expect(zeroHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 2. List 403 scope gap -> recorded de-identified gap, no throw
+    const forbiddenHarness = makeFakeOpsHarness({
+      onList: () => ({
+        status: 403,
+        body: {
+          error: {
+            code: "RATING_SCOPE_FORBIDDEN",
+            message: `Forbidden for ${PII_DRIVER_NAME}`,
+          },
+        },
+      }),
+    });
+    const forbiddenResults = await verifyHistoricalPlatformAdminReadback(
+      forbiddenHarness.ops,
+      ORIGIN,
+    );
+    expect(forbiddenResults).toHaveLength(2);
+    for (const receipt of forbiddenResults) {
+      expect(receipt.found).toBe(false);
+      expect(receipt.verified).toBe(false);
+      expect(receipt.gap).toContain("HTTP 403 (RATING_SCOPE_FORBIDDEN)");
+      expect(receipt.gap).not.toContain(PII_DRIVER_NAME);
+    }
+
+    // 3. Detail 401 scope gap on matching list row -> recorded gap, verified=false
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+    const detail401Harness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () => ({
+        status: 401,
+        body: { error: { code: "UNAUTHENTICATED", message: "No session" } },
+      }),
+    });
+    const detail401Results = await verifyHistoricalPlatformAdminReadback(
+      detail401Harness.ops,
+      ORIGIN,
+    );
+    expect(detail401Results).toHaveLength(1);
+    expect(detail401Results[0]).toMatchObject({
+      found: true,
+      driverIdObserved: fixture.driver_id,
+      detailDriverIdObserved: null,
+      driverIdMatchesExpectation: true,
+      scoreObserved: 5,
+      detailScoreObserved: null,
+      scoreMatchesExpectation: true,
+      listAndDetailConsistent: false,
+      verified: false,
+    });
+    expect(detail401Results[0]!.gap).toContain("HTTP 401 (UNAUTHENTICATED)");
+
+    // 4. Detail 403 does NOT mask an already-wrong list driver expectation
+    const wrongListDetail403Harness = makeFakeOpsHarness({
+      onList: () =>
+        listOk([makeWireRow({ driver_id: "synthetic-other-driver" })]),
+      onDetail: () => ({
+        status: 403,
+        body: { error: { code: "RATING_SCOPE_FORBIDDEN" } },
+      }),
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(
+        wrongListDetail403Harness.ops,
+        ORIGIN,
+      ),
+    ).rejects.toThrow("expected driverId mismatch");
+
+    // 5. Unexpected HTTP 500 fails immediately with safe status/code only
+    const server500Harness = makeFakeOpsHarness({
+      onList: () => ({
+        status: 500,
+        body: {
+          error: {
+            code: "INTERNAL_ERROR",
+            message: `Database leak ${PII_COMMENT}`,
+          },
+        },
+      }),
+    });
+    let error500: unknown = null;
+    try {
+      await verifyHistoricalPlatformAdminReadback(server500Harness.ops, ORIGIN);
+    } catch (error) {
+      error500 = error;
+    }
+    expect(error500).toBeInstanceOf(Error);
+    expect(String(error500)).toContain(
+      "Unexpected Platform Admin rating list HTTP 500 (INTERNAL_ERROR)",
+    );
+    expect(String(error500)).not.toContain(PII_COMMENT);
+    expect(server500Harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("fails when the Platform Admin detail UI omits rendering the driverId", async () => {
+    const fixture = makeWireRow();
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", fixture.trip_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", fixture.order_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", fixture.driver_id);
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", String(fixture.score));
+
+    const harness = makeFakeOpsHarness({
+      onList: () => listOk([fixture]),
+      onDetail: () =>
+        detailOk(fixture, {
+          // Omit fixture.driver_id from rendered detail DOM
+          uiDetailTexts: [
+            fixture.rating_id,
+            fixture.trip_id,
+            "DRTS-PAX-20261119-SYNTH",
+            `${fixture.score} ★`,
+          ],
+        }),
+    });
+
+    await expect(
+      verifyHistoricalPlatformAdminReadback(harness.ops, ORIGIN),
+    ).rejects.toThrow("detail UI not visible");
+    expect(harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("preserves new-trip verifyPlatformAdminOriginalTripReadback regression (success, detail driver mismatch, 403 scope gap, 500 error)", async () => {
+    const expectation = {
+      tripId: "completed-task-new-001",
+      assignmentId: "dispatch-assignment-new-001",
+      orderId: "order-new-001",
+      driverId: "pax-review-driver-a",
+      score: 5 as const,
+    };
+    const row = makeWireRow({
+      rating_id: "rating-new-001",
+      trip_id: expectation.tripId,
+      order_id: expectation.orderId,
+      driver_id: expectation.driverId,
+      score: expectation.score,
+    });
+
+    // Happy path
+    const okHarness = makeFakeOpsHarness({
+      onList: () => listOk([row]),
+      onDetail: () => detailOk(row),
+    });
+    const okResult = await verifyPlatformAdminOriginalTripReadback(
+      okHarness.ops,
+      ORIGIN,
+      expectation,
+    );
+    expect(okResult).toMatchObject({
+      tripId: expectation.tripId,
+      found: true,
+      totalItems: 1,
+      matchedRatingId: "rating-new-001",
+      matchedScore: 5,
+      tripIdDistinctFromAssignmentId: true,
+      gap: null,
+    });
+    expect(okResult.list.uiRowVisible).toBe(true);
+    expect(okResult.detail?.uiDetailVisible).toBe(true);
+    expect(okResult.detail?.uiScoreVisible).toBe(true);
+    expect(okHarness.state()).toEqual({
+      opsNavigated: false,
+      dedicatedPageOpened: true,
+      dedicatedPageClosed: true,
+    });
+    expect(JSON.stringify(okResult)).not.toContain(PII_DRIVER_NAME);
+    expect(JSON.stringify(okResult)).not.toContain(PII_COMMENT);
+
+    // Detail driver mismatch fails
+    const swappedHarness = makeFakeOpsHarness({
+      onList: () => listOk([row]),
+      onDetail: () => detailOk(makeWireRow({ ...row, driver_id: "other-drv" })),
+    });
+    await expect(
+      verifyPlatformAdminOriginalTripReadback(
+        swappedHarness.ops,
+        ORIGIN,
+        expectation,
+      ),
+    ).rejects.toThrow();
+    expect(swappedHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 403 returns explicit scope gap without throwing
+    const gapHarness = makeFakeOpsHarness({
+      onList: () => ({
+        status: 403,
+        body: { error: { code: "RATING_SCOPE_FORBIDDEN" } },
+      }),
+    });
+    const gapResult = await verifyPlatformAdminOriginalTripReadback(
+      gapHarness.ops,
+      ORIGIN,
+      expectation,
+    );
+    expect(gapResult.found).toBe(false);
+    expect(gapResult.gap).toContain("HTTP 403 (RATING_SCOPE_FORBIDDEN)");
+    expect(gapHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 500 fails immediately with safe diagnostic
+    const err500Harness = makeFakeOpsHarness({
+      onList: () => ({
+        status: 500,
+        body: { error: { code: "INTERNAL_ERROR", message: PII_COMMENT } },
+      }),
+    });
+    let err500: unknown = null;
+    try {
+      await verifyPlatformAdminOriginalTripReadback(
+        err500Harness.ops,
+        ORIGIN,
+        expectation,
+      );
+    } catch (error) {
+      err500 = error;
+    }
+    expect(err500).toBeInstanceOf(Error);
+    expect(String(err500)).toContain(
+      "Unexpected Platform Admin rating list HTTP 500 (INTERNAL_ERROR)",
+    );
+    expect(String(err500)).not.toContain(PII_COMMENT);
+    expect(err500Harness.state().dedicatedPageClosed).toBe(true);
   });
 });

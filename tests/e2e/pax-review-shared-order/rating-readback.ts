@@ -270,7 +270,9 @@ export async function readPlatformAdminRatingListByTrip(
     const row = page
       .getByRole("table")
       .locator("tr", { hasText: firstItem.tripId })
-      .filter({ hasText: firstItem.orderId });
+      .filter({ hasText: firstItem.orderId })
+      .filter({ hasText: firstItem.driverId })
+      .filter({ hasText: `${firstItem.score} ★` });
     try {
       await expect(row.first()).toBeVisible({ timeout: 10_000 });
       uiRowVisible = true;
@@ -335,8 +337,9 @@ export async function readPlatformAdminRatingDetail(
   // apps/platform-admin-web/app/p5-ratings/components/rating-review-detail.tsx
   // keeps rendering this main element through loading/error states, so its
   // mere presence doesn't prove the real detail loaded; wait for the actual
-  // rendered facts (ratingId, tripId, orderNo ?? orderId) instead, with
-  // Playwright's own auto-waiting rather than a single synchronous isVisible().
+  // rendered facts (ratingId, tripId, orderNo ?? orderId, driverId) instead,
+  // with Playwright's own auto-waiting rather than a single synchronous
+  // isVisible().
   let uiDetailVisible = false;
   try {
     await expect(
@@ -351,6 +354,9 @@ export async function readPlatformAdminRatingDetail(
     });
     await expect(
       main.getByText(orderNo ?? rating.orderId, { exact: true }).first(),
+    ).toBeVisible({ timeout: 10_000 });
+    await expect(
+      main.getByText(rating.driverId, { exact: true }).first(),
     ).toBeVisible({ timeout: 10_000 });
     uiDetailVisible = true;
   } catch {
@@ -506,8 +512,13 @@ export async function verifyPlatformAdminOriginalTripReadback(
   }
 }
 
+export type HistoricalReadbackSampleSource =
+  | "authorized_default"
+  | "single_override";
+
 export interface HistoricalReadbackSample {
   label: string;
+  sampleSource: HistoricalReadbackSampleSource;
   tripId: string;
   orderId: string;
   driverId: string | null;
@@ -527,6 +538,7 @@ const VALID_SCORES = ["1", "2", "3", "4", "5"] as const;
 const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
   {
     label: "shared_A-20261119",
+    sampleSource: "authorized_default",
     tripId: "85f7a59f-ee43-4734-869a-42f2aa1031ae",
     orderId: "580e0ebf-c1e6-41c4-93dc-449bd92a010f",
     driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
@@ -534,6 +546,7 @@ const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
   },
   {
     label: "shared_B-20261119",
+    sampleSource: "authorized_default",
     tripId: "f034e18a-ac90-421a-9163-6f02ff8bf071",
     orderId: "98e6e9fd-c986-4985-8339-3b00ee977e92",
     driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
@@ -544,7 +557,8 @@ const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
 /** The chair may confirm a different, equivalent pre-existing record for
  * this run instead of the default 2026-11-19 samples (for example if that
  * realm is unavailable to this runner); PAX_REVIEW_HISTORICAL_* overrides
- * them with a single sample. */
+ * them with a single diagnosable sample (marked sampleSource="single_override",
+ * never counted as verifying both authorized default samples). */
 export function readHistoricalReadbackSamples(): HistoricalReadbackSample[] {
   const tripId = process.env.PAX_REVIEW_HISTORICAL_TRIP_ID?.trim();
   const orderId = process.env.PAX_REVIEW_HISTORICAL_ORDER_ID?.trim();
@@ -558,6 +572,7 @@ export function readHistoricalReadbackSamples(): HistoricalReadbackSample[] {
     return [
       {
         label: "chair-confirmed-equivalent-record",
+        sampleSource: "single_override",
         tripId,
         orderId,
         driverId: process.env.PAX_REVIEW_HISTORICAL_DRIVER_ID?.trim() || null,
@@ -570,35 +585,52 @@ export function readHistoricalReadbackSamples(): HistoricalReadbackSample[] {
 
 export interface HistoricalReadbackSampleResult {
   label: string;
+  sampleSource: HistoricalReadbackSampleSource;
+  configuredSampleCount: number;
+  authorizedDefaultSampleCount: number;
   tripId: string;
   found: boolean;
   totalItems: number;
   matchedRatingId: string | null;
   driverIdObserved: string | null;
+  detailDriverIdObserved: string | null;
   driverIdMatchesExpectation: boolean | null;
   scoreObserved: (1 | 2 | 3 | 4 | 5) | null;
+  detailScoreObserved: (1 | 2 | 3 | 4 | 5) | null;
   scoreMatchesExpectation: boolean | null;
+  listAndDetailConsistent: boolean;
+  verified: boolean;
   gap: string | null;
 }
 
-/** Prove the same exact-trip readback also resolves a pre-existing
- * historical order, not only an order this run just created. Each
- * configured sample is checked on its own, per the acceptance criteria's
- * item-by-item requirement: a sample this search cannot find at all is
- * recorded as an explicit gap (realm/scope/sample availability outside this
- * task's write scope) rather than a fabricated pass; a sample found under a
- * different order id than recorded is a real defect and fails; driver id
- * and score are recorded for review rather than hard-asserted, since this
- * helper cannot independently confirm those illustrative values still match
- * whatever is durably persisted for a sample this old. */
+/** Prove the same exact-trip readback also resolves pre-existing historical
+ * orders, not only orders this run just created. Every configured sample is
+ * checked item-by-item (both authorized 2026-11-19 defaults, or a single
+ * chair-authorized override marked sampleSource="single_override"):
+ * - 401/403 responses or 0-row lookups are recorded as explicit, de-identified
+ *   pending gaps (verified=false) rather than fabricated passes; other non-200
+ *   statuses fail immediately via readPlatformAdminRatingListByTrip /
+ *   readPlatformAdminRatingDetail.
+ * - List and detail ratingId, orderId, canonical tripId, driverId, and score
+ *   must all agree with each other (and render visibly on the queue and detail
+ *   UI); any discrepancy fails with a concrete, de-identified safe failure.
+ * - Any non-null authorized expectation for driverId or score must match both
+ *   list and detail; mismatches fail with a concrete safe failure rather than
+ *   returning gap=null. Null expectations remain unchecked
+ *   (driverIdMatchesExpectation / scoreMatchesExpectation = null,
+ *   verified = false, explicit gap) without fabricating a pass. */
 export async function verifyHistoricalPlatformAdminReadback(
   ops: Page,
   platformAdminOrigin: string,
 ): Promise<HistoricalReadbackSampleResult[]> {
+  const samples = readHistoricalReadbackSamples();
+  const configuredSampleCount = samples.length;
+  const authorizedDefaultSampleCount = AUTHORIZED_HISTORICAL_SAMPLES.length;
   const results: HistoricalReadbackSampleResult[] = [];
+  const failures: string[] = [];
   const page = await ops.context().newPage();
   try {
-    for (const sample of readHistoricalReadbackSamples()) {
+    for (const sample of samples) {
       const list = await readPlatformAdminRatingListByTrip(
         page,
         platformAdminOrigin,
@@ -607,29 +639,43 @@ export async function verifyHistoricalPlatformAdminReadback(
       if (list.readFailure) {
         results.push({
           label: sample.label,
+          sampleSource: sample.sampleSource,
+          configuredSampleCount,
+          authorizedDefaultSampleCount,
           tripId: sample.tripId,
           found: false,
           totalItems: 0,
           matchedRatingId: null,
           driverIdObserved: null,
+          detailDriverIdObserved: null,
           driverIdMatchesExpectation: null,
           scoreObserved: null,
+          detailScoreObserved: null,
           scoreMatchesExpectation: null,
+          listAndDetailConsistent: false,
+          verified: false,
           gap: `${readGapMessage(sample.tripId, list.readFailure)} (${sample.label}).`,
         });
         continue;
       }
-      if (list.totalItems === 0) {
+      if (list.totalItems === 0 && list.items.length === 0) {
         results.push({
           label: sample.label,
+          sampleSource: sample.sampleSource,
+          configuredSampleCount,
+          authorizedDefaultSampleCount,
           tripId: sample.tripId,
           found: false,
           totalItems: 0,
           matchedRatingId: null,
           driverIdObserved: null,
+          detailDriverIdObserved: null,
           driverIdMatchesExpectation: null,
           scoreObserved: null,
+          detailScoreObserved: null,
           scoreMatchesExpectation: null,
+          listAndDetailConsistent: false,
+          verified: false,
           gap:
             `Platform Admin search for tripOrOrder=${sample.tripId} ` +
             `(${sample.label}) returned no rows; this authorized historical ` +
@@ -637,53 +683,200 @@ export async function verifyHistoricalPlatformAdminReadback(
         });
         continue;
       }
-      expect(list.totalItems, JSON.stringify(list)).toBe(1);
+
+      const sampleFailures: string[] = [];
+      if (list.totalItems !== 1 || list.items.length !== 1) {
+        sampleFailures.push(
+          `[${sample.label}] expected 1 rating list row for tripId=${sample.tripId}, got totalItems=${list.totalItems}, items=${list.items.length}`,
+        );
+        failures.push(...sampleFailures);
+        continue;
+      }
+
       const row = list.items[0]!;
-      expect(row.tripId).toBe(sample.tripId);
-      expect(row.orderId).toBe(sample.orderId);
-      expect(list.uiRowVisible).toBe(true);
+      if (!row.ratingId) {
+        sampleFailures.push(
+          `[${sample.label}] list ratingId missing for tripId=${sample.tripId}`,
+        );
+        failures.push(...sampleFailures);
+        continue;
+      }
+      if (row.tripId !== sample.tripId) {
+        sampleFailures.push(
+          `[${sample.label}] list tripId mismatch: expected=${sample.tripId}, list=${row.tripId}`,
+        );
+      }
+      if (row.orderId !== sample.orderId) {
+        sampleFailures.push(
+          `[${sample.label}] list orderId mismatch: expected=${sample.orderId}, list=${row.orderId}`,
+        );
+      }
+      if (!list.uiRowVisible) {
+        sampleFailures.push(
+          `[${sample.label}] queue row UI not visible for tripId=${row.tripId}, orderId=${row.orderId}, driverId=${row.driverId}, score=${row.score}`,
+        );
+      }
+
       const detail = await readPlatformAdminRatingDetail(
         page,
         platformAdminOrigin,
         row.ratingId,
       );
       if (detail.readFailure) {
+        const listDriverMatches =
+          sample.driverId === null ? null : row.driverId === sample.driverId;
+        const listScoreMatches =
+          sample.score === null ? null : row.score === sample.score;
+        if (listDriverMatches === false) {
+          sampleFailures.push(
+            `[${sample.label}] expected driverId mismatch: expected=${sample.driverId}, list=${row.driverId}, detail=unavailable(HTTP ${detail.readFailure.status})`,
+          );
+        }
+        if (listScoreMatches === false) {
+          sampleFailures.push(
+            `[${sample.label}] expected score mismatch: expected=${sample.score}, list=${row.score}, detail=unavailable(HTTP ${detail.readFailure.status})`,
+          );
+        }
+        if (sampleFailures.length > 0) {
+          failures.push(...sampleFailures);
+          continue;
+        }
         results.push({
           label: sample.label,
+          sampleSource: sample.sampleSource,
+          configuredSampleCount,
+          authorizedDefaultSampleCount,
           tripId: sample.tripId,
           found: true,
           totalItems: list.totalItems,
           matchedRatingId: row.ratingId,
           driverIdObserved: row.driverId,
-          driverIdMatchesExpectation:
-            sample.driverId === null ? null : row.driverId === sample.driverId,
+          detailDriverIdObserved: null,
+          driverIdMatchesExpectation: listDriverMatches,
           scoreObserved: row.score,
-          scoreMatchesExpectation:
-            sample.score === null ? null : row.score === sample.score,
+          detailScoreObserved: null,
+          scoreMatchesExpectation: listScoreMatches,
+          listAndDetailConsistent: false,
+          verified: false,
           gap: `${readGapMessage(row.ratingId, detail.readFailure)} (${sample.label}).`,
         });
         continue;
       }
-      expect(detail.rating!.ratingId).toBe(row.ratingId);
-      expect(detail.rating!.tripId).toBe(sample.tripId);
-      expect(detail.rating!.orderId).toBe(sample.orderId);
-      expect(detail.rating!.score).toBe(row.score);
-      expect(detail.uiDetailVisible).toBe(true);
-      expect(detail.uiScoreVisible).toBe(true);
+
+      const detailRating = detail.rating;
+      if (!detailRating) {
+        sampleFailures.push(
+          `[${sample.label}] detail rating payload missing for ratingId=${row.ratingId}`,
+        );
+        failures.push(...sampleFailures);
+        continue;
+      }
+
+      if (detailRating.ratingId !== row.ratingId) {
+        sampleFailures.push(
+          `[${sample.label}] list/detail ratingId mismatch: list=${row.ratingId}, detail=${detailRating.ratingId}`,
+        );
+      }
+      if (
+        detailRating.tripId !== sample.tripId ||
+        detailRating.tripId !== row.tripId
+      ) {
+        sampleFailures.push(
+          `[${sample.label}] list/detail tripId mismatch: expected=${sample.tripId}, list=${row.tripId}, detail=${detailRating.tripId}`,
+        );
+      }
+      if (
+        detailRating.orderId !== sample.orderId ||
+        detailRating.orderId !== row.orderId
+      ) {
+        sampleFailures.push(
+          `[${sample.label}] list/detail orderId mismatch: expected=${sample.orderId}, list=${row.orderId}, detail=${detailRating.orderId}`,
+        );
+      }
+      if (detailRating.driverId !== row.driverId) {
+        sampleFailures.push(
+          `[${sample.label}] list/detail driverId mismatch: list=${row.driverId}, detail=${detailRating.driverId}`,
+        );
+      }
+      if (detailRating.score !== row.score) {
+        sampleFailures.push(
+          `[${sample.label}] list/detail score mismatch: list=${row.score}, detail=${detailRating.score}`,
+        );
+      }
+      if (!detail.uiDetailVisible) {
+        sampleFailures.push(
+          `[${sample.label}] detail UI not visible for ratingId=${detailRating.ratingId}, tripId=${detailRating.tripId}, driverId=${detailRating.driverId}`,
+        );
+      }
+      if (!detail.uiScoreVisible) {
+        sampleFailures.push(
+          `[${sample.label}] detail score UI not visible for ratingId=${detailRating.ratingId}, score=${detailRating.score}`,
+        );
+      }
+
+      const driverIdMatchesExpectation =
+        sample.driverId === null
+          ? null
+          : row.driverId === sample.driverId &&
+            detailRating.driverId === sample.driverId;
+      const scoreMatchesExpectation =
+        sample.score === null
+          ? null
+          : row.score === sample.score && detailRating.score === sample.score;
+
+      if (driverIdMatchesExpectation === false) {
+        sampleFailures.push(
+          `[${sample.label}] expected driverId mismatch: expected=${sample.driverId}, list=${row.driverId}, detail=${detailRating.driverId}`,
+        );
+      }
+      if (scoreMatchesExpectation === false) {
+        sampleFailures.push(
+          `[${sample.label}] expected score mismatch: expected=${sample.score}, list=${row.score}, detail=${detailRating.score}`,
+        );
+      }
+
+      if (sampleFailures.length > 0) {
+        failures.push(...sampleFailures);
+        continue;
+      }
+
+      const uncheckedFields: string[] = [];
+      if (sample.driverId === null) uncheckedFields.push("driverId");
+      if (sample.score === null) uncheckedFields.push("score");
+      const verified =
+        driverIdMatchesExpectation === true && scoreMatchesExpectation === true;
+      const gap =
+        uncheckedFields.length > 0
+          ? `Expected ${uncheckedFields.join(" and ")} not configured (null) for ${sample.label}; list and detail matched each other, but expectation verification remains unchecked.`
+          : null;
+
       results.push({
         label: sample.label,
+        sampleSource: sample.sampleSource,
+        configuredSampleCount,
+        authorizedDefaultSampleCount,
         tripId: sample.tripId,
         found: true,
         totalItems: list.totalItems,
         matchedRatingId: row.ratingId,
         driverIdObserved: row.driverId,
-        driverIdMatchesExpectation:
-          sample.driverId === null ? null : row.driverId === sample.driverId,
+        detailDriverIdObserved: detailRating.driverId,
+        driverIdMatchesExpectation,
         scoreObserved: row.score,
-        scoreMatchesExpectation:
-          sample.score === null ? null : row.score === sample.score,
-        gap: null,
+        detailScoreObserved: detailRating.score,
+        scoreMatchesExpectation,
+        listAndDetailConsistent: true,
+        verified,
+        gap,
       });
+    }
+
+    if (failures.length > 0) {
+      const summary = failures.join("; ");
+      expect(
+        summary,
+        `Historical Platform Admin rating readback failed: ${summary}`,
+      ).toBe("");
     }
   } finally {
     await page.close();
