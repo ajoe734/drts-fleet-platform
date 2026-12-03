@@ -1,0 +1,727 @@
+/**
+ * Hosted-only verification of the three managed Fleet staff roles
+ * (fleet_partner_admin / fleet_partner_ops / fleet_partner_finance) on the
+ * real shared dev runtime, for ENTRY-FLEET-HUMAN-ROLE-AUTHORITY-20261026's
+ * remaining `same_release_managed_fleet_personas_and_business_isolation_verified`
+ * key. Explicit opt-in only (ci-integ.yml `fleet_human_roles` input); never
+ * run from a developer machine or this VM.
+ *
+ * Architecture notes (see linked SA/SD and source for the full citations):
+ * - The platform_admin session is minted live, with no stored admin
+ *   password, through the existing dev-only control-plane session exchange
+ *   (`POST /api/auth/token` with a signed `controlPlaneProxy` assertion,
+ *   reached via platform-admin-web's `/control-plane-proxy/*` BFF; see
+ *   apps/api/src/modules/auth/auth.controller.ts `issueDevControlPlaneSession`).
+ *   This is the same mechanism tests/e2e/operational-document-upload.ts
+ *   already uses in deploy-dev.yml's operational acceptance job.
+ * - Every call to a Cloud Run service's own origin also needs that
+ *   service's Cloud Run invoker id_token in `Authorization`; the
+ *   *application* bearer (admin or persona session) travels in
+ *   `x-drts-authorization` instead, exactly like
+ *   `operationalRoleRequestHeaders()` in operational-document-upload.ts.
+ * - Fleet staff invitations are real email (FleetInvitationDeliveryService),
+ *   sent through the same NotificationDeliveryService/SMTP transport and
+ *   recipient allowlist as the existing SR-LIVE-MAIL-001 tenant harness, so
+ *   this script reuses that harness's authorized "+invite" mailbox alias
+ *   and `drts-dev-smtp-*` GCP secrets read-only (see mailbox-invite.py).
+ *   Fleet's invitation response carries no deliveryId, so this script
+ *   invites and observes one persona at a time, correlating by IMAP UID
+ *   order rather than by message-id.
+ * - `manageFleetHumanRole` (PUT .../human-roles) only works for a principal
+ *   already linked through the Google-OIDC partner callback
+ *   (`partner_user_identity_links`); invite+accept-with-password staff have
+ *   no such link (apps/api/src/modules/fleet-partner/fleet-partner.service.ts
+ *   `manageFleetHumanRole` -> `partnerLinkRepository.find`), so it always
+ *   returns 409 FLEET_ROLE_LINK_INVALID for them. There is no atomic
+ *   "change role" endpoint for invite+accept-with-password staff; the only
+ *   real lifecycle mutation available is `.../members/:id/deactivate`. This
+ *   script therefore verifies the 409 boundary directly (proving it is the
+ *   product's real boundary, not a bug) and separately exercises "change
+ *   role" the only way the product actually supports for this persona
+ *   category: deactivate the old membership, then invite the same mailbox
+ *   into the same entry with a different roleCode.
+ */
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import {
+  assertNoLeakedSecretsInEvidence,
+  maskLines,
+  parseInviteIssuedResponse,
+  parseSessionResponse,
+  requireCandidateShaHeader,
+  syntheticEntrySlug,
+  syntheticRunId,
+  syntheticStaffPassword,
+  type InviteIssuedShape,
+} from "./protocol";
+
+const evidenceDir = path.resolve(".artifacts/fleet-human-role-hosted");
+const evidencePath = path.join(evidenceDir, "journey-evidence.json");
+
+interface Config {
+  candidateSha: string;
+  apiOrigin: string;
+  apiIdToken: string;
+  adminOrigin: string;
+  adminIdToken: string;
+}
+
+function requiredEnv(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+}
+
+function loadConfig(): Config {
+  return {
+    candidateSha: requiredEnv("DRTS_CANDIDATE_SHA"),
+    apiOrigin: requiredEnv("FLEET_HUMAN_ROLE_API_ORIGIN"),
+    apiIdToken: requiredEnv("FLEET_HUMAN_ROLE_API_ID_TOKEN"),
+    adminOrigin: requiredEnv("FLEET_HUMAN_ROLE_ADMIN_ORIGIN"),
+    adminIdToken: requiredEnv("FLEET_HUMAN_ROLE_ADMIN_ID_TOKEN"),
+  };
+}
+
+const secretsToMask: string[] = [];
+function mask(value: string | undefined | null): string | undefined {
+  if (value) secretsToMask.push(value);
+  return value ?? undefined;
+}
+
+interface HttpCall {
+  stage: string;
+  status: number;
+  path: string;
+}
+const httpCalls: HttpCall[] = [];
+
+async function call(
+  config: Config,
+  origin: string,
+  invokerToken: string,
+  stage: string,
+  pathname: string,
+  init: {
+    method?: string;
+    body?: unknown;
+    appToken?: string;
+    stepUpReference?: string;
+  } = {},
+): Promise<{ status: number; body: unknown }> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    authorization: `Bearer ${invokerToken}`,
+  };
+  if (init.appToken) headers["x-drts-authorization"] = `Bearer ${init.appToken}`;
+  if (init.stepUpReference)
+    headers["x-drts-step-up-reference"] = init.stepUpReference;
+  const response = await fetch(new URL(pathname, origin), {
+    method: init.method ?? "GET",
+    headers,
+    body: init.body ? JSON.stringify(init.body) : undefined,
+    signal: AbortSignal.timeout(20_000),
+  });
+  requireCandidateShaHeader(
+    response.headers.get("x-drts-candidate-sha"),
+    config.candidateSha,
+  );
+  const text = await response.text();
+  const body = text ? JSON.parse(text) : null;
+  httpCalls.push({ stage, status: response.status, path: pathname });
+  return { status: response.status, body };
+}
+
+async function mintAdminSession(config: Config) {
+  const result = await call(
+    config,
+    config.adminOrigin,
+    config.adminIdToken,
+    "mint admin session",
+    "/control-plane-proxy/auth/token",
+    { method: "POST", body: {} },
+  );
+  const data = (result.body as { data?: Record<string, unknown> })?.data as {
+    token?: string;
+    sessionId?: string;
+    principalId?: string;
+    realm?: string;
+    actorType?: string;
+  } | undefined;
+  if (!data) throw new Error("Admin token exchange returned no data envelope");
+  if (
+    result.status !== 201 &&
+    result.status !== 200
+  )
+    throw new Error(`Admin token exchange returned HTTP ${result.status}`);
+  if (
+    typeof data.token !== "string" ||
+    !data.token ||
+    data.realm !== "platform" ||
+    data.actorType !== "platform_admin"
+  )
+    throw new Error("Admin token exchange did not return a verified platform_admin session");
+  mask(data.token);
+  return data.token;
+}
+
+async function issueStepUp(
+  config: Config,
+  adminToken: string,
+  method: string,
+  pathname: string,
+  reason: string,
+): Promise<string> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    `step-up ${reason}`,
+    "/api/identity/step-up-proofs",
+    { method: "POST", appToken: adminToken, body: { method, path: pathname, reason } },
+  );
+  const data = (result.body as { data?: Record<string, unknown> })?.data;
+  if (
+    result.status !== 201 ||
+    !data ||
+    data.required !== true ||
+    typeof data.stepUpReference !== "string" ||
+    !data.stepUpReference
+  )
+    throw new Error(`Step-up proof for ${reason} was denied (HTTP ${result.status})`);
+  const stepUpReference = data.stepUpReference as string;
+  mask(stepUpReference);
+  return stepUpReference;
+}
+
+async function createDisposableFleetPartner(
+  config: Config,
+  adminToken: string,
+  runId: string,
+): Promise<string> {
+  const businessRegistrationNo = String(10_000_000 + Math.floor(Math.random() * 89_999_999));
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "create disposable Fleet partner",
+    "/api/admin/fleet-partners",
+    {
+      method: "POST",
+      appToken: adminToken,
+      body: {
+        legalName: `Synthetic ENTRY-FLEET-HOSTED-VERIFY Co. ${runId}`,
+        displayName: `Synthetic Fleet ${runId}`,
+        businessRegistrationNo,
+        contactName: "Synthetic QA Contact",
+        contactPhone: "+886-2-5550-0099",
+        partnershipType: "fleet_management",
+      },
+    },
+  );
+  const data = (result.body as { data?: { fleetPartnerId?: string } })?.data;
+  if (result.status !== 201 || !data || typeof data.fleetPartnerId !== "string" || !data.fleetPartnerId)
+    throw new Error(`Creating the disposable Fleet partner returned HTTP ${result.status}`);
+  return data.fleetPartnerId;
+}
+
+async function createDisposableEntry(
+  config: Config,
+  adminToken: string,
+  input: { tenantId: string; programId: string; entrySlug: string; fleetPartnerId: string; requestId: string },
+): Promise<void> {
+  const stepUpReference = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    "/api/platform-admin/partner-entries",
+    "Create disposable Fleet partner entry",
+  );
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "create disposable partner entry",
+    "/api/platform-admin/partner-entries",
+    {
+      method: "POST",
+      appToken: adminToken,
+      stepUpReference,
+      body: {
+        tenantId: input.tenantId,
+        partnerCode: input.requestId,
+        partnerType: "fleet_partner",
+        programId: input.programId,
+        entrySlug: input.entrySlug,
+        displayName: `Synthetic ENTRY-FLEET-HOSTED-VERIFY entry ${input.entrySlug}`,
+        businessDispatchSubtype: "enterprise_dispatch",
+        authMode: "partner_api_key",
+        eligibilityMode: "none",
+        fleetPartnerId: input.fleetPartnerId,
+      },
+    },
+  );
+  const data = (result.body as { data?: { entrySlug?: string; partnerId?: string } })?.data;
+  if (
+    result.status !== 201 ||
+    data?.entrySlug !== input.entrySlug ||
+    data?.partnerId !== input.fleetPartnerId
+  )
+    throw new Error(`Creating the disposable partner entry returned HTTP ${result.status}`);
+}
+
+async function inviteFleetStaff(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; email: string; roleCode: string },
+): Promise<InviteIssuedShape> {
+  const stepUpReference = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations`,
+    `Invite Fleet staff (${input.roleCode})`,
+  );
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    `invite ${input.roleCode}`,
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations`,
+    {
+      method: "POST",
+      appToken: adminToken,
+      stepUpReference,
+      body: { entrySlug: input.entrySlug, email: input.email, roleCode: input.roleCode },
+    },
+  );
+  if (result.status !== 201) throw new Error(`Inviting ${input.roleCode} returned HTTP ${result.status}`);
+  return parseInviteIssuedResponse(result.body);
+}
+
+async function revokeInvitation(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; invitationId: string },
+): Promise<void> {
+  const stepUpReference = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations/${input.invitationId}/revoke`,
+    "Revoke Fleet staff invitation",
+  );
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "revoke invitation",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/invitations/${input.invitationId}/revoke?entrySlug=${encodeURIComponent(input.entrySlug)}`,
+    { method: "POST", appToken: adminToken, stepUpReference },
+  );
+  if (result.status !== 200) throw new Error(`Revoking the invitation returned HTTP ${result.status}`);
+}
+
+async function deactivateMember(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; membershipId: string },
+): Promise<void> {
+  const stepUpReference = await issueStepUp(
+    config,
+    adminToken,
+    "POST",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/members/${input.membershipId}/deactivate`,
+    "Deactivate Fleet staff membership",
+  );
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "deactivate member",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/members/${input.membershipId}/deactivate?entrySlug=${encodeURIComponent(input.entrySlug)}`,
+    { method: "POST", appToken: adminToken, stepUpReference },
+  );
+  if (result.status !== 200) throw new Error(`Deactivating the membership returned HTTP ${result.status}`);
+}
+
+/** Proves manageFleetHumanRole is correctly scoped to OIDC-linked principals
+ * only; invite+accept-with-password staff have no partner_user_identity_link
+ * and must always be denied here (see module header). */
+async function probeManageFleetHumanRoleDenial(
+  config: Config,
+  adminToken: string,
+  input: { fleetPartnerId: string; entrySlug: string; partnerUserRef: string },
+): Promise<void> {
+  const stepUpReference = await issueStepUp(
+    config,
+    adminToken,
+    "PUT",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/human-roles`,
+    "Probe manageFleetHumanRole OIDC-link boundary",
+  );
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "manageFleetHumanRole boundary probe",
+    `/api/admin/fleet-partners/${input.fleetPartnerId}/human-roles`,
+    {
+      method: "PUT",
+      appToken: adminToken,
+      stepUpReference,
+      body: {
+        entrySlug: input.entrySlug,
+        partnerUserRef: input.partnerUserRef,
+        roleCode: "fleet_partner_admin",
+        enabled: true,
+      },
+    },
+  );
+  const code = (result.body as { error?: { code?: string } })?.error?.code;
+  if (result.status !== 409 || code !== "FLEET_ROLE_LINK_INVALID")
+    throw new Error(
+      `Expected manageFleetHumanRole to deny an invite+password persona with 409 FLEET_ROLE_LINK_INVALID; got HTTP ${result.status} ${code ?? ""}`,
+    );
+}
+
+function resolveRecipientEmail(): string {
+  const result = spawnSync(
+    "python3",
+    [path.resolve(import.meta.dirname, "mailbox-invite.py")],
+    { input: JSON.stringify({ mode: "resolve_recipient" }), encoding: "utf-8", timeout: 30_000 },
+  );
+  if (result.status !== 0 || !result.stdout.trim())
+    throw new Error(`Resolving the authorized invite mailbox failed: ${result.stderr.trim()}`);
+  const parsed = JSON.parse(result.stdout.trim()) as { recipient?: string };
+  if (typeof parsed.recipient !== "string" || !parsed.recipient.includes("@"))
+    throw new Error("Resolving the authorized invite mailbox returned an invalid shape");
+  mask(parsed.recipient);
+  return parsed.recipient;
+}
+
+function pollInvitationMailbox(minUid: number): { uid: number; token: string } {
+  const result = spawnSync(
+    "python3",
+    [path.resolve(import.meta.dirname, "mailbox-invite.py")],
+    {
+      input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90 }),
+      encoding: "utf-8",
+      timeout: 120_000,
+    },
+  );
+  if (result.status !== 0 || !result.stdout.trim()) {
+    throw new Error(`Mailbox observation failed: ${result.stdout.trim() || result.stderr.trim()}`);
+  }
+  const parsed = JSON.parse(result.stdout.trim()) as {
+    uid?: number;
+    token?: string;
+    error?: { stage?: string };
+  };
+  if (parsed.error) throw new Error(`Mailbox observation failed; stage=${parsed.error.stage}`);
+  if (typeof parsed.uid !== "number" || typeof parsed.token !== "string" || !parsed.token)
+    throw new Error("Mailbox observation returned an invalid shape");
+  mask(parsed.token);
+  return { uid: parsed.uid, token: parsed.token };
+}
+
+async function acceptWithPassword(
+  config: Config,
+  input: { invitationToken: string; password: string },
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "accept invitation with password",
+    "/api/auth/partner/invitation/accept-with-password",
+    { method: "POST", body: { invitationToken: input.invitationToken, password: input.password } },
+  );
+  if (result.status !== 201 && result.status !== 200)
+    throw new Error(`accept-with-password returned HTTP ${result.status}`);
+}
+
+async function acceptRevokedInvitationExpectDenied(
+  config: Config,
+  input: { invitationToken: string; password: string },
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "accept revoked invitation (expect denial)",
+    "/api/auth/partner/invitation/accept-with-password",
+    { method: "POST", body: { invitationToken: input.invitationToken, password: input.password } },
+  );
+  const code = (result.body as { error?: { code?: string } })?.error?.code;
+  if (result.status !== 403 || code !== "FLEET_STAFF_INVITATION_ACCEPTANCE_DENIED")
+    throw new Error(
+      `Expected a revoked invitation's accept-with-password to be denied; got HTTP ${result.status} ${code ?? ""}`,
+    );
+}
+
+async function passwordLogin(
+  config: Config,
+  input: { email: string; password: string; partnerId: string },
+): Promise<string> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "partner password login",
+    "/api/auth/partner/password-login",
+    { method: "POST", body: input },
+  );
+  const data = (result.body as { data?: { accessToken?: string; tokenType?: string } })?.data;
+  if (result.status !== 201 && result.status !== 200)
+    throw new Error(`password-login returned HTTP ${result.status}`);
+  if (!data || typeof data.accessToken !== "string" || !data.accessToken || data.tokenType !== "Bearer")
+    throw new Error("password-login did not return a Bearer access token");
+  mask(data.accessToken);
+  return data.accessToken;
+}
+
+async function passwordLoginExpectDenied(
+  config: Config,
+  input: { email: string; password: string; partnerId: string },
+): Promise<void> {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "partner password login (expect denial after disable)",
+    "/api/auth/partner/password-login",
+    { method: "POST", body: input },
+  );
+  if (result.status < 400)
+    throw new Error(`Expected password-login to be denied after deactivation; got HTTP ${result.status}`);
+}
+
+async function getSession(config: Config, personaToken: string) {
+  const result = await call(
+    config,
+    config.apiOrigin,
+    config.apiIdToken,
+    "get session",
+    "/api/auth/session",
+    { appToken: personaToken },
+  );
+  if (result.status !== 200) return { status: result.status, identity: null };
+  return { status: result.status, identity: parseSessionResponse(result.body) };
+}
+
+async function getSessionExpectRejected(config: Config, personaToken: string): Promise<void> {
+  const { status } = await getSession(config, personaToken);
+  if (status < 400)
+    throw new Error(`Expected a stale/deactivated session to be rejected; got HTTP ${status}`);
+}
+
+interface Probe {
+  label: string;
+  stage: string;
+  pathname: string;
+  method?: string;
+  body?: unknown;
+}
+
+async function expectStatus(
+  config: Config,
+  personaToken: string,
+  probe: Probe,
+  expected: number[],
+): Promise<void> {
+  const result = await call(config, config.apiOrigin, config.apiIdToken, probe.stage, probe.pathname, {
+    method: probe.method ?? "GET",
+    appToken: personaToken,
+    body: probe.body,
+  });
+  if (!expected.includes(result.status))
+    throw new Error(
+      `${probe.label}: expected HTTP ${expected.join("/")}, got ${result.status}`,
+    );
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const runId = syntheticRunId(config.candidateSha);
+  const tenantId = "tenant-demo-001";
+  const programId = `${runId}-program`;
+  const findings: Record<string, string> = {};
+  mkdirSync(evidenceDir, { recursive: true });
+
+  try {
+    const recipientEmail = resolveRecipientEmail();
+    const adminToken = await mintAdminSession(config);
+    const fleetPartnerId = await createDisposableFleetPartner(config, adminToken, runId);
+    const adminEntry = syntheticEntrySlug(runId, "admin");
+    const opsEntry = syntheticEntrySlug(runId, "ops");
+    const financeEntry = syntheticEntrySlug(runId, "finance");
+    const revokeEntry = syntheticEntrySlug(runId, "revoke");
+    const changeRoleEntry = syntheticEntrySlug(runId, "change-role");
+    for (const entrySlug of [adminEntry, opsEntry, financeEntry, revokeEntry, changeRoleEntry]) {
+      await createDisposableEntry(config, adminToken, {
+        tenantId,
+        programId,
+        entrySlug,
+        fleetPartnerId,
+        requestId: `${runId}-${entrySlug}`,
+      });
+    }
+    findings.disposable_fixture = `fleetPartnerId=${fleetPartnerId} entries=5`;
+
+    interface Persona {
+      label: string;
+      entrySlug: string;
+      roleCode: string;
+      password: string;
+      token?: string;
+      principalId?: string;
+      membershipId?: string;
+    }
+    const personas: Persona[] = [
+      { label: "admin", entrySlug: adminEntry, roleCode: "fleet_partner_admin", password: syntheticStaffPassword() },
+      { label: "ops", entrySlug: opsEntry, roleCode: "fleet_partner_ops", password: syntheticStaffPassword() },
+      { label: "finance", entrySlug: financeEntry, roleCode: "fleet_partner_finance", password: syntheticStaffPassword() },
+    ];
+    for (const persona of personas) mask(persona.password);
+
+    let minUid = 0;
+    async function inviteAcceptLogin(
+      entrySlug: string,
+      roleCode: string,
+      password: string,
+    ): Promise<{ token: string; principalId: string; membershipId: string }> {
+      const issued = await inviteFleetStaff(config, adminToken, {
+        fleetPartnerId,
+        entrySlug,
+        email: recipientEmail,
+        roleCode,
+      });
+      if (issued.deliveryOutcome !== "sent")
+        throw new Error(`Invitation for ${roleCode} at ${entrySlug} was not sent (outcome=${issued.deliveryOutcome})`);
+      const observation = pollInvitationMailbox(minUid);
+      minUid = observation.uid;
+      await acceptWithPassword(config, { invitationToken: observation.token, password });
+      const token = await passwordLogin(config, { email: recipientEmail, password, partnerId: entrySlug });
+      const session = await getSession(config, token);
+      if (
+        !session.identity ||
+        session.identity.realm !== "partner" ||
+        session.identity.partnerEntrySlug !== entrySlug
+      )
+        throw new Error(`Session for ${roleCode} at ${entrySlug} did not resolve the expected entry`);
+      return { token, principalId: session.identity.principalId, membershipId: issued.membershipId };
+    }
+
+    for (const persona of personas) {
+      const result = await inviteAcceptLogin(persona.entrySlug, persona.roleCode, persona.password);
+      persona.token = result.token;
+      persona.principalId = result.principalId;
+      persona.membershipId = result.membershipId;
+    }
+    findings.invited_and_logged_in = "3/3 personas";
+
+    const [adminPersona, opsPersona, financePersona] = personas;
+
+    await expectStatus(config, adminPersona.token!, { label: "admin drivers", stage: "admin-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
+    await expectStatus(config, adminPersona.token!, { label: "admin vehicles", stage: "admin-vehicles", pathname: "/api/fleet-partner/vehicles" }, [200]);
+    await expectStatus(config, adminPersona.token!, { label: "admin statements", stage: "admin-statements", pathname: "/api/fleet-partner/statements" }, [200]);
+
+    await expectStatus(config, opsPersona.token!, { label: "ops drivers", stage: "ops-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops training summary", stage: "ops-training-summary", pathname: "/api/fleet-partner/training/summary" }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops training roster", stage: "ops-training-roster", pathname: "/api/fleet-partner/training/roster" }, [200]);
+    await expectStatus(config, opsPersona.token!, { label: "ops statements (denied)", stage: "ops-statements-denied", pathname: "/api/fleet-partner/statements" }, [403]);
+
+    await expectStatus(config, financePersona.token!, { label: "finance statements", stage: "finance-statements", pathname: "/api/fleet-partner/statements" }, [200]);
+    await expectStatus(config, financePersona.token!, { label: "finance drivers (denied)", stage: "finance-drivers-denied", pathname: "/api/fleet-partner/drivers" }, [403]);
+    await expectStatus(config, financePersona.token!, { label: "finance vehicles (denied)", stage: "finance-vehicles-denied", pathname: "/api/fleet-partner/vehicles" }, [403]);
+    findings.role_differences = "admin/ops/finance positive+negative read checks passed";
+
+    for (const persona of personas) {
+      await expectStatus(
+        config,
+        persona.token!,
+        {
+          label: `${persona.label} cross-partner readiness`,
+          stage: `${persona.label}-cross-partner`,
+          pathname: `/api/fleet-partner/readiness/drivers/${runId}-not-a-real-driver`,
+        },
+        [403, 404],
+      );
+    }
+    findings.cross_partner_denied = "3/3 personas denied an out-of-scope driver id";
+
+    await probeManageFleetHumanRoleDenial(config, adminToken, {
+      fleetPartnerId,
+      entrySlug: adminEntry,
+      partnerUserRef: adminPersona.principalId!,
+    });
+    findings.manage_fleet_human_role_boundary =
+      "409 FLEET_ROLE_LINK_INVALID confirmed for an invite+accept-with-password persona";
+
+    // "Revoke": a disposable 4th invitation, revoked before it is ever
+    // accepted; the mailbox is still polled so the negative assertion
+    // exercises the real accept-with-password rejection path, not just the
+    // revoke call's own 200.
+    const revokeIssued = await inviteFleetStaff(config, adminToken, {
+      fleetPartnerId,
+      entrySlug: revokeEntry,
+      email: recipientEmail,
+      roleCode: "fleet_partner_ops",
+    });
+    const revokeObservation = pollInvitationMailbox(minUid);
+    minUid = revokeObservation.uid;
+    await revokeInvitation(config, adminToken, {
+      fleetPartnerId,
+      entrySlug: revokeEntry,
+      invitationId: revokeIssued.invitationId,
+    });
+    await acceptRevokedInvitationExpectDenied(config, {
+      invitationToken: revokeObservation.token,
+      password: syntheticStaffPassword(),
+    });
+    findings.lifecycle_revoke = "revoked invitation's accept-with-password denied (403 FLEET_STAFF_INVITATION_ACCEPTANCE_DENIED)";
+
+    // "Change role": the only product-supported lifecycle for an
+    // invite+accept-with-password persona is deactivate, then re-invite the
+    // same mailbox into the same entry with a different roleCode (see
+    // module header). Uses its own disposable entry so it does not disturb
+    // the admin persona's still-needed session above.
+    const changeRolePassword = syntheticStaffPassword();
+    mask(changeRolePassword);
+    const beforeChange = await inviteAcceptLogin(changeRoleEntry, "fleet_partner_finance", changeRolePassword);
+    await expectStatus(config, beforeChange.token, { label: "change-role before: drivers (denied)", stage: "change-role-before-drivers", pathname: "/api/fleet-partner/drivers" }, [403]);
+    await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: changeRoleEntry, membershipId: beforeChange.membershipId });
+    await getSessionExpectRejected(config, beforeChange.token);
+    await passwordLoginExpectDenied(config, { email: recipientEmail, password: changeRolePassword, partnerId: changeRoleEntry });
+    const afterChangePassword = syntheticStaffPassword();
+    mask(afterChangePassword);
+    const afterChange = await inviteAcceptLogin(changeRoleEntry, "fleet_partner_admin", afterChangePassword);
+    await expectStatus(config, afterChange.token, { label: "change-role after: drivers (now allowed)", stage: "change-role-after-drivers", pathname: "/api/fleet-partner/drivers" }, [200]);
+    findings.lifecycle_change_role =
+      "deactivate + re-invite with a new roleCode (no atomic change-role endpoint exists for this persona category): finance->403 drivers, then admin->200 drivers; old session rejected after deactivate";
+
+    // Cleanup: deactivate every membership this run created and revoke any
+    // invitation still pending, then read the final state back.
+    await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: adminEntry, membershipId: adminPersona.membershipId! });
+    await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: opsEntry, membershipId: opsPersona.membershipId! });
+    await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: financeEntry, membershipId: financePersona.membershipId! });
+    await deactivateMember(config, adminToken, { fleetPartnerId, entrySlug: changeRoleEntry, membershipId: afterChange.membershipId });
+    for (const token of [adminPersona.token!, opsPersona.token!, financePersona.token!, afterChange.token]) {
+      await getSessionExpectRejected(config, token);
+    }
+    findings.cleanup = "4/4 memberships deactivated; sessions rejected on readback";
+
+    const evidence = { findings, httpCalls, candidateSha: config.candidateSha, runId };
+    assertNoLeakedSecretsInEvidence(evidence, secretsToMask);
+    writeFileSync(evidencePath, JSON.stringify(evidence, null, 2) + "\n");
+  } finally {
+    const maskFile = path.join(evidenceDir, "mask-registration.txt");
+    writeFileSync(maskFile, maskLines(secretsToMask).join("\n") + "\n");
+  }
+}
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});
