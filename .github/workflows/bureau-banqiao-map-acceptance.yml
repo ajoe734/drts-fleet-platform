@@ -1,0 +1,495 @@
+name: Bureau Banqiao Hosted Mock Tile Acceptance
+
+# Opt-in GitHub-hosted acceptance workflow for BUREAU-BANQIAO-HOSTED-MOCK-TILE-ACCEPTANCE-20261203
+# (aligned with parent task BUREAU-OPS-MAP-BANQIAO-TILES-20261123 / PR #3397 / PR #3571).
+#
+# Two strictly separated jobs and evidence artifacts:
+#   1. isolated-hosted-mock-tile-acceptance:
+#      Builds the exact immutable product_sha under NODE_ENV=production with
+#      NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE=/mock-map-tiles/{z}/{x}/{y}.svg and
+#      runs the standalone Ops Console server with MAP_PROVIDER_MODE=mock against
+#      a disposable PostGIS database and real API on a GitHub-hosted runner.
+#      Verifies the original Banqiao Station <-> New Taipei City Hall case on
+#      Dispatch (720x360) and Callcenter (640x280), zooms 3-18, 4-direction pan,
+#      all 22 historically missing tile coordinates (SVG 200), pickup/dropoff/
+#      driver markers, schematic vs live map distinction, and /downloads rewrite.
+#   2. shared-dev-cloud-run-readback (opt-in, default true):
+#      Uses existing read-only WIF identity to describe drts-dev-ops-console-web
+#      and probe live headers, /api/map-provider-config, all 22 historical tile
+#      URLs, negative tile boundary, and /downloads rewrite. Never deploys or
+#      mutates IAM/DNS/services/secrets. Fails closed (non-zero) with an uploaded
+#      safe gap receipt whenever shared-dev lacks authorized identity or mock
+#      tile configuration; parent task acceptance remains governed separately.
+
+on:
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: "Immutable 40-char product/release SHA to build and verify (blank uses dispatch ref HEAD)"
+        required: false
+        default: ""
+        type: string
+      harness_sha:
+        description: "Immutable 40-char acceptance harness SHA (blank uses dispatch ref HEAD)"
+        required: false
+        default: ""
+        type: string
+      run_shared_dev_readback:
+        description: "Run read-only WIF readback on private shared-dev Ops Console (fails closed if mock config or identity is missing)"
+        required: false
+        default: true
+        type: boolean
+      shared_dev_expected_sha:
+        description: "Optional 40-char SHA expected on deployed shared-dev Ops Console (blank requires product_sha)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bureau-banqiao-map-acceptance-${{ inputs.product_sha || github.sha }}
+  cancel-in-progress: false
+
+env:
+  CI: "true"
+  PARENT_MERGE_SHA: "aa33794689146a5c8def95485250dd5c5df73869"
+  EXPECTED_MOCK_TILE_TREE_SHA: "c5f862797e6e322174e6661ff419459c1f2fce19"
+
+jobs:
+  isolated-hosted-mock-tile-acceptance:
+    name: Isolated Hosted Mock Tile Browser Acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: drts_bureau_banqiao_map
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PRODUCT_SHA: ${{ inputs.product_sha || github.sha }}
+      HARNESS_SHA: ${{ inputs.harness_sha || github.sha }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      DRTS_CANDIDATE_SHA: ${{ inputs.product_sha || github.sha }}
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/drts_bureau_banqiao_map
+      API_PORT: "3001"
+      OPS_CONSOLE_URL: http://localhost:3003
+      AUTH_MODE: test
+      JWT_SECRET: ci-e2e-secret
+      JWT_ISSUER: drts-local
+      JWT_AUDIENCE: drts-api
+      DRTS_API_URL: http://127.0.0.1:3001
+      NEXT_PUBLIC_API_URL: /control-plane-proxy
+      NEXT_PUBLIC_OPS_CONSOLE_URL: http://localhost:3003
+      NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE: /mock-map-tiles/{z}/{x}/{y}.svg
+      CONTROLLED_DOWNLOAD_SIGNING_SECRET: ci-e2e-controlled-download-secret
+      DOCUMENT_ARTIFACT_STORAGE_PROVIDER: memory
+      REPORTING_SNAPSHOT_SCHEDULER_ENABLED: "false"
+      MAP_PROVIDER_MODE: mock
+      MAP_PROVIDER_BACKEND: mock
+      MAP_PROVIDER_NAME: mock
+      BUREAU_BANQIAO_EVIDENCE_DIR: .artifacts/bureau-banqiao-map-acceptance
+      BUREAU_BANQIAO_RECEIPT_PATH: .artifacts/bureau-banqiao-map-acceptance/isolated-browser-receipt.json
+      BUREAU_BANQIAO_PLAYWRIGHT_REPORT_PATH: .artifacts/bureau-banqiao-map-acceptance/playwright-report.json
+    steps:
+      - name: Validate immutable product_sha and harness_sha inputs
+        run: |
+          set -euo pipefail
+          if ! [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::product_sha must be a full 40-character lowercase hex commit SHA, got: $PRODUCT_SHA"
+            exit 1
+          fi
+          if ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::harness_sha must be a full 40-character lowercase hex commit SHA, got: $HARNESS_SHA"
+            exit 1
+          fi
+
+      - name: Checkout immutable product_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.product_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Verify product checkout SHA, #3397 ancestry, and 1212 mock tile tree
+        run: |
+          set -euo pipefail
+          resolved="$(git rev-parse HEAD)"
+          if [ "$resolved" != "$PRODUCT_SHA" ]; then
+            echo "::error::Checked-out product HEAD ($resolved) does not match product_sha ($PRODUCT_SHA)."
+            exit 1
+          fi
+          git merge-base --is-ancestor "$PARENT_MERGE_SHA" "$PRODUCT_SHA"
+          tree_sha="$(git rev-parse "${PRODUCT_SHA}:apps/ops-console-web/public/mock-map-tiles")"
+          if [ "$tree_sha" != "$EXPECTED_MOCK_TILE_TREE_SHA" ]; then
+            echo "::error::Unexpected mock-map-tiles tree hash: $tree_sha (expected $EXPECTED_MOCK_TILE_TREE_SHA)"
+            exit 1
+          fi
+          tile_count="$(find apps/ops-console-web/public/mock-map-tiles -type f -name '*.svg' | wc -l | tr -d ' ')"
+          if [ "$tile_count" != "1212" ]; then
+            echo "::error::Unexpected packaged mock tile count: $tile_count (expected 1212)"
+            exit 1
+          fi
+          mkdir -p "$BUREAU_BANQIAO_EVIDENCE_DIR"
+          {
+            echo "product_sha=$PRODUCT_SHA"
+            echo "harness_sha=$HARNESS_SHA"
+            echo "workflow_sha=$WORKFLOW_SHA"
+            echo "parent_merge_sha=$PARENT_MERGE_SHA"
+            echo "mock_tile_tree_sha=$tree_sha"
+            echo "packaged_tile_count=$tile_count"
+          } > "$BUREAU_BANQIAO_EVIDENCE_DIR/provenance.txt"
+
+      - name: Checkout immutable harness_sha when distinct from product_sha
+        if: ${{ (inputs.harness_sha || github.sha) != (inputs.product_sha || github.sha) }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.harness_sha || github.sha }}
+          path: .harness-checkout
+          fetch-depth: 0
+
+      - name: Stage immutable acceptance harness without modifying product files
+        if: ${{ (inputs.harness_sha || github.sha) != (inputs.product_sha || github.sha) }}
+        run: |
+          set -euo pipefail
+          harness_resolved="$(git -C .harness-checkout rev-parse HEAD)"
+          if [ "$harness_resolved" != "$HARNESS_SHA" ]; then
+            echo "::error::Checked-out harness HEAD ($harness_resolved) does not match harness_sha ($HARNESS_SHA)."
+            exit 1
+          fi
+          rm -rf tests/e2e/bureau-banqiao-map-acceptance
+          mkdir -p tests/e2e/bureau-banqiao-map-acceptance
+          cp -R .harness-checkout/tests/e2e/bureau-banqiao-map-acceptance/. tests/e2e/bureau-banqiao-map-acceptance/
+          rm -rf .harness-checkout
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium in hosted runner
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            \( -iname "*google*" -o -iname "*chrome*" \) \
+            -exec mv "{}" "{}.disabled" \; || true
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Run Banqiao map unit regression on product_sha
+        run: |
+          set -o pipefail
+          {
+            pnpm exec vitest run tests/unit/system-remediation/sr-ops-map-001/
+            pnpm --filter @drts/ops-console-web exec vitest run tests/unit/ops-map-board.test.ts
+          } 2>&1 | tee "$BUREAU_BANQIAO_EVIDENCE_DIR/unit-regression.log"
+
+      - name: Migrate and seed disposable PostGIS database
+        run: |
+          pnpm db:migrate
+          pnpm db:seed
+
+      - name: Production build of API and Ops Console with explicit mock tile template
+        env:
+          NODE_ENV: production
+          DRTS_ENV: development
+          STRICT_IAP_MODE: "false"
+          DRTS_CANDIDATE_SHA: ${{ env.PRODUCT_SHA }}
+          NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE: /mock-map-tiles/{z}/{x}/{y}.svg
+          NEXT_PUBLIC_API_URL: /control-plane-proxy
+          NEXT_PUBLIC_OPS_CONSOLE_URL: http://localhost:3003
+        run: |
+          set -euo pipefail
+          pnpm --filter @drts/contracts build
+          pnpm --filter @drts/control-plane-auth build
+          pnpm --filter @drts/api build
+          pnpm --filter @drts/ui-tokens build
+          pnpm --filter @drts/ui-web build
+          pnpm --filter @drts/ops-console-web build
+
+      - name: Start real API and production standalone Ops Console in mock tile mode
+        env:
+          NODE_ENV: production
+          DRTS_ENV: development
+          STRICT_IAP_MODE: "false"
+          DRTS_CANDIDATE_SHA: ${{ env.PRODUCT_SHA }}
+          NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE: /mock-map-tiles/{z}/{x}/{y}.svg
+          MAP_PROVIDER_MODE: mock
+          MAP_PROVIDER_BACKEND: mock
+          MAP_PROVIDER_NAME: mock
+        run: |
+          set -euo pipefail
+          STANDALONE_DIR="apps/ops-console-web/.next/standalone"
+          rm -rf "$STANDALONE_DIR/apps/ops-console-web/.next/static" "$STANDALONE_DIR/apps/ops-console-web/public"
+          cp -R apps/ops-console-web/.next/static "$STANDALONE_DIR/apps/ops-console-web/.next/static"
+          cp -R apps/ops-console-web/public "$STANDALONE_DIR/apps/ops-console-web/public"
+          mkdir -p "$STANDALONE_DIR/runtime/web"
+          cp runtime/web/control-plane-web-proxy.mjs "$STANDALONE_DIR/runtime/web/control-plane-web-proxy.mjs"
+
+          NODE_ENV=test DRTS_ENV=test pnpm --filter @drts/api start > /tmp/bureau-banqiao-api.log 2>&1 &
+          API_PID=$!
+          (
+            cd "$STANDALONE_DIR"
+            exec env PORT=3003 node runtime/web/control-plane-web-proxy.mjs apps/ops-console-web/server.js 3103
+          ) > /tmp/bureau-banqiao-ops.log 2>&1 &
+          OPS_PID=$!
+          echo "API_PID=$API_PID" >> "$GITHUB_ENV"
+          echo "OPS_PID=$OPS_PID" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 40); do
+            if curl -sfL http://127.0.0.1:3001/health > /dev/null && \
+               curl -sfL http://localhost:3003/control-plane-proxy/health > /dev/null && \
+               curl -sfL http://localhost:3003/api/map-provider-config > /dev/null && \
+               curl -sfL http://localhost:3003/dispatch > /dev/null && \
+               curl -sfL http://localhost:3003/callcenter > /dev/null; then
+              echo "Real API and production standalone Ops Console are healthy."
+              break
+            fi
+            if [ "$i" -eq 40 ]; then
+              echo "::error::Servers failed to become healthy within 80s."
+              cat /tmp/bureau-banqiao-api.log || true
+              echo "--- Ops standalone log ---"
+              cat /tmp/bureau-banqiao-ops.log || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Run Banqiao Dispatch (720x360) and Callcenter (640x280) Playwright acceptance
+        env:
+          PRODUCT_REPO_ROOT: ${{ github.workspace }}
+        run: |
+          set -o pipefail
+          pnpm exec playwright test \
+            --config=tests/e2e/bureau-banqiao-map-acceptance/playwright.config.ts \
+            --output="$BUREAU_BANQIAO_EVIDENCE_DIR/test-results" \
+            2>&1 | tee "$BUREAU_BANQIAO_EVIDENCE_DIR/execution-log.txt"
+
+      - name: Stop isolated servers and collect safe logs
+        if: always()
+        run: |
+          if [ -n "${OPS_PID:-}" ]; then kill "$OPS_PID" || true; fi
+          if [ -n "${API_PID:-}" ]; then kill "$API_PID" || true; fi
+          mkdir -p "$BUREAU_BANQIAO_EVIDENCE_DIR"
+          for log_file in /tmp/bureau-banqiao-api.log /tmp/bureau-banqiao-ops.log; do
+            if [ -f "$log_file" ]; then
+              cp "$log_file" "$BUREAU_BANQIAO_EVIDENCE_DIR/"
+            fi
+          done
+
+      - name: Gate on safe isolated browser receipt
+        run: |
+          set -euo pipefail
+          test -s "$BUREAU_BANQIAO_RECEIPT_PATH"
+
+      - name: Upload isolated browser acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bureau-banqiao-isolated-browser-evidence-${{ env.PRODUCT_SHA }}
+          path: .artifacts/bureau-banqiao-map-acceptance/
+          if-no-files-found: warn
+          retention-days: 14
+
+  shared-dev-cloud-run-readback:
+    name: Shared-Dev Cloud Run Readback (Fail-Closed)
+    if: ${{ inputs.run_shared_dev_readback != 'false' && inputs.run_shared_dev_readback != false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_SHARED_DEV_SHA: ${{ inputs.shared_dev_expected_sha || inputs.product_sha || github.sha }}
+      PRODUCT_SHA: ${{ inputs.product_sha || github.sha }}
+      HARNESS_SHA: ${{ inputs.harness_sha || github.sha }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      SHARED_DEV_EVIDENCE_DIR: .artifacts/bureau-banqiao-shared-dev-readback
+      SHARED_DEV_RECEIPT_PATH: .artifacts/bureau-banqiao-shared-dev-readback/shared-dev-readback-receipt.json
+    steps:
+      - name: Validate immutable SHA inputs for shared-dev readback
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPECTED_SHARED_DEV_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::shared_dev_expected_sha must be a 40-char lowercase hex SHA, got: $EXPECTED_SHARED_DEV_SHA"
+            exit 1
+          fi
+          if ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::harness_sha must be a 40-char lowercase hex SHA, got: $HARNESS_SHA"
+            exit 1
+          fi
+
+      - name: Checkout immutable harness_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.harness_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Verify harness checkout SHA and #3397 ancestry of expected shared-dev SHA
+        run: |
+          set -euo pipefail
+          resolved="$(git rev-parse HEAD)"
+          if [ "$resolved" != "$HARNESS_SHA" ]; then
+            echo "::error::Checked-out harness HEAD ($resolved) does not match harness_sha ($HARNESS_SHA)."
+            exit 1
+          fi
+          if git cat-file -e "${EXPECTED_SHARED_DEV_SHA}^{commit}" 2>/dev/null; then
+            git merge-base --is-ancestor "$PARENT_MERGE_SHA" "$EXPECTED_SHARED_DEV_SHA"
+          fi
+          mkdir -p "$SHARED_DEV_EVIDENCE_DIR"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Preflight existing shared-dev WIF and Cloud Run target variables
+        id: auth_preflight
+        env:
+          DEV_WIF_PROVIDER: ${{ secrets.DEV_WIF_PROVIDER }}
+          DEV_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+          DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+          DEV_GCP_OPS_CONSOLE_SERVICE: ${{ vars.DEV_GCP_OPS_CONSOLE_SERVICE }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${DEV_WIF_PROVIDER:-}" ]] || missing+=("secrets.DEV_WIF_PROVIDER")
+          [[ -n "${DEV_WIF_SERVICE_ACCOUNT:-}" ]] || missing+=("secrets.DEV_WIF_SERVICE_ACCOUNT")
+          [[ -n "${DEV_GCP_PROJECT_ID:-}" ]] || missing+=("vars.DEV_GCP_PROJECT_ID")
+          [[ -n "${DEV_GCP_REGION:-}" ]] || missing+=("vars.DEV_GCP_REGION")
+          ops_service="${DEV_GCP_OPS_CONSOLE_SERVICE:-drts-dev-ops-console-web}"
+          if [ "$ops_service" != "drts-dev-ops-console-web" ]; then
+            echo "::error::Unexpected DEV_GCP_OPS_CONSOLE_SERVICE: $ops_service (only drts-dev-ops-console-web is allowed)"
+            exit 1
+          fi
+          echo "project_id=${DEV_GCP_PROJECT_ID:-}" >> "$GITHUB_OUTPUT"
+          echo "region=${DEV_GCP_REGION:-}" >> "$GITHUB_OUTPUT"
+          echo "ops_service=${ops_service}" >> "$GITHUB_OUTPUT"
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "auth_ready=true" >> "$GITHUB_OUTPUT"
+            echo "missing_items=" >> "$GITHUB_OUTPUT"
+          else
+            joined="$(IFS=,; echo "${missing[*]}")"
+            echo "auth_ready=false" >> "$GITHUB_OUTPUT"
+            echo "missing_items=${joined}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to GCP via existing WIF (read-only Cloud Run describe)
+        if: steps.auth_preflight.outputs.auth_ready == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ steps.auth_preflight.outputs.project_id }}
+
+      - name: Setup Google Cloud SDK
+        if: steps.auth_preflight.outputs.auth_ready == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Read Cloud Run service metadata and non-secret map env vars
+        id: cloud_run
+        if: steps.auth_preflight.outputs.auth_ready == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ steps.auth_preflight.outputs.project_id }}
+          GCP_REGION: ${{ steps.auth_preflight.outputs.region }}
+          OPS_SERVICE: ${{ steps.auth_preflight.outputs.ops_service }}
+        run: |
+          set -euo pipefail
+          gcloud run services describe "$OPS_SERVICE" \
+            --region "$GCP_REGION" \
+            --project "$GCP_PROJECT_ID" \
+            --format=json | python3 - <<'PY_PARSE' >> "$GITHUB_OUTPUT"
+          import json, sys
+          data = json.load(sys.stdin)
+          status = data.get("status", {})
+          spec = data.get("spec", {}).get("template", {}).get("spec", {})
+          containers = spec.get("containers", [])
+          container = containers[0] if containers else {}
+          env_map = {
+              item.get("name"): item.get("value", "")
+              for item in container.get("env", [])
+              if isinstance(item, dict) and "value" in item
+          }
+          def safe(v):
+              return str(v or "").replace("\n", " ").strip()
+          print(f"ops_console_url={safe(status.get('url'))}")
+          print(f"active_revision={safe(status.get('latestReadyRevisionName'))}")
+          print(f"image_uri={safe(container.get('image'))}")
+          print(f"runtime_map_provider_mode={safe(env_map.get('MAP_PROVIDER_MODE'))}")
+          print(f"runtime_map_provider_tile_template={safe(env_map.get('MAP_PROVIDER_TILE_URL_TEMPLATE'))}")
+          print(f"runtime_next_public_map_tile_url_template={safe(env_map.get('NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE'))}")
+          PY_PARSE
+
+      - name: Mint private Ops Console WIF ID token (audience = Cloud Run URL)
+        id: ops_invoker_wif
+        if: steps.auth_preflight.outputs.auth_ready == 'true' && steps.cloud_run.outputs.ops_console_url != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ steps.cloud_run.outputs.ops_console_url }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Probe Cloud Run private Ops Console and enforce fail-closed receipt
+        env:
+          PRODUCT_REPO_ROOT: ${{ github.workspace }}
+          GCP_PROJECT_ID: ${{ steps.auth_preflight.outputs.project_id }}
+          GCP_REGION: ${{ steps.auth_preflight.outputs.region }}
+          OPS_CONSOLE_SERVICE: ${{ steps.auth_preflight.outputs.ops_service }}
+          SHARED_DEV_AUTH_AVAILABLE: ${{ steps.auth_preflight.outputs.auth_ready }}
+          SHARED_DEV_AUTH_MISSING: ${{ steps.auth_preflight.outputs.missing_items }}
+          SHARED_DEV_OPS_URL: ${{ steps.cloud_run.outputs.ops_console_url }}
+          SHARED_DEV_ACTIVE_REVISION: ${{ steps.cloud_run.outputs.active_revision }}
+          SHARED_DEV_IMAGE_URI: ${{ steps.cloud_run.outputs.image_uri }}
+          SHARED_DEV_RUNTIME_MAP_PROVIDER_MODE: ${{ steps.cloud_run.outputs.runtime_map_provider_mode }}
+          SHARED_DEV_RUNTIME_MAP_PROVIDER_TILE_TEMPLATE: ${{ steps.cloud_run.outputs.runtime_map_provider_tile_template }}
+          SHARED_DEV_RUNTIME_NEXT_PUBLIC_MAP_TILE_URL_TEMPLATE: ${{ steps.cloud_run.outputs.runtime_next_public_map_tile_url_template }}
+          SHARED_DEV_OPS_ID_TOKEN: ${{ steps.ops_invoker_wif.outputs.id_token }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SHARED_DEV_OPS_ID_TOKEN:-}" ]; then
+            echo "::add-mask::${SHARED_DEV_OPS_ID_TOKEN}"
+          fi
+          ./apps/api/node_modules/.bin/tsx tests/e2e/bureau-banqiao-map-acceptance/shared-dev-readback.ts
+
+      - name: Upload shared-dev Cloud Run readback evidence (always, including fail-closed gap receipt)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bureau-banqiao-shared-dev-readback-evidence-${{ env.EXPECTED_SHARED_DEV_SHA }}
+          path: .artifacts/bureau-banqiao-shared-dev-readback/
+          if-no-files-found: warn
+          retention-days: 14
