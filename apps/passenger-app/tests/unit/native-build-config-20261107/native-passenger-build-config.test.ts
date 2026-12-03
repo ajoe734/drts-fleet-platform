@@ -112,7 +112,7 @@ describe("Passenger EAS connection check", () => {
   function checkConnection(environment: Record<string, string>) {
     return spawnSync(
       process.execPath,
-      [resolve(appRoot, "scripts/check-build-connection.cjs")],
+      [resolve(appRoot, "scripts/check-build-connection.mjs")],
       {
         env: { NODE_ENV: "test", ...environment },
         encoding: "utf8",

@@ -1,5 +1,6 @@
-const { build } = require("../eas.json");
+import easConfig from "../eas.json" with { type: "json" };
 
+const { build } = easConfig;
 const profile = process.env.EAS_BUILD_PROFILE;
 const settings = build[profile];
 const expectedMode =

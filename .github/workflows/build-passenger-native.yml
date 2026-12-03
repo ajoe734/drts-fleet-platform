@@ -86,7 +86,7 @@ jobs:
           export EAS_BUILD_PROFILE="$BUILD_PROFILE"
           export EXPO_PUBLIC_PASSENGER_MODE="$(jq -er --arg profile "$BUILD_PROFILE" '.build[$profile].env.EXPO_PUBLIC_PASSENGER_MODE' eas.json)"
           npx --yes eas-cli@21.4.0 env:exec "$environment" \
-            'node scripts/check-build-connection.cjs' --non-interactive
+            'node scripts/check-build-connection.mjs' --non-interactive
 
       - name: Resolve selected native build configuration
         shell: bash
