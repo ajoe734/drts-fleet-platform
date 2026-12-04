@@ -1623,6 +1623,9 @@ it("lets an existing caller verify the agent during drain and waits for that age
 it.each([
   "accepted", "declined", "foreign-and-early-only", "damaged-prompt", "unconfirmed-dial-failure",
 ] as const)("collects callback consent only from verified post-prompt input (%s)", async (scenario) => {
+  // "foreign-and-early-only" lets the real (unmocked) 12s post-playback
+  // answer window elapse on its own; needs headroom past vitest's default
+  // 5s test timeout.
   const sessionId = "fixture-admitted-call";
   const audio = new Uint8Array(160).fill(11);
   const digest = createHash("sha256").update(audio).digest("hex");
@@ -1723,17 +1726,23 @@ it.each([
       sendDigit("1", "2026-05-01T12:00:03.250Z");
       await vi.waitFor(() => expect(f.gateway.listenerCount("call.carrier_dtmf")).toBe(0));
     } else {
+      // Only wrong-leg/foreign/early digits were ever sent (lines above);
+      // none of them count toward consent, so the real 12s post-playback
+      // answer window must expire on its own -- forcing a media disconnect
+      // here would prove nothing about the timeout path itself.
       await Promise.resolve();
       expect(callbacks.submitConsent).not.toHaveBeenCalled();
-      f.mediaSocket.disconnect();
-      await vi.waitFor(() => expect(f.gateway.listenerCount("call.carrier_dtmf")).toBe(0));
+      await vi.waitFor(
+        () => expect(f.gateway.listenerCount("call.carrier_dtmf")).toBe(0),
+        { timeout: 15_000, interval: 100 },
+      );
     }
     expect(callbacks.submitConsent).not.toHaveBeenCalled();
   } finally {
     detach();
     f.gateway.stop();
   }
-});
+}, 20_000);
 
 describe("UV-PBX-003: durable confirmation uses one repository transaction", () => {
   function transactionFixture(

@@ -703,6 +703,7 @@ export class VoiceCallbackService {
         attempt = recorded.attempt;
       } else if (input.action === "transfer") {
         this.assertMutableDbTask(task, input.expectedVersion);
+        const consentEndsAt = this.assertPbxCallbackWindow(task, Date.now());
         const toOperatorId = input.toOperatorId?.trim();
         const reason = input.reason?.trim();
         if (!toOperatorId || !reason)
@@ -711,8 +712,9 @@ export class VoiceCallbackService {
             "CALLBACK_TRANSFER_DETAILS_REQUIRED",
             "Recipient and transfer reason are required.",
           );
+        const requestedExpiresAt = Date.now() + (input.leaseDurationMs ?? 300000);
         const expiresAt = new Date(
-          Date.now() + (input.leaseDurationMs ?? 300000),
+          Math.min(requestedExpiresAt, consentEndsAt ?? requestedExpiresAt),
         ).toISOString();
         await tx.query(
           "UPDATE voice.callback_task SET owner_claim_lease = $2, status = 'claimed', version = version + 1, updated_at = now() WHERE task_id = $1",
