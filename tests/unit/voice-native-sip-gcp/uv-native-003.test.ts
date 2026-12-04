@@ -40,6 +40,7 @@ import {
 import { createPbxBookingReadbackPlayer } from "../../../apps/voice-media-worker/src/server/pbx-booking-readback";
 import {
   NativeVoiceCallRoute,
+  type NativeDialogueInputStarter,
   type NativeVoiceReadbackOutput,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import { createNativeDialogueInputStarter } from "../../../apps/voice-media-worker/src/server/native-dialogue-input";
@@ -50,6 +51,7 @@ import {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import type {
   NativeVoiceToolProposalEvent,
+  NativeVoiceTransportEvent,
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
@@ -1954,16 +1956,22 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
 
   class InMemoryDuplexTransport implements NativeVoiceTransportLike {
     private readonly listeners = new Map<
-      string,
-      Array<(event: unknown) => void>
+      "open" | "message" | "close" | "error",
+      Array<(event: NativeVoiceTransportEvent) => void>
     >();
     send(): void {}
     close(): void {}
-    addEventListener(type: string, listener: (event: unknown) => void): void {
+    addEventListener(
+      type: "open" | "message" | "close" | "error",
+      listener: (event: NativeVoiceTransportEvent) => void,
+    ): void {
       const existing = this.listeners.get(type) ?? [];
       this.listeners.set(type, [...existing, listener]);
     }
-    fire(type: string, payload: unknown = {}): void {
+    fire(
+      type: "open" | "message" | "close" | "error",
+      payload: NativeVoiceTransportEvent = {},
+    ): void {
       for (const listener of this.listeners.get(type) ?? []) listener(payload);
     }
     serverEvent(event: unknown): void {
@@ -2007,7 +2015,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
       wavFrames?: number;
       holdXoff?: boolean;
       useRealCoordinator?: boolean;
-      customBegin?: ReturnType<typeof vi.fn>;
+      customBegin?: NativeDialogueInputStarter;
     } = {},
   ) {
     const tool = options.tool ?? "get_bound_booking_status";
@@ -2791,7 +2799,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
       sessionVersion: number;
     }>();
     const submit = vi.fn(async () => pendingSnapshot.promise);
-    const customBegin = vi.fn(async () => submit);
+    const customBegin = vi.fn<NativeDialogueInputStarter>(async () => submit);
     const f = buildComposedRouteFixture({
       tool: "get_bound_booking_status",
       customBegin,
