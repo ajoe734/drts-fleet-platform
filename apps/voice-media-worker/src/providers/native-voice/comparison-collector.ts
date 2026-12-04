@@ -273,14 +273,25 @@ export interface HostedBillingLedgerEntry {
   readonly amount_micros: number;
 }
 
+/**
+ * An Ed25519-signed envelope over a `HostedBillingLedgerEntry` payload,
+ * attested independently of the hosted executor and the approval authority
+ * (i.e. by the provider's or carrier's own billing system). This is the
+ * "source-ledger binding" the final eval gate
+ * (`operations/verification/unattended-voice-eval.mjs`'s
+ * `validateBilledUsage`) verifies against a dedicated trusted public key per
+ * side -- a single signer (e.g. the hosted executor alone) can no longer
+ * invent `amount_micros`/`evidence_sha256` for either side.
+ */
+export interface SignedLedgerAttestation {
+  readonly payload: string;
+  readonly signature: string;
+}
+
 export interface HostedReconciledBilling {
   readonly currency: string;
-  readonly provider: HostedBillingLedgerEntry & {
-    readonly source: "provider_usage_ledger";
-  };
-  readonly carrier: HostedBillingLedgerEntry & {
-    readonly source: "carrier_usage_ledger";
-  };
+  readonly provider: SignedLedgerAttestation;
+  readonly carrier: SignedLedgerAttestation;
 }
 
 export interface HostedProfileMeasurementEntry {
@@ -1789,6 +1800,58 @@ function assertHostedCollectionEnvironment(
 }
 
 /**
+ * Decodes a `SignedLedgerAttestation`'s base64url payload and checks it has
+ * the shape of a `HostedBillingLedgerEntry` for `expectedSource`. This is a
+ * structural sanity check only -- it fails closed on malformed input, but it
+ * does *not* verify the Ed25519 signature, because this collector does not
+ * hold the provider/carrier trusted public keys. Cryptographic verification
+ * of the signature (the actual "source-ledger binding") happens only in the
+ * final eval gate, which alone is configured with those keys.
+ */
+function decodeSignedLedgerPayloadShape(
+  envelope: SignedLedgerAttestation,
+  expectedSource: "provider_usage_ledger" | "carrier_usage_ledger",
+): HostedBillingLedgerEntry {
+  let decoded: unknown;
+  try {
+    if (
+      typeof envelope?.payload !== "string" ||
+      typeof envelope?.signature !== "string" ||
+      envelope.payload.length === 0 ||
+      envelope.signature.length === 0
+    ) {
+      throw new Error("not a signed ledger attestation");
+    }
+    decoded = JSON.parse(Buffer.from(envelope.payload, "base64url").toString("utf8"));
+  } catch {
+    throw new NativeVoiceCollectorError(
+      "COLLECTOR_INVALID_BILLING",
+      `Hosted projection requires an independently signed ${expectedSource} attestation.`,
+    );
+  }
+  const entry = decoded as Partial<HostedBillingLedgerEntry> | null;
+  if (
+    entry === null ||
+    typeof entry !== "object" ||
+    entry.source !== expectedSource ||
+    typeof entry.evidence_sha256 !== "string" ||
+    !SHA256_HEX.test(entry.evidence_sha256) ||
+    !Number.isSafeInteger(entry.amount_micros) ||
+    (entry.amount_micros as number) < 0
+  ) {
+    throw new NativeVoiceCollectorError(
+      "COLLECTOR_INVALID_BILLING",
+      `Hosted projection requires reconciled ${expectedSource} entries.`,
+    );
+  }
+  return {
+    source: expectedSource,
+    evidence_sha256: entry.evidence_sha256,
+    amount_micros: entry.amount_micros as number,
+  };
+}
+
+/**
  * Projects a collected profile's schema-v2 `cases` and `drills` into the exact
  * per-profile entry shape expected by `operations/verification/unattended-voice-eval.mjs`
  * when an authorized hosted executor attaches reconciled provider and carrier
@@ -1812,19 +1875,15 @@ export function projectProfileMeasurementsForHostedExecutor(
       "Hosted billing requires a 3-letter ISO currency code.",
     );
   }
-  const provider = billing.provider;
-  const carrier = billing.carrier;
-  if (
-    provider.source !== "provider_usage_ledger" ||
-    !SHA256_HEX.test(provider.evidence_sha256) ||
-    !Number.isSafeInteger(provider.amount_micros) ||
-    provider.amount_micros < 0 ||
-    carrier.source !== "carrier_usage_ledger" ||
-    !SHA256_HEX.test(carrier.evidence_sha256) ||
-    !Number.isSafeInteger(carrier.amount_micros) ||
-    carrier.amount_micros < 0 ||
-    !Number.isSafeInteger(provider.amount_micros + carrier.amount_micros)
-  ) {
+  const provider = decodeSignedLedgerPayloadShape(
+    billing.provider,
+    "provider_usage_ledger",
+  );
+  const carrier = decodeSignedLedgerPayloadShape(
+    billing.carrier,
+    "carrier_usage_ledger",
+  );
+  if (!Number.isSafeInteger(provider.amount_micros + carrier.amount_micros)) {
     throw new NativeVoiceCollectorError(
       "COLLECTOR_INVALID_BILLING",
       "Hosted projection requires reconciled provider_usage_ledger and carrier_usage_ledger entries.",
@@ -1857,18 +1916,17 @@ export function projectProfileMeasurementsForHostedExecutor(
         elapsed_ms: profile.drills.handoff.elapsed_ms,
       },
     },
+    // The signed ledger attestations are passed through unchanged (never
+    // unwrapped into plain numbers here): the hosted executor assembling
+    // this entry is not the trusted party for provider/carrier billing, so
+    // the actual Ed25519 signature verification against each side's own
+    // trusted public key is deferred to the final eval gate
+    // (`unattended-voice-eval.mjs`'s `validateBilledUsage`), which alone
+    // holds those keys.
     billing: {
       currency: billing.currency,
-      provider: {
-        source: "provider_usage_ledger",
-        evidence_sha256: provider.evidence_sha256,
-        amount_micros: provider.amount_micros,
-      },
-      carrier: {
-        source: "carrier_usage_ledger",
-        evidence_sha256: carrier.evidence_sha256,
-        amount_micros: carrier.amount_micros,
-      },
+      provider: billing.provider,
+      carrier: billing.carrier,
     },
   };
 }

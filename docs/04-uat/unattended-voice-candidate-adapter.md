@@ -231,6 +231,18 @@ the signed approval window.
   results, and actual cost. The input schema rejects free-text payloads,
   transcripts, names, and telephone-number fields. Fixture reports remain
   tagged as modeled scenario expectations.
+- **Source-ledger binding (UV-NATIVE-004 R2):** each profile's `billing.provider`
+  and `billing.carrier` are themselves independently signed Ed25519 envelopes
+  (Base64URL `payload`/`signature`), never plain self-reported numbers inside
+  the hosted executor's own signed measurement payload. `--mode live
+  --hosted-evidence` verifies each against its own trusted public key --
+  `UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY` and
+  `UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY` -- and requires all four
+  signers (approval authority, hosted executor, provider ledger, carrier
+  ledger) to be pairwise distinct. The hosted executor is never a trusted
+  party for billing amounts on either side. Without both ledger public keys
+  configured, hosted evidence stays unscored and fails closed, even when the
+  candidate SHA, environment, and every other signature already match.
 
 Live PSTN execution and production readiness still require their operational
 approvals and acceptance evidence.
@@ -250,7 +262,7 @@ Gemini 的輸入轉錄可能和其他 server 訊息交錯。要進入正式交�
 - `validateHostedAdmissionPlanForCollector`：核對主 CLI 產出的 schema version 2 `hosted_pstn_admission` 計畫（`holdout_sha256`、`policy_sha256`、`input_manifest_sha256`、`scenario_ids`、`scenario_audio_sha256` 與 `required_drills`），並在執行前比對每題編碼前來源音訊的 SHA-256。
 - `collectNativeVoiceComparison`：以注入的 `NativeAudioDuplexSession` factory（可接 `createHostedNativeVoiceTransportFactory` 與離線 fixture socket 或未來獲准 Node WebSocket）與注入的 `CollectorClock`，依相同 holdout 序列、相同編碼前來源音訊位元組及相同 `DRTS_REALTIME_TOOLS` 工具策略驅動各候選，從實際 adapter 事件量測 `first_audio_ms`、`barge_in_ms`、`reconnect_ms`、`outcome`、`checked_fields`、`correct_fields` 與三項 drill（`barge_in`、`reconnect`、`handoff`）。
 - 離線收集結果一律標記為 `mode: "fixture"`、`evidence_class: "fixture"`、`metrics_source: "fixture_duplex_adapter_events"`、`live_score_eligible: false`，且將供應商帳務、電信帳務、實體 PSTN 通話品質與台語／客語辨識保留為 `unknown_pending_live`。即使以 hosted 金鑰簽章後送入 `unattended-voice-eval.mjs --mode live --hosted-evidence`，主 CLI 仍維持 `[FAIL_CLOSED]` 拒絕且不寫出 live score。
-- `projectProfileMeasurementsForHostedExecutor` 僅供未來獲准 hosted executor 在補齊已對帳的 `provider_usage_ledger` 與 `carrier_usage_ledger` 後投影出 schema version 2 `profiles[]` 欄位；不放寬主 CLI 的簽章、計費、隱私或乾淨 checkout 門檻，且對 `model_rate_card` 等模型計費輸入 fail-closed 拒絕。此函式本身也會先核對這個行程就是核准的隔離 GitHub-hosted job（`GITHUB_ACTIONS`、`RUNNER_ENVIRONMENT=github-hosted`、`UNATTENDED_VOICE_RUN_ENVIRONMENT=isolated-pstn`、`GITHUB_SHA` 與傳入的完整候選 SHA 一致）且實際 checkout 乾淨並停在該 SHA，否則拋出 `COLLECTOR_NOT_HOSTED_EXECUTION` 並拒絕投影（`UV-NATIVE-004` R1 修補）——避免把本機以合成 socket／固定時鐘收集到的 fixture 剖面，單靠合理形狀的簽章帳務欄位就包裝成 live PSTN 證據。
+- `projectProfileMeasurementsForHostedExecutor` 僅供未來獲准 hosted executor 在補齊已對帳的 `provider_usage_ledger` 與 `carrier_usage_ledger` 後投影出 schema version 2 `profiles[]` 欄位；不放寬主 CLI 的簽章、計費、隱私或乾淨 checkout 門檻，且對 `model_rate_card` 等模型計費輸入 fail-closed 拒絕。此函式本身也會先核對這個行程就是核准的隔離 GitHub-hosted job（`GITHUB_ACTIONS`、`RUNNER_ENVIRONMENT=github-hosted`、`UNATTENDED_VOICE_RUN_ENVIRONMENT=isolated-pstn`、`GITHUB_SHA` 與傳入的完整候選 SHA 一致）且實際 checkout 乾淨並停在該 SHA，否則拋出 `COLLECTOR_NOT_HOSTED_EXECUTION` 並拒絕投影（`UV-NATIVE-004` R1 修補）——避免把本機以合成 socket／固定時鐘收集到的 fixture 剖面，單靠合理形狀的簽章帳務欄位就包裝成 live PSTN 證據。但這個行程層級的檢查只擋得住「在這台機器上自稱是 hosted job」；它不替 `billing.provider`／`billing.carrier` 背書,只做結構檢查並原樣傳遞這兩個獨立簽章的台帳 envelope，真正驗證這兩把 Ed25519 簽章、要求四個簽署者（approval authority、hosted executor、provider ledger、carrier ledger）互不相同的信任邊界，全部放在主 CLI 的 `validateBilledUsage`（`UV-NATIVE-004` R2 修補，見上方「Source-ledger binding」）——沒有設定 `UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY`／`UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY` 時，即使行程與簽章其餘部分全部吻合，計分仍 fail-closed。
 - `collectNativeVoiceComparison` 的 `checkBookingReceipt` 候選 hook 把「對話模型提出 `prepare_booking_readback`」與「後端真的核發訂單憑證」分開量測，呼應 `native-booking-output.ts` 的 `createNativeBookingReceiptRenderer` 僅在收到帶 `pending`／`succeeded`／`rejected` 狀態的 `PbxBookingReceipt` 後才播報。沒有實作此 hook，或其回傳不是 `"succeeded"`，該情境即使對話回合乾淨完成也絕不計為 `"booked"`（`UV-NATIVE-004` R1 修補）——避免把尚待確認或已遭拒絕的訂單誤報為成功。
 
 ### 剩餘 Hosted 邊界

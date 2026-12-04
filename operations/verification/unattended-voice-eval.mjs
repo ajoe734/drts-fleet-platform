@@ -155,29 +155,12 @@ function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function decodeSignedArtifact(file, publicKey, label) {
-  gate(file && publicKey, `${label} artifact and trusted public key are required.`);
-  let envelope;
+function verifySignedEnvelope(envelope, publicKey, label) {
+  gate(envelope && publicKey, `${label} envelope and trusted public key are required.`);
   let raw;
   let key;
   let signature;
   try {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-    try {
-      const stat = fs.fstatSync(fd);
-      gate(stat.isFile() && stat.size > 0 && stat.size <= MAX_SIGNED_ARTIFACT_BYTES, `${label} artifact size is invalid.`);
-      const buffer = Buffer.alloc(stat.size + 1);
-      let read = 0;
-      while (read < buffer.length) {
-        const count = fs.readSync(fd, buffer, read, buffer.length - read, null);
-        if (count === 0) break;
-        read += count;
-      }
-      gate(read === stat.size, `${label} artifact changed while reading.`);
-      envelope = JSON.parse(buffer.subarray(0, read).toString('utf8'));
-    } finally {
-      fs.closeSync(fd);
-    }
     gate(exactFields(envelope, ['payload', 'signature']) &&
       typeof envelope.payload === 'string' && typeof envelope.signature === 'string',
     `${label} envelope is invalid.`);
@@ -195,6 +178,32 @@ function decodeSignedArtifact(file, publicKey, label) {
   } catch {
     throw new Error(`[FAIL_CLOSED] ${label} signed payload is invalid.`);
   }
+}
+
+function decodeSignedArtifact(file, publicKey, label) {
+  gate(file && publicKey, `${label} artifact and trusted public key are required.`);
+  let envelope;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      gate(stat.isFile() && stat.size > 0 && stat.size <= MAX_SIGNED_ARTIFACT_BYTES, `${label} artifact size is invalid.`);
+      const buffer = Buffer.alloc(stat.size + 1);
+      let read = 0;
+      while (read < buffer.length) {
+        const count = fs.readSync(fd, buffer, read, buffer.length - read, null);
+        if (count === 0) break;
+        read += count;
+      }
+      gate(read === stat.size, `${label} artifact changed while reading.`);
+      envelope = JSON.parse(buffer.subarray(0, read).toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    throw new Error(`[FAIL_CLOSED] ${label} artifact or key is unreadable.`);
+  }
+  return verifySignedEnvelope(envelope, publicKey, label);
 }
 
 function utcTimestamp(value) {
@@ -280,18 +289,41 @@ function assertHostedExecution(run, candidate) {
   gate(!trackedChanges, 'Hosted admission requires a clean tracked checkout.');
 }
 
-function validateBilledUsage(billing, currency) {
+function validateBilledUsage(billing, currency, ledgerKeys) {
+  // Source-ledger binding (UV-NATIVE-004 R2): the hosted executor alone is
+  // never a trusted party for provider/carrier billing amounts. Each side
+  // must be an independently signed attestation, verified here against its
+  // own trusted public key -- distinct from each other and from the
+  // approval/hosted-evidence signers -- not merely a self-reported number
+  // the executor includes in its own signed measurement envelope. Without
+  // `UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY` and
+  // `UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY` configured, this evidence
+  // remains unscored/fail-closed.
+  gate(ledgerKeys.providerKeyPem && ledgerKeys.carrierKeyPem,
+    'Live cost requires configured trusted provider and carrier ledger signing keys.');
   gate(exactFields(billing, ['currency', 'provider', 'carrier']) && billing.currency === currency,
     'Live usage must use the approved currency and reconciled billing sources.');
-  const entries = [['provider', 'provider_usage_ledger'], ['carrier', 'carrier_usage_ledger']];
-  for (const [name, source] of entries) {
-    const item = billing[name];
+  const entries = [
+    ['provider', 'provider_usage_ledger', ledgerKeys.providerKeyPem],
+    ['carrier', 'carrier_usage_ledger', ledgerKeys.carrierKeyPem],
+  ];
+  const resolved = {};
+  const signerKeys = [];
+  for (const [name, source, keyPem] of entries) {
+    const verified = verifySignedEnvelope(billing[name], keyPem, `${name} billing ledger`);
+    const item = verified.data;
     gate(exactFields(item, ['source', 'evidence_sha256', 'amount_micros']) && item.source === source &&
       typeof item.evidence_sha256 === 'string' && DIGEST.test(item.evidence_sha256) &&
       Number.isSafeInteger(item.amount_micros) && item.amount_micros >= 0,
-    'Live cost requires actual signed provider and carrier billing evidence.');
+    'Live cost requires actual independently signed provider and carrier billing evidence.');
+    resolved[name] = item;
+    signerKeys.push(verified.key);
   }
-  const amount = billing.provider.amount_micros + billing.carrier.amount_micros;
+  gate(!signerKeys[0].equals(signerKeys[1]) &&
+    !signerKeys[0].equals(ledgerKeys.authorityKey) && !signerKeys[0].equals(ledgerKeys.evidenceKey) &&
+    !signerKeys[1].equals(ledgerKeys.authorityKey) && !signerKeys[1].equals(ledgerKeys.evidenceKey),
+  'Provider and carrier billing ledgers must use distinct trusted signers from each other and from the approval/hosted-evidence signers.');
+  const amount = resolved.provider.amount_micros + resolved.carrier.amount_micros;
   gate(Number.isSafeInteger(amount), 'Billed amount exceeds supported precision.');
   return amount;
 }
@@ -309,7 +341,7 @@ function validateHostedDrills(drills) {
   return verified;
 }
 
-function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios) {
+function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios, ledgerKeys) {
   const report = signedReport.data;
   gate(exactFields(report, [
     'schema_version', 'evidence_class', 'candidate_sha', 'authorization_sha256', 'environment',
@@ -382,7 +414,7 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
       barge_in_ms: quantiles(bargeIn),
       reconnect_ms: quantiles(reconnect),
       drills: validateHostedDrills(entry.drills),
-      actual_cost: { currency: approval.currency, total_micros: validateBilledUsage(entry.billing, approval.currency) },
+      actual_cost: { currency: approval.currency, total_micros: validateBilledUsage(entry.billing, approval.currency, ledgerKeys) },
     };
   }
   return result;
@@ -426,13 +458,27 @@ function runHostedEvaluation(options) {
       options.hostedEvidence, process.env.UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY, 'Hosted measurements',
     );
     gate(!authority.key.equals(evidence.key), 'Approval and hosted measurement signers must be distinct.');
+    // Source-ledger binding (UV-NATIVE-004 R2): scoring a signed hosted
+    // measurement as live_pstn requires independently signed provider and
+    // carrier billing attestations, trusted via dedicated keys the hosted
+    // executor itself never controls. Without these configured, evidence
+    // stays unscored/fail-closed rather than trusting the executor's own
+    // self-reported cost figures.
+    const providerKeyPem = process.env.UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY;
+    const carrierKeyPem = process.env.UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY;
+    gate(providerKeyPem && carrierKeyPem,
+      'Hosted scoring requires configured trusted provider and carrier ledger signing keys; unavailable evidence remains unscored.');
+    const ledgerKeys = {
+      providerKeyPem, carrierKeyPem,
+      authorityKey: authority.key, evidenceKey: evidence.key,
+    };
     result = {
       ...base,
       mode: 'live',
       evidence_class: 'live_pstn',
       metrics_source: 'signed_hosted_measurements',
       measurement_sha256: evidence.digest,
-      candidates: verifyHostedMeasurements(evidence, authority, acceptance, scenarios),
+      candidates: verifyHostedMeasurements(evidence, authority, acceptance, scenarios, ledgerKeys),
     };
   } else {
     gate(Date.now() <= acceptance.expires, 'Hosted approval has expired.');

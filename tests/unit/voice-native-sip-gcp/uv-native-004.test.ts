@@ -534,9 +534,22 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     return digest(bytes);
   }
 
+  function signLedgerEntry(data: object, key: KeyObject) {
+    const bytes = Buffer.from(JSON.stringify(data));
+    return {
+      payload: bytes.toString("base64url"),
+      signature: sign(null, bytes, key).toString("base64url"),
+    };
+  }
+
   function fixtures(candidateSha = "a".repeat(40), root = repo) {
     const authority = generateKeyPairSync("ed25519");
     const hosted = generateKeyPairSync("ed25519");
+    // Distinct trusted signers for the provider/carrier billing ledgers
+    // themselves -- neither the approval authority nor the hosted executor
+    // may single-handedly attest billing (source-ledger binding).
+    const providerLedger = generateKeyPairSync("ed25519");
+    const carrierLedger = generateKeyPairSync("ed25519");
     const now = Date.now();
     const at = (offset: number) => new Date(now + offset).toISOString();
     const key = (pair: typeof authority) => pair.publicKey.export({ type: "spki", format: "pem" }).toString();
@@ -588,21 +601,32 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         },
         billing: {
           currency: approval.currency,
-          provider: { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
-          carrier: { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000 },
+          provider: signLedgerEntry(
+            { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
+            providerLedger.privateKey,
+          ),
+          carrier: signLedgerEntry(
+            { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000 },
+            carrierLedger.privateKey,
+          ),
         },
       })),
     };
     const env = {
       UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY: key(authority),
       UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY: key(hosted),
+      UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY: key(providerLedger),
+      UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY: key(carrierLedger),
       UNATTENDED_VOICE_LIVE_AUTH_KEY: "", UNATTENDED_VOICE_LIVE_TRUNK_ENDPOINT: "",
     };
     const args = [
       "--mode", "live", "--dataset", "holdout", "--load-multiplier", "1.5", "--authorization-ref", approval.authorization_ref,
       "--expected-sha", candidateSha, "--hosted-authorization", authorizationPath, "--output", resultPath,
     ];
-    return { authority, hosted, approval, report, env, args, authorizationPath, evidencePath, resultPath };
+    return {
+      authority, hosted, providerLedger, carrierLedger,
+      approval, report, env, args, authorizationPath, evidencePath, resultPath,
+    };
   }
 
   it("rejects signed legacy results that only identify the holdout by scenario ID", () => {
@@ -656,6 +680,8 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     "modeled billing", "transcript", "missing drill", "wrong signer", "same signer", "tampered approval",
     "different audio for one profile", "the same unapproved audio for all profiles", "missing case audio",
     "missing approved audio", "unexpected approved scenario", "malformed approved audio",
+    "unsigned provider ledger", "provider and carrier ledger share a signer",
+    "provider ledger signed by the hosted executor", "missing ledger public keys",
   ])("rejects %s without writing a live score", (problem) => {
     const f = fixtures();
     let signer = f.hosted.privateKey;
@@ -685,7 +711,33 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         f.approval.scenario_audio_sha256["UV-HOLD-001"] = "invalid";
         f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
         break;
-      case "modeled billing": f.report.profiles[0]!.billing.provider.source = "model_rate_card"; break;
+      case "modeled billing":
+        f.report.profiles[0]!.billing.provider = signLedgerEntry(
+          { source: "model_rate_card", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
+          f.providerLedger.privateKey,
+        );
+        break;
+      case "unsigned provider ledger":
+        f.report.profiles[0]!.billing.provider = {
+          source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+        } as unknown as ReturnType<typeof signLedgerEntry>;
+        break;
+      case "provider and carrier ledger share a signer":
+        f.report.profiles[0]!.billing.carrier = signLedgerEntry(
+          { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000 },
+          f.providerLedger.privateKey,
+        );
+        break;
+      case "provider ledger signed by the hosted executor":
+        f.report.profiles[0]!.billing.provider = signLedgerEntry(
+          { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
+          f.hosted.privateKey,
+        );
+        break;
+      case "missing ledger public keys":
+        f.env.UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY = "";
+        f.env.UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY = "";
+        break;
       case "transcript": Object.assign(f.report.profiles[0]!.cases[0]!, { caller_phone: "0999888777" }); break;
       case "missing drill": Reflect.deleteProperty(f.report.profiles[0]!.drills, "handoff"); break;
       case "wrong signer": signer = generateKeyPairSync("ed25519").privateKey; break;
@@ -1897,6 +1949,18 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     const candidateSha = git("rev-parse", "HEAD");
     const authority = generateKeyPairSync("ed25519");
     const hosted = generateKeyPairSync("ed25519");
+    // Distinct trusted signers for the provider/carrier billing ledgers
+    // themselves -- neither the approval authority nor the hosted executor
+    // (see validateBilledUsage's source-ledger binding).
+    const providerLedger = generateKeyPairSync("ed25519");
+    const carrierLedger = generateKeyPairSync("ed25519");
+    const signLedgerEntry = (data: object, key: KeyObject) => {
+      const bytes = Buffer.from(JSON.stringify(data));
+      return {
+        payload: bytes.toString("base64url"),
+        signature: sign(null, bytes, key).toString("base64url"),
+      };
+    };
     const now = Date.now();
     const approval = {
       schema_version: 2,
@@ -2133,29 +2197,41 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     //    plausible candidate SHA and billing shape. [FAIL_CLOSED]
     const validBillingForOpenAi = {
       currency: "TWD",
-      provider: {
-        source: "provider_usage_ledger" as const,
-        evidence_sha256: "5".repeat(64),
-        amount_micros: 11_000,
-      },
-      carrier: {
-        source: "carrier_usage_ledger" as const,
-        evidence_sha256: "6".repeat(64),
-        amount_micros: 40_000,
-      },
+      provider: signLedgerEntry(
+        {
+          source: "provider_usage_ledger",
+          evidence_sha256: "5".repeat(64),
+          amount_micros: 11_000,
+        },
+        providerLedger.privateKey,
+      ),
+      carrier: signLedgerEntry(
+        {
+          source: "carrier_usage_ledger",
+          evidence_sha256: "6".repeat(64),
+          amount_micros: 40_000,
+        },
+        carrierLedger.privateKey,
+      ),
     };
     const validBillingForGemini = {
       currency: "TWD",
-      provider: {
-        source: "provider_usage_ledger" as const,
-        evidence_sha256: "7".repeat(64),
-        amount_micros: 9_000,
-      },
-      carrier: {
-        source: "carrier_usage_ledger" as const,
-        evidence_sha256: "8".repeat(64),
-        amount_micros: 40_000,
-      },
+      provider: signLedgerEntry(
+        {
+          source: "provider_usage_ledger",
+          evidence_sha256: "7".repeat(64),
+          amount_micros: 9_000,
+        },
+        providerLedger.privateKey,
+      ),
+      carrier: signLedgerEntry(
+        {
+          source: "carrier_usage_ledger",
+          evidence_sha256: "8".repeat(64),
+          amount_micros: 40_000,
+        },
+        carrierLedger.privateKey,
+      ),
     };
     // 7a. Outside the hosted job -- even with the real clean checkout at the
     // exact candidate SHA and otherwise-valid reconciled billing -- this
@@ -2242,11 +2318,8 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
         ],
       };
       const hostedEvidencePath = join(scratch, "hosted-projected.json");
-      const scoredOutputPath = join(scratch, "scored.json");
       storeSignedEnvelope(hostedEvidencePath, projectedHostedEnvelope, hosted.privateKey);
-      const scored = runWithEnv(
-        repo,
-        cliEnv,
+      const scoreArgs = [
         "--mode",
         "live",
         "--dataset",
@@ -2261,9 +2334,34 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
         approvalPath,
         "--hosted-evidence",
         hostedEvidencePath,
-        "--output",
-        scoredOutputPath,
-      );
+      ];
+
+      // 7d. Even with every other gate satisfied (matching hosted context,
+      // genuinely clean checkout, a well-formed, correctly signed hosted
+      // evidence envelope with independently signed provider/carrier ledger
+      // entries), scoring still refuses when the final eval gate has no
+      // configured trusted provider/carrier ledger signing keys: billing
+      // evidence with no verifiable independent source attestation stays
+      // unscored rather than trusted on the hosted executor's say-so. [FAIL_CLOSED]
+      const refusedOutputPath = join(scratch, "refused-no-ledger-keys.json");
+      const refused = runWithEnv(repo, cliEnv, ...scoreArgs, "--output", refusedOutputPath);
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain("[FAIL_CLOSED]");
+      expect(existsSync(refusedOutputPath)).toBe(false);
+
+      // 7e. Only once genuinely independent, distinct provider and carrier
+      // ledger signers are configured does the same evidence score.
+      const cliEnvWithLedgerKeys = {
+        ...cliEnv,
+        UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY: providerLedger.publicKey
+          .export({ type: "spki", format: "pem" })
+          .toString(),
+        UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY: carrierLedger.publicKey
+          .export({ type: "spki", format: "pem" })
+          .toString(),
+      };
+      const scoredOutputPath = join(scratch, "scored.json");
+      const scored = runWithEnv(repo, cliEnvWithLedgerKeys, ...scoreArgs, "--output", scoredOutputPath);
       expect(scored.status, scored.stderr).toBe(0);
       const compared = JSON.parse(readFileSync(scoredOutputPath, "utf8"));
       expect(compared).toMatchObject({
