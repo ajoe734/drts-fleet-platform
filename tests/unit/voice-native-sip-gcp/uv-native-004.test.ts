@@ -48,6 +48,10 @@ import { DRTS_REALTIME_TOOLS } from "../../../apps/voice-media-worker/src/provid
 const repo = fileURLToPath(new URL("../../..", import.meta.url));
 const evaluator = "operations/verification/unattended-voice-eval.mjs";
 const fixtureDir = "tests/fixtures/unattended-voice";
+// The hosted policy's tool catalog pin (UV-NATIVE-004 R4) is verified
+// against this exact value by a dedicated test below; compute it the same
+// way the eval runner does, from the real adapter tool contract.
+const toolCatalogSha256 = sha256Hex(JSON.stringify(DRTS_REALTIME_TOOLS));
 
 class OfflineHostedSocket extends EventTarget {
   readyState = 0;
@@ -541,7 +545,38 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     };
   }
 
-  function fixtures(candidateSha = "a".repeat(40), root = repo) {
+  // A fresh, independently committed git checkout bound to its own SHA --
+  // the same pattern the admission test used -- so `assertHostedExecution`
+  // (now required before scoring too, UV-NATIVE-004 R4) can be satisfied by
+  // every fixture built from this helper, not just the admission-only path.
+  function createIsolatedHostedCheckout() {
+    const checkout = join(scratch, "checkout");
+    mkdirSync(join(checkout, "operations/verification"), { recursive: true });
+    mkdirSync(join(checkout, fixtureDir), { recursive: true });
+    copyFileSync(join(repo, evaluator), join(checkout, evaluator));
+    for (const file of ["holdout.json", "models-profiles.json"]) {
+      copyFileSync(join(repo, fixtureDir, file), join(checkout, fixtureDir, file));
+    }
+    const git = (...args: string[]) => execFileSync("git", args, {
+      cwd: checkout, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    git("init", "-q");
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "hosted fixture");
+    const candidateSha = git("rev-parse", "HEAD");
+    return { checkout, candidateSha };
+  }
+
+  it("pins the hosted policy tool catalog in models-profiles.json to the real DRTS_REALTIME_TOOLS contract", () => {
+    const models = JSON.parse(readFileSync(join(repo, fixtureDir, "models-profiles.json"), "utf8")) as {
+      tools_catalog: { tools: unknown[] };
+    };
+    expect(models.tools_catalog.tools).toEqual(DRTS_REALTIME_TOOLS);
+  });
+
+  function fixtures() {
+    const { checkout, candidateSha } = createIsolatedHostedCheckout();
     const authority = generateKeyPairSync("ed25519");
     const hosted = generateKeyPairSync("ed25519");
     // Distinct trusted signers for the provider/carrier billing ledgers
@@ -552,14 +587,22 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     const now = Date.now();
     const at = (offset: number) => new Date(now + offset).toISOString();
     const key = (pair: typeof authority) => pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-    const holdout = readFileSync(join(root, fixtureDir, "holdout.json"));
-    const models = readFileSync(join(root, fixtureDir, "models-profiles.json"));
+    const holdout = readFileSync(join(checkout, fixtureDir, "holdout.json"));
+    const models = readFileSync(join(checkout, fixtureDir, "models-profiles.json"));
     const { scenarios } = JSON.parse(holdout.toString()) as {
       scenarios: { id: string; ground_truth: { expected_outcome: string } }[];
     };
-    const profiles = [
-      { id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: "b".repeat(64) },
-      { id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: "c".repeat(64) },
+    const profiles: Array<{
+      id: string; topology: string; runtime_profile_sha256: string; tool_catalog_sha256?: string;
+    }> = [
+      {
+        id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: "b".repeat(64),
+        tool_catalog_sha256: toolCatalogSha256,
+      },
+      {
+        id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: "c".repeat(64),
+        tool_catalog_sha256: toolCatalogSha256,
+      },
       { id: "openai_provider_direct_sip", topology: "provider_direct_sip", runtime_profile_sha256: "d".repeat(64) },
     ];
     const scenarioAudio = Object.fromEntries(scenarios.map(({ id }) => [
@@ -613,6 +656,7 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         return {
           candidate_id: profile.id,
           runtime_profile_sha256: profile.runtime_profile_sha256,
+          ...(profile.tool_catalog_sha256 ? { tool_catalog_sha256: profile.tool_catalog_sha256 } : {}),
           cases,
           drills,
           billing: {
@@ -641,13 +685,21 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY: key(providerLedger),
       UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY: key(carrierLedger),
       UNATTENDED_VOICE_LIVE_AUTH_KEY: "", UNATTENDED_VOICE_LIVE_TRUNK_ENDPOINT: "",
+      // Hosted execution binding (UV-NATIVE-004 R4): both admission and
+      // scoring now require proof this process is running inside the
+      // approved isolated GitHub-hosted job on the exact approved candidate
+      // checkout -- not merely a self-consistent set of signatures.
+      GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted",
+      UNATTENDED_VOICE_RUN_ENVIRONMENT: "isolated-pstn", GITHUB_SHA: candidateSha,
+      GITHUB_REPOSITORY: approval.run.repository, GITHUB_WORKFLOW_SHA: approval.run.workflow_sha,
+      GITHUB_RUN_ID: approval.run.run_id, GITHUB_RUN_ATTEMPT: approval.run.run_attempt.toString(),
     };
     const args = [
       "--mode", "live", "--dataset", "holdout", "--load-multiplier", "1.5", "--authorization-ref", approval.authorization_ref,
       "--expected-sha", candidateSha, "--hosted-authorization", authorizationPath, "--output", resultPath,
     ];
     return {
-      authority, hosted, providerLedger, carrierLedger,
+      authority, hosted, providerLedger, carrierLedger, checkout, candidateSha,
       approval, report, env, args, authorizationPath, evidencePath, resultPath,
     };
   }
@@ -663,7 +715,31 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     }
     f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
-    const result = runWithEnv(repo, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("[FAIL_CLOSED]");
+    expect(existsSync(f.resultPath)).toBe(false);
+  });
+
+  it("rejects a fully self-signed synthetic measurement that never ran inside the approved hosted job", () => {
+    // UV-NATIVE-004 R4 regression: previously the scoring path never called
+    // `assertHostedExecution`, so a report signed entirely offline -- with
+    // no real GitHub-hosted job, no matching checkout, nothing but
+    // internally-consistent signatures the test itself controls both ends
+    // of -- was verified and scored as `mode: "live"` with a real
+    // `actual_cost`. This fixture is otherwise identical to the positive
+    // "scores the same full holdout..." case below; only the hosted
+    // execution environment binding is withheld.
+    const f = fixtures();
+    storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
+    const offlineEnv = { ...f.env };
+    for (const key of [
+      "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "UNATTENDED_VOICE_RUN_ENVIRONMENT", "GITHUB_SHA",
+      "GITHUB_REPOSITORY", "GITHUB_WORKFLOW_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+    ]) {
+      delete (offlineEnv as Record<string, string | undefined>)[key];
+    }
+    const result = runWithEnv(f.checkout, offlineEnv, ...f.args, "--hosted-evidence", f.evidencePath);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("[FAIL_CLOSED]");
     expect(existsSync(f.resultPath)).toBe(false);
@@ -672,7 +748,7 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
   it("scores the same full holdout for all approved profiles using measured outcomes and actual billing", () => {
     const f = fixtures();
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
-    const result = runWithEnv(repo, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain("Verified and scored signed hosted PSTN measurements");
     const output = readFileSync(f.resultPath, "utf8");
@@ -693,7 +769,7 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     expect(output).not.toContain("UV-HOLD-001");
     expect(compared).not.toHaveProperty("scenario_audio_sha256");
     expect(output).not.toContain("0988000201");
-    const overwrite = runWithEnv(repo, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const overwrite = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
     expect(overwrite.status).not.toBe(0);
     expect(readFileSync(f.resultPath, "utf8")).toBe(output);
   });
@@ -707,6 +783,7 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     "provider ledger signed by the hosted executor", "missing ledger public keys",
     "provider ledger attestation for a different profile", "provider ledger attestation for a different run",
     "provider ledger attestation with a stale measurement digest",
+    "measurement pins a different tool catalog", "approval pins a different tool catalog",
   ])("rejects %s without writing a live score", (problem) => {
     const f = fixtures();
     let signer = f.hosted.privateKey;
@@ -820,9 +897,18 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         writeFileSync(file, JSON.stringify(saved));
         break;
       }
+      case "measurement pins a different tool catalog":
+        // openai_realtime's report entry (index 0) claims an unrelated
+        // tool catalog instead of the one its own approval authorized.
+        f.report.profiles[0]!.tool_catalog_sha256 = "f".repeat(64);
+        break;
+      case "approval pins a different tool catalog":
+        f.approval.profiles[0]!.tool_catalog_sha256 = "f".repeat(64);
+        f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+        break;
     }
     storeSigned(f.evidencePath, f.report, signer);
-    const result = runWithEnv(repo, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("[FAIL_CLOSED]");
     expect(result.stderr).not.toContain("0999888777");
@@ -830,32 +916,11 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
   });
 
   it("admits only the signed hosted run on its clean candidate and emits a plan without metrics", () => {
-    const checkout = join(scratch, "checkout");
-    mkdirSync(join(checkout, "operations/verification"), { recursive: true });
-    mkdirSync(join(checkout, fixtureDir), { recursive: true });
-    copyFileSync(join(repo, evaluator), join(checkout, evaluator));
-    for (const file of ["holdout.json", "models-profiles.json"]) {
-      copyFileSync(join(repo, fixtureDir, file), join(checkout, fixtureDir, file));
-    }
-    const git = (...args: string[]) => execFileSync("git", args, {
-      cwd: checkout, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    git("init", "-q");
-    git("add", ".");
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "hosted fixture");
-    const sha = git("rev-parse", "HEAD");
-    const f = fixtures(sha, checkout);
-    const matching = {
-      ...f.env, GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted",
-      UNATTENDED_VOICE_RUN_ENVIRONMENT: "isolated-pstn", GITHUB_SHA: sha,
-      GITHUB_REPOSITORY: f.approval.run.repository, GITHUB_WORKFLOW_SHA: f.approval.run.workflow_sha,
-      GITHUB_RUN_ID: f.approval.run.run_id, GITHUB_RUN_ATTEMPT: f.approval.run.run_attempt.toString(),
-    };
-    const rejected = runWithEnv(checkout, { ...matching, RUNNER_ENVIRONMENT: "self-hosted" }, ...f.args);
+    const f = fixtures();
+    const rejected = runWithEnv(f.checkout, { ...f.env, RUNNER_ENVIRONMENT: "self-hosted" }, ...f.args);
     expect(rejected.status).not.toBe(0);
     expect(existsSync(f.resultPath)).toBe(false);
-    const admitted = runWithEnv(checkout, matching, ...f.args);
+    const admitted = runWithEnv(f.checkout, f.env, ...f.args);
     expect(admitted.status, admitted.stderr).toBe(0);
     const plan = JSON.parse(readFileSync(f.resultPath, "utf8"));
     expect(plan).toMatchObject({
@@ -869,8 +934,8 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     expect(plan).not.toHaveProperty("candidates");
     expect(statSync(f.resultPath).mode & 0o077).toBe(0);
     expect(admitted.stdout).toContain("No measurement or provider traffic");
-    writeFileSync(join(checkout, evaluator), readFileSync(join(checkout, evaluator), "utf8") + "\n");
-    const dirty = runWithEnv(checkout, matching, ...f.args);
+    writeFileSync(join(f.checkout, evaluator), readFileSync(join(f.checkout, evaluator), "utf8") + "\n");
+    const dirty = runWithEnv(f.checkout, f.env, ...f.args);
     expect(dirty.status).not.toBe(0);
     expect(dirty.stderr).toContain("clean tracked checkout");
   });
@@ -2042,8 +2107,14 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       scenario_audio_sha256: inputs.scenarioAudioSha256,
       load_multiplier: 1.5,
       profiles: [
-        { id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: openAiProfileSha },
-        { id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: geminiProfileSha },
+        {
+          id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: openAiProfileSha,
+          tool_catalog_sha256: toolCatalogSha256,
+        },
+        {
+          id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: geminiProfileSha,
+          tool_catalog_sha256: toolCatalogSha256,
+        },
       ],
     };
     const approvalPath = join(scratch, "approval.json");

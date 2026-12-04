@@ -251,6 +251,29 @@ the signed approval window.
   signed ledger attestation issued for one run, candidate, profile, or
   measurement set can never be replayed against a different comparison or
   tampered case data.
+- **Hosted execution binding (UV-NATIVE-004 R4):** `--mode live --hosted-evidence`
+  previously trusted a measurement purely from its signatures, never
+  confirming the verifying process itself was running inside the approved
+  isolated GitHub-hosted job on the approved candidate's clean checkout.
+  A fully offline, self-signed report -- internally consistent but produced
+  with no real hosted job at all -- was verified and scored as `mode: "live"`
+  with a real `actual_cost`. `assertHostedExecution` (environment variables,
+  run binding, exact checkout SHA, clean tracked tree) now runs before either
+  admitting or scoring, closing this regardless of how plausible the
+  surrounding signatures are.
+- **Tool catalog binding (UV-NATIVE-004 R4):** `policy_sha256` alone never
+  constrained which wire-level tools a native speech-to-speech profile
+  (`openai_realtime`, `gemini_live`) actually executed, because the pinned
+  policy document's own tool list had drifted from
+  `DRTS_REALTIME_TOOLS` (the real function-calling catalog those adapters
+  expose). Both the signed approval's and the signed measurement's entries
+  for those two profiles now carry an explicit `tool_catalog_sha256`,
+  verified against an independently computed digest of the committed
+  `tools_catalog.tools` in `models-profiles.json` -- which a dedicated unit
+  test pins to `DRTS_REALTIME_TOOLS` itself so the two cannot silently drift
+  apart again. `twm_llm_twm` (a modular ASR+LLM+TTS pipeline) and
+  `openai_provider_direct_sip` (the isolated provider-direct SIP PoC) do not
+  bind to this catalog and are unaffected.
 
 Live PSTN execution and production readiness still require their operational
 approvals and acceptance evidence.

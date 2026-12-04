@@ -140,6 +140,13 @@ const HOSTED_SCHEMA_VERSION = 2;
 const MAX_SIGNED_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const TOPOLOGIES = new Set(['gateway_sip', 'provider_direct_sip']);
 const HOSTED_DRILLS = ['barge_in', 'reconnect', 'handoff'];
+// These two profile IDs are the only ones whose adapters execute the
+// DRTS_REALTIME_TOOLS wire-level function-calling catalog
+// (apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts);
+// twm_llm_twm is a modular ASR+LLM+TTS pipeline and openai_provider_direct_sip
+// is the isolated provider-direct SIP PoC path, neither of which binds to
+// that catalog, so only these two require a tool_catalog_sha256 pin.
+const NATIVE_SPEECH_TO_SPEECH_PROFILES = new Set(['openai_realtime', 'gemini_live']);
 
 function gate(condition, detail) {
   if (!condition) throw new Error(`[FAIL_CLOSED] ${detail}`);
@@ -256,12 +263,18 @@ function validateHostedApproval(data, options, inputs) {
     'No authorized hosted candidate profiles were supplied.');
   const profiles = new Map();
   for (const profile of data.profiles) {
-    gate(exactFields(profile, ['id', 'topology', 'runtime_profile_sha256']) &&
+    const expectedFields = NATIVE_SPEECH_TO_SPEECH_PROFILES.has(profile.id)
+      ? ['id', 'topology', 'runtime_profile_sha256', 'tool_catalog_sha256']
+      : ['id', 'topology', 'runtime_profile_sha256'];
+    gate(exactFields(profile, expectedFields) &&
       knownProfiles.has(profile.id) && !profiles.has(profile.id) &&
       TOPOLOGIES.has(profile.topology) && typeof profile.runtime_profile_sha256 === 'string' &&
       DIGEST.test(profile.runtime_profile_sha256) &&
       (profile.id === 'openai_provider_direct_sip') === (profile.topology === 'provider_direct_sip'),
     'Authorized hosted candidate profile is invalid.');
+    gate(!NATIVE_SPEECH_TO_SPEECH_PROFILES.has(profile.id) ||
+      (typeof profile.tool_catalog_sha256 === 'string' && profile.tool_catalog_sha256 === inputs.toolCatalog),
+    'Authorized profile does not pin the actual DRTS realtime tool catalog in use.');
     profiles.set(profile.id, profile);
   }
   const selected = options.candidate === 'all' ? [...profiles.values()] : [profiles.get(options.candidate)];
@@ -388,11 +401,17 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
   const cases = new Map(scenarios.map(scenario => [scenario.id, scenario.ground_truth.expected_outcome]));
   const result = {};
   for (const entry of report.profiles) {
-    gate(exactFields(entry, ['candidate_id', 'runtime_profile_sha256', 'cases', 'billing', 'drills']),
+    const expectedEntryFields = NATIVE_SPEECH_TO_SPEECH_PROFILES.has(entry.candidate_id)
+      ? ['candidate_id', 'runtime_profile_sha256', 'tool_catalog_sha256', 'cases', 'billing', 'drills']
+      : ['candidate_id', 'runtime_profile_sha256', 'cases', 'billing', 'drills'];
+    gate(exactFields(entry, expectedEntryFields),
       'Hosted measurements contain an unknown or sensitive field.');
     const profile = profiles.get(entry.candidate_id);
     gate(profile && entry.runtime_profile_sha256 === profile.runtime_profile_sha256,
       'Hosted result uses a different runtime profile from the approval.');
+    gate(!NATIVE_SPEECH_TO_SPEECH_PROFILES.has(entry.candidate_id) ||
+      entry.tool_catalog_sha256 === profile.tool_catalog_sha256,
+    'Hosted result does not pin the same approved DRTS realtime tool catalog.');
     profiles.delete(entry.candidate_id);
     gate(Array.isArray(entry.cases) && entry.cases.length === cases.size,
       'Hosted profiles must measure the same complete holdout.');
@@ -464,11 +483,30 @@ function runHostedEvaluation(options) {
   const scenarioIds = scenarios.map(scenario => scenario.id);
   gate(scenarioIds.every(id => /^UV-HOLD-[0-9]{3}$/.test(id)) && new Set(scenarioIds).size === scenarioIds.length,
     'The hosted holdout must contain unique canonical scenario IDs.');
-  const inputs = { holdout: sha256(holdout), policy: sha256(fs.readFileSync(MODELS_FILE)), scenarioIds };
+  const modelsRaw = fs.readFileSync(MODELS_FILE);
+  const modelsParsed = JSON.parse(modelsRaw.toString('utf8'));
+  const inputs = {
+    holdout: sha256(holdout),
+    policy: sha256(modelsRaw),
+    // Independently computed from the committed tool catalog policy, never
+    // trusted from the approval/report content itself (UV-NATIVE-004 R4):
+    // closes the gap where a hosted run could claim a stale/unrelated tool
+    // catalog while policy_sha256 alone never actually constrained which
+    // wire-level tools the native realtime adapters executed.
+    toolCatalog: sha256(Buffer.from(JSON.stringify(modelsParsed.tools_catalog.tools))),
+    scenarioIds,
+  };
   const authority = decodeSignedArtifact(
     options.hostedAuthorization, process.env.UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY, 'Hosted approval',
   );
   const acceptance = validateHostedApproval(authority.data, options, inputs);
+  // Hosted execution binding (UV-NATIVE-004 R4): the scoring path previously
+  // never confirmed it was running inside the approved isolated GitHub-hosted
+  // job at all, so a fully offline, self-signed "hosted measurement" could be
+  // verified and scored as live_pstn purely from cryptographic consistency.
+  // Require the same environment/checkout binding admission already enforced
+  // before either admitting or scoring.
+  assertHostedExecution(authority.data.run, options.expectedSha);
   const scenarioAudio = Object.fromEntries(
     scenarioIds.map(id => [id, authority.data.scenario_audio_sha256[id]]),
   );
@@ -513,7 +551,6 @@ function runHostedEvaluation(options) {
     };
   } else {
     gate(Date.now() <= acceptance.expires, 'Hosted approval has expired.');
-    assertHostedExecution(authority.data.run, options.expectedSha);
     result = {
       ...base,
       evidence_class: 'hosted_pstn_admission',
