@@ -521,27 +521,38 @@ export interface HistoricalReadbackSample {
   sampleSource: HistoricalReadbackSampleSource;
   tripId: string;
   orderId: string;
+  ratingId?: string | null;
   driverId: string | null;
   score: (1 | 2 | 3 | 4 | 5) | null;
 }
 
 const VALID_SCORES = ["1", "2", "3", "4", "5"] as const;
 
-/** Already explicitly authorized synthetic shared-dev samples from
- * 2026-11-19 (orders DRTS-PAX-20261119-001/002). These are the same
- * completed-task-id/assignment-id identifiers that
- * tests/unit/passenger-rating-trip-identity/rating-canonical-trip-lookup.test.ts
- * (SHARED_SAMPLES) documents for this exact canonical trip identity. This
- * task must not mint new accounts, orders, or deployments, so the
+/** Already explicitly authorized synthetic shared-dev samples from the
+ * 2026-11-19 shared-dev operational run 44610538859 (commit 134df5cc4a43,
+ * artifact 14576401033):
+ * - shared_A-20261119: order 580e0ebf-c1e6-41c4-93dc-449bd92a010f, initially
+ *   assigned to pax-review-driver-b then reassigned to and completed by
+ *   pax-review-driver-a (assignment 6c7e412a-2ae4-4fd6-946b-a55f9563c35b,
+ *   completed driver task / E-04 trip 85f7a59f-ee43-4734-869a-42f2aa1031ae),
+ *   rated 5 stars.
+ * - shared_B-20261119: order 98e6e9fd-c986-4985-8339-3b00ee977e92
+ *   (O-4afd07d5-daab-445b-ae56-8f570b29bddc), assigned to and completed by
+ *   pax-review-driver-a (assignment 59ac5668-5e3c-4685-9393-ab1b7e60feaa,
+ *   completed driver task / E-04 trip f034e18a-ac90-421a-9163-6f02ff8bf071),
+ *   rated 1 star (rating 8336e413-296c-43da-8fe6-e71a7924f760, low-rating
+ *   contact_requested=true).
+ * This task must not mint new accounts, orders, or deployments, so the
  * historical half of this readback reuses these existing authorized
- * identifiers instead of fabricating new ones. */
+ * identifiers and exact original completed-driver / score / rating facts. */
 const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
   {
     label: "shared_A-20261119",
     sampleSource: "authorized_default",
     tripId: "85f7a59f-ee43-4734-869a-42f2aa1031ae",
     orderId: "580e0ebf-c1e6-41c4-93dc-449bd92a010f",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
+    ratingId: null,
+    driverId: "pax-review-driver-a",
     score: 5,
   },
   {
@@ -549,8 +560,9 @@ const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
     sampleSource: "authorized_default",
     tripId: "f034e18a-ac90-421a-9163-6f02ff8bf071",
     orderId: "98e6e9fd-c986-4985-8339-3b00ee977e92",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
-    score: 5,
+    ratingId: "8336e413-296c-43da-8fe6-e71a7924f760",
+    driverId: "pax-review-driver-a",
+    score: 1,
   },
 ];
 
@@ -575,6 +587,7 @@ export function readHistoricalReadbackSamples(): HistoricalReadbackSample[] {
         sampleSource: "single_override",
         tripId,
         orderId,
+        ratingId: process.env.PAX_REVIEW_HISTORICAL_RATING_ID?.trim() || null,
         driverId: process.env.PAX_REVIEW_HISTORICAL_DRIVER_ID?.trim() || null,
         score,
       },
@@ -723,6 +736,12 @@ export async function verifyHistoricalPlatformAdminReadback(
         row.ratingId,
       );
       if (detail.readFailure) {
+        const expectedRatingId = sample.ratingId ?? null;
+        if (expectedRatingId !== null && row.ratingId !== expectedRatingId) {
+          sampleFailures.push(
+            `[${sample.label}] expected ratingId mismatch: expected=${expectedRatingId}, list=${row.ratingId}, detail=unavailable(HTTP ${detail.readFailure.status})`,
+          );
+        }
         const listDriverMatches =
           sample.driverId === null ? null : row.driverId === sample.driverId;
         const listScoreMatches =
@@ -775,6 +794,16 @@ export async function verifyHistoricalPlatformAdminReadback(
       if (detailRating.ratingId !== row.ratingId) {
         sampleFailures.push(
           `[${sample.label}] list/detail ratingId mismatch: list=${row.ratingId}, detail=${detailRating.ratingId}`,
+        );
+      }
+      const expectedRatingId = sample.ratingId ?? null;
+      if (
+        expectedRatingId !== null &&
+        (row.ratingId !== expectedRatingId ||
+          detailRating.ratingId !== expectedRatingId)
+      ) {
+        sampleFailures.push(
+          `[${sample.label}] expected ratingId mismatch: expected=${expectedRatingId}, list=${row.ratingId}, detail=${detailRating.ratingId}`,
         );
       }
       if (
