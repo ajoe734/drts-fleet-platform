@@ -438,13 +438,9 @@ export function Shell({
     >
       {responsiveHeader ? (
         <style>{`
-          @media (max-width: 480px) {
+          @media (max-width: 768px) {
             .canvas-shell--responsive {
-              grid-template-columns: 0 1fr !important;
               grid-template-rows: auto 1fr !important;
-            }
-            .canvas-shell--responsive > .canvas-shell__aside {
-              display: none !important;
             }
             .canvas-shell--responsive > .canvas-shell__header {
               height: auto !important;
@@ -457,6 +453,14 @@ export function Shell({
               flex-wrap: wrap !important;
               justify-content: flex-end !important;
               row-gap: 6px !important;
+            }
+          }
+          @media (max-width: 480px) {
+            .canvas-shell--responsive {
+              grid-template-columns: 0 1fr !important;
+            }
+            .canvas-shell--responsive > .canvas-shell__aside {
+              display: none !important;
             }
             .canvas-shell--responsive > .canvas-shell__header .canvas-shell__nav-toggle {
               display: inline-flex !important;
