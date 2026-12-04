@@ -21,12 +21,12 @@ import {
   AUTHENTICATED_PATHS,
   MATRIX_COPY,
   MISSING_RECORD_ID,
+  authenticatedNarrowShellViewports,
   crossTabLocalePersistence,
   exportForbiddenForViewer,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
   loginRedirectUriPreservedAcrossLocale,
-  narrowShellViewport,
   pagerQueryPreservation,
   pathApplicable,
   pathRouteStateReceipt,
@@ -604,14 +604,8 @@ export async function main() {
                 locale,
                 expect,
               );
-              const narrow360 = await narrowShellViewport(page, 360, {
-                requireLogout: true,
-              });
-              const narrow768 = await narrowShellViewport(page, 768, {
-                requireLogout: true,
-              });
-              await page.setViewportSize({ width: 1280, height: 900 });
-              return { ...applicable, narrow360, narrow768 };
+              const narrow = await authenticatedNarrowShellViewports(page);
+              return { ...applicable, ...narrow };
             });
             // §3.2 explicit per-state receipt (normal/empty/error/permission),
             // named individually so confirmed headings/layout above stay pass

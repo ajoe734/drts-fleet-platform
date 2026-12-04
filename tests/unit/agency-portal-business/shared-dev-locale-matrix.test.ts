@@ -312,6 +312,7 @@ const {
   MISSING_RECORD_ID,
   REDIRECT_URI_BOUNCE_CHECKS,
   ROUTE_STATE_PLAN,
+  authenticatedNarrowShellViewports,
   buildRouteStateReceipt,
   crossTabLocalePersistence,
   exportForbiddenForViewer,
@@ -340,6 +341,9 @@ const {
   MISSING_RECORD_ID: string;
   REDIRECT_URI_BOUNCE_CHECKS: string[];
   ROUTE_STATE_PLAN: Record<string, RouteStatePlanEntry>;
+  authenticatedNarrowShellViewports: (
+    page: unknown,
+  ) => Promise<Record<string, unknown>>;
   buildRouteStateReceipt: BuildRouteStateReceipt;
   crossTabLocalePersistence: CrossTabLocalePersistence;
   exportForbiddenForViewer: ExportStateHelper;
@@ -874,7 +878,50 @@ describe("narrowShellViewport", () => {
     });
     await expect(
       narrowShellViewport(page, 360, { requireLogout: true }),
-    ).rejects.toThrow("logout-button-not-visible-or-focusable-in-viewport");
+    ).rejects.toThrow("logout-focus-f0-o1-b1");
+  });
+
+  it("checks both widths and restores the viewport after distinct logout focus failures", async () => {
+    const narrow360 = createViewportPageStub({
+      logoutFocus: { focused: false, outlineVisible: true, inBounds: false },
+    });
+    const narrow768 = createViewportPageStub({
+      logoutFocus: { focused: true, outlineVisible: false, inBounds: true },
+    });
+    const widths: number[] = [];
+    const page = {
+      ...narrow360,
+      setViewportSize: async ({ width }: { width: number }) => {
+        widths.push(width);
+      },
+      getByRole: (...args: Parameters<typeof narrow360.getByRole>) =>
+        (widths.at(-1) === 360 ? narrow360 : narrow768).getByRole(...args),
+    };
+    await expect(authenticatedNarrowShellViewports(page)).rejects.toThrow(
+      new Error("narrow-360-logout-focus-f0-o1-b0-768-logout-focus-f1-o0-b1"),
+    );
+    expect(widths).toEqual([360, 768, 1280]);
+  });
+
+  it("keeps arbitrary browser details out of the receipt", async () => {
+    const page = {
+      ...createViewportPageStub({}),
+      setViewportSize: async ({ width }: { width: number }) => {
+        if (width === 360) throw new Error("example raw browser details");
+      },
+    };
+    await expect(authenticatedNarrowShellViewports(page)).rejects.toThrow(
+      new Error("narrow-360-browser-768-ok"),
+    );
+  });
+
+  it("preserves both successful viewport receipts", async () => {
+    await expect(
+      authenticatedNarrowShellViewports(createViewportPageStub({})),
+    ).resolves.toMatchObject({
+      narrow360: { width: 360, logoutVisible: true },
+      narrow768: { width: 768, logoutVisible: true },
+    });
   });
 
   it("does not require logout focusability for public pages", async () => {
