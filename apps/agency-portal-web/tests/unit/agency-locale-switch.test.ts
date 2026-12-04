@@ -367,6 +367,51 @@ describe("Agency portal client language switch and logout/CSRF preservation", ()
     ).toBeNull();
   });
 
+  it("traps Tab focus inside the open narrow nav drawer and hides the drawer/backdrop once the viewport is no longer narrow", () => {
+    render(
+      React.createElement(LanguageProvider, {
+        defaultLocale: "en",
+        children: React.createElement(PortalShell, {
+          agencyName: "Taipei City DOT",
+          children: React.createElement("div", null, "content"),
+        }),
+      }),
+    );
+
+    const toggle = screen.getByTestId("canvas-shell-nav-toggle");
+    fireEvent.click(toggle);
+
+    const drawer = screen.getByRole("navigation", { name: "Main navigation" });
+    const links = within(drawer).getAllByRole("link");
+    const firstLink = links[0]!;
+    const lastLink = links[links.length - 1]!;
+    expect(firstLink.getAttribute("href")).toBe("/");
+    expect(lastLink.getAttribute("href")).toBe("/qualifications/drivers");
+
+    // Tab from the last link wraps back to the first, instead of leaving
+    // the drawer into the backdrop-covered header/page behind it.
+    lastLink.focus();
+    fireEvent.keyDown(drawer, { key: "Tab" });
+    expect(document.activeElement).toBe(firstLink);
+
+    // Shift+Tab from the first link wraps to the last.
+    fireEvent.keyDown(drawer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastLink);
+
+    // The drawer/backdrop are only ever visible at the narrow breakpoint:
+    // once the viewport widens past it, this rule removes both from the
+    // layout (and the keyboard/focus order) even if navOpen state lingers.
+    const styleTags = Array.from(document.querySelectorAll("style"));
+    const responsiveStyle = styleTags.find((tag) =>
+      tag.textContent?.includes("canvas-shell--responsive"),
+    );
+    expect(responsiveStyle?.textContent).toContain("min-width: 481px");
+    expect(responsiveStyle?.textContent).toContain(
+      "canvas-shell__nav-backdrop",
+    );
+    expect(responsiveStyle?.textContent).toContain("canvas-shell__nav-drawer");
+  });
+
   it("keeps R11 export inputs inactive before client attachment, then previews the exact entered record", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ data: { record_count: 1 } }), {

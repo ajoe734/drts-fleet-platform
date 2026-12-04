@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   buildCanvasTheme,
@@ -349,9 +349,47 @@ export function Shell({
     firstFocusable?.focus();
   }, [responsiveHeader, navOpen]);
 
+  useEffect(() => {
+    if (!responsiveHeader || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const narrowQuery = window.matchMedia("(max-width: 480px)");
+    const closeIfWidened = (query: MediaQueryList | MediaQueryListEvent) => {
+      if (!query.matches) {
+        setNavOpen(false);
+      }
+    };
+    closeIfWidened(narrowQuery);
+    narrowQuery.addEventListener("change", closeIfWidened);
+    return () => narrowQuery.removeEventListener("change", closeIfWidened);
+  }, [responsiveHeader]);
+
   function closeNavDrawer() {
     setNavOpen(false);
     navToggleRef.current?.focus();
+  }
+
+  function trapNavDrawerTab(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== "Tab") {
+      return;
+    }
+    const focusables = Array.from(
+      navDrawerRef.current?.querySelectorAll<HTMLElement>(
+        "a[href], button:not([disabled])",
+      ) ?? [],
+    );
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!first || !last) {
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   }
 
   const navList = nav.map((item, index) =>
@@ -424,11 +462,18 @@ export function Shell({
               display: inline-flex !important;
             }
           }
+          @media (min-width: 481px) {
+            .canvas-shell--responsive > .canvas-shell__nav-backdrop,
+            .canvas-shell--responsive > .canvas-shell__nav-drawer {
+              display: none !important;
+            }
+          }
         `}</style>
       ) : null}
       {responsiveHeader && navOpen ? (
         <div
           role="presentation"
+          className="canvas-shell__nav-backdrop"
           onClick={closeNavDrawer}
           style={{
             position: "fixed",
@@ -441,13 +486,16 @@ export function Shell({
       {responsiveHeader && navOpen ? (
         <nav
           id="canvas-shell-nav-drawer"
+          className="canvas-shell__nav-drawer"
           ref={navDrawerRef}
           aria-label={navDrawerLabel}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.stopPropagation();
               closeNavDrawer();
+              return;
             }
+            trapNavDrawerTab(event);
           }}
           style={{
             position: "fixed",
