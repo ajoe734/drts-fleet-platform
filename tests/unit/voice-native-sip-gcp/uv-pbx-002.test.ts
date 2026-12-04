@@ -42,16 +42,10 @@ import {
   type PbxAdmissionPort,
   type PbxCallAdmission,
 } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
-import {
-  PbxCallAuthorityVerifier,
-} from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { PbxCallAuthorityVerifier } from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
 import { VoiceCallAuthorityError } from "../../../apps/voice-media-worker/src/server/call-authority";
-import type {
-  AriEvent,
-} from "../../../apps/voice-media-worker/src/pbx/ari-events";
-import {
-  AriEventStreamClient,
-} from "../../../apps/voice-media-worker/src/pbx/ari-event-stream";
+import type { AriEvent } from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import { AriEventStreamClient } from "../../../apps/voice-media-worker/src/pbx/ari-event-stream";
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type {
@@ -110,7 +104,8 @@ describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
         connectionId: "11111111-1111-1111-1111-111111111111",
         channel: "WebSocket/11111111-1111-1111-1111-111111111111/1",
         format: codec,
-        optimalFrameSize: codec === "ulaw" || codec === "alaw" ? ptimeMs * 8 : 160,
+        optimalFrameSize:
+          codec === "ulaw" || codec === "alaw" ? ptimeMs * 8 : 160,
         ptimeMs,
       });
 
@@ -181,9 +176,11 @@ describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
     expect(isMediaXoff("MEDIA_XOFF")).toBe(true);
     expect(isMediaXon("MEDIA_XON")).toBe(true);
     expect(isMediaXoff("MEDIA_XON")).toBe(false);
-    expect(isMediaXon("MEDIA_START connection_id:c1 channel:x format:ulaw optimal_frame_size:160 ptime:20")).toBe(
-      false,
-    );
+    expect(
+      isMediaXon(
+        "MEDIA_START connection_id:c1 channel:x format:ulaw optimal_frame_size:160 ptime:20",
+      ),
+    ).toBe(false);
   });
 
   it("builds START_MEDIA_BUFFERING / STOP_MEDIA_BUFFERING <id> exactly per the pinned command vocabulary", () => {
@@ -256,23 +253,32 @@ const DEFAULT_ROUTE_PROFILE_VERSION = 1;
  * starting a PBX, API, or DB process.
  */
 function createFakeVoiceDb() {
-  const routeProfiles = new Map<string, {
-    profileId: string;
-    version: number;
-    recordingPolicy?: unknown;
-  }>();
+  const routeProfiles = new Map<
+    string,
+    {
+      profileId: string;
+      version: number;
+      recordingPolicy?: unknown;
+    }
+  >();
   routeProfiles.set(
     `${DEFAULT_ROUTE_PROFILE_ID}:${DEFAULT_ROUTE_PROFILE_VERSION}`,
-    { profileId: DEFAULT_ROUTE_PROFILE_ID, version: DEFAULT_ROUTE_PROFILE_VERSION },
+    {
+      profileId: DEFAULT_ROUTE_PROFILE_ID,
+      version: DEFAULT_ROUTE_PROFILE_VERSION,
+    },
   );
   const crmCalls = new Map<string, Record<string, unknown>>();
   const sessions = new Map<string, FakeSessionRow>();
   const ledger = new Map<string, FakeLedgerRow>();
-  const legs = new Map<string, {
-    leg_id: string;
-    voice_session_id: string;
-    active: boolean;
-  }>();
+  const legs = new Map<
+    string,
+    {
+      leg_id: string;
+      voice_session_id: string;
+      active: boolean;
+    }
+  >();
   const pairKey = (a: string, b: string) => `${a}:${b}`;
 
   const query = async (sql: string, values: unknown[] = []) => {
@@ -280,17 +286,35 @@ function createFakeVoiceDb() {
 
     if (text.startsWith("SELECT profile.recording_policy")) {
       const [sessionId] = values;
-      const session = [...sessions.values()].find((row) => row.voice_session_id === sessionId);
-      const row = session && routeProfiles.get(
-        `${session.route_profile_id}:${session.route_profile_version}`,
+      const session = [...sessions.values()].find(
+        (row) => row.voice_session_id === sessionId,
       );
+      const row =
+        session &&
+        routeProfiles.get(
+          `${session.route_profile_id}:${session.route_profile_version}`,
+        );
       return {
         rows: row ? [{ recording_policy: row.recordingPolicy }] : [],
         rowCount: row ? 1 : 0,
       };
     }
 
-    if (text.startsWith("SELECT") && text.includes("FROM voice.route_profile")) {
+    // Existing admission cases explicitly use an authorized shared no-stop
+    // fixture. Stop/failure/cross-replica cases live in uv-pbx-004's suite.
+    if (
+      text.startsWith("SELECT") &&
+      text.includes("FROM admin.feature_flags")
+    ) {
+      expect(values).toEqual(["voice.admissionStopped"]);
+      expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      return { rows: [{ enabled: false }], rowCount: 1 };
+    }
+
+    if (
+      text.startsWith("SELECT") &&
+      text.includes("FROM voice.route_profile")
+    ) {
       const [profileId, version] = values as [string, number];
       const row = routeProfiles.get(`${profileId}:${version}`);
       return {
@@ -321,7 +345,10 @@ function createFakeVoiceDb() {
       return { rows: [], rowCount: existed ? 1 : 0 };
     }
 
-    if (text.startsWith("SELECT") && text.includes("FROM voice.call_admission")) {
+    if (
+      text.startsWith("SELECT") &&
+      text.includes("FROM voice.call_admission")
+    ) {
       const [providerAccountId, providerCallId] = values as [string, string];
       const row = ledger.get(pairKey(providerAccountId, providerCallId));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
@@ -337,7 +364,16 @@ function createFakeVoiceDb() {
         lineBindingId,
         routeProfileId,
         routeProfileVersion,
-      ] = values as [string, string, string, string, string, string, string, number];
+      ] = values as [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        number,
+      ];
       const key = pairKey(providerAccountId, providerCallId);
       if (sessions.has(key)) return { rows: [], rowCount: 0 };
       const row: FakeSessionRow = {
@@ -373,16 +409,28 @@ function createFakeVoiceDb() {
     }
 
     if (text.startsWith("INSERT INTO voice.call_leg")) {
-      const [accountId, providerLegId, sessionId] = values as [string, string, string];
+      const [accountId, providerLegId, sessionId] = values as [
+        string,
+        string,
+        string,
+      ];
       const key = pairKey(accountId, providerLegId);
       if (legs.has(key)) return { rows: [], rowCount: 0 };
-      const leg = { leg_id: randomUUID(), voice_session_id: sessionId, active: true };
+      const leg = {
+        leg_id: randomUUID(),
+        voice_session_id: sessionId,
+        active: true,
+      };
       legs.set(key, leg);
       return { rows: [{ leg_id: leg.leg_id }], rowCount: 1 };
     }
 
     if (text.startsWith("SELECT leg_id FROM voice.call_leg")) {
-      const [accountId, providerLegId, sessionId] = values as [string, string, string];
+      const [accountId, providerLegId, sessionId] = values as [
+        string,
+        string,
+        string,
+      ];
       const leg = legs.get(pairKey(accountId, providerLegId));
       return leg?.active && leg.voice_session_id === sessionId
         ? { rows: [{ leg_id: leg.leg_id }], rowCount: 1 }
@@ -390,8 +438,14 @@ function createFakeVoiceDb() {
     }
 
     if (text.startsWith("INSERT INTO voice.call_admission")) {
-      const [admissionId, providerAccountId, providerCallId, lineBindingId, brandId, voiceSessionId] =
-        values as [string, string, string, string, string, string];
+      const [
+        admissionId,
+        providerAccountId,
+        providerCallId,
+        lineBindingId,
+        brandId,
+        voiceSessionId,
+      ] = values as [string, string, string, string, string, string];
       const key = pairKey(providerAccountId, providerCallId);
       if (ledger.has(key)) return { rows: [], rowCount: 0 };
       ledger.set(key, {
@@ -420,7 +474,9 @@ function fakeRepository(overrides: {
   db?: FakeVoiceDb;
 }): Pick<
   VoiceBookingRepository,
-  "findEnabledLineBindings" | "findActiveResourceScopeForBrand" | "withTransaction"
+  | "findEnabledLineBindings"
+  | "findActiveResourceScopeForBrand"
+  | "withTransaction"
 > & { db: FakeVoiceDb } {
   const db = overrides.db ?? createFakeVoiceDb();
   return {
@@ -431,7 +487,8 @@ function fakeRepository(overrides: {
     ),
     withTransaction: (async (
       work: (tx: { query: typeof db.query }) => Promise<unknown>,
-    ) => work({ query: db.query })) as VoiceBookingRepository["withTransaction"],
+    ) =>
+      work({ query: db.query })) as VoiceBookingRepository["withTransaction"],
   };
 }
 
@@ -473,7 +530,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: RESOURCE_SCOPE,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -511,7 +570,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     const sessionRow = repository.db.sessions.get("carrier-trunk:chan-1");
     expect(sessionRow).toBeTruthy();
     expect(sessionRow!.voice_session_id).toBe(result.sessionId);
-    expect(sessionRow!.resource_scope_id).toBe("22222222-2222-4222-8222-222222222222");
+    expect(sessionRow!.resource_scope_id).toBe(
+      "22222222-2222-4222-8222-222222222222",
+    );
     expect(sessionRow!.line_binding_id).toBe("lb-1");
 
     // `deriveCallId` hashes the whole (providerAccountId, providerCallId)
@@ -533,7 +594,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       result.lineCapability.token,
     );
     expect(capabilityClaims.voiceSessionId).toBe(result.sessionId);
-    expect(capabilityClaims.resourceScopeId).toBe("22222222-2222-4222-8222-222222222222");
+    expect(capabilityClaims.resourceScopeId).toBe(
+      "22222222-2222-4222-8222-222222222222",
+    );
     expect(capabilityClaims.routeProfileVersion).toBe(
       DEFAULT_ROUTE_PROFILE_VERSION,
     );
@@ -544,7 +607,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
   it("fails closed on an unbound DID (fake/unknown DID) -- never mints a token", async () => {
     const repository = fakeRepository({ bindings: [] });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -564,7 +629,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: null,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -584,7 +651,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: RESOURCE_SCOPE,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -605,14 +674,19 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       findActiveResourceScopeForBrand: vi.fn(async () => RESOURCE_SCOPE),
     };
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
 
     await expect(
       service.admitCall(
-        { ...systemIdentity("someone"), actorType: "driver" } as unknown as BootstrapRequestIdentity,
+        {
+          ...systemIdentity("someone"),
+          actorType: "driver",
+        } as unknown as BootstrapRequestIdentity,
         {
           providerAccountId: "carrier-trunk",
           dnis: "0288001000",
@@ -629,7 +703,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: RESOURCE_SCOPE,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -658,7 +734,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: RESOURCE_SCOPE,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -713,32 +791,49 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     expect(secondResult.carrierLegId).toBe(firstResult.carrierLegId);
   });
 
-  it.each(["foreign session", "retired leg"])("preserves ordinary admission without using a %s recording leg", async (conflict) => {
-    const db = createFakeVoiceDb();
-    const repository = fakeRepository({ bindings: [LINE_BINDING], resourceScope: RESOURCE_SCOPE, db });
-    const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
-      repository as unknown as VoiceBookingRepository,
-      capabilityIssuer,
-    );
-    const request = {
-      providerAccountId: "carrier-trunk",
-      providerCallId: "leg-conflict",
-      dnis: "0288001000",
-    };
-    const first = await service.admitCall(systemIdentity("ari-controller-1"), request);
-    const leg = db.legs.get("carrier-trunk:leg-conflict")!;
-    if (conflict === "foreign session") leg.voice_session_id = "unrelated-session";
-    else leg.active = false;
-    const retried = await service.admitCall(systemIdentity("ari-controller-1"), request);
+  it.each(["foreign session", "retired leg"])(
+    "preserves ordinary admission without using a %s recording leg",
+    async (conflict) => {
+      const db = createFakeVoiceDb();
+      const repository = fakeRepository({
+        bindings: [LINE_BINDING],
+        resourceScope: RESOURCE_SCOPE,
+        db,
+      });
+      const service = new VoicePbxAdmissionService(
+        new VoiceLineScopeService(
+          repository as unknown as VoiceBookingRepository,
+        ),
+        repository as unknown as VoiceBookingRepository,
+        capabilityIssuer,
+      );
+      const request = {
+        providerAccountId: "carrier-trunk",
+        providerCallId: "leg-conflict",
+        dnis: "0288001000",
+      };
+      const first = await service.admitCall(
+        systemIdentity("ari-controller-1"),
+        request,
+      );
+      const leg = db.legs.get("carrier-trunk:leg-conflict")!;
+      if (conflict === "foreign session")
+        leg.voice_session_id = "unrelated-session";
+      else leg.active = false;
+      const retried = await service.admitCall(
+        systemIdentity("ari-controller-1"),
+        request,
+      );
 
-    expect(retried.sessionId).toBe(first.sessionId);
-    expect(retried.carrierLegId).toBeUndefined();
-    expect(db.legs.get("carrier-trunk:leg-conflict")).toBe(leg);
-    expect(
-      service.verifyCallAuthorityToken(retried.callAuthorityToken, "admit").scope,
-    ).toBeUndefined();
-  });
+      expect(retried.sessionId).toBe(first.sessionId);
+      expect(retried.carrierLegId).toBeUndefined();
+      expect(db.legs.get("carrier-trunk:leg-conflict")).toBe(leg);
+      expect(
+        service.verifyCallAuthorityToken(retried.callAuthorityToken, "admit")
+          .scope,
+      ).toBeUndefined();
+    },
+  );
 
   it("fails closed on an existing ledger row that already recorded a non-admitted outcome (e.g. a kill-switch/queue 'overflow') for this exact call -- never mints a token", async () => {
     const db = createFakeVoiceDb();
@@ -757,7 +852,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       db,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -791,7 +888,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       db,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -840,7 +939,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       return realQuery(sql, values);
     };
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -871,7 +972,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       db,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -907,23 +1010,45 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
         expiresAt: null,
       },
     });
-    const repository = fakeRepository({ bindings: [LINE_BINDING], resourceScope: RESOURCE_SCOPE, db });
+    const repository = fakeRepository({
+      bindings: [LINE_BINDING],
+      resourceScope: RESOURCE_SCOPE,
+      db,
+    });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
     const identity = systemIdentity("ari-controller-1");
-    const call = { providerAccountId: "carrier-trunk", dnis: "0288001000", providerCallId: "chan-pinned" };
+    const call = {
+      providerAccountId: "carrier-trunk",
+      dnis: "0288001000",
+      providerCallId: "chan-pinned",
+    };
     const previous = await service.admitCall(identity, call);
     vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", nextProfileId);
     try {
       const replayed = await service.admitCall(identity, call);
-      const next = await service.admitCall(identity, { ...call, providerCallId: "chan-new-profile" });
-      expect(replayed).toMatchObject({ sessionId: previous.sessionId, recordingEligible: false });
+      const next = await service.admitCall(identity, {
+        ...call,
+        providerCallId: "chan-new-profile",
+      });
+      expect(replayed).toMatchObject({
+        sessionId: previous.sessionId,
+        recordingEligible: false,
+      });
       expect(next.recordingEligible).toBe(true);
-      expect(service.verifyCallAuthorityToken(replayed.callAuthorityToken, "admit").scope).toBeUndefined();
-      expect(service.verifyCallAuthorityToken(next.callAuthorityToken, "admit").scope).toBeUndefined();
+      expect(
+        service.verifyCallAuthorityToken(replayed.callAuthorityToken, "admit")
+          .scope,
+      ).toBeUndefined();
+      expect(
+        service.verifyCallAuthorityToken(next.callAuthorityToken, "admit")
+          .scope,
+      ).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();
     }
@@ -948,7 +1073,10 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       route_profile_version: 7,
       lease_epoch: 3,
     });
-    db.crmCalls.set(legacyCallId, { callId: legacyCallId, voiceSessionId: null });
+    db.crmCalls.set(legacyCallId, {
+      callId: legacyCallId,
+      voiceSessionId: null,
+    });
     db.ledger.set("carrier-trunk:chan-legacy", {
       admission_id: "admission-legacy",
       provider_account_id: "carrier-trunk",
@@ -964,7 +1092,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       db,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -988,7 +1118,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
 
     // The already-pinned route profile version/lease epoch must survive
     // unchanged in the capability this call leaves admission holding.
-    const capabilityClaims = capabilityIssuer.verify(result.lineCapability.token);
+    const capabilityClaims = capabilityIssuer.verify(
+      result.lineCapability.token,
+    );
     expect(capabilityClaims.routeProfileVersion).toBe(7);
     expect(capabilityClaims.leaseEpoch).toBe(3);
   });
@@ -1033,7 +1165,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       return realQuery(sql, values);
     };
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -1102,7 +1236,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       return realQuery(sql, values);
     };
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -1128,7 +1264,9 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
       resourceScope: RESOURCE_SCOPE,
     });
     const service = new VoicePbxAdmissionService(
-      new VoiceLineScopeService(repository as unknown as VoiceBookingRepository),
+      new VoiceLineScopeService(
+        repository as unknown as VoiceBookingRepository,
+      ),
       repository as unknown as VoiceBookingRepository,
       capabilityIssuer,
     );
@@ -1335,11 +1473,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     controller.on("call.admitted", admitted);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
 
     expect(admission.admitCall).toHaveBeenCalledWith({
       providerAccountId: "carrier-trunk",
@@ -1365,17 +1509,25 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const attached = vi.fn();
     controller.on("call.media_attached", attached);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const emChannel: AriChannel = {
       id: "em-1",
       name: "WebSocket/conn-em-1/1",
       channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
     };
-    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-1"));
+    await controller.handleEvent(
+      externalMediaStasisStart(emChannel, "session-1"),
+    );
 
     expect(ari.calls).toContain("addToBridge:bridge-session-1:em-1");
     expect(attached).toHaveBeenCalledWith({
@@ -1391,11 +1543,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const dtmf = vi.fn();
     controller.on("call.dtmf", dtmf);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const event: AriChannelDtmfReceivedEvent = {
       type: "ChannelDtmfReceived",
       application: "drts-voice",
@@ -1429,17 +1587,25 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const ended = vi.fn();
     controller.on("call.ended", ended);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const emChannel: AriChannel = {
       id: "em-1",
       name: "WebSocket/conn-em-1/1",
       channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
     };
-    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-1"));
+    await controller.handleEvent(
+      externalMediaStasisStart(emChannel, "session-1"),
+    );
     ari.calls.length = 0;
 
     const hangup: AriChannelHangupRequestEvent = {
@@ -1479,7 +1645,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => {
       throw new Error("must never be called");
     });
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
@@ -1503,11 +1673,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission = fakeAdmissionPort(() => {
       throw new ApiRequestError(403, "VOICE_LINE_NOT_BOUND", "no binding");
     });
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0000000000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0000000000", "0912345678"),
+    );
 
     expect(ari.hungUp).toEqual(["chan-1"]);
     expect(ari.calls.some((c) => c.startsWith("createBridge"))).toBe(false);
@@ -1515,7 +1691,10 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       false,
     );
     expect(rejected).toHaveBeenCalledWith(
-      expect.objectContaining({ channelId: "chan-1", reason: "admission_denied" }),
+      expect.objectContaining({
+        channelId: "chan-1",
+        reason: "admission_denied",
+      }),
     );
   });
 
@@ -1527,13 +1706,19 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       // Deliberately no `lineCapability` -- e.g. an API build mid-rollout
       // that still returns a structurally successful admission response.
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     const admitted = vi.fn();
     controller.on("call.rejected", rejected);
     controller.on("call.admitted", admitted);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
 
     expect(ari.hungUp).toEqual(["chan-1"]);
     expect(ari.calls.some((c) => c.startsWith("answer:"))).toBe(false);
@@ -1543,7 +1728,10 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     );
     expect(admitted).not.toHaveBeenCalled();
     expect(rejected).toHaveBeenCalledWith(
-      expect.objectContaining({ channelId: "chan-1", reason: "admission_denied" }),
+      expect.objectContaining({
+        channelId: "chan-1",
+        reason: "admission_denied",
+      }),
     );
   });
 
@@ -1554,7 +1742,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const replayed = vi.fn();
     controller.on("call.replay_ignored", replayed);
 
@@ -1573,11 +1765,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     ari.calls.length = 0;
 
     const foreignEm: AriChannel = {
@@ -1604,11 +1802,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const emChannel: AriChannel = {
       id: "em-1",
       name: "WebSocket/conn-em-1/1",
@@ -1616,7 +1820,9 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     };
     // Same channel id Asterisk actually created for this call, but a
     // spoofed/foreign sessionId correlator.
-    await controller.handleEvent(externalMediaStasisStart(emChannel, "session-OTHER-TENANT"));
+    await controller.handleEvent(
+      externalMediaStasisStart(emChannel, "session-OTHER-TENANT"),
+    );
 
     expect(ari.hungUp).toEqual(["em-1"]);
     expect(rejected).toHaveBeenCalledWith({
@@ -1632,11 +1838,17 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const replayed = vi.fn();
     controller.on("call.replay_ignored", replayed);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const emChannel: AriChannel = {
       id: "em-1",
       name: "WebSocket/conn-em-1/1",
@@ -1657,13 +1869,19 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const attached = vi.fn();
     const replayed = vi.fn();
     controller.on("call.media_attached", attached);
     controller.on("call.replay_ignored", replayed);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     const emChannel: AriChannel = {
       id: "em-1",
       name: "WebSocket/conn-em-1/1",
@@ -1682,7 +1900,9 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     gate.resolve();
     await Promise.all([first, duplicate]);
 
-    const addCalls = ari.calls.filter((c) => c === "addToBridge:bridge-session-1:em-1");
+    const addCalls = ari.calls.filter(
+      (c) => c === "addToBridge:bridge-session-1:em-1",
+    );
     expect(addCalls).toHaveLength(1);
     expect(attached).toHaveBeenCalledTimes(1);
     expect(replayed).toHaveBeenCalledWith({ channelId: "em-1" });
@@ -1696,14 +1916,23 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
 
     expect(rejected).toHaveBeenCalledWith(
-      expect.objectContaining({ channelId: "chan-1", reason: "media_setup_failed" }),
+      expect.objectContaining({
+        channelId: "chan-1",
+        reason: "media_setup_failed",
+      }),
     );
     // The orphaned ExternalMedia channel ("em-1") must be hung up too --
     // it is never left dangling just because it was never registered as
@@ -1721,7 +1950,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     const ended = vi.fn();
     controller.on("call.admitted", admitted);
@@ -1755,11 +1988,15 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     // FIX: the bridge created for this call must be destroyed -- not
     // leaked just because StasisEnd arrived before `addChannelToBridge`
     // itself had resolved.
-    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(
+      ari.calls.filter((c) => c === "destroyBridge:bridge-session-1"),
+    ).toHaveLength(1);
     expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
     // FIX: must never resurrect the sessionId correlator or allocate
     // ExternalMedia for a call that already ended.
-    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(
+      false,
+    );
     expect(admitted).not.toHaveBeenCalled();
     const internalSessionIdToCall = (
       controller as unknown as { sessionIdToCall: Map<string, string> }
@@ -1776,7 +2013,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     const ended = vi.fn();
     controller.on("call.admitted", admitted);
@@ -1812,13 +2053,20 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
   it("destroys the bridge and never joins it when StasisEnd races in while this call's own createBridge is still pending (Codex review dd68d284d58c follow-up, finding 2)", async () => {
     const ari = new FakeAriClient();
     const gate = deferred<void>();
-    ari.createBridgeGate = { bridgeId: "bridge-session-1", promise: gate.promise };
+    ari.createBridgeGate = {
+      bridgeId: "bridge-session-1",
+      promise: gate.promise,
+    };
     const admission = fakeAdmissionPort(() => ({
       sessionId: "session-1",
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     const ended = vi.fn();
     controller.on("call.admitted", admitted);
@@ -1849,7 +2097,9 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     // yet resolved when the call ended -- and the ended call must never
     // go on to join it.
     expect(ari.calls.some((c) => c.startsWith("addToBridge:"))).toBe(false);
-    expect(ari.calls.filter((c) => c === "destroyBridge:bridge-session-1")).toHaveLength(1);
+    expect(
+      ari.calls.filter((c) => c === "destroyBridge:bridge-session-1"),
+    ).toHaveLength(1);
     expect(ari.bridgeMembership.has("bridge-session-1")).toBe(false);
     expect(admitted).not.toHaveBeenCalled();
   });
@@ -1866,7 +2116,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const dtmf = vi.fn();
     controller.on("call.dtmf", dtmf);
 
@@ -1925,7 +2179,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const attached = vi.fn();
     const ended = vi.fn();
     controller.on("call.media_attached", attached);
@@ -1989,16 +2247,24 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const attached = vi.fn();
     controller.on("call.media_attached", attached);
 
     let early: Promise<void> | undefined;
     ari.onBeforeExternalMediaResponds = (channel) => {
-      early = controller.handleEvent(externalMediaStasisStart(channel, "session-1"));
+      early = controller.handleEvent(
+        externalMediaStasisStart(channel, "session-1"),
+      );
     };
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     await early;
 
     const addCalls = ari.calls.filter((c) => c.includes(":em-1"));
@@ -2017,7 +2283,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const rejected = vi.fn();
     controller.on("call.rejected", rejected);
 
@@ -2033,12 +2303,16 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       );
     };
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     await early;
 
     expect(ari.hungUp).toEqual(["unreserved-fake-leg"]);
     expect(
-      ari.calls.some((c) => c === "addToBridge:bridge-session-1:unreserved-fake-leg"),
+      ari.calls.some(
+        (c) => c === "addToBridge:bridge-session-1:unreserved-fake-leg",
+      ),
     ).toBe(false);
     expect(rejected).toHaveBeenCalledWith({
       channelId: "unreserved-fake-leg",
@@ -2049,9 +2323,13 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     // normal (non-early) delivery, must still attach successfully.
     const mediaAttached = vi.fn();
     controller.on("call.media_attached", mediaAttached);
-    await controller.handleEvent(externalMediaStasisStart(realChannel!, "session-1"));
+    await controller.handleEvent(
+      externalMediaStasisStart(realChannel!, "session-1"),
+    );
     expect(
-      ari.calls.some((c) => c === `addToBridge:bridge-session-1:${realChannel!.id}`),
+      ari.calls.some(
+        (c) => c === `addToBridge:bridge-session-1:${realChannel!.id}`,
+      ),
     ).toBe(true);
     expect(mediaAttached).toHaveBeenCalledWith({
       channelId: "chan-1",
@@ -2066,7 +2344,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const attached = vi.fn();
     const rejected = vi.fn();
     controller.on("call.media_attached", attached);
@@ -2088,12 +2370,16 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
       early = Promise.all([bogus, legit]).then(() => undefined);
     };
 
-    await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    await controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     await early;
 
     expect(ari.hungUp).toEqual(["unrelated-early-leg"]);
     expect(
-      ari.calls.some((c) => c === "addToBridge:bridge-session-1:unrelated-early-leg"),
+      ari.calls.some(
+        (c) => c === "addToBridge:bridge-session-1:unrelated-early-leg",
+      ),
     ).toBe(false);
     expect(
       ari.calls.some((c) => c === "addToBridge:bridge-session-1:em-1"),
@@ -2114,7 +2400,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     const admission: PbxAdmissionPort = {
       admitCall: vi.fn(async () => gate.promise),
     };
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     const rejected = vi.fn();
     controller.on("call.admitted", admitted);
@@ -2136,10 +2426,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     await started;
 
     expect(
-      ari.calls.some((c) =>
-        c.startsWith("answer:") ||
-        c.startsWith("createBridge:") ||
-        c.startsWith("createExternalMedia:"),
+      ari.calls.some(
+        (c) =>
+          c.startsWith("answer:") ||
+          c.startsWith("createBridge:") ||
+          c.startsWith("createExternalMedia:"),
       ),
     ).toBe(false);
     expect(admitted).not.toHaveBeenCalled();
@@ -2177,7 +2468,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
         return { sessionId: "session-old", callAuthorityToken: "token-old" };
       }),
     };
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     controller.on("call.admitted", admitted);
 
@@ -2228,8 +2523,14 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
         callAuthorityToken: "token-1",
         lineCapability: FIXTURE_LINE_CAPABILITY,
       }));
-      const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
-      await controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+      const controller = new StasisCallController(
+        ari,
+        admission,
+        CONTROLLER_OPTIONS,
+      );
+      await controller.handleEvent(
+        inboundStasisStart("chan-1", "0288001000", "0912345678"),
+      );
       // The connection id this controller itself registered from ARI's own
       // createExternalMediaChannel response (em-1 -> conn-em-1, see
       // FakeAriClient.createExternalMediaChannel).
@@ -2237,7 +2538,8 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     }
 
     it("accepts a MEDIA_START frame whose connection_id matches the registered ExternalMedia connection and returns the correlated sessionId", async () => {
-      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const { controller, connectionId } =
+        await admittedControllerWithMediaConnection();
       const result = controller.handleExternalMediaTextFrame(
         connectionId,
         buildMediaStartText({
@@ -2256,7 +2558,8 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     });
 
     it("rejects a replayed MEDIA_START on the same connection", async () => {
-      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const { controller, connectionId } =
+        await admittedControllerWithMediaConnection();
       const text = buildMediaStartText({
         connectionId,
         channel: `WebSocket/${connectionId}/1`,
@@ -2265,12 +2568,19 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
         ptimeMs: 20,
       });
       controller.handleExternalMediaTextFrame(connectionId, text);
-      const replay = controller.handleExternalMediaTextFrame(connectionId, text);
-      expect(replay).toEqual({ kind: "rejected", reason: "replayed_media_start" });
+      const replay = controller.handleExternalMediaTextFrame(
+        connectionId,
+        text,
+      );
+      expect(replay).toEqual({
+        kind: "rejected",
+        reason: "replayed_media_start",
+      });
     });
 
     it("rejects a MEDIA_START whose embedded connection_id does not match the transport-provided one (cross-tenant/fake header guard)", async () => {
-      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const { controller, connectionId } =
+        await admittedControllerWithMediaConnection();
       const result = controller.handleExternalMediaTextFrame(
         connectionId,
         buildMediaStartText({
@@ -2294,7 +2604,11 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
         callAuthorityToken: "token-1",
         lineCapability: FIXTURE_LINE_CAPABILITY,
       }));
-      const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+      const controller = new StasisCallController(
+        ari,
+        admission,
+        CONTROLLER_OPTIONS,
+      );
       const result = controller.handleExternalMediaTextFrame(
         "never-registered",
         buildMediaStartText({
@@ -2305,20 +2619,28 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
           ptimeMs: 20,
         }),
       );
-      expect(result).toEqual({ kind: "rejected", reason: "unknown_connection_id" });
+      expect(result).toEqual({
+        kind: "rejected",
+        reason: "unknown_connection_id",
+      });
     });
 
     it("recognizes XOFF/XON flow-control frames on the registered connection and emits them as media events", async () => {
-      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const { controller, connectionId } =
+        await admittedControllerWithMediaConnection();
       const xoff = vi.fn();
       const xon = vi.fn();
       controller.on("media.xoff", xoff);
       controller.on("media.xon", xon);
 
-      expect(controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XOFF")).toEqual({
+      expect(
+        controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XOFF"),
+      ).toEqual({
         kind: "xoff",
       });
-      expect(controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XON")).toEqual({
+      expect(
+        controller.handleExternalMediaTextFrame(connectionId, "MEDIA_XON"),
+      ).toEqual({
         kind: "xon",
       });
       expect(xoff).toHaveBeenCalledWith({ connectionId });
@@ -2326,7 +2648,8 @@ describe("UV-PBX-002: StasisCallController (ARI event / Stasis / bridge lifecycl
     });
 
     it("rejects an unrecognized text frame rather than guessing", async () => {
-      const { controller, connectionId } = await admittedControllerWithMediaConnection();
+      const { controller, connectionId } =
+        await admittedControllerWithMediaConnection();
       const result = controller.handleExternalMediaTextFrame(
         connectionId,
         "SOMETHING_ELSE",
@@ -2429,7 +2752,9 @@ class FakePbxWebSocket implements PbxWebSocketLike {
   }
 }
 
-function fakePbxWebSocketFactory(created: FakePbxWebSocket[]): PbxWebSocketFactory {
+function fakePbxWebSocketFactory(
+  created: FakePbxWebSocket[],
+): PbxWebSocketFactory {
   return (url: string) => {
     const socket = new FakePbxWebSocket();
     socket.url = url;
@@ -2491,7 +2816,9 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => { received.push(event); },
+      (event) => {
+        received.push(event);
+      },
       (error) => errors.push(error),
     );
     client.connect();
@@ -2512,7 +2839,9 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => { received.push(event); },
+      (event) => {
+        received.push(event);
+      },
       (error) => errors.push(error),
     );
     client.connect();
@@ -2537,7 +2866,9 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     const client = new AriEventStreamClient(
       config,
       fakePbxWebSocketFactory(sockets),
-      (event) => { received.push(event); },
+      (event) => {
+        received.push(event);
+      },
       (error) => errors.push(error),
     );
     client.connect();
@@ -2856,7 +3187,11 @@ describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transpo
       callAuthorityToken: "token-1",
       lineCapability: FIXTURE_LINE_CAPABILITY,
     }));
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     await controller.handleEvent(
       inboundStasisStart("chan-1", "0288001000", "0912345678"),
     );
@@ -2864,7 +3199,8 @@ describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transpo
   }
 
   it("forwards a valid MEDIA_START through the controller and fires onReady with the correlated sessionId", async () => {
-    const { controller, connectionId } = await admittedControllerAndConnection();
+    const { controller, connectionId } =
+      await admittedControllerAndConnection();
     const ws = new FakePbxWebSocket();
     const ready = vi.fn();
     new ExternalMediaSocket(connectionId, ws, controller, { onReady: ready });
@@ -2883,7 +3219,8 @@ describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transpo
   });
 
   it("never forwards inbound binary audio before MEDIA_START is confirmed, and forwards it correctly afterward", async () => {
-    const { controller, connectionId } = await admittedControllerAndConnection();
+    const { controller, connectionId } =
+      await admittedControllerAndConnection();
     const ws = new FakePbxWebSocket();
     const inbound = vi.fn();
     new ExternalMediaSocket(connectionId, ws, controller, {
@@ -2908,7 +3245,8 @@ describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transpo
   });
 
   it("queues outbound audio while MEDIA_XOFF is asserted and flushes it in order on MEDIA_XON (backpressure)", async () => {
-    const { controller, connectionId } = await admittedControllerAndConnection();
+    const { controller, connectionId } =
+      await admittedControllerAndConnection();
     const ws = new FakePbxWebSocket();
     const mediaSocket = new ExternalMediaSocket(connectionId, ws, controller);
     ws.fire("message", {

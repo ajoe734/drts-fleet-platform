@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
 import type {
   VoiceCapabilityTokenClaims,
@@ -34,6 +34,8 @@ import {
   type ResolvedVoiceLineScope,
   type TrustedCallAdmission,
 } from "./voice-line-scope.service";
+
+import { VoicePolicyService } from "./voice-policy.service";
 
 export interface PbxTrustedCallAdmission extends TrustedCallAdmission {
   /** The stable identity of the call ATTEMPT itself (Asterisk's own
@@ -539,6 +541,10 @@ export class VoicePbxAdmissionService {
     private readonly lineScope: VoiceLineScopeService,
     private readonly repository: VoiceBookingRepository,
     private readonly capabilityIssuer: VoiceCapabilityService,
+    // Normal Nest composition injects the shared process/line policy. Legacy
+    // direct constructors still enforce the mandatory transactional global flag.
+    @Optional()
+    private readonly policy: VoicePolicyService = new VoicePolicyService(),
   ) {}
 
   private getIssuer(): string {
@@ -643,6 +649,7 @@ export class VoicePbxAdmissionService {
           tx,
           session.sessionId,
           admission,
+          resolved,
         );
         return { session, carrierLegId };
       },
@@ -683,27 +690,27 @@ export class VoicePbxAdmissionService {
       scopes: ["session_execute"] as const,
     });
 
-    const recordingEligibility = resolveRecordingEligibility(
-      session.recordingPolicy,
-      {
-        brandId: resolved.resourceScope.brandId,
-        providerAccountId: resolved.lineBinding.providerAccountId,
-        lineBindingId: resolved.lineBinding.lineBindingId,
-      },
-      new Date(),
-    );
+    const recordingEligibility = carrierLegId
+      ? resolveRecordingEligibility(
+          session.recordingPolicy,
+          {
+            brandId: resolved.resourceScope.brandId,
+            providerAccountId: resolved.lineBinding.providerAccountId,
+            lineBindingId: resolved.lineBinding.lineBindingId,
+          },
+          new Date(),
+        )
+      : ({ eligible: false, reason: "carrier_leg_unavailable" } as const);
     const recordingNotice = recordingEligibility.eligible
       ? readRecordingNoticeAsset(session.recordingPolicy)
       : undefined;
     if (!recordingEligibility.eligible) {
       this.logger.log(
-        `PBX call admitted without recording: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} -> sessionId=${session.sessionId} reason=${recordingEligibility.reason}`,
+        `PBX call admitted without recording: reason=${recordingEligibility.reason}`,
       );
     }
 
-    this.logger.log(
-      `PBX call admitted: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} dnis=${admission.dnis} -> sessionId=${session.sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
-    );
+    this.logger.log("PBX call admitted.");
 
     return {
       sessionId: session.sessionId,
@@ -723,12 +730,34 @@ export class VoicePbxAdmissionService {
     tx: VoiceQueryExecutor,
     voiceSessionId: string,
     admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
   ): Promise<string | undefined> {
     const identity = [
       admission.providerAccountId,
       admission.providerCallId,
       voiceSessionId,
     ];
+    const readActiveLeg = async (): Promise<string | undefined> => {
+      const existing = await tx.query<{ leg_id: string }>(
+        `SELECT leg_id FROM voice.call_leg
+         WHERE provider_account_id = $1 AND provider_leg_id = $2
+           AND voice_session_id = $3 AND leg_role = 'inbound_carrier'
+           AND ended_at IS NULL FOR SHARE`,
+        identity,
+      );
+      return existing.rows[0]?.leg_id;
+    };
+    // The durable session alone does not prove an in-flight carrier call.
+    // Only its own active leg may bypass the new-call stop gate. A missing,
+    // foreign or retired leg must not mint fresh authority (or be recreated)
+    // while admission is stopped or the shared state cannot be read.
+    const activeLegId = await readActiveLeg();
+    if (activeLegId) return activeLegId;
+    await this.policy.assertPbxAdmissionAllowed(tx, {
+      brandId: resolved.resourceScope.brandId,
+      lineId: resolved.lineBinding.lineBindingId,
+      dnis: admission.dnis,
+    });
     const inserted = await tx.query<{ leg_id: string }>(
       `INSERT INTO voice.call_leg
         (provider_account_id, provider_leg_id, voice_session_id, leg_role, started_at)
@@ -741,14 +770,7 @@ export class VoicePbxAdmissionService {
 
     // A separate statement can see an insertion which won the concurrent
     // conflict. Scope, role and live status are immutable for a replay.
-    const existing = await tx.query<{ leg_id: string }>(
-      `SELECT leg_id FROM voice.call_leg
-       WHERE provider_account_id = $1 AND provider_leg_id = $2
-         AND voice_session_id = $3 AND leg_role = 'inbound_carrier'
-         AND ended_at IS NULL`,
-      identity,
-    );
-    return existing.rows[0]?.leg_id;
+    return readActiveLeg();
   }
 
   private getRouteProfileId(): string {
@@ -1210,6 +1232,14 @@ export class VoicePbxAdmissionService {
       session = existingSession;
       await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
     } else {
+      // Replay of an already-authorized session is handled above. New calls
+      // must pass both the process/line policy and shared stop authority before
+      // ANY CRM/session/ledger write or credential can be created.
+      await this.policy.assertPbxAdmissionAllowed(tx, {
+        brandId: resolved.resourceScope.brandId,
+        lineId: resolved.lineBinding.lineBindingId,
+        dnis: admission.dnis,
+      });
       const callId = this.deriveCallId(admission);
       const routeProfile = await this.ensureRouteProfile(tx);
       const createdCrmRow = await this.ensureCrmCallRow(tx, callId);

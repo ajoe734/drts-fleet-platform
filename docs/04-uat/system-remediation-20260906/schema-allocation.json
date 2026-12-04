@@ -234,6 +234,13 @@
       "scope": "Append only V0145 to passenger_app_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards.",
       "detail_ref": ".local/voice-native-sip-gcp-20261130/recovery-20261201/UV-RAG-001-MIGRATION-REGISTRY-20261201/verification.md",
       "reason": "Registers V0145__passenger_knowledge_corpus.sql for UV-RAG-001 at pinned PR #3509 candidate 47787523f04e6466bf21c5c617c6a621079e60f4. Fresh origin/dev d6a1638e2a56f8ab8c60631863a91eb19add0692 ends at V0144. All fetched/local ref histories and existing worktree registries were checked: no competing V0145 reservation or differently named V0145 migration was found. This helper repairs the parent's omitted registry write scope only; it does not change the original UV-RAG-001 contract, approve its implementation, or satisfy its pending review, CI or runtime acceptance. The parent must incorporate the merged reservation and rerun both unchanged guards before handing off its updated exact SHA."
+    },
+    {
+      "amended_by_task_id": "UV-PBX-004-ADMISSION-KILL-SWITCH",
+      "amended_at": "2026-12-04",
+      "scope": "Append only V0146__voice_pbx_admission_stop.sql to voice_callback_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards untouched.",
+      "detail_ref": ".local/uv-pbx-004-admission-kill-switch-20261204/supervisor-v0146-scope.json",
+      "reason": "Registers V0146__voice_pbx_admission_stop.sql atomically in PR #3581 on top of reviewed candidate e3e18948535a8a1b6e5b1d2bd9962bcdf18c7e13 (base origin/dev 508f7f9d70e29b69e2dd2d92ea9e038c657c55a3, where dev ends at V0145 and the supervisor audit of all 174 open dev-based PR heads confirmed V0146 is used exclusively by PR #3581). Appended to existing voice_callback_allocations rather than voice_application_allocations because push-channel-sd-20261006.test.ts pins voice_application_allocations length to 3, whereas voice_callback_allocations is already included in all three unchanged guard suites for version uniqueness, exact on-disk filename match, and maximum reserved version."
     }
   ],
   "voice_application_allocations": [
@@ -328,6 +335,23 @@
         "Existing rows retain null create-receipt fields; no missing historical command or consent evidence is fabricated."
       ],
       "description": "Recover a committed callback create result after a lost response or closed call while retaining the original task and terminal state."
+    },
+    {
+      "task_id": "UV-PBX-004-ADMISSION-KILL-SWITCH",
+      "version": "V0146",
+      "migration_filename": "V0146__voice_pbx_admission_stop.sql",
+      "domain": "voice_pbx_admission_stop",
+      "target_schema": "admin",
+      "primary_tables": [],
+      "modifies_existing_tables": ["admin.feature_flags"],
+      "referenced_tables": ["admin.feature_flags"],
+      "table_invariants": [
+        "Seeds the global admin.feature_flags row (flag_key = 'voice.admissionStopped', enabled = true, tenant_id IS NULL) via INSERT ... ON CONFLICT (flag_key) WHERE tenant_id IS NULL DO NOTHING, matching the existing V0031 partial unique index.",
+        "Starts stopped (enabled = true) and never overwrites an operator's persisted choice on migration retry; authorized operators toggle the global flag via the existing /admin/flags FeatureFlagsService flow.",
+        "VoicePolicyService.assertPbxAdmissionAllowed reads this global row with FOR SHARE inside the admission transaction and fails closed on missing row or read error; existing admitted calls and authorized durable receipts are unaffected."
+      ],
+      "description": "Seeds the shared fail-closed global PBX admission kill-switch flag (voice.admissionStopped) in admin.feature_flags without adding new tables or altering existing columns.",
+      "downstream_tasks": []
     }
   ],
   "additional_allocations": [
@@ -753,9 +777,7 @@
       "migration_filename": "V0143__first_party_passenger_notification_delivery.sql",
       "domain": "passenger_first_party_notification_delivery",
       "target_schema": "mobility",
-      "primary_tables": [
-        "mobility.phase1_first_party_notification_sequences"
-      ],
+      "primary_tables": ["mobility.phase1_first_party_notification_sequences"],
       "modifies_existing_tables": [
         "mobility.phase1_first_party_notification_delivery_contexts"
       ],
