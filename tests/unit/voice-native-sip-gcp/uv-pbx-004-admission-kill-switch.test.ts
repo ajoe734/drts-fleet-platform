@@ -512,3 +512,65 @@ describe("UV-PBX-004 shared admission stop", () => {
     expect(h.mutations.length).toBe(before);
   });
 });
+
+describe("UV-PBX-004-BOOKING-COMMAND-STOP shared command-mutation stop", () => {
+  it("reuses the same FOR SHARE flag read used by admission to stop a new command mutation", async () => {
+    const h = harness();
+    const policy = new VoicePolicyService();
+    const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+    await h.flags.updateFlag(flagKey, true);
+    await expect(
+      policy.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+  });
+
+  it("allows a new command mutation once the shared flag is explicitly off", async () => {
+    const h = harness();
+    const policy = new VoicePolicyService();
+    const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+    await h.flags.updateFlag(flagKey, false);
+    await expect(
+      policy.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each(["failing", "missing", "duplicates", "malformed"] as const)(
+    "fails closed on %s shared state before any mutation",
+    async (kind) => {
+      const h = harness();
+      if (kind === "malformed") h.authority.enabled = "false";
+      else h.authority[kind] = true;
+      const policy = new VoicePolicyService();
+      const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+      const failure = await policy
+        .assertCommandMutationAllowed(tx, { brandId: binding.brandId })
+        .catch((error: Error) => error);
+      expect(failure).toMatchObject({
+        code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+      });
+      expect(String(failure)).not.toContain("secret-fixture");
+      expect(h.mutations).toEqual([]);
+    },
+  );
+
+  it.each(["global", "brand"] as const)(
+    "retains the local %s kill switch even with an authorized shared no-stop",
+    async (scope) => {
+      const h = harness();
+      const policy = new VoicePolicyService();
+      const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+      await h.flags.updateFlag(flagKey, false);
+      policy.activateKillSwitch({
+        scope,
+        scopeId: scope === "global" ? "all" : binding.brandId,
+        reason: "fixture-stop",
+        activatedBy: "fixture-operator",
+      });
+      await expect(
+        policy.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+      ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+      expect(h.mutations).toEqual([]);
+    },
+  );
+});

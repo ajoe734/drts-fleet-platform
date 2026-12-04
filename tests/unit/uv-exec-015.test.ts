@@ -18,6 +18,8 @@ import { VoiceBookingModule } from "../../apps/api/src/modules/voice-booking/voi
 import { VoiceEvidenceService } from "../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { SigningKeyRing } from "../../apps/api/src/common/auth/signing-key-ring";
 import { VoiceApiClient } from "../../apps/voice-media-worker/src/server/voice-api-client";
+import { VoicePolicyService } from "../../apps/api/src/modules/voice-booking/voice-policy.service";
+import type { VoiceQueryExecutor } from "../../apps/api/src/modules/voice-booking/voice-booking.repository";
 
 function replayHarness(status: "pending" | "succeeded" | "rejected") {
   const f = voiceCommandFixture();
@@ -65,6 +67,240 @@ function replayHarness(status: "pending" | "succeeded" | "rejected") {
   );
   return { ...f, repository, access, commands, receipt };
 }
+
+/** Drives the real `acceptNew` transaction (lock queries, the shared
+ * admission-stop flag read, and the final receipt/proof/outbox inserts) end
+ * to end through `VoiceBookingCommandService.accept`, rather than mocking
+ * the service's own methods. Only the SQL text distinguishes a lock/flag
+ * read from a write so a stopped flag can be asserted to write nothing. */
+function mutationStopHarness() {
+  const f = voiceCommandFixture();
+  const authority = { enabled: false as unknown, failing: false };
+  let committedCommandId: string | undefined;
+  const mutations: string[] = [];
+  const session = {
+    ...f.authority,
+    voiceSessionId: f.request.voiceSessionId,
+    callId: f.callId,
+    dialogState: "confirming",
+    mediaState: "active",
+    controlOwner: "ai",
+    commitStatus: "none",
+    sessionVersion: f.request.sessionVersion,
+    inputEpoch: f.request.inputEpoch,
+    pendingInput: false,
+    lastResolvedInputEpoch: f.request.inputEpoch,
+    lastAppliedControlSequence: f.request.controlCutoff.controlSequence,
+  };
+  const intent = {
+    intentId: f.request.intentId,
+    voiceSessionId: f.request.voiceSessionId,
+    action: "create_owned_order" as const,
+    currentDraftVersion: f.request.draftVersion,
+    boundOrderId: null,
+  };
+  const confirmation = {
+    confirmationId: f.request.confirmationId,
+    voiceSessionId: f.request.voiceSessionId,
+    intentId: f.request.intentId,
+    draftVersion: f.request.draftVersion,
+    action: "create_owned_order" as const,
+    state: "accepted" as const,
+    snapshotHash: f.request.snapshotHash,
+    inputEpoch: f.request.inputEpoch,
+    leaseEpoch: f.request.leaseEpoch,
+    mediaEpoch: f.request.controlCutoff.mediaEpoch,
+    controlSequence: f.request.controlCutoff.controlSequence,
+    confirmedAt: f.now,
+    readbackCompletedEventId: "fixture-readback-event",
+    consumedCommandId: null,
+    expiresAt: f.expiry,
+    recordingCheckpointId: f.checkpointId,
+    readbackPlaybackId: f.playbackId,
+  };
+  const draft = {
+    intentId: f.request.intentId,
+    draftVersion: f.request.draftVersion,
+    canonicalSnapshot: f.snapshot,
+    snapshotHash: f.request.snapshotHash,
+  };
+  const checkpoint = {
+    checkpointId: f.checkpointId,
+    callId: f.callId,
+    coverage: {
+      snapshotHash: f.request.snapshotHash,
+      readbackPlaybackId: f.playbackId,
+    },
+    verifiedAt: f.now,
+  };
+  const scope = {
+    scopeId: f.scopeId,
+    brandId: f.authority.brandId,
+    status: "active" as const,
+    version: 1,
+    runtimeMapping: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+    },
+  };
+  const event = {
+    sequence: 1,
+    mediaEpoch: 0,
+    providerAccountId: f.authority.providerAccountId,
+    sourceEventId: "fixture-event-source",
+  };
+  const receiptFor = (id: string) => ({
+    commandId: id,
+    intentId: f.request.intentId,
+    status: "pending" as const,
+    orderId: null,
+    payloadHash: voiceCommandPayloadHash(f.request),
+  });
+  const query = vi.fn(async (sql: string, values: unknown[] = []) => {
+    const text = sql.replace(/\s+/g, " ").trim();
+    if (text.startsWith("SET LOCAL")) return { rows: [], rowCount: 0 };
+    if (text.includes("FROM admin.feature_flags")) {
+      expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      if (authority.failing)
+        throw new Error("secret-fixture-connection-string");
+      return { rows: [{ enabled: authority.enabled }], rowCount: 1 };
+    }
+    if (text.endsWith("FOR UPDATE") || text.endsWith("FOR SHARE"))
+      return { rows: [], rowCount: 0 };
+    if (text.startsWith("INSERT INTO voice.command_receipt"))
+      committedCommandId = values[0] as string;
+    if (/^(INSERT|UPDATE|DELETE)/.test(text)) {
+      mutations.push(text);
+      return { rows: [], rowCount: 1 };
+    }
+    throw new Error(`Unexpected SQL in fixture: ${text}`);
+  });
+  const repository = {
+    withTransaction: async (
+      work: (tx: VoiceQueryExecutor) => Promise<unknown>,
+    ) => work({ query } as unknown as VoiceQueryExecutor),
+    findSessionById: vi.fn(async () => session as never),
+    findIntentById: vi.fn(async () => intent as never),
+    findReceiptByActionKey: vi.fn(async () =>
+      committedCommandId ? (receiptFor(committedCommandId) as never) : null,
+    ),
+    findReceiptById: vi.fn(async (id: string) =>
+      committedCommandId === id ? (receiptFor(id) as never) : null,
+    ),
+    findActiveConfirmation: vi.fn(async () => confirmation as never),
+    findDraftRevision: vi.fn(async () => draft as never),
+    findResourceScopeById: vi.fn(async () => scope as never),
+    findRecordingCheckpointById: vi.fn(async () => checkpoint as never),
+    listSessionEvents: vi.fn(async () => [event] as never),
+  };
+  const evidence = { requireCheckpoint: vi.fn(async () => checkpoint) };
+  const products = {
+    getRuntimeServiceProductByType: () => ({
+      active: true,
+      timing: "realtime",
+      updatedAt: "product-v1",
+    }),
+    assertRuntimeProfileServiceProductActive: () => ({
+      updatedAt: "policy-v1",
+    }),
+  };
+  const areas = { evaluate: () => f.snapshot.bookingQualification.serviceArea };
+  const access = {
+    authorizeRead: vi.fn(async () => f.authority),
+    authorizeAccept: vi.fn(async () => f.authority),
+    credentialForCommand: vi.fn(() => {
+      throw new Error("not needed");
+    }),
+  };
+  const policy = new VoicePolicyService();
+  const commands = new VoiceBookingCommandService(
+    repository as never,
+    evidence as never,
+    products as never,
+    areas as never,
+    access,
+    policy,
+  );
+  return { f, authority, mutations, commands, access, policy, repository };
+}
+
+describe("UV-PBX-004-BOOKING-COMMAND-STOP command mutation stop", () => {
+  it("RED: rejects a brand-new command once the shared global flag is stopped, writing no receipt, proof, or outbox", async () => {
+    const h = mutationStopHarness();
+    h.authority.enabled = true;
+    await expect(
+      h.commands.accept("reader", h.f.request),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+    expect(
+      await h.commands.query(
+        "reader",
+        h.f.request.voiceSessionId,
+        h.f.request.intentId,
+      ),
+    ).toBeNull();
+  });
+
+  it("GREEN: the same already-admitted AI session still commits its command once the flag is off", async () => {
+    const h = mutationStopHarness();
+    h.authority.enabled = false;
+    const accepted = await h.commands.accept("reader", h.f.request);
+    expect(accepted.status).toBe("pending");
+    expect(
+      h.mutations.some((sql) =>
+        sql.startsWith("INSERT INTO voice.command_receipt"),
+      ),
+    ).toBe(true);
+    expect(
+      h.mutations.some((sql) =>
+        sql.startsWith("INSERT INTO voice.booking_command_proof"),
+      ),
+    ).toBe(true);
+    expect(
+      h.mutations.some((sql) => sql.startsWith("INSERT INTO voice.work_item")),
+    ).toBe(true);
+  });
+
+  it("replays an already-accepted receipt even after the flag stops later, without re-entering the command gate", async () => {
+    const h = mutationStopHarness();
+    h.authority.enabled = false;
+    const accepted = await h.commands.accept("reader", h.f.request);
+    h.authority.enabled = true;
+    h.access.authorizeAccept.mockClear();
+    const before = h.mutations.length;
+    const replayed = await h.commands.accept("reader", h.f.request);
+    expect(replayed).toEqual(accepted);
+    expect(h.access.authorizeAccept).not.toHaveBeenCalled();
+    expect(h.mutations.length).toBe(before);
+  });
+
+  it("fails closed when the shared flag state can't be verified, same as a stop, without leaking connection details", async () => {
+    const h = mutationStopHarness();
+    h.authority.failing = true;
+    const failure = await h.commands
+      .accept("reader", h.f.request)
+      .catch((error: Error) => error);
+    expect(failure).toMatchObject({
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+    });
+    expect(String(failure)).not.toContain("secret-fixture");
+    expect(h.mutations).toEqual([]);
+  });
+
+  it("also stops via the local in-memory kill switch even when the shared flag allows", async () => {
+    const h = mutationStopHarness();
+    h.authority.enabled = false;
+    h.policy.activateKillSwitch({
+      scope: "global",
+      reason: "fixture-stop",
+      activatedBy: "fixture-operator",
+    });
+    await expect(
+      h.commands.accept("reader", h.f.request),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+  });
+});
 
 describe("UV-EXEC-015 command boundary", () => {
   it("limits executor authority to the pending command's exact immutable checkpoint", async () => {

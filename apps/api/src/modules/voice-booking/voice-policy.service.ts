@@ -548,6 +548,31 @@ export class VoicePolicyService {
   // 5. Admission Kill Switch & Emergency Suspension (SD §13.2, §15.2, §15.4, UV-AC-030)
   // ============================================================================
 
+  /** Shared by admission and by an already-admitted session's new command
+   * mutation: both read the same row with FOR SHARE, so either orders
+   * correctly against the admin flag's UPDATE. Never falls back to an
+   * in-memory/default value, and never leaks SQL, connection details, or
+   * caller identifiers from a failed read. */
+  private async readAdmissionStopFlag(
+    tx: VoiceQueryExecutor,
+    unavailable: { code: string; message: string },
+  ): Promise<boolean> {
+    let enabled: unknown;
+    try {
+      const result = await tx.query<{ enabled: boolean }>(
+        `SELECT enabled FROM admin.feature_flags
+         WHERE flag_key = $1 AND tenant_id IS NULL FOR SHARE`,
+        [VOICE_ADMISSION_STOP_FLAG],
+      );
+      if (result.rows.length === 1) enabled = result.rows[0]?.enabled;
+    } catch {
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    }
+    if (typeof enabled !== "boolean")
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    return enabled;
+  }
+
   /** Called only before creating a NEW PBX session. The shared flag is read
    * through the admission transaction, not a replica's cache. FOR SHARE orders
    * admission against the existing admin flag UPDATE: an admitted transaction
@@ -564,35 +589,41 @@ export class VoicePolicyService {
         "VOICE_PBX_ADMISSION_STOPPED",
         "New voice admission is stopped.",
       );
-    let enabled: unknown;
-    try {
-      const result = await tx.query<{ enabled: boolean }>(
-        `SELECT enabled FROM admin.feature_flags
-         WHERE flag_key = $1 AND tenant_id IS NULL FOR SHARE`,
-        [VOICE_ADMISSION_STOP_FLAG],
-      );
-      if (result.rows.length === 1) enabled = result.rows[0]?.enabled;
-    } catch {
-      // Never leak SQL, connection details, or caller identifiers from a failed
-      // authority read, and never fall back to an in-memory/default flag.
-      throw new ApiRequestError(
-        503,
-        "VOICE_PBX_STOP_STATE_UNAVAILABLE",
-        "Voice admission control is unavailable.",
-      );
-    }
-    if (typeof enabled !== "boolean")
-      throw new ApiRequestError(
-        503,
-        "VOICE_PBX_STOP_STATE_UNAVAILABLE",
-        "Voice admission control is unavailable.",
-      );
+    const enabled = await this.readAdmissionStopFlag(tx, {
+      code: "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+      message: "Voice admission control is unavailable.",
+    });
     if (enabled || this.isKillSwitchActive(input).active)
       throw new ApiRequestError(
         503,
         "VOICE_PBX_ADMISSION_STOPPED",
         "New voice admission is stopped.",
       );
+  }
+
+  /** Called inside an already-admitted AI session's own command transaction,
+   * after its receipt-replay branch is handled and before the first new
+   * mutation (UV-PBX-004-BOOKING-COMMAND-STOP). Reuses the same global stop
+   * flag and FOR SHARE read as `assertPbxAdmissionAllowed`, so one authority
+   * stops both a fresh admission and a fresh command from an already-admitted
+   * session. Existing accepted receipts, their replay, and human/callback
+   * handling never call this and are never blocked by it. */
+  async assertCommandMutationAllowed(
+    tx: VoiceQueryExecutor,
+    input: { brandId: string },
+  ): Promise<void> {
+    const stopped = () =>
+      new ApiRequestError(
+        503,
+        "VOICE_COMMAND_MUTATION_STOPPED",
+        "New voice command mutation is stopped.",
+      );
+    if (this.isKillSwitchActive(input).active) throw stopped();
+    const enabled = await this.readAdmissionStopFlag(tx, {
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+      message: "Voice command control is unavailable.",
+    });
+    if (enabled || this.isKillSwitchActive(input).active) throw stopped();
   }
 
   activateKillSwitch(params: {
