@@ -2849,4 +2849,482 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
       f.route.close();
     }
   });
+
+  it.each([false, true])(
+    "R3: real coordinator retains genuine second utterance across delayed provider events; startDelayedPastQuiet=%s",
+    async (delayed) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        statusText: "司機已接單，預計 7 分鐘到達",
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-r3-start-1",
+          item_id: "r3-first",
+          audio_start_ms: 0,
+        });
+        await vi.waitFor(() =>
+          expect(f.api.recordControlEvent).toHaveBeenCalledOnce(),
+        );
+        // 400ms quiet exceeds configured 300ms server_vad silence_duration_ms.
+        for (let n = 0; n < 20; n += 1) f.route.handleInboundAudio(QUIET_FRAME);
+        for (let n = 0; n < 5; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+        if (delayed) f.route.handleInboundAudio(QUIET_FRAME);
+
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-r3-stop-1",
+          item_id: "r3-first",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-r3-start-2",
+          item_id: "r3-second",
+          audio_start_ms: 500,
+        });
+        if (!delayed) f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-r3-stop-2",
+          item_id: "r3-second",
+          audio_end_ms: 600,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-r3-tx-2",
+          item_id: "r3-second",
+          content_index: 0,
+          transcript: "更正目的地為板橋車站",
+        });
+        f.proposeAndComplete("resp-r3-second");
+
+        await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        expect(f.beginSpy).toHaveBeenCalledTimes(2);
+        expect(f.api.recordControlEvent).toHaveBeenCalledTimes(2);
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(f.observedRequests[0]?.verifiedInput).toMatchObject({
+          sessionId: f.sessionId,
+          inputEpoch: 2,
+          mediaEpoch: 0,
+        });
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "R3: rejects late first-item transcript and response after newer local utterance finishes; newerLocalUtterance=%s",
+    async (superseded) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        statusText: "司機已接單，預計 7 分鐘到達",
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-r3-old-start-1",
+          item_id: "r3-old-first",
+          audio_start_ms: 0,
+        });
+        await vi.waitFor(() =>
+          expect(f.api.recordControlEvent).toHaveBeenCalledOnce(),
+        );
+        for (let n = 0; n < 20; n += 1) f.route.handleInboundAudio(QUIET_FRAME);
+        if (superseded) {
+          for (let n = 0; n < 5; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+          f.route.handleInboundAudio(QUIET_FRAME);
+        }
+
+        // Delayed stop/transcript/response for the first item arrive before any second start.
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-r3-old-stop-1",
+          item_id: "r3-old-first",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-r3-old-tx-1",
+          item_id: "r3-old-first",
+          content_index: 0,
+          transcript: "查詢狀態 r3-old-first",
+        });
+        f.proposeAndComplete("resp-r3-old-first");
+
+        if (superseded) {
+          await vi.waitFor(() =>
+            expect(f.api.recordControlEvent).toHaveBeenCalledTimes(2),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          expect(f.beginSpy).toHaveBeenCalledTimes(2);
+          expect(f.api.persistDialogueSnapshot).not.toHaveBeenCalled();
+          expect(f.sent).toHaveLength(0);
+
+          // Subsequent delayed events for the second utterance must still succeed on epoch 2.
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_started",
+            event_id: "evt-r3-old-start-2",
+            item_id: "r3-old-second",
+            audio_start_ms: 500,
+          });
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: "evt-r3-old-stop-2",
+            item_id: "r3-old-second",
+            audio_end_ms: 600,
+          });
+          f.transport.serverEvent({
+            type: "conversation.item.input_audio_transcription.completed",
+            event_id: "evt-r3-old-tx-2",
+            item_id: "r3-old-second",
+            content_index: 0,
+            transcript: "查詢最新狀態",
+          });
+          f.proposeAndComplete("resp-r3-old-second");
+
+          await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+          expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+          expect(f.observedRequests[0]?.verifiedInput).toMatchObject({
+            sessionId: f.sessionId,
+            inputEpoch: 2,
+          });
+        } else {
+          await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+          expect(f.beginSpy).toHaveBeenCalledTimes(1);
+          expect(f.api.recordControlEvent).toHaveBeenCalledTimes(1);
+          expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        }
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "R3: reconciles multiple delayed utterances A -> B -> C without mis-binding superseded items; firstStartDelayed=%s",
+    async (firstStartDelayed) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        statusText: "司機已接單，預計 3 分鐘到達",
+      });
+      try {
+        await f.ready();
+        // Utterance A
+        f.route.handleInboundAudio(LOUD_FRAME);
+        if (!firstStartDelayed) {
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_started",
+            event_id: "evt-multi-start-a",
+            item_id: "multi-a",
+            audio_start_ms: 0,
+          });
+        }
+        await vi.waitFor(() =>
+          expect(f.api.recordControlEvent).toHaveBeenCalledTimes(1),
+        );
+
+        // 400ms quiet -> Utterance B
+        for (let n = 0; n < 20; n += 1) f.route.handleInboundAudio(QUIET_FRAME);
+        for (let n = 0; n < 5; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+        await vi.waitFor(() =>
+          expect(f.api.recordControlEvent).toHaveBeenCalledTimes(2),
+        );
+
+        // 400ms quiet -> Utterance C (with an intra-utterance 20ms pause inside C)
+        for (let n = 0; n < 20; n += 1) f.route.handleInboundAudio(QUIET_FRAME);
+        for (let n = 0; n < 3; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+        f.route.handleInboundAudio(QUIET_FRAME);
+        for (let n = 0; n < 2; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+        f.route.handleInboundAudio(QUIET_FRAME);
+        await vi.waitFor(() =>
+          expect(f.api.recordControlEvent).toHaveBeenCalledTimes(3),
+        );
+
+        // Now deliver all delayed provider events in FIFO stream order.
+        if (firstStartDelayed) {
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_started",
+            event_id: "evt-multi-start-a",
+            item_id: "multi-a",
+            audio_start_ms: 0,
+          });
+        }
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-multi-stop-a",
+          item_id: "multi-a",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-multi-tx-a",
+          item_id: "multi-a",
+          content_index: 0,
+          transcript: "舊查詢 A",
+        });
+        f.proposeAndComplete("resp-multi-a");
+
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-multi-start-b",
+          item_id: "multi-b",
+          audio_start_ms: 500,
+        });
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-multi-stop-b",
+          item_id: "multi-b",
+          audio_end_ms: 600,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-multi-tx-b",
+          item_id: "multi-b",
+          content_index: 0,
+          transcript: "被覆蓋的查詢 B",
+        });
+        f.proposeAndComplete("resp-multi-b");
+
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(f.api.persistDialogueSnapshot).not.toHaveBeenCalled();
+        expect(f.sent).toHaveLength(0);
+
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-multi-start-c",
+          item_id: "multi-c",
+          audio_start_ms: 1_000,
+        });
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-multi-stop-c",
+          item_id: "multi-c",
+          audio_end_ms: 1_100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-multi-tx-c",
+          item_id: "multi-c",
+          content_index: 0,
+          transcript: "最終查詢 C",
+        });
+        f.proposeAndComplete("resp-multi-c");
+
+        await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        expect(f.beginSpy).toHaveBeenCalledTimes(3);
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(f.api.persistDialogueSnapshot.mock.calls[0]?.[2]).toMatchObject({
+          inputEpoch: 3,
+        });
+        expect(f.observedRequests).toHaveLength(1);
+        expect(f.observedRequests[0]?.verifiedInput).toMatchObject({
+          sessionId: f.sessionId,
+          inputEpoch: 3,
+        });
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it("R3: durably invalidates prior readback/confirmation/status reuse immediately on newer local speech before delayed provider events arrive", async () => {
+    const f = buildComposedRouteFixture({
+      tool: "get_bound_booking_status",
+      statusText: "司機已接單，預計 6 分鐘到達",
+    });
+    const readbackRender = vi.fn(async () => makeCarrierWav(1));
+    const readbackAuthority = createNativeBookingReadbackAuthority(
+      f.api as never,
+      readbackRender,
+    );
+    const receiptRenderer = createNativeBookingReceiptRenderer(
+      f.api as never,
+      readbackRender,
+    );
+    try {
+      await f.ready();
+      // Turn 1 completes and resolves inputEpoch 1 cleanly.
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-inv-start-1",
+        item_id: "inv-item-1",
+        audio_start_ms: 0,
+      });
+      f.route.handleInboundAudio(QUIET_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_stopped",
+        event_id: "evt-inv-stop-1",
+        item_id: "inv-item-1",
+        audio_end_ms: 100,
+      });
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-inv-tx-1",
+        item_id: "inv-item-1",
+        content_index: 0,
+        transcript: "查詢訂單狀態",
+      });
+      f.proposeAndComplete("resp-inv-1");
+      await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+      const epoch1Input = f.observedRequests[0]!.verifiedInput!;
+      expect(epoch1Input.inputEpoch).toBe(1);
+
+      // Turn 2 starts, then 400ms silence passes, then Turn 3 starts locally while Turn 2's stop is still delayed.
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-inv-start-2",
+        item_id: "inv-item-2",
+        audio_start_ms: 200,
+      });
+      await vi.waitFor(() =>
+        expect(f.api.recordControlEvent).toHaveBeenCalledTimes(2),
+      );
+      for (let n = 0; n < 20; n += 1) f.route.handleInboundAudio(QUIET_FRAME);
+      for (let n = 0; n < 5; n += 1) f.route.handleInboundAudio(LOUD_FRAME);
+      f.route.handleInboundAudio(QUIET_FRAME);
+
+      // Durable speech.started for Turn 3 must fire BEFORE delayed stop(inv-item-2) arrives.
+      await vi.waitFor(() =>
+        expect(f.api.recordControlEvent).toHaveBeenCalledTimes(3),
+      );
+      const { session } = await f.api.getSession();
+      expect(session.inputEpoch).toBe(3);
+      expect(session.pendingInput).toBe(true);
+
+      // Attempting to reuse epoch 1's readback or receipt authority must fail closed immediately.
+      const staleReadback = await readbackAuthority(
+        {
+          sessionId: f.sessionId,
+          responseId: "resp-stale-readback",
+          proposals: [
+            {
+              kind: "tool_proposal",
+              responseId: "resp-stale-readback",
+              itemId: "tool-rb",
+              callId: "call-rb",
+              proposal: { name: "prepare_booking_readback", args: {} },
+            },
+          ],
+          verifiedInput: epoch1Input,
+        },
+        new AbortController().signal,
+      );
+      expect(staleReadback).toBeUndefined();
+
+      const staleReceipt = await receiptRenderer(
+        {
+          sessionId: f.sessionId,
+          resourceScopeId: f.binding.resourceScopeId,
+          routeProfileVersion: f.binding.routeProfileVersion,
+          leaseEpoch: f.binding.leaseEpoch,
+          sessionVersion: epoch1Input.sessionVersion - 1,
+          inputEpoch: epoch1Input.inputEpoch,
+          draftVersion: 1,
+          mediaEpoch: 0,
+          controlSequence: 1,
+        },
+        {
+          commandId: "cmd-1",
+          orderId: "bound-order-1",
+          status: "succeeded",
+          resultVersion: 2,
+        },
+        new AbortController().signal,
+      );
+      expect(staleReceipt).toBeUndefined();
+      expect(readbackRender).not.toHaveBeenCalled();
+    } finally {
+      f.route.close();
+    }
+  });
+
+  it.each([
+    ["below-vad-window", 14, 1],
+    ["at-vad-window", 15, 2],
+  ] as const)(
+    "R3: respects provider 300ms silence_duration_ms boundary (%s: %d quiet frames)",
+    async (mode, quietFrames, expectedBegins) => {
+      const f = buildComposedRouteFixture({
+        tool: "check_booking_eligibility",
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: `evt-win-start-1-${mode}`,
+          item_id: `win-item-1-${mode}`,
+          audio_start_ms: 0,
+        });
+        await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(1));
+        for (let n = 0; n < quietFrames; n += 1) {
+          f.route.handleInboundAudio(QUIET_FRAME);
+        }
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.route.handleInboundAudio(QUIET_FRAME);
+
+        if (mode === "below-vad-window") {
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: `evt-win-stop-1-${mode}`,
+            item_id: `win-item-1-${mode}`,
+            audio_end_ms: 320,
+          });
+          f.transport.serverEvent({
+            type: "conversation.item.input_audio_transcription.completed",
+            event_id: `evt-win-tx-1-${mode}`,
+            item_id: `win-item-1-${mode}`,
+            content_index: 0,
+            transcript: "同一個句子中間稍微停頓",
+          });
+          f.proposeAndComplete(`resp-win-${mode}`);
+          await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        } else {
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: `evt-win-stop-1-${mode}`,
+            item_id: `win-item-1-${mode}`,
+            audio_end_ms: 100,
+          });
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_started",
+            event_id: `evt-win-start-2-${mode}`,
+            item_id: `win-item-2-${mode}`,
+            audio_start_ms: 340,
+          });
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: `evt-win-stop-2-${mode}`,
+            item_id: `win-item-2-${mode}`,
+            audio_end_ms: 400,
+          });
+          f.transport.serverEvent({
+            type: "conversation.item.input_audio_transcription.completed",
+            event_id: `evt-win-tx-2-${mode}`,
+            item_id: `win-item-2-${mode}`,
+            content_index: 0,
+            transcript: "這是第二句新輸入",
+          });
+          f.proposeAndComplete(`resp-win-${mode}`);
+          await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        }
+        expect(f.beginSpy).toHaveBeenCalledTimes(expectedBegins);
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(f.observedRequests[0]?.verifiedInput?.inputEpoch).toBe(
+          expectedBegins,
+        );
+      } finally {
+        f.route.close();
+      }
+    },
+  );
 });

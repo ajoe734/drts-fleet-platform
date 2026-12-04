@@ -215,6 +215,16 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     return this.sessionConfig.audio?.input?.transcription != null;
   }
 
+  get inputSilenceDurationMs(): number | undefined {
+    const silenceMs =
+      this.sessionConfig.audio?.input?.turn_detection?.silence_duration_ms;
+    return typeof silenceMs === "number" &&
+      Number.isFinite(silenceMs) &&
+      silenceMs > 0
+      ? silenceMs
+      : undefined;
+  }
+
   /** Opt-in: enables the optional `audio.input.transcription` capability
    * (SD §14) before `connect()`. Mirrors the current GA Realtime
    * `session.audio.input.transcription` field (./types.ts). */

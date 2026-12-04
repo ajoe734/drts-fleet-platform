@@ -152,7 +152,13 @@ interface NativeInputTurn {
   itemId?: string;
   stopped: boolean;
   consumed: boolean;
+  lastSpeechFrameSeq: number;
   resumedLocalSpeechAt?: string;
+}
+
+interface PendingInboundAudioFrame {
+  seq: number;
+  chunk: Uint8Array;
 }
 
 interface PendingNativeOutput {
@@ -169,6 +175,11 @@ export const MAX_NATIVE_READBACK_AUDIO_MS = 30_000;
 /** Conservative default for 8-bit G.711 samples; real calibration is the
  * live-acceptance task's concern (UV-EXEC-027/028), not this wiring. */
 const DEFAULT_VAD_RMS_THRESHOLD = 400;
+/** Inbound G.711 μ-law sample rate (1 byte per 8 kHz sample). */
+const INBOUND_G711_SAMPLE_RATE_HZ = 8_000;
+/** Fallback provider server-VAD silence window when a duplex session does not
+ * advertise `inputSilenceDurationMs` (matches OpenAI Realtime default 300ms). */
+const DEFAULT_INPUT_SILENCE_DURATION_MS = 300;
 /** Bounded like `ExternalMediaSocket`'s own outbound queue
  * (`MAX_QUEUED_AUDIO_FRAMES`, `../pbx/external-media-socket.ts`) -- caller
  * audio arriving before `connect()` resolves is queued (never dropped
@@ -189,7 +200,15 @@ export class NativeVoiceCallRoute {
   private activeItemId: string | null = null;
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
+  private silentSinceSpeechMs = 0;
+  private inboundFrameSeq = 0;
+  private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
+  /** FIFO end-frame markers for locally superseded utterances whose provider
+   * `input_speech_started` event has not yet arrived over the network. Each
+   * entry consumes one delayed `input_speech_started` so an older utterance's
+   * item can never be mis-bound to a newer active turn. */
+  private readonly supersededUnboundEndSeqs: number[] = [];
   private readonly seenInputItems = new Set<string>();
   private inputCorrelationLost = false;
   private closed = false;
@@ -200,7 +219,7 @@ export class NativeVoiceCallRoute {
    * outbound queue tolerates a caller starting before ITS handshake
    * completes. Flushed once `connect()` resolves; discarded if it never
    * does (rejects, or this route is closed first). */
-  private readonly pendingInboundAudio: Uint8Array[] = [];
+  private readonly pendingInboundAudio: PendingInboundAudioFrame[] = [];
 
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
@@ -266,14 +285,29 @@ export class NativeVoiceCallRoute {
    */
   handleInboundAudio(chunk: Uint8Array): void {
     if (this.closed) return;
+    const frameSeq = ++this.inboundFrameSeq;
+    const frameDurationMs =
+      (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
     if (this.duplexSession.isConnected()) {
       this.duplexSession.sendAudioFrame(chunk);
     } else if (!this.duplexSession.isTerminated()) {
-      this.pendingInboundAudio.push(chunk);
+      this.pendingInboundAudio.push({ seq: frameSeq, chunk });
       while (
         this.pendingInboundAudio.length > MAX_PENDING_INBOUND_AUDIO_FRAMES
       ) {
-        this.pendingInboundAudio.shift();
+        const evicted = this.pendingInboundAudio.shift();
+        if (evicted) {
+          this.evictedBeforeConnectSeq = Math.max(
+            this.evictedBeforeConnectSeq,
+            evicted.seq,
+          );
+          while (
+            this.supersededUnboundEndSeqs.length > 0 &&
+            this.supersededUnboundEndSeqs[0]! <= evicted.seq
+          ) {
+            this.supersededUnboundEndSeqs.shift();
+          }
+        }
       }
     }
     // The local VAD/barge-in onset check runs unconditionally, regardless
@@ -283,12 +317,20 @@ export class NativeVoiceCallRoute {
     const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
     if (assessment.speechCandidate && !assessment.likelyEcho) {
       if (!this.inSpeech) {
+        const silenceGapMs = this.silentSinceSpeechMs;
+        this.silentSinceSpeechMs = 0;
         this.inSpeech = true;
         this.handleBargeIn();
-        this.startNativeInput();
+        this.startNativeInput(silenceGapMs, frameSeq);
+      } else {
+        this.silentSinceSpeechMs = 0;
+      }
+      if (this.nativeInput && !this.nativeInput.stopped) {
+        this.nativeInput.lastSpeechFrameSeq = frameSeq;
       }
     } else {
       this.inSpeech = false;
+      this.silentSinceSpeechMs += frameDurationMs;
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
       }
@@ -323,9 +365,9 @@ export class NativeVoiceCallRoute {
       0,
       this.pendingInboundAudio.length,
     );
-    for (const frame of frames) {
+    for (const { chunk } of frames) {
       try {
-        this.duplexSession.sendAudioFrame(frame);
+        this.duplexSession.sendAudioFrame(chunk);
       } catch {
         // Best effort only -- this route's own fence/VAD state does not
         // depend on any one queued frame having actually reached the
@@ -404,7 +446,16 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private startNativeInput(): void {
+  private inputSilenceDurationMs(): number {
+    const configured = this.duplexSession.inputSilenceDurationMs;
+    return typeof configured === "number" &&
+      Number.isFinite(configured) &&
+      configured > 0
+      ? configured
+      : DEFAULT_INPUT_SILENCE_DURATION_MS;
+  }
+
+  private startNativeInput(silenceGapMs: number, frameSeq: number): void {
     const begin = this.options.beginDialogueInput;
     if (
       !begin ||
@@ -418,22 +469,46 @@ export class NativeVoiceCallRoute {
     // `inSpeech` off and back on while the provider keeps the same input item.
     // Immediate barge-in clearing (`handleBargeIn`) already ran above; keep
     // the active unstopped turn alive so the provider's eventual stop and
-    // final transcript stay correlated instead of being dropped.
-    if (this.nativeInput && !this.nativeInput.stopped) {
+    // final transcript stay correlated instead of being dropped. Once local
+    // silence reaches or exceeds the provider's end-of-turn window, new
+    // non-echo caller speech is a genuine new utterance: open a fresh durable
+    // turn immediately so prior readback/confirmation and late first-item
+    // output are invalidated even before delayed provider events arrive.
+    if (
+      this.nativeInput &&
+      !this.nativeInput.stopped &&
+      silenceGapMs < this.inputSilenceDurationMs()
+    ) {
       if (this.nativeInput.itemId !== undefined) {
         this.nativeInput.resumedLocalSpeechAt = occurredAt;
       }
       return;
     }
-    this.openNativeInputTurn(begin, occurredAt);
+    this.openNativeInputTurn(begin, occurredAt, frameSeq);
   }
 
   private openNativeInputTurn(
     begin: NativeDialogueInputStarter,
     occurredAt: string,
+    frameSeq: number,
   ): NativeInputTurn | undefined {
+    const previous = this.nativeInput;
+    const supersededUnboundEndSeq =
+      previous !== undefined &&
+      previous.itemId === undefined &&
+      previous.lastSpeechFrameSeq > this.evictedBeforeConnectSeq &&
+      !this.duplexSession.isTerminated()
+        ? previous.lastSpeechFrameSeq
+        : undefined;
     this.retireNativeInput();
-    if (this.seenInputItems.size >= 1_024) {
+    if (supersededUnboundEndSeq !== undefined) {
+      this.supersededUnboundEndSeqs.push(supersededUnboundEndSeq);
+    }
+    if (
+      this.seenInputItems.size + this.supersededUnboundEndSeqs.length >=
+      1_024
+    ) {
+      this.supersededUnboundEndSeqs.length = 0;
       this.inputCorrelationLost = true;
       return undefined;
     }
@@ -453,6 +528,7 @@ export class NativeVoiceCallRoute {
       confirm,
       stopped: false,
       consumed: false,
+      lastSpeechFrameSeq: frameSeq,
     };
     this.nativeInput = turn;
     return turn;
@@ -479,10 +555,15 @@ export class NativeVoiceCallRoute {
       this.seenInputItems.size >= 1_024
     ) {
       this.retireNativeInput();
+      this.supersededUnboundEndSeqs.length = 0;
       this.inputCorrelationLost = true;
       return;
     }
     this.seenInputItems.add(itemId);
+    if (this.supersededUnboundEndSeqs.length > 0) {
+      this.supersededUnboundEndSeqs.shift();
+      return;
+    }
     const current = this.nativeInput;
     if (!current) return;
     if (current.itemId === undefined) {
@@ -490,15 +571,19 @@ export class NativeVoiceCallRoute {
       return;
     }
     // Never relabel an item-bound turn to a different provider item. If local
-    // non-echo speech resumed across the provider's end-of-turn boundary
-    // before `input_speech_stopped` arrived, open a fresh turn for the new
-    // provider item and invalidate any pending output from the prior item.
+    // non-echo speech resumed across a short-gap end-of-turn boundary before
+    // `input_speech_stopped` arrived, open a fresh turn for the new provider
+    // item and invalidate any pending output from the prior item.
     if (current.resumedLocalSpeechAt !== undefined) {
       const resumedAt = current.resumedLocalSpeechAt;
       if (this.pendingNativeOutput?.inputTurn === current) {
         this.abortPendingNativeOutput();
       }
-      const next = this.openNativeInputTurn(begin, resumedAt);
+      const next = this.openNativeInputTurn(
+        begin,
+        resumedAt,
+        current.lastSpeechFrameSeq,
+      );
       if (next) next.itemId = itemId;
     }
   }
@@ -555,6 +640,15 @@ export class NativeVoiceCallRoute {
         this.activeResponseId = event.responseId;
         if (this.options.outputAuthority) {
           this.abortPendingNativeOutput();
+          if (
+            this.options.beginDialogueInput &&
+            this.duplexSession.supportsInputTranscript &&
+            this.nativeInput &&
+            !this.nativeInput.stopped
+          ) {
+            this.cancelActiveResponse(event.responseId);
+            return;
+          }
           const access = this.fence.issueAccess(this.options.principalId);
           if (access)
             this.pendingNativeOutput = {
@@ -636,12 +730,16 @@ export class NativeVoiceCallRoute {
         return;
       case "reconnected":
         this.retireNativeInput();
+        this.supersededUnboundEndSeqs.length = 0;
         this.inSpeech = false;
+        this.silentSinceSpeechMs = 0;
         this.abortPendingNativeOutput();
         return;
       case "ended":
         this.retireNativeInput();
+        this.supersededUnboundEndSeqs.length = 0;
         this.inSpeech = false;
+        this.silentSinceSpeechMs = 0;
         // Disconnection safety net: never leave this route's own output
         // owner claiming a generation the (now gone) transport can no
         // longer honor. Any audio still queued for the (now gone)
@@ -825,7 +923,9 @@ export class NativeVoiceCallRoute {
     if (this.closed) return;
     this.closed = true;
     this.retireNativeInput();
+    this.supersededUnboundEndSeqs.length = 0;
     this.inSpeech = false;
+    this.silentSinceSpeechMs = 0;
     if (!this.abortPendingNativeOutput()) this.fence.localClear();
     this.pendingInboundAudio.length = 0;
     this.unsubscribe();
