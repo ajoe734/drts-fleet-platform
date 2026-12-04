@@ -425,6 +425,11 @@ export class StasisCallController extends EventEmitter {
     return undefined;
   }
 
+  getHandoffCarrierLeg(sessionId: string, carrierChannelId: string): string | undefined {
+    if (this.getHandoffCarrierChannel(sessionId) !== carrierChannelId) return undefined;
+    return this.calls.get(carrierChannelId)?.carrierLegId;
+  }
+
   async readPbxCarrierRecoveryBinding(
     sessionId: string, signal: AbortSignal,
   ): Promise<PbxCarrierRecoveryBinding | undefined> {

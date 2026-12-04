@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   HandoffAudioCoordinator,
   type BridgeCallResult,
 } from "../../../apps/voice-media-worker/src/handoff/handoff-audio-coordinator";
-import { attachPbxHandoffWorker } from "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker";
+import { attachPbxHandoffWorker, type PbxHandoffCallbackPort } from "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker";
 import { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
 import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
@@ -206,6 +207,7 @@ async function pbxWithAdmittedCall(
   const dialRequests: URL[] = [];
   let stagedChannel = false;
   let rejectCreateReply = false;
+  const clockRequests: URL[] = [];
   const reads: string[] = [];
   const readsAfterAgentHangup: string[] = [];
   let callerGone = false;
@@ -244,6 +246,10 @@ async function pbxWithAdmittedCall(
           system: { entity_id: entityId }, status: { startup_time: startup },
           ...(recovery?.nodeName ? { config: { name: recovery.nodeName } } : {}),
         });
+      }
+      if (init?.method === "POST" && path === `/ari/channels/${carrier.id}/variable`) {
+        clockRequests.push(url);
+        return noContent();
       }
       if (init?.method === "DELETE") {
         hangups.push(path);
@@ -390,7 +396,7 @@ async function pbxWithAdmittedCall(
   }
 
   return {
-    gateway, sessionId, carrier, admitCall, moves, originRequests, dialRequests, reads, readsAfterAgentHangup,
+    gateway, sessionId, carrier, admitCall, moves, originRequests, dialRequests, clockRequests, reads, readsAfterAgentHangup,
     hangups, bridgeMembers, bridgeTypes,
     mediaSocket, relaySocket, openedMedia,
     event, agentAnswer, agentSnapshot,
@@ -1579,6 +1585,150 @@ it.each([
       f.event({ type: "StasisEnd", channel: f.carrier });
       await vi.waitFor(() => expect(drops).toEqual(["caller"]));
     }
+  } finally {
+    detach();
+    f.gateway.stop();
+  }
+});
+
+it("lets an existing caller verify the agent during drain and waits for that agent cleanup", async () => {
+  const f = await pbxWithAdmittedCall();
+  const cleanup = pendingAnswer();
+  f.deferAgentHangup(cleanup.result.then(() => {}));
+  const signal = AbortSignal.timeout(2_000);
+  const drained = f.gateway.drain(2_000, () => false);
+  try {
+    const dial = f.gateway.dialHumanHandoff(f.sessionId, signal);
+    await vi.waitFor(() => expect(f.originRequests).toHaveLength(1));
+    f.agentAnswer();
+    const answered = await dial;
+    expect(answered.status).toBe("answered");
+    const callerEnded = f.gateway.controller.handleEvent({
+      type: "StasisEnd", application: "fixture-voice", channel: f.carrier,
+    });
+    await vi.waitFor(() => expect(f.hangups).toContain(`/ari/channels/${f.agentSnapshot().id}`));
+    expect(f.gateway.status).toMatchObject({ draining: true, activeCarrierCalls: 0, pendingCarrierWork: true });
+    const probe = {};
+    expect(await Promise.race([drained, Promise.resolve(probe)])).toBe(probe);
+    cleanup.resolve({ accepted: true });
+    await callerEnded;
+    await expect(drained).resolves.toBe(false);
+  } finally {
+    cleanup.resolve({ accepted: true });
+    await drained;
+    f.gateway.stop();
+  }
+});
+
+it.each([
+  "accepted", "declined", "foreign-and-early-only", "damaged-prompt", "unconfirmed-dial-failure",
+] as const)("collects callback consent only from verified post-prompt input (%s)", async (scenario) => {
+  const sessionId = "fixture-admitted-call";
+  const audio = new Uint8Array(160).fill(11);
+  const digest = createHash("sha256").update(audio).digest("hex");
+  let reported = false;
+  let reports = 0;
+  const callbacks = {
+    getPrompt: vi.fn<PbxHandoffCallbackPort["getPrompt"]>(async (reservation, token) => {
+      expect(reported).toBe(true);
+      expect(reservation).toMatchObject({ voiceSessionId: sessionId, handoffId: "handoff-callback", expectedBridgeAttempt: 2 });
+      expect(token).toBe("coordinator-capability");
+      if (scenario === "accepted" && callbacks.getPrompt.mock.calls.length === 1) throw new Error("lost fixture offer");
+      return { offerId: "callback-offer-1", format: "ulaw", audio, audioSha256: scenario === "damaged-prompt" ? "0".repeat(64) : digest };
+    }),
+    submitConsent: vi.fn<PbxHandoffCallbackPort["submitConsent"]>(async () => {
+      if (callbacks.submitConsent.mock.calls.length === 1) throw new Error("lost fixture receipt");
+    }),
+  };
+  const api = new VoiceApiClient({
+    baseUrl: "http://fixture.invalid",
+    async fetchImpl(input, init) {
+      const operation = new URL(String(input)).pathname.split("/").at(-1);
+      const response = (data: unknown) => Response.json({ success: true, data });
+      if (operation === sessionId) return response({ session: {
+        voiceSessionId: sessionId, controlOwner: "coordinator", dialogState: "handoff_pending",
+        mediaState: "active", leaseEpoch: 3, routeProfileVersion: 7, resourceScopeId: "scope-1",
+      } });
+      if (operation === "capabilities") return response({ token: "coordinator-capability" });
+      if (operation === "pbx-handoff-reservation") return response({ reservation: {
+        voiceSessionId: sessionId, carrierChannelId: "carrier-1", handoffId: "handoff-callback",
+        agentId: "operator-1", endpointName: "assigned-agent", leaseEpoch: 3,
+        expectedSessionVersion: 8, expectedBridgeAttempt: 2,
+        agentChannelId: JSON.parse(String(init?.body)).agentChannelId,
+      } });
+      if (operation === "pbx-dial-origin") return response({ recorded: true });
+      if (operation === "pbx-dial-failure") {
+        expect(JSON.parse(String(init?.body)).reason).toBe("no_answer");
+        reports += 1;
+        if (scenario === "unconfirmed-dial-failure") return new Response(null, { status: 502 });
+        reported = true;
+        return response({ status: "unanswered" });
+      }
+      throw new Error(`Unexpected fixture operation ${operation}`);
+    },
+  }, { getToken: async () => "fixture-worker" });
+  let detach = () => {};
+  const f = await pbxWithAdmittedCall("unused", false, api, (gateway) => {
+    detach = attachPbxHandoffWorker(gateway, api, callbacks);
+  });
+  try {
+    f.mediaSocket.receive("MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20");
+    await vi.waitFor(() => expect(f.dialRequests).toHaveLength(1));
+    f.event({ type: "ChannelDestroyed", channel: f.agentSnapshot(), cause: 19 });
+    if (scenario === "unconfirmed-dial-failure") {
+      await vi.waitFor(() => expect(reports).toBe(3));
+      expect(callbacks.getPrompt).not.toHaveBeenCalled();
+      return;
+    }
+    await vi.waitFor(() => expect(callbacks.getPrompt).toHaveBeenCalledTimes(scenario === "accepted" ? 2 : 1));
+    const sentMarker = () => f.mediaSocket.send.mock.calls.map(([chunk]) => chunk)
+      .find((chunk): chunk is string => typeof chunk === "string" && chunk.startsWith("STOP_MEDIA_BUFFERING "));
+    if (scenario === "damaged-prompt") {
+      expect(sentMarker()).toBeUndefined();
+      expect(f.mediaSocket.send).not.toHaveBeenCalledWith(audio);
+      return;
+    }
+    await vi.waitFor(() => expect(sentMarker()).toBeDefined());
+    const markerId = sentMarker()!.split(" ")[1];
+    const sendDigit = (
+      digit: string, timestamp: string, channel: AriChannel = f.carrier, asteriskId = "fixture-pbx",
+    ) => f.event({ type: "ChannelDtmfReceived", channel, digit, timestamp, duration_ms: 40, asterisk_id: asteriskId });
+    sendDigit("1", "2026-05-01T12:00:02.000Z");
+    f.mediaSocket.receive("MEDIA_BUFFERING_COMPLETED 99999999-9999-4999-8999-999999999999");
+    expect(f.clockRequests).toHaveLength(0);
+    f.mediaSocket.receive(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+    await vi.waitFor(() => expect(f.clockRequests).toHaveLength(1));
+    const request = f.clockRequests[0]!;
+    f.event({
+      type: "ChannelVarset", channel: f.carrier, asterisk_id: "fixture-pbx", timestamp: "2026-05-01T12:00:03.000Z",
+      variable: request.searchParams.get("variable"), value: request.searchParams.get("value"),
+    });
+    sendDigit("1", "2026-05-01T12:00:03.010Z");
+    sendDigit("1", "2026-05-01T12:00:03.100Z", f.agentSnapshot());
+    sendDigit("1", "2026-05-01T12:00:03.150Z", f.carrier, "fixture-other-pbx");
+    if (scenario === "accepted") {
+      sendDigit("1", "2026-05-01T12:00:03.200Z");
+      await vi.waitFor(() => expect(callbacks.submitConsent).toHaveBeenCalledTimes(2));
+      const [reservation, token, proof] = callbacks.submitConsent.mock.calls[0]!;
+      expect(callbacks.submitConsent.mock.calls[1]?.slice(0, 3)).toEqual([reservation, token, proof]);
+      expect(proof).toMatchObject({
+        offerId: "callback-offer-1", audioSha256: digest,
+        playback: { markerId, carrierLegId: "fixture-durable-leg", occurredAt: "2026-05-01T12:00:03.000Z" },
+        input: { digit: "1", occurredAt: "2026-05-01T12:00:03.200Z", asteriskId: "fixture-pbx" },
+      });
+      return;
+    }
+    if (scenario === "declined") {
+      sendDigit("2", "2026-05-01T12:00:03.200Z");
+      sendDigit("1", "2026-05-01T12:00:03.250Z");
+      await vi.waitFor(() => expect(f.gateway.listenerCount("call.carrier_dtmf")).toBe(0));
+    } else {
+      await Promise.resolve();
+      expect(callbacks.submitConsent).not.toHaveBeenCalled();
+      f.mediaSocket.disconnect();
+      await vi.waitFor(() => expect(f.gateway.listenerCount("call.carrier_dtmf")).toBe(0));
+    }
+    expect(callbacks.submitConsent).not.toHaveBeenCalled();
   } finally {
     detach();
     f.gateway.stop();
