@@ -7,7 +7,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>$(DEVELOPMENT_LANGUAGE)</string>
     <key>CFBundleDisplayName</key>
-    <string>DRTS Driver App</string>
+    <string>智行司機</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -56,15 +56,15 @@
       <true/>
     </dict>
     <key>NSCameraUsageDescription</key>
-    <string>Allow DRTS Driver App to access your camera so you can capture delivery proof images.</string>
+    <string>智行司機需要使用相機，讓您拍攝行程證明照片。</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-    <string>Allow DRTS Driver App to keep using your location for active-trip heartbeat updates even when the app is backgrounded.</string>
+    <string>行程進行中，即使 App 在背景，智行司機也需要持續取得您的位置，向派車中心回報行程位置。</string>
     <key>NSLocationAlwaysUsageDescription</key>
-    <string>Allow $(PRODUCT_NAME) to access your location</string>
+    <string>行程進行中，即使 App 在背景，智行司機也需要持續取得您的位置，向派車中心回報行程位置。</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>Allow DRTS Driver App to access your location while a trip is active so it can calculate trip distance and duration.</string>
+    <string>智行司機需要在行程進行中取得您的位置，以計算行程距離與時間。</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>Allow DRTS Driver App to access your photos so you can attach delivery proof images.</string>
+    <string>智行司機需要存取您的照片，讓您附上行程證明照片。</string>
     <key>NSUserActivityTypes</key>
     <array>
       <string>$(PRODUCT_BUNDLE_IDENTIFIER).expo.index_route</string>

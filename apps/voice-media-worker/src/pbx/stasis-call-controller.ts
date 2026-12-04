@@ -1,0 +1,1575 @@
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+
+import {
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} from "../recording/asterisk-wav";
+import type { PbxPairedCapture, PbxTerminalPairedCapture } from "../recording/pbx-paired-pcm";
+import type { AriClient } from "./ari-client";
+import { AriHttpError } from "./ari-http-client";
+import type {
+  AriChannel,
+  AriChannelDtmfReceivedEvent,
+  AriChannelHangupRequestEvent,
+  AriChannelVarsetEvent,
+  AriEvent,
+  AriRecordingFailedEvent,
+  AriRecordingFinishedEvent,
+  AriStasisEndEvent,
+  AriStasisStartEvent,
+} from "./ari-events";
+import {
+  ALLOWED_CARRIER_CODECS,
+  isMediaXoff,
+  isMediaXon,
+  MEDIA_WEBSOCKET_CONNECTION_ID_VAR,
+  parseMediaStartFrame,
+  parseMediaBufferingCompleted,
+  validateMediaStartAgainstCarrierContract,
+} from "./external-media-protocol";
+
+/** The trusted admission facts this controller derives from Asterisk's own
+ * verified channel identity (the matched PJSIP endpoint and the Stasis
+ * `EXTEN` dialplan argument) -- structurally identical to apps/api's
+ * `TrustedCallAdmission` (voice-line-scope.service.ts), duplicated locally
+ * so this package has no compile-time dependency on apps/api. */
+export interface PbxTrustedCallAdmission {
+  providerAccountId: string;
+  dnis: string;
+  /** The stable identity of this call attempt itself -- the inbound ARI
+   * channel's own id. Distinct from `providerAccountId`/`dnis`, which
+   * only identify the trunk/line reached, not which specific call this
+   * is; the admission webhook uses it to durably dedupe a retried
+   * admission request for the exact same call onto the same session
+   * rather than minting an unrelated new one. */
+  providerCallId: string;
+}
+
+export interface PbxRecordingNoticeAsset {
+  audioSha256: string;
+  format: string;
+  expectedDigit: string;
+  consentEvidenceRef: string;
+  disclosureTextVersion: string;
+}
+
+export interface PbxCallAdmission {
+  sessionId: string;
+  carrierLegId?: string;
+  callAuthorityToken: string;
+  /** The real `voice-tool-gateway` line capability apps/api's
+   * `VoicePbxAdmissionService.admitCall` mints for this call's canonical
+   * session via the existing `VoiceCapabilityService.issue` -- distinct
+   * from `callAuthorityToken` (this controller's own narrower
+   * admit/finalize media-worker-session boundary). The real
+   * `PbxAdmissionPort` (`pbx-admission-client.ts`) always populates this;
+   * optional only so synthetic test doubles exercising this controller's
+   * own ARI/bridge lifecycle (unrelated to capability issuance) are not
+   * forced to fabricate one. */
+  lineCapability?: VoiceCapabilityTokenEnvelope;
+  /** Whether the published policy permits asking this caller for consent. */
+  recordingEligible?: boolean;
+  recordingNotice?: PbxRecordingNoticeAsset;
+}
+
+/** Port to the real admission webhook
+ * (`POST /callcenter/voice/pbx/admissions`, apps/api's
+ * `VoicePbxAdmissionService.admitCall`). Must reject (throw) for an
+ * unknown/cross-tenant/ambiguous trunk+DID pair -- this controller never
+ * admits a call on its own authority. */
+export interface PbxAdmissionPort {
+  admitCall(admission: PbxTrustedCallAdmission): Promise<PbxCallAdmission>;
+}
+
+export type ExternalMediaTextFrameResult =
+  | { kind: "xoff" }
+  | { kind: "xon" }
+  | { kind: "media_start"; sessionId: string; optimalFrameSize: number }
+  | { kind: "media_buffering_completed"; sessionId: string; markerId: string }
+  | { kind: "rejected"; reason: string };
+
+type CallPhase =
+  | "admitting"
+  | "bridging"
+  | "awaiting_media"
+  | "attaching"
+  | "media_attached"
+  | "ended";
+
+// Asterisk's requested "wav" format writes a fixed 44-byte header followed
+// by 8 kHz, mono, signed 16-bit PCM. Measure the stored samples so a
+// rounded, whole-second ARI event `duration` field (`event.recording.
+// duration` -- self-reported, never independently checked against the
+// actual stored audio) can never overstate -- or understate -- the sealed
+// audio coverage `../recording/pbx-recording-source.ts`'s own closure
+// tolerance math relies on.
+function getAsteriskWavDurationMs(bytes: Uint8Array): number | null {
+  const pcm = getAsteriskWavPcm(bytes, "closed");
+  return pcm ? Math.floor(
+    pcm.byteLength * 1_000 / (ASTERISK_WAV_SAMPLE_RATE * ASTERISK_WAV_SAMPLE_BYTES),
+  ) : null;
+}
+
+type AriRecordingTerminalEvent =
+  | AriRecordingFinishedEvent
+  | AriRecordingFailedEvent;
+
+interface DirectionalRecordingOwner {
+  sessionId: string;
+  direction: "in" | "out";
+  snoopChannelId: string;
+  recordingStartedAt: string;
+  acknowledged: boolean;
+  pendingTerminal?: AriRecordingTerminalEvent;
+}
+
+type CarrierChannelIdentity = Pick<AriChannel, "name" | "creationtime">;
+
+export interface PbxCarrierDtmfEvent {
+  sessionId: string;
+  carrierChannelId: string;
+  carrierLegId?: string;
+  asteriskId?: string;
+  sourceEventId: string;
+  digit: string;
+  /** The ARI event timestamp is emitted after the tone ends. */
+  occurredAt: string;
+  durationMs: number;
+}
+
+export interface PbxRecordingNoticeTime {
+  carrierChannelId: string;
+  carrierLegId: string;
+  occurredAt: string;
+  asteriskId?: string;
+}
+
+interface PendingNoticeClock {
+  nonce: string;
+  resolve(time: PbxRecordingNoticeTime): void;
+  reject(error: Error): void;
+}
+
+const RECORDING_NOTICE_CLOCK_VARIABLE = "DRTS_RECORDING_NOTICE_CLOCK";
+
+interface PendingRecordingEnd {
+  carrierChannel: CarrierChannelIdentity;
+  sessionId: string;
+  expiresAt: number;
+  pairedCaptureId?: string;
+}
+
+const RECORDING_END_GRACE_MS = 30_000;
+const RECORDING_DRAIN_MS = 60_000;
+const MAX_PENDING_RECORDING_ENDS = 1_024;
+const ARI_TIME =
+  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function isSameCarrierChannel(
+  expected: CarrierChannelIdentity,
+  channel: AriChannel,
+): boolean {
+  return expected.name === channel.name &&
+    expected.creationtime === channel.creationtime;
+}
+
+function parseAriTime(timestamp: string | undefined): number {
+  return typeof timestamp === "string" && ARI_TIME.test(timestamp)
+    ? Date.parse(timestamp)
+    : Number.NaN;
+}
+
+interface CallState {
+  channelId: string;
+  carrierChannel: CarrierChannelIdentity;
+  dnis: string;
+  ani: string | undefined;
+  phase: CallPhase;
+  sessionId?: string;
+  carrierLegId?: string;
+  lineCapability?: VoiceCapabilityTokenEnvelope;
+  /** Eligibility for disclosure under the pinned route policy. */
+  recordingEligible?: boolean;
+  recordingNotice?: PbxRecordingNoticeAsset;
+  bridgeId?: string;
+  pairedRecordingBridge?: true;
+  externalMediaChannelId?: string;
+  externalMediaConnectionId?: string;
+  mediaStartConsumed?: boolean;
+  recordingAttachment?: PbxRecordingAttachment;
+  pairedCaptureId?: string;
+  recordingActivationPending?: boolean;
+  pendingNoticeClock?: PendingNoticeClock;
+  /** ExternalMedia `StasisStart` channel ids that arrived claiming this
+   * call's sessionId correlator before `createExternalMediaChannel`'s own
+   * response resolved -- parked, unconfirmed, until that response's own
+   * returned channel id either confirms exactly one of them or refutes
+   * all of them. A SET, not a single slot: an unrelated/bogus early event
+   * must never be able to displace a genuinely-early legitimate one (or
+   * vice versa) just by arriving in some order -- every candidate that
+   * showed up before the response is checked against it individually. */
+  pendingExternalMediaChannelIds?: Set<string> | undefined;
+  /** UV-REC-002: the two ARI-authenticated directional snoop/record taps
+   * armed on this call's own admitted carrier-trunk channel once media is
+   * attached -- `in` is that channel's read hook (the caller's own voice),
+   * `out` its write hook (this worker's own outbound audio). Absent
+   * entirely whenever the configured `AriClient` does not implement the
+   * optional recording methods, or whenever arming either direction
+   * failed (`call.recording_setup_failed`) -- never a partial fabricated
+   * entry for a direction that was never actually armed. */
+  directionalRecording?: {
+    startedAt: string;
+    in?: { name: string; snoopChannelId: string };
+    out?: { name: string; snoopChannelId: string };
+  };
+}
+
+export interface PbxRecordingAttachment {
+  close(): void;
+}
+
+export type PbxRecordingAttacher = (
+  sessionId: string,
+  carrierLegId: string,
+  callAuthorityToken: string,
+  isCurrent: () => boolean,
+) => Promise<PbxRecordingAttachment | undefined>;
+
+export interface StasisCallControllerOptions {
+  stasisAppName: string;
+  /** The exact PJSIP endpoint name this pilot's dialplan routes inbound
+   * carrier calls through (infra/gcp/voice-pbx `carrier-trunk`). Asterisk
+   * itself names the channel `PJSIP/<endpoint>-<sequence>` only once its
+   * own identify/match machinery has resolved the SIP peer -- there is no
+   * caller-presented header to spoof here. */
+  carrierEndpointName: string;
+  /** The codec `createExternalMediaChannel` negotiates for every call
+   * (this pilot's single carrier-trunk endpoint allows exactly one codec
+   * set at a time, per infra/gcp/voice-pbx/lib/validate.ts). */
+  negotiatedFormat: string;
+  pairedRecording?: boolean;
+  attachRecording?: PbxRecordingAttacher | undefined;
+}
+
+/**
+ * Owns the Stasis call/bridge lifecycle and per-call ExternalMedia
+ * correlation for this pilot's single carrier-trunk PJSIP endpoint
+ * (UV-PBX-002). Consumes a stream of ARI events (`handleEvent`) and, on a
+ * separate channel, the chan_websocket text-frame stream from each
+ * ExternalMedia leg's own WebSocket connection (`handleExternalMediaTextFrame`)
+ * -- the two are deliberately independent inputs, mirroring how Asterisk
+ * itself delivers them over two unrelated transports (the ARI event
+ * stream vs. each leg's own chan_websocket connection).
+ *
+ * Every admission decision is delegated to `PbxAdmissionPort`
+ * (`VoiceLineScopeService`'s fail-closed trunk/DID resolution, reused
+ * unmodified via apps/api's webhook); this controller supplies only the
+ * facts Asterisk's own channel/dialplan state already verified
+ * (`carrierEndpointName`, the Stasis `EXTEN` argument) -- never a
+ * caller-presented header, model field, or raw SQL write.
+ */
+export class StasisCallController extends EventEmitter {
+  private readonly calls = new Map<string, CallState>();
+  private readonly pendingRecordingEnds = new Map<string, PendingRecordingEnd>();
+  private readonly externalMediaChannelToCall = new Map<string, string>();
+  private readonly connectionIdToCall = new Map<string, string>();
+  /** Keyed by the Stasis `data` correlator (the admitted call's own
+   * sessionId, known the instant admission succeeds) -- the PRIMARY
+   * ExternalMedia pairing key, registered BEFORE `createExternalMediaChannel`
+   * is even called. Asterisk's ARI subscribes the new channel to Stasis and
+   * starts it asynchronously before returning the HTTP response
+   * (res/ari/resource_channels.c, pinned 22.6.0), so that leg's own
+   * `StasisStart` can race ahead of -- and arrive strictly before -- this
+   * controller's own `await` on the create call ever resolves. Correlating
+   * by channel id (only knowable from that response) would reject every
+   * such legitimately-early event as "unpaired"; the sessionId correlator
+   * has no such ordering dependency. */
+  private readonly sessionIdToCall = new Map<string, string>();
+  /** Reserve the exact recording before the ARI request. Terminal events
+   * can arrive before the response or after the caller has left Stasis. */
+  private readonly recordingNameToCall = new Map<
+    string,
+    DirectionalRecordingOwner
+  >();
+
+  constructor(
+    private readonly ariClient: AriClient,
+    private readonly admissionPort: PbxAdmissionPort,
+    private readonly options: StasisCallControllerOptions,
+  ) {
+    super();
+    if (!ALLOWED_CARRIER_CODECS.has(options.negotiatedFormat)) {
+      throw new Error(
+        `negotiatedFormat "${options.negotiatedFormat}" is not an allowed carrier codec (allowed: ${[...ALLOWED_CARRIER_CODECS].join(", ")})`,
+      );
+    }
+  }
+
+  async handleEvent(event: AriEvent): Promise<void> {
+    switch (event.type) {
+      case "StasisStart":
+        await this.handleStasisStart(event);
+        return;
+      case "StasisEnd":
+        await this.handleStasisEnd(event);
+        return;
+      case "ChannelHangupRequest":
+        await this.handleHangupRequest(event);
+        return;
+      case "ChannelDtmfReceived":
+        this.handleDtmf(event);
+        return;
+      case "ChannelVarset":
+        this.handleNoticeClock(event);
+        return;
+      case "RecordingFinished":
+      case "RecordingFailed":
+        await this.handleRecordingTerminal(event);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private isExternalMediaChannelName(name: string): boolean {
+    return name.startsWith("WebSocket/");
+  }
+
+  /** UV-REC-002: a directional snoop channel's own `StasisStart` -- this
+   * controller already knows everything it needs about it from its own
+   * synchronous `createSnoopChannel` call (`recordingNameToCall`/
+   * `call.directionalRecording` are populated from that response, not from
+   * this event), so this is acknowledged and otherwise ignored, never
+   * treated as an unknown peer (which would hang up the very recording tap
+   * this controller itself just armed) or as an ExternalMedia leg. */
+  private isSnoopChannelName(name: string): boolean {
+    return name.startsWith("Snoop/");
+  }
+
+  private isCarrierTrunkChannelName(name: string): boolean {
+    return name.startsWith(`PJSIP/${this.options.carrierEndpointName}-`);
+  }
+
+  private async handleStasisStart(event: AriStasisStartEvent): Promise<void> {
+    const channelId = event.channel.id;
+    const channelName = event.channel.name;
+
+    if (this.isExternalMediaChannelName(channelName)) {
+      await this.handleExternalMediaStasisStart(event);
+      return;
+    }
+
+    if (this.isSnoopChannelName(channelName)) {
+      return;
+    }
+
+    if (!this.isCarrierTrunkChannelName(channelName)) {
+      // Unknown peer: this leg was never matched to the configured carrier
+      // trunk endpoint at all. Fail closed WITHOUT ever calling admission
+      // -- there is no trunk/DID fact here worth resolving.
+      this.emit("call.rejected", { channelId, reason: "unknown_peer" });
+      await this.safeHangup(channelId);
+      return;
+    }
+
+    if (this.calls.has(channelId)) {
+      // Replay: a second StasisStart for a channel id already tracked
+      // (including one still mid-admission). Never re-admit or re-create
+      // bridges/media for it.
+      this.emit("call.replay_ignored", { channelId });
+      return;
+    }
+
+    const dnis = event.args[0];
+    const ani = event.args[1];
+    if (!dnis) {
+      this.emit("call.rejected", { channelId, reason: "missing_dnis" });
+      await this.safeHangup(channelId);
+      return;
+    }
+
+    // Reserved immediately, before admission resolves, so a racing
+    // duplicate StasisStart is caught by the replay check above instead of
+    // starting a second concurrent admission for the same channel.
+    const pendingEnd = this.pendingRecordingEnds.get(channelId);
+    if (
+      pendingEnd &&
+      pendingEnd.expiresAt > Date.now() &&
+      isSameCarrierChannel(pendingEnd.carrierChannel, event.channel)
+    ) {
+      this.emit("call.replay_ignored", { channelId });
+      return;
+    }
+    const call: CallState = {
+      channelId,
+      carrierChannel: {
+        name: event.channel.name,
+        ...(event.channel.creationtime !== undefined
+          ? { creationtime: event.channel.creationtime }
+          : {}),
+      },
+      dnis,
+      ani,
+      phase: "admitting",
+    };
+    this.calls.set(channelId, call);
+
+    let admission: PbxCallAdmission;
+    try {
+      admission = await this.admissionPort.admitCall({
+        providerAccountId: this.options.carrierEndpointName,
+        dnis,
+        providerCallId: channelId,
+      });
+    } catch (err) {
+      await this.rejectAdmissionAttempt(
+        channelId,
+        call,
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+
+    if (!admission.lineCapability) {
+      // A `PbxAdmissionPort` that resolves (rather than throws) but still
+      // did not come back with the real voice-tool-gateway line
+      // capability -- never answered, bridged, or given media just
+      // because the admission call itself did not throw. The real port
+      // (`pbx-admission-client.ts`) already throws on this; this is
+      // defense in depth for any other `PbxAdmissionPort` implementation.
+      await this.rejectAdmissionAttempt(
+        channelId,
+        call,
+        "admission response is missing a line capability",
+      );
+      return;
+    }
+
+    // The admission call above was the first `await` since this call was
+    // reserved -- while it was in flight, a hangup/StasisEnd for this exact
+    // channel id could have already ended it (see `endCall`/`teardownCall`,
+    // which delete it from `this.calls`). Identity, not mere existence: a
+    // reused channel id could in principle belong to a different call by
+    // now, so this checks the SAME object this attempt itself reserved, not
+    // just that some entry still exists for the id. A late-arriving
+    // admission for an already-ended call must never answer, bridge, or
+    // allocate ExternalMedia, and must never report `call.admitted`.
+    if (this.calls.get(channelId) !== call) {
+      this.emit("call.rejected", {
+        channelId,
+        reason: "admission_superseded",
+      });
+      return;
+    }
+
+    call.sessionId = admission.sessionId;
+    if (admission.carrierLegId) call.carrierLegId = admission.carrierLegId;
+    if (admission.lineCapability) {
+      call.lineCapability = admission.lineCapability;
+    }
+    call.recordingEligible = admission.recordingEligible === true;
+    if (admission.recordingNotice) call.recordingNotice = admission.recordingNotice;
+    call.phase = "bridging";
+
+    try {
+      await this.ariClient.answerChannel(channelId);
+      if (this.calls.get(channelId) !== call) return;
+
+      let bridgeId = `bridge-${admission.sessionId}`;
+      if (
+        this.options.pairedRecording && call.recordingEligible && call.carrierLegId &&
+        this.ariClient.verifyPairedRecordingBridge && this.ariClient.armPairedRecording &&
+        this.ariClient.readPairedRecording && this.ariClient.readFinalPairedRecording
+      ) {
+        const pairedBridgeId = `${bridgeId}-paired-${randomUUID()}`;
+        try {
+          const created = await this.ariClient.createBridge(pairedBridgeId, "drts_paired");
+          if (created.id !== pairedBridgeId) throw new Error("pbx_paired_bridge_identity_mismatch");
+          bridgeId = pairedBridgeId;
+          call.pairedRecordingBridge = true;
+        } catch (error) {
+          // A lost create response can leave our random bridge ID allocated.
+          if (!(error instanceof AriHttpError && error.status === 409)) {
+            await this.safeDestroyBridge(pairedBridgeId);
+          }
+          if (this.calls.get(channelId) !== call) return;
+          this.emit("call.recording_setup_failed", {
+            channelId,
+            sessionId: call.sessionId,
+            reason: "paired_bridge_unavailable",
+          });
+        }
+      }
+      if (!call.pairedRecordingBridge) await this.ariClient.createBridge(bridgeId);
+      const liveCall = this.calls.get(channelId);
+      if (liveCall !== call) {
+        // Teardown could not claim the bridge while its creation was pending.
+        if (liveCall?.bridgeId !== bridgeId) {
+          await this.safeDestroyBridge(bridgeId);
+        }
+        return;
+      }
+      // Recorded on `call` immediately, before `addChannelToBridge` below
+      // -- if a concurrent StasisEnd/hangup races in during that call, its
+      // own `teardownCall` must already be able to see this bridge (and
+      // destroy it) instead of leaking it because this attempt had not
+      // yet gotten around to recording it.
+      call.bridgeId = bridgeId;
+      await this.ariClient.addChannelToBridge(bridgeId, channelId);
+
+      if (this.calls.get(channelId) !== call) {
+        // Superseded while this channel was joining the bridge -- a
+        // concurrent teardown already saw `call.bridgeId` above and
+        // destroyed this bridge itself. Never resurrect the sessionId
+        // correlator or allocate ExternalMedia for a call that already
+        // ended.
+        return;
+      }
+
+      // Registered BEFORE calling `createExternalMediaChannel` (see
+      // `sessionIdToCall`'s own doc) so a legitimately-early ExternalMedia
+      // `StasisStart` -- one that arrives while the create call below is
+      // still in flight -- already has a live pairing target the instant
+      // it is dispatched, instead of racing this controller's own await.
+      call.phase = "awaiting_media";
+      this.sessionIdToCall.set(admission.sessionId, channelId);
+
+      const externalMediaChannel =
+        await this.ariClient.createExternalMediaChannel({
+          app: this.options.stasisAppName,
+          format: this.options.negotiatedFormat,
+          encapsulation: "none",
+          transport: "websocket",
+          connectionType: "server",
+          data: admission.sessionId,
+        });
+
+      if (this.calls.get(channelId) !== call) {
+        // The call ended (or the early-arriving leg above already failed
+        // and tore it down) while this create call was still in flight --
+        // the channel ARI just created for us is now an orphan; hang it up
+        // rather than registering bookkeeping nothing will ever consult.
+        await this.safeHangup(externalMediaChannel.id);
+        return;
+      }
+
+      const connectionId =
+        externalMediaChannel.channelvars?.[MEDIA_WEBSOCKET_CONNECTION_ID_VAR];
+      if (!connectionId) {
+        // This freshly created ExternalMedia channel is not registered
+        // anywhere `teardownCall` below would find it -- its id is only
+        // recorded on `call` once a connection id is confirmed -- so it
+        // must be hung up directly here before falling into the generic
+        // rejection/teardown path.
+        await this.safeHangup(externalMediaChannel.id);
+        throw new Error(
+          "ExternalMedia channel response did not include a MEDIA_WEBSOCKET_CONNECTION_ID channel variable",
+        );
+      }
+
+      // A `StasisStart` claiming this call's sessionId correlator can
+      // legitimately arrive before THIS response does (see
+      // `sessionIdToCall`'s doc) -- `handleExternalMediaStasisStart` never
+      // trusts such an early event's channel id outright (it cannot yet
+      // be verified against anything authoritative) and instead parks it
+      // here as a candidate. Only this response -- the one actually
+      // returned by ARI for the channel it created -- can confirm or
+      // refute each candidate; a channel id that merely claims the right
+      // sessionId first is not evidence it is the real one.
+      const pendingChannelIds = call.pendingExternalMediaChannelIds;
+      call.pendingExternalMediaChannelIds = undefined;
+
+      call.externalMediaChannelId = externalMediaChannel.id;
+      call.externalMediaConnectionId = connectionId;
+      this.externalMediaChannelToCall.set(externalMediaChannel.id, channelId);
+      this.connectionIdToCall.set(connectionId, channelId);
+      this.emit("media.connection_ready", {
+        channelId,
+        sessionId: admission.sessionId,
+        connectionId,
+        format: this.options.negotiatedFormat,
+      });
+
+      let confirmedEarlyEvent = false;
+      for (const pendingChannelId of pendingChannelIds ?? []) {
+        if (pendingChannelId === externalMediaChannel.id) {
+          // Confirmed: this early event's channel id matches the one ARI
+          // actually created. It already told us this leg is ready to
+          // bridge -- no separate `StasisStart` for it will repeat.
+          confirmedEarlyEvent = true;
+        } else {
+          // Refuted: a channel id that was never the real one for this
+          // call, despite presenting the right sessionId correlator
+          // first -- rejected on its own, never allowed to displace (or
+          // be displaced by) the confirmed candidate above.
+          this.emit("call.rejected", {
+            channelId: pendingChannelId,
+            reason: "stale_external_media_correlation",
+          });
+          await this.safeHangup(pendingChannelId);
+          if (this.calls.get(channelId) !== call) return;
+        }
+      }
+      if (confirmedEarlyEvent) {
+        call.phase = "attaching";
+        await this.attachExternalMediaChannel(
+          call,
+          channelId,
+          externalMediaChannel.id,
+        );
+      }
+    } catch (err) {
+      if (this.calls.get(channelId) !== call) return;
+      this.emit("call.rejected", {
+        channelId,
+        reason: "media_setup_failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await this.teardownCall(call);
+      return;
+    }
+
+    if (this.calls.get(channelId) === call) {
+      this.emit("call.admitted", { channelId, sessionId: admission.sessionId });
+    }
+  }
+
+  private async handleExternalMediaStasisStart(
+    event: AriStasisStartEvent,
+  ): Promise<void> {
+    const emChannelId = event.channel.id;
+    const sessionId = event.args[0];
+
+    // If this exact channel id is already a KNOWN real media leg for some
+    // call (either from an earlier StasisStart, or from
+    // `createExternalMediaChannel`'s own response having already
+    // resolved), the event's claimed sessionId correlator must match that
+    // call's own -- a real/known channel presenting a foreign sessionId is
+    // always a spoofed/stale correlator, never a legitimate pairing.
+    const knownOwnerChannelId = this.externalMediaChannelToCall.get(emChannelId);
+    if (knownOwnerChannelId) {
+      const owningCall = this.calls.get(knownOwnerChannelId);
+      if (!owningCall || owningCall.sessionId !== sessionId) {
+        this.emit("call.rejected", {
+          channelId: emChannelId,
+          reason: "stale_external_media_correlation",
+        });
+        await this.safeHangup(emChannelId);
+        return;
+      }
+    }
+
+    // Primary correlation is the Stasis `data` correlator (this call's own
+    // sessionId) -- registered the instant admission succeeds, with no
+    // ordering dependency on `createExternalMediaChannel`'s own response
+    // (see `sessionIdToCall`'s doc: this event can legitimately arrive
+    // before that response does).
+    const inboundChannelId =
+      knownOwnerChannelId ??
+      (sessionId ? this.sessionIdToCall.get(sessionId) : undefined);
+    const call = inboundChannelId
+      ? this.calls.get(inboundChannelId)
+      : undefined;
+
+    if (!inboundChannelId || !call || call.sessionId !== sessionId) {
+      // Unpaired: an ExternalMedia leg's StasisStart whose `data`
+      // correlator does not resolve to any call THIS controller actually
+      // admitted under that exact sessionId, and whose channel id is not
+      // one this controller recognizes either -- reject without touching
+      // any other call's bridge.
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "unpaired_external_media",
+      });
+      await this.safeHangup(emChannelId);
+      return;
+    }
+
+    if (!knownOwnerChannelId && !call.externalMediaChannelId) {
+      // The authoritative channel id for this call is not known yet (its
+      // `createExternalMediaChannel` response has not resolved) -- this
+      // event's own channel id cannot be verified against anything real
+      // yet. Park it rather than trusting it outright; only that
+      // response's own returned channel id can confirm or refute it (see
+      // that continuation's own doc). Collected in a SET: an unrelated
+      // early event must never displace (or be displaced by) a different
+      // one that also arrived early -- every candidate is checked
+      // independently once the response resolves.
+      (call.pendingExternalMediaChannelIds ??= new Set()).add(emChannelId);
+      return;
+    }
+
+    if (call.externalMediaChannelId && call.externalMediaChannelId !== emChannelId) {
+      // This call's real media channel id is already known, and it is NOT
+      // this one -- a different/foreign channel is presenting this call's
+      // own (otherwise valid) sessionId correlator.
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "stale_external_media_correlation",
+      });
+      await this.safeHangup(emChannelId);
+      return;
+    }
+
+    if (call.phase === "media_attached" || call.phase === "attaching") {
+      // Idempotent redelivery of the exact pairing already consumed, or
+      // of the exact pairing whose own bridge-attach is still in flight
+      // (a concurrently-delivered duplicate of the identical event,
+      // arriving before the first delivery's own `addChannelToBridge`
+      // call has resolved) -- the channel-id checks above already ruled
+      // out an impostor reaching here, so this is never acted on twice.
+      this.emit("call.replay_ignored", { channelId: emChannelId });
+      return;
+    }
+
+    if (call.phase !== "awaiting_media") {
+      // The call exists but is no longer in the state that could ever
+      // accept a media pairing (e.g. already ending/ended).
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "stale_external_media_correlation",
+      });
+      await this.safeHangup(emChannelId);
+      return;
+    }
+
+    // Marked synchronously, before the first `await` below, so a
+    // concurrently-delivered duplicate of this exact event (reaching this
+    // method again before this attach attempt's own `addChannelToBridge`
+    // resolves) sees "attaching" above instead of racing a second
+    // `addChannelToBridge` call for the same channel.
+    call.phase = "attaching";
+    call.externalMediaChannelId = emChannelId;
+    this.externalMediaChannelToCall.set(emChannelId, inboundChannelId);
+
+    await this.attachExternalMediaChannel(call, inboundChannelId, emChannelId);
+  }
+
+  /** The single place that actually bridges a verified ExternalMedia leg
+   * and marks the call as having live media -- called either once this
+   * leg's own `StasisStart` is confirmed paired, or once a parked early
+   * candidate is confirmed by `createExternalMediaChannel`'s own
+   * response. Callers are responsible for having already set
+   * `call.phase = "attaching"` and registered `externalMediaChannelId`/
+   * `externalMediaChannelToCall` synchronously, before their own first
+   * `await`, so a concurrent duplicate delivery is caught before this is
+   * ever called twice for the same channel. */
+  private async attachExternalMediaChannel(
+    call: CallState,
+    inboundChannelId: string,
+    emChannelId: string,
+  ): Promise<void> {
+    const attached = await this.tryAddToBridge(call.bridgeId!, emChannelId);
+    if (
+      this.calls.get(inboundChannelId) !== call ||
+      this.externalMediaChannelToCall.get(emChannelId) !== inboundChannelId
+    ) {
+      return;
+    }
+    if (!attached) {
+      // ARI itself refused to bridge this leg -- the call cannot have
+      // bidirectional media; tear the whole call down (bridge + both legs)
+      // rather than leaving a half-admitted call with no media path, or an
+      // orphaned media channel outside any bridge.
+      this.emit("call.rejected", {
+        channelId: emChannelId,
+        reason: "bridge_attach_failed",
+      });
+      await this.teardownCall(call);
+      return;
+    }
+
+    call.phase = "media_attached";
+    this.emit("call.media_attached", {
+      channelId: inboundChannelId,
+      sessionId: call.sessionId,
+      ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
+    });
+    if (!call.recordingEligible) {
+      this.emit("call.recording_not_eligible", {
+        channelId: inboundChannelId,
+        sessionId: call.sessionId,
+      });
+    }
+  }
+
+  recordingNoticeContext(sessionId: string) {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call || call.phase !== "media_attached" || !call.mediaStartConsumed ||
+      !call.recordingEligible || (this.options.pairedRecording && !call.pairedRecordingBridge) ||
+      !call.recordingNotice || !call.lineCapability || !call.carrierLegId || call.recordingAttachment || call.recordingActivationPending
+    ) return undefined;
+    return {
+      notice: call.recordingNotice,
+      capability: call.lineCapability,
+      carrierLegId: call.carrierLegId,
+      carrierChannelId: call.channelId,
+    };
+  }
+
+  /** Redeem authority issued after this caller's recorded consent. */
+  async activateAuthorizedRecording(
+    sessionId: string,
+    token: string,
+    isMediaCurrent: () => boolean,
+  ): Promise<void> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const carrierLegId = call?.carrierLegId;
+    if (
+      !call || !carrierLegId || call.phase !== "media_attached" ||
+      !call.recordingEligible || !call.mediaStartConsumed ||
+      (this.options.pairedRecording && !call.pairedRecordingBridge) || call.recordingActivationPending || call.recordingAttachment ||
+      !token || !isMediaCurrent()
+    ) return;
+
+    const isCurrent = () => this.calls.get(call.channelId) === call && isMediaCurrent();
+    call.recordingActivationPending = true;
+    try {
+      await this.startDirectionalRecording(call, sessionId, carrierLegId, token, isCurrent);
+    } finally {
+      delete call.recordingActivationPending;
+    }
+  }
+
+  /** Get material already written by both authorized directional snoops.
+   * Sample positions are local to each recording. The caller must derive
+   * and verify the mapping to an overlapping media window separately. */
+  async readActiveRecordingPcm(
+    sessionId: string,
+    carrierLegId: string,
+    sampleCounts: { inbound: number; outbound: number },
+    signal: AbortSignal,
+  ): Promise<{ inbound: Uint8Array; outbound: Uint8Array }> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const input = call?.directionalRecording?.in;
+    const output = call?.directionalRecording?.out;
+    if (
+      !call || !call.recordingAttachment || call.carrierLegId !== carrierLegId ||
+      !input || !output || !this.ariClient.readActiveRecordingPcm
+    ) throw new Error("pbx_live_recording_unavailable");
+    const current = () =>
+      this.calls.get(call.channelId) === call &&
+      this.recordingNameToCall.get(input.name)?.snoopChannelId === input.snoopChannelId &&
+      this.recordingNameToCall.get(output.name)?.snoopChannelId === output.snoopChannelId;
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+
+    const [inbound, outbound] = await Promise.all([
+      this.ariClient.readActiveRecordingPcm(input.name, input.snoopChannelId, sampleCounts.inbound, signal),
+      this.ariClient.readActiveRecordingPcm(output.name, output.snoopChannelId, sampleCounts.outbound, signal),
+    ]);
+    signal.throwIfAborted();
+    if (!current()) throw new Error("pbx_live_recording_ended");
+    return { inbound, outbound };
+  }
+
+  async readActivePairedRecording(
+    sessionId: string,
+    carrierLegId: string,
+    signal: AbortSignal,
+  ): Promise<PbxPairedCapture> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    signal.throwIfAborted();
+    if (
+      !call || call.phase !== "media_attached" || !call.recordingAttachment ||
+      call.carrierLegId !== carrierLegId || !call.pairedCaptureId || !this.ariClient.readPairedRecording
+    ) throw new Error("pbx_paired_recording_unavailable");
+    const capture = await this.ariClient.readPairedRecording(call.channelId, call.pairedCaptureId, signal);
+    signal.throwIfAborted();
+    if (
+      this.calls.get(call.channelId) !== call || capture.carrierChannelId !== call.channelId ||
+      capture.captureId !== call.pairedCaptureId
+    ) throw new Error("pbx_paired_recording_stale");
+    return capture;
+  }
+
+  /** UV-REC-002: arms the two ARI-authenticated directional recording taps
+   * (`1321-rec-002-asterisk-22-6-ari-reference.md`'s own researched
+   * mechanism) on this call's admitted carrier-trunk channel -- a snoop
+   * channel per direction (`spy: "in"` for the caller's own voice,
+   * `spy: "out"` for this worker's own outbound audio), each immediately
+   * recorded to a deterministically-named stored recording
+   * (`rec-<direction>-<sessionId>`) this controller itself chose, so a
+   * later `RecordingFinished` can be authenticated by name and
+   * `target_uri` alone, with no correlation race. A no-op entirely when
+   * the configured `AriClient` does not implement the optional recording
+   * methods (the same fail-closed-unless-configured posture every other
+   * optional provider seam in this worker already uses) -- the live
+   * conversation never depends on this succeeding. */
+  private async startDirectionalRecording(
+    call: CallState,
+    sessionId: string,
+    carrierLegId: string,
+    token: string,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    const attachRecording = this.options.attachRecording;
+    if (!attachRecording || (
+      this.options.pairedRecording
+        ? !this.ariClient.armPairedRecording || !this.ariClient.readPairedRecording ||
+          !this.ariClient.readFinalPairedRecording
+        : !this.ariClient.createSnoopChannel || !this.ariClient.recordChannel
+    )) return;
+
+    if (this.options.pairedRecording) {
+      const { bridgeId, externalMediaChannelId } = call;
+      if (!bridgeId || !externalMediaChannelId || !this.ariClient.verifyPairedRecordingBridge) return;
+      try {
+        await this.ariClient.verifyPairedRecordingBridge(
+          bridgeId, call.channelId, externalMediaChannelId, AbortSignal.timeout(8_000),
+        );
+      } catch {
+        if (isCurrent()) this.emit("call.recording_setup_failed", {
+          channelId: call.channelId,
+          sessionId,
+          reason: "paired_bridge_membership_unavailable",
+        });
+        return;
+      }
+      if (!isCurrent()) return;
+    }
+
+    let attachment: PbxRecordingAttachment | undefined;
+    try {
+      attachment = await attachRecording(sessionId, carrierLegId, token, isCurrent);
+    } catch {
+      this.emit("call.recording_setup_failed", {
+        channelId: call.channelId,
+        sessionId,
+        reason: "recording_attachment_unavailable",
+      });
+      return;
+    }
+    if (!attachment) return;
+    if (!isCurrent()) {
+      attachment.close();
+      return;
+    }
+    call.recordingAttachment = attachment;
+    if (this.options.pairedRecording && this.ariClient.armPairedRecording) {
+      const captureId = randomUUID();
+      call.pairedCaptureId = captureId;
+      try {
+        await this.ariClient.armPairedRecording(call.channelId, captureId, AbortSignal.timeout(8_000));
+      } catch {
+        this.emit("call.recording_setup_failed", {
+          channelId: call.channelId,
+          sessionId,
+          reason: "recording_arm_unavailable",
+        });
+      }
+      return;
+    }
+    if (!this.ariClient.createSnoopChannel || !this.ariClient.recordChannel) return;
+    const startedAt = new Date().toISOString();
+    call.directionalRecording = { startedAt };
+    for (const direction of ["in", "out"] as const) {
+      if (!isCurrent()) return;
+      const snoopId = `snoop-${direction}-${sessionId}`;
+      const recordingName = `rec-${direction}-${sessionId}`;
+      try {
+        const snoopChannel = await this.ariClient.createSnoopChannel({
+          sourceChannelId: call.channelId,
+          app: this.options.stasisAppName,
+          spy: direction,
+          snoopId,
+        });
+        if (!isCurrent()) {
+          await this.safeHangup(snoopChannel.id);
+          continue;
+        }
+        const owner: DirectionalRecordingOwner = {
+          sessionId,
+          direction,
+          snoopChannelId: snoopChannel.id,
+          recordingStartedAt: startedAt,
+          acknowledged: false,
+        };
+        this.recordingNameToCall.set(recordingName, owner);
+        try {
+          const recorded = await this.ariClient.recordChannel(snoopChannel.id, {
+            name: recordingName,
+            format: "wav",
+          });
+          if (recorded.name !== recordingName) {
+            throw new Error("recording_name_mismatch");
+          }
+        } catch (error) {
+          if (this.recordingNameToCall.get(recordingName) === owner) {
+            this.recordingNameToCall.delete(recordingName);
+          }
+          await this.safeHangup(snoopChannel.id);
+          throw error;
+        }
+        owner.acknowledged = true;
+        if (owner.pendingTerminal) {
+          void this.handleRecordingTerminal(owner.pendingTerminal);
+        }
+        if (!isCurrent()) {
+          await this.safeStopRecording(recordingName);
+          await this.safeHangup(snoopChannel.id);
+          continue;
+        }
+        call.directionalRecording[direction] = {
+          name: recordingName,
+          snoopChannelId: snoopChannel.id,
+        };
+        this.emit("call.recording_armed", {
+          channelId: call.channelId,
+          sessionId,
+          direction,
+          name: recordingName,
+        });
+      } catch (err) {
+        this.emit("call.recording_setup_failed", {
+          channelId: call.channelId,
+          sessionId,
+          direction,
+          name: recordingName,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  private async handleRecordingTerminal(
+    event: AriRecordingTerminalEvent,
+  ): Promise<void> {
+    const owner = this.recordingNameToCall.get(event.recording.name);
+    if (!owner) return;
+    if (event.recording.target_uri !== `channel:${owner.snoopChannelId}`) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "recording_target_uri_mismatch",
+      });
+      return;
+    }
+    if (!owner.acknowledged) {
+      owner.pendingTerminal ??= event;
+      return;
+    }
+    this.recordingNameToCall.delete(event.recording.name);
+    if (event.type === "RecordingFailed" || event.recording.state === "canceled") {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: event.recording.cause ?? "recording_failed",
+      });
+      return;
+    }
+    if (!this.ariClient.getStoredRecordingFile) return;
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.ariClient.getStoredRecordingFile(
+        event.recording.name,
+      );
+    } catch (err) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    // Derived from the actual stored PCM frames, never from `event.
+    // recording.duration` -- that field is whole-second-rounded and
+    // self-reported by Asterisk with no independent check against what
+    // was actually written, so a lost/truncated tap (or a merely
+    // optimistic envelope) could otherwise overstate real coverage by
+    // whole seconds while this module's own closure tolerance math (see
+    // `../recording/pbx-recording-source.ts`) trusts it as ground truth.
+    const durationMs = getAsteriskWavDurationMs(bytes);
+    if (durationMs === null) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "invalid_recording_wav",
+      });
+      return;
+    }
+    this.emit("call.recording_segment_ready", {
+      sessionId: owner.sessionId,
+      // Raw ARI spy direction -- translated to this worker's own
+      // `RecordingChannel` ("inbound"/"outbound") vocabulary by the
+      // consumer (`../recording/pbx-recording-source.ts`'s
+      // `toRecordingChannel`), not here, so there is exactly one place
+      // that mapping happens.
+      channel: owner.direction,
+      bytes,
+      durationMs,
+      recordingStartedAt: owner.recordingStartedAt,
+      name: event.recording.name,
+    });
+  }
+
+  private async safeStopRecording(name: string): Promise<void> {
+    if (!this.ariClient.stopRecording) return;
+    try {
+      await this.ariClient.stopRecording(name);
+    } catch {
+      // Already stopped/gone -- cleanup must still proceed.
+    }
+  }
+
+  private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
+    const channelId = event.channel.id;
+    const call = this.calls.get(channelId);
+    if (call && isSameCarrierChannel(call.carrierChannel, event.channel)) {
+      if (call.sessionId && (call.directionalRecording || call.pairedCaptureId)) {
+        this.emitTrustedRecordingEnd(call.sessionId, event, call.pairedCaptureId);
+      }
+      await this.endCall(call, "inbound_stasis_end");
+      return;
+    }
+    const pending = this.pendingRecordingEnds.get(channelId);
+    if (pending) {
+      if (pending.expiresAt <= Date.now()) {
+        this.pendingRecordingEnds.delete(channelId);
+      } else if (isSameCarrierChannel(pending.carrierChannel, event.channel)) {
+        if (this.emitTrustedRecordingEnd(pending.sessionId, event, pending.pairedCaptureId)) {
+          this.pendingRecordingEnds.delete(channelId);
+        }
+        return;
+      }
+    }
+    const inboundChannelId = this.externalMediaChannelToCall.get(channelId);
+    if (inboundChannelId) {
+      // The media leg itself left Stasis (e.g. this controller's own
+      // teardown already removed it from the bridge and hung it up) --
+      // clean up only this leg's bookkeeping, never the whole call just
+      // because one leg's own Stasis membership ended.
+      this.externalMediaChannelToCall.delete(channelId);
+      const call = this.calls.get(inboundChannelId);
+      if (call?.externalMediaConnectionId) {
+        this.connectionIdToCall.delete(call.externalMediaConnectionId);
+      }
+      return;
+    }
+    // Unknown channel id entirely: an out-of-order or unrelated event.
+    // Ignored rather than acted on.
+  }
+
+  private async handleHangupRequest(
+    event: AriChannelHangupRequestEvent,
+  ): Promise<void> {
+    const call = this.calls.get(event.channel.id);
+    if (!call || !isSameCarrierChannel(call.carrierChannel, event.channel)) {
+      return;
+    }
+    if (call.sessionId && (call.directionalRecording || call.pairedCaptureId)) {
+      // Media teardown deletes the live call before its first await. Keep
+      // only the carrier identity and session needed for a later StasisEnd.
+      this.pendingRecordingEnds.delete(call.channelId);
+      this.pendingRecordingEnds.set(call.channelId, {
+        carrierChannel: call.carrierChannel,
+        sessionId: call.sessionId,
+        expiresAt: Date.now() + RECORDING_END_GRACE_MS,
+        ...(call.pairedCaptureId ? { pairedCaptureId: call.pairedCaptureId } : {}),
+      });
+      if (this.pendingRecordingEnds.size > MAX_PENDING_RECORDING_ENDS) {
+        const oldest = this.pendingRecordingEnds.keys().next().value;
+        if (oldest !== undefined) this.pendingRecordingEnds.delete(oldest);
+      }
+    }
+    await this.endCall(call, "hangup_request");
+  }
+
+  private emitTrustedRecordingEnd(
+    sessionId: string,
+    event: AriStasisEndEvent,
+    pairedCaptureId?: string,
+  ): boolean {
+    const endedAt = parseAriTime(event.timestamp);
+    const createdAt = parseAriTime(event.channel.creationtime);
+    if (
+      !Number.isFinite(endedAt) ||
+      (event.channel.creationtime !== undefined &&
+        (!Number.isFinite(createdAt) || endedAt < createdAt))
+    ) {
+      return false;
+    }
+    const end = new Date(endedAt).toISOString();
+    if (pairedCaptureId) {
+      void this.publishFinalPairedRecording(sessionId, event.channel.id, pairedCaptureId, end);
+    } else {
+      this.emit("call.recording_call_ended", { sessionId, endedAt: end });
+    }
+    return true;
+  }
+
+  private async publishFinalPairedRecording(
+    sessionId: string,
+    channelId: string,
+    captureId: string,
+    endedAt: string,
+  ): Promise<void> {
+    if (!this.ariClient.readFinalPairedRecording) return;
+    const signal = AbortSignal.timeout(12_000);
+    try {
+      let capture: PbxTerminalPairedCapture;
+      for (;;) {
+        try {
+          capture = await this.ariClient.readFinalPairedRecording(channelId, captureId, endedAt, signal);
+          break;
+        } catch (error) {
+          if (!(error instanceof AriHttpError) || error.status !== 404) throw error;
+          // StasisEnd and the provider's atomic sidecar publication are independent.
+          await delay(250, undefined, { signal, ref: false });
+        }
+      }
+      const mediaEnd = Date.parse(capture.utcEnd);
+      if (
+        capture.carrierChannelId !== channelId || capture.captureId !== captureId ||
+        capture.stasisEndAt !== endedAt ||
+        !Number.isFinite(mediaEnd) || mediaEnd > Date.parse(endedAt) ||
+        mediaEnd - Date.parse(capture.utcStart) !== capture.endMs
+      ) throw new Error("pbx_paired_recording_stale");
+      this.emit("call.recording_call_ended", { sessionId, endedAt: capture.utcEnd });
+      for (const [channel, bytes] of [["in", capture.inbound], ["out", capture.outbound]] as const) {
+        this.emit("call.recording_segment_ready", {
+          sessionId,
+          channel,
+          bytes,
+          durationMs: capture.endMs,
+          recordingStartedAt: capture.utcStart,
+          name: captureId,
+          pairedCaptureId: captureId,
+        });
+      }
+    } catch {
+      this.emit("call.recording_segment_failed", {
+        sessionId,
+        name: captureId,
+        reason: "paired_recording_final_unavailable",
+      });
+    }
+  }
+
+  /** Creates a PBX-clock observation after the media transport's marker.
+   * DTMF is also timestamped by ARI, so no worker clock comparison is needed. */
+  async observeRecordingNoticeTime(
+    sessionId: string,
+    carrierLegId: string,
+    signal: AbortSignal,
+  ): Promise<PbxRecordingNoticeTime> {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call || call.phase !== "media_attached" ||
+      call.carrierLegId !== carrierLegId || call.pendingNoticeClock ||
+      !this.ariClient.setChannelVariable
+    ) throw new Error("pbx_notice_clock_unavailable");
+    signal.throwIfAborted();
+    const nonce = randomUUID();
+    const timestamp = new Promise<PbxRecordingNoticeTime>((resolve, reject) => {
+      call.pendingNoticeClock = { nonce, resolve, reject };
+    });
+    const abort = () => call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_aborted"));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const [observation] = await Promise.all([
+        timestamp,
+        Promise.resolve().then(() => this.ariClient.setChannelVariable!(
+          call.channelId, RECORDING_NOTICE_CLOCK_VARIABLE, nonce, signal,
+        )),
+      ]);
+      signal.throwIfAborted();
+      if (this.calls.get(call.channelId) !== call || call.phase !== "media_attached") {
+        throw new Error("pbx_notice_clock_stale");
+      }
+      return observation;
+    } finally {
+      delete call.pendingNoticeClock;
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  private handleNoticeClock(event: AriChannelVarsetEvent): void {
+    const call = this.calls.get(event.channel.id);
+    if (
+      !call || call.phase !== "media_attached" || !call.carrierLegId ||
+      !call.pendingNoticeClock || event.value !== call.pendingNoticeClock.nonce ||
+      event.variable !== RECORDING_NOTICE_CLOCK_VARIABLE ||
+      event.application !== this.options.stasisAppName ||
+      !isSameCarrierChannel(call.carrierChannel, event.channel)
+    ) return;
+    const eventTime = parseAriTime(event.timestamp);
+    const channelTime = parseAriTime(call.carrierChannel.creationtime);
+    if (!Number.isFinite(eventTime) || !Number.isFinite(channelTime) || eventTime < channelTime) {
+      return;
+    }
+    call.pendingNoticeClock.resolve({
+      carrierChannelId: call.channelId,
+      carrierLegId: call.carrierLegId,
+      occurredAt: new Date(eventTime).toISOString(),
+      ...(typeof event.asterisk_id === "string" && event.asterisk_id ? { asteriskId: event.asterisk_id } : {}),
+    });
+  }
+
+  private handleDtmf(event: AriChannelDtmfReceivedEvent): void {
+    const call = this.calls.get(event.channel.id);
+    if (!call || !call.sessionId) {
+      // DTMF for a channel this controller never admitted (or has since
+      // ended) -- never forwarded.
+      return;
+    }
+    this.emit("call.dtmf", {
+      channelId: event.channel.id,
+      sessionId: call.sessionId,
+      digit: event.digit,
+    });
+
+    const eventTime = parseAriTime(event.timestamp);
+    const creationTime = parseAriTime(call.carrierChannel.creationtime);
+    const durationMs = event.duration_ms;
+    if (
+      event.application !== this.options.stasisAppName ||
+      !isSameCarrierChannel(call.carrierChannel, event.channel) ||
+      !Number.isFinite(eventTime) ||
+      !Number.isFinite(creationTime) ||
+      typeof durationMs !== "number" ||
+      !Number.isSafeInteger(durationMs) ||
+      durationMs < 1 ||
+      eventTime - durationMs < creationTime ||
+      typeof event.digit !== "string" ||
+      !/^[0-9A-E#*]$/.test(event.digit)
+    ) return;
+
+    const occurredAt = new Date(eventTime).toISOString();
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      call.sessionId, call.channelId, call.carrierChannel.creationtime,
+      occurredAt, event.digit,
+    ])).digest("hex");
+    const evidence: PbxCarrierDtmfEvent = {
+      sessionId: call.sessionId,
+      carrierChannelId: call.channelId,
+      ...(call.carrierLegId ? { carrierLegId: call.carrierLegId } : {}),
+      ...(typeof event.asterisk_id === "string" && event.asterisk_id ? { asteriskId: event.asterisk_id } : {}),
+      sourceEventId: `asterisk-dtmf:${fingerprint}`,
+      occurredAt,
+      durationMs,
+      digit: event.digit,
+    };
+    this.emit("call.carrier_dtmf", evidence);
+  }
+
+  private async endCall(call: CallState, reason: string): Promise<void> {
+    await this.teardownCall(call);
+    this.emit("call.ended", {
+      channelId: call.channelId,
+      sessionId: call.sessionId,
+      reason,
+    });
+  }
+
+  private async teardownCall(call: CallState): Promise<void> {
+    if (this.calls.get(call.channelId) !== call) return;
+    this.calls.delete(call.channelId);
+    call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_call_ended"));
+    const recordingAttachment = call.recordingAttachment;
+    if (recordingAttachment) {
+      // Keep the subscription through the carrier-end grace period and
+      // bounded ARI/storage work. Closing the media socket does not close
+      // the recording journal.
+      setTimeout(() => recordingAttachment.close(), RECORDING_DRAIN_MS).unref();
+    }
+    if (call.sessionId) {
+      this.sessionIdToCall.delete(call.sessionId);
+    }
+    if (call.externalMediaChannelId) {
+      this.externalMediaChannelToCall.delete(call.externalMediaChannelId);
+    }
+    if (call.externalMediaConnectionId) {
+      this.connectionIdToCall.delete(call.externalMediaConnectionId);
+    }
+    // Stop each recording before hanging up its tap. Recording I/O
+    // must not hold up the other tap or the primary call's media cleanup.
+    const recordingCleanup = (["in", "out"] as const).map(async (direction) => {
+      const armed = call.directionalRecording?.[direction];
+      if (!armed) return;
+      await this.safeStopRecording(armed.name);
+      await this.safeHangup(armed.snoopChannelId);
+    });
+
+    if (call.bridgeId) {
+      await this.safeRemoveFromBridge(call.bridgeId, call.channelId);
+      if (call.externalMediaChannelId) {
+        await this.safeRemoveFromBridge(
+          call.bridgeId,
+          call.externalMediaChannelId,
+        );
+      }
+      await this.safeDestroyBridge(call.bridgeId);
+    }
+    if (call.externalMediaChannelId) {
+      await this.safeHangup(call.externalMediaChannelId);
+    }
+    for (const pendingChannelId of call.pendingExternalMediaChannelIds ?? []) {
+      if (pendingChannelId === call.externalMediaChannelId) continue;
+      // An unconfirmed early candidate that never got resolved (the
+      // `createExternalMediaChannel` response that would have confirmed
+      // or refuted it never arrived before this call ended) -- never
+      // leave it dangling outside any bridge.
+      await this.safeHangup(pendingChannelId);
+    }
+    await this.safeHangup(call.channelId);
+    await Promise.all(recordingCleanup);
+  }
+
+  private async safeHangup(channelId: string): Promise<void> {
+    try {
+      await this.ariClient.hangupChannel(channelId);
+    } catch {
+      // Already gone/unreachable -- cleanup must still proceed.
+    }
+  }
+
+  /** Reports an admission failure (the port itself threw, or its response
+   * was structurally incomplete, e.g. missing a line capability) for
+   * exactly the reservation `call` identifies -- the first `await` inside
+   * `handleStasisStart`'s admission call is a window a hangup/StasisEnd
+   * for this exact channel id (tearing the reservation down) AND a brand
+   * new StasisStart reusing the same id (installing an unrelated new
+   * reservation) can both race ahead of. Identity, not mere existence: if
+   * `this.calls.get(channelId)` is no longer the SAME object this attempt
+   * reserved, whatever owns that slot now (nothing, or a different call)
+   * must never be deleted or have its channel hung up just because THIS
+   * stale attempt's own admission eventually failed. */
+  private async rejectAdmissionAttempt(
+    channelId: string,
+    call: CallState,
+    error: string,
+  ): Promise<void> {
+    if (this.calls.get(channelId) !== call) {
+      this.emit("call.rejected", { channelId, reason: "admission_superseded" });
+      return;
+    }
+    this.calls.delete(channelId);
+    this.emit("call.rejected", { channelId, reason: "admission_denied", error });
+    await this.safeHangup(channelId);
+  }
+
+  /** Returns `false` (never throws) on an ARI rejection -- the caller
+   * decides what "failed to attach" means for the surrounding call; this
+   * helper only reports whether it happened. */
+  private async tryAddToBridge(
+    bridgeId: string,
+    channelId: string,
+  ): Promise<boolean> {
+    try {
+      await this.ariClient.addChannelToBridge(bridgeId, channelId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async safeRemoveFromBridge(
+    bridgeId: string,
+    channelId: string,
+  ): Promise<void> {
+    try {
+      await this.ariClient.removeChannelFromBridge(bridgeId, channelId);
+    } catch {
+      // Already removed/gone -- cleanup must still proceed.
+    }
+  }
+
+  private async safeDestroyBridge(bridgeId: string): Promise<void> {
+    try {
+      await this.ariClient.destroyBridge(bridgeId);
+    } catch {
+      // Already destroyed/gone -- cleanup must still proceed.
+    }
+  }
+
+  /**
+   * Feeds one chan_websocket text frame from an ExternalMedia leg's own
+   * WebSocket connection (a transport entirely separate from the ARI event
+   * stream `handleEvent` consumes). `connectionId` must be whatever this
+   * specific WebSocket connection actually presented at attach time --
+   * never trusted purely from the frame's own `connection_id` field, which
+   * this method independently cross-checks against it.
+   */
+  handleExternalMediaTextFrame(
+    connectionId: string,
+    rawText: string,
+  ): ExternalMediaTextFrameResult {
+    if (isMediaXoff(rawText)) {
+      this.emit("media.xoff", { connectionId });
+      return { kind: "xoff" };
+    }
+    if (isMediaXon(rawText)) {
+      this.emit("media.xon", { connectionId });
+      return { kind: "xon" };
+    }
+
+    const markerId = parseMediaBufferingCompleted(rawText);
+    if (markerId) {
+      const inboundChannelId = this.connectionIdToCall.get(connectionId);
+      const call = inboundChannelId
+        ? this.calls.get(inboundChannelId)
+        : undefined;
+      if (!call?.sessionId || !call.mediaStartConsumed) {
+        return { kind: "rejected", reason: "unknown_playback_marker_connection" };
+      }
+      return {
+        kind: "media_buffering_completed",
+        sessionId: call.sessionId,
+        markerId,
+      };
+    }
+
+    const parsed = parseMediaStartFrame(rawText);
+    if (!parsed) {
+      return { kind: "rejected", reason: "unrecognized_text_frame" };
+    }
+    if (parsed.connectionId !== connectionId) {
+      return { kind: "rejected", reason: "connection_id_mismatch" };
+    }
+    const contractErrors = validateMediaStartAgainstCarrierContract(parsed);
+    if (contractErrors.length > 0) {
+      return { kind: "rejected", reason: contractErrors.join("; ") };
+    }
+
+    const inboundChannelId = this.connectionIdToCall.get(connectionId);
+    const call = inboundChannelId
+      ? this.calls.get(inboundChannelId)
+      : undefined;
+    if (!call || !call.sessionId) {
+      return { kind: "rejected", reason: "unknown_connection_id" };
+    }
+    if (call.mediaStartConsumed) {
+      return { kind: "rejected", reason: "replayed_media_start" };
+    }
+
+    call.mediaStartConsumed = true;
+    this.emit("media.started", {
+      connectionId,
+      sessionId: call.sessionId,
+      format: parsed.format,
+      ptimeMs: parsed.ptimeMs,
+      optimalFrameSize: parsed.optimalFrameSize,
+    });
+    return {
+      kind: "media_start",
+      sessionId: call.sessionId,
+      optimalFrameSize: parsed.optimalFrameSize,
+    };
+  }
+}

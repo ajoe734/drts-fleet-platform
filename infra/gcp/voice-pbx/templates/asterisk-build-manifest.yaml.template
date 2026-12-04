@@ -1,0 +1,18 @@
+# DRTS Voice PBX pilot — Asterisk build/module manifest (offline render template)
+# Static validation only; this file documents the exact pinned Asterisk
+# release and module set the pilot image must build/install. It intentionally
+# has no config-driven tokens: the pin is fixed in lib/constants.ts, not
+# derived from deploy-time input, so the deployed Asterisk build is
+# reproducible across runs instead of tracking whatever "latest" resolves to.
+asterisk:
+  pinnedVersion: {{ASTERISK_PINNED_VERSION}}
+  pinnedPackage: {{ASTERISK_PINNED_PACKAGE}}
+  requiredModules: {{ASTERISK_REQUIRED_MODULES_YAML_LIST}}
+  sourcePreparationTarget: "prepare-paired-source"
+  pairedRecordingPatch: "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot.patch"
+installFromUnpinnedLatest: false
+# Built from this repo's infra/gcp/voice-pbx/asterisk-modules/ (own
+# Makefile, pinned against the same asterisk.pinnedPackage source tree
+# above) and installed into Asterisk's module directory alongside the
+# pinned release's own modules -- never sourced from any other origin.
+customModules: {{ASTERISK_PILOT_CUSTOM_MODULES_YAML_LIST}}

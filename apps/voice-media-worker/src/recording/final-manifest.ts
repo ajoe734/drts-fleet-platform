@@ -79,8 +79,10 @@ export class FinalRecordingManifests {
       manifest.endMs <= 0 ||
       !manifest.segments.some(
         (segment) =>
-          segment.endMs === manifest.endMs &&
-          Date.parse(segment.utcEnd) === Date.parse(closure.endedAt),
+          segment.startMs < manifest.endMs &&
+          segment.endMs >= manifest.endMs &&
+          Date.parse(segment.utcStart) + manifest.endMs - segment.startMs ===
+            Date.parse(closure.endedAt),
       )
     ) {
       throw new RecordingEvidenceError("Invalid full-call closure coverage");

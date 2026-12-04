@@ -89,6 +89,11 @@ on:
         required: false
         default: ""
         type: string
+      fleet_human_roles:
+        description: "Verify the three managed Fleet staff roles (admin/ops/finance) on a disposable own Fleet partner; never deploys, never touches another partner"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -522,6 +527,133 @@ jobs:
             .artifacts/agency-shared/temporary-refs.json
             .artifacts/agency-shared/trip-record.json
             .artifacts/agency-shared/locale.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Independent opt-in: creates and cleans up its own disposable Fleet
+  # partner/entries; never touches fleet-demo-001 or any real partner.
+  fleet-human-role-hosted:
+    if: github.event_name == 'workflow_dispatch' && inputs.fleet_human_roles == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: shared-dev-fleet-human-role-hosted
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_DEFINITION_SHA: ${{ inputs.ref }}
+      EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+    steps:
+      - name: Validate immutable definition and current dev target before authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_DEFINITION_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_RUNTIME_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
+          [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
+          [[ "$DEV_GCP_REGION" == us-central1 ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify actual consumer checkout
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_DEFINITION_SHA"
+      - name: Verify socket-free parsing, masking and evidence controls
+        timeout-minutes: 2
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest discover -s tests/unit/fleet-human-role-hosted -p 'test_*.py' -v
+      - name: Authenticate existing hosted verification identity
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Bind the three live services before any Fleet staff data operation
+        id: runtime_before
+        run: python3 tests/e2e/fleet-human-role-hosted/runtime-check.py --phase before
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Verify the shared protocol helpers against their real contract shapes
+        run: pnpm exec vitest run tests/unit/fleet-human-role-hosted
+      - name: Mint existing API audience proof
+        id: api_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.api_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint existing private Admin audience proof
+        id: admin_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.admin_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Invite, accept, verify role differences and lifecycle, then clean up
+        env:
+          DRTS_CANDIDATE_SHA: ${{ inputs.expected_runtime_sha }}
+          FLEET_HUMAN_ROLE_API_ORIGIN: ${{ steps.runtime_before.outputs.api_origin }}
+          FLEET_HUMAN_ROLE_API_ID_TOKEN: ${{ steps.api_token.outputs.id_token }}
+          FLEET_HUMAN_ROLE_ADMIN_ORIGIN: ${{ steps.runtime_before.outputs.admin_origin }}
+          FLEET_HUMAN_ROLE_ADMIN_ID_TOKEN: ${{ steps.admin_token.outputs.id_token }}
+        run: pnpm exec tsx tests/e2e/fleet-human-role-hosted/fleet-human-roles.ts
+      - name: Register this run's masked secrets from its own evidence file
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f .artifacts/fleet-human-role-hosted/mask-registration.txt ]; then
+            python3 tests/e2e/fleet-human-role-hosted/register-masks.py \
+              < .artifacts/fleet-human-role-hosted/mask-registration.txt
+          fi
+      - name: Verify no email or token leaked into this run's public evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          for file in .artifacts/fleet-human-role-hosted/journey-evidence.json .artifacts/fleet-human-role-hosted/findings.json; do
+            if [ -f "$file" ]; then
+              if grep -qE '@|eyJ' "$file"; then
+                echo "::error::$file carries an '@' character or a JWT-shaped token"
+                exit 1
+              fi
+            fi
+          done
+      - name: Verify all three runtime revisions stayed unchanged
+        if: always() && steps.runtime_before.outcome == 'success'
+        run: python3 tests/e2e/fleet-human-role-hosted/runtime-check.py --phase after
+      - name: Preserve only this run's allowlisted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-human-role-hosted-${{ inputs.expected_runtime_sha }}-${{ github.run_id }}
+          path: |
+            .artifacts/fleet-human-role-hosted/runtime-before.json
+            .artifacts/fleet-human-role-hosted/runtime-after.json
+            .artifacts/fleet-human-role-hosted/journey-evidence.json
+            .artifacts/fleet-human-role-hosted/findings.json
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14

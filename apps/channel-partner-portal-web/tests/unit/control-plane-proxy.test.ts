@@ -86,4 +86,66 @@ describe("channel partner portal control-plane proxy", () => {
     expect(headers.get("x-roles")).toBe("partner");
     expect(headers.get("x-role-families")).toBe("partner");
   });
+
+  it("never forwards IAP or client identity headers, keeping the partner identity and runtime ID token", async () => {
+    // STAGING-RELEASE-RAIL-20261130: behind Cloud Run IAP, a forwarded
+    // assertion would make the api treat this partner call as a workforce
+    // login, and the email header is client-controllable.
+    process.env.DRTS_API_URL = "https://api.staging.drts.invalid";
+    process.env.DRTS_API_AUTH_AUDIENCE = "staging-api-audience";
+    process.env.DRTS_PARTNER_ID = "partner_ead6bf3d-e858-47cc-bfe1-5a3742524118";
+    process.env.DRTS_TENANT_ID = "tenant-demo-001";
+    process.env.DRTS_PARTNER_PROGRAM_ID = "program-referral-community";
+    process.env.DRTS_PARTNER_ENTRY_SLUG = "yuhe-residence";
+
+    const fetchMock = vi.fn(async (url: URL | string) => {
+      const target = new URL(String(url));
+      if (target.hostname === "metadata.google.internal") {
+        expect(target.searchParams.get("audience")).toBe(
+          "staging-api-audience",
+        );
+        return new Response("runtime-id-token-fixture");
+      }
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET(
+      requestFor(["partner", "referral", "dashboard"], {
+        headers: {
+          "x-goog-iap-jwt-assertion": "header.payload.signature",
+          "x-goog-authenticated-user-jwt": "header.payload.signature",
+          "x-goog-authenticated-user-email":
+            "accounts.google.com:spoofed@drts.invalid",
+          "x-goog-authenticated-user-id": "accounts.google.com:1234",
+          authorization: "Bearer browser-supplied",
+        },
+      }),
+      contextFor(["partner", "referral", "dashboard"]),
+    );
+
+    expect(response.status).toBe(200);
+    const apiCall = fetchMock.mock.calls.find(
+      ([url]) => new URL(String(url)).hostname === "api.staging.drts.invalid",
+    ) as unknown as [URL, RequestInit];
+    const headers = apiCall[1].headers as Headers;
+    for (const name of [
+      "x-goog-iap-jwt-assertion",
+      "x-goog-authenticated-user-jwt",
+      "x-goog-authenticated-user-email",
+      "x-goog-authenticated-user-id",
+    ])
+      expect(headers.get(name)).toBeNull();
+    expect(headers.get("authorization")).toBe(
+      "Bearer runtime-id-token-fixture",
+    );
+    expect(headers.get("x-actor-type")).toBe("partner_api_key");
+    expect(headers.get("x-realm")).toBe("partner");
+    expect(headers.get("x-partner-id")).toBe(
+      "partner_ead6bf3d-e858-47cc-bfe1-5a3742524118",
+    );
+  });
 });

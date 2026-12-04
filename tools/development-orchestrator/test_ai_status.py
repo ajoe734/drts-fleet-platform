@@ -1992,6 +1992,67 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.assert_rejected("resume-blocked", status, "Mismatched status", env=self.env)
 
+    def reopened_request(self, task: dict, **changes: str) -> dict:
+        """A resolved request as request-acceptance-review then reopen leave it."""
+        return {"task_id": task["id"], "candidate_sha": task["candidate_sha"],
+                "candidate_generation": task["candidate_generation"], "reviewed_sha": task["reviewed_sha"],
+                "merge_sha": task["merge_sha"], "reviewer": task["reviewer"], "request_id": "r" * 32,
+                "state": "reopened", "requested_by": "Supervisor", "requested_at": "2026-10-20T00:00:00Z",
+                "reason": "Earlier candidate", "evidence_ref": "audit.json", "resolved_by": task["reviewer"],
+                "resolved_at": "2026-10-20T00:01:00Z", "resolution": "Reopened for repair", **changes}
+
+    def test_reopened_review_of_a_replaced_candidate_does_not_block_merged_resume(self) -> None:
+        # The reviewer reopened an earlier candidate; a new one was then reviewed, green and merged.
+        # clear_candidate_evidence keeps the reopened request as history on the task.
+        earlier = {"candidate_sha": "b" * 40, "candidate_generation": "earlier-generation", "merge_sha": "d" * 40}
+        for kind, changes in (("all_fields_differ", earlier),
+                              ("generation_only_differs", {"candidate_generation": "earlier-generation"}),
+                              ("merge_only_differs", {"merge_sha": "d" * 40})):
+            with self.subTest(kind=kind):
+                self.log.unlink(missing_ok=True)
+                state = copy.deepcopy(self.state)
+                request = self.reopened_request(self.task, **changes)
+                state["tasks"][0]["acceptance_review_request"] = request
+                self.path.write_text(json.dumps(state))
+                self.execute("resume-blocked", "acceptance", "Runtime evidence for the merged candidate")
+                task = json.loads(self.path.read_text())["tasks"][0]
+                self.assertEqual(task["status"], "acceptance")
+                # The history is kept as it was, not rewritten or cleared.
+                self.assertEqual(task["acceptance_review_request"], request)
+                logs = [json.loads(line) for line in self.log.read_text().splitlines()]
+                self.assertEqual([row["type"] for row in logs], ["blocked_task_resumed"])
+
+    def test_reopened_review_of_this_candidate_or_without_identity_still_blocks(self) -> None:
+        cases = {
+            "reopened_this_candidate": self.reopened_request(self.task),
+            "reopened_without_identity": {"state": "reopened"},
+            "reopened_missing_generation": self.reopened_request(self.task, candidate_generation=""),
+            "reopened_missing_merge": {**self.reopened_request(self.task, candidate_sha="b" * 40), "merge_sha": None},
+            "pending_for_earlier_candidate": self.reopened_request(self.task, state="pending", candidate_sha="b" * 40),
+            "unknown_state": self.reopened_request(self.task, state="withdrawn", candidate_sha="b" * 40),
+            "not_a_dict": "reopened",
+        }
+        for kind, request in cases.items():
+            with self.subTest(kind=kind):
+                state = copy.deepcopy(self.state)
+                state["tasks"][0]["acceptance_review_request"] = request
+                reason = self.assert_rejected("resume-blocked", "acceptance", "Reopened review", env=self.env, state=state)
+                self.assertIn("cannot override an acceptance review request", reason)
+
+    def test_reopened_review_of_an_earlier_noncanonical_generation_does_not_block(self) -> None:
+        state, env = self.noncanonical_state()
+        task = state["tasks"][0]
+        task["acceptance_review_request"] = self.reopened_request(task, candidate_generation="earlier-generation")
+        self.path.write_text(json.dumps(state))
+        self.execute("resume-blocked", "acceptance", "Hosted evidence for the remaining validation key", env=env)
+        self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "acceptance")
+        # The same generation reopened stays with the reviewer.
+        self.log.unlink(missing_ok=True)
+        state, env = self.noncanonical_state()
+        state["tasks"][0]["acceptance_review_request"] = self.reopened_request(state["tasks"][0])
+        reason = self.assert_rejected("resume-blocked", "acceptance", "Reopened noncanonical", env=env, state=state)
+        self.assertIn("cannot override an acceptance review request", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
