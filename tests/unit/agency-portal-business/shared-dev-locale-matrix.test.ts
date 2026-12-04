@@ -367,8 +367,9 @@ const { main: runLocaleProbeMain } = (await import(localeProbePath)) as {
   main: () => Promise<void>;
 };
 
-const { probe } = (await import(tripRecordProbePath)) as {
+const { probe, cloudHeaders } = (await import(tripRecordProbePath)) as {
   probe: RealProbe;
+  cloudHeaders: () => Record<string, string>;
 };
 
 function createPassingSourceMap(labels: string[]) {
@@ -506,15 +507,26 @@ function createShellPageStub({
       }),
     request: {
       get: async (target: string) => {
+        const requested = new URL(target);
+        if (loggedOut && requested.pathname !== "/login") {
+          return {
+            status: () => 307,
+            headers: () => ({
+              location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+            }),
+          };
+        }
         if (apiGetHandler) {
-          const handled = apiGetHandler(new URL(target));
+          const handled = apiGetHandler(requested);
           return {
             status: () => handled.status,
+            headers: () => ({}),
             json: async () => handled.body,
           };
         }
         return {
           status: () => 200,
+          headers: () => ({}),
           json: async () => ({ data: apiData }),
         };
       },
@@ -1004,19 +1016,45 @@ describe("crossTabLocalePersistence", () => {
 });
 
 describe("redirectUriBounce", () => {
+  // The real implementation resolves the 3xx via a raw, non-navigating
+  // page.request.get() probe first (never letting Chromium auto-follow it,
+  // which would otherwise either drop the Cloud Run auth header on the
+  // follow-up hop or, if forwarded, leak it to a different-origin Location),
+  // then does a fresh page.goto() to the already-verified destination.
   function createRedirectPageStub({
     status = 200,
+    probeStatus = 307,
     buildRedirectTarget,
+    finalUrlOverride,
   }: {
     status?: number;
+    probeStatus?: number;
     buildRedirectTarget: (requestedPath: string) => string;
+    finalUrlOverride?: (navigatedTo: URL) => string;
   }) {
     let currentUrl = new URL(CFG.origin);
+    const probedHeaders: Array<Record<string, string>> = [];
     return {
+      probedHeaders,
       url: () => currentUrl.toString(),
+      request: {
+        get: async (
+          target: string,
+          opts?: { headers?: Record<string, string> },
+        ) => {
+          probedHeaders.push(opts?.headers ?? {});
+          const requestedPath = new URL(target).pathname;
+          return {
+            status: () => probeStatus,
+            headers: () => ({ location: buildRedirectTarget(requestedPath) }),
+          };
+        },
+      },
       goto: async (target: string) => {
-        const requestedPath = new URL(target).pathname;
-        currentUrl = new URL(buildRedirectTarget(requestedPath), CFG.origin);
+        const navigatedTo = new URL(target, CFG.origin);
+        currentUrl = finalUrlOverride
+          ? new URL(finalUrlOverride(navigatedTo))
+          : navigatedTo;
         return { status: () => status };
       },
     };
@@ -1058,6 +1096,55 @@ describe("redirectUriBounce", () => {
     await expect(
       redirectUriBounce(page, CFG, "/qualifications/drivers"),
     ).rejects.toThrow("redirect-bounce-uri-mismatch");
+  });
+
+  it("fails when the initial probe does not come back as a 3xx", async () => {
+    const page = createRedirectPageStub({
+      probeStatus: 200,
+      buildRedirectTarget: (path) =>
+        `/login?redirect_uri=${encodeURIComponent(path)}`,
+    });
+    await expect(redirectUriBounce(page, CFG, "/")).rejects.toThrow(
+      "redirect-bounce-not-3xx",
+    );
+  });
+
+  // Boundary regression: a Location pointing off this exact origin (e.g. a
+  // signed export URL host) must be rejected before any navigation or
+  // credential reuse, rather than silently followed or credentialed.
+  it("fails when the Location points off this exact origin", async () => {
+    const page = createRedirectPageStub({
+      buildRedirectTarget: (path) =>
+        `https://attacker.example.com/login?redirect_uri=${encodeURIComponent(path)}`,
+    });
+    await expect(redirectUriBounce(page, CFG, "/")).rejects.toThrow(
+      "redirect-bounce-cross-origin-location",
+    );
+  });
+
+  // Boundary regression: even after the Location is verified same-origin,
+  // the page actually landing on a different origin (same path and search)
+  // must still be rejected rather than passing on a pathname/search match
+  // alone.
+  it("fails when the final landed page is a different origin with the same path and search", async () => {
+    const page = createRedirectPageStub({
+      buildRedirectTarget: (path) =>
+        `/login?redirect_uri=${encodeURIComponent(path)}`,
+      finalUrlOverride: (navigatedTo) =>
+        `https://attacker.example.com${navigatedTo.pathname}${navigatedTo.search}`,
+    });
+    await expect(redirectUriBounce(page, CFG, "/")).rejects.toThrow(
+      "redirect-bounce-final-cross-origin",
+    );
+  });
+
+  it("scopes the credentialed probe to the exact origin via cloudHeaders()", async () => {
+    const page = createRedirectPageStub({
+      buildRedirectTarget: (path) =>
+        `/login?redirect_uri=${encodeURIComponent(path)}`,
+    });
+    await redirectUriBounce(page, CFG, "/");
+    expect(page.probedHeaders).toEqual([cloudHeaders()]);
   });
 });
 
@@ -3111,6 +3198,23 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
           status: () => 200,
           headers: () => ({ "x-drts-candidate-sha": headSha }),
         }),
+        request: {
+          get: async (target: string) => {
+            const requested = new URL(target);
+            if (
+              requested.pathname !== "/login" &&
+              requested.pathname !== "/invite"
+            ) {
+              return {
+                status: () => 307,
+                headers: () => ({
+                  location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                }),
+              };
+            }
+            return { status: () => 200, headers: () => ({}) };
+          },
+        },
         setViewportSize: async () => {},
         waitForTimeout: async () => {},
         keyboard: { press: async () => {} },
@@ -3587,9 +3691,13 @@ describe("postLogoutLocalePersistence", () => {
       logoutButton: true,
       logoutInvalidatesSession: false,
     });
+    // redirectUriBounce's probe now resolves the 3xx itself before any
+    // navigation: a still-valid session means the protected path answers
+    // 200 directly (no redirect at all), which this surfaces as
+    // redirect-bounce-not-3xx rather than a URI mismatch on the final page.
     await expect(
       postLogoutLocalePersistence(page, CFG, createExpectImpl()),
-    ).rejects.toThrow("redirect-bounce-uri-mismatch");
+    ).rejects.toThrow("redirect-bounce-not-3xx");
   });
 });
 
