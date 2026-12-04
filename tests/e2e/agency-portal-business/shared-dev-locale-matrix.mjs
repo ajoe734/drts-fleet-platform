@@ -1597,15 +1597,41 @@ export async function postLogoutLocalePersistence(page, cfg, expectImpl) {
 // requireAgencyToken/loadAgencyData were called with (lib/session.server.ts);
 // none of these pages forward their query string into redirect_uri.
 export async function redirectUriBounce(page, cfg, path) {
-  const response = await page.goto(`${cfg.origin}${path}`, {
-    waitUntil: "domcontentloaded",
+  // A browser-followed 3xx bypasses context.route() for the follow-up hop
+  // (Playwright/Chromium only ever reuses a route's own continue() header
+  // override, never route.fetch()+fulfill()'s, for that continuation), so
+  // page.goto() alone could not reach /login's second hop without either
+  // dropping the Cloud Run auth header there or, via continue(), leaking it
+  // to a different-origin Location. Resolve the 3xx explicitly first with a
+  // raw, non-navigating request scoped to this exact origin, confirm the
+  // Location stays same-origin and exactly the expected literal redirect_uri,
+  // then navigate to that already-verified destination as its own fresh,
+  // independently-intercepted top-level request.
+  const probe = await page.request.get(`${cfg.origin}${path}`, {
+    headers: cloudHeaders(),
+    maxRedirects: 0,
   });
-  check(response?.status() === 200, "redirect-bounce-http-200");
+  check(
+    probe.status() >= 300 && probe.status() < 400,
+    "redirect-bounce-not-3xx",
+  );
   const expected = `/login?redirect_uri=${encodeURIComponent(path)}`;
+  const location = new URL(probe.headers()["location"] ?? "", cfg.origin);
+  check(location.origin === cfg.origin, "redirect-bounce-cross-origin-location");
+  check(
+    `${location.pathname}${location.search}` === expected,
+    "redirect-bounce-uri-mismatch",
+  );
+  const response = await page.goto(
+    `${location.origin}${location.pathname}${location.search}`,
+    { waitUntil: "domcontentloaded" },
+  );
+  check(response?.status() === 200, "redirect-bounce-http-200");
   const current = new URL(page.url());
+  check(current.origin === cfg.origin, "redirect-bounce-final-cross-origin");
   check(
     `${current.pathname}${current.search}` === expected,
-    "redirect-bounce-uri-mismatch",
+    "redirect-bounce-final-uri-mismatch",
   );
   return { path, redirectedTo: expected, noSessionCookie: true };
 }
