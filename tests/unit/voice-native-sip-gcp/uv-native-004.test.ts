@@ -639,12 +639,17 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
           reconnect: { succeeded: true, elapsed_ms: 900 + index },
           handoff: { succeeded: index !== 2, elapsed_ms: index === 2 ? null : 550 },
         };
-        // Source-ledger binding (UV-NATIVE-004 R3): each attestation ties
-        // itself to this exact run/candidate/authorization, this exact
-        // profile, and a deterministic digest of this exact ordered
-        // case/drill measurement -- never reusable against a different
-        // comparison, candidate, or tampered case set.
-        const measurementSha256 = digest(Buffer.from(JSON.stringify({ cases, drills })));
+        // Source-ledger binding (UV-NATIVE-004 R3, extended R4): each
+        // attestation ties itself to this exact run/candidate/authorization,
+        // this exact profile and its approved tool catalog, and a
+        // deterministic digest of this exact ordered case/drill measurement
+        // -- never reusable against a different comparison, candidate, or
+        // tampered case set.
+        const measurementSha256 = digest(Buffer.from(JSON.stringify({
+          tool_catalog_sha256: profile.tool_catalog_sha256,
+          cases,
+          drills,
+        })));
         const ledgerBinding = {
           run: approval.run,
           candidate_sha: candidateSha,
@@ -727,8 +732,8 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     // no real GitHub-hosted job, no matching checkout, nothing but
     // internally-consistent signatures the test itself controls both ends
     // of -- was verified and scored as `mode: "live"` with a real
-    // `actual_cost`. This fixture is otherwise identical to the positive
-    // "scores the same full holdout..." case below; only the hosted
+    // `actual_cost`. This fixture is otherwise identical to the
+    // "verifies signed hosted envelopes..." case below; only the hosted
     // execution environment binding is withheld.
     const f = fixtures();
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
@@ -745,27 +750,35 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     expect(existsSync(f.resultPath)).toBe(false);
   });
 
-  it("scores the same full holdout for all approved profiles using measured outcomes and actual billing", () => {
+  it("verifies signed hosted envelopes but withholds a live score because it cannot independently confirm the source records", () => {
+    // UV-NATIVE-004 R4 (Supervisor provenance decision 2026-12-04T22:35Z):
+    // this CLI, run offline/CI-adjacent, can confirm every signature and
+    // cross-field binding on the evidence, but has no independent channel
+    // to real carrier/provider source records -- only the hosted
+    // executor's own signed self-report, which a fully offline synthetic
+    // fixture (as below) is structurally indistinguishable from. So it
+    // never emits mode: "live" / actual_cost / per-case metrics from this
+    // path, only which approved profiles passed full verification.
     const f = fixtures();
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
     const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("Verified and scored signed hosted PSTN measurements");
+    expect(result.stdout).toContain("Scoring awaits independently verified provider and carrier source records");
     const output = readFileSync(f.resultPath, "utf8");
     const compared = JSON.parse(output);
     expect(compared).toMatchObject({
-      schema_version: 2, mode: "live", evidence_class: "live_pstn", metrics_source: "signed_hosted_measurements",
+      schema_version: 2,
+      mode: "evidence_verification",
+      evidence_class: "verified_hosted_envelope",
+      scoring_status: "pending_source_verification",
       candidate_sha: f.approval.candidate_sha,
       input_manifest_sha256: digest(Buffer.from(JSON.stringify(f.approval.scenario_audio_sha256))),
-      candidates: {
-        openai_realtime: {
-          total_cases: 30, matching_outcomes: 30, first_audio_ms: { samples: 30, p95: 200 },
-          fields: { checked: 60, correct: 60 }, actual_cost: { currency: "TWD", total_micros: 60_000 },
-        },
-        gemini_live: { total_cases: 30, first_audio_ms: { samples: 30, p95: 201 } },
-        openai_provider_direct_sip: { drills: { handoff: { succeeded: false, elapsed_ms: null } } },
-      },
+      verified_profile_ids: ["openai_realtime", "gemini_live", "openai_provider_direct_sip"],
     });
+    expect(compared).not.toHaveProperty("candidates");
+    expect(compared).not.toHaveProperty("metrics_source");
+    expect(output).not.toContain("actual_cost");
+    expect(output).not.toContain("live_pstn");
     expect(output).not.toContain("UV-HOLD-001");
     expect(compared).not.toHaveProperty("scenario_audio_sha256");
     expect(output).not.toContain("0988000201");
@@ -794,6 +807,7 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       candidate_id: f.report.profiles[profileIndex]!.candidate_id,
       runtime_profile_sha256: f.report.profiles[profileIndex]!.runtime_profile_sha256,
       measurement_sha256: digest(Buffer.from(JSON.stringify({
+        tool_catalog_sha256: f.report.profiles[profileIndex]!.tool_catalog_sha256,
         cases: f.report.profiles[profileIndex]!.cases,
         drills: f.report.profiles[profileIndex]!.drills,
       }))),

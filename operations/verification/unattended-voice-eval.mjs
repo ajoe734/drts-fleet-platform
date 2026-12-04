@@ -303,7 +303,11 @@ function assertHostedExecution(run, candidate) {
 }
 
 function measurementDigest(entry) {
-  return sha256(Buffer.from(JSON.stringify({ cases: entry.cases, drills: entry.drills })));
+  return sha256(Buffer.from(JSON.stringify({
+    tool_catalog_sha256: entry.tool_catalog_sha256,
+    cases: entry.cases,
+    drills: entry.drills,
+  })));
 }
 
 function validateBilledUsage(entry, binding, ledgerKeys) {
@@ -398,8 +402,25 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
     'Hosted comparison is incomplete or includes an unapproved profile.');
 
   const profiles = new Map(acceptance.profiles.map(profile => [profile.id, profile]));
-  const cases = new Map(scenarios.map(scenario => [scenario.id, scenario.ground_truth.expected_outcome]));
-  const result = {};
+  const caseIds = new Set(scenarios.map(scenario => scenario.id));
+  // Verification boundary (UV-NATIVE-004 R4): this CLI, run from this
+  // offline/CI-adjacent verifier context, can confirm every signature and
+  // every structural/cross-field binding below, but it has no independent
+  // channel to the real carrier/provider source records a genuine hosted
+  // PSTN call would produce -- only the hosted executor's own signed
+  // self-report of them. Scoring outcomes, timings, or cost from that alone
+  // is exactly the fixture-to-live laundering Pi's review repeatedly found:
+  // a fully offline, self-signed report with no real call behind it is
+  // indistinguishable in shape from a genuine one. So every field below is
+  // still fully verified (schema, runtime profile, tool catalog, holdout
+  // coverage, per-case structure, input audio provenance, drill shape, and
+  // ledger attestation signatures/bindings) -- verification never becomes
+  // more lenient -- but the aggregate score (matching_outcomes, timings,
+  // actual_cost) is deliberately never computed or reported by this
+  // verifier; only the list of profiles that passed full verification is
+  // returned. A future genuinely authorized live task, with its own
+  // independent source-record channel, scores from there.
+  const verifiedProfileIds = [];
   for (const entry of report.profiles) {
     const expectedEntryFields = NATIVE_SPEECH_TO_SPEECH_PROFILES.has(entry.candidate_id)
       ? ['candidate_id', 'runtime_profile_sha256', 'tool_catalog_sha256', 'cases', 'billing', 'drills']
@@ -413,20 +434,14 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
       entry.tool_catalog_sha256 === profile.tool_catalog_sha256,
     'Hosted result does not pin the same approved DRTS realtime tool catalog.');
     profiles.delete(entry.candidate_id);
-    gate(Array.isArray(entry.cases) && entry.cases.length === cases.size,
+    gate(Array.isArray(entry.cases) && entry.cases.length === caseIds.size,
       'Hosted profiles must measure the same complete holdout.');
     const seen = new Set();
-    let matchingOutcome = 0;
-    let correctFields = 0;
-    let checkedFields = 0;
-    const onset = [];
-    const bargeIn = [];
-    const reconnect = [];
     for (const measured of entry.cases) {
       gate(exactFields(measured, [
         'scenario_id', 'input_audio_sha256', 'outcome', 'first_audio_ms', 'barge_in_ms', 'reconnect_ms',
         'checked_fields', 'correct_fields',
-      ]) && cases.has(measured.scenario_id) && !seen.has(measured.scenario_id) &&
+      ]) && caseIds.has(measured.scenario_id) && !seen.has(measured.scenario_id) &&
         SCENARIO_OUTCOMES.has(measured.outcome) &&
         (measured.first_audio_ms === null || validMeasurement(measured.first_audio_ms)) &&
         (measured.barge_in_ms === null || validMeasurement(measured.barge_in_ms)) &&
@@ -438,36 +453,17 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
       gate(measured.input_audio_sha256 === approval.scenario_audio_sha256[measured.scenario_id],
         'Hosted case input audio does not match the approved holdout source.');
       seen.add(measured.scenario_id);
-      if (cases.get(measured.scenario_id) === measured.outcome) matchingOutcome++;
-      correctFields += measured.correct_fields;
-      checkedFields += measured.checked_fields;
-      if (measured.first_audio_ms !== null) onset.push(measured.first_audio_ms);
-      if (measured.barge_in_ms !== null) bargeIn.push(measured.barge_in_ms);
-      if (measured.reconnect_ms !== null) reconnect.push(measured.reconnect_ms);
     }
-    const quantiles = values => values.length === 0 ? { samples: 0, p50: null, p95: null } :
-      { samples: values.length, p50: calculatePercentile(values, 50), p95: calculatePercentile(values, 95) };
-    result[profile.id] = {
-      topology: profile.topology,
-      total_cases: cases.size,
-      matching_outcomes: matchingOutcome,
-      fields: { checked: checkedFields, correct: correctFields },
-      first_audio_ms: quantiles(onset),
-      barge_in_ms: quantiles(bargeIn),
-      reconnect_ms: quantiles(reconnect),
-      drills: validateHostedDrills(entry.drills),
-      actual_cost: {
-        currency: approval.currency,
-        total_micros: validateBilledUsage(entry, {
-          currency: approval.currency,
-          run: approval.run,
-          candidateSha: approval.candidate_sha,
-          authorizationSha256: report.authorization_sha256,
-        }, ledgerKeys),
-      },
-    };
+    validateHostedDrills(entry.drills);
+    validateBilledUsage(entry, {
+      currency: approval.currency,
+      run: approval.run,
+      candidateSha: approval.candidate_sha,
+      authorizationSha256: report.authorization_sha256,
+    }, ledgerKeys);
+    verifiedProfileIds.push(profile.id);
   }
-  return result;
+  return verifiedProfileIds;
 }
 
 function validMeasurement(value) {
@@ -527,27 +523,38 @@ function runHostedEvaluation(options) {
       options.hostedEvidence, process.env.UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY, 'Hosted measurements',
     );
     gate(!authority.key.equals(evidence.key), 'Approval and hosted measurement signers must be distinct.');
-    // Source-ledger binding (UV-NATIVE-004 R2): scoring a signed hosted
-    // measurement as live_pstn requires independently signed provider and
-    // carrier billing attestations, trusted via dedicated keys the hosted
-    // executor itself never controls. Without these configured, evidence
-    // stays unscored/fail-closed rather than trusting the executor's own
+    // Source-ledger binding (UV-NATIVE-004 R2): verifying a signed hosted
+    // measurement still requires independently signed provider and carrier
+    // billing attestations, trusted via dedicated keys the hosted executor
+    // itself never controls. Without these configured, evidence remains
+    // unverified/fail-closed rather than trusting the executor's own
     // self-reported cost figures.
     const providerKeyPem = process.env.UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY;
     const carrierKeyPem = process.env.UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY;
     gate(providerKeyPem && carrierKeyPem,
-      'Hosted scoring requires configured trusted provider and carrier ledger signing keys; unavailable evidence remains unscored.');
+      'Hosted verification requires configured trusted provider and carrier ledger signing keys; unavailable evidence remains unverified.');
     const ledgerKeys = {
       providerKeyPem, carrierKeyPem,
       authorityKey: authority.key, evidenceKey: evidence.key,
     };
+    // Verification/scoring boundary (UV-NATIVE-004 R4): this verifier can
+    // confirm every signature and cross-field binding in `evidence`, but it
+    // has no independent channel to the real carrier/provider source
+    // records a genuine hosted call would produce -- only the hosted
+    // executor's own signed self-report. A fully offline, self-signed
+    // report is structurally indistinguishable from a genuine one, so this
+    // CLI never emits `mode: "live"` / `evidence_class: "live_pstn"` or any
+    // aggregate score (outcomes, timings, cost) from this path; it reports
+    // only which approved profiles passed full verification. A separate,
+    // genuinely authorized live task -- with its own independent
+    // source-record channel -- is responsible for scoring.
     result = {
       ...base,
-      mode: 'live',
-      evidence_class: 'live_pstn',
-      metrics_source: 'signed_hosted_measurements',
+      mode: 'evidence_verification',
+      evidence_class: 'verified_hosted_envelope',
+      scoring_status: 'pending_source_verification',
       measurement_sha256: evidence.digest,
-      candidates: verifyHostedMeasurements(evidence, authority, acceptance, scenarios, ledgerKeys),
+      verified_profile_ids: verifyHostedMeasurements(evidence, authority, acceptance, scenarios, ledgerKeys),
     };
   } else {
     gate(Date.now() <= acceptance.expires, 'Hosted approval has expired.');
@@ -567,7 +574,7 @@ function runHostedEvaluation(options) {
     throw new Error('[FAIL_CLOSED] Hosted comparison needs a new writable output path.');
   }
   console.log(options.hostedEvidence
-    ? 'Verified and scored signed hosted PSTN measurements.'
+    ? 'Verified signed hosted envelopes. Scoring awaits independently verified provider and carrier source records.'
     : 'Verified hosted admission. No measurement or provider traffic is generated by this command.');
   return result;
 }

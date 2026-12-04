@@ -204,8 +204,8 @@ node operations/verification/unattended-voice-eval.mjs \
 
 For evidence review, use the same candidate and approval with
 `--hosted-evidence "$signed_measurements"` and a new output path. The review
-phase can verify a previously completed run. Its measurements must fall within
-the signed approval window.
+phase verifies a previously completed run's signed envelope; it does not score
+it (see below). Its measurements must fall within the signed approval window.
 
 - The control plane supplies `UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY`.
   The signed approval pins the repository and workflow SHA, run ID and attempt,
@@ -227,8 +227,9 @@ the signed approval window.
   topology-specific encoding. The evaluator compares every reported digest
   against the signed map. The aggregate report retains a digest of the map in
   holdout order. The restricted admission plan contains the per-case map.
-- The scored artifact contains aggregate counts, measured timings, drill
-  results, and actual cost. The input schema rejects free-text payloads,
+- The verified artifact records `measurement_sha256` and the list of approved
+  profile IDs that passed full verification (see the scoring boundary below
+  for why it stops there). The input schema rejects free-text payloads,
   transcripts, names, and telephone-number fields. Fixture reports remain
   tagged as modeled scenario expectations.
 - **Source-ledger binding (UV-NATIVE-004 R2/R3):** each profile's `billing.provider`
@@ -274,6 +275,24 @@ the signed approval window.
   apart again. `twm_llm_twm` (a modular ASR+LLM+TTS pipeline) and
   `openai_provider_direct_sip` (the isolated provider-direct SIP PoC) do not
   bind to this catalog and are unaffected.
+- **Verification/scoring boundary (UV-NATIVE-004 R4, Supervisor provenance
+  decision 2026-12-04T22:35Z):** even with `assertHostedExecution` and the
+  tool catalog pin above, this CLI has no independent channel to the real
+  carrier/provider source records a genuine hosted PSTN call would produce --
+  only the hosted executor's own signed self-report of them, which a fully
+  offline, self-signed report is structurally indistinguishable from.
+  `--mode live --hosted-evidence` therefore still fully verifies every
+  signature and cross-field binding described above, but never emits
+  `mode: "live"` / `evidence_class: "live_pstn"` or any aggregate score
+  (matching outcomes, timings, `actual_cost`) from this path. It instead
+  returns `mode: "evidence_verification"`, `evidence_class:
+  "verified_hosted_envelope"`, `scoring_status: "pending_source_verification"`,
+  and `verified_profile_ids`: the approved profiles whose signed measurement
+  passed every check. A separate, genuinely authorized live task -- with its
+  own independent source-record channel (for example a verified GitHub OIDC
+  attestation of the executing job plus independently supplied, digest-
+  verified provider/carrier source receipts) -- is responsible for ever
+  reporting a live score from real evidence.
 
 Live PSTN execution and production readiness still require their operational
 approvals and acceptance evidence.
