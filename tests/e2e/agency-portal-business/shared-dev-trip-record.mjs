@@ -291,29 +291,29 @@ export async function openContext(browser, cfg) {
     await context.route("**/*", async (route) => {
       if (new URL(route.request().url()).origin !== cfg.origin)
         return route.continue();
-      // Forward the real response without following redirects in the credentialed
-      // transport. The browser follows Location as a new, separately scoped hop.
-      let response;
-      try {
-        response = await route.fetch({
-          maxRedirects: 0,
-          timeout: 60000,
+      // Must use continue(), not fetch()+fulfill(): Playwright's Chromium
+      // network manager auto-follows a 3xx it sees (real or fulfilled) by
+      // reusing only this route's continue() header overrides
+      // (_alreadyContinuedParams.headers in crNetworkManager.js); fulfill()
+      // never populates that, so the browser's redirect hop (e.g. the
+      // middleware login bounce) silently dropped this header and hit Cloud
+      // Run's IAM gate unauthenticated. continue() lets Chromium drive the
+      // real request/redirect chain itself while keeping the header on every
+      // hop.
+      await route
+        .continue({
           headers: {
             ...route.request().headers(),
             "X-Serverless-Authorization": `Bearer ${process.env.AGENCY_ID_TOKEN}`,
           },
+        })
+        .catch(() => {
+          // A background asset (e.g. a Next chunk) can still be in flight
+          // when a check closes its context; continue() then rejects with
+          // TargetClosedError inside this callback, which Node treats as an
+          // unhandled rejection and kills the probe before it saves results
+          // (shared_agency run 45317005708).
         });
-      } catch {
-        // A background asset (e.g. a Next chunk) can still be in flight when a
-        // check closes its context; route.fetch then rejects with
-        // TargetClosedError inside this callback, which Node treats as an
-        // unhandled rejection and kills the probe before it saves results
-        // (shared_agency run 45317005708). Abort that request instead; a fetch
-        // failure while the page is alive still surfaces as a failed check.
-        await route.abort().catch(() => {});
-        return;
-      }
-      await route.fulfill({ response }).catch(() => {});
     });
   context.setDefaultTimeout(30000);
   context.setDefaultNavigationTimeout(60000);
