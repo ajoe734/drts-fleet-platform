@@ -288,7 +288,7 @@ it("can create, consume and revoke its driver's invitation; cannot affect anothe
   ).rejects.toMatchObject({ code: "WORKLOAD_DRIVER_TARGET_DENIED" });
   await expect(
     f.controller.issueDriverDeviceInvitation(
-      { driverId, registrationCode: "chosen-code" },
+      { driverId, expiresInHours: 12 },
       undefined,
       undefined,
       identity,
@@ -300,9 +300,9 @@ it("can create, consume and revoke its driver's invitation; cannot affect anothe
     undefined,
     identity,
   );
-  const registrationCode = invite.data.registrationCode;
+  const activationToken = invite.data.activationToken;
   const driver = await f.devices.register({
-    registrationCode,
+    activationToken,
     deviceId: "test-device",
   });
   expect(await f.auth.verifyAccessToken(driver.accessToken)).not.toBeNull();
@@ -311,14 +311,14 @@ it("can create, consume and revoke its driver's invitation; cannot affect anothe
   });
   await expect(
     f.controller.revokeDriverDeviceInvitation(
-      { registrationCode: foreign.registrationCode },
+      { activationToken: foreign.activationToken },
       undefined,
       undefined,
       identity,
     ),
   ).rejects.toMatchObject({ code: "WORKLOAD_DRIVER_TARGET_DENIED" });
   const revoked = await f.controller.revokeDriverDeviceInvitation(
-    { registrationCode },
+    { activationToken },
     undefined,
     undefined,
     identity,
@@ -329,7 +329,7 @@ it("can create, consume and revoke its driver's invitation; cannot affect anothe
   expect(
     (
       await f.devices.register({
-        registrationCode: foreign.registrationCode,
+        activationToken: foreign.activationToken,
         deviceId: "foreign-device",
       })
     ).accessToken,
@@ -378,7 +378,7 @@ it("cannot reuse an unrestricted caller's idempotency result for another driver'
   const foreign = await f.devices.issueRegistrationInvitation({
     driverId: "drv-demo-001",
   });
-  const command = { registrationCode: foreign.registrationCode };
+  const command = { activationToken: foreign.activationToken };
   await f.controller.revokeDriverDeviceInvitation(command, "shared-key");
   await expect(
     f.controller.revokeDriverDeviceInvitation(

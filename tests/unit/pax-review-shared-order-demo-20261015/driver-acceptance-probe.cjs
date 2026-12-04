@@ -565,7 +565,7 @@ async function run() {
   const apiPath = path.join(app, "lib/api-client.ts");
   let api = require(apiPath);
   if (!reloadCase || reloadCase[1] === "reload")
-    await api.registerDriverDevice("synthetic-registration-code");
+    await api.registerDriverDevice("012345", "0912345678");
   if (scenario === "settings-spa") {
     try {
       assert.equal(api.isDriverIdentityProvisioned(), true);

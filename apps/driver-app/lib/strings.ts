@@ -126,8 +126,6 @@ export const driverStrings = {
     heroEyebrow: "下一步動作",
     title: "裝置啟用",
     description: "連線車隊管理系統，啟用後此裝置可接收派單與平台訂單。",
-    registrationCodeLabel: "註冊代碼",
-    registrationCodePlaceholder: "請輸入註冊代碼",
     deviceNameLabel: "裝置名稱",
     deviceNamePlaceholder: "例如：我的手機",
     registerDevice: "註冊此裝置",

@@ -792,7 +792,7 @@ function createStandardMockFetch(
       return jsonResponse(
         {
           data: {
-            registrationCode: SIM_DRIVER_INVITE_CODE,
+            activationToken: SIM_DRIVER_INVITE_CODE,
             driverId: SEEDED_MAP_DRIVER_ID,
           },
         },
@@ -804,8 +804,8 @@ function createStandardMockFetch(
       method === "POST" &&
       url === `${API_ORIGIN}/api/auth/driver/device/register`
     ) {
-      const payload = body as { registrationCode?: string; deviceId?: string };
-      expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+      const payload = body as { activationToken?: string; deviceId?: string };
+      expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
       expect(payload.deviceId).toMatch(/^operational-c125-run-/);
       return jsonResponse(
         {
@@ -882,8 +882,8 @@ function createStandardMockFetch(
         );
       }
       expect(headers.authorization).toBe(`Bearer ${SIM_SYSTEM_SESSION_TOKEN}`);
-      const payload = body as { registrationCode?: string };
-      expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+      const payload = body as { activationToken?: string };
+      expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
       return jsonResponse(
         {
           data: {
@@ -3220,7 +3220,7 @@ process.exit(99);
             );
             return jsonResponse({
               data: {
-                registrationCode: SIM_DRIVER_INVITE_CODE,
+                activationToken: SIM_DRIVER_INVITE_CODE,
                 driverId: SEEDED_MAP_DRIVER_ID,
               },
             });
@@ -3231,10 +3231,10 @@ process.exit(99);
             url === `${API_ORIGIN}/api/auth/driver/device/register`
           ) {
             const payload = body as {
-              registrationCode?: string;
+              activationToken?: string;
               deviceId?: string;
             };
-            expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+            expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
             return jsonResponse({
               data: {
                 accessToken: SIM_DRIVER_SESSION_TOKEN,
