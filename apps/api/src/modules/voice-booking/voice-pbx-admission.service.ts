@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
-import type { VoiceCapabilityTokenClaims, VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import type {
+  VoiceCapabilityTokenClaims,
+  VoiceCapabilityTokenEnvelope,
+} from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
@@ -31,6 +34,8 @@ import {
   type ResolvedVoiceLineScope,
   type TrustedCallAdmission,
 } from "./voice-line-scope.service";
+
+import { VoicePolicyService } from "./voice-policy.service";
 
 export interface PbxTrustedCallAdmission extends TrustedCallAdmission {
   /** The stable identity of the call ATTEMPT itself (Asterisk's own
@@ -231,18 +236,26 @@ interface VoicePbxRecordingNoticeAsset {
   disclosureTextVersion: string;
 }
 
-function readRecordingNoticeAsset(value: unknown): VoicePbxRecordingNoticeAsset | undefined {
+function readRecordingNoticeAsset(
+  value: unknown,
+): VoicePbxRecordingNoticeAsset | undefined {
   if (!value || typeof value !== "object") return undefined;
   const policy = value as Partial<VoiceRecordingEligibilityPolicy>;
   const asset = policy.noticeAudio;
   if (
-    !asset || typeof asset !== "object" ||
-    typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256) ||
-    (asset.format !== "ulaw" && asset.format !== "alaw" && asset.format !== "slin16") ||
-    typeof asset.expectedDigit !== "string" || !/^[0-9#*]$/.test(asset.expectedDigit) ||
+    !asset ||
+    typeof asset !== "object" ||
+    typeof asset.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(asset.sha256) ||
+    (asset.format !== "ulaw" &&
+      asset.format !== "alaw" &&
+      asset.format !== "slin16") ||
+    typeof asset.expectedDigit !== "string" ||
+    !/^[0-9#*]$/.test(asset.expectedDigit) ||
     !isNonEmptyString(policy.consentEvidenceRef) ||
     !isNonEmptyString(policy.disclosureTextVersion)
-  ) return undefined;
+  )
+    return undefined;
   return {
     audioSha256: asset.sha256,
     format: asset.format,
@@ -453,7 +466,11 @@ const CLAIM_KEYS: ReadonlySet<string> = new Set([
 function parseCallAuthorityTokenClaims(
   payload: unknown,
 ): VoicePbxCallAuthorityTokenClaims | null {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     return null;
   }
   const record = payload as Record<string, unknown>;
@@ -512,6 +529,10 @@ export class VoicePbxAdmissionService {
     private readonly lineScope: VoiceLineScopeService,
     private readonly repository: VoiceBookingRepository,
     private readonly capabilityIssuer: VoiceCapabilityService,
+    // Normal Nest composition injects the shared process/line policy. Legacy
+    // direct constructors still enforce the mandatory transactional global flag.
+    @Optional()
+    private readonly policy: VoicePolicyService = new VoicePolicyService(),
   ) {}
 
   private getIssuer(): string {
@@ -607,8 +628,17 @@ export class VoicePbxAdmissionService {
 
     const { session, carrierLegId } = await this.repository.withTransaction(
       async (tx) => {
-        const session = await this.admitWithinTransaction(tx, admission, resolved);
-        const carrierLegId = await this.ensureCarrierLeg(tx, session.sessionId, admission);
+        const session = await this.admitWithinTransaction(
+          tx,
+          admission,
+          resolved,
+        );
+        const carrierLegId = await this.ensureCarrierLeg(
+          tx,
+          session.sessionId,
+          admission,
+          resolved,
+        );
         return { session, carrierLegId };
       },
     );
@@ -648,26 +678,27 @@ export class VoicePbxAdmissionService {
       scopes: ["session_execute"] as const,
     });
 
-    const recordingEligibility = resolveRecordingEligibility(
-      session.recordingPolicy,
-      {
-        brandId: resolved.resourceScope.brandId,
-        providerAccountId: resolved.lineBinding.providerAccountId,
-        lineBindingId: resolved.lineBinding.lineBindingId,
-      },
-      new Date(),
-    );
+    const recordingEligibility = carrierLegId
+      ? resolveRecordingEligibility(
+          session.recordingPolicy,
+          {
+            brandId: resolved.resourceScope.brandId,
+            providerAccountId: resolved.lineBinding.providerAccountId,
+            lineBindingId: resolved.lineBinding.lineBindingId,
+          },
+          new Date(),
+        )
+      : ({ eligible: false, reason: "carrier_leg_unavailable" } as const);
     const recordingNotice = recordingEligibility.eligible
-      ? readRecordingNoticeAsset(session.recordingPolicy) : undefined;
+      ? readRecordingNoticeAsset(session.recordingPolicy)
+      : undefined;
     if (!recordingEligibility.eligible) {
       this.logger.log(
-        `PBX call admitted without recording: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} -> sessionId=${session.sessionId} reason=${recordingEligibility.reason}`,
+        `PBX call admitted without recording: reason=${recordingEligibility.reason}`,
       );
     }
 
-    this.logger.log(
-      `PBX call admitted: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} dnis=${admission.dnis} -> sessionId=${session.sessionId} lineBindingId=${resolved.lineBinding.lineBindingId}`,
-    );
+    this.logger.log("PBX call admitted.");
 
     return {
       sessionId: session.sessionId,
@@ -687,8 +718,34 @@ export class VoicePbxAdmissionService {
     tx: VoiceQueryExecutor,
     voiceSessionId: string,
     admission: PbxTrustedCallAdmission,
+    resolved: ResolvedVoiceLineScope,
   ): Promise<string | undefined> {
-    const identity = [admission.providerAccountId, admission.providerCallId, voiceSessionId];
+    const identity = [
+      admission.providerAccountId,
+      admission.providerCallId,
+      voiceSessionId,
+    ];
+    const readActiveLeg = async (): Promise<string | undefined> => {
+      const existing = await tx.query<{ leg_id: string }>(
+        `SELECT leg_id FROM voice.call_leg
+         WHERE provider_account_id = $1 AND provider_leg_id = $2
+           AND voice_session_id = $3 AND leg_role = 'inbound_carrier'
+           AND ended_at IS NULL FOR SHARE`,
+        identity,
+      );
+      return existing.rows[0]?.leg_id;
+    };
+    // The durable session alone does not prove an in-flight carrier call.
+    // Only its own active leg may bypass the new-call stop gate. A missing,
+    // foreign or retired leg must not mint fresh authority (or be recreated)
+    // while admission is stopped or the shared state cannot be read.
+    const activeLegId = await readActiveLeg();
+    if (activeLegId) return activeLegId;
+    await this.policy.assertPbxAdmissionAllowed(tx, {
+      brandId: resolved.resourceScope.brandId,
+      lineId: resolved.lineBinding.lineBindingId,
+      dnis: admission.dnis,
+    });
     const inserted = await tx.query<{ leg_id: string }>(
       `INSERT INTO voice.call_leg
         (provider_account_id, provider_leg_id, voice_session_id, leg_role, started_at)
@@ -701,20 +758,12 @@ export class VoicePbxAdmissionService {
 
     // A separate statement can see an insertion which won the concurrent
     // conflict. Scope, role and live status are immutable for a replay.
-    const existing = await tx.query<{ leg_id: string }>(
-      `SELECT leg_id FROM voice.call_leg
-       WHERE provider_account_id = $1 AND provider_leg_id = $2
-         AND voice_session_id = $3 AND leg_role = 'inbound_carrier'
-         AND ended_at IS NULL`,
-      identity,
-    );
-    return existing.rows[0]?.leg_id;
+    return readActiveLeg();
   }
 
   private getRouteProfileId(): string {
     return (
-      process.env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() ||
-      DEFAULT_ROUTE_PROFILE_ID
+      process.env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() || DEFAULT_ROUTE_PROFILE_ID
     );
   }
 
@@ -1018,10 +1067,9 @@ export class VoicePbxAdmissionService {
     tx: VoiceQueryExecutor,
     callId: string,
   ): Promise<void> {
-    await tx.query(
-      `DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`,
-      [callId],
-    );
+    await tx.query(`DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`, [
+      callId,
+    ]);
   }
 
   /** Locks (or simply reads, if none exists yet) the admission ledger row
@@ -1172,6 +1220,14 @@ export class VoicePbxAdmissionService {
       session = existingSession;
       await this.linkCrmCallToSession(tx, session.callId, session.sessionId);
     } else {
+      // Replay of an already-authorized session is handled above. New calls
+      // must pass both the process/line policy and shared stop authority before
+      // ANY CRM/session/ledger write or credential can be created.
+      await this.policy.assertPbxAdmissionAllowed(tx, {
+        brandId: resolved.resourceScope.brandId,
+        lineId: resolved.lineBinding.lineBindingId,
+        dnis: admission.dnis,
+      });
       const callId = this.deriveCallId(admission);
       const routeProfile = await this.ensureRouteProfile(tx);
       const createdCrmRow = await this.ensureCrmCallRow(tx, callId);
@@ -1214,7 +1270,11 @@ export class VoicePbxAdmissionService {
           UPDATE voice.call_admission SET voice_session_id = $3
           WHERE provider_account_id = $1 AND provider_call_id = $2
         `,
-        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+        [
+          admission.providerAccountId,
+          admission.providerCallId,
+          session.sessionId,
+        ],
       );
       return session;
     }
@@ -1269,7 +1329,11 @@ export class VoicePbxAdmissionService {
           UPDATE voice.call_admission SET voice_session_id = $3
           WHERE provider_account_id = $1 AND provider_call_id = $2
         `,
-        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+        [
+          admission.providerAccountId,
+          admission.providerCallId,
+          session.sessionId,
+        ],
       );
     }
     return session;
@@ -1291,7 +1355,12 @@ export class VoicePbxAdmissionService {
   ): Promise<AdmittedSessionIdentity> {
     const ledgerRow = await this.lockLedgerRow(tx, admission);
     if (!ledgerRow) {
-      return this.createSessionAndAttachLedger(tx, admission, resolved, "insert");
+      return this.createSessionAndAttachLedger(
+        tx,
+        admission,
+        resolved,
+        "insert",
+      );
     }
 
     this.assertLedgerAdmitted(ledgerRow, resolved);
@@ -1478,7 +1547,8 @@ export class VoicePbxAdmissionService {
     mediaEpoch: number,
     consentEventSourceId: string,
   ): Promise<string | undefined> {
-    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId)) return undefined;
+    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId))
+      return undefined;
     const grant = await this.repository.withTransaction(async (tx) => {
       const result = await tx.query<PbxConsentGrantRow>(
         `
@@ -1537,17 +1607,33 @@ export class VoicePbxAdmissionService {
           FOR UPDATE OF s, leg
         `,
         [
-          claims.voiceSessionId, claims.leaseEpoch, claims.resourceScopeId, claims.routeProfileVersion,
-          legId, mediaEpoch, consentEventSourceId, PBX_RECORDING_EVIDENCE_SOURCE,
-          PBX_RECORDING_CONSENT, PBX_RECORDING_NOTICE,
+          claims.voiceSessionId,
+          claims.leaseEpoch,
+          claims.resourceScopeId,
+          claims.routeProfileVersion,
+          legId,
+          mediaEpoch,
+          consentEventSourceId,
+          PBX_RECORDING_EVIDENCE_SOURCE,
+          PBX_RECORDING_CONSENT,
+          PBX_RECORDING_NOTICE,
         ],
       );
       const row = result.rows[0];
-      if (!row?.notice || !row.consent || !resolveRecordingEligibility(
-        row.recording_policy,
-        { brandId: row.brand_id, providerAccountId: row.provider_account_id, lineBindingId: row.line_binding_id },
-        new Date(),
-      ).eligible) return undefined;
+      if (
+        !row?.notice ||
+        !row.consent ||
+        !resolveRecordingEligibility(
+          row.recording_policy,
+          {
+            brandId: row.brand_id,
+            providerAccountId: row.provider_account_id,
+            lineBindingId: row.line_binding_id,
+          },
+          new Date(),
+        ).eligible
+      )
+        return undefined;
 
       const { notice, consent } = row;
       const approvedAsset = readRecordingNoticeAsset(row.recording_policy);
@@ -1555,9 +1641,12 @@ export class VoicePbxAdmissionService {
       const consentAt = new Date(row.consent_at).getTime();
       const durationMs = consent.durationMs;
       if (
-        !Number.isFinite(noticeAt) || !Number.isFinite(consentAt) ||
-        typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) ||
-        durationMs < 1 || consentAt - durationMs <= noticeAt ||
+        !Number.isFinite(noticeAt) ||
+        !Number.isFinite(consentAt) ||
+        typeof durationMs !== "number" ||
+        !Number.isSafeInteger(durationMs) ||
+        durationMs < 1 ||
+        consentAt - durationMs <= noticeAt ||
         notice.asteriskId !== consent.asteriskId ||
         !approvedAsset ||
         notice.audioSha256 !== approvedAsset.audioSha256 ||
@@ -1567,20 +1656,36 @@ export class VoicePbxAdmissionService {
         notice.completionSource !== "provider_playback" ||
         !isNonEmptyString(notice.playbackMarkerId) ||
         notice.consentEvidenceRef !== row.recording_policy.consentEvidenceRef ||
-        notice.disclosureTextVersion !== row.recording_policy.disclosureTextVersion ||
-        typeof notice.expectedDigit !== "string" || !/^[0-9#*]$/.test(notice.expectedDigit) ||
-        consent.digit !== notice.expectedDigit || consent.timingSource !== "provider" ||
+        notice.disclosureTextVersion !==
+          row.recording_policy.disclosureTextVersion ||
+        typeof notice.expectedDigit !== "string" ||
+        !/^[0-9#*]$/.test(notice.expectedDigit) ||
+        consent.digit !== notice.expectedDigit ||
+        consent.timingSource !== "provider" ||
         consent.replay !== false
-      ) return undefined;
+      )
+        return undefined;
       const history = await this.repository.readRecordingContinuation(
-        claims.voiceSessionId, undefined, tx,
+        claims.voiceSessionId,
+        undefined,
+        tx,
       );
-      if (history.some((event) => event.kind === "closure" || event.kind === "finalized")) {
+      if (
+        history.some(
+          (event) => event.kind === "closure" || event.kind === "finalized",
+        )
+      ) {
         return undefined;
       }
       const recordingId = createHash("sha256")
-        .update(JSON.stringify([claims.voiceSessionId, row.leg_id])).digest("hex");
-      return { brandId: row.brand_id, callId: row.call_id, legId: row.leg_id, recordingId };
+        .update(JSON.stringify([claims.voiceSessionId, row.leg_id]))
+        .digest("hex");
+      return {
+        brandId: row.brand_id,
+        callId: row.call_id,
+        legId: row.leg_id,
+        recordingId,
+      };
     });
     if (!grant) return undefined;
     return this.signToken({
@@ -1597,9 +1702,8 @@ export class VoicePbxAdmissionService {
     voiceSessionId: string,
     scope: VoicePbxRecordingScope,
   ): Promise<{ sessionId: string; callAuthorityToken: string }> {
-    const events = await this.repository.readRecordingContinuation(
-      voiceSessionId,
-    );
+    const events =
+      await this.repository.readRecordingContinuation(voiceSessionId);
     const admission = events
       .filter((event) => event.kind === "admission")
       .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
