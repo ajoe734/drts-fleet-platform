@@ -881,6 +881,7 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
   function clearHistoricalOverrideEnv() {
     vi.stubEnv("PAX_REVIEW_HISTORICAL_TRIP_ID", "");
     vi.stubEnv("PAX_REVIEW_HISTORICAL_ORDER_ID", "");
+    vi.stubEnv("PAX_REVIEW_HISTORICAL_RATING_ID", "");
     vi.stubEnv("PAX_REVIEW_HISTORICAL_DRIVER_ID", "");
     vi.stubEnv("PAX_REVIEW_HISTORICAL_SCORE", "");
   }
@@ -947,17 +948,32 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
 
   it("verifies both merged 2026-11-19 authorized default samples item-by-item when no override is configured", async () => {
     const defaults = readHistoricalReadbackSamples();
-    expect(defaults).toHaveLength(2);
-    expect(defaults.map((s) => s.label)).toEqual([
-      "shared_A-20261119",
-      "shared_B-20261119",
+    expect(defaults).toEqual([
+      {
+        label: "shared_A-20261119",
+        sampleSource: "authorized_default",
+        tripId: "85f7a59f-ee43-4734-869a-42f2aa1031ae",
+        orderId: "580e0ebf-c1e6-41c4-93dc-449bd92a010f",
+        ratingId: null,
+        driverId: "pax-review-driver-a",
+        score: 5,
+      },
+      {
+        label: "shared_B-20261119",
+        sampleSource: "authorized_default",
+        tripId: "f034e18a-ac90-421a-9163-6f02ff8bf071",
+        orderId: "98e6e9fd-c986-4985-8339-3b00ee977e92",
+        ratingId: "8336e413-296c-43da-8fe6-e71a7924f760",
+        driverId: "pax-review-driver-a",
+        score: 1,
+      },
     ]);
 
     const byTrip = new Map<string, WireRatingRow>();
     const byRating = new Map<string, WireRatingRow>();
     defaults.forEach((sample, index) => {
       const row = makeWireRow({
-        rating_id: `rating-default-${index + 1}`,
+        rating_id: sample.ratingId ?? `rating-default-${index + 1}`,
         trip_id: sample.tripId,
         order_id: sample.orderId,
         driver_id: sample.driverId!,
@@ -983,19 +999,114 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
       expect(receipt.configuredSampleCount).toBe(2);
       expect(receipt.authorizedDefaultSampleCount).toBe(2);
       expect(receipt.found).toBe(true);
+      expect(receipt.driverIdObserved).toBe("pax-review-driver-a");
+      expect(receipt.detailDriverIdObserved).toBe("pax-review-driver-a");
       expect(receipt.listAndDetailConsistent).toBe(true);
       expect(receipt.driverIdMatchesExpectation).toBe(true);
       expect(receipt.scoreMatchesExpectation).toBe(true);
       expect(receipt.verified).toBe(true);
       expect(receipt.gap).toBeNull();
     }
+    expect(results[0]!.scoreObserved).toBe(5);
+    expect(results[1]!.matchedRatingId).toBe(
+      "8336e413-296c-43da-8fe6-e71a7924f760",
+    );
+    expect(results[1]!.scoreObserved).toBe(1);
     expect(harness.requests).toEqual([
       { kind: "list", target: defaults[0]!.tripId },
       { kind: "detail", target: "rating-default-1" },
       { kind: "list", target: defaults[1]!.tripId },
-      { kind: "detail", target: "rating-default-2" },
+      { kind: "detail", target: "8336e413-296c-43da-8fe6-e71a7924f760" },
     ]);
     expect(harness.state().dedicatedPageClosed).toBe(true);
+  });
+
+  it("rejects wrong original owner (pre-reassignment driver-b / placeholder UUID), wrong score, or wrong known ratingId on the 2026-11-19 authorized defaults", async () => {
+    const defaults = readHistoricalReadbackSamples();
+    const realA = makeWireRow({
+      rating_id: "observed-shared-a-rating-id",
+      trip_id: defaults[0]!.tripId,
+      order_id: defaults[0]!.orderId,
+      driver_id: "pax-review-driver-a",
+      score: 5,
+    });
+    const realB = makeWireRow({
+      rating_id: "8336e413-296c-43da-8fe6-e71a7924f760",
+      trip_id: defaults[1]!.tripId,
+      order_id: defaults[1]!.orderId,
+      driver_id: "pax-review-driver-a",
+      score: 1,
+    });
+
+    // 1. Pre-reassignment driver pax-review-driver-b on shared_A fails
+    const driverBOnA = makeWireRow({
+      ...realA,
+      driver_id: "pax-review-driver-b",
+    });
+    const reassignedMismatchHarness = makeFakeOpsHarness({
+      onList: (trip) => listOk([trip === realA.trip_id ? driverBOnA : realB]),
+      onDetail: (ratingId) =>
+        detailOk(ratingId === realA.rating_id ? driverBOnA : realB),
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(
+        reassignedMismatchHarness.ops,
+        ORIGIN,
+      ),
+    ).rejects.toThrow(
+      "[shared_A-20261119] expected driverId mismatch: expected=pax-review-driver-a, list=pax-review-driver-b, detail=pax-review-driver-b",
+    );
+    expect(reassignedMismatchHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 2. Wrong ratingId on shared_B fails even if list and detail agree with each other
+    const wrongRatingB = makeWireRow({
+      ...realB,
+      rating_id: "c6ca4b9c-c3b0-4012-8b9f-73a1cc8f1210",
+    });
+    const wrongRatingHarness = makeFakeOpsHarness({
+      onList: (trip) => listOk([trip === realA.trip_id ? realA : wrongRatingB]),
+      onDetail: (ratingId) =>
+        detailOk(ratingId === realA.rating_id ? realA : wrongRatingB),
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(wrongRatingHarness.ops, ORIGIN),
+    ).rejects.toThrow(
+      "[shared_B-20261119] expected ratingId mismatch: expected=8336e413-296c-43da-8fe6-e71a7924f760, list=c6ca4b9c-c3b0-4012-8b9f-73a1cc8f1210, detail=c6ca4b9c-c3b0-4012-8b9f-73a1cc8f1210",
+    );
+    expect(wrongRatingHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 3. Wrong score (5 instead of 1) on shared_B fails
+    const wrongScoreB = makeWireRow({ ...realB, score: 5 });
+    const wrongScoreHarness = makeFakeOpsHarness({
+      onList: (trip) => listOk([trip === realA.trip_id ? realA : wrongScoreB]),
+      onDetail: (ratingId) =>
+        detailOk(ratingId === realA.rating_id ? realA : wrongScoreB),
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(wrongScoreHarness.ops, ORIGIN),
+    ).rejects.toThrow(
+      "[shared_B-20261119] expected score mismatch: expected=1, list=5, detail=5",
+    );
+    expect(wrongScoreHarness.state().dedicatedPageClosed).toBe(true);
+
+    // 4. Detail 403 does not mask a known ratingId mismatch on shared_B
+    const wrongRatingDetail403Harness = makeFakeOpsHarness({
+      onList: (trip) => listOk([trip === realA.trip_id ? realA : wrongRatingB]),
+      onDetail: (ratingId) =>
+        ratingId === realA.rating_id
+          ? detailOk(realA)
+          : {
+              status: 403,
+              body: { error: { code: "RATING_SCOPE_FORBIDDEN" } },
+            },
+    });
+    await expect(
+      verifyHistoricalPlatformAdminReadback(
+        wrongRatingDetail403Harness.ops,
+        ORIGIN,
+      ),
+    ).rejects.toThrow("[shared_B-20261119] expected ratingId mismatch");
+    expect(wrongRatingDetail403Harness.state().dedicatedPageClosed).toBe(true);
   });
 
   it("fails with a safe concrete error when detail swaps in a different driver than list (fixes a7067a2d0f98 replay defect)", async () => {
@@ -1187,11 +1298,11 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
       score: 5,
     });
     const wrongB = makeWireRow({
-      rating_id: "rating-b",
+      rating_id: defaults[1]!.ratingId!,
       trip_id: defaults[1]!.tripId,
       order_id: defaults[1]!.orderId,
       driver_id: defaults[1]!.driverId!,
-      score: 1,
+      score: 5,
     });
 
     const harness = makeFakeOpsHarness({
@@ -1217,7 +1328,7 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
       { kind: "list", target: defaults[0]!.tripId },
       { kind: "detail", target: "rating-a" },
       { kind: "list", target: defaults[1]!.tripId },
-      { kind: "detail", target: "rating-b" },
+      { kind: "detail", target: defaults[1]!.ratingId! },
     ]);
     expect(harness.state().dedicatedPageClosed).toBe(true);
   });
