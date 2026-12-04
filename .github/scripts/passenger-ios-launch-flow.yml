@@ -1,0 +1,27 @@
+appId: com.cctechsupport.drts.passenger
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: auth-channel-phone
+    timeout: 30000
+- assertVisible: 登入或註冊
+- assertVisible:
+    id: auth-channel-email
+- assertNotVisible:
+    id: passenger-bootstrap-unavailable
+- takeScreenshot: 01-login
+- tapOn:
+    id: auth-channel-phone
+- assertVisible: 手機號碼登入
+- assertVisible:
+    id: auth-target
+- takeScreenshot: 02-phone-login
+- tapOn: 返回
+- tapOn:
+    id: auth-channel-email
+- assertVisible: Email 登入
+- assertVisible:
+    id: auth-target
+- takeScreenshot: 03-email-login
