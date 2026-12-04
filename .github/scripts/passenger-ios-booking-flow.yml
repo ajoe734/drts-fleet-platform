@@ -1,0 +1,106 @@
+appId: com.cctechsupport.drts.passenger
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: auth-channel-email
+    timeout: 30000
+- assertVisible:
+    id: auth-demo-banner
+- tapOn:
+    id: auth-channel-email
+- tapOn:
+    id: auth-target
+- inputText: demo@example.invalid
+- tapOn:
+    id: auth-request-otp
+- extendedWaitUntil:
+    visible:
+      id: auth-code
+    timeout: 15000
+- takeScreenshot: 01-booking-demo-otp
+- tapOn:
+    id: auth-code
+- inputText: "123456"
+- tapOn:
+    id: auth-verify-otp
+- extendedWaitUntil:
+    visible: 預約叫車
+    timeout: 30000
+- assertNotVisible:
+    id: app-push-notice
+- scrollUntilVisible:
+    element:
+      id: booking-acknowledge-fees
+    direction: DOWN
+- tapOn:
+    id: booking-acknowledge-fees
+- scrollUntilVisible:
+    element:
+      id: booking-origin-query
+    direction: UP
+- assertVisible:
+    id: app-nav-account
+- takeScreenshot: 02-booking-home
+- scrollUntilVisible:
+    element:
+      id: booking-time
+    direction: DOWN
+- tapOn:
+    id: booking-time
+- assertVisible:
+    id: booking-time-day-1
+- takeScreenshot: 03-booking-time
+- tapOn:
+    id: booking-time-day-1
+- scrollUntilVisible:
+    element:
+      id: booking-time-hour-13
+    direction: DOWN
+- tapOn:
+    id: booking-time-hour-13
+- scrollUntilVisible:
+    element:
+      id: booking-time-minute-25
+    direction: DOWN
+- tapOn:
+    id: booking-time-minute-25
+- assertVisible: 預約上車 .* 13:25
+- takeScreenshot: 04-booking-time-confirm
+- tapOn:
+    id: booking-time-confirm
+- assertNotVisible:
+    id: booking-time-confirm
+- scrollUntilVisible:
+    element:
+      id: booking-time
+    direction: DOWN
+- assertVisible: 選擇預約時間，目前 .* 13:25
+- tapOn:
+    id: booking-time
+- tapOn:
+    id: booking-time-other-date
+- tapOn:
+    id: booking-time-month-next
+- assertVisible:
+    id: booking-time-date-.*-15
+- takeScreenshot: 05-booking-calendar
+- tapOn:
+    id: booking-time-date-.*-15
+- tapOn:
+    id: booking-time-back
+- scrollUntilVisible:
+    element:
+      id: booking-time
+    direction: DOWN
+- assertVisible: 選擇預約時間，目前 .* 13:25
+- tapOn:
+    id: app-nav-account
+- extendedWaitUntil:
+    visible:
+      id: app-nav-history
+    timeout: 15000
+- assertVisible:
+    id: app-nav-payment
+- takeScreenshot: 06-booking-account-menu

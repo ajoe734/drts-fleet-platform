@@ -1,4 +1,4 @@
-name: Check Passenger App launch on hosted iOS
+name: Verify Passenger App on hosted iOS
 
 on:
   workflow_dispatch:
@@ -17,12 +17,12 @@ permissions:
 
 jobs:
   launch:
-    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
+    if: inputs.platform == 'ios' && (inputs.profile == 'configured-preview' || inputs.profile == 'preview-simulator')
     runs-on: macos-15
     timeout-minutes: 55
     env:
-      EAS_BUILD_PROFILE: configured-preview
-      EXPO_PUBLIC_PASSENGER_MODE: configured
+      EAS_BUILD_PROFILE: ${{ inputs.profile }}
+      EXPO_PUBLIC_PASSENGER_MODE: ${{ inputs.profile == 'preview-simulator' && 'demo' || 'configured' }}
       EXPO_PUBLIC_PASSENGER_API_BASE_URL: https://drts-dev-api-r6ykdme3wa-uc.a.run.app
       EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: drtspassenger://oauth/callback
       EXPO_NO_TELEMETRY: '1'
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -51,9 +51,14 @@ jobs:
           git diff --exit-code "$source" -- apps/passenger-app packages/passenger-client packages/contracts packages/ui-tokens pnpm-lock.yaml
           printf 'Signed iPhone source %s\n' "$source"
           node apps/passenger-app/scripts/check-build-connection.mjs
-          curl --fail --silent --show-error --max-time 20 \
-            "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
-            jq --exit-status '.data.providers | index("phone") and index("email")'
+          if [[ "$EXPO_PUBLIC_PASSENGER_MODE" == configured ]]; then
+            curl --fail --silent --show-error --max-time 20 \
+              "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
+              jq --exit-status '.data.providers | index("phone") and index("email")'
+          else
+            unset EXPO_PUBLIC_PASSENGER_API_BASE_URL EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI
+            printf 'EXPO_PUBLIC_PASSENGER_API_BASE_URL=\nEXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI=\n' >> "$GITHUB_ENV"
+          fi
           pnpm --filter '@drts/passenger-app...' install --frozen-lockfile --ignore-scripts
       - name: Prepare the iOS app without a development server
         working-directory: apps/passenger-app
@@ -95,8 +100,8 @@ jobs:
           test -s "$app/main.jsbundle"
           codesign --verify "$app"
           xcrun simctl install "$sim_id" "$app"
-      - name: Open login and check available fields
-        timeout-minutes: 7
+      - name: Verify passenger screens on iPhone
+        timeout-minutes: 10
         env:
           MAESTRO_CLI_NO_ANALYTICS: '1'
         run: |
@@ -108,9 +113,13 @@ jobs:
           printf '%s  %s\n' ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff passenger-maestro.zip |
             shasum -a 256 -c -
           unzip -q passenger-maestro.zip -d passenger-maestro
-          cd "$RUNNER_TEMP/passenger-screens"
+          screen_output="$RUNNER_TEMP/passenger-screens"
+          flow="$GITHUB_WORKSPACE/.github/scripts/passenger-ios-launch-flow.yml"
+          if [[ "$EXPO_PUBLIC_PASSENGER_MODE" == demo ]]; then
+            flow="$GITHUB_WORKSPACE/.github/scripts/passenger-ios-booking-flow.yml"
+          fi
           "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
-            test "$GITHUB_WORKSPACE/.github/scripts/passenger-ios-launch-flow.yml"
+            test --test-output-dir "$screen_output" --flatten-debug-output "$flow"
       - name: Capture the final frame for troubleshooting
         if: always() && env.PASSENGER_SIMULATOR_ID != ''
         run: |
@@ -124,7 +133,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: passenger-ios-preview-login
-          path: ${{ runner.temp }}/passenger-screens/*.png
+          name: passenger-ios-${{ inputs.profile }}
+          path: ${{ runner.temp }}/passenger-screens/**/*.png
           if-no-files-found: ignore
           retention-days: 7
