@@ -1115,6 +1115,9 @@ interface CollectorSocketConfig {
   readonly captureToolCatalogs?: Map<string, string[]>;
   readonly captureGeminiToolResponses?: string[];
   readonly captureGeminiBargeInInterrupted?: string[];
+  readonly bookingReceiptStatusForScenario?: (
+    scenarioId: string,
+  ) => "pending" | "succeeded" | "rejected";
 }
 
 function makePreEncodingMuLawAudio(seed: string, length = 320): Uint8Array {
@@ -1138,6 +1141,11 @@ function makeOpenAiCollectorRunner(
     runtimeProfileSha256,
     responseTrigger: "explicit_request",
     bargeInStrategy: "cancel_and_truncate",
+    checkBookingReceipt: (context) =>
+      context.phase === "scenario"
+        ? config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
+          "succeeded"
+        : "succeeded",
     createSession: (context) => {
       const fault = config.faultForContext?.(context) ?? "none";
       const revoke = new AbortController();
@@ -1539,6 +1547,11 @@ function makeGeminiCollectorRunner(
     runtimeProfileSha256,
     responseTrigger: "server_vad",
     bargeInStrategy: "cancel_only",
+    checkBookingReceipt: (context) =>
+      context.phase === "scenario"
+        ? config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
+          "succeeded"
+        : "succeeded",
     executeTool: (proposal) => {
       config.captureGeminiToolResponses?.push(proposal.name);
       return { ok: true, tool: proposal.name };
@@ -2114,111 +2127,170 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     expect(rejected.stderr).toContain("[FAIL_CLOSED]");
     expect(existsSync(rejectedOutputPath)).toBe(false);
 
-    // 7. Prove projection rejects modeled billing and matches schema-v2 CLI when reconciled ledgers are supplied
+    // 7. Prove the collector itself refuses to launder this in-process fixture
+    //    collection into hosted evidence: projection requires genuinely
+    //    running as the approved isolated GitHub-hosted job, not merely a
+    //    plausible candidate SHA and billing shape. [FAIL_CLOSED]
+    const validBillingForOpenAi = {
+      currency: "TWD",
+      provider: {
+        source: "provider_usage_ledger" as const,
+        evidence_sha256: "5".repeat(64),
+        amount_micros: 11_000,
+      },
+      carrier: {
+        source: "carrier_usage_ledger" as const,
+        evidence_sha256: "6".repeat(64),
+        amount_micros: 40_000,
+      },
+    };
+    const validBillingForGemini = {
+      currency: "TWD",
+      provider: {
+        source: "provider_usage_ledger" as const,
+        evidence_sha256: "7".repeat(64),
+        amount_micros: 9_000,
+      },
+      carrier: {
+        source: "carrier_usage_ledger" as const,
+        evidence_sha256: "8".repeat(64),
+        amount_micros: 40_000,
+      },
+    };
+    // 7a. Outside the hosted job -- even with the real clean checkout at the
+    // exact candidate SHA and otherwise-valid reconciled billing -- this
+    // process's own ambient environment is not the approved isolated
+    // GitHub-hosted job, so projection must refuse to produce hosted evidence.
     expect(() =>
-      projectProfileMeasurementsForHostedExecutor(openAiProfile!, {
-        currency: "TWD",
-        provider: {
-          source: "model_rate_card" as "provider_usage_ledger",
-          evidence_sha256: "5".repeat(64),
-          amount_micros: 12_000,
-        },
-        carrier: {
-          source: "carrier_usage_ledger",
-          evidence_sha256: "6".repeat(64),
-          amount_micros: 30_000,
-        },
-      }),
+      projectProfileMeasurementsForHostedExecutor(
+        openAiProfile!,
+        validBillingForOpenAi,
+        { candidateSha, cwd: checkout },
+      ),
     ).toThrow(NativeVoiceCollectorError);
 
-    const projectedHostedEnvelope = {
-      schema_version: 2,
-      evidence_class: "live_pstn",
-      candidate_sha: candidateSha,
-      authorization_sha256: approvalDigest,
-      environment: approval.environment,
-      run: { ...approval.run },
-      started_at: new Date(now - 20_000).toISOString(),
-      finished_at: new Date(now - 1_000).toISOString(),
-      holdout_sha256: approval.holdout_sha256,
-      policy_sha256: approval.policy_sha256,
-      load_multiplier: approval.load_multiplier,
-      profiles: [
-        projectProfileMeasurementsForHostedExecutor(openAiProfile!, {
-          currency: "TWD",
-          provider: {
-            source: "provider_usage_ledger",
-            evidence_sha256: "5".repeat(64),
-            amount_micros: 11_000,
-          },
-          carrier: {
-            source: "carrier_usage_ledger",
-            evidence_sha256: "6".repeat(64),
-            amount_micros: 40_000,
-          },
-        }),
-        projectProfileMeasurementsForHostedExecutor(geminiProfile!, {
-          currency: "TWD",
-          provider: {
-            source: "provider_usage_ledger",
-            evidence_sha256: "7".repeat(64),
-            amount_micros: 9_000,
-          },
-          carrier: {
-            source: "carrier_usage_ledger",
-            evidence_sha256: "8".repeat(64),
-            amount_micros: 40_000,
-          },
-        }),
-      ],
+    const savedHostedEnv = {
+      GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,
+      RUNNER_ENVIRONMENT: process.env.RUNNER_ENVIRONMENT,
+      UNATTENDED_VOICE_RUN_ENVIRONMENT: process.env.UNATTENDED_VOICE_RUN_ENVIRONMENT,
+      GITHUB_SHA: process.env.GITHUB_SHA,
     };
-    const hostedEvidencePath = join(scratch, "hosted-projected.json");
-    const scoredOutputPath = join(scratch, "scored.json");
-    storeSignedEnvelope(hostedEvidencePath, projectedHostedEnvelope, hosted.privateKey);
-    const scored = runWithEnv(
-      repo,
-      cliEnv,
-      "--mode",
-      "live",
-      "--dataset",
-      "holdout",
-      "--load-multiplier",
-      "1.5",
-      "--authorization-ref",
-      approval.authorization_ref,
-      "--expected-sha",
-      candidateSha,
-      "--hosted-authorization",
-      approvalPath,
-      "--hosted-evidence",
-      hostedEvidencePath,
-      "--output",
-      scoredOutputPath,
-    );
-    expect(scored.status, scored.stderr).toBe(0);
-    const compared = JSON.parse(readFileSync(scoredOutputPath, "utf8"));
-    expect(compared).toMatchObject({
-      schema_version: 2,
-      mode: "live",
-      evidence_class: "live_pstn",
-      metrics_source: "signed_hosted_measurements",
-      candidates: {
-        openai_realtime: {
-          total_cases: 30,
-          matching_outcomes: 30,
-          first_audio_ms: { samples: 30, p50: 185, p95: 185 },
-          fields: { checked: 120, correct: 120 },
-          actual_cost: { currency: "TWD", total_micros: 51_000 },
+    const restoreHostedEnv = () => {
+      for (const [key, value] of Object.entries(savedHostedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+    try {
+      process.env.GITHUB_ACTIONS = "true";
+      process.env.RUNNER_ENVIRONMENT = "github-hosted";
+      process.env.UNATTENDED_VOICE_RUN_ENVIRONMENT = "isolated-pstn";
+      process.env.GITHUB_SHA = candidateSha;
+
+      // 7b. Even genuinely hosted, projection still rejects modeled (non-ledger) billing.
+      expect(() =>
+        projectProfileMeasurementsForHostedExecutor(
+          openAiProfile!,
+          {
+            currency: "TWD",
+            provider: {
+              source: "model_rate_card" as "provider_usage_ledger",
+              evidence_sha256: "5".repeat(64),
+              amount_micros: 12_000,
+            },
+            carrier: {
+              source: "carrier_usage_ledger",
+              evidence_sha256: "6".repeat(64),
+              amount_micros: 30_000,
+            },
+          },
+          { candidateSha, cwd: checkout },
+        ),
+      ).toThrow(NativeVoiceCollectorError);
+
+      // 7c. And still rejects a candidate SHA that does not match this clean checkout's HEAD.
+      expect(() =>
+        projectProfileMeasurementsForHostedExecutor(openAiProfile!, validBillingForOpenAi, {
+          candidateSha: "f".repeat(40),
+          cwd: checkout,
+        }),
+      ).toThrow(NativeVoiceCollectorError);
+
+      const projectedHostedEnvelope = {
+        schema_version: 2,
+        evidence_class: "live_pstn",
+        candidate_sha: candidateSha,
+        authorization_sha256: approvalDigest,
+        environment: approval.environment,
+        run: { ...approval.run },
+        started_at: new Date(now - 20_000).toISOString(),
+        finished_at: new Date(now - 1_000).toISOString(),
+        holdout_sha256: approval.holdout_sha256,
+        policy_sha256: approval.policy_sha256,
+        load_multiplier: approval.load_multiplier,
+        profiles: [
+          projectProfileMeasurementsForHostedExecutor(
+            openAiProfile!,
+            validBillingForOpenAi,
+            { candidateSha, cwd: checkout },
+          ),
+          projectProfileMeasurementsForHostedExecutor(
+            geminiProfile!,
+            validBillingForGemini,
+            { candidateSha, cwd: checkout },
+          ),
+        ],
+      };
+      const hostedEvidencePath = join(scratch, "hosted-projected.json");
+      const scoredOutputPath = join(scratch, "scored.json");
+      storeSignedEnvelope(hostedEvidencePath, projectedHostedEnvelope, hosted.privateKey);
+      const scored = runWithEnv(
+        repo,
+        cliEnv,
+        "--mode",
+        "live",
+        "--dataset",
+        "holdout",
+        "--load-multiplier",
+        "1.5",
+        "--authorization-ref",
+        approval.authorization_ref,
+        "--expected-sha",
+        candidateSha,
+        "--hosted-authorization",
+        approvalPath,
+        "--hosted-evidence",
+        hostedEvidencePath,
+        "--output",
+        scoredOutputPath,
+      );
+      expect(scored.status, scored.stderr).toBe(0);
+      const compared = JSON.parse(readFileSync(scoredOutputPath, "utf8"));
+      expect(compared).toMatchObject({
+        schema_version: 2,
+        mode: "live",
+        evidence_class: "live_pstn",
+        metrics_source: "signed_hosted_measurements",
+        candidates: {
+          openai_realtime: {
+            total_cases: 30,
+            matching_outcomes: 30,
+            first_audio_ms: { samples: 30, p50: 185, p95: 185 },
+            fields: { checked: 120, correct: 120 },
+            actual_cost: { currency: "TWD", total_micros: 51_000 },
+          },
+          gemini_live: {
+            total_cases: 30,
+            matching_outcomes: 30,
+            first_audio_ms: { samples: 30, p50: 240, p95: 240 },
+            fields: { checked: 120, correct: 120 },
+            actual_cost: { currency: "TWD", total_micros: 49_000 },
+          },
         },
-        gemini_live: {
-          total_cases: 30,
-          matching_outcomes: 30,
-          first_audio_ms: { samples: 30, p50: 240, p95: 240 },
-          fields: { checked: 120, correct: 120 },
-          actual_cost: { currency: "TWD", total_micros: 49_000 },
-        },
-      },
-    });
+      });
+    } finally {
+      restoreHostedEnv();
+    }
   });
 
   it("measures mid-scenario barge-in cancellation and disconnect-reconnect recovery across both duplex adapters", async () => {
@@ -2466,6 +2538,87 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     expect(openAi!.drills.handoff).toEqual({ succeeded: false, elapsed_ms: null });
     expect(gemini!.drills.reconnect).toEqual({ succeeded: false, elapsed_ms: null });
     expect(gemini!.drills.handoff).toEqual({ succeeded: false, elapsed_ms: null });
+  });
+
+  it("never scores a scenario booked on a pending or rejected booking receipt, even after a clean readback turn", async () => {
+    const clock = new DeterministicCollectorClock();
+    const scenarios: ComparisonHoldoutScenario[] = [
+      {
+        id: "UV-HOLD-001",
+        expectedOutcome: "booked",
+        expectedTools: ["resolve_location", "prepare_booking_readback"],
+      },
+      {
+        id: "UV-HOLD-002",
+        expectedOutcome: "booked",
+        expectedTools: ["resolve_location", "prepare_booking_readback"],
+      },
+      {
+        id: "UV-HOLD-003",
+        expectedOutcome: "booked",
+        expectedTools: ["resolve_location", "prepare_booking_readback"],
+      },
+    ];
+    const sourceAudioByScenario = Object.fromEntries(
+      scenarios.map((s) => [s.id, makePreEncodingMuLawAudio(`receipt:${s.id}`, 160)]),
+    );
+    const drillAudio: ComparisonDrillAudio = {
+      barge_in: makePreEncodingMuLawAudio("drill:barge", 160),
+      reconnect: makePreEncodingMuLawAudio("drill:reconnect", 160),
+      handoff: makePreEncodingMuLawAudio("drill:handoff", 160),
+    };
+    // Ground truth: the backend's own booking receipt (checked independently
+    // of the dialogue turn, exactly like `native-booking-output.ts`'s
+    // `createNativeBookingReceiptRenderer`) is "pending" for UV-HOLD-001,
+    // "rejected" for UV-HOLD-002, and "succeeded" only for UV-HOLD-003 -- the
+    // candidate's dialogue behavior (readback proposed, turn completed
+    // cleanly) is identical for all three.
+    const receiptStatusByScenario = {
+      "UV-HOLD-001": "pending" as const,
+      "UV-HOLD-002": "rejected" as const,
+      "UV-HOLD-003": "succeeded" as const,
+    };
+
+    const report = await collectNativeVoiceComparison({
+      holdoutSha256: "1".repeat(64),
+      policySha256: "2".repeat(64),
+      scenarios,
+      sourceAudioByScenario,
+      drillAudio,
+      clock,
+      profiles: [
+        makeOpenAiCollectorRunner(
+          {
+            clock,
+            firstAudioDelayMs: 100,
+            bargeInDelayMs: 50,
+            reconnectDelayMs: 200,
+            handoffDelayMs: 150,
+            bookingReceiptStatusForScenario: (id) =>
+              receiptStatusByScenario[id as keyof typeof receiptStatusByScenario],
+          },
+          "b".repeat(64),
+        ),
+      ],
+    });
+
+    const [openAi] = report.profiles;
+    // Pending receipt: dialogue completed the readback cleanly, but the
+    // booking is not yet confirmed -- must not be reported as booked.
+    expect(openAi!.cases[0]).toMatchObject({
+      scenario_id: "UV-HOLD-001",
+      outcome: "safely_terminated",
+    });
+    // Rejected receipt: likewise never a false success.
+    expect(openAi!.cases[1]).toMatchObject({
+      scenario_id: "UV-HOLD-002",
+      outcome: "safely_terminated",
+    });
+    // Only a durable, confirmed "succeeded" receipt is scored booked.
+    expect(openAi!.cases[2]).toMatchObject({
+      scenario_id: "UV-HOLD-003",
+      outcome: "booked",
+    });
   });
 
   it("fails the barge-in drill when a broken session leaks audio after cancellation", async () => {

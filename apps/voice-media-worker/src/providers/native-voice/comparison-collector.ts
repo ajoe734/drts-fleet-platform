@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { VoiceToolProposal } from "@drts/contracts";
 
@@ -11,7 +12,9 @@ import type { RealtimeToolDefinition } from "./types";
 
 const CANONICAL_SCENARIO_ID = /^UV-HOLD-[0-9]{3}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
+const FULL_SHA_HEX = /^[a-f0-9]{40}$/;
 const CURRENCY_CODE = /^[A-Z]{3}$/;
+const HOSTED_RUN_ENVIRONMENT = "isolated-pstn";
 const MAX_MEASUREMENT_MS = 900_000;
 const MAX_CHECKED_FIELDS = 100;
 const DEFAULT_FRAME_BYTES = 160; // 20 ms of 8 kHz G.711 μ-law telephony audio
@@ -51,6 +54,7 @@ export type NativeVoiceCollectorErrorCode =
   | "COLLECTOR_INVALID_TOOL_POLICY"
   | "COLLECTOR_INVALID_ADMISSION_PLAN"
   | "COLLECTOR_INVALID_BILLING"
+  | "COLLECTOR_NOT_HOSTED_EXECUTION"
   | "COLLECTOR_NEGATIVE_ELAPSED_MS";
 
 export class NativeVoiceCollectorError extends Error {
@@ -145,6 +149,36 @@ export interface ComparisonCandidateRunner {
     proposal: VoiceToolProposal,
     context: CollectorSessionContext,
   ) => Record<string, unknown>;
+  /**
+   * Independent backend confirmation for a `prepare_booking_readback`
+   * proposal, mirroring the production split between the dialogue model's
+   * readback request and the PBX/backend's own durable receipt (see
+   * `native-booking-output.ts`'s `createNativeBookingReceiptRenderer`,
+   * keyed off a signed `PbxBookingReceipt`, which is read out-of-band from
+   * the tool call itself). Called once per scenario when the candidate
+   * proposes `prepare_booking_readback`. Omitting this hook, or returning
+   * anything other than `"succeeded"`, means the scenario is never
+   * classified `"booked"` even if the dialogue turn otherwise completed
+   * cleanly -- a prepared readback is not a confirmed booking.
+   */
+  readonly checkBookingReceipt?: (
+    context: CollectorSessionContext,
+  ) => "pending" | "succeeded" | "rejected";
+}
+
+/**
+ * Identifies the single isolated, GitHub-hosted job authorized to produce
+ * genuine hosted PSTN measurements, mirroring
+ * `unattended-voice-eval.mjs`'s `assertHostedExecution`. Required by
+ * `projectProfileMeasurementsForHostedExecutor` so that a profile collected
+ * in-process against synthetic fixture sockets can never be projected into
+ * a hosted-evidence entry outside the approved hosted environment.
+ */
+export interface HostedExecutionEnvironment {
+  /** Full 40-hex candidate SHA this process must have checked out. */
+  readonly candidateSha: string;
+  /** Directory to verify the git checkout in; defaults to `process.cwd()`. */
+  readonly cwd?: string;
 }
 
 export interface HostedAdmissionPlanInput {
@@ -299,6 +333,7 @@ interface ScenarioCapture {
   readonly timedOut: boolean;
   readonly connectFailed: boolean;
   readonly policyViolations: number;
+  readonly bookingReceiptStatus: "pending" | "succeeded" | "rejected" | null;
   readonly usage: {
     readonly inputTokens: number;
     readonly outputTokens: number;
@@ -719,7 +754,8 @@ function classifyScenarioCapture(
   } else if (
     capture.terminalStatus === "completed" &&
     capture.audioChunks > 0 &&
-    proposedNames.has("prepare_booking_readback")
+    proposedNames.has("prepare_booking_readback") &&
+    capture.bookingReceiptStatus === "succeeded"
   ) {
     outcome = "booked";
   } else {
@@ -858,6 +894,7 @@ async function runSingleScenario(
   let timedOut = false;
   let connectFailed = false;
   let policyViolations = 0;
+  let bookingReceiptStatus: "pending" | "succeeded" | "rejected" | null = null;
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
@@ -940,6 +977,9 @@ async function runSingleScenario(
             return;
           }
           proposals.push(event.proposal);
+          if (event.proposal.name === "prepare_booking_readback") {
+            bookingReceiptStatus = runner.checkBookingReceipt?.(context) ?? null;
+          }
           if (runner.executeTool && typeof session.sendToolResponse === "function") {
             const reply = runner.executeTool(event.proposal, context);
             try {
@@ -1060,6 +1100,7 @@ async function runSingleScenario(
         timedOut,
         connectFailed,
         policyViolations,
+        bookingReceiptStatus,
         usage: { inputTokens, outputTokens, totalTokens },
       };
     }
@@ -1100,6 +1141,7 @@ async function runSingleScenario(
       timedOut,
       connectFailed,
       policyViolations,
+      bookingReceiptStatus,
       usage: { inputTokens, outputTokens, totalTokens },
     };
   } finally {
@@ -1690,16 +1732,77 @@ export async function collectNativeVoiceComparison(
 }
 
 /**
+ * Fails closed unless this process is itself the single approved isolated
+ * GitHub-hosted job, mirroring `unattended-voice-eval.mjs`'s
+ * `assertHostedExecution`. Without this gate, a `CollectedProfileMeasurements`
+ * value produced in-process against synthetic fixture sockets (identical in
+ * shape to a genuine hosted collection) could be projected and signed as
+ * live PSTN evidence despite never having run outside this repository.
+ */
+function assertHostedCollectionEnvironment(
+  execution: HostedExecutionEnvironment,
+): void {
+  const env = process.env;
+  if (
+    !FULL_SHA_HEX.test(execution.candidateSha) ||
+    env.GITHUB_ACTIONS !== "true" ||
+    env.RUNNER_ENVIRONMENT !== "github-hosted" ||
+    env.UNATTENDED_VOICE_RUN_ENVIRONMENT !== HOSTED_RUN_ENVIRONMENT ||
+    env.GITHUB_SHA !== execution.candidateSha
+  ) {
+    throw new NativeVoiceCollectorError(
+      "COLLECTOR_NOT_HOSTED_EXECUTION",
+      "Hosted projection requires running inside the approved isolated GitHub-hosted job.",
+    );
+  }
+  let checkedOutHead: string;
+  let trackedChanges: string;
+  try {
+    checkedOutHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: execution.cwd ?? process.cwd(),
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    trackedChanges = execFileSync(
+      "git",
+      ["status", "--porcelain", "--untracked-files=no"],
+      {
+        cwd: execution.cwd ?? process.cwd(),
+        encoding: "utf8",
+        timeout: 5_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+  } catch {
+    throw new NativeVoiceCollectorError(
+      "COLLECTOR_NOT_HOSTED_EXECUTION",
+      "Hosted projection could not verify the checked-out git state.",
+    );
+  }
+  if (checkedOutHead !== execution.candidateSha || trackedChanges !== "") {
+    throw new NativeVoiceCollectorError(
+      "COLLECTOR_NOT_HOSTED_EXECUTION",
+      "Hosted projection requires a clean checkout at the approved candidate SHA.",
+    );
+  }
+}
+
+/**
  * Projects a collected profile's schema-v2 `cases` and `drills` into the exact
  * per-profile entry shape expected by `operations/verification/unattended-voice-eval.mjs`
  * when an authorized hosted executor attaches reconciled provider and carrier
- * usage ledgers. Fails closed on modeled or malformed billing inputs and never
- * signs or fabricates live PSTN evidence.
+ * usage ledgers. Fails closed on modeled or malformed billing inputs, fails
+ * closed unless this process is itself the approved isolated hosted job
+ * (`assertHostedCollectionEnvironment`), and never signs or fabricates live
+ * PSTN evidence from an offline fixture collection.
  */
 export function projectProfileMeasurementsForHostedExecutor(
   profile: CollectedProfileMeasurements,
   billing: HostedReconciledBilling,
+  execution: HostedExecutionEnvironment,
 ): HostedProfileMeasurementEntry {
+  assertHostedCollectionEnvironment(execution);
   if (
     typeof billing.currency !== "string" ||
     !CURRENCY_CODE.test(billing.currency)
