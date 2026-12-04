@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { validVoicePbxPilotConfig } from "../../../infra/gcp/voice-pbx/fixtures/valid-pilot-config";
+import {
+  planVoicePbxFailover,
+  type VoicePbxFailoverNode,
+} from "../../../infra/gcp/voice-pbx/lib";
+
 import type { AriClient } from "../../../apps/voice-media-worker/src/pbx/ari-client";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type {
@@ -61,15 +67,20 @@ function makeGateway(hasPendingPersistence = () => false, drainTimeoutMs?: numbe
   });
   function request(url: string, method = "GET", key = "fixture-worker-key") {
     let body: Record<string, unknown> | undefined;
+    let text: string | undefined;
+    const headers = new Map<string, string>();
     const response = {
       statusCode: 0,
-      setHeader() {},
-      end(payload: string) { body = JSON.parse(payload); },
+      setHeader(key: string, value: string) { headers.set(key.toLowerCase(), value); },
+      end(payload: string) {
+        if (headers.get("content-type")?.startsWith("text/plain")) text = payload;
+        else body = JSON.parse(payload);
+      },
     };
     worker.httpServer.emit(
       "request", { method, url, headers: { "x-drts-internal-key": key } }, response,
     );
-    return { status: response.statusCode, body };
+    return { status: response.statusCode, body, text, headers };
   }
   return { fire, gateway, worker, request, admitCall, hangupChannel };
 }
@@ -84,11 +95,21 @@ describe("UV-PBX-004: carrier readiness and drain", () => {
       });
       fire("open");
       expect(request("/ready")).toMatchObject({ status: 200, body: { ready: true } });
+      const exposition = request("/metrics/prometheus");
+      expect(exposition.status).toBe(200);
+      expect(exposition.headers.get("content-type")).toMatch(/^text\/plain; version=0\.0\.4/);
+      expect(exposition.text).toBe(
+        "# TYPE drts_voice_pbx_ari_connected gauge\ndrts_voice_pbx_ari_connected 1\n" +
+        "# TYPE drts_voice_pbx_active_carrier_calls gauge\ndrts_voice_pbx_active_carrier_calls 0\n" +
+        "# TYPE drts_voice_pbx_draining gauge\ndrts_voice_pbx_draining 0\n" +
+        "# TYPE drts_voice_pbx_pending_carrier_work gauge\ndrts_voice_pbx_pending_carrier_work 0\n",
+      );
       expect(request("/metrics").body?.pbx).toEqual({
         ariConnected: true, activeCarrierCalls: 0, draining: false, pendingCarrierWork: false,
       });
 
       fire("error");
+      expect(request("/metrics/prometheus").text).toContain("drts_voice_pbx_ari_connected 0\n");
       expect(request("/health").status).toBe(200);
       expect(request("/ready").status).toBe(503);
       fire("open");
@@ -523,6 +544,7 @@ describe("UV-PBX-004: carrier readiness and drain", () => {
       expect(request("/drain", "POST").status).toBe(202);
       expect(request("/drain", "POST").status).toBe(202);
       expect(request("/metrics").body?.pbx).toMatchObject({ draining: true, pendingCarrierWork: true });
+      expect(request("/metrics/prometheus").text).toContain("drts_voice_pbx_pending_carrier_work 1\n");
       await expect(worker.drain()).resolves.toMatchObject({ timedOut: true });
       expect(report).toHaveBeenCalledExactlyOnceWith(
         "[voice-media-worker] Graceful drain reached its deadline",
@@ -533,5 +555,70 @@ describe("UV-PBX-004: carrier readiness and drain", () => {
       gateway.stop();
       report.mockRestore();
     }
+  });
+});
+
+
+describe("UV-PBX-004: offline failover plan", () => {
+  function nodes() {
+    const primary: VoicePbxFailoverNode = {
+      config: structuredClone(validVoicePbxPilotConfig),
+      gatewayImage: `registry.invalid/voice-gateway@sha256:${"a".repeat(64)}`,
+      rollbackImage: `registry.invalid/voice-gateway@sha256:${"b".repeat(64)}`,
+    };
+    const secondary = structuredClone(primary);
+    secondary.config.gce.zone = "us-central1-b";
+    secondary.config.gce.instanceName = "drts-voice-pbx-test-02";
+    secondary.config.gce.staticIpName = "drts-voice-pbx-test-ip-02";
+    secondary.config.gce.staticIpAddress = "192.0.2.11";
+    secondary.config.gce.dnsRecordName = "voice-pbx-secondary.internal.example.com.";
+    secondary.config.carrier.externalSignalingAddress = "192.0.2.11";
+    secondary.config.carrier.externalMediaAddress = "192.0.2.11";
+    return { primary, secondary };
+  }
+
+  it("produces two independent targets with pinned rollback images and no credentials", () => {
+    const { primary, secondary } = nodes();
+    const plan = planVoicePbxFailover(primary, secondary);
+    expect(plan).toMatchObject({
+      ok: true,
+      primary: { zone: "us-central1-a", sipAddress: "192.0.2.10", rollbackImage: primary.rollbackImage },
+      secondary: { zone: "us-central1-b", sipAddress: "192.0.2.11", rollbackImage: secondary.rollbackImage },
+    });
+    expect(JSON.stringify(plan)).not.toMatch(/secret|password|registerUsername/i);
+  });
+
+  it("rejects a same-zone or shared-address target, mismatched media, and mutable rollback", () => {
+    const { primary, secondary } = nodes();
+    secondary.config.gce.zone = primary.config.gce.zone;
+    secondary.config.gce.staticIpName = primary.config.gce.staticIpName;
+    secondary.config.carrier.externalMediaAddress = primary.config.carrier.externalMediaAddress;
+    secondary.config.carrier.ptimeMs = 30;
+    secondary.rollbackImage = "registry.invalid/voice-gateway:latest";
+    expect(planVoicePbxFailover(primary, secondary)).toMatchObject({
+      ok: false,
+      errors: expect.arrayContaining([
+        expect.stringContaining("different instance and zone"),
+        expect.stringContaining("distinct static address and DNS"),
+        expect.stringContaining("signaling or media address"),
+        expect.stringContaining("ptime and DTMF must match"),
+        expect.stringContaining("pinned by sha256 digest"),
+      ]),
+    });
+  });
+
+  it("allows an IP-only pair and rejects a shared DNS resource", () => {
+    const { primary, secondary } = nodes();
+    primary.config.gce.dnsRecordName = "pbx-shared.internal.example.com.";
+    secondary.config.gce.dnsRecordName = "pbx-shared.internal.example.com.";
+    expect(planVoicePbxFailover(primary, secondary)).toMatchObject({
+      ok: false,
+      errors: expect.arrayContaining([expect.stringContaining("distinct static address and DNS")]),
+    });
+    delete primary.config.gce.dnsRecordName;
+    delete secondary.config.gce.dnsRecordName;
+    delete primary.config.gce.dnsManagedZone;
+    delete secondary.config.gce.dnsManagedZone;
+    expect(planVoicePbxFailover(primary, secondary).ok).toBe(true);
   });
 });
