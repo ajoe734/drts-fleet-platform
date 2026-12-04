@@ -25,6 +25,7 @@ import {
   createNativeBookingReadbackAuthority,
   createNativeBookingReceiptRenderer,
   createNativeBookingStatusAuthority,
+  createNativePassengerNarrationRenderer,
   type NativeBookingWavRenderer,
 } from "./server/native-booking-output";
 import { createNativeDialogueInputStarter } from "./server/native-dialogue-input";
@@ -367,6 +368,10 @@ async function main(
           renderBookingWav,
         )
       : undefined;
+  const renderPassengerNarration =
+    voiceApiClient && renderBookingWav && beginNativeDialogue
+      ? createNativePassengerNarrationRenderer(voiceApiClient, renderBookingWav)
+      : undefined;
   const nativeOutput: NativeVoiceOutputAuthority | undefined = fallbackOutput
     ? async (request, signal) => {
         if (
@@ -415,6 +420,7 @@ async function main(
         ...(beginNativeDialogue
           ? { beginDialogueInput: beginNativeDialogue }
           : {}),
+        ...(renderPassengerNarration ? { renderPassengerNarration } : {}),
         ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
           ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
