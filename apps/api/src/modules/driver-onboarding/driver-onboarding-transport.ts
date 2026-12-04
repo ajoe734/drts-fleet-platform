@@ -7,6 +7,7 @@ import {
   createSmsPortFromEnv,
   type TwilioSmsAdapter,
 } from "../passenger-app/otp/twilio-sms.adapter";
+import { isSyntheticReviewMobile } from "../passenger-app/review-demo/review-demo.config";
 import type { DriverOnboardingChannel } from "./driver-onboarding-outbox.repository";
 
 export const DRIVER_ONBOARDING_TRANSPORT = Symbol(
@@ -23,6 +24,7 @@ export interface DriverOnboardingPayload {
 type SendOutcome =
   | { status: "accepted" }
   | { status: "delivered" }
+  | { status: "skipped"; reasonCode: "synthetic_recipient" }
   | { status: "failed"; reasonCode: string; retryable: boolean }
   | { status: "uncertain"; reasonCode: "acknowledgement_unknown" };
 
@@ -73,6 +75,7 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
     private readonly mail: MailTransport | null,
     private readonly sms: Pick<TwilioSmsAdapter, "sendDriverOnboarding">,
     private readonly fromEmail: string,
+    private readonly skipSyntheticSms = false,
   ) {}
 
   send(
@@ -155,6 +158,9 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
   }
 
   private async sendSms(recipient: string, body: string): Promise<SendOutcome> {
+    if (this.skipSyntheticSms && isSyntheticReviewMobile(recipient.trim())) {
+      return { status: "skipped", reasonCode: "synthetic_recipient" };
+    }
     const result = await this.sms.sendDriverOnboarding(recipient, body);
     if (result.status === "not_configured") return unavailable();
     if (result.status === "sent") {
@@ -202,5 +208,6 @@ export function createDriverOnboardingTransport(
     env.REMOTE_SMTP_FROM_EMAIL?.trim() ||
       env.NOTIFICATION_FROM_EMAIL?.trim() ||
       DEFAULT_FROM,
+    env.DRTS_ENV === "development",
   );
 }

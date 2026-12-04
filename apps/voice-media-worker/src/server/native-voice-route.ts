@@ -1,5 +1,12 @@
-import type { VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
+import { randomUUID } from "node:crypto";
+import {
+  getVerifiedNativeOutputPurpose,
+  type NativeBusinessOutputPurpose,
+  type NativePassengerNarration,
+  type VerifiedNativeDialogueInput,
+} from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
+import { routePassengerInput } from "../dialogue/intent-routing/passenger-input-route";
 import { VoiceVadEchoGate, muLawToPcm16 } from "../media/audio-codec";
 import {
   VoiceMediaOutputFence,
@@ -94,6 +101,7 @@ export interface NativeVoiceCallRouteOptions {
   outputAuthority?: NativeVoiceOutputAuthority;
   playReadback?: NativeVoiceReadbackPlayer;
   beginDialogueInput?: NativeDialogueInputStarter;
+  renderPassengerNarration?: NativePassengerNarrationRenderer;
 }
 
 /** Produces server-owned carrier frames based on canonical application
@@ -134,9 +142,20 @@ export type NativeVoiceReadbackPlayer = (
   signal: AbortSignal,
 ) => Promise<void>;
 
+export type NativePassengerNarrationRenderer = (
+  narration: NativePassengerNarration,
+  signal: AbortSignal,
+) => Promise<readonly Uint8Array[] | undefined>;
+
+type PreviousPassengerPolicyFailure = Pick<
+  NativePassengerNarration,
+  "sessionId" | "resourceScopeId" | "routeProfileVersion" | "leaseEpoch"
+>;
+
 type SubmitNativeTranscript = (
   itemId: string,
   transcript: string,
+  narration?: { previousPolicyFailure?: PreviousPassengerPolicyFailure },
 ) => Promise<VerifiedNativeDialogueInput | undefined>;
 
 export type NativeDialogueInputStarter = (
@@ -155,6 +174,8 @@ interface NativeInputTurn {
   consumed: boolean;
   lastSpeechFrameSeq: number;
   resumedLocalSpeechAt?: string;
+  routeOutputPurpose?: NativeBusinessOutputPurpose | "dialogue";
+  narrationAccess?: VoiceMediaAccess;
 }
 
 interface PendingInboundAudioFrame {
@@ -205,6 +226,7 @@ export class NativeVoiceCallRoute {
   private inboundFrameSeq = 0;
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
+  private previousPolicyFailure: PreviousPassengerPolicyFailure | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
    * `input_speech_started` event has not yet arrived over the network. Each
    * entry consumes one delayed `input_speech_started` so an older utterance's
@@ -536,9 +558,12 @@ export class NativeVoiceCallRoute {
   }
 
   private retireNativeInput(): void {
-    this.nativeInput?.cancel.abort();
-    this.nativeInput?.confirm(undefined);
+    const turn = this.nativeInput;
     this.nativeInput = undefined;
+    turn?.cancel.abort();
+    turn?.confirm(undefined);
+    if (turn?.narrationAccess && this.isPlaybackCurrent(turn.narrationAccess))
+      this.fence.localClear();
   }
 
   private beginProviderInputItem(itemId: string): void {
@@ -599,22 +624,124 @@ export class NativeVoiceCallRoute {
       turn.confirm(undefined);
       return;
     }
+    const route = routePassengerInput(text);
+    if (route.kind !== "policy") this.previousPolicyFailure = undefined;
+    if (route.kind === "status") {
+      turn.routeOutputPurpose = "status";
+    } else if (route.kind === "dialogue") {
+      turn.routeOutputPurpose = route.bookingOnly ? "booking" : "dialogue";
+    }
+    const render = this.options.renderPassengerNarration;
     void turn.begin
-      .then((submit) =>
-        submit && !turn.cancel.signal.aborted
-          ? submit(itemId, text)
-          : undefined,
-      )
+      .then((submit) => {
+        if (!submit || turn.cancel.signal.aborted) return undefined;
+        if (!render) return submit(itemId, text);
+        const previous = this.previousPolicyFailure;
+        return submit(
+          itemId,
+          text,
+          previous ? { previousPolicyFailure: previous } : {},
+        );
+      })
       .then(
         (verified) => {
-          turn.confirm(
-            this.nativeInput === turn && !turn.cancel.signal.aborted
-              ? verified
-              : undefined,
-          );
+          if (this.nativeInput !== turn || turn.cancel.signal.aborted) {
+            turn.confirm(undefined);
+            return;
+          }
+          turn.confirm(verified);
+          if (
+            render &&
+            !turn.routeOutputPurpose &&
+            verified?.passengerNarration
+          ) {
+            const narration = verified.passengerNarration;
+            if (
+              narration.sessionId !== verified.sessionId ||
+              narration.inputEpoch !== verified.inputEpoch ||
+              narration.sessionVersion !== verified.sessionVersion
+            )
+              return;
+            this.previousPolicyFailure =
+              narration.kind === "policy_unavailable"
+                ? {
+                    sessionId: narration.sessionId,
+                    resourceScopeId: narration.resourceScopeId,
+                    routeProfileVersion: narration.routeProfileVersion,
+                    leaseEpoch: narration.leaseEpoch,
+                  }
+                : undefined;
+            void this.playPassengerNarration(turn, narration, render);
+          }
         },
         () => turn.confirm(undefined),
       );
+  }
+
+  private isPlaybackCurrent(access: VoiceMediaAccess): boolean {
+    return (
+      this.fence.getGeneration() === access.generation &&
+      this.fence.getOutputEpoch() === access.outputEpoch
+    );
+  }
+
+  private async playPassengerNarration(
+    turn: NativeInputTurn,
+    narration: NativePassengerNarration,
+    render: NativePassengerNarrationRenderer,
+  ): Promise<void> {
+    const access = this.fence.issueAccess(this.options.principalId);
+    const remaining = narration.expiresAt - Date.now();
+    if (
+      !access ||
+      narration.sessionId !== this.options.sessionId ||
+      !Number.isFinite(remaining) ||
+      remaining <= 0
+    )
+      return;
+    const deadline = AbortSignal.timeout(Math.min(remaining, 5_000));
+    const signal = AbortSignal.any([turn.cancel.signal, deadline]);
+    const playbackId = `passenger-prompt:${randomUUID()}`;
+    let cancelled: (() => void) | undefined;
+    let finished = false;
+    try {
+      signal.throwIfAborted();
+      const aborted = new Promise<undefined>((resolve) => {
+        cancelled = () => resolve(undefined);
+        signal.addEventListener("abort", cancelled, { once: true });
+      });
+      const frames = await Promise.race([aborted, render(narration, signal)]);
+      if (!frames?.length) return;
+      const millisecondsPerSample = 1_000 / this.options.outputSampleRateHz;
+      let remainingAudioMs =
+        frames.reduce((count, frame) => count + frame.byteLength, 0) *
+        millisecondsPerSample;
+      if (
+        remainingAudioMs >
+        (this.options.maxBufferedAudioMs ?? DEFAULT_MAX_BUFFERED_AUDIO_MS)
+      )
+        return;
+      for (const frame of frames) {
+        signal.throwIfAborted();
+        if (
+          this.nativeInput !== turn ||
+          !this.isPlaybackCurrent(access) ||
+          Date.now() + remainingAudioMs >= narration.expiresAt
+        )
+          return;
+        turn.narrationAccess = access;
+        await this.transmitFencedFrame(access, playbackId, frame, signal);
+        remainingAudioMs -= frame.byteLength * millisecondsPerSample;
+      }
+      finished = this.fence.markCompleted(playbackId);
+    } catch {
+      // No application audio may be forwarded after a stale or unavailable render.
+    } finally {
+      if (cancelled) signal.removeEventListener("abort", cancelled);
+      if (!finished && turn.narrationAccess && this.isPlaybackCurrent(access))
+        this.fence.localClear();
+      delete turn.narrationAccess;
+    }
   }
 
   private handleDuplexEvent(event: NativeVoiceDuplexEvent): void {
@@ -667,7 +794,11 @@ export class NativeVoiceCallRoute {
       case "audio_output": {
         // A provider audio frame cannot establish what it says or which
         // business facts authorise it, especially before late tool events.
-        if (this.options.outputAuthority) return;
+        if (
+          this.options.outputAuthority ||
+          this.options.renderPassengerNarration
+        )
+          return;
         // Late/stale audio for a response this route already cancelled (or
         // never saw start) must never reach the fence as if it were the
         // current playback.
@@ -790,20 +921,34 @@ export class NativeVoiceCallRoute {
         signal.addEventListener("abort", abort, { once: true });
       });
       const guardedOutput = async () => {
-        if (
-          this.options.beginDialogueInput &&
-          proposals.some(
-            ({ proposal }) =>
-              proposal.name === "prepare_booking_readback" ||
-              proposal.name === "check_booking_eligibility" ||
-              proposal.name === "get_bound_booking_status",
-          )
-        ) {
+        if (this.options.beginDialogueInput) {
           const turn = pending.inputTurn;
-          if (!turn || turn !== this.nativeInput) return undefined;
+          if (!turn || turn !== this.nativeInput || proposals.length !== 1)
+            return undefined;
+          const [proposal] = proposals;
+          const proposalName = proposal?.proposal.name;
+          const purpose: NativeBusinessOutputPurpose | undefined =
+            proposalName === "get_bound_booking_status"
+              ? "status"
+              : proposalName === "prepare_booking_readback" ||
+                  proposalName === "check_booking_eligibility"
+                ? "booking"
+                : undefined;
+          if (!purpose) return undefined;
           const verifiedInput = await turn.snapshot;
+          const verifiedPurpose = verifiedInput
+            ? getVerifiedNativeOutputPurpose(verifiedInput)
+            : undefined;
+          const routeAllowsPurpose =
+            turn.routeOutputPurpose === "dialogue" ||
+            turn.routeOutputPurpose === purpose;
+          const coordinatorAllowsPurpose =
+            verifiedPurpose === undefined || verifiedPurpose === purpose;
           if (
             !verifiedInput ||
+            verifiedInput.passengerNarration ||
+            !routeAllowsPurpose ||
+            !coordinatorAllowsPurpose ||
             signal.aborted ||
             turn !== this.nativeInput ||
             this.pendingNativeOutput !== pending
@@ -896,6 +1041,16 @@ export class NativeVoiceCallRoute {
     if (this.pendingNativeOutput !== pending)
       throw new Error("voice_native_output_stale");
     pending.outboundStarted = true;
+    await this.transmitFencedFrame(pending.access, playbackId, frame, signal);
+  }
+
+  private async transmitFencedFrame(
+    access: VoiceMediaAccess,
+    playbackId: string,
+    frame: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const finish = (error?: unknown) => {
         signal.removeEventListener("abort", abort);
@@ -905,7 +1060,7 @@ export class NativeVoiceCallRoute {
       const abort = () => finish(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       const admitted = this.fence.writeEncoded(
-        pending.access,
+        access,
         playbackId,
         frame,
         (frame.byteLength / this.options.outputSampleRateHz) * 1_000,
@@ -1035,6 +1190,7 @@ export interface NativeVoiceCallBridgeOptions {
   outputAuthority?: NativeVoiceOutputAuthority;
   playReadback?: NativeVoiceReadbackPlayer;
   beginDialogueInput?: NativeDialogueInputStarter;
+  renderPassengerNarration?: NativePassengerNarrationRenderer;
   /** Authorizes creation of the native route after the opening consent turn. */
   beforeAttach?: (sessionId: string) => Promise<void | "blocked"> | undefined;
   /** Builds this call's own native duplex session. Absent -- the
@@ -1220,6 +1376,9 @@ export function attachNativeVoiceCallBridge(
       ...(options.playReadback ? { playReadback: options.playReadback } : {}),
       ...(options.beginDialogueInput
         ? { beginDialogueInput: options.beginDialogueInput }
+        : {}),
+      ...(options.renderPassengerNarration
+        ? { renderPassengerNarration: options.renderPassengerNarration }
         : {}),
       outputSampleRateHz: options.outputSampleRateHz ?? 8_000,
       ...(options.maxBufferedAudioMs !== undefined
