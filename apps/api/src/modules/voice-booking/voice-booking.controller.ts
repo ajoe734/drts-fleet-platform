@@ -11,6 +11,8 @@ import {
 import {
   VoiceCapabilityScopeSchema,
   VoiceContactCorrectionSchema,
+  voiceRecordingManifestRefSchema,
+  voiceRecordingScopeSchema,
   type VoiceCapabilityScope,
 } from "@drts/contracts";
 
@@ -71,6 +73,14 @@ import { GeoService } from "../geo/geo.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
 import { PassengerKnowledgeRetrievalService } from "../voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import { VoicePolicyService } from "./voice-policy.service";
+import { CheckpointJournalError } from "./voice-checkpoint.repository";
+import {
+  PBX_RECORDING_CONSENT,
+  PBX_RECORDING_EVIDENCE_SOURCE,
+  PBX_RECORDING_EVIDENCE_TYPES,
+  isPbxRecordingConsentEvent,
+  VoiceEvidenceService,
+} from "./voice-evidence.service";
 
 const DEFAULT_TOOL_TURN_TIMEOUT_MS = 8_000;
 const MAX_TOOL_TURN_TIMEOUT_MS = 30_000;
@@ -119,6 +129,8 @@ export class VoiceBookingController {
     private readonly passengerKnowledgeRetrievalService?: PassengerKnowledgeRetrievalService,
     @Optional()
     private readonly voicePolicyService?: VoicePolicyService,
+    @Optional()
+    private readonly voiceEvidenceService?: VoiceEvidenceService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -513,6 +525,104 @@ export class VoiceBookingController {
       requestId,
     );
   }
+  @Post("sessions/:sessionId/recording-checkpoints")
+  @OpenRoute()
+  async createRecordingCheckpoint(
+    @Param("sessionId") sessionId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() body: unknown,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const guard = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityGuard,
+      "voiceCapabilityGuard",
+    );
+    const claims = await guard.authenticate(headers);
+    if (claims.voiceSessionId !== sessionId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Voice capability is bound to a different session id.",
+      );
+    }
+    assertVoiceCapabilityScope(claims, "session_execute");
+
+    const input = body as {
+      recordingId?: unknown;
+      manifestVersion?: unknown;
+      manifest?: unknown;
+    } | null;
+    const manifest = voiceRecordingManifestRefSchema.safeParse(input?.manifest);
+    if (
+      typeof input?.recordingId !== "string" ||
+      !input.recordingId.trim() ||
+      input.recordingId.length > 100 ||
+      typeof input.manifestVersion !== "number" ||
+      !Number.isSafeInteger(input.manifestVersion) ||
+      input.manifestVersion < 1 ||
+      input.manifestVersion > 2147483647 ||
+      !manifest.success
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_INVALID_RECORDING_CHECKPOINT",
+        "A recording ID, manifest version and immutable manifest reference are required.",
+      );
+    }
+    const { recordingId, manifestVersion } = input;
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    const session = await repository.findSessionById(sessionId);
+    if (
+      !session ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.leaseEpoch !== claims.leaseEpoch
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Recording checkpoint authority is stale.",
+      );
+    }
+    const evidence = this.requireVoiceApplicationDependency(
+      this.voiceEvidenceService,
+      "voiceEvidenceService",
+    );
+    const authorization = headers.authorization ?? headers.Authorization;
+    const credential = Array.isArray(authorization)
+      ? authorization[0]
+      : authorization;
+    if (!credential) {
+      throw new ApiRequestError(
+        401,
+        "VOICE_INVALID_PROOF",
+        "Missing voice capability bearer token.",
+      );
+    }
+    try {
+      const checkpoint = await evidence.checkpoint(credential, {
+        callId: session.callId,
+        recordingId,
+        manifestVersion,
+        manifest: manifest.data,
+      }, session);
+      return toApiSuccessEnvelope(
+        { checkpointId: checkpoint.checkpointId },
+        requestId,
+      );
+    } catch (error) {
+      if (!(error instanceof CheckpointJournalError)) throw error;
+      throw new ApiRequestError(
+        409,
+        error.code,
+        "Recording checkpoint could not be verified.",
+      );
+    }
+  }
+
   @Get("sessions/:sessionId/recording-events")
   @RequireRealms("system")
   @RequireScopes("voice:capability:issue")
@@ -696,6 +806,13 @@ export class VoiceBookingController {
       );
     }
     assertVoiceCapabilityScope(claims, "session_execute");
+    if (body.source === PBX_RECORDING_EVIDENCE_SOURCE) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_EVIDENCE_WORKLOAD_REQUIRED",
+        "PBX recording evidence requires an authenticated recorder workload.",
+      );
+    }
     const result = await voiceSessionService.recordControlEvent({
       voiceSessionId: sessionId,
       legId: body.legId ?? null,
@@ -748,6 +865,173 @@ export class VoiceBookingController {
       },
       requestId,
     );
+  }
+
+  @Post("recording-confirmation-evidence/query")
+  @OpenRoute()
+  async readPbxRecordingConfirmation(
+    @Headers("authorization") credential: string,
+    @Body() body: {
+      scope?: unknown;
+      snapshotHash?: unknown;
+      readbackPlaybackId?: unknown;
+      mediaEpoch?: unknown;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const scope = voiceRecordingScopeSchema.safeParse(body?.scope);
+    if (
+      typeof credential !== "string" ||
+      !scope.success ||
+      typeof body?.snapshotHash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(body.snapshotHash) ||
+      typeof body.readbackPlaybackId !== "string" ||
+      !body.readbackPlaybackId.trim() ||
+      body.readbackPlaybackId.length > 500 ||
+      typeof body.mediaEpoch !== "number" ||
+      !Number.isSafeInteger(body.mediaEpoch) ||
+      body.mediaEpoch < 0
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_INVALID_RECORDING_CONFIRMATION",
+        "Invalid recording confirmation binding.",
+      );
+    }
+    const evidence = this.requireVoiceApplicationDependency(
+      this.voiceEvidenceService,
+      "voiceEvidenceService",
+    );
+    const receipt = await evidence.resolveRecordingConfirmation(credential, {
+      scope: scope.data,
+      snapshotHash: body.snapshotHash,
+      readbackPlaybackId: body.readbackPlaybackId,
+      mediaEpoch: body.mediaEpoch,
+    });
+    return toApiSuccessEnvelope({ receipt }, requestId);
+  }
+
+  @Post("sessions/:sessionId/pbx-recording-events")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxRecordingEvidence(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      sourceEventId: string;
+      occurredAt: string;
+      sequence: number;
+      mediaEpoch: number;
+      eventType: string;
+      payload?: unknown;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const command = structuredClone(body);
+    const principalId = identity?.principalId ?? identity?.actorId;
+    if (
+      identity?.actorType !== "system" ||
+      !principalId ||
+      !identity.scopes?.includes("voice:capability:issue")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_EVIDENCE_WORKLOAD_REQUIRED",
+        "PBX recording evidence requires an authenticated recorder workload.",
+      );
+    }
+    const guard = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityGuard,
+      "voiceCapabilityGuard",
+    );
+    const claims = await guard.authenticate({
+      authorization: sessionCapability,
+    });
+    assertVoiceCapabilityScope(claims, "session_execute");
+    if (
+      claims.voiceSessionId !== sessionId ||
+      claims.servicePrincipalId !== principalId
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Recording evidence is bound to a different session or workload.",
+      );
+    }
+    if (
+      typeof command?.sourceEventId !== "string" ||
+      !command.sourceEventId.trim() ||
+      command.sourceEventId.length > 150 ||
+      typeof command.occurredAt !== "string" ||
+      !Number.isFinite(Date.parse(command.occurredAt)) ||
+      !Number.isSafeInteger(command.sequence) ||
+      command.sequence < 1 ||
+      !Number.isSafeInteger(command.mediaEpoch) ||
+      command.mediaEpoch < 0 ||
+      !PBX_RECORDING_EVIDENCE_TYPES.has(command.eventType)
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "Invalid PBX recording evidence event.",
+      );
+    }
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    const session = await repository.findSessionById(sessionId);
+    const legId = session &&
+      session.leaseEpoch === claims.leaseEpoch &&
+      session.resourceScopeId === claims.resourceScopeId &&
+      session.routeProfileVersion === claims.routeProfileVersion
+        ? isPbxRecordingConsentEvent(command.eventType)
+          ? await repository.findCurrentPbxCarrierLeg(session, command.mediaEpoch)
+          : await repository.resolvePbxRecordingLeg(session, principalId, command.mediaEpoch)
+        : null;
+    if (!session || !legId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_EVIDENCE_NOT_ATTACHED",
+        "The current carrier leg has no authorized recording attachment.",
+      );
+    }
+    const sessions = this.requireVoiceApplicationDependency(
+      this.voiceSessionService,
+      "voiceSessionService",
+    );
+    const result = await sessions.recordControlEvent({
+      voiceSessionId: sessionId,
+      legId,
+      source: PBX_RECORDING_EVIDENCE_SOURCE,
+      providerAccountId: session.providerAccountId,
+      sourceEventId: command.sourceEventId,
+      occurredAt: command.occurredAt,
+      sequence: command.sequence,
+      mediaEpoch: command.mediaEpoch,
+      leaseEpoch: claims.leaseEpoch,
+      eventType: command.eventType,
+      payload: command.payload,
+    });
+    if (
+      command.eventType === PBX_RECORDING_CONSENT &&
+      !result.gap &&
+      result.appliedThroughSequence >= command.sequence
+    ) {
+      const admission = this.requireVoiceApplicationDependency(
+        this.voicePbxAdmissionService,
+        "voicePbxAdmissionService",
+      );
+      const recordingAuthorityToken = await admission.issueRecordingAuthority(
+        claims, legId, command.mediaEpoch, command.sourceEventId,
+      );
+      if (recordingAuthorityToken) {
+        return toApiSuccessEnvelope({ ...result, recordingAuthorityToken }, requestId);
+      }
+    }
+    return toApiSuccessEnvelope(result, requestId);
   }
 
   /**

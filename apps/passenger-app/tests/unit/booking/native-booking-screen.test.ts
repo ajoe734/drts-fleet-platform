@@ -377,6 +377,26 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     expect(text(r, "booking-time-value")).toBe(previous);
   });
 
+  it("accepts a manually selected time exactly at the API lead and quotes it unchanged", async () => {
+    const f = fixture();
+    f.clock.value = new Date(2026, 9, 14, 16).getTime();
+    const { r } = await mount(f);
+    await selectAddress(r, "origin");
+    await selectAddress(r, "destination");
+    expect(text(r, "booking-lead-policy")).toContain("2026-10-14 16:30");
+    expect(text(r, "booking-time-value")).toBe("2026-10-14 16:35");
+
+    await press(r, "booking-time");
+    await press(r, "booking-time-minute-25");
+    expect(button(r, "booking-time-confirm").disabled).toBe(true);
+    await press(r, "booking-time-minute-30");
+    expect(button(r, "booking-time-confirm").disabled).toBe(false);
+    await press(r, "booking-time-confirm");
+    await press(r, "booking-quote");
+    const request = JSON.parse(calls(f, "quotes")[0]?.options.body ?? "{}");
+    expect(request.scheduledAt).toBe(new Date(2026, 9, 14, 16, 30).toISOString());
+  });
+
   it("loads actual account/fares/settings/cards with a loading state and no invented endpoint", async () => {
     const gate = deferred<FetchResponse>();
     const f = fixture(async (path) =>

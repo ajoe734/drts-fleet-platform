@@ -151,6 +151,14 @@ export function buildStopMediaBufferingCommand(id: string): string {
   return `${STOP_MEDIA_BUFFERING} ${id}`;
 }
 
+/** Parse the echoed ID from the option frame dequeued by Asterisk.
+ * Locally generated marker IDs are canonical lowercase UUIDs.
+ */
+export function parseMediaBufferingCompleted(text: string): string | null {
+  const match = /^MEDIA_BUFFERING_COMPLETED ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.exec(text);
+  return match?.[1] ?? null;
+}
+
 export function buildFlushMediaCommand(): string {
   return FLUSH_MEDIA;
 }

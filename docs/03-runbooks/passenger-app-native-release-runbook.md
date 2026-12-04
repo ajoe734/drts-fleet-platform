@@ -82,9 +82,12 @@ Do not commit or print credential contents. The configured distribution profiles
 set the existing `PASSENGER_IOS_APS_ENVIRONMENT=production` for release signing;
 this is not an APNs credential or a promise of delivery.
 
-Absent API/callback configuration still produces the existing unavailable
-bootstrap, without a fake default target or demo fallback. Absent service files
-leave the existing corresponding notification metadata unavailable. Missing
+The Actions workflow checks the required API URL and callback in the selected
+EAS environment before queuing a configured build. The EAS pre-install hook
+checks the same inputs on the remote builder. A missing value fails packaging
+and the error identifies the variable name. Already installed packages with
+missing connection settings still show the unavailable screen. Absent service
+files leave the existing corresponding notification metadata unavailable. Missing
 optional providers do not become successful providers. The owner supplies real
 Firebase/APNs setup, Maps provisioning, backend/provider configuration and OAuth
 registrations for the functions being demonstrated. For Google sign-in with the

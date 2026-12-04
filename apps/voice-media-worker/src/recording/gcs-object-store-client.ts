@@ -10,6 +10,15 @@ const DEFAULT_API_BASE_URL = "https://storage.googleapis.com";
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 50;
 const METADATA_HEADER_PREFIX = "x-goog-meta-";
+/** Bounded per-attempt deadline for a GCS XML API request (UV-REC-002
+ * review finding `1255-rec-002-gcs-stalled-transport-pre-review.json`):
+ * before this, a transport that accepted the connection but never answered
+ * left `send`'s own `await fetchImpl(...)` pending forever -- never
+ * reaching the retry loop's own bounded-attempt-count failure path at all,
+ * since that loop only ever re-enters on a *settled* rejection or a
+ * retryable status, neither of which a stalled request ever produces on
+ * its own. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 /** Deliberately conservative subset of GCS's own bucket-naming rules
  * (lowercase letters/digits/dot/dash/underscore, 3-222 chars, cannot start
@@ -59,6 +68,9 @@ export interface GcsObjectStoreClientConfig {
    * retry cannot change. */
   maxAttempts?: number;
   retryDelayMs?: number;
+  /** Per-attempt deadline; see `DEFAULT_REQUEST_TIMEOUT_MS`'s own doc.
+   * Override for tests only. */
+  requestTimeoutMs?: number;
 }
 
 export interface GcsObjectStoreClientDependencies {
@@ -240,6 +252,7 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
   private readonly trustedOrigin: string;
   private readonly maxAttempts: number;
   private readonly retryDelayMs: number;
+  private readonly requestTimeoutMs: number;
 
   constructor(
     private readonly config: GcsObjectStoreClientConfig,
@@ -259,6 +272,7 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
     this.trustedOrigin = new URL(this.apiBaseUrl).origin;
     this.maxAttempts = config.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.retryDelayMs = config.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
   async putObjectVersion(
@@ -504,6 +518,7 @@ export class GcsObjectStoreClient implements ObjectStoreClient {
           method,
           headers,
           body: body === null ? null : new Uint8Array(body),
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
         });
       } catch (err) {
         if (attempt < this.maxAttempts) {

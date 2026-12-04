@@ -14,6 +14,8 @@ import {
 } from "@playwright/test";
 import { createOperationalEvidenceJournal } from "./operational-evidence-journal";
 import {
+  assertSafeOperationalDriverContactFixture,
+  isOperationalDriverCreateSetup,
   runSetup,
   prepareOperationalReferralHandoff,
   observeOperationalReferralZeroOrders,
@@ -974,6 +976,40 @@ test("requires a single immutable candidate SHA and complete formal journey mani
     "DRTS_DEV_FLEET_PARTNER_PORTAL_BASE_URL",
   );
   expect(manifest.documentAcceptance.setup.length).toBeGreaterThan(0);
+
+  const driverSetupPaths: Array<{ id: string; body: unknown }> = [];
+  for (const journey of manifest.journeys) {
+    for (const step of journey.setup ?? []) {
+      if (
+        (!step.kind || step.kind === "http") &&
+        isOperationalDriverCreateSetup(step.method, step.path)
+      ) {
+        driverSetupPaths.push({ id: journey.id, body: step.body });
+      }
+    }
+  }
+  for (const step of manifest.documentAcceptance.setup) {
+    if (
+      (!step.kind || step.kind === "http") &&
+      isOperationalDriverCreateSetup(step.method, step.path)
+    ) {
+      driverSetupPaths.push({
+        id: manifest.documentAcceptance.id,
+        body: step.body,
+      });
+    }
+  }
+  expect(driverSetupPaths.map(({ id }) => id)).toEqual([
+    "fleet-submit-read-withdraw-resubmit",
+    "admin-review-approve-readback",
+    "c125-document-storage-scan-readback-role-matrix",
+  ]);
+  for (const entry of driverSetupPaths) {
+    assertSafeOperationalDriverContactFixture(
+      entry.body,
+      `${entry.id} manifest driver setup`,
+    );
+  }
 });
 
 // Signed handoff/session traffic must never enter trace request snapshots.

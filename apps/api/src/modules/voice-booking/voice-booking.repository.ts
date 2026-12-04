@@ -732,6 +732,7 @@ export class VoiceBookingRepository {
   async findSessionById(
     voiceSessionId: string,
     executor?: VoiceQueryExecutor,
+    forUpdate = false,
   ): Promise<VoiceSessionRecord | null> {
     if (!this.isEnabled()) {
       return null;
@@ -739,7 +740,7 @@ export class VoiceBookingRepository {
     const result = await (
       executor ?? this.requireDatabase()
     ).query<VoiceSessionRow>(
-      `SELECT * FROM voice.session WHERE voice_session_id = $1 LIMIT 1`,
+      `SELECT * FROM voice.session WHERE voice_session_id = $1 LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [voiceSessionId],
     );
     const row = result.rows[0];
@@ -806,6 +807,56 @@ export class VoiceBookingRepository {
     return result.rows.map(mapSessionEventRow);
   }
 
+  async resolvePbxRecordingLeg(
+    session: VoiceSessionRecord,
+    principalId: string,
+    mediaEpoch: number,
+  ): Promise<string | null> {
+    const events = await this.readRecordingContinuation(session.voiceSessionId);
+    const admission = events
+      .filter((event) => event.kind === "admission")
+      .sort((left, right) => right.payload.epoch - left.payload.epoch)[0];
+    if (
+      !admission ||
+      admission.payload.principalId !== principalId ||
+      admission.scope.callId !== session.callId ||
+      !events.some((event) =>
+        event.kind === "attachment" &&
+        isDeepStrictEqual(event.scope, admission.scope) &&
+        isDeepStrictEqual(event.payload, admission.payload)
+      ) ||
+      events.some((event) =>
+        event.kind === "closure" && isDeepStrictEqual(event.scope, admission.scope)
+      )
+    ) {
+      return null;
+    }
+    const resource = await this.findResourceScopeById(session.resourceScopeId);
+    if (resource?.brandId !== admission.scope.brandId) return null;
+    const legId = await this.findCurrentPbxCarrierLeg(session, mediaEpoch, admission.scope.legId);
+    return legId === admission.scope.legId ? legId : null;
+  }
+
+  async findCurrentPbxCarrierLeg(
+    session: VoiceSessionRecord,
+    mediaEpoch: number,
+    attachedLegId?: string,
+  ): Promise<string | null> {
+    if (
+      session.dialogState === "closed" ||
+      session.mediaState === "ended" ||
+      session.controlOwner !== "ai"
+    ) return null;
+    const result = await this.requireDatabase().query<{ leg_id: string }>(
+      `SELECT leg_id FROM voice.call_leg
+       WHERE ($1::uuid IS NULL OR leg_id = $1) AND voice_session_id = $2
+         AND provider_account_id = $3 AND provider_leg_id = $4 AND media_epoch = $5
+         AND leg_role = 'inbound_carrier' AND ended_at IS NULL`,
+      [attachedLegId ?? null, session.voiceSessionId, session.providerAccountId, session.providerCallId, mediaEpoch],
+    );
+    return result.rows[0]?.leg_id ?? null;
+  }
+
   async readRecordingContinuation(
     voiceSessionId: string,
     scope?: {
@@ -832,9 +883,10 @@ export class VoiceBookingRepository {
   async appendRecordingContinuation(
     voiceSessionId: string,
     raw: unknown,
+    executor?: VoiceQueryExecutor,
   ): Promise<VoiceRecordingContinuationEvent> {
     const event = voiceRecordingContinuationEventSchema.parse(raw);
-    return this.withTransaction(async (tx) => {
+    const work = async (tx: VoiceQueryExecutor) => {
       await tx.query(
         "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
         [voiceSessionId],
@@ -948,6 +1000,13 @@ export class VoiceBookingRepository {
           )
         )
           throw new Error("voice_recording_work_payload_conflict");
+        const checkpointRefs = history
+          .filter((prior) => prior.kind === "checkpoint")
+          .filter((prior) => isDeepStrictEqual(prior.scope, event.scope))
+          .map((prior) => prior.payload);
+        if (!isDeepStrictEqual(event.payload.checkpointRefs, checkpointRefs)) {
+          throw new Error("voice_recording_closure_checkpoint_index_changed");
+        }
       }
       const inserted = await tx.query<{ payload: unknown }>(
         `INSERT INTO voice.recording_continuation_event
@@ -977,7 +1036,8 @@ export class VoiceBookingRepository {
       if (!isDeepStrictEqual(saved, event))
         throw new Error("voice_recording_event_payload_conflict");
       return saved;
-    });
+    };
+    return executor ? work(executor) : this.withTransaction(work);
   }
   async resolveRecordingContinuationScope(
     voiceSessionId: string,
