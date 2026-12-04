@@ -1649,6 +1649,10 @@ describe("runSetup execution with actual manifest", () => {
     expect(server.calls[0]?.pathname).toBe(
       "/control-plane-proxy/fleet-partner/supply-submissions/drivers",
     );
+    expect(server.calls[0]?.data).toMatchObject({
+      email: "operational-fleet-driver@reserved.invalid",
+      mobile: "0900000001",
+    });
     expect(server.calls[7]?.ioBoundary).toBe("raw-fetch");
     expect(server.calls[7]?.pathname).toBe(
       "/control-plane-proxy/fleet-partner/supply-submissions/sub-setup-123",
@@ -1687,6 +1691,10 @@ describe("runSetup execution with actual manifest", () => {
         server.expectedApplicationAuth,
       );
     }
+    expect(server.calls[0]?.data).toMatchObject({
+      email: "operational-admin-driver@reserved.invalid",
+      mobile: "0900000002",
+    });
   });
 
   it("executes shared-executor-explicit-authorization successfully", async () => {
@@ -1780,6 +1788,90 @@ describe("runSetup execution with actual manifest", () => {
     ).rejects.toThrow(/exact credential-free origin/);
     expect(server.calls).toHaveLength(0);
   });
+
+  it.each([
+    {
+      label: "fleet-submit-read-withdraw-resubmit",
+      load: () =>
+        structuredClone(
+          journeysData.journeys.find(
+            (j) => j.id === "fleet-submit-read-withdraw-resubmit",
+          )!,
+        ) as unknown as Journey,
+    },
+    {
+      label: "admin-review-approve-readback",
+      load: () =>
+        structuredClone(
+          journeysData.journeys.find(
+            (j) => j.id === "admin-review-approve-readback",
+          )!,
+        ) as unknown as Journey,
+    },
+    {
+      label: "c125-document-storage-scan-readback-role-matrix",
+      load: () =>
+        ({
+          id: journeysData.documentAcceptance.id,
+          surface: journeysData.documentAcceptance.surface,
+          baseUrlEnv: journeysData.documentAcceptance.baseUrlEnv,
+          route: "/cases",
+          actorScope: journeysData.documentAcceptance.actorScope,
+          setup: structuredClone(journeysData.documentAcceptance.setup),
+        }) as unknown as Journey,
+    },
+  ])(
+    "$label fails closed before any HTTP request when driver fixture email is missing or unsafe",
+    async ({ load }) => {
+      const missingEmailJourney = load();
+      const firstMissing = missingEmailJourney.setup?.[0];
+      if (!firstMissing || !("body" in firstMissing)) {
+        throw new Error("Expected driver create setup step");
+      }
+      delete (firstMissing.body as Record<string, unknown>).email;
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          missingEmailJourney,
+          { runId: "socket-free-missing-email" },
+        ),
+      ).rejects.toThrow(
+        /missing required safe driver onboarding fixture email/,
+      );
+      expect(server.calls).toHaveLength(0);
+
+      const unsafeEmailJourney = load();
+      const firstUnsafe = unsafeEmailJourney.setup?.[0];
+      if (!firstUnsafe || !("body" in firstUnsafe)) {
+        throw new Error("Expected driver create setup step");
+      }
+      (firstUnsafe.body as Record<string, unknown>).email =
+        "real-driver@example.com";
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          unsafeEmailJourney,
+          { runId: "socket-free-unsafe-email" },
+        ),
+      ).rejects.toThrow(/non-routable RFC 2606 \*\.invalid/);
+      expect(server.calls).toHaveLength(0);
+
+      const unsafeMobileJourney = load();
+      const firstUnsafeMobile = unsafeMobileJourney.setup?.[0];
+      if (!firstUnsafeMobile || !("body" in firstUnsafeMobile)) {
+        throw new Error("Expected driver create setup step");
+      }
+      (firstUnsafeMobile.body as Record<string, unknown>).mobile = "0912345678";
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          unsafeMobileJourney,
+          { runId: "socket-free-unsafe-mobile" },
+        ),
+      ).rejects.toThrow(/authorized synthetic 09000000xx Taiwan mobile pool/);
+      expect(server.calls).toHaveLength(0);
+    },
+  );
 });
 
 describe("origin-bound operational application proof", () => {

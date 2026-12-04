@@ -3692,6 +3692,75 @@ export function materializeValue(
   return value;
 }
 
+const OPERATIONAL_DRIVER_ONBOARDING_EMAIL_LOCAL_PART =
+  /^[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*$/i;
+const OPERATIONAL_DRIVER_ONBOARDING_RESERVED_DOMAIN =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+invalid$/i;
+const OPERATIONAL_DRIVER_SYNTHETIC_TAIWAN_MOBILE =
+  /^(?:09|\+8869)000000[0-9]{2}$/;
+
+export function isOperationalDriverCreateSetup(
+  method: HttpMethod,
+  urlOrPath: string,
+): boolean {
+  if (method !== "POST") return false;
+  const pathname = /^[a-z][a-z0-9+.-]*:\/\//i.test(urlOrPath)
+    ? new URL(urlOrPath).pathname
+    : (urlOrPath.split(/[?#]/, 1)[0] ?? "");
+  return /\/fleet-partner\/supply-submissions\/drivers\/?$/.test(pathname);
+}
+
+export function assertSafeOperationalDriverContactFixture(
+  body: unknown,
+  label: string,
+): { email: string; mobile: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(
+      `${label}: missing required driver onboarding fixture body.`,
+    );
+  }
+  const record = body as Record<string, unknown>;
+  const rawEmail = record.email;
+  if (typeof rawEmail !== "string" || !rawEmail.trim()) {
+    throw new Error(
+      `${label}: missing required safe driver onboarding fixture email (expected reserved *.invalid address).`,
+    );
+  }
+  const email = rawEmail.trim();
+  const [local, domain, ...rest] = email.split("@");
+  if (
+    !local ||
+    !domain ||
+    rest.length > 0 ||
+    email.length > 254 ||
+    local.length > 64 ||
+    !OPERATIONAL_DRIVER_ONBOARDING_EMAIL_LOCAL_PART.test(local) ||
+    !OPERATIONAL_DRIVER_ONBOARDING_RESERVED_DOMAIN.test(domain)
+  ) {
+    throw new Error(
+      `${label}: driver onboarding fixture email must be a valid non-routable RFC 2606 *.invalid address.`,
+    );
+  }
+  const rawMobile = record.mobile;
+  if (typeof rawMobile !== "string" || !rawMobile.trim()) {
+    throw new Error(
+      `${label}: missing required safe driver onboarding fixture mobile (expected synthetic 09000000xx Taiwan mobile).`,
+    );
+  }
+  const compactMobile = rawMobile.trim().replace(/[ -]/g, "");
+  if (!OPERATIONAL_DRIVER_SYNTHETIC_TAIWAN_MOBILE.test(compactMobile)) {
+    throw new Error(
+      `${label}: driver onboarding fixture mobile must use the authorized synthetic 09000000xx Taiwan mobile pool.`,
+    );
+  }
+  return {
+    email: `${local}@${domain.toLowerCase()}`,
+    mobile: compactMobile.startsWith("09")
+      ? `+886${compactMobile.slice(1)}`
+      : compactMobile,
+  };
+}
+
 export interface SetupExecutorContext {
   request: APIRequestContext;
   record: (entry: Record<string, unknown>) => void;
@@ -3932,6 +4001,12 @@ export async function runSetup(
       setupUrl,
       headers,
     );
+    if (isOperationalDriverCreateSetup(setup.method, setupUrl)) {
+      assertSafeOperationalDriverContactFixture(
+        body,
+        `${journey.id} setup ${setup.path}`,
+      );
+    }
     const response = await fetchOperationalSurface(
       context.request,
       setupBaseUrlEnv,
