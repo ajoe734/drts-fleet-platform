@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[2]
 POLICY_ID = "UV-CI-REVIEWER-FALLBACK-20261204"
 DISPATCHER_REF = "tools/task-dispatch/dispatch-voice-native-sip-gcp-20261130.py"
 ROUTE_SCRIPT_REF = "tools/task-dispatch/route-voice-native-sip-reviewer-fallback-20261204.py"
-ROUTE_TEST_REF = "tools/task-dispatch/test_voice_native_sip_reviewer_fallback.py"
+ROUTE_TEST_REF = "tools/development-orchestrator/test_voice_native_sip_reviewer_fallback.py"
 
 # Strict allowlist of open internal PR #3502 wave tasks eligible for cross-family
 # Claude/Claude2 fallback review during simultaneous Codex + Codex2 quota pause.
