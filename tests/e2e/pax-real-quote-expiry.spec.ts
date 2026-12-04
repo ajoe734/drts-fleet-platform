@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -161,6 +162,36 @@ const requireApi = createRequire(
 );
 const { Pool } = requireApi("pg") as typeof import("pg");
 const TTL_MS = 15 * 60_000;
+const ACTION_TIMEOUT_MS = 15_000;
+const NAVIGATION_TIMEOUT_MS = 30_000;
+const CONFIRMATION_SUBSTEP_TIMEOUT_MS = 30_000;
+const CONFIRMATION_TIMEOUT_MS = 120_000;
+
+// Closed vocabulary only: never persist locator/error text, card IDs, response
+// bodies or account data in the diagnostic journal.
+type ConfirmationAction =
+  | "inspect-payment-choice"
+  | "open-payment-picker"
+  | "payment-choice-visible"
+  | "payment-choice-enabled"
+  | "select-owned-payment"
+  | "confirm-fees"
+  | "booking-enabled"
+  | "zero-browser-posts"
+  | "zero-linked-orders"
+  | "confirmation-screenshot";
+type ConfirmationStage = {
+  phase: "original" | "fresh";
+  action: ConfirmationAction;
+  state: "started" | "passed" | "failed";
+};
+
+function safeFailureCause(error: unknown) {
+  if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+  if (error && typeof error === "object" && "matcherResult" in error)
+    return "assertion-failed";
+  return "operation-failed";
+}
 
 async function linkedOrders(pax: Page, snapshotId: string) {
   if (!sharedDev) {
@@ -190,7 +221,55 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
 }, info) => {
   const progress = createJourneyProgress(info.outputPath("safe-progress.json"));
   const step = progress.step;
+  const confirmation: {
+    stages: ConfirmationStage[];
+    failure?: {
+      phase: "original" | "fresh";
+      action: ConfirmationAction;
+      cause: ReturnType<typeof safeFailureCause>;
+    };
+    cleanup: (
+      | "cancel-passed"
+      | "cancel-failed"
+      | "close-passed"
+      | "close-failed"
+    )[];
+  } = { stages: [], cleanup: [] };
+  const saveConfirmation = () =>
+    writeFileSync(
+      info.outputPath("safe-confirmation-progress.json"),
+      JSON.stringify(confirmation, null, 2),
+    );
+  async function confirmationStep<T>(
+    phase: "original" | "fresh",
+    action: ConfirmationAction,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const stage: ConfirmationStage = { phase, action, state: "started" };
+    confirmation.stages.push(stage);
+    saveConfirmation();
+    try {
+      const value = await step(`Confirmation ${phase}: ${action}`, () =>
+        test.step(action, operation, {
+          timeout: CONFIRMATION_SUBSTEP_TIMEOUT_MS,
+        }),
+      );
+      stage.state = "passed";
+      return value;
+    } catch (error) {
+      stage.state = "failed";
+      confirmation.failure ??= {
+        phase,
+        action,
+        cause: safeFailureCause(error),
+      };
+      throw error;
+    } finally {
+      saveConfirmation();
+    }
+  }
   const pages: Record<string, Page> = {};
+  let journeyFailed = false;
   let orderId = "";
   let cancelled = false;
   let browserRidePOSTCount = 0;
@@ -217,6 +296,10 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
           }
         : {}),
     });
+    // These are manually created contexts, so test.use actionTimeout alone
+    // does not configure them. This also bounds context.request API calls.
+    context.setDefaultTimeout(ACTION_TIMEOUT_MS);
+    context.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
     const page = await context.newPage();
     pages[name] = page;
     page.on("response", (response) =>
@@ -322,25 +405,72 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       "Original quote has the unchanged real fifteen-minute expiry",
       quote,
     );
-    await step(
-      "Original confirmation is prepared but never submitted",
-      async () => {
-        // 附錄 E-19b: the owned card list opens from the 支付方式 row.
-        const choice = pax.locator(`input[value="${paymentMethodId}"]`);
-        if (!(await choice.isVisible()))
-          await pax.getByRole("button", { name: /^變更支付方式：/ }).click();
-        await choice.check();
-        await pax.getByLabel("我已確認費用與優惠說明", { exact: true }).check();
-        await expect(
+    async function prepareConfirmation(phase: "original" | "fresh") {
+      // 附錄 E-19b: the owned card list opens from the 支付方式 row.
+      const choice = pax.locator(`input[value="${paymentMethodId}"]`);
+      if (
+        !(await confirmationStep(phase, "inspect-payment-choice", () =>
+          choice.isVisible(),
+        ))
+      )
+        await confirmationStep(phase, "open-payment-picker", () =>
+          pax.getByRole("button", { name: /^變更支付方式：/ }).click(),
+        );
+      await confirmationStep(phase, "payment-choice-visible", () =>
+        expect(choice).toBeVisible(),
+      );
+      await confirmationStep(phase, "payment-choice-enabled", () =>
+        expect(choice).toBeEnabled(),
+      );
+      await confirmationStep(phase, "select-owned-payment", () =>
+        choice.check(),
+      );
+      await confirmationStep(phase, "confirm-fees", () =>
+        pax.getByLabel("我已確認費用與優惠說明", { exact: true }).check(),
+      );
+      await confirmationStep(phase, "booking-enabled", () =>
+        expect(
           pax.getByRole("button", { name: "確認叫車", exact: true }),
-        ).toBeEnabled();
-        expect(browserRidePOSTCount).toBe(0);
-        expect(await linkedOrders(pax, first.snapshotId)).toEqual([]);
-        await info.attach("quote-expiry-original-confirmation-pax", {
-          body: await pax.screenshot({ fullPage: true }),
-          contentType: "image/png",
-        });
-      },
+        ).toBeEnabled(),
+      );
+    }
+    await test.step(
+      "Original confirmation preparation budget",
+      () =>
+        step(
+          "Original confirmation is prepared but never submitted",
+          async () => {
+            await prepareConfirmation("original");
+            await confirmationStep(
+              "original",
+              "zero-browser-posts",
+              async () => {
+                expect(browserRidePOSTCount).toBe(0);
+              },
+            );
+            await confirmationStep(
+              "original",
+              "zero-linked-orders",
+              async () => {
+                expect(await linkedOrders(pax, first.snapshotId)).toEqual([]);
+              },
+            );
+            await confirmationStep(
+              "original",
+              "confirmation-screenshot",
+              async () => {
+                await info.attach("quote-expiry-original-confirmation-pax", {
+                  body: await pax.screenshot({
+                    fullPage: true,
+                    timeout: ACTION_TIMEOUT_MS,
+                  }),
+                  contentType: "image/png",
+                });
+              },
+            );
+          },
+        ),
+      { timeout: CONFIRMATION_TIMEOUT_MS },
     );
     const expiredAtMs = await step(
       "Real clocks reach expiry and the original page invalidates the unsent quote",
@@ -441,12 +571,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     await step(
       "Original confirmation books one real order using only the new snapshot",
       async () => {
-        // 附錄 E-19b: the owned card list opens from the 支付方式 row.
-        const choice = pax.locator(`input[value="${paymentMethodId}"]`);
-        if (!(await choice.isVisible()))
-          await pax.getByRole("button", { name: /^變更支付方式：/ }).click();
-        await choice.check();
-        await pax.getByLabel("我已確認費用與優惠說明", { exact: true }).check();
+        await prepareConfirmation("fresh");
         const requested = pax.waitForResponse(
           (response) =>
             new URL(response.url()).pathname === "/api/passenger-app/rides" &&
@@ -550,25 +675,59 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
         }),
       },
     );
-  } finally {
-    if (orderId && !cancelled) {
-      const response = await pax.request.post(
-        `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
-        {
-          headers: { Origin: new URL(PAX).origin },
-          data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
-        },
-      );
-      await info.attach("quote-expiry-own-created-order-cleanup", {
-        contentType: "application/json",
-        body: JSON.stringify({
-          orderId,
-          actualCancelHTTPStatus: response.status(),
-        }),
-      });
+  } catch (error) {
+    journeyFailed = true;
+    // A parent preparation deadline can interrupt a child before its catch.
+    // Persist that last safe operation before any cancellation/context close.
+    const active = confirmation.stages.findLast(
+      (stage) => stage.state === "started",
+    );
+    if (active) {
+      active.state = "failed";
+      confirmation.failure ??= {
+        phase: active.phase,
+        action: active.action,
+        cause: safeFailureCause(error),
+      };
     }
-    await Promise.all(
+    saveConfirmation();
+    throw error;
+  } finally {
+    let cleanupError: unknown;
+    try {
+      if (orderId && !cancelled) {
+        const response = await pax.request.post(
+          `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
+          {
+            headers: { Origin: new URL(PAX).origin },
+            data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
+          },
+        );
+        await info.attach("quote-expiry-own-created-order-cleanup", {
+          contentType: "application/json",
+          body: JSON.stringify({
+            orderId,
+            actualCancelHTTPStatus: response.status(),
+          }),
+        });
+        confirmation.cleanup.push("cancel-passed");
+      }
+    } catch (error) {
+      cleanupError = error;
+      confirmation.cleanup.push("cancel-failed");
+    }
+    const closed = await Promise.allSettled(
       Object.values(pages).map((page) => page.context().close()),
     );
+    for (const result of closed) {
+      confirmation.cleanup.push(
+        result.status === "fulfilled" ? "close-passed" : "close-failed",
+      );
+      if (result.status === "rejected") cleanupError ??= result.reason;
+    }
+    saveConfirmation();
+    // Cleanup must run for every page, but must not replace the action failure
+    // (the previous hosted report exposed only browserContext.close).
+    if (!journeyFailed && cleanupError) throw cleanupError;
   }
 });
