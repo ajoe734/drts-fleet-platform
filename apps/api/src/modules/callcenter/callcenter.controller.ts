@@ -437,7 +437,7 @@ export class CallcenterController {
   }
 
   @Post("sessions/:callId/takeover")
-  @RequireRealms("platform", "ops")
+  @RequireRealms("ops")
   @RequireScopes("callcenter:write")
   async takeoverAiCallSession(
     @Param("callId") callId: string,
@@ -448,8 +448,7 @@ export class CallcenterController {
     if (
       !identity?.actorId ||
       !identity.scopes.includes("callcenter:write") ||
-      (identity.actorType !== "ops_user" &&
-        identity.actorType !== "platform_admin")
+      identity.actorType !== "ops_user"
     ) {
       throw new ApiRequestError(
         403,

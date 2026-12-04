@@ -1623,7 +1623,7 @@ describe("UV-PBX-003: durable confirmation uses one repository transaction", () 
         f.ledger.filter((event) => event === "update handoff"),
       ).toHaveLength(1);
       const list = (identity = workload, instance = proof.instance) =>
-        controller.listPbxCarrierRecovery(identity, { instance });
+        controller.queryPbxCarrierRecovery(identity, { instance });
       await expect(list()).resolves.toMatchObject({
         data: {
           candidates: [{ voiceSessionId: "session-1", proof }],
@@ -2018,6 +2018,30 @@ describe("UV-PBX-003: operator claim protects the current bridge attempt", () =>
       bridgeAttempts: 1,
     });
   });
+
+  it("allows confirmBridge after an operator claim while rejecting unclaimed queued items", async () => {
+    const queue = new VoiceHandoffQueueService();
+    await queue.enqueue(handoff);
+    await expect(queue.confirmBridge(handoff.handoffId)).rejects.toMatchObject({
+      code: "VOICE_HANDOFF_INVALID_STATE",
+    });
+    const claimed = await queue.claimSession({
+      callId: handoff.callId,
+      operatorId: "OPS-7",
+    });
+    expect(claimed).toMatchObject({
+      status: "assigned",
+      assignedAgentId: "OPS-7",
+    });
+    const connected = await queue.confirmBridge(handoff.handoffId);
+    expect(connected).toMatchObject({
+      status: "connected",
+      assignedAgentId: "OPS-7",
+    });
+    await expect(queue.confirmBridge(handoff.handoffId)).resolves.toEqual(
+      connected,
+    );
+  });
 });
 
 describe("UV-PBX-003: authenticated takeover updates the cold API instance atomically", () => {
@@ -2172,6 +2196,20 @@ describe("UV-PBX-003: authenticated takeover updates the cold API instance atomi
         controller.takeoverAiCallSession(
           session.callId,
           { ...identity, actorType: "ops_observer" },
+          body,
+        ),
+      ).rejects.toMatchObject({ code: "CALLCENTER_TAKEOVER_FORBIDDEN" });
+      await expect(
+        controller.takeoverAiCallSession(
+          session.callId,
+          { ...identity, realm: "platform", actorType: "platform_admin" },
+          body,
+        ),
+      ).rejects.toMatchObject({ code: "CALLCENTER_TAKEOVER_FORBIDDEN" });
+      await expect(
+        controller.takeoverAiCallSession(
+          session.callId,
+          { ...identity, realm: "system", actorType: "system" },
           body,
         ),
       ).rejects.toMatchObject({ code: "CALLCENTER_TAKEOVER_FORBIDDEN" });

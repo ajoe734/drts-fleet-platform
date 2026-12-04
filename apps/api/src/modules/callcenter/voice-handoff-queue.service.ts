@@ -344,7 +344,10 @@ export class VoiceHandoffQueueService {
   async confirmBridge(handoffId: string): Promise<HandoffQueueItem> {
     return this.mutate(handoffId, (item) => {
       if (item.status === "connected") return null;
-      if (item.status !== "bridging") {
+      if (
+        item.status !== "bridging" &&
+        !(item.status === "assigned" && item.assignedAgentId !== null)
+      ) {
         throw new ApiRequestError(
           409,
           "VOICE_HANDOFF_INVALID_STATE",

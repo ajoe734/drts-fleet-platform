@@ -1032,7 +1032,7 @@ export class VoiceBookingController {
   @Post("pbx-carrier-recovery")
   @RequireRealms("system")
   @RequireScopes("voice:capability:issue")
-  async listPbxCarrierRecovery(
+  async queryPbxCarrierRecovery(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body() body: { instance: PbxInstanceIdentity; afterHandoffId?: string },
     @Headers("x-request-id") requestId?: string,
