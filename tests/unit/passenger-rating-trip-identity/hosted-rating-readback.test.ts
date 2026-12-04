@@ -948,9 +948,9 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
   it("verifies both merged 2026-11-19 authorized default samples item-by-item when no override is configured", async () => {
     const defaults = readHistoricalReadbackSamples();
     expect(defaults).toHaveLength(2);
-    expect(defaults.map((s) => s.label)).toEqual([
-      "shared_A-20261119",
-      "shared_B-20261119",
+    expect(defaults).toMatchObject([
+      { label: "shared_A-20261119", driverId: "pax-review-driver-a", score: 5 },
+      { label: "shared_B-20261119", driverId: "pax-review-driver-a", score: 1 },
     ]);
 
     const byTrip = new Map<string, WireRatingRow>();
@@ -1191,7 +1191,7 @@ describe("PAX-HISTORICAL-RATING-DETAIL-DRIVER-PROOF-20261203: actual helper sock
       trip_id: defaults[1]!.tripId,
       order_id: defaults[1]!.orderId,
       driver_id: defaults[1]!.driverId!,
-      score: 1,
+      score: 5,
     });
 
     const harness = makeFakeOpsHarness({

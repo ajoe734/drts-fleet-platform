@@ -527,21 +527,17 @@ export interface HistoricalReadbackSample {
 
 const VALID_SCORES = ["1", "2", "3", "4", "5"] as const;
 
-/** Already explicitly authorized synthetic shared-dev samples from
- * 2026-11-19 (orders DRTS-PAX-20261119-001/002). These are the same
- * completed-task-id/assignment-id identifiers that
- * tests/unit/passenger-rating-trip-identity/rating-canonical-trip-lookup.test.ts
- * (SHARED_SAMPLES) documents for this exact canonical trip identity. This
- * task must not mint new accounts, orders, or deployments, so the
- * historical half of this readback reuses these existing authorized
- * identifiers instead of fabricating new ones. */
+/** The original hosted shared-dev journey (run 44610538859) assigned and
+ * completed both of these orders with the Driver App session for
+ * pax-review-driver-a. Its passenger readbacks recorded 5 stars for A and
+ * 1 star for B. Keep the original order and completed-task identifiers. */
 const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
   {
     label: "shared_A-20261119",
     sampleSource: "authorized_default",
     tripId: "85f7a59f-ee43-4734-869a-42f2aa1031ae",
     orderId: "580e0ebf-c1e6-41c4-93dc-449bd92a010f",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
+    driverId: "pax-review-driver-a",
     score: 5,
   },
   {
@@ -549,8 +545,8 @@ const AUTHORIZED_HISTORICAL_SAMPLES: readonly HistoricalReadbackSample[] = [
     sampleSource: "authorized_default",
     tripId: "f034e18a-ac90-421a-9163-6f02ff8bf071",
     orderId: "98e6e9fd-c986-4985-8339-3b00ee977e92",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
-    score: 5,
+    driverId: "pax-review-driver-a",
+    score: 1,
   },
 ];
 
