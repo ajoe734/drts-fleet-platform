@@ -12,7 +12,10 @@ import {
   type DriverOnboardingDeliveryClaim,
 } from "../../../apps/api/src/modules/driver-onboarding/driver-onboarding-outbox.repository";
 import { DriverOnboardingScheduledController } from "../../../apps/api/src/modules/driver-onboarding/driver-onboarding-scheduled.controller";
-import { PlatformDriverOnboardingTransport } from "../../../apps/api/src/modules/driver-onboarding/driver-onboarding-transport";
+import {
+  createDriverOnboardingTransport,
+  PlatformDriverOnboardingTransport,
+} from "../../../apps/api/src/modules/driver-onboarding/driver-onboarding-transport";
 import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import { DeliveryTransportError } from "../../../apps/api/src/modules/notification-delivery/notification-delivery.types";
 import {
@@ -250,6 +253,47 @@ describe("driver onboarding delivery", () => {
     for (const body of [emailBody, smsBody]) {
       expect(body).toContain(link);
       expect(body).toContain(registrationCode);
+    }
+  });
+
+  it("keeps synthetic development SMS inside the rehearsal while sending ordinary numbers", async () => {
+    const send = vi
+      .fn()
+      .mockImplementation(() =>
+        Response.json(
+          { sid: `SM${"a".repeat(32)}`, status: "queued" },
+          { status: 201 },
+        ),
+      );
+    vi.stubGlobal("fetch", send);
+    try {
+      const transport = createDriverOnboardingTransport({
+        DRTS_ENV: "development",
+        TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
+        TWILIO_API_KEY_SID: `SK${"b".repeat(32)}`,
+        TWILIO_API_KEY_SECRET: "c".repeat(32),
+        TWILIO_FROM_NUMBER: "+12025550100",
+      });
+      const payload = { activationToken, registrationCode, expiresAt };
+      await expect(
+        transport.send("sms", "review-fixture", {
+          ...payload,
+          recipient: "+886900000001",
+        }),
+      ).resolves.toEqual({
+        status: "skipped",
+        reasonCode: "synthetic_recipient",
+      });
+      expect(send).not.toHaveBeenCalled();
+      await expect(
+        transport.send("sms", "ordinary-recipient", {
+          ...payload,
+          recipient: "+886912345678",
+        }),
+      ).resolves.toEqual({ status: "accepted" });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

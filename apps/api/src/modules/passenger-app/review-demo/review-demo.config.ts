@@ -7,3 +7,7 @@ export function reviewDemoEnabled(env: NodeJS.ProcessEnv): boolean {
     throw new Error("passenger_review_requires_nonproduction_environment");
   return true;
 }
+
+export function isSyntheticReviewMobile(target: string): boolean {
+  return /^\+8869000000[0-9]{2}$/.test(target);
+}

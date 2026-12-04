@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { createSmsPortFromEnv, type SmsPort } from "../otp/sms.port";
+import { isSyntheticReviewMobile } from "./review-demo.config";
 
 /** Simulated SMS inbox. Keeps synthetic review numbers (+8869000000xx) inside
  * the in-memory inbox while delegating real phone numbers to Twilio when
@@ -17,7 +18,7 @@ export class ReviewSmsPort implements SmsPort {
   }
 
   async sendOtp(target: string, code: string, expiresAt: string) {
-    if (!/^\+8869000000[0-9]{2}$/.test(target)) {
+    if (!isSyntheticReviewMobile(target)) {
       const realSms = createSmsPortFromEnv(process.env);
       if (realSms.availability() === "available") {
         return realSms.sendOtp(target, code, expiresAt);
