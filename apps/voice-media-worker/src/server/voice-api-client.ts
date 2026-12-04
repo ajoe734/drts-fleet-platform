@@ -4,12 +4,17 @@ import type {
   VoiceCapabilityScope,
   VoiceRecordingContinuationEvent,
   VoiceCapabilityTokenEnvelope,
+  VoicePbxBookingReadbackEvidence,
+  VoicePbxRecordedDisclosure,
   VoiceDialogueSnapshotContent,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
 import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
 import type { RecordingManifestRef } from "../recording/immutable-manifest";
-import type { ConfirmationBinding, RecordedConfirmationReceipt } from "../recording/confirmation-coverage";
+import type {
+  ConfirmationBinding,
+  RecordedConfirmationReceipt,
+} from "../recording/confirmation-coverage";
 
 /**
  * The first-party worker/API HTTP client SD §4.2/§10.1 already define
@@ -59,11 +64,46 @@ export class VoiceApiError extends Error {
   }
 }
 
+export interface PbxBookingReceipt {
+  commandId: string;
+  status: "pending" | "succeeded" | "rejected";
+  orderId: string | null;
+  resultVersion: number;
+}
+
+function parsePbxBookingReceipt(value: unknown): PbxBookingReceipt {
+  const receipt = value as Partial<PbxBookingReceipt> | null;
+  if (
+    typeof receipt?.commandId !== "string" ||
+    !receipt.commandId.trim() ||
+    typeof receipt.resultVersion !== "number" ||
+    !Number.isSafeInteger(receipt.resultVersion) ||
+    receipt.resultVersion < 1 ||
+    (receipt.status === "succeeded"
+      ? typeof receipt.orderId !== "string" || !receipt.orderId.trim()
+      : (receipt.status !== "pending" && receipt.status !== "rejected") ||
+        receipt.orderId !== null)
+  ) {
+    throw new VoiceApiError(
+      "VOICE_INVALID_BOOKING_RECEIPT",
+      "The booking receipt is incomplete.",
+    );
+  }
+  return {
+    commandId: receipt.commandId,
+    status: receipt.status,
+    orderId: receipt.orderId,
+    resultVersion: receipt.resultVersion,
+  } as PbxBookingReceipt;
+}
+
 export interface VoiceApiClientConfig {
   baseUrl: string;
   fetchImpl?: typeof fetch;
   onPbxRecordingAuthority?: (
-    sessionId: string, token: string, signal?: AbortSignal,
+    sessionId: string,
+    token: string,
+    signal?: AbortSignal,
   ) => void | Promise<void>;
 }
 
@@ -81,9 +121,16 @@ export interface GetSessionResult {
   session: {
     voiceSessionId: string;
     resourceScopeId: string;
+    providerAccountId?: string;
     routeProfileVersion: number;
     leaseEpoch: number;
     sessionVersion: number;
+    inputEpoch?: number;
+    controlOwner?: string;
+    dialogState?: string;
+    confirmationState?: string;
+    commitStatus?: string;
+    pendingInput?: boolean;
     lastAppliedControlSequence?: number;
   };
 }
@@ -398,14 +445,22 @@ export class VoiceApiClient {
   async readPbxRecordingConfirmation(
     credential: string,
     binding: ConfirmationBinding,
+    ref?: RecordingManifestRef,
   ): Promise<RecordedConfirmationReceipt | null> {
     const token = /^Bearer\s+(\S+)$/i.exec(credential.trim())?.[1];
     if (!token) return null;
-    const result = await this.request<{ receipt: RecordedConfirmationReceipt | null }>(
+    const result = await this.request<{
+      receipt: RecordedConfirmationReceipt | null;
+    }>(
       "POST",
       "/callcenter/voice/recording-confirmation-evidence/query",
       token,
-      binding,
+      {
+        ...binding,
+        ...(ref
+          ? { manifest: voiceRecordingManifestRefSchema.parse(ref) }
+          : {}),
+      },
       AbortSignal.timeout(5_000),
     );
     return result?.receipt ?? null;
@@ -425,16 +480,90 @@ export class VoiceApiClient {
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(voiceSessionId)}/recording-checkpoints`,
       capabilityToken,
-      { ...input, manifest: voiceRecordingManifestRefSchema.parse(input.manifest) },
+      {
+        ...input,
+        manifest: voiceRecordingManifestRefSchema.parse(input.manifest),
+      },
       signal,
     );
-    if (typeof result?.checkpointId !== "string" || !result.checkpointId.trim()) {
+    if (
+      typeof result?.checkpointId !== "string" ||
+      !result.checkpointId.trim()
+    ) {
       throw new VoiceApiError(
         "VOICE_INVALID_RECORDING_CHECKPOINT",
         "Missing verified checkpoint ID.",
       );
     }
     return result.checkpointId;
+  }
+
+  async acceptPbxBookingConfirmation(
+    voiceSessionId: string,
+    capabilityToken: string,
+    input: { confirmationId: string; checkpointId: string },
+    signal: AbortSignal = AbortSignal.timeout(10_000),
+  ): Promise<{ confirmationId: string; checkpointId: string }> {
+    const result = await this.requestWithWorkloadIdentity<{
+      confirmationId: string;
+      checkpointId: string;
+    }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(voiceSessionId)}/pbx-booking-confirmations`,
+      input,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+    if (
+      result?.confirmationId !== input.confirmationId ||
+      result?.checkpointId !== input.checkpointId
+    ) {
+      throw new VoiceApiError(
+        "VOICE_INVALID_RECORDING_CONFIRMATION",
+        "Booking confirmation acknowledgement does not match the checkpoint.",
+      );
+    }
+    return result;
+  }
+
+  async submitPbxBookingCommand(
+    voiceSessionId: string,
+    capabilityToken: string,
+    confirmationId: string,
+    signal: AbortSignal = AbortSignal.timeout(10_000),
+  ): Promise<PbxBookingReceipt> {
+    const result = await this.requestWithWorkloadIdentity<{ receipt: unknown }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(voiceSessionId)}/pbx-booking-commands`,
+      { confirmationId },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+    return parsePbxBookingReceipt(result?.receipt);
+  }
+
+  async readPbxBookingReceipt(
+    voiceSessionId: string,
+    capabilityToken: string,
+    confirmationId?: string,
+    signal: AbortSignal = AbortSignal.timeout(5_000),
+  ): Promise<PbxBookingReceipt | null> {
+    const path =
+      confirmationId === undefined
+        ? "pbx-booking-receipt"
+        : `pbx-booking-receipts/${encodeURIComponent(confirmationId)}`;
+    const result = await this.request<{ receipt: unknown }>(
+      "GET",
+      `/callcenter/voice/sessions/${encodeURIComponent(voiceSessionId)}/${path}`,
+      capabilityToken,
+      undefined,
+      signal,
+    );
+    return result?.receipt === null
+      ? null
+      : parsePbxBookingReceipt(result?.receipt);
   }
 
   async getRecordingEvents(
@@ -520,7 +649,9 @@ export class VoiceApiClient {
     principalId: string;
     sessionId: string;
     epoch: number;
-    scope: { brandId: string; callId: string; recordingId: string; legId: string } | undefined;
+    scope:
+      | { brandId: string; callId: string; recordingId: string; legId: string }
+      | undefined;
   }> {
     const result = await this.requestWithWorkloadIdentity<{
       claims: {
@@ -601,6 +732,66 @@ export class VoiceApiClient {
     );
   }
 
+  async recordPbxRecordedDisclosure(
+    sessionId: string,
+    capabilityToken: string,
+    input: VoicePbxRecordedDisclosure,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const result =
+      await this.requestWithWorkloadIdentity<RecordControlEventResult>(
+        "POST",
+        `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-recorded-disclosure`,
+        input,
+        signal,
+        undefined,
+        capabilityToken,
+      );
+    if (
+      result?.gap !== false ||
+      (!result.applied && !result.deduped) ||
+      result.appliedThroughSequence !== input.controlSequence + 1 ||
+      result.session?.voiceSessionId !== sessionId ||
+      result.session.sessionVersion !== input.sessionVersion + 1
+    ) {
+      throw new VoiceApiError(
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "The paired disclosure was not durably recorded.",
+      );
+    }
+  }
+
+  async recordPbxBookingReadback(
+    sessionId: string,
+    capabilityToken: string,
+    input: VoicePbxBookingReadbackEvidence,
+    signal: AbortSignal,
+  ): Promise<RecordControlEventResult> {
+    const result =
+      await this.requestWithWorkloadIdentity<RecordControlEventResult>(
+        "POST",
+        `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-booking-readback-evidence`,
+        input,
+        signal,
+        undefined,
+        capabilityToken,
+      );
+    if (
+      result?.gap !== false ||
+      (!result.applied && !result.deduped) ||
+      result.appliedThroughSequence !== input.controlSequence + 2 ||
+      result.session?.voiceSessionId !== sessionId ||
+      result.session.inputEpoch !== input.inputEpoch ||
+      result.session.pendingInput !== false
+    ) {
+      throw new VoiceApiError(
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "The booking readback was not durably recorded.",
+      );
+    }
+    return result;
+  }
+
   async recordPbxRecordingEvidence(
     sessionId: string,
     capabilityToken: string,
@@ -610,7 +801,9 @@ export class VoiceApiClient {
     > & { sourceEventId: string },
     signal?: AbortSignal,
   ): Promise<RecordControlEventResult & { recordingAuthorityToken?: string }> {
-    const result = await this.requestWithWorkloadIdentity<RecordControlEventResult & { recordingAuthorityToken?: string }>(
+    const result = await this.requestWithWorkloadIdentity<
+      RecordControlEventResult & { recordingAuthorityToken?: string }
+    >(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-recording-events`,
       command,
@@ -628,9 +821,16 @@ export class VoiceApiClient {
       result.recordingAuthorityToken.length > 0 &&
       !signal?.aborted
     ) {
-      await this.raceAgainstAbort(signal, Promise.resolve(
-        this.config.onPbxRecordingAuthority?.(sessionId, result.recordingAuthorityToken, signal),
-      ));
+      await this.raceAgainstAbort(
+        signal,
+        Promise.resolve(
+          this.config.onPbxRecordingAuthority?.(
+            sessionId,
+            result.recordingAuthorityToken,
+            signal,
+          ),
+        ),
+      );
     }
     return result;
   }
@@ -807,9 +1007,9 @@ export class VoiceApiClient {
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${bearerToken}`,
-          ...(sessionCapability === undefined
-            ? {}
-            : { "x-drts-voice-capability": `Bearer ${sessionCapability}` }),
+            ...(sessionCapability === undefined
+              ? {}
+              : { "x-drts-voice-capability": `Bearer ${sessionCapability}` }),
             ...(idempotencyKey === undefined
               ? {}
               : { "idempotency-key": idempotencyKey }),

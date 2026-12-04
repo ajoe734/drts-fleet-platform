@@ -46,6 +46,12 @@ export const DEFAULT_HTTP_MAX_BODY_BYTES = 1_048_576; // 1 MiB
 
 class PayloadTooLargeError extends Error {}
 
+type RecordingCheckpointPublisher = Pick<
+  VoiceApiClient,
+  "createRecordingCheckpoint"
+> &
+  Partial<Pick<VoiceApiClient, "acceptPbxBookingConfirmation">>;
+
 export interface MediaWorkerServerConfig {
   port?: number | undefined;
   host?: string | undefined;
@@ -56,7 +62,7 @@ export interface MediaWorkerServerConfig {
   recordingAdapter?: MediaRecordingAdapter | undefined;
   recordingContinuation?: RecordingContinuation | undefined;
   recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
-  recordingCheckpointPublisher?: Pick<VoiceApiClient, "createRecordingCheckpoint"> | undefined;
+  recordingCheckpointPublisher?: RecordingCheckpointPublisher | undefined;
   /** Shared secret callers must present via the `x-drts-internal-key` header
    * to reach `/drain`, `/sessions`, `/recording/finalize`, or open a
    * WebSocket session. Defaults to `VOICE_MEDIA_INTERNAL_KEY`. */
@@ -143,8 +149,12 @@ export class MediaWorkerServer extends EventEmitter {
   private isRunning = false;
   private recordingAdapter?: MediaRecordingAdapter | undefined;
   private readonly recordingContinuation?: RecordingContinuation | undefined;
-  private readonly recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
-  private readonly recordingCheckpointPublisher?: Pick<VoiceApiClient, "createRecordingCheckpoint"> | undefined;
+  private readonly recordingConfirmationLedger?:
+    | RecordingConfirmationLedger
+    | undefined;
+  private readonly recordingCheckpointPublisher?:
+    | RecordingCheckpointPublisher
+    | undefined;
   private readonly callAuthorityVerifier:
     | VoiceCallAuthorityVerifier
     | undefined;
@@ -972,9 +982,11 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
 
-    if (req.method === "POST" && (
-      pathname === "/recording/checkpoints/read" || pathname === "/recording/checkpoints/seal"
-    )) {
+    if (
+      req.method === "POST" &&
+      (pathname === "/recording/checkpoints/read" ||
+        pathname === "/recording/checkpoints/seal")
+    ) {
       void this.handleRecordingCheckpoint(req, res, pathname.endsWith("/seal"));
       return;
     }
@@ -1217,7 +1229,9 @@ export class MediaWorkerServer extends EventEmitter {
       (seal && !publisher)
     ) {
       res.statusCode = 503;
-      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }));
+      res.end(
+        JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }),
+      );
       return;
     }
     try {
@@ -1227,7 +1241,8 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
     const authorization = req.headers.authorization;
-    const credential = typeof authorization === "string" ? authorization.trim() : "";
+    const credential =
+      typeof authorization === "string" ? authorization.trim() : "";
     const capability = /^Bearer\s+(\S+)$/i.exec(credential)?.[1];
     if (!capability) {
       res.statusCode = 401;
@@ -1245,9 +1260,12 @@ export class MediaWorkerServer extends EventEmitter {
       voiceSessionId?: unknown;
       manifestVersion?: unknown;
       throughMs?: unknown;
+      confirmationId?: unknown;
     } | null;
     try {
-      input = JSON.parse(await this.readBoundedBody(req, this.config.maxHttpBodyBytes));
+      input = JSON.parse(
+        await this.readBoundedBody(req, this.config.maxHttpBodyBytes),
+      );
     } catch (error) {
       res.statusCode = error instanceof PayloadTooLargeError ? 413 : 400;
       res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
@@ -1280,30 +1298,68 @@ export class MediaWorkerServer extends EventEmitter {
     };
     try {
       if (seal && publisher) {
-        const { voiceSessionId, manifestVersion, throughMs } = input ?? {};
+        const { voiceSessionId, manifestVersion, throughMs, confirmationId } =
+          input ?? {};
+        const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
         if (
           typeof voiceSessionId !== "string" ||
-          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(voiceSessionId) ||
-          typeof manifestVersion !== "number" || !Number.isSafeInteger(manifestVersion) ||
-          manifestVersion < 1 || manifestVersion > 2_147_483_647 ||
-          typeof throughMs !== "number" || !Number.isSafeInteger(throughMs) || throughMs < 1
+          !uuid.test(voiceSessionId) ||
+          typeof manifestVersion !== "number" ||
+          !Number.isSafeInteger(manifestVersion) ||
+          manifestVersion < 1 ||
+          manifestVersion > 2_147_483_647 ||
+          typeof throughMs !== "number" ||
+          !Number.isSafeInteger(throughMs) ||
+          throughMs < 1 ||
+          (confirmationId !== undefined &&
+            (typeof confirmationId !== "string" || !uuid.test(confirmationId)))
         ) {
           res.statusCode = 400;
-          res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
+          res.end(
+            JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }),
+          );
+          return;
+        }
+        if (confirmationId && !publisher.acceptPbxBookingConfirmation) {
+          res.statusCode = 503;
+          res.end(
+            JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }),
+          );
           return;
         }
         const ref = await continuation.sealConfirmedCheckpoint(
-          voiceSessionId, ledger, credential, checkedBinding, throughMs,
+          voiceSessionId,
+          ledger,
+          credential,
+          checkedBinding,
+          throughMs,
         );
         const checkpointId = await publisher.createRecordingCheckpoint(
-          voiceSessionId, capability, {
+          voiceSessionId,
+          capability,
+          {
             recordingId: checkedBinding.scope.recordingId,
             manifestVersion,
             manifest: ref,
           },
         );
+        const confirmation = confirmationId
+          ? await publisher.acceptPbxBookingConfirmation?.(
+              voiceSessionId,
+              capability,
+              { confirmationId, checkpointId },
+            )
+          : undefined;
         res.statusCode = 200;
-        res.end(JSON.stringify({ checkpointId, manifest: ref }));
+        res.end(
+          JSON.stringify({
+            checkpointId,
+            manifest: ref,
+            ...(confirmation
+              ? { confirmationId: confirmation.confirmationId }
+              : {}),
+          }),
+        );
         return;
       }
       if (!manifest.success) {
@@ -1312,13 +1368,18 @@ export class MediaWorkerServer extends EventEmitter {
         return;
       }
       const result = await continuation.readConfirmedCheckpoint(
-        ledger, credential, checkedBinding, manifest.data,
+        ledger,
+        credential,
+        checkedBinding,
+        manifest.data,
       );
       res.statusCode = 200;
       res.end(JSON.stringify(result));
     } catch {
       res.statusCode = 409;
-      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNVERIFIED" }));
+      res.end(
+        JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNVERIFIED" }),
+      );
     }
   }
 

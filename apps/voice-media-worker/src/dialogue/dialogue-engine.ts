@@ -16,6 +16,13 @@ export interface VoiceDialogueTurnPorts {
     state: VoiceDialogueState,
     request: VoiceDialogueRequest,
   ): Promise<void>;
+  /** Native input may resolve selected read-only candidates under the same
+   * input fence before committing a complete durable snapshot. */
+  persistNativeDraft?(
+    state: VoiceDialogueState,
+    request: VoiceDialogueRequest,
+    proposal: VoiceDialogueOutput,
+  ): Promise<void>;
   /** Uses one authenticated VoiceToolGatewayService for this admitted turn.
    * `request` (Codex reopen round 5/6, R6) is the same per-stage bounded
    * request `persist` above receives: its `signal` is already aborted the
@@ -89,7 +96,9 @@ export class VoiceDialogueEngine {
       );
       next.apply(output, request.turnId);
       await this.boundedStage(request, isStale, (bounded) =>
-        ports.persist(next, bounded),
+        ports.persistNativeDraft
+          ? ports.persistNativeDraft(next, bounded, output)
+          : ports.persist(next, bounded),
       );
       request.signal.throwIfAborted();
       if (isStale() || Date.now() >= request.deadline)

@@ -145,6 +145,66 @@ export type VoiceDialogueOutput = z.infer<typeof voiceDialogueOutputSchema>;
 export type VoiceToolProposal = z.infer<typeof voiceToolProposalSchema>;
 
 const label = z.string().min(1).max(500);
+export const voicePbxRecordedDisclosureSchema = z
+  .object({
+    captureId: z.string().uuid(),
+    carrierLegId: z.string().uuid(),
+    carrierChannelId: label,
+    asteriskId: label,
+    markerId: z.string().uuid(),
+    consentSourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+    audioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    disclosureTextVersion: label,
+    mediaEpoch: z.number().int().nonnegative(),
+    controlSequence: z.number().int().nonnegative().max(2_147_483_646),
+    sessionVersion: z.number().int().nonnegative().max(2_147_483_646),
+    captureStartedAt: z.string().regex(voiceDatetimeUtcRegex),
+    playbackCompletedAt: z.string().regex(voiceDatetimeUtcRegex),
+    startMs: z.number().int().nonnegative(),
+    endMs: z.number().int().positive().max(900_000),
+  })
+  .strict();
+
+export type VoicePbxRecordedDisclosure = z.infer<
+  typeof voicePbxRecordedDisclosureSchema
+>;
+
+export const voicePbxBookingReadbackEvidenceSchema = z
+  .object({
+    confirmationId: z.string().uuid(),
+    readbackPlaybackId: z.string().uuid(),
+    snapshotHash: z.string().regex(/^[a-f0-9]{64}$/),
+    readbackScriptHash: z.string().regex(/^[a-f0-9]{64}$/),
+    audioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    mediaEpoch: z.number().int().nonnegative(),
+    controlSequence: z.number().int().nonnegative().max(2_147_483_645),
+    sessionVersion: z.number().int().nonnegative().max(2_147_483_645),
+    inputEpoch: z.number().int().nonnegative(),
+    captureId: z.string().uuid(),
+    carrierLegId: z.string().uuid(),
+    carrierChannelId: label,
+    asteriskId: label,
+    markerId: z.string().uuid(),
+    captureStartedAt: z.string().regex(voiceDatetimeUtcRegex),
+    playbackCompletedAt: z.string().regex(voiceDatetimeUtcRegex),
+    readbackStartMs: z.number().int().nonnegative(),
+    readbackEndMs: z.number().int().positive(),
+    recordedThroughMs: z.number().int().positive().max(900_000),
+    answer: z
+      .object({
+        sourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+        occurredAt: z.string().regex(voiceDatetimeUtcRegex),
+        durationMs: z.number().int().positive(),
+        digit: z.literal("1"),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type VoicePbxBookingReadbackEvidence = z.infer<
+  typeof voicePbxBookingReadbackEvidenceSchema
+>;
+
 export const voiceToolResultSchemas = {
   resolve_location: z
     .object({
@@ -181,6 +241,10 @@ export const voiceToolResultSchemas = {
           templateVersion: z.literal("zh-TW-booking-v1"),
           expectedDigit: z.literal("1"),
           expiresAt: z.string().regex(voiceDatetimeUtcRegex),
+          sessionVersion: z.number().int().nonnegative().optional(),
+          mediaEpoch: z.number().int().nonnegative().optional(),
+          controlSequence: z.number().int().nonnegative().optional(),
+          preparedAt: z.string().regex(voiceDatetimeUtcRegex).optional(),
         })
         .strict()
         .optional(),

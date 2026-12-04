@@ -1,3 +1,4 @@
+import { createNativeDialogueInputStarter } from "../../../apps/voice-media-worker/src/server/native-dialogue-input";
 import { describe, it, expect, vi } from "vitest";
 import { createHash } from "node:crypto";
 import {
@@ -750,6 +751,116 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     usage: { inputTokens: null, outputTokens: null },
     terminal: "tool_required",
   };
+
+  it.each(["booking", "handoff", "unspoken-address"] as const)(
+    "commit native caller input and only verified read-only address candidates (%s)",
+    async (scenario) => {
+      const sessionBinding = binding({ providerAccountId: "carrier-provider" });
+      const { apiClient, requestHandoff } = fakeBoundApiClient(sessionBinding);
+      const spokenAddress =
+        scenario === "unspoken-address" ? "信義路" : "台北車站";
+      const place = {
+        placeId: "provider-place",
+        label: "台北車站",
+        region: "臺北市",
+      };
+      requestHandoff.mockResolvedValue({ results: [{ candidates: [place] }] });
+      const output: VoiceDialogueOutput = {
+        ...resolveLocationOutput,
+        intent: scenario === "handoff" ? "human" : "book",
+        slots: [
+          {
+            field: "pickup",
+            rawText: spokenAddress,
+            candidate: spokenAddress,
+            sourceSegmentIds: ["openai-caller-item"],
+            providerConfidence: 0.8,
+          },
+        ],
+        tools: [
+          {
+            name: "resolve_location",
+            args: { query: "台北車站", field: "pickup" },
+          },
+          { name: "prepare_booking_readback", args: {} },
+        ],
+      };
+      const coordinator = new VoiceCallTurnCoordinator(
+        () => boundProvider(output),
+        undefined,
+        undefined,
+        true,
+        apiClient,
+      );
+      const signal = new AbortController();
+      const initiate = createNativeDialogueInputStarter(
+        { resolve: async () => sessionBinding },
+        coordinator,
+      );
+      const submit = await initiate(
+        sessionBinding.voiceSessionId,
+        new Date().toISOString(),
+        signal.signal,
+      );
+      try {
+        const verified = await submit!(
+          "openai-caller-item",
+          `請幫我從${spokenAddress}安排叫車`,
+        );
+        expect(apiClient.recordControlEvent).toHaveBeenCalledWith(
+          sessionBinding.voiceSessionId,
+          expect.any(String),
+          expect.objectContaining({
+            providerAccountId: "carrier-provider",
+            eventType: "speech_start",
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        if (scenario === "booking") {
+          expect(requestHandoff).toHaveBeenCalledExactlyOnceWith(
+            sessionBinding.voiceSessionId,
+            expect.stringContaining("address_resolve"),
+            expect.objectContaining({
+              inputEpoch: 1,
+              output: expect.objectContaining({
+                tools: [
+                  {
+                    name: "resolve_location",
+                    args: { query: "台北車站", field: "pickup" },
+                  },
+                ],
+              }),
+            }),
+            expect.any(AbortSignal),
+          );
+          expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledWith(
+            sessionBinding.voiceSessionId,
+            expect.any(String),
+            expect.objectContaining({
+              content: expect.objectContaining({
+                addressHistory: [
+                  { field: "pickup", rawText: "台北車站", candidates: [place] },
+                ],
+              }),
+            }),
+            expect.any(AbortSignal),
+          );
+          expect(verified).toEqual({
+            sessionId: sessionBinding.voiceSessionId,
+            inputEpoch: 1,
+            mediaEpoch: 0,
+            sessionVersion: sessionBinding.sessionVersion,
+          });
+        } else {
+          expect(requestHandoff).not.toHaveBeenCalled();
+          if (scenario === "handoff") expect(verified).toBeUndefined();
+        }
+      } finally {
+        signal.abort();
+      }
+    },
+  );
 
   it("routes resolve_location through the real apiClient for a bound attachment, with the matching capability scope", async () => {
     const sessionBinding = binding();

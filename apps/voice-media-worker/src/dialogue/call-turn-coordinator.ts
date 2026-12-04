@@ -76,6 +76,15 @@ export interface VoiceCallAttachment {
   readonly sessionId: string;
 }
 
+export interface VerifiedNativeDialogueInput {
+  sessionId: string;
+  inputEpoch: number;
+  mediaEpoch: number;
+  sessionVersion: number;
+}
+
+type OnNativeSnapshot = (input: VerifiedNativeDialogueInput) => void;
+
 /** One durably-not-yet-confirmed real control-plane observation -- see
  * `TurnSession.pendingControlEvents`.
  *
@@ -894,19 +903,23 @@ export class VoiceCallTurnCoordinator {
         "voice_control_event_aborted: request was aborted while awaiting capability issuance.",
       );
     }
-    const submit = (sequence: number) => apiClient.recordControlEvent(
-      binding.voiceSessionId,
-      capability.token,
-      {
-        source: "voice_media_worker",
-        sourceEventId: event.sourceEventId,
-        occurredAt: event.occurredAt,
-        sequence,
-        mediaEpoch: event.mediaEpoch,
-        eventType: event.eventType,
-      },
-      signal,
-    );
+    const submit = (sequence: number) =>
+      apiClient.recordControlEvent(
+        binding.voiceSessionId,
+        capability.token,
+        {
+          source: "voice_media_worker",
+          ...(binding.providerAccountId
+            ? { providerAccountId: binding.providerAccountId }
+            : {}),
+          sourceEventId: event.sourceEventId,
+          occurredAt: event.occurredAt,
+          sequence,
+          mediaEpoch: event.mediaEpoch,
+          eventType: event.eventType,
+        },
+        signal,
+      );
     let sequence = turnSession.controlSequence ?? 1;
     let result = await submit(sequence);
     // The opening PBX consent turn shares this durable ledger. An opening
@@ -914,11 +927,15 @@ export class VoiceCallTurnCoordinator {
     for (let attempt = 0; attempt < 2 && !signal.aborted; attempt += 1) {
       const retry = result.retryAtSequence;
       if (
-        !result.gap || retry === undefined || !Number.isSafeInteger(retry) ||
-        retry <= sequence || retry > sequence + 2 ||
+        !result.gap ||
+        retry === undefined ||
+        !Number.isSafeInteger(retry) ||
+        retry <= sequence ||
+        retry > sequence + 2 ||
         retry !== result.appliedThroughSequence + 1 ||
         result.session.voiceSessionId !== binding.voiceSessionId
-      ) break;
+      )
+        break;
       sequence = retry;
       turnSession.controlSequence = sequence;
       result = await submit(sequence);
@@ -1406,10 +1423,40 @@ export class VoiceCallTurnCoordinator {
    * `advanceMediaEpoch` was called through `VoiceSessionComposer`'s own
    * composed method or directly on a retained session reference. Every
    * other event (TTS marks, DTMF) has no reason to touch a turn here. */
+  async persistNativeTranscript(
+    attachment: VoiceCallAttachment,
+    event: VoiceMediaWorkerEvent,
+    currentMediaEpoch: () => number,
+  ): Promise<VerifiedNativeDialogueInput | undefined> {
+    const turnSession = this.sessions.get(attachment);
+    if (
+      event.type !== "asr.segment.final" ||
+      !turnSession?.binding ||
+      !this.apiClient ||
+      turnSession.persistPort?.mode !== "trusted"
+    )
+      return undefined;
+    let verified: VerifiedNativeDialogueInput | undefined;
+    this.handle(
+      attachment,
+      event,
+      {
+        currentMediaEpoch,
+        speak: async () => {},
+      },
+      (input) => {
+        verified = input;
+      },
+    );
+    await turnSession.queue;
+    return verified;
+  }
+
   handle(
     attachment: VoiceCallAttachment,
     event: VoiceMediaWorkerEvent,
     speaker: VoiceCallTurnSpeaker,
+    onNativeSnapshot?: OnNativeSnapshot,
   ): void {
     const turnSession = this.sessions.get(attachment);
     // Unknown or already-released attachment: either a late event from an
@@ -1480,6 +1527,7 @@ export class VoiceCallTurnCoordinator {
         resolveReplyLanguage(event.payload.language, this.replyLanguages),
         speaker,
         event.mediaEpoch,
+        onNativeSnapshot,
       ),
     );
   }
@@ -1505,6 +1553,7 @@ export class VoiceCallTurnCoordinator {
     languageCode: string,
     speaker: VoiceCallTurnSpeaker,
     mediaEpoch: number,
+    onNativeSnapshot?: OnNativeSnapshot,
   ): Promise<void> {
     return new Promise<void>((resolveQueueStage) => {
       let settled = false;
@@ -1549,6 +1598,7 @@ export class VoiceCallTurnCoordinator {
         languageCode,
         speaker,
         mediaEpoch,
+        onNativeSnapshot,
       )
         .catch((error) => {
           if (!this.isExpectedSupersession(error)) {
@@ -1568,80 +1618,135 @@ export class VoiceCallTurnCoordinator {
     languageCode: string,
     speaker: VoiceCallTurnSpeaker,
     mediaEpoch: number,
+    onNativeSnapshot?: OnNativeSnapshot,
   ): Promise<void> {
     // This attachment's own trusted port (set in `attach()` when it was
     // given a `VoiceSessionBinding`) takes priority over the coordinator-
     // wide default -- see `attach()`'s doc.
     const persistPort = turnSession.persistPort ?? this.persistPort;
+    let committedNativeInput = false;
+    let nativeBookingIntent = false;
+    const persistDraft = async (
+      next: VoiceDialogueState,
+      bounded: VoiceDialogueRequest,
+      nativeProposal?: VoiceDialogueOutput,
+    ) => {
+      // Fail closed by construction (Codex reopen round 2/3, R4): a
+      // `production` engine must never run its CAS-dependent commit/
+      // tool-execution/playback stages against a `"fixture"` persist
+      // port that cannot actually honor the durable CAS
+      // `VoiceDialogueTurnPorts.persist`'s own contract requires -- see
+      // `./dialogue-persist-port.ts`. Never reachable in this worker's
+      // actual composition today (`production` is always `false`, see
+      // this class's constructor doc); this is the seam that keeps that
+      // true once a live provider and a trusted port both exist, rather
+      // than relying on every future caller remembering to re-check it.
+      if (this.production && persistPort.mode === "fixture") {
+        throw new Error("voice_persist_untrusted_for_production");
+      }
+      // R4 residual: a bound attachment's `request.inputEpoch` is only
+      // this attachment's local turn-sequencing counter (see class
+      // doc/`TurnSession.authoritativeInputEpoch`) -- never the
+      // authoritative watermark `resolveInput`'s CAS actually checks.
+      // Durably open (or confirm already-open) that watermark first,
+      // then forward the resolved authoritative value in place of the
+      // local one; an unbound attachment (no `binding`) or a
+      // coordinator-wide `"trusted"` port used with no binding (see the
+      // fixture-guard test above) is unaffected and keeps submitting
+      // `bounded` unchanged, exactly as before this residual existed.
+      if (persistPort.mode === "trusted" && turnSession.binding) {
+        const binding = turnSession.binding;
+        // R4-control (Codex reopen round 16/17): wait for any
+        // `speech.started`-triggered write already enqueued for this
+        // attachment to settle (see `recordSpeechStartControlEvent`)
+        // before deciding whether THIS turn needs to open its own --
+        // both share the same `controlSequence` counter and must never
+        // be issued concurrently.
+        await turnSession.controlEventQueue;
+        const authoritativeInputEpoch =
+          turnSession.authoritativeInputEpochConsumed === false &&
+          turnSession.authoritativeInputEpoch !== undefined
+            ? turnSession.authoritativeInputEpoch
+            : await this.recordAuthoritativeSpeechStart(
+                turnSession,
+                binding,
+                bounded,
+              );
+        turnSession.authoritativeInputEpoch = authoritativeInputEpoch;
+        turnSession.authoritativeInputEpochConsumed = true;
+        if (
+          nativeProposal &&
+          (nativeProposal.intent === "book" ||
+            nativeProposal.intent === "reservation")
+        ) {
+          const locations = nativeProposal.tools.flatMap((tool) => {
+            if (tool.name !== "resolve_location") return [];
+            const query = tool.args.query.trim();
+            if (!query || !bounded.transcript.includes(query)) return [];
+            const fields = tool.args.field
+              ? [tool.args.field]
+              : (["pickup", "dropoff"] as const);
+            const matches = fields.filter((field) => {
+              const slot = next.slots[field];
+              return (
+                slot?.rawText.trim() === query &&
+                slot.sourceTurnIds.includes(bounded.turnId)
+              );
+            });
+            const [field] = matches;
+            return field && matches.length === 1
+              ? [{ name: tool.name, args: { query, field } }]
+              : [];
+          });
+          if (locations.length) {
+            await this.executeTools(
+              {
+                ...nativeProposal,
+                intent: "book",
+                text: "",
+                slots: [],
+                tools: locations,
+              },
+              turnSession,
+              bounded,
+              next,
+            );
+            bounded.signal.throwIfAborted();
+          }
+        }
+        await persistPort.persist(
+          next,
+          {
+            ...bounded,
+            inputEpoch: authoritativeInputEpoch,
+          },
+          // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-persist (Codex
+          // reopen, canonical 2026-10-03T19:24:15Z): `turnSession.state`
+          // is this attachment's REAL, long-lived dialogue state --
+          // `next` is only this turn's candidate clone, discarded the
+          // instant `VoiceDialogueEngine.boundedStage` abandons a
+          // cancelled turn. A trusted port's ambiguous-commit
+          // reconciliation needs the real object to carry a late-but-
+          // durable commit forward past this turn's own cancellation.
+          { attachmentState: turnSession.state },
+        );
+        committedNativeInput = true;
+        return;
+      }
+      await persistPort.persist(next, bounded, {
+        attachmentState: turnSession.state,
+      });
+    };
     const ports: VoiceDialogueTurnPorts = {
-      persist: async (next, bounded) => {
-        // Fail closed by construction (Codex reopen round 2/3, R4): a
-        // `production` engine must never run its CAS-dependent commit/
-        // tool-execution/playback stages against a `"fixture"` persist
-        // port that cannot actually honor the durable CAS
-        // `VoiceDialogueTurnPorts.persist`'s own contract requires -- see
-        // `./dialogue-persist-port.ts`. Never reachable in this worker's
-        // actual composition today (`production` is always `false`, see
-        // this class's constructor doc); this is the seam that keeps that
-        // true once a live provider and a trusted port both exist, rather
-        // than relying on every future caller remembering to re-check it.
-        if (this.production && persistPort.mode === "fixture") {
-          throw new Error("voice_persist_untrusted_for_production");
-        }
-        // R4 residual: a bound attachment's `request.inputEpoch` is only
-        // this attachment's local turn-sequencing counter (see class
-        // doc/`TurnSession.authoritativeInputEpoch`) -- never the
-        // authoritative watermark `resolveInput`'s CAS actually checks.
-        // Durably open (or confirm already-open) that watermark first,
-        // then forward the resolved authoritative value in place of the
-        // local one; an unbound attachment (no `binding`) or a
-        // coordinator-wide `"trusted"` port used with no binding (see the
-        // fixture-guard test above) is unaffected and keeps submitting
-        // `bounded` unchanged, exactly as before this residual existed.
-        if (persistPort.mode === "trusted" && turnSession.binding) {
-          const binding = turnSession.binding;
-          // R4-control (Codex reopen round 16/17): wait for any
-          // `speech.started`-triggered write already enqueued for this
-          // attachment to settle (see `recordSpeechStartControlEvent`)
-          // before deciding whether THIS turn needs to open its own --
-          // both share the same `controlSequence` counter and must never
-          // be issued concurrently.
-          await turnSession.controlEventQueue;
-          const authoritativeInputEpoch =
-            turnSession.authoritativeInputEpochConsumed === false &&
-            turnSession.authoritativeInputEpoch !== undefined
-              ? turnSession.authoritativeInputEpoch
-              : await this.recordAuthoritativeSpeechStart(
-                  turnSession,
-                  binding,
-                  bounded,
-                );
-          turnSession.authoritativeInputEpoch = authoritativeInputEpoch;
-          turnSession.authoritativeInputEpochConsumed = true;
-          await persistPort.persist(
-            next,
-            {
-              ...bounded,
-              inputEpoch: authoritativeInputEpoch,
-            },
-            // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-persist (Codex
-            // reopen, canonical 2026-10-03T19:24:15Z): `turnSession.state`
-            // is this attachment's REAL, long-lived dialogue state --
-            // `next` is only this turn's candidate clone, discarded the
-            // instant `VoiceDialogueEngine.boundedStage` abandons a
-            // cancelled turn. A trusted port's ambiguous-commit
-            // reconciliation needs the real object to carry a late-but-
-            // durable commit forward past this turn's own cancellation.
-            { attachmentState: turnSession.state },
-          );
-          return;
-        }
-        await persistPort.persist(next, bounded, {
-          attachmentState: turnSession.state,
-        });
+      persist: persistDraft,
+      ...(onNativeSnapshot ? { persistNativeDraft: persistDraft } : {}),
+      execute: (output, bounded) => {
+        if (!onNativeSnapshot)
+          return this.executeTools(output, turnSession, bounded);
+        nativeBookingIntent =
+          output.intent === "book" || output.intent === "reservation";
+        return Promise.resolve([]);
       },
-      execute: (output, bounded) =>
-        this.executeTools(output, turnSession, bounded),
     };
     const result = await turnSession.engine.turn(
       request,
@@ -1663,6 +1768,27 @@ export class VoiceCallTurnCoordinator {
       !turnSession.released &&
       turnSession.activeAbort === abortController &&
       !abortController.signal.aborted;
+    if (onNativeSnapshot) {
+      const binding = turnSession.binding;
+      const inputEpoch = turnSession.authoritativeInputEpoch;
+      if (
+        committedNativeInput &&
+        nativeBookingIntent &&
+        result.terminal !== "handoff" &&
+        isCurrent &&
+        binding &&
+        inputEpoch !== undefined &&
+        turnSession.authoritativeInputEpochConsumed
+      ) {
+        onNativeSnapshot({
+          sessionId: binding.voiceSessionId,
+          inputEpoch,
+          mediaEpoch,
+          sessionVersion: binding.sessionVersion,
+        });
+      }
+      return;
+    }
     const readbackRaw = result.results.find(
       (value: unknown) =>
         typeof value === "object" && value !== null && "confirmation" in value,
@@ -1734,6 +1860,7 @@ export class VoiceCallTurnCoordinator {
     output: VoiceDialogueOutput,
     turnSession: TurnSession,
     request: VoiceDialogueRequest,
+    addressState = turnSession.state,
   ): Promise<unknown[]> {
     const { state } = turnSession;
     if (output.tools.length === 0) return [];
@@ -1827,9 +1954,10 @@ export class VoiceCallTurnCoordinator {
         const field =
           tool.args.field ??
           (["pickup", "dropoff"] as const).find(
-            (key) => state.slots[key]?.rawText === tool.args.query,
+            (key) => addressState.slots[key]?.rawText === tool.args.query,
           );
-        if (field) state.unresolvedAddress(field, value.candidates, false);
+        if (field)
+          addressState.unresolvedAddress(field, value.candidates, false);
       }
     }
     return [...response.results];

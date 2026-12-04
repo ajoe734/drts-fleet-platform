@@ -8,6 +8,7 @@ import {
   VOICE_MEDIA_RECORDING_ADAPTER,
   VOICE_EVIDENCE_ACCESS,
   VOICE_EVIDENCE_READER,
+  VOICE_COMMAND_CHECKPOINT_ACCESS,
   createVoiceEvidenceAccess,
 } from "./voice-evidence.service";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -31,7 +32,14 @@ import { VoicePbxAdmissionService } from "./voice-pbx-admission.service";
 import { VoiceCheckpointRepository } from "./voice-checkpoint.repository";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
-import { VoiceBookingCommandService } from "./voice-booking-command.service";
+import {
+  VoiceBookingCommandService,
+  VOICE_COMMAND_ACCESS,
+} from "./voice-booking-command.service";
+import {
+  createVoiceBookingCommandAccess,
+  VoiceCommandCheckpointAuthority,
+} from "./voice-booking-command-access";
 import { VoiceCommandRunnerService } from "./voice-command-runner.service";
 import {
   VOICE_BOOKING_RESULT_DELIVERY,
@@ -92,6 +100,22 @@ import {
     OwnedMobilityRepository,
     VoiceBookingCommandService,
     VoiceCommandRunnerService,
+    {
+      provide: VOICE_COMMAND_CHECKPOINT_ACCESS,
+      inject: [VoiceBookingRepository],
+      useFactory: (repository: VoiceBookingRepository) =>
+        new VoiceCommandCheckpointAuthority(repository),
+    },
+    {
+      provide: VOICE_COMMAND_ACCESS,
+      inject: [
+        VoiceCapabilityService,
+        VoiceCapabilityGuard,
+        VoiceBookingRepository,
+        VOICE_COMMAND_CHECKPOINT_ACCESS,
+      ],
+      useFactory: createVoiceBookingCommandAccess,
+    },
     {
       provide: VOICE_BOOKING_RESULT_DELIVERY,
       useFactory: createVoiceBookingResultDelivery,

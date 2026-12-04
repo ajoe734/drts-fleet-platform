@@ -1,0 +1,1936 @@
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  VoiceSessionService,
+  type RecordControlEventCommand,
+} from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import type { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { muLawToPcm16 } from "../../../apps/voice-media-worker/src/media/audio-codec";
+import {
+  assertConfirmationCoverage,
+  type RecordedConfirmationReceipt,
+} from "../../../apps/voice-media-worker/src/recording/confirmation-coverage";
+import type { RecordingManifest } from "../../../apps/voice-media-worker/src/recording/immutable-manifest";
+import { decodePbxPairedCapture } from "../../../apps/voice-media-worker/src/recording/pbx-paired-pcm";
+import {
+  bindBookingReadbackToCapture,
+  createPbxBookingReadbackEvidencePublisher,
+} from "../../../apps/voice-media-worker/src/server/pbx-booking-readback-evidence";
+import type { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import { attachPbxRecordingConsent } from "../../../apps/voice-media-worker/src/server/pbx-recording-consent";
+import { createPbxBookingCompleter } from "../../../apps/voice-media-worker/src/server/pbx-booking-completion";
+import type { CarrierReadback } from "../../../apps/voice-media-worker/src/server/pbx-booking-readback";
+import { VoicePbxAdmissionService } from "../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+import { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
+import {
+  createNativeBookingReadbackAuthority,
+  createNativeBookingReceiptRenderer,
+  createNativeBookingStatusAuthority,
+} from "../../../apps/voice-media-worker/src/server/native-booking-output";
+import {
+  VoiceApiClient,
+  type PbxBookingReceipt,
+} from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { createPbxBookingReadbackPlayer } from "../../../apps/voice-media-worker/src/server/pbx-booking-readback";
+import type { NativeVoiceReadbackOutput } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type { NativeVoiceToolProposalEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import {
+  VoiceConfirmationController,
+  type ControlledReadback,
+  type ConfirmationMediaPorts,
+} from "../../../apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+function plan(id = "readback-1"): ControlledReadback {
+  const script = "請核對上車地點與目的地。";
+  return {
+    confirmationId: `confirmation-${id}`,
+    readbackPlaybackId: id,
+    snapshotHash: "snapshot-hash",
+    script,
+    readbackScriptHash: createHash("sha256").update(script).digest("hex"),
+    templateVersion: "zh-TW-booking-v1",
+    expectedDigit: "1",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+}
+
+async function harness() {
+  const ports = {
+    play: vi.fn<ConfirmationMediaPorts["play"]>(async () => {}),
+    clear: vi.fn(),
+    invalidate: vi.fn(async () => {}),
+  };
+  const controller = new VoiceConfirmationController(ports);
+  const first = plan();
+  await controller.readback(first);
+  const complete = (
+    playbackId = first.readbackPlaybackId,
+    eventId = "completed-1",
+  ) =>
+    controller.playbackCompleted({
+      playbackId,
+      eventId,
+      source: "provider_playback",
+      outcome: "completed",
+    });
+  expect(complete()).toBe(true);
+  return { controller, ports, first, complete };
+}
+
+afterEach(() => vi.useRealTimers());
+
+describe("UV-NATIVE-003 local confirmation submission fence", () => {
+  it("admits one callback for concurrent requests and does not abort its result", async () => {
+    const { controller, ports, first } = await harness();
+    const response = deferred<{ receiptId: string }>();
+    const submit = vi.fn(() => response.promise);
+    const original = controller.requestConfirmation(
+      first.readbackPlaybackId,
+      false,
+      submit,
+    );
+    expect(controller.canRequestEvidence(first.readbackPlaybackId, false)).toBe(
+      false,
+    );
+    const duplicate = vi.fn(async () => ({ receiptId: "duplicate" }));
+    await expect(
+      controller.requestConfirmation(
+        first.readbackPlaybackId,
+        false,
+        duplicate,
+      ),
+    ).rejects.toThrow("voice_confirmation_already_requested");
+    expect(duplicate).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(ports.clear).not.toHaveBeenCalled();
+    expect(ports.invalidate).not.toHaveBeenCalled();
+    response.resolve({ receiptId: "verified-by-callback" });
+    await expect(original).resolves.toEqual({
+      receiptId: "verified-by-callback",
+    });
+  });
+
+  it("does not re-enter the callback after success or a second completion marker", async () => {
+    const { controller, first, complete } = await harness();
+    const submit = vi.fn(async () => ({ receiptId: "receipt-1" }));
+    await controller.requestConfirmation(
+      first.readbackPlaybackId,
+      false,
+      submit,
+    );
+    complete(first.readbackPlaybackId, "completed-2");
+    for (const replay of [false, true]) {
+      await expect(
+        controller.requestConfirmation(
+          first.readbackPlaybackId,
+          replay,
+          submit,
+        ),
+      ).rejects.toThrow("voice_confirmation_already_requested");
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(controller.canRequestEvidence(first.readbackPlaybackId, false)).toBe(
+      false,
+    );
+  });
+
+  it("claims the submission slot before invoking a synchronously re-entrant callback", async () => {
+    const { controller, first } = await harness();
+    const duplicate = vi.fn(async () => "duplicate");
+    const submit = vi.fn(async () => {
+      await expect(
+        controller.requestConfirmation(
+          first.readbackPlaybackId,
+          false,
+          duplicate,
+        ),
+      ).rejects.toThrow("voice_confirmation_already_requested");
+      return "first";
+    });
+    await expect(
+      controller.requestConfirmation(first.readbackPlaybackId, false, submit),
+    ).resolves.toBe("first");
+    expect(duplicate).not.toHaveBeenCalled();
+  });
+
+  it("invalidates an ambiguous result and never blindly retries that playback", async () => {
+    const { controller, ports, first } = await harness();
+    const submit = vi.fn(async () => {
+      throw new Error("reply_lost_after_possible_commit");
+    });
+    await expect(
+      controller.requestConfirmation(first.readbackPlaybackId, false, submit),
+    ).rejects.toThrow("reply_lost_after_possible_commit");
+    expect(ports.clear).toHaveBeenCalledWith(first.readbackPlaybackId);
+    expect(ports.play.mock.calls[0]?.[1].aborted).toBe(true);
+    await expect(
+      controller.requestConfirmation(first.readbackPlaybackId, false, submit),
+    ).rejects.toThrow("voice_confirmation_reask");
+    await expect(controller.readback(first)).rejects.toThrow(
+      "voice_readback_active",
+    );
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["unknown_input", "disconnect"] as const)(
+    "rejects late success after %s and allows a new generation",
+    async (reason) => {
+      const { controller, ports, first, complete } = await harness();
+      const response = deferred<string>();
+      const original = controller.requestConfirmation(
+        first.readbackPlaybackId,
+        false,
+        () => response.promise,
+      );
+      const interrupted = expect(original).rejects.toThrow(
+        "voice_confirmation_interrupted",
+      );
+      const clearing = controller.interrupt(reason);
+      expect(ports.clear).toHaveBeenCalledWith(first.readbackPlaybackId);
+      expect(ports.play.mock.calls[0]?.[1].aborted).toBe(true);
+      await clearing;
+      const second = plan("readback-2");
+      await controller.readback(second);
+      expect(complete(first.readbackPlaybackId, "stale-completion")).toBe(
+        false,
+      );
+      expect(complete(second.readbackPlaybackId, "second-completion")).toBe(
+        true,
+      );
+      response.resolve("stale-receipt");
+      await interrupted;
+      expect(ports.invalidate).toHaveBeenCalledTimes(1);
+      await expect(
+        controller.requestConfirmation(
+          second.readbackPlaybackId,
+          false,
+          async () => "new-receipt",
+        ),
+      ).resolves.toBe("new-receipt");
+    },
+  );
+
+  it("does not let a retired request's failure invalidate a newer submission", async () => {
+    const { controller, ports, first, complete } = await harness();
+    const response = deferred<string>();
+    const original = controller.requestConfirmation(
+      first.readbackPlaybackId,
+      false,
+      () => response.promise,
+    );
+    const failed = expect(original).rejects.toThrow("old-request-failed");
+    await controller.interrupt("unknown_input");
+    const second = plan("readback-2");
+    await controller.readback(second);
+    expect(complete(second.readbackPlaybackId, "second-completion")).toBe(true);
+    const newResponse = deferred<string>();
+    const current = controller.requestConfirmation(
+      second.readbackPlaybackId,
+      false,
+      () => newResponse.promise,
+    );
+    response.reject(new Error("old-request-failed"));
+    await failed;
+    expect(ports.invalidate).toHaveBeenCalledTimes(1);
+    newResponse.resolve("new-receipt");
+    await expect(current).resolves.toBe("new-receipt");
+  });
+
+  it("does not let an old playback replay invalidate a newer in-flight submission", async () => {
+    const { controller, ports, first, complete } = await harness();
+    await controller.interrupt("unknown_input");
+    const second = plan("readback-2");
+    await controller.readback(second);
+    expect(complete(second.readbackPlaybackId, "second-completion")).toBe(true);
+    const response = deferred<string>();
+    const current = controller.requestConfirmation(
+      second.readbackPlaybackId,
+      false,
+      () => response.promise,
+    );
+    const stale = vi.fn(async () => "must-not-run");
+    await expect(
+      controller.requestConfirmation(first.readbackPlaybackId, false, stale),
+    ).rejects.toThrow("voice_confirmation_reask");
+    expect(stale).not.toHaveBeenCalled();
+    expect(ports.invalidate).toHaveBeenCalledTimes(1);
+    expect(ports.play.mock.calls[1]?.[1].aborted).toBe(false);
+    response.resolve("new-receipt");
+    await expect(current).resolves.toBe("new-receipt");
+  });
+
+  it("rejects expiry while the sole submission is awaiting its answer", async () => {
+    vi.useFakeTimers();
+    const { controller, first } = await harness();
+    const response = deferred<string>();
+    const original = controller.requestConfirmation(
+      first.readbackPlaybackId,
+      false,
+      () => response.promise,
+    );
+    const expired = expect(original).rejects.toThrow(
+      "voice_confirmation_interrupted",
+    );
+    vi.advanceTimersByTime(60_001);
+    response.resolve("late-receipt");
+    await expired;
+    expect(controller.canRequestEvidence(first.readbackPlaybackId, false)).toBe(
+      false,
+    );
+  });
+
+  it("does not call submit without an eligible provider completion or on initial replay", async () => {
+    for (const replay of [false, true]) {
+      const controller = new VoiceConfirmationController({
+        play: async () => {},
+        clear: () => {},
+        invalidate: async () => {},
+      });
+      const readback = plan();
+      await controller.readback(readback);
+      if (replay)
+        controller.playbackCompleted({
+          playbackId: readback.readbackPlaybackId,
+          eventId: "mark",
+          source: "provider_playback",
+          outcome: "completed",
+        });
+      const submit = vi.fn(async () => "must-not-run");
+      await expect(
+        controller.requestConfirmation(
+          readback.readbackPlaybackId,
+          replay,
+          submit,
+        ),
+      ).rejects.toThrow("voice_confirmation_reask");
+      expect(submit).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("UV-NATIVE-003 native booking status from the scoped API", () => {
+  const sessionId = "a67809df-8c31-428d-9234-474f2ca7d966";
+  const session = {
+    voiceSessionId: sessionId,
+    resourceScopeId: "current-scope",
+    routeProfileVersion: 4,
+    leaseEpoch: 2,
+    sessionVersion: 8,
+    controlOwner: "ai",
+    dialogState: "dialogue",
+    inputEpoch: 5,
+    pendingInput: false,
+  };
+  const verifiedInput = {
+    sessionId,
+    sessionVersion: 8,
+    inputEpoch: 5,
+    mediaEpoch: 0,
+  };
+  const proposal: NativeVoiceToolProposalEvent = {
+    kind: "tool_proposal",
+    responseId: "response-9",
+    itemId: "model-item",
+    callId: "model-call",
+    proposal: { name: "get_bound_booking_status", args: {} },
+  };
+  const success: PbxBookingReceipt = {
+    commandId: "server-receipt",
+    status: "succeeded",
+    orderId: "bound-order",
+    resultVersion: 3,
+  };
+
+  function statusFixture(
+    overrides: {
+      receipt?: PbxBookingReceipt | null;
+      status?: string | null;
+      initialSession?: Partial<typeof session>;
+      finalSession?: Partial<typeof session>;
+      verifiedInput?: Partial<typeof verifiedInput> | null;
+      badWav?: boolean;
+      capability?: Record<string, unknown>;
+    } = {},
+  ) {
+    const calls: string[] = [];
+    const initial = { ...session, ...overrides.initialSession };
+    const canonicalIntent = vi.fn(async () => ({
+      intentId: "current-server-intent",
+    }));
+    const readReceipt = vi.fn(async () =>
+      overrides.receipt === undefined ? success : overrides.receipt,
+    );
+    const controller = Object.assign(
+      Object.create(VoiceBookingController.prototype),
+      {
+        voiceCapabilityService: {
+          verify: vi.fn(() => ({
+            ...session,
+            scopes: ["session_execute", "order_read_bound"],
+            ...overrides.capability,
+          })),
+        },
+        voiceBookingRepository: {
+          findSessionById: vi.fn(async () => session),
+          findActiveCreateIntent: canonicalIntent,
+        },
+        voiceBookingCommandService: { query: readReceipt },
+      },
+    ) as VoiceBookingController;
+    let sessionReads = 0;
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://fixture-api.invalid",
+        fetchImpl: async (input, init) => {
+          const request = new Request(input, init);
+          const path = new URL(request.url).pathname;
+          const sessionPath = `/callcenter/voice/sessions/${sessionId}`;
+          calls.push(`${request.method} ${path}`);
+          const auth = request.headers.get("authorization") ?? "";
+          if (path === sessionPath) {
+            expect(auth).toBe("Bearer workload");
+            const current =
+              ++sessionReads === 1
+                ? initial
+                : { ...initial, ...overrides.finalSession };
+            return Response.json({ data: { session: current } });
+          }
+          if (path === "/callcenter/voice/capabilities") {
+            expect(auth).toBe("Bearer workload");
+            expect(await request.json()).toEqual({
+              voiceSessionId: sessionId,
+              resourceScopeId: session.resourceScopeId,
+              routeProfileVersion: session.routeProfileVersion,
+              leaseEpoch: session.leaseEpoch,
+              scopes: ["session_execute", "order_read_bound"],
+            });
+            return Response.json({ data: { token: "current-capability" } });
+          }
+          expect(auth).toBe("Bearer current-capability");
+          if (path === `${sessionPath}/handoffs`) {
+            expect(await request.json()).toMatchObject({
+              inputEpoch: initial.inputEpoch,
+              output: {
+                intent: "status",
+                text: "",
+                tools: [{ name: "get_bound_booking_status", args: {} }],
+              },
+            });
+            const status =
+              overrides.status === undefined
+                ? "已受理，正在找車"
+                : overrides.status;
+            return Response.json({
+              data: { results: [status && { orderId: "bound-order", status }] },
+            });
+          }
+          expect(path).toBe(`${sessionPath}/pbx-booking-receipt`);
+          expect(request.method).toBe("GET");
+          return Response.json(
+            await controller.readPbxBookingReceipt(sessionId, undefined, auth),
+          );
+        },
+      },
+      { getToken: async () => "workload" },
+    );
+    const render = vi.fn(async () => {
+      const wav = Buffer.alloc(44 + 162 * 2);
+      wav.write("RIFF", 0);
+      wav.writeUInt32LE(wav.length - 8, 4);
+      wav.write("WAVEfmt ", 8);
+      wav.writeUInt32LE(16, 16);
+      wav.writeUInt16LE(1, 20);
+      wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(overrides.badWav ? 16_000 : 8_000, 24);
+      wav.writeUInt32LE(16_000, 28);
+      wav.writeUInt16LE(2, 32);
+      wav.writeUInt16LE(16, 34);
+      wav.write("data", 36);
+      wav.writeUInt32LE(wav.length - 44, 40);
+      wav.writeInt16LE(7000, 44);
+      return wav;
+    });
+    const signal = new AbortController().signal;
+    const authority = createNativeBookingStatusAuthority(client, render);
+    const input =
+      overrides.verifiedInput === null
+        ? undefined
+        : { ...verifiedInput, ...overrides.verifiedInput };
+    const output = (proposals = [proposal]) =>
+      authority(
+        {
+          sessionId,
+          responseId: proposal.responseId,
+          proposals,
+          ...(input ? { verifiedInput: input } : {}),
+        },
+        signal,
+      );
+    return {
+      output,
+      render,
+      canonicalIntent,
+      readReceipt,
+      calls,
+      signal,
+      controller,
+    };
+  }
+
+  it("uses the API-selected intent and emits only carrier frames synthesized from a matching durable receipt", async () => {
+    const fixture = statusFixture();
+    const frames = await fixture.output();
+    expect(fixture.canonicalIntent).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(fixture.readReceipt).toHaveBeenCalledExactlyOnceWith(
+      "Bearer current-capability",
+      sessionId,
+      "current-server-intent",
+    );
+    expect(fixture.render).toHaveBeenCalledExactlyOnceWith(
+      { sessionId, text: "已受理，正在找車" },
+      fixture.signal,
+    );
+    expect(frames?.map((frame) => frame.length)).toEqual([160, 160]);
+    expect(frames?.[0]?.[0]).not.toBe(255);
+    expect(frames?.[1]?.every((byte) => byte === 255)).toBe(true);
+    expect(
+      fixture.calls.some((call) => call.includes("pbx-booking-commands")),
+    ).toBe(false);
+  });
+
+  it.each([
+    null,
+    { ...success, status: "pending" as const, orderId: null },
+    { ...success, orderId: "foreign-order" },
+  ])(
+    "omits acceptance when its own durable receipt does not prove the bound order (%s)",
+    async (receipt) => {
+      const fixture = statusFixture({ receipt });
+      await expect(fixture.output()).resolves.toHaveLength(2);
+      expect(fixture.render).toHaveBeenCalledExactlyOnceWith(
+        { sessionId, text: "正在找車" },
+        fixture.signal,
+      );
+    },
+  );
+
+  it("takes ETA from dispatch and drops unsupported status, unbound orders and model-shaped proposals", async () => {
+    const eta = statusFixture({ status: "司機已接單，預計 7 分鐘到達" });
+    await expect(eta.output()).resolves.toHaveLength(2);
+    expect(eta.render).toHaveBeenCalledExactlyOnceWith(
+      { sessionId, text: "司機已接單，預計 7 分鐘到達" },
+      eta.signal,
+    );
+    expect(eta.readReceipt).not.toHaveBeenCalled();
+    for (const status of [null, "已受理，費用 99 元，司機五分鐘到"]) {
+      const invalid = statusFixture({ status });
+      await expect(invalid.output()).resolves.toBeUndefined();
+      expect(invalid.render).not.toHaveBeenCalled();
+    }
+    const invalid = statusFixture();
+    await expect(
+      invalid.output([{ ...proposal, responseId: "stale-response" }]),
+    ).resolves.toBeUndefined();
+    await expect(invalid.output([proposal, proposal])).resolves.toBeUndefined();
+    expect(invalid.calls).toEqual([]);
+  });
+
+  it.each([
+    { verifiedInput: null },
+    { verifiedInput: { sessionId: "different-call" } },
+    { initialSession: { inputEpoch: 6 } },
+    { initialSession: { sessionVersion: 9 } },
+    { initialSession: { pendingInput: true } },
+  ])(
+    "withholds status from a superseded or unverified native input (%j)",
+    async (change) => {
+      const fixture = statusFixture(change);
+      await expect(fixture.output()).resolves.toBeUndefined();
+      expect(fixture.calls.every((call) => call.startsWith("GET "))).toBe(true);
+      expect(fixture.readReceipt).not.toHaveBeenCalled();
+      expect(fixture.render).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { finalSession: { inputEpoch: 6 } },
+    { finalSession: { controlOwner: "human" } },
+    { finalSession: { leaseEpoch: 3 } },
+    { finalSession: { pendingInput: true } },
+    { badWav: true },
+  ])(
+    "drops rendered bytes after ownership changes or an invalid carrier codec (%j)",
+    async (change) => {
+      const fixture = statusFixture(change);
+      await expect(fixture.output()).resolves.toBeUndefined();
+      expect(fixture.render).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { voiceSessionId: "foreign-session" },
+    { resourceScopeId: "foreign-scope" },
+    { leaseEpoch: 1 },
+    { scopes: ["session_execute"] },
+  ])(
+    "denies current-receipt selection before resolving the intent for a foreign capability (%j)",
+    async (capability) => {
+      const fixture = statusFixture({ capability });
+      await expect(
+        fixture.controller.readPbxBookingReceipt(
+          sessionId,
+          undefined,
+          "Bearer foreign",
+        ),
+      ).rejects.toThrow();
+      expect(fixture.canonicalIntent).not.toHaveBeenCalled();
+      expect(fixture.readReceipt).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
+  const binding = {
+    sessionId: "native-call",
+    resourceScopeId: "native-scope",
+    routeProfileVersion: 7,
+    leaseEpoch: 3,
+    sessionVersion: 8,
+    inputEpoch: 2,
+    draftVersion: 6,
+    mediaEpoch: 0,
+    controlSequence: 7,
+  };
+  const preparedSession = {
+    ...binding,
+    voiceSessionId: binding.sessionId,
+    dialogState: "dialogue",
+    controlOwner: "ai",
+    confirmationState: "readback_playing",
+    pendingInput: false,
+    lastAppliedControlSequence: binding.controlSequence,
+  };
+
+  function readback() {
+    return {
+      ...plan(),
+      snapshotHash: "a".repeat(64),
+      sessionVersion: binding.sessionVersion,
+      mediaEpoch: binding.mediaEpoch,
+      controlSequence: binding.controlSequence,
+    };
+  }
+
+  function closedWav() {
+    const wav = Buffer.alloc(364);
+    wav.write("RIFF", 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8_000, 24);
+    wav.writeUInt32LE(16_000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36);
+    wav.writeUInt32LE(320, 40);
+    return wav;
+  }
+
+  it.each([
+    "valid",
+    "wrong-script",
+    "wrong-epoch",
+    "replaced-before-render",
+    "corrected-during-render",
+    "older-input",
+  ] as const)(
+    "synthesizes only the durable readback and rechecks its version after synthesis (%s)",
+    async (scenario) => {
+      const canonical = readback();
+      const signal = new AbortController().signal;
+      const getSession = vi
+        .fn()
+        .mockResolvedValueOnce({
+          session: {
+            ...preparedSession,
+            sessionVersion: 7,
+            confirmationState: "none",
+          },
+        })
+        .mockResolvedValueOnce({
+          session: {
+            ...preparedSession,
+            inputEpoch: scenario === "wrong-epoch" ? 99 : binding.inputEpoch,
+            sessionVersion:
+              scenario === "replaced-before-render"
+                ? 10
+                : binding.sessionVersion,
+          },
+        })
+        .mockResolvedValueOnce({
+          session: {
+            ...preparedSession,
+            sessionVersion:
+              scenario === "corrected-during-render"
+                ? 9
+                : binding.sessionVersion,
+          },
+        });
+      const issueCapability = vi
+        .fn()
+        .mockResolvedValue({ token: "scoped-cap" });
+      const requestHandoff = vi.fn().mockResolvedValue({
+        results: [
+          {
+            confirmation: canonical,
+            script:
+              scenario === "wrong-script"
+                ? "模型擅自修改的讀回"
+                : canonical.script,
+            playbackTaskId: canonical.readbackPlaybackId,
+            draftVersion: binding.draftVersion,
+          },
+        ],
+      });
+      const renderWav = vi.fn(async () => closedWav());
+      const authority = createNativeBookingReadbackAuthority(
+        { getSession, issueCapability, requestHandoff },
+        renderWav,
+      );
+      const result = await authority(
+        {
+          sessionId: binding.sessionId,
+          responseId: "r-1",
+          verifiedInput: {
+            sessionId: binding.sessionId,
+            inputEpoch: scenario === "older-input" ? 1 : binding.inputEpoch,
+            mediaEpoch: binding.mediaEpoch,
+            sessionVersion: 7,
+          },
+          proposals: [
+            {
+              kind: "tool_proposal",
+              responseId: "r-1",
+              itemId: "provider-item",
+              callId: "provider-tool",
+              proposal: { name: "prepare_booking_readback", args: {} },
+            },
+          ],
+        },
+        signal,
+      );
+      if (scenario === "older-input") {
+        expect(result).toBeUndefined();
+        expect(issueCapability).not.toHaveBeenCalled();
+        expect(requestHandoff).not.toHaveBeenCalled();
+        return;
+      }
+      expect(issueCapability).toHaveBeenCalledWith(
+        expect.objectContaining({ scopes: ["session_execute"] }),
+        signal,
+      );
+      expect(requestHandoff).toHaveBeenCalledWith(
+        binding.sessionId,
+        "scoped-cap",
+        expect.objectContaining({
+          inputEpoch: 2,
+          output: expect.objectContaining({
+            intent: "book",
+            text: "",
+            slots: [],
+          }),
+        }),
+        signal,
+      );
+      if (scenario === "valid") {
+        expect(result).toMatchObject({
+          plan: canonical,
+          binding,
+          frames: [new Uint8Array(160).fill(255)],
+        });
+      } else {
+        expect(result).toBeUndefined();
+      }
+      if (scenario === "valid" || scenario === "corrected-during-render") {
+        expect(renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: binding.sessionId, text: canonical.script },
+          signal,
+        );
+      } else {
+        expect(renderWav).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
+    ["succeeded", "已受理您的叫車需求。"],
+    ["pending", "叫車需求仍在確認中。"],
+    ["rejected", "這次叫車未能成立。"],
+  ] as const)(
+    "renders only the durable %s receipt in the same live call",
+    async (status, phrase) => {
+      const receipt: PbxBookingReceipt = {
+        commandId: "durable-command",
+        status,
+        orderId: status === "succeeded" ? "bound-order" : null,
+        resultVersion: 2,
+      };
+      const session = {
+        ...preparedSession,
+        sessionVersion: binding.sessionVersion + 3,
+        commitStatus: status,
+      };
+      const signal = new AbortController().signal;
+      const render = vi.fn(async () => closedWav());
+      const authority = createNativeBookingReceiptRenderer(
+        {
+          getSession: vi.fn().mockResolvedValue({ session }),
+        },
+        render,
+      );
+      await expect(authority(binding, receipt, signal)).resolves.toHaveLength(
+        1,
+      );
+      expect(render).toHaveBeenCalledExactlyOnceWith(
+        { sessionId: binding.sessionId, text: phrase },
+        signal,
+      );
+    },
+  );
+
+  it.each([
+    "stale-owner",
+    "changed-epoch",
+    "receipt-regressed",
+    "malformed-order",
+  ] as const)(
+    "withholds acceptance audio after a stale session or receipt (%s)",
+    async (scenario) => {
+      const receipt: PbxBookingReceipt = {
+        commandId: "durable-command",
+        status: "succeeded",
+        orderId: scenario === "malformed-order" ? null : "bound-order",
+        resultVersion: 2,
+      };
+      const session = {
+        ...preparedSession,
+        sessionVersion: binding.sessionVersion + 3,
+        commitStatus: "succeeded",
+        controlOwner: scenario === "stale-owner" ? "human" : "ai",
+      };
+      const render = vi.fn(async () => closedWav());
+      const authority = createNativeBookingReceiptRenderer(
+        {
+          getSession: vi
+            .fn()
+            .mockResolvedValueOnce({ session })
+            .mockResolvedValueOnce({
+              session: {
+                ...session,
+                inputEpoch:
+                  scenario === "changed-epoch" ? 99 : binding.inputEpoch,
+                commitStatus:
+                  scenario === "receipt-regressed" ? "pending" : "succeeded",
+              },
+            }),
+        },
+        render,
+      );
+      await expect(
+        authority(binding, receipt, new AbortController().signal),
+      ).resolves.toBeUndefined();
+    },
+  );
+
+  it.each([
+    "valid",
+    "early",
+    "foreign",
+    "wrong-digit",
+    "new-version",
+    "discarded",
+    "no-disclosure",
+    "receipt-rendered",
+    "receipt-carrier-changed",
+  ] as const)(
+    "provides a carrier answer only after the exact readback drain and cancellation fences (%s)",
+    async (scenario) => {
+      const abort = new AbortController();
+      const events = new EventEmitter();
+      const carrier = {
+        carrierChannelId: "carrier-channel",
+        carrierLegId: "carrier-leg",
+        captureId: "two-track",
+        disclosureReady: scenario !== "no-disclosure",
+      };
+      const start = {
+        ...carrier,
+        asteriskId: "pbx-1",
+        occurredAt: "2026-12-03T05:00:00.500Z",
+      };
+      const boundary = {
+        ...carrier,
+        sessionId: binding.sessionId,
+        connectionId: "ws-1",
+        markerId: "drain-1",
+        asteriskId: start.asteriskId,
+        occurredAt: "2026-12-03T05:00:01.000Z",
+      };
+      const answer = {
+        ...carrier,
+        sessionId: binding.sessionId,
+        asteriskId: start.asteriskId,
+        sourceEventId: "ari-digit-1",
+        occurredAt:
+          scenario === "early"
+            ? "2026-12-03T05:00:01.040Z"
+            : "2026-12-03T05:00:01.200Z",
+        durationMs: 80,
+        digit: scenario === "wrong-digit" ? "2" : "1",
+        carrierChannelId:
+          scenario === "foreign" ? "another-carrier" : carrier.carrierChannelId,
+      };
+      const gateway = Object.assign(events, {
+        capturePlaybackFence: vi.fn(() => ({
+          connectionId: "ws-1",
+          generation: 10,
+        })),
+        awaitRecordingNoticeBoundary: vi.fn(async () => {
+          events.emit("call.carrier_dtmf", answer);
+          return boundary;
+        }),
+        isRecordingNoticeCurrent: vi.fn(() => true),
+        flush: vi.fn(),
+        controller: {
+          bookingPlaybackContext: vi.fn(() => carrier),
+          observeRecordingNoticeTime: vi.fn(async () => start),
+        },
+      });
+      const getSession = vi
+        .fn()
+        .mockResolvedValueOnce({ session: preparedSession })
+        .mockResolvedValue({
+          session:
+            scenario === "new-version"
+              ? {
+                  ...preparedSession,
+                  sessionVersion: binding.sessionVersion + 1,
+                }
+              : preparedSession,
+        });
+      const receipt: PbxBookingReceipt = {
+        commandId: "scoped-command",
+        status: "succeeded",
+        orderId: "bound-order",
+        resultVersion: 2,
+      };
+      const accepted = vi.fn(async () => {
+        if (scenario === "receipt-carrier-changed")
+          gateway.isRecordingNoticeCurrent.mockReturnValue(false);
+        return scenario.startsWith("receipt-") ? receipt : undefined;
+      });
+      const audio = new Uint8Array(160).fill(0x44);
+      const renderReceipt = vi.fn(async () => [audio]);
+      const play = createPbxBookingReadbackPlayer(
+        gateway,
+        { getSession },
+        accepted,
+        renderReceipt,
+      );
+      const output: NativeVoiceReadbackOutput = {
+        plan: readback(),
+        binding,
+        frames: [new Uint8Array(160).fill(0xff)],
+      };
+      const transmit = vi.fn(async () => {
+        if (scenario === "discarded") throw new Error("frame was discarded");
+      });
+      const result = play(output, transmit, abort.signal);
+      if (scenario === "early" || scenario === "foreign") {
+        const rejection = expect(result).rejects.toThrow("caller disconnected");
+        await vi.waitFor(() =>
+          expect(gateway.awaitRecordingNoticeBoundary).toHaveBeenCalled(),
+        );
+        abort.abort(new Error("caller disconnected"));
+        await rejection;
+      } else if (scenario === "discarded") {
+        await expect(result).rejects.toThrow("frame was discarded");
+        expect(gateway.awaitRecordingNoticeBoundary).not.toHaveBeenCalled();
+        expect(gateway.flush).toHaveBeenCalledWith(binding.sessionId);
+      } else {
+        await result;
+      }
+      if (scenario === "valid" || scenario.startsWith("receipt-")) {
+        expect(accepted).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            plan: output.plan,
+            binding,
+            captureId: carrier.captureId,
+            start,
+            completed: boundary,
+            answer,
+            audioSha256: createHash("sha256")
+              .update(output.frames[0]!)
+              .digest("hex"),
+          }),
+          abort.signal,
+        );
+      } else {
+        expect(accepted).not.toHaveBeenCalled();
+      }
+      if (scenario === "receipt-rendered") {
+        expect(renderReceipt).toHaveBeenCalledExactlyOnceWith(
+          binding,
+          receipt,
+          expect.any(AbortSignal),
+        );
+        expect(transmit).toHaveBeenCalledWith(
+          audio,
+          expect.any(AbortSignal),
+          "booking-receipt:scoped-command",
+        );
+      } else {
+        expect(renderReceipt).not.toHaveBeenCalled();
+      }
+      expect(events.listenerCount("call.carrier_dtmf")).toBe(0);
+    },
+  );
+});
+
+describe("UV-NATIVE-003 durable paired recording evidence", () => {
+  function fixtureAudio(scenario = "valid") {
+    const origin = Date.now() - 5_000;
+    const at = (offset: number) => new Date(origin + offset).toISOString();
+    const captureId = randomUUID();
+    const carrierChannelId = "fixture-carrier";
+    const carrierLegId = randomUUID();
+    const sessionId = randomUUID();
+    const audio = Uint8Array.from({ length: 160 }, (_, index) => index % 128);
+    const encodedHash = createHash("sha256").update(audio).digest("hex");
+    const pcm = muLawToPcm16(audio);
+    const evidenceReadback: CarrierReadback = {
+      plan: {
+        ...plan(),
+        confirmationId: randomUUID(),
+        readbackPlaybackId: randomUUID(),
+        snapshotHash: "2".repeat(64),
+      },
+      binding: {
+        sessionId,
+        resourceScopeId: "scope",
+        routeProfileVersion: 2,
+        leaseEpoch: 9,
+        sessionVersion: 10,
+        inputEpoch: 3,
+        draftVersion: 4,
+        mediaEpoch: 1,
+        controlSequence: 6,
+      },
+      captureId,
+      audioSha256: encodedHash,
+      frames: [audio],
+      start: {
+        carrierChannelId,
+        carrierLegId,
+        asteriskId: "pbx-1",
+        occurredAt: at(100),
+      },
+      completed: {
+        carrierChannelId,
+        carrierLegId,
+        asteriskId: "pbx-1",
+        occurredAt: at(200),
+        markerId: randomUUID(),
+      },
+      answer: {
+        sessionId,
+        carrierChannelId,
+        carrierLegId,
+        asteriskId: "pbx-1",
+        occurredAt: at(300),
+        sourceEventId: `asterisk-dtmf:${"3".repeat(64)}`,
+        durationMs: 80,
+        digit: "1",
+      },
+    };
+    const endMs = scenario === "short" ? 280 : 400;
+    const interleaved = Buffer.alloc(endMs * 8 * 4);
+    const writePrompt = (offsetMs: number, channel: "in" | "out") => {
+      pcm.forEach((sample, index) => {
+        interleaved.writeInt16LE(
+          sample,
+          (offsetMs * 8 + index) * 4 + (channel === "out" ? 2 : 0),
+        );
+      });
+    };
+    writePrompt(
+      scenario === "outside" ? 60 : 130,
+      scenario === "wrong-direction" ? "in" : "out",
+    );
+    if (scenario === "duplicate") writePrompt(160, "out");
+    const capture = decodePbxPairedCapture(interleaved, {
+      captureId: scenario === "foreign" ? randomUUID() : captureId,
+      carrierChannelId,
+      sampleZeroUtc: at(0),
+      committedSamples: endMs * 8,
+      prefixSha256: createHash("sha256").update(interleaved).digest("hex"),
+    })!;
+    return { evidenceReadback, capture, origin };
+  }
+
+  it.each(["recorded", "missing-waveform", "rejected-by-api"] as const)(
+    "publishes the separately approved notice only from the active paired recording (%s)",
+    async (scenario) => {
+      const { evidenceReadback, capture, origin } = fixtureAudio(
+        scenario === "missing-waveform" ? "wrong-direction" : "valid",
+      );
+      const at = (offset: number) => new Date(origin + offset).toISOString();
+      const { carrierChannelId, carrierLegId } = evidenceReadback.completed;
+      const sessionId = evidenceReadback.binding.sessionId;
+      const disclosure = evidenceReadback.frames[0]!;
+      const initialNotice = new Uint8Array(160).fill(0x59);
+      const opening = {
+        audioSha256: createHash("sha256").update(initialNotice).digest("hex"),
+        format: "ulaw",
+        expectedDigit: "1",
+        consentEvidenceRef: "policy-ref",
+        disclosureTextVersion: "taiwan-v1",
+        pairedDisclosure: {
+          audioSha256: evidenceReadback.audioSha256,
+          format: "ulaw" as const,
+        },
+      };
+      const directory = await mkdtemp(join(tmpdir(), "drts-approved-notice-"));
+      try {
+        await writeFile(
+          join(directory, `${opening.audioSha256}.ulaw`),
+          initialNotice,
+        );
+        await writeFile(
+          join(directory, `${opening.pairedDisclosure.audioSha256}.ulaw`),
+          disclosure,
+        );
+        const events = new EventEmitter();
+        const scope = {
+          voiceSessionId: sessionId,
+          resourceScopeId: "scope",
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+        };
+        const before = {
+          ...scope,
+          sessionVersion: 1,
+          lastAppliedControlSequence: 0,
+          inputEpoch: 0,
+          pendingInput: false,
+        };
+        const opened = {
+          carrierChannelId,
+          carrierLegId,
+          captureId: capture.captureId,
+          disclosureReady: false,
+        };
+        const consent = {
+          ...evidenceReadback.answer,
+          occurredAt: at(-50),
+          durationMs: 50,
+        };
+        const capturePlaybackFence = vi
+          .fn()
+          .mockReturnValueOnce({ connectionId: "ws-1", generation: 1 })
+          .mockReturnValueOnce({ connectionId: "ws-1", generation: 2 });
+        const sends: Uint8Array[] = [];
+        const mark = vi.fn();
+        const gateway = Object.assign(events, {
+          controller: {
+            recordingNoticeContext: () => ({
+              notice: opening,
+              carrierChannelId,
+              carrierLegId,
+              capability: { token: "current", claims: scope },
+            }),
+            bookingPlaybackContext: () => opened,
+            readActivePairedRecording: vi.fn(async () => capture),
+            observeRecordingNoticeTime: vi.fn(
+              async () => evidenceReadback.start,
+            ),
+            markPairedRecordingDisclosed: mark,
+          },
+          capturePlaybackFence,
+          isRecordingNoticeCurrent: () => true,
+          flush: vi.fn(),
+          sendAudio: (
+            _sessionId: string,
+            frame: Uint8Array,
+            sent: () => void,
+          ) => {
+            sends.push(frame);
+            sent();
+          },
+          awaitRecordingNoticeBoundary: vi
+            .fn()
+            .mockImplementationOnce(async () => {
+              events.emit("call.carrier_dtmf", consent);
+              return {
+                ...evidenceReadback.completed,
+                occurredAt: at(-200),
+                connectionId: "ws-1",
+                sessionId,
+              };
+            })
+            .mockImplementationOnce(async () => ({
+              ...evidenceReadback.completed,
+              connectionId: "ws-1",
+              sessionId,
+            })),
+        }) as unknown as PbxGateway;
+        const recordPbxRecordedDisclosure = vi.fn(async () => {
+          if (scenario === "rejected-by-api")
+            throw new Error("asset is not approved");
+        });
+        const attach = attachPbxRecordingConsent(
+          gateway,
+          {
+            getSession: async () => ({ session: before }),
+            recordPbxRecordingEvidence: async (_id, _capability, command) => ({
+              applied: true,
+              deduped: false,
+              gap: false,
+              appliedThroughSequence: command.sequence,
+              session: {
+                ...before,
+                sessionVersion: before.sessionVersion + command.sequence,
+              },
+            }),
+            recordPbxRecordedDisclosure,
+          },
+          directory,
+        );
+        events.emit("media.started", {
+          sessionId,
+          format: "ulaw",
+          optimalFrameSize: 160,
+        });
+        await attach(sessionId);
+        expect(sends.map((frame) => Uint8Array.from(frame))).toEqual([
+          initialNotice,
+          disclosure,
+        ]);
+        if (scenario === "missing-waveform") {
+          expect(recordPbxRecordedDisclosure).not.toHaveBeenCalled();
+        } else {
+          expect(recordPbxRecordedDisclosure).toHaveBeenCalledExactlyOnceWith(
+            sessionId,
+            "current",
+            expect.objectContaining({
+              captureId: capture.captureId,
+              consentSourceEventId: consent.sourceEventId,
+              startMs: 130,
+              endMs: 150,
+              controlSequence: 2,
+              sessionVersion: 3,
+              audioSha256: opening.pairedDisclosure.audioSha256,
+              disclosureTextVersion: "taiwan-v1",
+            }),
+            expect.any(AbortSignal),
+          );
+        }
+        if (scenario === "recorded") expect(mark).toHaveBeenCalledOnce();
+        else expect(mark).not.toHaveBeenCalled();
+        events.emit("call.ended", { sessionId });
+      } finally {
+        await rm(directory, { force: true, recursive: true });
+      }
+    },
+  );
+
+  it("requires the route's approved recording disclosure and the same completed opening consent", async () => {
+    const now = Date.now();
+    const at = (offset: number) => new Date(now + offset).toISOString();
+    const openingHash = "a".repeat(64);
+    const pairedHash = "b".repeat(64);
+    const consentSourceEventId = `asterisk-dtmf:${"c".repeat(64)}`;
+    const row = {
+      brand_id: "brand",
+      provider_account_id: "provider",
+      line_binding_id: "line",
+      call_id: "call",
+      leg_id: "carrier",
+      notice_at: at(-5_000),
+      consent_at: at(-4_000),
+      recording_policy: {
+        enabled: true,
+        expiresAt: null,
+        effectiveFrom: at(-100_000),
+        consentEvidenceRef: "policy-proof",
+        disclosureTextVersion: "v2",
+        scope: {
+          brandIds: ["brand"],
+          providerAccountIds: ["provider"],
+          lineBindingIds: ["line"],
+        },
+        noticeAudio: {
+          sha256: openingHash,
+          format: "ulaw",
+          expectedDigit: "1",
+        },
+        pairedDisclosureAudio: { sha256: pairedHash, format: "ulaw" },
+      },
+      notice: {
+        audioSha256: openingHash,
+        audioFormat: "ulaw",
+        expectedDigit: "1",
+        asteriskId: "pbx",
+        outcome: "completed",
+        completionSource: "provider_playback",
+        playbackMarkerId: "notice-mark",
+        consentEvidenceRef: "policy-proof",
+        disclosureTextVersion: "v2",
+      },
+      consent: {
+        durationMs: 80,
+        asteriskId: "pbx",
+        digit: "1",
+        timingSource: "provider",
+        replay: false,
+      },
+    };
+    const query = vi.fn(async (_sql: string, parameters: string[]) => ({
+      rows: parameters[6] === consentSourceEventId ? [row] : [],
+    }));
+    const admission = new VoicePbxAdmissionService(
+      {} as never,
+      {
+        withTransaction: async (
+          operation: (tx: { query: typeof query }) => Promise<unknown>,
+        ) => operation({ query }),
+        readRecordingContinuation: async () => [
+          { kind: "admission" },
+          { kind: "attachment" },
+        ],
+      } as never,
+      {} as never,
+    );
+    const claims = {
+      voiceSessionId: "session",
+      resourceScopeId: "scope",
+      routeProfileVersion: 4,
+      leaseEpoch: 1,
+    } as Parameters<
+      VoicePbxAdmissionService["verifyPairedRecordingDisclosure"]
+    >[0];
+    const evidence = {
+      mediaEpoch: 0,
+      consentSourceEventId,
+      audioSha256: pairedHash,
+      disclosureTextVersion: "v2",
+      captureStartedAt: at(-3_000),
+      asteriskId: "pbx",
+    };
+    await expect(
+      admission.verifyPairedRecordingDisclosure(claims, "carrier", evidence),
+    ).resolves.toBe(true);
+    for (const change of [
+      { audioSha256: openingHash },
+      { asteriskId: "foreign" },
+      { captureStartedAt: at(-4_500) },
+      { consentSourceEventId: `asterisk-dtmf:${"d".repeat(64)}` },
+    ]) {
+      await expect(
+        admission.verifyPairedRecordingDisclosure(claims, "carrier", {
+          ...evidence,
+          ...change,
+        }),
+      ).resolves.toBe(false);
+    }
+  });
+
+  it.each([
+    "verified",
+    "wrong-capture",
+    "wrong-origin",
+    "after-plan",
+    "legacy-marker",
+  ] as const)(
+    "requires the disclosure anchor to belong to the same paired capture before preparing the native booking (%s)",
+    async (scenario) => {
+      const { evidenceReadback, capture } = fixtureAudio();
+      const scope = {
+        brandId: "brand",
+        callId: "call",
+        recordingId: "recording",
+        legId: evidenceReadback.completed.carrierLegId,
+      };
+      const plan = evidenceReadback.plan;
+      const binding = {
+        scope,
+        snapshotHash: plan.snapshotHash,
+        readbackPlaybackId: plan.readbackPlaybackId,
+        mediaEpoch: 1,
+      };
+      const session = {
+        voiceSessionId: evidenceReadback.binding.sessionId,
+        callId: scope.callId,
+        sessionVersion: 6,
+        inputEpoch: 1,
+        lastResolvedInputEpoch: 1,
+        pendingInput: false,
+        providerAccountId: "provider",
+        leaseEpoch: 1,
+        lastAppliedControlSequence: 3,
+      };
+      const common = {
+        voiceSessionId: session.voiceSessionId,
+        legId: scope.legId,
+        source: "voice_pbx_recording",
+        inputEpoch: 1,
+        mediaEpoch: 1,
+        providerAccountId: "provider",
+        leaseEpoch: 1,
+      };
+      const recordingWindow = {
+        timingSource: "provider",
+        timingPrecision: "exact",
+      };
+      const captureBinding = {
+        captureId: capture.captureId,
+        captureStartedAt: capture.utcStart,
+      };
+      const events = [
+        {
+          ...common,
+          sequence: 1,
+          eventId: "disclosure",
+          sourceEventId:
+            scenario === "legacy-marker"
+              ? "fixture-legacy"
+              : "asterisk-recording-disclosure:marker",
+          eventType: "recording_disclosure_completed",
+          payload: {
+            ...captureBinding,
+            outcome: "completed",
+            completionSource: "provider_playback",
+            captureId:
+              scenario === "wrong-capture" ? randomUUID() : capture.captureId,
+            captureStartedAt:
+              scenario === "wrong-origin" ? capture.utcEnd : capture.utcStart,
+            recordingWindow: { ...recordingWindow, startMs: 20, endMs: 50 },
+          },
+        },
+        {
+          ...common,
+          sequence: 2,
+          eventId: "played",
+          sourceEventId: "asterisk-booking-readback:marker",
+          eventType: "playback_completed",
+          payload: {
+            ...captureBinding,
+            readbackPlaybackId: plan.readbackPlaybackId,
+            readbackScriptHash: plan.readbackScriptHash,
+            audioVersion: evidenceReadback.audioSha256,
+            completionSource: "provider_playback",
+            outcome: "completed",
+            recordingWindow: { ...recordingWindow, startMs: 130, endMs: 150 },
+          },
+        },
+        {
+          ...common,
+          sequence: 3,
+          eventId: "answer",
+          sourceEventId: "asterisk-dtmf:answer",
+          eventType: "dtmf",
+          payload: {
+            captureId: capture.captureId,
+            readbackPlaybackId: plan.readbackPlaybackId,
+            snapshotHash: plan.snapshotHash,
+            recordedThroughMs: 300,
+            replay: false,
+            digit: "1",
+            expectedDigit: "1",
+            timingSource: "provider",
+          },
+        },
+      ];
+      const repository = {
+        findSessionById: async () => session,
+        findActiveCreateIntent: async () => ({
+          intentId: "intent",
+          currentDraftVersion: 1,
+          action: "create_owned_order",
+        }),
+        findActiveConfirmation: async () => ({
+          voiceSessionId: session.voiceSessionId,
+          leaseEpoch: 1,
+          mediaEpoch: 1,
+          snapshotHash: plan.snapshotHash,
+          readbackPlaybackId: plan.readbackPlaybackId,
+          expiresAt: plan.expiresAt,
+          state: "readback_playing",
+          controlSequence: scenario === "after-plan" ? 0 : 1,
+          evidence: {
+            readbackScriptHash: plan.readbackScriptHash,
+            controlSequence: scenario === "after-plan" ? 0 : 1,
+          },
+        }),
+        listSessionEvents: async () => events,
+      };
+      const service = new VoiceEvidenceService(
+        {} as never,
+        repository as never,
+        {
+          resolve: async () => ({
+            voiceSessionId: session.voiceSessionId,
+            binding,
+            policyVersion: "approved-v1",
+          }),
+        },
+      );
+      const result = await service.resolveRecordingConfirmation(
+        "Bearer scoped-recording",
+        binding,
+      );
+      if (scenario === "verified")
+        expect(result).toMatchObject({
+          disclosure: { startMs: 20, endMs: 50 },
+          confirmation: { recordedThroughMs: 300, eventId: "answer" },
+        });
+      else expect(result).toBeNull();
+    },
+  );
+
+  it.each([
+    "normal",
+    "lost-ack",
+    "missing-receipt",
+    "already-completed",
+    "seal-failure",
+    "pending-to-success",
+    "pending-id-changed",
+  ] as const)(
+    "seals exact paired coverage, verifies confirmation and only returns a durable receipt (%s)",
+    async (scenario) => {
+      const { evidenceReadback, capture } = fixtureAudio();
+      const completed: PbxBookingReceipt = {
+        commandId: "one-command",
+        orderId: "order",
+        status: "succeeded",
+        resultVersion: 2,
+      };
+      const trace: string[] = [];
+      const scope = {
+        brandId: "brand",
+        callId: "call",
+        recordingId: "approved-recording",
+        legId: evidenceReadback.completed.carrierLegId,
+      };
+      const manifest = {
+        objectKey: "immutable",
+        objectVersion: "2",
+        checksum: "a".repeat(64),
+        byteLength: 12,
+        durableAt: new Date().toISOString(),
+      };
+      const signal = new AbortController().signal;
+      const sealConfirmedCheckpoint = vi.fn(async () => {
+        trace.push("seal");
+        if (scenario === "seal-failure")
+          throw new Error("confirmation recording does not cover the answer");
+        return manifest;
+      });
+      const readPbxBookingReceipt = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          trace.push("read");
+          return scenario === "already-completed" ? completed : null;
+        })
+        .mockImplementationOnce(async () => {
+          trace.push("read");
+          if (scenario.startsWith("pending-")) {
+            return {
+              ...completed,
+              status: "pending",
+              orderId: null,
+              resultVersion: 1,
+            };
+          }
+          return scenario === "missing-receipt" ? null : completed;
+        })
+        .mockImplementation(async () => {
+          trace.push("read");
+          return scenario === "pending-id-changed"
+            ? { ...completed, commandId: "wrong-command" }
+            : completed;
+        });
+      const ledger = { resolve: vi.fn(async () => null) };
+      const api = {
+        issueCapability: vi.fn().mockResolvedValue({ token: "bound" }),
+        recordPbxBookingReadback: vi.fn(async () => {
+          trace.push("evidence");
+          return {} as never;
+        }),
+        createRecordingCheckpoint: vi.fn(async () => {
+          trace.push("checkpoint");
+          return "checkpoint";
+        }),
+        acceptPbxBookingConfirmation: vi.fn(async () => {
+          trace.push("accept");
+          return {
+            confirmationId: evidenceReadback.plan.confirmationId,
+            checkpointId: "checkpoint",
+          };
+        }),
+        submitPbxBookingCommand: vi.fn(async () => {
+          trace.push("submit");
+          if (scenario === "lost-ack" || scenario === "missing-receipt")
+            throw new Error("acknowledgement lost");
+          return { ...completed, orderId: "unverified-response" };
+        }),
+        readPbxBookingReceipt,
+      };
+      const complete = createPbxBookingCompleter(
+        {
+          bookingRecordingScope: () => scope,
+          readActivePairedRecording: async () => capture,
+        },
+        api,
+        { sealConfirmedCheckpoint },
+        ledger,
+      );
+      const result = complete(evidenceReadback, signal);
+      if (
+        scenario === "missing-receipt" ||
+        scenario === "seal-failure" ||
+        scenario === "pending-id-changed"
+      )
+        await expect(result).rejects.toThrow();
+      else await expect(result).resolves.toEqual(completed);
+      if (scenario === "already-completed") {
+        expect(trace).toEqual(["read"]);
+      } else if (scenario === "seal-failure") {
+        expect(trace).toEqual(["read", "evidence", "seal"]);
+      } else {
+        expect(trace).toEqual([
+          "read",
+          "evidence",
+          "seal",
+          "checkpoint",
+          "accept",
+          "submit",
+          "read",
+          ...(scenario.startsWith("pending-") ? ["read"] : []),
+        ]);
+        expect(sealConfirmedCheckpoint).toHaveBeenCalledWith(
+          evidenceReadback.binding.sessionId,
+          ledger,
+          "Bearer bound",
+          {
+            scope,
+            readbackPlaybackId: evidenceReadback.plan.readbackPlaybackId,
+            snapshotHash: evidenceReadback.plan.snapshotHash,
+            mediaEpoch: 1,
+          },
+          300,
+          signal,
+        );
+        expect(api.submitPbxBookingCommand).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("requires both manifest tracks to reach the matched PBX answer", () => {
+    const scope = {
+      brandId: "brand",
+      callId: "call",
+      recordingId: "rec",
+      legId: "leg",
+    };
+    const playback = {
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "rb-1",
+      mediaEpoch: 1,
+    };
+    const timing = {
+      timingSource: "provider",
+      timingPrecision: "exact",
+    } as const;
+    const receipt: RecordedConfirmationReceipt = {
+      scope,
+      ...playback,
+      disclosure: { ...timing, startMs: 10, endMs: 50 },
+      corrections: [],
+      readback: {
+        ...timing,
+        startMs: 130,
+        endMs: 150,
+        completedEventId: "marker-1",
+        outcome: "completed",
+        completionSource: "provider_playback",
+        sequence: 7,
+      },
+      confirmation: {
+        ...playback,
+        method: "dtmf",
+        eventId: "answer-1",
+        sequence: 8,
+        digit: "1",
+        expectedDigit: "1",
+        timingSource: "provider",
+        timingPrecision: "event_order",
+        recordedThroughMs: 300,
+      },
+    };
+    const origin = Date.now();
+    const manifest = (inboundEnd: number): RecordingManifest => ({
+      schemaVersion: 1,
+      scope,
+      startMs: 0,
+      endMs: 300,
+      segments: (["inbound", "outbound"] as const).map((channel) => {
+        const endMs = channel === "inbound" ? inboundEnd : 300;
+        return {
+          ...scope,
+          channel,
+          startMs: 0,
+          endMs,
+          utcStart: new Date(origin).toISOString(),
+          utcEnd: new Date(origin + endMs).toISOString(),
+          objectKey: channel,
+          objectVersion: "v1",
+          checksum: "f".repeat(64),
+          byteLength: endMs * 16,
+          durableAt: new Date(origin + 1_000).toISOString(),
+        };
+      }),
+    });
+    expect(() =>
+      assertConfirmationCoverage(manifest(300), receipt, {
+        scope,
+        ...playback,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertConfirmationCoverage(manifest(280), receipt, {
+        scope,
+        ...playback,
+      }),
+    ).toThrow();
+  });
+
+  it.each(["wrong-direction", "outside", "duplicate", "foreign", "short"])(
+    "rejects a capture that does not contain one matching outbound waveform followed by the answer (%s)",
+    (scenario) => {
+      const { evidenceReadback, capture } = fixtureAudio(scenario);
+      expect(
+        bindBookingReadbackToCapture(evidenceReadback, capture),
+      ).toBeUndefined();
+    },
+  );
+
+  it.each([
+    "applied",
+    "foreign-leg",
+    "changed-version",
+    "conflict",
+    "late-tone",
+    "spoofed-replay",
+  ] as const)(
+    "publishes real waveform evidence to the scoped API and applies both events atomically (%s)",
+    async (scenario) => {
+      const { evidenceReadback, capture, origin } = fixtureAudio();
+      const binding = evidenceReadback.binding;
+      const canonical = bindBookingReadbackToCapture(
+        evidenceReadback,
+        capture,
+      )!;
+      expect(canonical).toMatchObject({
+        readbackStartMs: 130,
+        readbackEndMs: 150,
+        recordedThroughMs: 300,
+      });
+      type StoredEvent = RecordControlEventCommand & { eventId: string };
+      let durable: StoredEvent[] = [];
+      let state = {
+        ...binding,
+        voiceSessionId: binding.sessionId,
+        providerAccountId: "provider",
+        providerCallId: capture.carrierChannelId,
+        controlOwner: "ai",
+        dialogState: "collecting",
+        confirmationState: "readback_playing",
+        pendingInput: false,
+        lastResolvedInputEpoch: binding.inputEpoch,
+        lastAppliedControlSequence: binding.controlSequence,
+        sessionVersion:
+          binding.sessionVersion + (scenario === "changed-version" ? 1 : 0),
+      };
+      const sessions = new VoiceSessionService({
+        withTransaction: async (
+          operation: (tx: object) => Promise<unknown>,
+        ) => {
+          const oldState = state;
+          const oldEvents = durable.slice();
+          try {
+            return await operation({});
+          } catch (error) {
+            state = oldState;
+            durable = oldEvents;
+            throw error;
+          }
+        },
+        findSessionById: async () => ({ ...state }),
+        findAppliedMediaEpoch: async () => binding.mediaEpoch,
+        findControlEventsAfter: async () => [],
+        casUpdateSessionControl: async (
+          _session: string,
+          expected: number,
+          patch: { lastAppliedControlSequence: number },
+        ) => {
+          if (expected !== state.sessionVersion) return null;
+          state = { ...state, ...patch, sessionVersion: expected + 1 };
+          return { ...state };
+        },
+        insertControlEvent: async (event: RecordControlEventCommand) => {
+          if (event.eventType === "dtmf" && scenario === "conflict")
+            throw new Error("stored confirmation conflict");
+          const previous = durable.find(
+            (record) => record.sequence === event.sequence,
+          );
+          if (previous) return { event: previous, deduped: true };
+          const current = { ...event, eventId: randomUUID() };
+          durable.push(current);
+          return { event: current, deduped: false };
+        },
+      } as unknown as VoiceSessionRepository);
+      const controller = Object.assign(
+        Object.create(VoiceBookingController.prototype),
+        {
+          voiceCapabilityGuard: {
+            authenticate: async () => ({
+              ...binding,
+              voiceSessionId: binding.sessionId,
+              servicePrincipalId: "recorder",
+              scopes: ["session_execute"],
+            }),
+          },
+          voiceBookingRepository: {
+            findSessionById: async () => state,
+            findConfirmationById: async () => ({
+              ...binding,
+              ...evidenceReadback.plan,
+              voiceSessionId: binding.sessionId,
+              state: "readback_playing",
+              evidence: {
+                sessionVersion: binding.sessionVersion,
+                readbackScriptHash: evidenceReadback.plan.readbackScriptHash,
+                preparedAt: new Date(origin - 20).toISOString(),
+              },
+            }),
+            resolvePbxRecordingLeg: async () =>
+              scenario === "foreign-leg"
+                ? randomUUID()
+                : canonical.carrierLegId,
+          },
+          voiceSessionService: sessions,
+        },
+      ) as VoiceBookingController;
+      const identity = {
+        actorType: "system",
+        principalId: "recorder",
+        scopes: ["voice:capability:issue"],
+      };
+      const post = (body: unknown) =>
+        controller.recordPbxBookingReadback(
+          binding.sessionId,
+          identity as never,
+          "Bearer booking",
+          body,
+        );
+      const api = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (url, init) => {
+            const request = new Request(url, init);
+            if (request.url.endsWith("/capabilities"))
+              return Response.json({ data: { token: "booking" } });
+            expect(request.url).toContain(
+              `/sessions/${binding.sessionId}/pbx-booking-readback-evidence`,
+            );
+            expect(request.headers.get("authorization")).toBe(
+              "Bearer workload",
+            );
+            expect(request.headers.get("x-drts-voice-capability")).toBe(
+              "Bearer booking",
+            );
+            return Response.json(await post(await request.json()));
+          },
+        },
+        { getToken: async () => "workload" },
+      );
+      const carrier = { readActivePairedRecording: vi.fn(async () => capture) };
+      const publish = createPbxBookingReadbackEvidencePublisher(carrier, api);
+      if (scenario === "late-tone") {
+        await expect(
+          post({
+            ...canonical,
+            answer: { ...canonical.answer, durationMs: 101 },
+          }),
+        ).rejects.toThrow();
+        expect(durable).toEqual([]);
+      } else if (scenario === "applied" || scenario === "spoofed-replay") {
+        await publish(evidenceReadback, new AbortController().signal);
+        expect(
+          durable.map(({ eventType, sequence }) => [eventType, sequence]),
+        ).toEqual([
+          ["playback_completed", 7],
+          ["dtmf", 8],
+        ]);
+        expect(durable[0]?.payload).toMatchObject({
+          recordingWindow: {
+            startMs: 130,
+            endMs: 150,
+            timingSource: "provider",
+            timingPrecision: "exact",
+          },
+        });
+        if (scenario === "spoofed-replay") {
+          await expect(
+            post({
+              ...canonical,
+              answer: {
+                ...canonical.answer,
+                sourceEventId: `asterisk-dtmf:${"9".repeat(64)}`,
+              },
+            }),
+          ).rejects.toThrow();
+        }
+        await expect(post(canonical)).resolves.toMatchObject({
+          data: { deduped: true, appliedThroughSequence: 8 },
+        });
+        expect(durable).toHaveLength(2);
+      } else {
+        await expect(
+          publish(evidenceReadback, new AbortController().signal),
+        ).rejects.toThrow();
+        expect(durable).toEqual([]);
+        expect(state.lastAppliedControlSequence).toBe(6);
+      }
+    },
+  );
+});

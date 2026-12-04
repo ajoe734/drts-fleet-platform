@@ -3,7 +3,10 @@ import { isDeepStrictEqual } from "node:util";
 
 import { Injectable, Logger } from "@nestjs/common";
 import * as jwt from "jsonwebtoken";
-import type { VoiceCapabilityTokenClaims, VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import type {
+  VoiceCapabilityTokenClaims,
+  VoiceCapabilityTokenEnvelope,
+} from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
@@ -229,26 +232,45 @@ interface VoicePbxRecordingNoticeAsset {
   expectedDigit: string;
   consentEvidenceRef: string;
   disclosureTextVersion: string;
+  pairedDisclosure?: { audioSha256: string; format: "ulaw" };
 }
 
-function readRecordingNoticeAsset(value: unknown): VoicePbxRecordingNoticeAsset | undefined {
+function readRecordingNoticeAsset(
+  value: unknown,
+): VoicePbxRecordingNoticeAsset | undefined {
   if (!value || typeof value !== "object") return undefined;
   const policy = value as Partial<VoiceRecordingEligibilityPolicy>;
   const asset = policy.noticeAudio;
   if (
-    !asset || typeof asset !== "object" ||
-    typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256) ||
-    (asset.format !== "ulaw" && asset.format !== "alaw" && asset.format !== "slin16") ||
-    typeof asset.expectedDigit !== "string" || !/^[0-9#*]$/.test(asset.expectedDigit) ||
+    !asset ||
+    typeof asset !== "object" ||
+    typeof asset.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(asset.sha256) ||
+    (asset.format !== "ulaw" &&
+      asset.format !== "alaw" &&
+      asset.format !== "slin16") ||
+    typeof asset.expectedDigit !== "string" ||
+    !/^[0-9#*]$/.test(asset.expectedDigit) ||
     !isNonEmptyString(policy.consentEvidenceRef) ||
     !isNonEmptyString(policy.disclosureTextVersion)
-  ) return undefined;
+  )
+    return undefined;
+  const paired = policy.pairedDisclosureAudio;
+  const pairedDisclosure =
+    paired?.format === "ulaw" &&
+    asset.format === "ulaw" &&
+    typeof paired.sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(paired.sha256) &&
+    paired.sha256 !== asset.sha256
+      ? { audioSha256: paired.sha256, format: "ulaw" as const }
+      : undefined;
   return {
     audioSha256: asset.sha256,
     format: asset.format,
     expectedDigit: asset.expectedDigit,
     consentEvidenceRef: policy.consentEvidenceRef,
     disclosureTextVersion: policy.disclosureTextVersion,
+    ...(pairedDisclosure && { pairedDisclosure }),
   };
 }
 
@@ -257,6 +279,7 @@ export interface VoiceRecordingEligibilityPolicy {
   consentEvidenceRef: string;
   disclosureTextVersion: string;
   noticeAudio?: { sha256: string; format: string; expectedDigit: string };
+  pairedDisclosureAudio?: { sha256: string; format: string };
   scope: {
     brandIds: readonly string[];
     providerAccountIds: readonly string[];
@@ -453,7 +476,11 @@ const CLAIM_KEYS: ReadonlySet<string> = new Set([
 function parseCallAuthorityTokenClaims(
   payload: unknown,
 ): VoicePbxCallAuthorityTokenClaims | null {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     return null;
   }
   const record = payload as Record<string, unknown>;
@@ -607,8 +634,16 @@ export class VoicePbxAdmissionService {
 
     const { session, carrierLegId } = await this.repository.withTransaction(
       async (tx) => {
-        const session = await this.admitWithinTransaction(tx, admission, resolved);
-        const carrierLegId = await this.ensureCarrierLeg(tx, session.sessionId, admission);
+        const session = await this.admitWithinTransaction(
+          tx,
+          admission,
+          resolved,
+        );
+        const carrierLegId = await this.ensureCarrierLeg(
+          tx,
+          session.sessionId,
+          admission,
+        );
         return { session, carrierLegId };
       },
     );
@@ -658,7 +693,8 @@ export class VoicePbxAdmissionService {
       new Date(),
     );
     const recordingNotice = recordingEligibility.eligible
-      ? readRecordingNoticeAsset(session.recordingPolicy) : undefined;
+      ? readRecordingNoticeAsset(session.recordingPolicy)
+      : undefined;
     if (!recordingEligibility.eligible) {
       this.logger.log(
         `PBX call admitted without recording: providerAccountId=${admission.providerAccountId} providerCallId=${admission.providerCallId} -> sessionId=${session.sessionId} reason=${recordingEligibility.reason}`,
@@ -688,7 +724,11 @@ export class VoicePbxAdmissionService {
     voiceSessionId: string,
     admission: PbxTrustedCallAdmission,
   ): Promise<string | undefined> {
-    const identity = [admission.providerAccountId, admission.providerCallId, voiceSessionId];
+    const identity = [
+      admission.providerAccountId,
+      admission.providerCallId,
+      voiceSessionId,
+    ];
     const inserted = await tx.query<{ leg_id: string }>(
       `INSERT INTO voice.call_leg
         (provider_account_id, provider_leg_id, voice_session_id, leg_role, started_at)
@@ -713,8 +753,7 @@ export class VoicePbxAdmissionService {
 
   private getRouteProfileId(): string {
     return (
-      process.env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() ||
-      DEFAULT_ROUTE_PROFILE_ID
+      process.env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() || DEFAULT_ROUTE_PROFILE_ID
     );
   }
 
@@ -1018,10 +1057,9 @@ export class VoicePbxAdmissionService {
     tx: VoiceQueryExecutor,
     callId: string,
   ): Promise<void> {
-    await tx.query(
-      `DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`,
-      [callId],
-    );
+    await tx.query(`DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`, [
+      callId,
+    ]);
   }
 
   /** Locks (or simply reads, if none exists yet) the admission ledger row
@@ -1214,7 +1252,11 @@ export class VoicePbxAdmissionService {
           UPDATE voice.call_admission SET voice_session_id = $3
           WHERE provider_account_id = $1 AND provider_call_id = $2
         `,
-        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+        [
+          admission.providerAccountId,
+          admission.providerCallId,
+          session.sessionId,
+        ],
       );
       return session;
     }
@@ -1269,7 +1311,11 @@ export class VoicePbxAdmissionService {
           UPDATE voice.call_admission SET voice_session_id = $3
           WHERE provider_account_id = $1 AND provider_call_id = $2
         `,
-        [admission.providerAccountId, admission.providerCallId, session.sessionId],
+        [
+          admission.providerAccountId,
+          admission.providerCallId,
+          session.sessionId,
+        ],
       );
     }
     return session;
@@ -1291,7 +1337,12 @@ export class VoicePbxAdmissionService {
   ): Promise<AdmittedSessionIdentity> {
     const ledgerRow = await this.lockLedgerRow(tx, admission);
     if (!ledgerRow) {
-      return this.createSessionAndAttachLedger(tx, admission, resolved, "insert");
+      return this.createSessionAndAttachLedger(
+        tx,
+        admission,
+        resolved,
+        "insert",
+      );
     }
 
     this.assertLedgerAdmitted(ledgerRow, resolved);
@@ -1478,8 +1529,60 @@ export class VoicePbxAdmissionService {
     mediaEpoch: number,
     consentEventSourceId: string,
   ): Promise<string | undefined> {
-    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId)) return undefined;
-    const grant = await this.repository.withTransaction(async (tx) => {
+    const grant = await this.readScopedRecordingConsent(
+      claims,
+      legId,
+      mediaEpoch,
+      consentEventSourceId,
+    );
+    if (!grant) return undefined;
+    return this.signToken({
+      principalId: claims.servicePrincipalId,
+      sessionId: claims.voiceSessionId,
+      epoch: 1,
+      operation: "admit",
+      ttlSeconds: 30,
+      scope: grant.scope,
+    });
+  }
+
+  async verifyPairedRecordingDisclosure(
+    claims: VoiceCapabilityTokenClaims,
+    legId: string,
+    input: {
+      mediaEpoch: number;
+      consentSourceEventId: string;
+      audioSha256: string;
+      disclosureTextVersion: string;
+      captureStartedAt: string;
+      asteriskId: string;
+    },
+  ): Promise<boolean> {
+    const grant = await this.readScopedRecordingConsent(
+      claims,
+      legId,
+      input.mediaEpoch,
+      input.consentSourceEventId,
+    );
+    return (
+      grant?.approvedAsset.pairedDisclosure?.audioSha256 ===
+        input.audioSha256 &&
+      grant.approvedAsset.disclosureTextVersion ===
+        input.disclosureTextVersion &&
+      grant.asteriskId === input.asteriskId &&
+      Date.parse(input.captureStartedAt) >= grant.consentAt
+    );
+  }
+
+  private async readScopedRecordingConsent(
+    claims: VoiceCapabilityTokenClaims,
+    legId: string,
+    mediaEpoch: number,
+    consentEventSourceId: string,
+  ) {
+    if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId))
+      return undefined;
+    return this.repository.withTransaction(async (tx) => {
       const result = await tx.query<PbxConsentGrantRow>(
         `
           SELECT s.call_id, scope.brand_id, s.provider_account_id, s.line_binding_id,
@@ -1537,17 +1640,33 @@ export class VoicePbxAdmissionService {
           FOR UPDATE OF s, leg
         `,
         [
-          claims.voiceSessionId, claims.leaseEpoch, claims.resourceScopeId, claims.routeProfileVersion,
-          legId, mediaEpoch, consentEventSourceId, PBX_RECORDING_EVIDENCE_SOURCE,
-          PBX_RECORDING_CONSENT, PBX_RECORDING_NOTICE,
+          claims.voiceSessionId,
+          claims.leaseEpoch,
+          claims.resourceScopeId,
+          claims.routeProfileVersion,
+          legId,
+          mediaEpoch,
+          consentEventSourceId,
+          PBX_RECORDING_EVIDENCE_SOURCE,
+          PBX_RECORDING_CONSENT,
+          PBX_RECORDING_NOTICE,
         ],
       );
       const row = result.rows[0];
-      if (!row?.notice || !row.consent || !resolveRecordingEligibility(
-        row.recording_policy,
-        { brandId: row.brand_id, providerAccountId: row.provider_account_id, lineBindingId: row.line_binding_id },
-        new Date(),
-      ).eligible) return undefined;
+      if (
+        !row?.notice ||
+        !row.consent ||
+        !resolveRecordingEligibility(
+          row.recording_policy,
+          {
+            brandId: row.brand_id,
+            providerAccountId: row.provider_account_id,
+            lineBindingId: row.line_binding_id,
+          },
+          new Date(),
+        ).eligible
+      )
+        return undefined;
 
       const { notice, consent } = row;
       const approvedAsset = readRecordingNoticeAsset(row.recording_policy);
@@ -1555,9 +1674,12 @@ export class VoicePbxAdmissionService {
       const consentAt = new Date(row.consent_at).getTime();
       const durationMs = consent.durationMs;
       if (
-        !Number.isFinite(noticeAt) || !Number.isFinite(consentAt) ||
-        typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) ||
-        durationMs < 1 || consentAt - durationMs <= noticeAt ||
+        !Number.isFinite(noticeAt) ||
+        !Number.isFinite(consentAt) ||
+        typeof durationMs !== "number" ||
+        !Number.isSafeInteger(durationMs) ||
+        durationMs < 1 ||
+        consentAt - durationMs <= noticeAt ||
         notice.asteriskId !== consent.asteriskId ||
         !approvedAsset ||
         notice.audioSha256 !== approvedAsset.audioSha256 ||
@@ -1567,29 +1689,41 @@ export class VoicePbxAdmissionService {
         notice.completionSource !== "provider_playback" ||
         !isNonEmptyString(notice.playbackMarkerId) ||
         notice.consentEvidenceRef !== row.recording_policy.consentEvidenceRef ||
-        notice.disclosureTextVersion !== row.recording_policy.disclosureTextVersion ||
-        typeof notice.expectedDigit !== "string" || !/^[0-9#*]$/.test(notice.expectedDigit) ||
-        consent.digit !== notice.expectedDigit || consent.timingSource !== "provider" ||
+        notice.disclosureTextVersion !==
+          row.recording_policy.disclosureTextVersion ||
+        typeof notice.expectedDigit !== "string" ||
+        !/^[0-9#*]$/.test(notice.expectedDigit) ||
+        consent.digit !== notice.expectedDigit ||
+        consent.timingSource !== "provider" ||
         consent.replay !== false
-      ) return undefined;
+      )
+        return undefined;
       const history = await this.repository.readRecordingContinuation(
-        claims.voiceSessionId, undefined, tx,
+        claims.voiceSessionId,
+        undefined,
+        tx,
       );
-      if (history.some((event) => event.kind === "closure" || event.kind === "finalized")) {
+      if (
+        history.some(
+          (event) => event.kind === "closure" || event.kind === "finalized",
+        )
+      ) {
         return undefined;
       }
       const recordingId = createHash("sha256")
-        .update(JSON.stringify([claims.voiceSessionId, row.leg_id])).digest("hex");
-      return { brandId: row.brand_id, callId: row.call_id, legId: row.leg_id, recordingId };
-    });
-    if (!grant) return undefined;
-    return this.signToken({
-      principalId: claims.servicePrincipalId,
-      sessionId: claims.voiceSessionId,
-      epoch: 1,
-      operation: "admit",
-      ttlSeconds: 30,
-      scope: grant,
+        .update(JSON.stringify([claims.voiceSessionId, row.leg_id]))
+        .digest("hex");
+      return {
+        scope: {
+          brandId: row.brand_id,
+          callId: row.call_id,
+          legId: row.leg_id,
+          recordingId,
+        },
+        approvedAsset,
+        consentAt,
+        asteriskId: consent.asteriskId,
+      };
     });
   }
 
@@ -1597,9 +1731,8 @@ export class VoicePbxAdmissionService {
     voiceSessionId: string,
     scope: VoicePbxRecordingScope,
   ): Promise<{ sessionId: string; callAuthorityToken: string }> {
-    const events = await this.repository.readRecordingContinuation(
-      voiceSessionId,
-    );
+    const events =
+      await this.repository.readRecordingContinuation(voiceSessionId);
     const admission = events
       .filter((event) => event.kind === "admission")
       .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];

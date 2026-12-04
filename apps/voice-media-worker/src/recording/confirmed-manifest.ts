@@ -19,6 +19,7 @@ export interface RecordingConfirmationLedger {
   resolve(
     credential: string,
     binding: ConfirmationBinding,
+    ref?: RecordingManifestRef,
   ): Promise<RecordedConfirmationReceipt | null>;
 }
 
@@ -83,7 +84,7 @@ export class ConfirmedRecordingManifests {
     ref = Object.freeze({ ...ref });
     let receipt: RecordedConfirmationReceipt | null;
     try {
-      receipt = await this.ledger.resolve(credential, binding);
+      receipt = await this.ledger.resolve(credential, binding, ref);
     } catch {
       throw new RecordingEvidenceError(
         "Trusted confirmation ledger unavailable",
@@ -97,7 +98,9 @@ export class ConfirmedRecordingManifests {
       receipt.readbackPlaybackId !== binding.readbackPlaybackId ||
       receipt.mediaEpoch !== binding.mediaEpoch
     ) {
-      throw new RecordingEvidenceError("Trusted confirmation binding unavailable");
+      throw new RecordingEvidenceError(
+        "Trusted confirmation binding unavailable",
+      );
     }
     const manifest = await this.read(binding, ref);
     assertConfirmationCoverage(manifest, receipt, binding);

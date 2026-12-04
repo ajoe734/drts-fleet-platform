@@ -25,6 +25,7 @@ export class VoiceConfirmationController {
   private plan: ControlledReadback | null = null;
   private abort: AbortController | null = null;
   private completed = false;
+  private submissionRequested = false;
   private seenEvents = new Set<string>();
   private retiredPlaybacks = new Set<string>();
   constructor(private readonly ports: ConfirmationMediaPorts) {}
@@ -44,6 +45,7 @@ export class VoiceConfirmationController {
       throw new Error("voice_readback_invalid");
     this.plan = plan;
     this.completed = false;
+    this.submissionRequested = false;
     this.abort = new AbortController();
     try {
       await this.ports.play(structuredClone(plan), this.abort.signal);
@@ -78,6 +80,12 @@ export class VoiceConfirmationController {
 
   canRequestEvidence(playbackId: string, replay: boolean): boolean {
     return (
+      !this.submissionRequested && this.isEvidenceCurrent(playbackId, replay)
+    );
+  }
+
+  private isEvidenceCurrent(playbackId: string, replay: boolean): boolean {
+    return (
       !!this.plan &&
       this.plan.readbackPlaybackId === playbackId &&
       this.completed &&
@@ -95,14 +103,29 @@ export class VoiceConfirmationController {
     replay: boolean,
     submit: () => Promise<T>,
   ): Promise<T> {
+    // This playback was already invalidated. A delayed/replayed request must
+    // not clear a newer plan or its independent in-flight submission.
+    if (this.retiredPlaybacks.has(playbackId))
+      throw new Error("voice_confirmation_reask");
+    // Reject a duplicate without invalidating the legitimate in-flight request.
+    // A successful callback also consumes this local plan: retrieving a durable
+    // receipt must not invoke its potentially mutating callback a second time.
+    // This is only a local fence, not cross-worker/API idempotency or consent.
+    if (
+      this.plan?.readbackPlaybackId === playbackId &&
+      this.submissionRequested
+    )
+      throw new Error("voice_confirmation_already_requested");
     if (!this.canRequestEvidence(playbackId, replay)) {
       await this.interrupt("unknown_input");
       throw new Error("voice_confirmation_reask");
     }
     const plan = this.plan;
+    // Claim before calling user code, including synchronous re-entrant calls.
+    this.submissionRequested = true;
     try {
       const result = await submit();
-      if (this.plan !== plan || !this.canRequestEvidence(playbackId, replay))
+      if (this.plan !== plan || !this.isEvidenceCurrent(playbackId, replay))
         throw new Error("voice_confirmation_interrupted");
       return result;
     } catch (error) {
@@ -118,6 +141,7 @@ export class VoiceConfirmationController {
     this.completed = false;
     if (old) this.retiredPlaybacks.add(old.readbackPlaybackId);
     this.plan = null;
+    this.submissionRequested = false;
     this.abort?.abort();
     this.abort = null;
     try {

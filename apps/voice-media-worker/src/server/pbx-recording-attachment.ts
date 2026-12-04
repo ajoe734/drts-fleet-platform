@@ -45,5 +45,6 @@ export async function attachAuthorizedPbxRecording(
   if (!isCurrent()) return undefined;
   await continuation.recordAdmission(sessionId, scope, admission, "attachment");
   if (!isCurrent()) return undefined;
-  return continuation.attach(sessionId, scope);
+  const attachment = continuation.attach(sessionId, scope);
+  return { scope: Object.freeze(scope), close: () => attachment.close() };
 }
