@@ -52,10 +52,15 @@ appId: com.cctechsupport.drts.passenger
 - assertVisible:
     id: app-nav-account
 - takeScreenshot: 03-booking-home
+- swipe:
+    start: 50%, 64%
+    end: 50%, 29%
+    duration: 500
 - scrollUntilVisible:
     element:
       id: booking-time
     direction: DOWN
+    centerElement: true
 - tapOn:
     id: booking-time
 - assertVisible:
@@ -67,12 +72,14 @@ appId: com.cctechsupport.drts.passenger
     element:
       id: booking-time-hour-13
     direction: DOWN
+    centerElement: true
 - tapOn:
     id: booking-time-hour-13
 - scrollUntilVisible:
     element:
       id: booking-time-minute-25
     direction: DOWN
+    centerElement: true
 - tapOn:
     id: booking-time-minute-25
 - assertVisible: 預約上車 .* 13:25
@@ -81,10 +88,15 @@ appId: com.cctechsupport.drts.passenger
     id: booking-time-confirm
 - assertNotVisible:
     id: booking-time-confirm
+- swipe:
+    start: 50%, 64%
+    end: 50%, 29%
+    duration: 500
 - scrollUntilVisible:
     element:
       id: booking-time
     direction: DOWN
+    centerElement: true
 - assertVisible: 選擇預約時間，目前 .* 13:25
 - tapOn:
     id: booking-time
@@ -101,6 +113,10 @@ appId: com.cctechsupport.drts.passenger
     id: booking-time-date-.*-15
 - tapOn:
     id: booking-time-back
+- swipe:
+    start: 50%, 64%
+    end: 50%, 29%
+    duration: 500
 - scrollUntilVisible:
     element:
       id: booking-time
