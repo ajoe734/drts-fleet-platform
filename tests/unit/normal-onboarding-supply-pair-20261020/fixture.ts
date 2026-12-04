@@ -188,15 +188,16 @@ export function services(database?: OnboardingSqlPort | DatabaseService) {
   const registryRepository = new RegulatoryRegistryRepository(
     database as never,
   );
+  const profile = new DriverProfileService(audit);
   const registry = new RegulatoryRegistryService(
     new OpsDispatchEventsService(new EventEmitter2()),
     audit,
-    new DriverProfileService(audit),
+    profile,
     registryRepository,
   );
   const submissions = new SupplySubmissionRepository(database as never);
   const review = new SupplyReviewService(registry, submissions);
-  return { registry, registryRepository, submissions, review };
+  return { registry, registryRepository, submissions, review, profile };
 }
 
 export function approvalRecords(registry: RegulatoryRegistryService) {

@@ -1,0 +1,51 @@
+name: Driver onboarding — email receipt and one-time binding
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/driver-email-release-acceptance-20261204]
+
+permissions:
+  contents: read
+
+jobs:
+  email-receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: driver_email_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      mailpit:
+        image: axllent/mailpit:v1.29.2
+        ports: ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/driver_email_ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify the exact deployed product source
+        env:
+          DEPLOYED_RELEASE_SHA: b51bdefbbc4a253440858a47cb09cbe4ffb03c6e
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$DEPLOYED_RELEASE_SHA"
+          git diff --exit-code "$DEPLOYED_RELEASE_SHA" HEAD -- apps packages pnpm-lock.yaml package.json
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:migrate
+      - name: Read approval emails and redeem each proof exactly once
+        env:
+          DRTS_DRIVER_EMAIL_ACCEPTANCE: "true"
+        run: pnpm exec vitest run tests/integration/driver-onboarding-email.hosted.test.ts
