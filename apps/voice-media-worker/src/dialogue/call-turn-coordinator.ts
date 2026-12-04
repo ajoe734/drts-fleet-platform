@@ -81,9 +81,38 @@ export interface VerifiedNativeDialogueInput {
   inputEpoch: number;
   mediaEpoch: number;
   sessionVersion: number;
+  passengerNarration?: NativePassengerNarration;
 }
 
-type OnNativeSnapshot = (input: VerifiedNativeDialogueInput) => void;
+export type NativeBusinessOutputPurpose = "booking" | "status";
+
+export interface NativePassengerNarration {
+  readonly kind: "refusal" | "grounded_policy" | "policy_unavailable";
+  readonly sessionId: string;
+  readonly resourceScopeId: string;
+  readonly routeProfileVersion: number;
+  readonly leaseEpoch: number;
+  readonly sessionVersion: number;
+  readonly inputEpoch: number;
+  readonly text: string;
+  readonly expiresAt: number;
+}
+
+const verifiedNativeOutputPurposes = new WeakMap<
+  VerifiedNativeDialogueInput,
+  NativeBusinessOutputPurpose
+>();
+
+export function getVerifiedNativeOutputPurpose(
+  input: VerifiedNativeDialogueInput,
+): NativeBusinessOutputPurpose | undefined {
+  return verifiedNativeOutputPurposes.get(input);
+}
+
+interface NativeTurnSubmission {
+  readonly passengerNarration?: { previousPolicyUnavailable: boolean };
+  report(input: VerifiedNativeDialogueInput): void;
+}
 
 /** One durably-not-yet-confirmed real control-plane observation -- see
  * `TurnSession.pendingControlEvents`.
@@ -1427,6 +1456,7 @@ export class VoiceCallTurnCoordinator {
     attachment: VoiceCallAttachment,
     event: VoiceMediaWorkerEvent,
     currentMediaEpoch: () => number,
+    passengerNarration?: NativeTurnSubmission["passengerNarration"],
   ): Promise<VerifiedNativeDialogueInput | undefined> {
     const turnSession = this.sessions.get(attachment);
     if (
@@ -1444,8 +1474,11 @@ export class VoiceCallTurnCoordinator {
         currentMediaEpoch,
         speak: async () => {},
       },
-      (input) => {
-        verified = input;
+      {
+        ...(passengerNarration ? { passengerNarration } : {}),
+        report: (input) => {
+          verified = input;
+        },
       },
     );
     await turnSession.queue;
@@ -1456,7 +1489,7 @@ export class VoiceCallTurnCoordinator {
     attachment: VoiceCallAttachment,
     event: VoiceMediaWorkerEvent,
     speaker: VoiceCallTurnSpeaker,
-    onNativeSnapshot?: OnNativeSnapshot,
+    onNativeSnapshot?: NativeTurnSubmission,
   ): void {
     const turnSession = this.sessions.get(attachment);
     // Unknown or already-released attachment: either a late event from an
@@ -1553,7 +1586,7 @@ export class VoiceCallTurnCoordinator {
     languageCode: string,
     speaker: VoiceCallTurnSpeaker,
     mediaEpoch: number,
-    onNativeSnapshot?: OnNativeSnapshot,
+    onNativeSnapshot?: NativeTurnSubmission,
   ): Promise<void> {
     return new Promise<void>((resolveQueueStage) => {
       let settled = false;
@@ -1618,14 +1651,14 @@ export class VoiceCallTurnCoordinator {
     languageCode: string,
     speaker: VoiceCallTurnSpeaker,
     mediaEpoch: number,
-    onNativeSnapshot?: OnNativeSnapshot,
+    onNativeSnapshot?: NativeTurnSubmission,
   ): Promise<void> {
     // This attachment's own trusted port (set in `attach()` when it was
     // given a `VoiceSessionBinding`) takes priority over the coordinator-
     // wide default -- see `attach()`'s doc.
     const persistPort = turnSession.persistPort ?? this.persistPort;
     let committedNativeInput = false;
-    let nativeAuthorisedIntent = false;
+    let nativeOutputPurpose: NativeBusinessOutputPurpose | undefined;
     const persistDraft = async (
       next: VoiceDialogueState,
       bounded: VoiceDialogueRequest,
@@ -1739,14 +1772,32 @@ export class VoiceCallTurnCoordinator {
     };
     const ports: VoiceDialogueTurnPorts = {
       persist: persistDraft,
-      ...(onNativeSnapshot ? { persistNativeDraft: persistDraft } : {}),
+      ...(onNativeSnapshot
+        ? {
+            persistNativeDraft: persistDraft,
+            executePreModelHandoff: (output, bounded) =>
+              this.executeTools(output, turnSession, bounded),
+            ...(onNativeSnapshot.passengerNarration
+              ? {
+                  nativePassengerNarration: onNativeSnapshot.passengerNarration,
+                }
+              : {}),
+          }
+        : {}),
       execute: (output, bounded) => {
-        if (!onNativeSnapshot)
+        if (
+          !onNativeSnapshot ||
+          (onNativeSnapshot.passengerNarration &&
+            output.tools[0]?.name === "search_service_knowledge")
+        ) {
           return this.executeTools(output, turnSession, bounded);
-        nativeAuthorisedIntent =
-          output.intent === "book" ||
-          output.intent === "reservation" ||
-          output.intent === "status";
+        }
+        nativeOutputPurpose =
+          output.intent === "book" || output.intent === "reservation"
+            ? "booking"
+            : output.intent === "status"
+              ? "status"
+              : undefined;
         return Promise.resolve([]);
       },
     };
@@ -1775,19 +1826,41 @@ export class VoiceCallTurnCoordinator {
       const inputEpoch = turnSession.authoritativeInputEpoch;
       if (
         committedNativeInput &&
-        nativeAuthorisedIntent &&
         result.terminal !== "handoff" &&
         isCurrent &&
         binding &&
         inputEpoch !== undefined &&
         turnSession.authoritativeInputEpochConsumed
       ) {
-        onNativeSnapshot({
+        const snapshot: VerifiedNativeDialogueInput = {
           sessionId: binding.voiceSessionId,
           inputEpoch,
           mediaEpoch,
           sessionVersion: binding.sessionVersion,
-        });
+        };
+        if (
+          onNativeSnapshot.passengerNarration &&
+          result.passengerPrompt &&
+          result.prompt
+        ) {
+          onNativeSnapshot.report({
+            ...snapshot,
+            passengerNarration: {
+              kind: result.passengerPrompt,
+              sessionId: binding.voiceSessionId,
+              resourceScopeId: binding.resourceScopeId,
+              routeProfileVersion: binding.routeProfileVersion,
+              leaseEpoch: binding.leaseEpoch,
+              sessionVersion: binding.sessionVersion,
+              inputEpoch,
+              text: result.prompt,
+              expiresAt: result.promptExpiresAt ?? request.deadline,
+            },
+          });
+        } else if (nativeOutputPurpose) {
+          verifiedNativeOutputPurposes.set(snapshot, nativeOutputPurpose);
+          onNativeSnapshot.report(snapshot);
+        }
       }
       return;
     }
@@ -1813,9 +1886,24 @@ export class VoiceCallTurnCoordinator {
     )
       throw new Error("voice_readback_invalid");
     const spoken = plan?.script ?? result.prompt;
+    const promptRemaining =
+      result.promptExpiresAt === undefined
+        ? undefined
+        : result.promptExpiresAt - Date.now();
     if (plan && isCurrent)
       turnSession.state.confirmationId = plan.confirmationId;
-    if (spoken && isCurrent) {
+    if (
+      spoken &&
+      isCurrent &&
+      (promptRemaining === undefined || promptRemaining > 0)
+    ) {
+      const playbackSignal =
+        promptRemaining === undefined
+          ? abortController.signal
+          : AbortSignal.any([
+              abortController.signal,
+              AbortSignal.timeout(promptRemaining),
+            ]);
       // Deliberately not awaited (Codex reopen round 3, R3): the engine
       // stage above (`propose`/`persist`/`execute`) is what needs
       // per-attachment serialization against `VoiceDialogueEngine`'s own
@@ -1834,7 +1922,7 @@ export class VoiceCallTurnCoordinator {
         .speak(
           spoken,
           languageCode,
-          abortController.signal,
+          playbackSignal,
           mediaEpoch,
           plan?.readbackPlaybackId,
         )
@@ -1867,6 +1955,15 @@ export class VoiceCallTurnCoordinator {
     const { state } = turnSession;
     if (output.tools.length === 0) return [];
     if (!turnSession.binding || !this.apiClient) {
+      if (
+        output.tools.every(
+          (tool) =>
+            tool.name === "search_service_knowledge" ||
+            tool.name === "get_bound_booking_status",
+        )
+      ) {
+        return output.tools.map(() => null);
+      }
       state.handoff = { reason: "provider_unavailable", intent: output.intent };
       return output.tools.map(() => ({
         status: "unavailable" as const,
@@ -1922,6 +2019,8 @@ export class VoiceCallTurnCoordinator {
       else if (tool.name === "get_bound_booking_status")
         scopes.add("order_read_bound");
       else if (tool.name === "request_handoff") scopes.add("handoff_request");
+      else if (tool.name === "search_service_knowledge")
+        scopes.add("knowledge_search");
     }
     request.signal.throwIfAborted();
     const capability = await this.apiClient.issueCapability(

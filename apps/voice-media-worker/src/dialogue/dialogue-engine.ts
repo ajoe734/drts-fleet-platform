@@ -1,6 +1,18 @@
 import type { VoiceDialogueOutput, VoiceToolProposal } from "@drts/contracts";
 import { VoiceDialogueState } from "./dialogue-state";
-import { guardSpokenReply, heardFromSlots } from "./reply-guard";
+import {
+  guardPassengerPolicyReply,
+  guardSpokenReply,
+  heardFromSlots,
+} from "./reply-guard";
+import { IntentRoutingGuard } from "./intent-routing/intent-routing-guard";
+import {
+  passengerBoundStatus,
+  passengerHandoff,
+  passengerPolicyLookup,
+  POLICY_UNAVAILABLE_PROMPT,
+  routePassengerInput,
+} from "./intent-routing/passenger-input-route";
 import {
   runVoiceDialogue,
   type VoiceDialogueProvider,
@@ -37,6 +49,11 @@ export interface VoiceDialogueTurnPorts {
     output: VoiceDialogueOutput,
     request: VoiceDialogueRequest,
   ): Promise<unknown[]>;
+  executePreModelHandoff?(
+    output: VoiceDialogueOutput,
+    request: VoiceDialogueRequest,
+  ): Promise<unknown[]>;
+  nativePassengerNarration?: { previousPolicyUnavailable: boolean };
 }
 
 /** Model text is never a booking receipt or confirmation: only the trusted
@@ -48,6 +65,8 @@ export interface VoiceDialogueTurnPorts {
  * caller hears what the tools found (e.g. the address candidates). */
 export class VoiceDialogueEngine {
   private running = false;
+  private policyUnavailable = false;
+  private readonly intentGuard = new IntentRoutingGuard();
   constructor(
     private readonly provider: VoiceDialogueProvider,
     private readonly production: boolean,
@@ -83,13 +102,75 @@ export class VoiceDialogueEngine {
       (currentMediaEpoch !== undefined &&
         request.mediaEpoch !== currentMediaEpoch());
     try {
-      const output = await runVoiceDialogue(
-        this.provider,
-        request,
-        currentEpoch,
-        this.production,
-        currentMediaEpoch,
-      );
+      const remaining = request.deadline - Date.now();
+      if (!Number.isFinite(remaining) || remaining <= 0 || remaining > 30_000)
+        throw new Error("voice_deadline_invalid");
+      const assertCurrent = () => {
+        request.signal.throwIfAborted();
+        if (isStale() || Date.now() >= request.deadline)
+          throw new Error("voice_stale_epoch");
+      };
+      assertCurrent();
+      const route = routePassengerInput(request.transcript);
+      if (route.kind === "refusal") {
+        this.policyUnavailable = false;
+        if (ports.nativePassengerNarration) {
+          const unchanged = Object.assign(
+            new VoiceDialogueState(),
+            structuredClone(state),
+          );
+          await this.boundedStage(request, isStale, (bounded) =>
+            ports.persist(unchanged, bounded),
+          );
+          assertCurrent();
+        }
+        return {
+          prompt: route.prompt,
+          terminal: "turn_complete" as const,
+          results: [],
+          passengerPrompt: "refusal" as const,
+        };
+      }
+      if (
+        route.kind === "policy" &&
+        ports.persistNativeDraft &&
+        !ports.nativePassengerNarration
+      ) {
+        return { prompt: "", terminal: "turn_complete" as const, results: [] };
+      }
+      const rawOutput =
+        route.kind === "policy"
+          ? passengerPolicyLookup(route.query)
+          : route.kind === "handoff"
+            ? passengerHandoff(route.reason)
+            : route.kind === "status"
+              ? passengerBoundStatus()
+              : await runVoiceDialogue(
+                  this.provider,
+                  request,
+                  currentEpoch,
+                  this.production,
+                  currentMediaEpoch,
+                );
+      if (route.kind !== "policy") {
+        this.policyUnavailable = false;
+        if (
+          rawOutput.tools.some(
+            (tool) => tool.name === "search_service_knowledge",
+          )
+        ) {
+          assertCurrent();
+          return {
+            prompt: POLICY_UNAVAILABLE_PROMPT,
+            terminal: "turn_complete" as const,
+            results: [],
+          };
+        }
+      }
+      const output =
+        route.kind === "dialogue"
+          ? this.intentGuard.guardDialogueOutput(rawOutput).guardedOutput
+          : rawOutput;
       const next = Object.assign(
         new VoiceDialogueState(),
         structuredClone(state),
@@ -100,9 +181,7 @@ export class VoiceDialogueEngine {
           ? ports.persistNativeDraft(next, bounded, output)
           : ports.persist(next, bounded),
       );
-      request.signal.throwIfAborted();
-      if (isStale() || Date.now() >= request.deadline)
-        throw new Error("voice_stale_epoch");
+      assertCurrent();
       // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-persist overlapping
       // recovery (Codex reopen, canonical 2026-10-03T22:41:06Z, "an
       // obsolete marker resurrected from the clone"): `next.unresolvedCommit`
@@ -118,14 +197,74 @@ export class VoiceDialogueEngine {
       const liveUnresolvedCommit = state.unresolvedCommit;
       Object.assign(state, next);
       state.unresolvedCommit = liveUnresolvedCommit;
-      const results = await this.boundedStage(request, isStale, (bounded) =>
-        // `state.handoff` was null on entry (early return above), so any
-        // value now was decided by this very turn.
-        ports.execute(withHandoffRequest(output, decidedHandoff()), bounded),
-      );
-      request.signal.throwIfAborted();
-      if (isStale() || Date.now() >= request.deadline)
-        throw new Error("voice_stale_epoch");
+      let results: unknown[];
+      try {
+        results = await this.boundedStage(request, isStale, (bounded) => {
+          // The handoff, if any, was decided by this turn.
+          const executable = withHandoffRequest(output, decidedHandoff());
+          if (route.kind === "handoff" && ports.executePreModelHandoff)
+            return ports.executePreModelHandoff(executable, bounded);
+          return ports.execute(executable, bounded);
+        });
+      } catch (error) {
+        if (route.kind !== "policy") throw error;
+        assertCurrent();
+        results = [];
+      }
+      assertCurrent();
+      if (route.kind === "policy" && !state.handoff) {
+        const policy = guardPassengerPolicyReply(
+          results.length === 1 ? results[0] : undefined,
+          Date.now(),
+        );
+        if (policy.status === "grounded") {
+          this.policyUnavailable = false;
+          return {
+            prompt: policy.text,
+            promptExpiresAt: Math.min(request.deadline, policy.expiresAt),
+            passengerPrompt: "grounded_policy" as const,
+            terminal: "turn_complete" as const,
+            results: [],
+          };
+        }
+        const previousUnavailable =
+          ports.nativePassengerNarration?.previousPolicyUnavailable ??
+          this.policyUnavailable;
+        if (policy.status === "conflict" || previousUnavailable) {
+          const escalation = passengerHandoff("service_unsupported");
+          let handoff: unknown[] = [];
+          try {
+            handoff = await this.boundedStage(request, isStale, (bounded) =>
+              ports.executePreModelHandoff
+                ? ports.executePreModelHandoff(escalation, bounded)
+                : ports.execute(escalation, bounded),
+            );
+          } catch {
+            assertCurrent();
+          }
+          assertCurrent();
+          const status = (handoff[0] as { status?: unknown } | null)?.status;
+          if (status === "queued" || status === "connected") {
+            state.handoff = {
+              reason: "service_unsupported",
+              intent: "unknown",
+            };
+            state.confirmationId = null;
+            return {
+              prompt: "現在幫您轉接客服人員，請稍候。",
+              terminal: "handoff" as const,
+              results: [],
+            };
+          }
+        }
+        this.policyUnavailable = true;
+        return {
+          prompt: POLICY_UNAVAILABLE_PROMPT,
+          terminal: "turn_complete" as const,
+          results: [],
+          passengerPrompt: "policy_unavailable" as const,
+        };
+      }
       const prompt = state.handoff
         ? output.intent === "emergency"
           ? "如有立即危險，請聯絡當地緊急救援服務。"
@@ -237,7 +376,7 @@ export function withHandoffRequest(
 ): VoiceDialogueOutput {
   if (
     !newHandoff ||
-    output.tools.some((tool) => tool.name === "request_handoff")
+    (output.tools.length === 1 && output.tools[0]?.name === "request_handoff")
   ) {
     return output;
   }
