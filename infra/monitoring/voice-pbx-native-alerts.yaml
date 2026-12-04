@@ -1,0 +1,80 @@
+# UV-PBX-004 — Native SIP/PBX node health, drain, failover alert specs.
+# Offline spec only: adding this file does not create, modify, or enable
+# any Cloud Monitoring policy, Alertmanager route, or notification channel.
+# Applying these rules to a live monitoring backend requires separate,
+# explicitly authorized deployment (see docs/03-runbooks/voice-pbx-operations-20261130.md §10).
+#
+# These series are not yet emitted by a wired exporter: apps/voice-media-worker
+# currently exposes the same data as a JSON snapshot on its internal /metrics
+# endpoint (see MediaWorkerServer), not as Prometheus text. Wiring a Cloud
+# Logging structured-log -> log-based-metric (or equivalent) pipeline that
+# produces these series is a prerequisite for these rules to fire, and is
+# explicitly out of scope for this offline spec.
+groups:
+  - name: voice_pbx_native_alerts
+    rules:
+      - alert: VoicePbxAriDisconnectedSustained
+        expr: drts_voice_pbx_ari_connected{node=~".+"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          owner_team: sre
+          route_channel: voice-pager-p1
+          node: "{{ $labels.node }}"
+          zone: "{{ $labels.zone }}"
+        annotations:
+          summary: "PBX node lost ARI readiness for a sustained period"
+          description: "Node {{ $labels.node }} (zone {{ $labels.zone }}) has reported ariConnected=false for at least 2 minutes. Readiness is withdrawn (/ready returns 503 reason=pbx_event_stream_unavailable); verify whether this is a transient reconnect or a failed node."
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#5-失活節點判定與備援路由failover-二次路由"
+
+      - alert: VoicePbxNodeUnreachable
+        expr: drts_voice_pbx_node_up{node=~".+"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          owner_team: sre
+          route_channel: voice-pager-p1
+          node: "{{ $labels.node }}"
+          zone: "{{ $labels.zone }}"
+        annotations:
+          summary: "PBX node liveness/uptime check failing"
+          description: "Node {{ $labels.node }} (zone {{ $labels.zone }}) is not responding to liveness checks. Treat as a failed-node candidate: existing calls on this node cannot be assumed to migrate; route new inbound to a ready secondary node and open customer callback work for any call that cannot be confirmed ended."
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#5-失活節點判定與備援路由failover-二次路由"
+
+      - alert: VoicePbxDrainDeadlineExceeded
+        expr: increase(drts_voice_pbx_drain_deadline_exceeded_total{node=~".+"}[1m]) >= 1
+        for: 0m
+        labels:
+          severity: critical
+          owner_team: sre
+          route_channel: voice-pager-p1
+          node: "{{ $labels.node }}"
+        annotations:
+          summary: "Graceful drain reached its deadline with pending carrier work"
+          description: "Node {{ $labels.node }} logged \"[voice-media-worker] Graceful drain reached its deadline\" with pendingCarrierWork=true. Calls still in progress must be handed to an authorized human agent or routed to callback consent; do not silently drop them."
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#4-drain-程序計畫性維護部署前"
+
+      - alert: VoicePbxActiveCallsStuckDuringDrain
+        expr: drts_voice_pbx_active_carrier_calls{node=~".+", draining="true"} > 0
+        for: 10m
+        labels:
+          severity: high
+          owner_team: ops
+          route_channel: voice-oncall
+          node: "{{ $labels.node }}"
+        annotations:
+          summary: "Carrier calls still active well past normal drain duration"
+          description: "Node {{ $labels.node }} has been draining for over 10 minutes with activeCarrierCalls>0. Check for stuck sessions that never received a real StasisEnd and consider manual transfer or callback per the drain timeout procedure."
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#4-drain-程序計畫性維護部署前"
+
+      - alert: VoicePbxKillSwitchEngaged
+        expr: drts_voice_admission_stopped == 1
+        for: 0m
+        labels:
+          severity: high
+          owner_team: ops
+          route_channel: voice-oncall
+        annotations:
+          summary: "Global voice AI admission kill switch is engaged (informational)"
+          description: "The shared voice.admissionStopped flag is set; all nodes are rejecting new AI call admission fleet-wide. Existing authorized human/in-progress calls are unaffected. Confirm this is an intentional operator action before escalating further."
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#6-全域-kill-switch重用既有機制"
