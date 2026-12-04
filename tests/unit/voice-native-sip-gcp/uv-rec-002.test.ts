@@ -600,9 +600,8 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
         },
       },
     };
-    const continuation = new RecordingContinuation(
-      store, journal, gateway ? createPbxRecordingContinuationSource(gateway, journal) : source,
-    );
+    const pbxSource = gateway ? createPbxRecordingContinuationSource(gateway, journal) : undefined;
+    const continuation = new RecordingContinuation(store, journal, pbxSource ?? source);
     const fork = (
       channel: "inbound" | "outbound",
       sample: number,
@@ -634,6 +633,7 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       closeWith,
       writes,
       count,
+      pbxSource,
       setAuthorizedChannels: (channels: ("inbound" | "outbound")[]) => {
         authorizedChannels = channels;
       },
@@ -774,17 +774,92 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     expect((await callWorker("seal")).status).toBe(409);
     expect(h.count("checkpoint")).toBe(0);
     rejectPublication = false;
-    const created = await callWorker("seal");
-    expect(created.status).toBe(200);
-    expect(created.body.checkpointId).toBe("fixture-checkpoint");
-    expect(created.body.manifest).toEqual(published[0]);
-    expect(published[0]?.objectVersion).toMatch(/^[0-9]+$/);
-    expect(published[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
-    expect(h.count("checkpoint")).toBe(1);
-    expect(h.count("closure")).toBe(0);
-    expect(await callWorker("seal")).toEqual(created);
-    expect(published[1]).toEqual(published[0]);
-    expect(h.count("checkpoint")).toBe(1);
+    server.admitSession("existing-media");
+    const draining = server.drain(1_000);
+    try {
+      const created = await callWorker("seal");
+      expect(created.status).toBe(200);
+      expect(created.body.checkpointId).toBe("fixture-checkpoint");
+      expect(created.body.manifest).toEqual(published[0]);
+      expect(published[0]?.objectVersion).toMatch(/^[0-9]+$/);
+      expect(published[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
+      expect(h.count("checkpoint")).toBe(1);
+      expect(h.count("closure")).toBe(0);
+      expect(await callWorker("seal")).toEqual(created);
+      expect(published[1]).toEqual(published[0]);
+      expect(h.count("checkpoint")).toBe(1);
+    } finally {
+      server.closeSession("existing-media");
+      await draining;
+    }
+    expect((await callWorker("seal")).status).toBe(503);
+  });
+
+  it("only completes already-authorized recordings during graceful drain", async () => {
+    const sessionId = "22222222-2222-4222-8222-222222222222";
+    const h = makeHarness(sessionId);
+    const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
+    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "admission");
+    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "attachment");
+    h.setAuthorizedChannels(["inbound", "outbound"]);
+    await h.fork("inbound", 1);
+    await h.fork("outbound", 9);
+    h.setClosureCredential("fixture-closure");
+    await h.closeWith("fixture-closure");
+
+    const { MediaWorkerServer } = await vi.importActual<
+      typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
+    >("../../../apps/voice-media-worker/src/server/media-worker-server");
+    const verifySessionAuthority = vi.fn(async (token: string) => ({
+      sessionId: token === "wrong-session" ? "unrelated-call" : sessionId,
+      scope: SCOPE,
+      principalId: admission.principalId,
+      epoch: token === "stale" ? admission.epoch - 1 : admission.epoch,
+    }));
+    const server = new MediaWorkerServer({
+      internalKey: "fixture-worker-key",
+      recordingContinuation: h.continuation,
+      callAuthorityVerifier: { verifySessionAuthority },
+    });
+    function finalize(callAuthorityToken: string, key = "fixture-worker-key") {
+      const request = Object.assign(Readable.from([
+        JSON.stringify({ sessionId, callAuthorityToken }),
+      ]), {
+        method: "POST",
+        url: "/recording/finalize",
+        headers: { "x-drts-internal-key": key },
+      });
+      return new Promise<{ status: number; body: Record<string, unknown> }>((done) => {
+        const response = {
+          statusCode: 0,
+          setHeader() {},
+          end(payload: string) {
+            done({ status: response.statusCode, body: JSON.parse(payload) });
+          },
+        };
+        server.httpServer.emit("request", request, response);
+      });
+    }
+
+    server.admitSession("existing-media");
+    const draining = server.drain(1_000);
+    try {
+      expect(server.draining).toBe(true);
+      expect(() => server.admitSession("new-media")).toThrow(/MEDIA_WORKER_DRAINING/);
+      expect((await finalize("authorized", "wrong-key")).status).toBe(401);
+      expect(verifySessionAuthority).not.toHaveBeenCalled();
+      expect((await finalize("wrong-session")).status).toBe(403);
+      expect((await finalize("stale")).status).toBe(403);
+      const first = await finalize("authorized");
+      expect(first.status).toBe(200);
+      expect(first.body).toMatchObject({ status: "sealed" });
+      expect(await finalize("authorized")).toEqual(first);
+      expect(h.count("finalized")).toBe(1);
+    } finally {
+      server.closeSession("existing-media");
+      await draining;
+    }
+    expect((await finalize("authorized")).status).toBe(503);
   });
 
   it("commits the booking checkpoint and closure index atomically, including retries and publication conflicts", async () => {
@@ -1049,7 +1124,9 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
 
       await vi.waitFor(() => expect(h.storage.calls.length).toBeGreaterThanOrEqual(callsBeforeClose + 2));
       expect(h.count("closure")).toBe(0);
+      expect(h.pbxSource?.hasPendingPersistence).toBe(true);
       await vi.waitFor(() => expect(h.count("closure")).toBe(1), { timeout: 2_000 });
+      await vi.waitFor(() => expect(h.pbxSource?.hasPendingPersistence).toBe(false));
       await expect(h.continuation.finalize(sessionId, SCOPE))
         .resolves.toMatchObject({ coverage: { endMs: 1_000, channels: ["inbound", "outbound"] } });
       expect(h.count("closure")).toBe(1);
@@ -2314,6 +2391,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const storage = new FakeGcsStorage();
       const store = new ObjectStoreRecorderObjectStore(makeGcsClient(storage));
       const rows: VoiceRecordingContinuationEvent[] = [];
+      const closureWrite = deferred<void>();
+      const closureStarted = vi.fn();
+      let drainResult: Promise<{ drainedSessions: number; timedOut: boolean }> | undefined;
       const journal: RecordingContinuationJournal = {
         read: async () => structuredClone(rows),
         append: async (_id, event) => {
@@ -2321,6 +2401,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           if (saved) {
             expect(event).toEqual(saved);
             return structuredClone(saved);
+          }
+          if (mode === "paired" && event.kind === "closure") {
+            closureStarted();
+            await closureWrite.promise;
           }
           rows.push(structuredClone(event));
           return event;
@@ -2439,6 +2523,26 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         const endedAt = new Date(origin + 2_000).toISOString();
         const carrier = { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` };
         if (paired) {
+          if (mode === "paired") {
+            const { MediaWorkerServer } = await vi.importActual<
+              typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
+            >("../../../apps/voice-media-worker/src/server/media-worker-server");
+            const worker = new MediaWorkerServer({
+              drainPbx: timeout => gateway.drain(timeout, () => source.hasPendingPersistence),
+            });
+            drainResult = worker.drain(2_000);
+            expect(worker.drain()).toBe(drainResult);
+            const rejected = vi.fn();
+            gateway.on("call.rejected", rejected);
+            await gateway.controller.handleEvent(
+              inboundStasisStart("new-during-drain", "0288001000", "0912345678"),
+            );
+            expect(rejected).toHaveBeenCalledWith({
+              channelId: "new-during-drain", reason: "worker_draining",
+            });
+            expect(ari.calls).toContain("hangup:new-during-drain");
+            expect(await readLive()).toEqual(live);
+          }
           await gateway.controller.handleEvent({
             type: "ChannelHangupRequest",
             application: CONTROLLER_OPTIONS.stasisAppName,
@@ -2452,6 +2556,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
             timestamp: endedAt,
           });
           expect(fixture.terminalReads).toBe(0);
+          if (mode === "paired") expect(gateway.controller.hasPendingDrainWork).toBe(true);
           await expect(readLive()).rejects.toThrow("pbx_paired_recording_unavailable");
         }
         await gateway.controller.handleEvent({
@@ -2473,6 +2578,17 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           expect((await manifests.read(scope, checkpointRef)).segments).toEqual(saved);
           return;
         }
+        if (mode === "paired") {
+          await vi.waitFor(() => expect(closureStarted).toHaveBeenCalledOnce());
+          expect(gateway.controller.hasPendingDrainWork).toBe(false);
+          expect(source.hasPendingPersistence).toBe(true);
+          expect(rows.some(row => row.kind === "closure")).toBe(false);
+          const probe = {};
+          expect(await Promise.race([drainResult!, Promise.resolve(probe)])).toBe(probe);
+          closureWrite.resolve();
+          await expect(drainResult).resolves.toEqual({ drainedSessions: 0, timedOut: false });
+          expect(source.hasPendingPersistence).toBe(false);
+        }
         await vi.waitFor(() => expect(rows.find((row) => row.kind === "closure")?.payload)
           .toMatchObject({ endedAt, endMs: 2_000, checkpointRefs: [checkpointRef] }));
         const finalized = await continuation.finalize(sessionId, scope, admission);
@@ -2487,6 +2603,8 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           })),
         );
       } finally {
+        closureWrite.resolve();
+        await drainResult;
         subscription.close();
         gateway.stop();
         expectedFailure?.mockRestore();
@@ -3938,6 +4056,26 @@ describe("UV-REC-002: main() wires a real (non-test) RecordingContinuationSource
       (mediaWorkerServerConfigs[0] as { recordingContinuation?: unknown })
         .recordingContinuation,
     ).toBeDefined();
+  });
+
+  it("keeps the gateway open until the drain configured by main settles", async () => {
+    const pending = deferred<boolean>();
+    const gateway = Object.assign(createFixturePbxGateway(), {
+      drain: vi.fn(() => pending.promise),
+      stop: vi.fn(),
+    });
+    pbxGatewayHolder.current = gateway;
+    await runMainIsolated();
+
+    const config = mediaWorkerServerConfigs[0] as {
+      drainPbx: (timeout: number) => Promise<boolean>;
+    };
+    const draining = config.drainPbx(250);
+    expect(gateway.drain).toHaveBeenCalledWith(250, expect.any(Function));
+    expect(gateway.stop).not.toHaveBeenCalled();
+    pending.resolve(true);
+    await expect(draining).resolves.toBe(true);
+    expect(gateway.stop).toHaveBeenCalledOnce();
   });
 
   it("still returns no RecordingContinuation when no PbxGateway is configured, even with GCS storage and the journal both present", async () => {
