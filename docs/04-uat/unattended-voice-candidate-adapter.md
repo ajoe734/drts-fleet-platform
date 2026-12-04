@@ -180,3 +180,80 @@ The fair comparison was executed using the identical 120-scenario exploration be
 - `shared_gate_adapter_evidence`: Verification that Realtime function calling events are strictly mapped to `@drts/contracts` tool schemas, direct database writes are blocked, caller barge-in triggers `conversation.item.truncate` and synchronously clears `VoiceMediaOutputFence` and invalidates `VoiceConfirmationController`, and order truth is minted solely via `VoiceConfirmationService`.
 - `candidate_fixture_comparison`: Side-by-side evaluation across 120 exploration scenarios comparing `twm_llm_twm` and `openai_realtime`: native voice achieves 850ms p50 first audio and 980ms turn response latency (-32.4% vs modular baseline), with an economic trade-off of NT$ 13.942 vs NT$ 4.297 per call (3.24x cost ratio).
 - `reviewed_candidate_sha`: Handoff to reviewer `Codex2` for candidate SHA verification prior to PR and CI merge.
+
+### Signed hosted PSTN comparison
+
+**Task UV-NATIVE-004**
+
+The same evaluator validates admission and signed measurements for an isolated
+hosted PSTN run. The admission phase requires the approved GitHub-hosted job,
+its exact run and attempt, and a clean checkout at the approved full candidate
+SHA. It emits the approved profiles, canonical holdout IDs, and the required
+barge-in, reconnection, and handoff drills. The authorized hosted executor
+produces the measurements. This CLI performs no provider or telephone calls.
+
+Use the shared holdout, the approved load multiplier, and a fresh output path for either phase.
+
+```sh
+node operations/verification/unattended-voice-eval.mjs \
+  --mode live --dataset holdout --load-multiplier "$approved_load" \
+  --expected-sha "$candidate_sha" \
+  --authorization-ref "$authorization_ref" \
+  --hosted-authorization "$signed_approval" --output "$new_admission_path"
+```
+
+For evidence review, use the same candidate and approval with
+`--hosted-evidence "$signed_measurements"` and a new output path. The review
+phase can verify a previously completed run. Its measurements must fall within
+the signed approval window.
+
+- The control plane supplies `UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY`.
+  The signed approval pins the repository and workflow SHA, run ID and attempt,
+  candidate SHA, `isolated-pstn` environment, approval window, and the SHA-256
+  digests for carrier, provider, billing, and privacy approvals.
+- The hosted collector uses a distinct key with the verifier's trusted public
+  half in `UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY`. The collector signs
+  the measurement payload and binds it to the SHA-256 of the exact approval
+  payload. Both JSON envelopes use Base64URL `payload` and `signature` fields
+  with an Ed25519 signature over the decoded payload bytes.
+- The two payloads bind the same holdout and tool-policy digests and each
+  profile's runtime digest. Each profile measures every holdout scenario
+  exactly once, runs the same three drills, and reports reconciled provider and
+  carrier billing ledger digests in the approved currency.
+- Hosted authorization and measurements use schema version 2. The authority
+  signs a `scenario_audio_sha256` map with one digest per canonical holdout ID.
+  The collector measures each profile using the approved source audio and
+  computes `input_audio_sha256` from the source bytes it plays, before any
+  topology-specific encoding. The evaluator compares every reported digest
+  against the signed map. The aggregate report retains a digest of the map in
+  holdout order. The restricted admission plan contains the per-case map.
+- The scored artifact contains aggregate counts, measured timings, drill
+  results, and actual cost. The input schema rejects free-text payloads,
+  transcripts, names, and telephone-number fields. Fixture reports remain
+  tagged as modeled scenario expectations.
+
+Live PSTN execution and production readiness still require their operational
+approvals and acceptance evidence.
+
+## Hosted 原生 WebSocket 接線
+
+Hosted executor 可用 `createHostedNativeVoiceTransportFactory` 將兩個候選接到 Node 的 WebSocket。執行端須用已驗證的 hosted 授權核對目標與有效期，並提供撤銷 signal。每次連線都會重做目標核對。Bearer header 用於握手，模型與部署範圍由授權目標固定。OpenAI Realtime 使用指定模型的官方端點。Gemini 使用核准的 Vertex 專案、位置、API 版本及完整模型資源，第一個 setup 須吻合該資源。[Node WebSocket](https://github.com/nodejs/undici/blob/main/docs/docs/api/WebSocket.md) [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) [Google Gen AI 的 Live 接線](https://github.com/googleapis/js-genai/blob/main/src/live.ts)
+
+傳輸會在授權到期、撤銷、握手逾時、收到超過限制的訊息或送出佇列已滿時關閉。送往候選 adapter 的錯誤事件省略供應商回傳細節。Vertex setup 用 JSON Schema 欄位承接共用工具定義。離線測試用合成 socket 和帳密覆蓋這些路徑，正式 executor 仍須提供具名授權並完成 hosted 實測。
+
+Gemini 的輸入轉錄可能和其他 server 訊息交錯。要進入正式交易與政策播報，仍須接入可和當前 PBX 輸入核對的轉錄來源。[Gemini Live 轉錄協定](https://aistudio.google.com/api-reference/live#BidiGenerateContentServerContent)
+
+## 可重用的比較評測收集介面與離線執行證明
+
+`apps/voice-media-worker/src/providers/native-voice/comparison-collector.ts` 提供可由未來獲准 hosted executor 重用的收集介面：
+
+- `validateHostedAdmissionPlanForCollector`：核對主 CLI 產出的 schema version 2 `hosted_pstn_admission` 計畫（`holdout_sha256`、`policy_sha256`、`input_manifest_sha256`、`scenario_ids`、`scenario_audio_sha256` 與 `required_drills`），並在執行前比對每題編碼前來源音訊的 SHA-256。
+- `collectNativeVoiceComparison`：以注入的 `NativeAudioDuplexSession` factory（可接 `createHostedNativeVoiceTransportFactory` 與離線 fixture socket 或未來獲准 Node WebSocket）與注入的 `CollectorClock`，依相同 holdout 序列、相同編碼前來源音訊位元組及相同 `DRTS_REALTIME_TOOLS` 工具策略驅動各候選，從實際 adapter 事件量測 `first_audio_ms`、`barge_in_ms`、`reconnect_ms`、`outcome`、`checked_fields`、`correct_fields` 與三項 drill（`barge_in`、`reconnect`、`handoff`）。
+- 離線收集結果一律標記為 `mode: "fixture"`、`evidence_class: "fixture"`、`metrics_source: "fixture_duplex_adapter_events"`、`live_score_eligible: false`，且將供應商帳務、電信帳務、實體 PSTN 通話品質與台語／客語辨識保留為 `unknown_pending_live`。即使以 hosted 金鑰簽章後送入 `unattended-voice-eval.mjs --mode live --hosted-evidence`，主 CLI 仍維持 `[FAIL_CLOSED]` 拒絕且不寫出 live score。
+- `projectProfileMeasurementsForHostedExecutor` 僅供未來獲准 hosted executor 在補齊已對帳的 `provider_usage_ledger` 與 `carrier_usage_ledger` 後投影出 schema version 2 `profiles[]` 欄位；不放寬主 CLI 的簽章、計費、隱私或乾淨 checkout 門檻，且對 `model_rate_card` 等模型計費輸入 fail-closed 拒絕。
+
+### 剩餘 Hosted 邊界
+
+- 須於核准的隔離 GitHub-hosted job（`isolated-pstn`）由授權 executor 提供真實憑證、兩把獨立 Ed25519 金鑰（control-plane approval 與 hosted evidence）及真實供應商／電信 SIP 連線。
+- 實際供應商與電信帳單對帳資料（`provider_usage_ledger`、`carrier_usage_ledger`）、真實 PSTN 抖動／掉包品質，以及 `nan-TW`／`hak-TW` 實測品質仍須等授權外部執行。
+- Gemini Live 同輪輸入轉錄對齊與正式 `UV-NATIVE-004` 前置依賴（`UV-NATIVE-003`、`UV-PBX-003`、`UV-RAG-004`）合併與獨立審查仍為正式驗收條件。

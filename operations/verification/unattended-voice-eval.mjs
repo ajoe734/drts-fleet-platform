@@ -5,12 +5,14 @@
  * 
  * Supports:
  * - Mock/sandbox hermetic fixture mode (--mode fixture)
- * - Live PSTN / external carrier execution mode (--mode live)
+ * - Hosted PSTN admission and signed evidence validation (--mode live)
  * - Load multipliers (--load-multipliers 1,1.5)
  * - Authorization reference validation & fail-closed security gate (--authorization-ref)
  * - End-to-end metrics, cost ledger, sample sizes, and per-language analysis
  */
 
+import { execFileSync } from 'node:child_process';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -23,7 +25,26 @@ const SCENARIOS_FILE = path.join(REPO_ROOT, 'tests', 'fixtures', 'unattended-voi
 const HOLDOUT_FILE = path.join(REPO_ROOT, 'tests', 'fixtures', 'unattended-voice', 'holdout.json');
 const MODELS_FILE = path.join(REPO_ROOT, 'tests', 'fixtures', 'unattended-voice', 'models-profiles.json');
 const RATE_CARDS_FILE = path.join(REPO_ROOT, 'tests', 'fixtures', 'unattended-voice', 'rate-cards.json');
-const NATIVE_FIXTURES_FILE = path.join(REPO_ROOT, 'tests', 'fixtures', 'unattended-voice', 'native-voice-fixtures.json');
+
+const ARG_OPTIONS = {
+  '--mode': 'mode',
+  '--load-multipliers': 'loadMultipliers',
+  '--load-multiplier': 'loadMultipliers',
+  '--authorization-ref': 'authorizationRef',
+  '--hosted-authorization': 'hostedAuthorization',
+  '--hosted-evidence': 'hostedEvidence',
+  '--expected-sha': 'expectedSha',
+  '--candidate': 'candidate',
+  '--dataset': 'dataset',
+  '--output': 'output',
+};
+
+const SCENARIO_OUTCOMES = new Set([
+  'booked',
+  'handoff_human',
+  'callback_created',
+  'safely_terminated',
+]);
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -31,6 +52,9 @@ function parseArgs() {
     mode: 'fixture',
     loadMultipliers: ['1'],
     authorizationRef: null,
+    hostedAuthorization: null,
+    hostedEvidence: null,
+    expectedSha: null,
     candidate: 'all',
     dataset: 'exploration',
     output: null,
@@ -38,27 +62,48 @@ function parseArgs() {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--mode' && i + 1 < args.length) {
-      options.mode = args[++i];
-    } else if (arg === '--load-multipliers' && i + 1 < args.length) {
-      options.loadMultipliers = args[++i].split(',').map(s => s.trim());
-    } else if (arg === '--load-multiplier' && i + 1 < args.length) {
-      options.loadMultipliers = [args[++i].trim()];
-    } else if (arg === '--authorization-ref' && i + 1 < args.length) {
-      options.authorizationRef = args[++i];
-    } else if (arg === '--candidate' && i + 1 < args.length) {
-      options.candidate = args[++i];
-    } else if (arg === '--dataset' && i + 1 < args.length) {
-      options.dataset = args[++i];
-    } else if (arg === '--output' && i + 1 < args.length) {
-      options.output = args[++i];
-    } else if (arg === '--help' || arg === '-h') {
+    if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
     }
+    if (!Object.hasOwn(ARG_OPTIONS, arg)) {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+    const value = args[i + 1];
+    if (arg === '--mode' && typeof value === 'string' && !value.trim()) {
+      throw new Error('[FAIL_CLOSED] INVALID MODE REJECTED: empty mode.');
+    }
+    if (!value?.trim() || value.startsWith('--') || value === '-h') {
+      throw new Error(`Missing value for ${arg}`);
+    }
+    i++;
+    const option = ARG_OPTIONS[arg];
+    options[option] = option === 'loadMultipliers'
+      ? (arg === '--load-multiplier' ? [value.trim()] : value.split(',').map(part => part.trim()))
+      : value;
   }
 
+  if (!['exploration', 'holdout', 'all'].includes(options.dataset)) {
+    throw new Error(`Unknown dataset: ${options.dataset}`);
+  }
+  if (options.loadMultipliers.some(value => !value || !Number.isFinite(Number(value)) || Number(value) <= 0)) {
+    throw new Error('Load multipliers must be positive finite numbers');
+  }
   return options;
+}
+
+function readScenarios(file, bytes = fs.readFileSync(file)) {
+  const { scenarios } = JSON.parse(bytes.toString('utf8'));
+  if (!Array.isArray(scenarios) || scenarios.length === 0) {
+    throw new Error(`Dataset contains no scenarios: ${path.basename(file)}`);
+  }
+  for (const scenario of scenarios) {
+    if (typeof scenario?.id !== 'string' || !scenario.id.trim() ||
+        !SCENARIO_OUTCOMES.has(scenario.ground_truth?.expected_outcome)) {
+      throw new Error(`Invalid scenario ID or expected outcome in ${path.basename(file)}`);
+    }
+  }
+  return scenarios;
 }
 
 function printHelp() {
@@ -69,6 +114,9 @@ Options:
   --mode <fixture|live>           Evaluation mode (default: fixture)
   --load-multipliers <1,1.5>      Concurrency load multipliers (default: 1)
   --authorization-ref <ref>       Required for live mode (e.g. AUTH-UV-LIVE-20260906-001)
+  --hosted-authorization <path>  Signed approval for one isolated hosted run
+  --hosted-evidence <path>       Signed hosted results to score instead of producing an admission
+  --expected-sha <40-hex>        Immutable candidate required with hosted inputs
   --candidate <id|all>            Candidate architecture (default: all)
   --dataset <exploration|holdout|all> Dataset choice (default: exploration)
   --output <path>                 Optional JSON output path
@@ -83,6 +131,333 @@ function calculatePercentile(arr, p) {
   return sorted[index];
 }
 
+const FULL_SHA = /^[a-f0-9]{40}$/;
+const DIGEST = /^[a-f0-9]{64}$/;
+const ISO_UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+const PINNED_REPOSITORY = 'ajoe734/drts-fleet-platform';
+const HOSTED_ENVIRONMENT = 'isolated-pstn';
+const HOSTED_SCHEMA_VERSION = 2;
+const MAX_SIGNED_ARTIFACT_BYTES = 2 * 1024 * 1024;
+const TOPOLOGIES = new Set(['gateway_sip', 'provider_direct_sip']);
+const HOSTED_DRILLS = ['barge_in', 'reconnect', 'handoff'];
+
+function gate(condition, detail) {
+  if (!condition) throw new Error(`[FAIL_CLOSED] ${detail}`);
+}
+
+function exactFields(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length &&
+    keys.every(key => Object.hasOwn(value, key));
+}
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function decodeSignedArtifact(file, publicKey, label) {
+  gate(file && publicKey, `${label} artifact and trusted public key are required.`);
+  let envelope;
+  let raw;
+  let key;
+  let signature;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      gate(stat.isFile() && stat.size > 0 && stat.size <= MAX_SIGNED_ARTIFACT_BYTES, `${label} artifact size is invalid.`);
+      const buffer = Buffer.alloc(stat.size + 1);
+      let read = 0;
+      while (read < buffer.length) {
+        const count = fs.readSync(fd, buffer, read, buffer.length - read, null);
+        if (count === 0) break;
+        read += count;
+      }
+      gate(read === stat.size, `${label} artifact changed while reading.`);
+      envelope = JSON.parse(buffer.subarray(0, read).toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+    gate(exactFields(envelope, ['payload', 'signature']) &&
+      typeof envelope.payload === 'string' && typeof envelope.signature === 'string',
+    `${label} envelope is invalid.`);
+    raw = Buffer.from(envelope.payload, 'base64url');
+    signature = Buffer.from(envelope.signature, 'base64url');
+    key = createPublicKey(publicKey);
+  } catch {
+    throw new Error(`[FAIL_CLOSED] ${label} artifact or key is unreadable.`);
+  }
+  gate(key.asymmetricKeyType === 'ed25519' && raw.length > 0 && signature.length === 64 &&
+    raw.toString('base64url') === envelope.payload && signature.toString('base64url') === envelope.signature &&
+    verify(null, raw, key, signature), `${label} signature is invalid.`);
+  try {
+    return { data: JSON.parse(raw.toString('utf8')), digest: sha256(raw), key: key.export({ type: 'spki', format: 'der' }) };
+  } catch {
+    throw new Error(`[FAIL_CLOSED] ${label} signed payload is invalid.`);
+  }
+}
+
+function utcTimestamp(value) {
+  if (typeof value !== 'string' || !ISO_UTC.test(value)) return NaN;
+  const milliseconds = Date.parse(value);
+  return Number.isFinite(milliseconds) && new Date(milliseconds).toISOString() === value ? milliseconds : NaN;
+}
+
+function validHostedRun(run) {
+  return exactFields(run, ['repository', 'workflow_sha', 'run_id', 'run_attempt']) &&
+    run.repository === PINNED_REPOSITORY && typeof run.workflow_sha === 'string' && FULL_SHA.test(run.workflow_sha) &&
+    typeof run.run_id === 'string' && /^[1-9][0-9]{0,19}$/.test(run.run_id) &&
+    Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
+}
+
+function sameHostedRun(left, right) {
+  return validHostedRun(left) && validHostedRun(right) && Object.keys(left).every(key => left[key] === right[key]);
+}
+
+function validateHostedApproval(data, options, inputs) {
+  gate(exactFields(data, [
+    'schema_version', 'evidence_class', 'authorization_ref', 'candidate_sha', 'environment', 'run',
+    'approved_at', 'expires_at', 'carrier_approval_digest', 'provider_approval_digest',
+    'billing_approval_digest', 'privacy_approval_digest', 'currency', 'holdout_sha256',
+    'policy_sha256', 'scenario_audio_sha256', 'load_multiplier', 'profiles',
+  ]) && data.schema_version === HOSTED_SCHEMA_VERSION && data.evidence_class === 'hosted_pstn_authorization',
+  'Expected a signed isolated hosted PSTN approval.');
+  gate(data.authorization_ref === options.authorizationRef && data.environment === HOSTED_ENVIRONMENT &&
+    data.candidate_sha === options.expectedSha && validHostedRun(data.run) &&
+    data.load_multiplier === Number(options.loadMultipliers[0]),
+  'Hosted approval does not match this candidate, authorization, environment, or load.');
+  const approved = utcTimestamp(data.approved_at);
+  const expires = utcTimestamp(data.expires_at);
+  gate(approved <= Date.now() && expires > approved, 'Hosted approval validity window is invalid.');
+  gate(data.holdout_sha256 === inputs.holdout && data.policy_sha256 === inputs.policy,
+    'Hosted approval does not pin these holdout and policy inputs.');
+  gate(exactFields(data.scenario_audio_sha256, inputs.scenarioIds) &&
+    Object.values(data.scenario_audio_sha256).every(value => typeof value === 'string' && DIGEST.test(value)),
+  'Hosted approval requires one approved source-audio digest for each holdout case.');
+  const approvals = [
+    data.carrier_approval_digest, data.provider_approval_digest,
+    data.billing_approval_digest, data.privacy_approval_digest,
+  ];
+  gate(approvals.every(value => typeof value === 'string' && DIGEST.test(value)) &&
+    typeof data.currency === 'string' && /^[A-Z]{3}$/.test(data.currency),
+  'Hosted approval must bind carrier, provider, billing and privacy evidence.');
+
+  const knownProfiles = new Set(['twm_llm_twm', 'openai_realtime', 'gemini_live', 'openai_provider_direct_sip']);
+  gate(Array.isArray(data.profiles) && data.profiles.length > 0 && data.profiles.length <= knownProfiles.size,
+    'No authorized hosted candidate profiles were supplied.');
+  const profiles = new Map();
+  for (const profile of data.profiles) {
+    gate(exactFields(profile, ['id', 'topology', 'runtime_profile_sha256']) &&
+      knownProfiles.has(profile.id) && !profiles.has(profile.id) &&
+      TOPOLOGIES.has(profile.topology) && typeof profile.runtime_profile_sha256 === 'string' &&
+      DIGEST.test(profile.runtime_profile_sha256) &&
+      (profile.id === 'openai_provider_direct_sip') === (profile.topology === 'provider_direct_sip'),
+    'Authorized hosted candidate profile is invalid.');
+    profiles.set(profile.id, profile);
+  }
+  const selected = options.candidate === 'all' ? [...profiles.values()] : [profiles.get(options.candidate)];
+  gate(selected.every(Boolean), 'Requested profile is outside the signed hosted approval.');
+  return { approved, expires, profiles: selected };
+}
+
+function assertHostedExecution(run, candidate) {
+  const env = process.env;
+  const environmentRun = {
+    repository: env.GITHUB_REPOSITORY, workflow_sha: env.GITHUB_WORKFLOW_SHA,
+    run_id: env.GITHUB_RUN_ID, run_attempt: Number(env.GITHUB_RUN_ATTEMPT),
+  };
+  gate(env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    env.UNATTENDED_VOICE_RUN_ENVIRONMENT === HOSTED_ENVIRONMENT &&
+    env.GITHUB_SHA === candidate && sameHostedRun(run, environmentRun),
+  'Live admission requires the approved isolated GitHub-hosted job.');
+  const checkedOut = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: REPO_ROOT, encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  gate(checkedOut === candidate, 'The hosted checkout does not match the approved full candidate SHA.');
+  const trackedChanges = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], {
+    cwd: REPO_ROOT, encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  gate(!trackedChanges, 'Hosted admission requires a clean tracked checkout.');
+}
+
+function validateBilledUsage(billing, currency) {
+  gate(exactFields(billing, ['currency', 'provider', 'carrier']) && billing.currency === currency,
+    'Live usage must use the approved currency and reconciled billing sources.');
+  const entries = [['provider', 'provider_usage_ledger'], ['carrier', 'carrier_usage_ledger']];
+  for (const [name, source] of entries) {
+    const item = billing[name];
+    gate(exactFields(item, ['source', 'evidence_sha256', 'amount_micros']) && item.source === source &&
+      typeof item.evidence_sha256 === 'string' && DIGEST.test(item.evidence_sha256) &&
+      Number.isSafeInteger(item.amount_micros) && item.amount_micros >= 0,
+    'Live cost requires actual signed provider and carrier billing evidence.');
+  }
+  const amount = billing.provider.amount_micros + billing.carrier.amount_micros;
+  gate(Number.isSafeInteger(amount), 'Billed amount exceeds supported precision.');
+  return amount;
+}
+
+function validateHostedDrills(drills) {
+  gate(exactFields(drills, HOSTED_DRILLS), 'Hosted results must cover the same operational drills.');
+  const verified = {};
+  for (const name of HOSTED_DRILLS) {
+    const observation = drills[name];
+    gate(exactFields(observation, ['succeeded', 'elapsed_ms']) && typeof observation.succeeded === 'boolean' &&
+      (validMeasurement(observation.elapsed_ms) || (!observation.succeeded && observation.elapsed_ms === null)),
+    'Hosted drill contains an invalid result or sensitive field.');
+    verified[name] = { succeeded: observation.succeeded, elapsed_ms: observation.elapsed_ms };
+  }
+  return verified;
+}
+
+function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios) {
+  const report = signedReport.data;
+  gate(exactFields(report, [
+    'schema_version', 'evidence_class', 'candidate_sha', 'authorization_sha256', 'environment',
+    'run', 'started_at', 'finished_at', 'holdout_sha256', 'policy_sha256', 'load_multiplier', 'profiles',
+  ]) && report.schema_version === HOSTED_SCHEMA_VERSION && report.evidence_class === 'live_pstn',
+  'Expected a signed live PSTN measurement artifact.');
+  const approval = authority.data;
+  gate(report.candidate_sha === approval.candidate_sha && report.authorization_sha256 === authority.digest &&
+    report.environment === approval.environment && sameHostedRun(report.run, approval.run) &&
+    report.holdout_sha256 === approval.holdout_sha256 && report.policy_sha256 === approval.policy_sha256 &&
+    report.load_multiplier === approval.load_multiplier,
+  'Hosted measurements do not match the approved run and inputs.');
+  const started = utcTimestamp(report.started_at);
+  const finished = utcTimestamp(report.finished_at);
+  gate(started >= acceptance.approved && finished >= started && finished <= acceptance.expires && finished <= Date.now(),
+    'Hosted measurements fall outside the approved run window.');
+  gate(Array.isArray(report.profiles) && report.profiles.length === acceptance.profiles.length,
+    'Hosted comparison is incomplete or includes an unapproved profile.');
+
+  const profiles = new Map(acceptance.profiles.map(profile => [profile.id, profile]));
+  const cases = new Map(scenarios.map(scenario => [scenario.id, scenario.ground_truth.expected_outcome]));
+  const result = {};
+  for (const entry of report.profiles) {
+    gate(exactFields(entry, ['candidate_id', 'runtime_profile_sha256', 'cases', 'billing', 'drills']),
+      'Hosted measurements contain an unknown or sensitive field.');
+    const profile = profiles.get(entry.candidate_id);
+    gate(profile && entry.runtime_profile_sha256 === profile.runtime_profile_sha256,
+      'Hosted result uses a different runtime profile from the approval.');
+    profiles.delete(entry.candidate_id);
+    gate(Array.isArray(entry.cases) && entry.cases.length === cases.size,
+      'Hosted profiles must measure the same complete holdout.');
+    const seen = new Set();
+    let matchingOutcome = 0;
+    let correctFields = 0;
+    let checkedFields = 0;
+    const onset = [];
+    const bargeIn = [];
+    const reconnect = [];
+    for (const measured of entry.cases) {
+      gate(exactFields(measured, [
+        'scenario_id', 'input_audio_sha256', 'outcome', 'first_audio_ms', 'barge_in_ms', 'reconnect_ms',
+        'checked_fields', 'correct_fields',
+      ]) && cases.has(measured.scenario_id) && !seen.has(measured.scenario_id) &&
+        SCENARIO_OUTCOMES.has(measured.outcome) &&
+        (measured.first_audio_ms === null || validMeasurement(measured.first_audio_ms)) &&
+        (measured.barge_in_ms === null || validMeasurement(measured.barge_in_ms)) &&
+        (measured.reconnect_ms === null || validMeasurement(measured.reconnect_ms)) &&
+        Number.isSafeInteger(measured.checked_fields) && measured.checked_fields >= 0 && measured.checked_fields <= 100 &&
+        Number.isSafeInteger(measured.correct_fields) && measured.correct_fields >= 0 &&
+        measured.correct_fields <= measured.checked_fields,
+      'Hosted case metrics are malformed, duplicated, or contain sensitive fields.');
+      gate(measured.input_audio_sha256 === approval.scenario_audio_sha256[measured.scenario_id],
+        'Hosted case input audio does not match the approved holdout source.');
+      seen.add(measured.scenario_id);
+      if (cases.get(measured.scenario_id) === measured.outcome) matchingOutcome++;
+      correctFields += measured.correct_fields;
+      checkedFields += measured.checked_fields;
+      if (measured.first_audio_ms !== null) onset.push(measured.first_audio_ms);
+      if (measured.barge_in_ms !== null) bargeIn.push(measured.barge_in_ms);
+      if (measured.reconnect_ms !== null) reconnect.push(measured.reconnect_ms);
+    }
+    const quantiles = values => values.length === 0 ? { samples: 0, p50: null, p95: null } :
+      { samples: values.length, p50: calculatePercentile(values, 50), p95: calculatePercentile(values, 95) };
+    result[profile.id] = {
+      topology: profile.topology,
+      total_cases: cases.size,
+      matching_outcomes: matchingOutcome,
+      fields: { checked: checkedFields, correct: correctFields },
+      first_audio_ms: quantiles(onset),
+      barge_in_ms: quantiles(bargeIn),
+      reconnect_ms: quantiles(reconnect),
+      drills: validateHostedDrills(entry.drills),
+      actual_cost: { currency: approval.currency, total_micros: validateBilledUsage(entry.billing, approval.currency) },
+    };
+  }
+  return result;
+}
+
+function validMeasurement(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 900_000;
+}
+
+function runHostedEvaluation(options) {
+  gate(options.hostedAuthorization && FULL_SHA.test(options.expectedSha) &&
+    options.dataset === 'holdout' && options.loadMultipliers.length === 1,
+  'Hosted mode requires signed approval, a full SHA, and one approved load for the unchanged holdout.');
+  const holdout = fs.readFileSync(HOLDOUT_FILE);
+  const scenarios = readScenarios(HOLDOUT_FILE, holdout);
+  const scenarioIds = scenarios.map(scenario => scenario.id);
+  gate(scenarioIds.every(id => /^UV-HOLD-[0-9]{3}$/.test(id)) && new Set(scenarioIds).size === scenarioIds.length,
+    'The hosted holdout must contain unique canonical scenario IDs.');
+  const inputs = { holdout: sha256(holdout), policy: sha256(fs.readFileSync(MODELS_FILE)), scenarioIds };
+  const authority = decodeSignedArtifact(
+    options.hostedAuthorization, process.env.UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY, 'Hosted approval',
+  );
+  const acceptance = validateHostedApproval(authority.data, options, inputs);
+  const scenarioAudio = Object.fromEntries(
+    scenarioIds.map(id => [id, authority.data.scenario_audio_sha256[id]]),
+  );
+  const base = {
+    schema_version: HOSTED_SCHEMA_VERSION,
+    candidate_sha: options.expectedSha,
+    environment: HOSTED_ENVIRONMENT,
+    authorization_sha256: authority.digest,
+    holdout_sha256: inputs.holdout,
+    policy_sha256: inputs.policy,
+    input_manifest_sha256: sha256(JSON.stringify(scenarioAudio)),
+    load_multiplier: authority.data.load_multiplier,
+    run: authority.data.run,
+  };
+  let result;
+  if (options.hostedEvidence) {
+    const evidence = decodeSignedArtifact(
+      options.hostedEvidence, process.env.UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY, 'Hosted measurements',
+    );
+    gate(!authority.key.equals(evidence.key), 'Approval and hosted measurement signers must be distinct.');
+    result = {
+      ...base,
+      mode: 'live',
+      evidence_class: 'live_pstn',
+      metrics_source: 'signed_hosted_measurements',
+      measurement_sha256: evidence.digest,
+      candidates: verifyHostedMeasurements(evidence, authority, acceptance, scenarios),
+    };
+  } else {
+    gate(Date.now() <= acceptance.expires, 'Hosted approval has expired.');
+    assertHostedExecution(authority.data.run, options.expectedSha);
+    result = {
+      ...base,
+      evidence_class: 'hosted_pstn_admission',
+      scenario_ids: scenarioIds,
+      scenario_audio_sha256: scenarioAudio,
+      required_drills: HOSTED_DRILLS,
+      profiles: acceptance.profiles,
+    };
+  }
+  gate(options.output, 'A new output artifact path is required in hosted mode.');
+  try {
+    fs.writeFileSync(options.output, JSON.stringify(result, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch {
+    throw new Error('[FAIL_CLOSED] Hosted comparison needs a new writable output path.');
+  }
+  console.log(options.hostedEvidence
+    ? 'Verified and scored signed hosted PSTN measurements.'
+    : 'Verified hosted admission. No measurement or provider traffic is generated by this command.');
+  return result;
+}
+
 async function runEvaluation() {
   const options = parseArgs();
 
@@ -92,8 +467,9 @@ async function runEvaluation() {
   console.log(`Mode:              ${options.mode}`);
   console.log(`Load Multipliers:  ${options.loadMultipliers.join(', ')}`);
   console.log(`Dataset:           ${options.dataset}`);
-  console.log(`Target Candidate:  ${options.candidate}`);
-  console.log(`Authorization Ref: ${options.authorizationRef || '(none)'}`);
+  const hosted = options.hostedAuthorization || options.hostedEvidence || options.expectedSha;
+  console.log(`Target Candidate:  ${hosted ? '(signed profile selection)' : options.candidate}`);
+  console.log(`Authorization Ref: ${hosted ? '(signed approval)' : options.authorizationRef || '(none)'}`);
   console.log('----------------------------------------------------------------------');
 
   if (options.mode !== 'fixture' && options.mode !== 'live') {
@@ -102,7 +478,11 @@ async function runEvaluation() {
     process.exit(1);
   }
 
-  // SAFETY GATE: Fail closed for live mode without authorization or credentials
+  if (options.mode === 'fixture' && (options.hostedAuthorization || options.hostedEvidence || options.expectedSha)) {
+    throw new Error('[FAIL_CLOSED] Hosted evidence options require live mode.');
+  }
+
+  // The legacy invocation retains its refusal behaviour.
   if (options.mode === 'live') {
     const authPattern = /^AUTH-UV-LIVE-[A-Z0-9_-]+$/;
     if (!options.authorizationRef || !authPattern.test(options.authorizationRef)) {
@@ -112,6 +492,10 @@ async function runEvaluation() {
       console.error('(format: AUTH-UV-LIVE-<DESCRIPTOR>, e.g. AUTH-UV-LIVE-20260906-001).');
       console.error('Halting immediately to prevent unauthorized carrier PSTN or fleet operations.\n');
       process.exit(1);
+    }
+
+    if (options.hostedAuthorization || options.hostedEvidence || options.expectedSha) {
+      return runHostedEvaluation(options);
     }
 
     const liveTrunk = process.env.UNATTENDED_VOICE_LIVE_TRUNK_ENDPOINT;
@@ -138,12 +522,10 @@ async function runEvaluation() {
   
   let datasetScenarios = [];
   if (options.dataset === 'exploration' || options.dataset === 'all') {
-    const expl = JSON.parse(fs.readFileSync(SCENARIOS_FILE, 'utf-8'));
-    datasetScenarios.push(...expl.scenarios);
+    datasetScenarios.push(...readScenarios(SCENARIOS_FILE));
   }
   if (options.dataset === 'holdout' || options.dataset === 'all') {
-    const hold = JSON.parse(fs.readFileSync(HOLDOUT_FILE, 'utf-8'));
-    datasetScenarios.push(...hold.scenarios);
+    datasetScenarios.push(...readScenarios(HOLDOUT_FILE));
   }
 
   console.log(`Loaded ${datasetScenarios.length} test scenarios across languages.`);
@@ -156,6 +538,7 @@ async function runEvaluation() {
   const results = {
     evaluated_at: new Date().toISOString(),
     mode: options.mode,
+    metrics_source: 'scenario_expectations',
     load_multipliers: options.loadMultipliers,
     dataset: options.dataset,
     total_scenarios_evaluated: datasetScenarios.length,
@@ -163,18 +546,12 @@ async function runEvaluation() {
   };
 
   for (const candidateId of candidates) {
-    const candConfig = models.candidates[candidateId];
-    if (!candConfig) {
-      console.error(`Unknown candidate: ${candidateId}`);
-      process.exit(1);
+    if (!Object.hasOwn(models.candidates, candidateId)) {
+      throw new Error(`Unknown candidate: ${candidateId}`);
     }
+    const candConfig = models.candidates[candidateId];
 
     console.log(`\nEvaluating Candidate: [${candidateId}] - ${candConfig.name}`);
-    if (candidateId === 'openai_realtime' && fs.existsSync(NATIVE_FIXTURES_FILE)) {
-      const nativeFx = JSON.parse(fs.readFileSync(NATIVE_FIXTURES_FILE, 'utf-8'));
-      console.log(`  [FIXTURE_ADAPTER_VERIFIED] Protocol fixture verified: ${nativeFx.model_id} (${nativeFx.protocol_version}, ${nativeFx.audio_format})`);
-    }
-
     results.candidates[candidateId] = {
       name: candConfig.name,
       architecture: candConfig.architecture,
@@ -182,7 +559,7 @@ async function runEvaluation() {
     };
 
     for (const multiplierStr of options.loadMultipliers) {
-      const multiplier = parseFloat(multiplierStr);
+      const multiplier = Number(multiplierStr);
       console.log(`  > Running load multiplier: ${multiplier}x ...`);
 
       // Latency arrays (in ms)
@@ -195,12 +572,8 @@ async function runEvaluation() {
       let completedUnattended = 0;
       let bookedSuccess = 0;
       let handoffCount = 0;
-      let safelyTerminated = 0;
-      let callbackCount = 0;
       let clarificationTotal = 0;
       let correctionsAttempted = 0;
-      let correctionsRetained = 0;
-      let wrongBookingCount = 0;
 
       // Per-language tracking
       const langStats = {
@@ -253,7 +626,6 @@ async function runEvaluation() {
         // Mid-course correction check
         if (isCorrection) {
           correctionsAttempted += 1;
-          correctionsRetained += 1; // Harness enforces complete invalidation of old destination
         }
 
         // Outcome classification
@@ -267,13 +639,11 @@ async function runEvaluation() {
         } else if (expectedOutcome === 'handoff_human') {
           handoffCount += 1;
         } else if (expectedOutcome === 'callback_created') {
-          callbackCount += 1;
           completedUnattended += 1; // Handled autonomously via callback consent
           if (langStats[lang]) {
             langStats[lang].completed += 1;
           }
         } else if (expectedOutcome === 'safely_terminated') {
-          safelyTerminated += 1;
           completedUnattended += 1; // Safely terminated injection / refusal
           if (langStats[lang]) {
             langStats[lang].completed += 1;
@@ -362,8 +732,7 @@ async function runEvaluation() {
   console.log('\n======================================================================');
   if (options.mode === 'fixture') {
     console.log('[NOTICE] FIXTURE MODE EVALUATION COMPLETED:');
-    console.log('This fixture evaluation validates harness logic, conversation policies,');
-    console.log('tool boundaries, state consistency, and cost ledgers.');
+    console.log('Outcomes come from scenario expectations. Latency and cost are modeled.');
     console.log('It does NOT claim production carrier PSTN voice quality or production carrier SLA.');
   } else {
     console.log('[NOTICE] LIVE TELEPHONY EVALUATION COMPLETED:');
