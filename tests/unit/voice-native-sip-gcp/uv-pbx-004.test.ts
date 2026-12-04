@@ -144,6 +144,52 @@ describe("UV-PBX-004: carrier readiness and drain", () => {
     await expect(worker.drain()).resolves.toMatchObject({ timedOut: false });
   });
 
+  it("passes a new carrier event only to the ready secondary when primary drains", async () => {
+    let primaryHasPendingWork = true;
+    const primary = makeGateway(() => primaryHasPendingWork, 500);
+    const secondary = makeGateway();
+    const inbound = JSON.stringify({
+      type: "StasisStart",
+      application: "fixture-voice",
+      args: ["fixture-did"],
+      channel: { id: "secondary-new-call", name: "PJSIP/fixture-carrier-new" },
+    });
+    try {
+      primary.gateway.start();
+      secondary.gateway.start();
+      primary.fire("open");
+      expect(primary.request("/ready").status).toBe(200);
+      expect(secondary.request("/ready").status).toBe(503);
+
+      secondary.fire("open");
+      expect(secondary.request("/ready").status).toBe(200);
+      expect(primary.request("/drain", "POST").status).toBe(202);
+      expect(primary.request("/ready").status).toBe(503);
+
+      primary.fire("message", inbound);
+      secondary.fire("message", inbound);
+
+      expect(primary.admitCall).not.toHaveBeenCalled();
+      expect(primary.hangupChannel).toHaveBeenCalledExactlyOnceWith("secondary-new-call");
+      expect(secondary.admitCall).toHaveBeenCalledExactlyOnceWith({
+        providerAccountId: "fixture-carrier",
+        dnis: "fixture-did",
+        providerCallId: "secondary-new-call",
+      });
+      // The fixture authority rejects admission without establishing live media.
+      await vi.waitFor(() =>
+        expect(secondary.hangupChannel).toHaveBeenCalledExactlyOnceWith("secondary-new-call"),
+      );
+      expect(secondary.request("/ready").status).toBe(200);
+      primaryHasPendingWork = false;
+      await expect(primary.worker.drain()).resolves.toMatchObject({ timedOut: false });
+    } finally {
+      primaryHasPendingWork = false;
+      primary.gateway.stop();
+      secondary.gateway.stop();
+    }
+  });
+
   it("recovers ARI readiness with bounded reconnect backoff, isolates stale sockets, and cancels scheduling on stop()", () => {
     vi.useFakeTimers();
     type SyntheticSocket = PbxWebSocketLike & {

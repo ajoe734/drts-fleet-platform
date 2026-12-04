@@ -28,10 +28,13 @@ Gateway 的 `/health` 是程序 liveness。設定 PBX 後，`/ready` 在 ARI 已
 
 使用 `planVoicePbxFailover` 驗證兩個獨立 zone、不同 SIP/RTP 位址、各自的靜態位址與 DNS 資源名稱、相符媒體契約及固定的回退版本。備援與回退都使用事前批准的映像 digest、Asterisk 版本／來源 hash、設定版本、路由版本與線路 scope。復原時仍讓新呼入停在已驗證的節點，在受影響節點確認 `/ready`、Carrier OPTIONS、測試通話雙向媒體、已記錄的交易 receipt 與錄音讀回，再由當班核准逐步移回新呼入。回退時保留原通話 journal、錄音物件與 receipt，按事故單記錄版本、UTC 時間、操作者、決策和結果。
 
-需要回撥時使用現有人工工作台，沿用原有 session、resource scope 與已驗證客戶同意。透過 `POST /voice/sessions/:sessionId/callbacks` 的既有 idempotency key 與 `GET /voice/callback-receipts` 查明建立結果，確保同一回撥只建立一次。未取得客戶同意、權限或 receipt 時，保留人工待辦。事故證據只引用內部 case ID、指標與授權證據索引。電話號碼、錄音內容、認證資料與原始 consent 留在各自受控系統。
+需要回撥時使用現有人工工作台，沿用原有 session、resource scope 與已驗證客戶同意。以原 `Idempotency-Key` 送出 `POST /api/voice/sessions/:sessionId/callbacks`。若回應遺失，使用 `GET /api/voice/callback-receipts?actionKey=<URL-encoded key>` 查詢，將 `<voiceSessionId>:create_callback:<original-idempotency-key>` 整段作為 `actionKey` 編碼後傳入。保留原 key 查明建立結果，確保同一回撥只建立一次。未取得客戶同意、權限或 receipt 時，保留人工待辦。事故證據只引用內部 case ID、指標與授權證據索引。電話號碼、錄音內容、認證資料與原始 consent 留在各自受控系統。
 
 ## Offline verification
 
 - 在含相同基準版的隔離 worktree 執行 `timeout 180s pnpm exec vitest run tests/unit/voice-native-sip-gcp/uv-pbx-004.test.ts`、Worker typecheck 和 `git diff --check`。
 - 執行 `promtool check rules infra/monitoring/voice-pbx-alerts.yaml` 與 `promtool test rules infra/monitoring/voice-pbx-alerts.test.yaml`，核對穩定 1 分鐘才告警、排空抑制 ARI 告警，以及不同監控目標不串用。
+- `uv-pbx-004.test.ts` 以兩個獨立 Gateway 的 ARI fixture 驗證主節點排空會拒絕新事件，備援在 readiness 通過後才接收新呼入。兩邊的錄音與通話狀態仍各自管理。電信商實際切換與媒體證據留在核准後的 hosted 演練。
+- `uv-native-003.test.ts` 驗證缺少有效 provider 完成事件時不送建單，以及只播報已匹配的 durable receipt。`uv-exec-015.test.ts` 重播提交確認逾時／結果不明後的查詢流程，驗證重用同一 receipt。
+- `uv-rec-002.test.ts` 注入儲存讀取故障，驗證不寫入最終封存紀錄也不產生 finalized 事件。`uv-pbx-003-callback.test.ts` 驗證同意與 receipt 原子寫入、寫入失敗回復，以及接手後重播已接受的回撥。
 - 離線證據記錄 ARI transport、HTTP readiness、drain 與 immutable recording fixture 的真實執行路徑。需要電信商或雲端的證據，引用外部驗收項和具名核准後的實驗紀錄。
