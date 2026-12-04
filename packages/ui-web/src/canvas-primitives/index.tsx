@@ -149,6 +149,13 @@ export interface ShellProps {
   avatarLabel?: ReactNode;
   headerControls?: ReactNode;
   style?: CSSProperties;
+  /**
+   * Opt-in: below 480px, hide the fixed sidebar column and let the header
+   * (breadcrumb, then controls) wrap onto additional rows instead of being
+   * squeezed and clipped by the shell's own `overflow: hidden`. Off by
+   * default so existing desktop-only consoles keep their current layout.
+   */
+  responsiveHeader?: boolean;
 }
 
 function isItemActive(
@@ -310,6 +317,7 @@ export function Shell({
   avatarLabel = "YL",
   headerControls,
   style,
+  responsiveHeader = false,
 }: ShellProps) {
   const theme = resolveTheme(providedTheme);
   const resolvedBrandLabel = brandLabel ?? "DRTS";
@@ -320,6 +328,9 @@ export function Shell({
 
   return (
     <div
+      className={
+        responsiveHeader ? "canvas-shell canvas-shell--responsive" : "canvas-shell"
+      }
       style={{
         width: "100%",
         height: "100%",
@@ -334,7 +345,33 @@ export function Shell({
         ...style,
       }}
     >
+      {responsiveHeader ? (
+        <style>{`
+          @media (max-width: 480px) {
+            .canvas-shell--responsive {
+              grid-template-columns: 0 1fr !important;
+              grid-template-rows: auto 1fr !important;
+            }
+            .canvas-shell--responsive > .canvas-shell__aside {
+              display: none !important;
+            }
+            .canvas-shell--responsive > .canvas-shell__header {
+              height: auto !important;
+              min-height: 46px !important;
+              flex-wrap: wrap !important;
+              row-gap: 6px !important;
+              padding: 6px 12px !important;
+            }
+            .canvas-shell--responsive > .canvas-shell__header .canvas-shell__header-controls {
+              flex-wrap: wrap !important;
+              justify-content: flex-end !important;
+              row-gap: 6px !important;
+            }
+          }
+        `}</style>
+      ) : null}
       <aside
+        className="canvas-shell__aside"
         style={{
           gridRow: "1 / 3",
           background: theme.surface,
@@ -496,6 +533,7 @@ export function Shell({
       </aside>
 
       <header
+        className="canvas-shell__header"
         style={{
           gridColumn: 2,
           gridRow: 1,
@@ -551,7 +589,10 @@ export function Shell({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div
+          className="canvas-shell__header-controls"
+          style={{ display: "flex", alignItems: "center", gap: 8 }}
+        >
           {headerControls ?? (
             <>
               <SearchBox

@@ -78,6 +78,7 @@ export function PortalShell({
           ...(activeItem ? [activeItem.label] : []),
         ]}
         hideEnv
+        responsiveHeader
         style={{ height: "100dvh", minHeight: "100dvh" }}
         headerControls={
           <>
