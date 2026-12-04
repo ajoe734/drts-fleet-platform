@@ -15,7 +15,6 @@ export {
 export {
   collectNativeVoiceComparison,
   NativeVoiceCollectorError,
-  projectProfileMeasurementsForHostedExecutor,
   sha256Hex,
   validateHostedAdmissionPlanForCollector,
   type CollectNativeVoiceComparisonOptions,
@@ -36,9 +35,6 @@ export {
   type ComparisonTopology,
   type FixtureComparisonCollectionReport,
   type HostedAdmissionPlanInput,
-  type HostedBillingLedgerEntry,
-  type HostedProfileMeasurementEntry,
-  type HostedReconciledBilling,
   type NativeVoiceCollectorErrorCode,
   type PendingHostedExternalFields,
 } from "./comparison-collector";

@@ -289,8 +289,14 @@ function assertHostedExecution(run, candidate) {
   gate(!trackedChanges, 'Hosted admission requires a clean tracked checkout.');
 }
 
-function validateBilledUsage(billing, currency, ledgerKeys) {
-  // Source-ledger binding (UV-NATIVE-004 R2): the hosted executor alone is
+function measurementDigest(entry) {
+  return sha256(Buffer.from(JSON.stringify({ cases: entry.cases, drills: entry.drills })));
+}
+
+function validateBilledUsage(entry, binding, ledgerKeys) {
+  const { currency } = binding;
+  const billing = entry.billing;
+  // Source-ledger binding (UV-NATIVE-004 R2/R3): the hosted executor alone is
   // never a trusted party for provider/carrier billing amounts. Each side
   // must be an independently signed attestation, verified here against its
   // own trusted public key -- distinct from each other and from the
@@ -309,13 +315,30 @@ function validateBilledUsage(billing, currency, ledgerKeys) {
   ];
   const resolved = {};
   const signerKeys = [];
+  const expectedMeasurementSha256 = measurementDigest(entry);
   for (const [name, source, keyPem] of entries) {
     const verified = verifySignedEnvelope(billing[name], keyPem, `${name} billing ledger`);
     const item = verified.data;
-    gate(exactFields(item, ['source', 'evidence_sha256', 'amount_micros']) && item.source === source &&
+    // Each ledger attestation must bind the exact approved run, candidate,
+    // and authorization, the exact profile it is for, and a deterministic
+    // digest of that profile's own ordered case/audio measurements and
+    // drills -- a signed attestation issued for one run/profile/measurement
+    // set can never be replayed against a different comparison, candidate,
+    // or tampered case data (UV-NATIVE-004 R3).
+    gate(exactFields(item, [
+      'source', 'evidence_sha256', 'amount_micros', 'run', 'candidate_sha',
+      'authorization_sha256', 'candidate_id', 'runtime_profile_sha256', 'measurement_sha256',
+    ]) && item.source === source &&
       typeof item.evidence_sha256 === 'string' && DIGEST.test(item.evidence_sha256) &&
       Number.isSafeInteger(item.amount_micros) && item.amount_micros >= 0,
     'Live cost requires actual independently signed provider and carrier billing evidence.');
+    gate(sameHostedRun(item.run, binding.run) &&
+      item.candidate_sha === binding.candidateSha &&
+      item.authorization_sha256 === binding.authorizationSha256 &&
+      item.candidate_id === entry.candidate_id &&
+      item.runtime_profile_sha256 === entry.runtime_profile_sha256 &&
+      item.measurement_sha256 === expectedMeasurementSha256,
+    'Billing ledger attestation does not bind the exact approved run, candidate, profile, and measurement.');
     resolved[name] = item;
     signerKeys.push(verified.key);
   }
@@ -414,7 +437,15 @@ function verifyHostedMeasurements(signedReport, authority, acceptance, scenarios
       barge_in_ms: quantiles(bargeIn),
       reconnect_ms: quantiles(reconnect),
       drills: validateHostedDrills(entry.drills),
-      actual_cost: { currency: approval.currency, total_micros: validateBilledUsage(entry.billing, approval.currency, ledgerKeys) },
+      actual_cost: {
+        currency: approval.currency,
+        total_micros: validateBilledUsage(entry, {
+          currency: approval.currency,
+          run: approval.run,
+          candidateSha: approval.candidate_sha,
+          authorizationSha256: report.authorization_sha256,
+        }, ledgerKeys),
+      },
     };
   }
   return result;

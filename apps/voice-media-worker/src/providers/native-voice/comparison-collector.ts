@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { VoiceToolProposal } from "@drts/contracts";
 
@@ -12,9 +11,6 @@ import type { RealtimeToolDefinition } from "./types";
 
 const CANONICAL_SCENARIO_ID = /^UV-HOLD-[0-9]{3}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
-const FULL_SHA_HEX = /^[a-f0-9]{40}$/;
-const CURRENCY_CODE = /^[A-Z]{3}$/;
-const HOSTED_RUN_ENVIRONMENT = "isolated-pstn";
 const MAX_MEASUREMENT_MS = 900_000;
 const MAX_CHECKED_FIELDS = 100;
 const DEFAULT_FRAME_BYTES = 160; // 20 ms of 8 kHz G.711 μ-law telephony audio
@@ -53,8 +49,6 @@ export type NativeVoiceCollectorErrorCode =
   | "COLLECTOR_INVALID_PROFILE"
   | "COLLECTOR_INVALID_TOOL_POLICY"
   | "COLLECTOR_INVALID_ADMISSION_PLAN"
-  | "COLLECTOR_INVALID_BILLING"
-  | "COLLECTOR_NOT_HOSTED_EXECUTION"
   | "COLLECTOR_NEGATIVE_ELAPSED_MS";
 
 export class NativeVoiceCollectorError extends Error {
@@ -166,21 +160,6 @@ export interface ComparisonCandidateRunner {
   ) => "pending" | "succeeded" | "rejected";
 }
 
-/**
- * Identifies the single isolated, GitHub-hosted job authorized to produce
- * genuine hosted PSTN measurements, mirroring
- * `unattended-voice-eval.mjs`'s `assertHostedExecution`. Required by
- * `projectProfileMeasurementsForHostedExecutor` so that a profile collected
- * in-process against synthetic fixture sockets can never be projected into
- * a hosted-evidence entry outside the approved hosted environment.
- */
-export interface HostedExecutionEnvironment {
-  /** Full 40-hex candidate SHA this process must have checked out. */
-  readonly candidateSha: string;
-  /** Directory to verify the git checkout in; defaults to `process.cwd()`. */
-  readonly cwd?: string;
-}
-
 export interface HostedAdmissionPlanInput {
   readonly schema_version: number;
   readonly evidence_class: string;
@@ -265,41 +244,6 @@ export interface FixtureComparisonCollectionReport {
   readonly scenario_audio_sha256: Readonly<Record<string, string>>;
   readonly profiles: readonly CollectedProfileMeasurements[];
   readonly pending_hosted_boundaries: PendingHostedExternalFields;
-}
-
-export interface HostedBillingLedgerEntry {
-  readonly source: "provider_usage_ledger" | "carrier_usage_ledger";
-  readonly evidence_sha256: string;
-  readonly amount_micros: number;
-}
-
-/**
- * An Ed25519-signed envelope over a `HostedBillingLedgerEntry` payload,
- * attested independently of the hosted executor and the approval authority
- * (i.e. by the provider's or carrier's own billing system). This is the
- * "source-ledger binding" the final eval gate
- * (`operations/verification/unattended-voice-eval.mjs`'s
- * `validateBilledUsage`) verifies against a dedicated trusted public key per
- * side -- a single signer (e.g. the hosted executor alone) can no longer
- * invent `amount_micros`/`evidence_sha256` for either side.
- */
-export interface SignedLedgerAttestation {
-  readonly payload: string;
-  readonly signature: string;
-}
-
-export interface HostedReconciledBilling {
-  readonly currency: string;
-  readonly provider: SignedLedgerAttestation;
-  readonly carrier: SignedLedgerAttestation;
-}
-
-export interface HostedProfileMeasurementEntry {
-  readonly candidate_id: ComparisonCandidateId;
-  readonly runtime_profile_sha256: string;
-  readonly cases: readonly CollectedCaseMeasurement[];
-  readonly drills: CollectedDrills;
-  readonly billing: HostedReconciledBilling;
 }
 
 export interface CollectNativeVoiceComparisonOptions {
@@ -1738,195 +1682,6 @@ export async function collectNativeVoiceComparison(
       carrier_pstn_quality: "unknown_pending_live",
       nan_tw_dialect_quality: "unknown_pending_live",
       hak_tw_dialect_quality: "unknown_pending_live",
-    },
-  };
-}
-
-/**
- * Fails closed unless this process is itself the single approved isolated
- * GitHub-hosted job, mirroring `unattended-voice-eval.mjs`'s
- * `assertHostedExecution`. Without this gate, a `CollectedProfileMeasurements`
- * value produced in-process against synthetic fixture sockets (identical in
- * shape to a genuine hosted collection) could be projected and signed as
- * live PSTN evidence despite never having run outside this repository.
- */
-function assertHostedCollectionEnvironment(
-  execution: HostedExecutionEnvironment,
-): void {
-  const env = process.env;
-  if (
-    !FULL_SHA_HEX.test(execution.candidateSha) ||
-    env.GITHUB_ACTIONS !== "true" ||
-    env.RUNNER_ENVIRONMENT !== "github-hosted" ||
-    env.UNATTENDED_VOICE_RUN_ENVIRONMENT !== HOSTED_RUN_ENVIRONMENT ||
-    env.GITHUB_SHA !== execution.candidateSha
-  ) {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_NOT_HOSTED_EXECUTION",
-      "Hosted projection requires running inside the approved isolated GitHub-hosted job.",
-    );
-  }
-  let checkedOutHead: string;
-  let trackedChanges: string;
-  try {
-    checkedOutHead = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: execution.cwd ?? process.cwd(),
-      encoding: "utf8",
-      timeout: 5_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    trackedChanges = execFileSync(
-      "git",
-      ["status", "--porcelain", "--untracked-files=no"],
-      {
-        cwd: execution.cwd ?? process.cwd(),
-        encoding: "utf8",
-        timeout: 5_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    ).trim();
-  } catch {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_NOT_HOSTED_EXECUTION",
-      "Hosted projection could not verify the checked-out git state.",
-    );
-  }
-  if (checkedOutHead !== execution.candidateSha || trackedChanges !== "") {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_NOT_HOSTED_EXECUTION",
-      "Hosted projection requires a clean checkout at the approved candidate SHA.",
-    );
-  }
-}
-
-/**
- * Decodes a `SignedLedgerAttestation`'s base64url payload and checks it has
- * the shape of a `HostedBillingLedgerEntry` for `expectedSource`. This is a
- * structural sanity check only -- it fails closed on malformed input, but it
- * does *not* verify the Ed25519 signature, because this collector does not
- * hold the provider/carrier trusted public keys. Cryptographic verification
- * of the signature (the actual "source-ledger binding") happens only in the
- * final eval gate, which alone is configured with those keys.
- */
-function decodeSignedLedgerPayloadShape(
-  envelope: SignedLedgerAttestation,
-  expectedSource: "provider_usage_ledger" | "carrier_usage_ledger",
-): HostedBillingLedgerEntry {
-  let decoded: unknown;
-  try {
-    if (
-      typeof envelope?.payload !== "string" ||
-      typeof envelope?.signature !== "string" ||
-      envelope.payload.length === 0 ||
-      envelope.signature.length === 0
-    ) {
-      throw new Error("not a signed ledger attestation");
-    }
-    decoded = JSON.parse(Buffer.from(envelope.payload, "base64url").toString("utf8"));
-  } catch {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_INVALID_BILLING",
-      `Hosted projection requires an independently signed ${expectedSource} attestation.`,
-    );
-  }
-  const entry = decoded as Partial<HostedBillingLedgerEntry> | null;
-  if (
-    entry === null ||
-    typeof entry !== "object" ||
-    entry.source !== expectedSource ||
-    typeof entry.evidence_sha256 !== "string" ||
-    !SHA256_HEX.test(entry.evidence_sha256) ||
-    !Number.isSafeInteger(entry.amount_micros) ||
-    (entry.amount_micros as number) < 0
-  ) {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_INVALID_BILLING",
-      `Hosted projection requires reconciled ${expectedSource} entries.`,
-    );
-  }
-  return {
-    source: expectedSource,
-    evidence_sha256: entry.evidence_sha256,
-    amount_micros: entry.amount_micros as number,
-  };
-}
-
-/**
- * Projects a collected profile's schema-v2 `cases` and `drills` into the exact
- * per-profile entry shape expected by `operations/verification/unattended-voice-eval.mjs`
- * when an authorized hosted executor attaches reconciled provider and carrier
- * usage ledgers. Fails closed on modeled or malformed billing inputs, fails
- * closed unless this process is itself the approved isolated hosted job
- * (`assertHostedCollectionEnvironment`), and never signs or fabricates live
- * PSTN evidence from an offline fixture collection.
- */
-export function projectProfileMeasurementsForHostedExecutor(
-  profile: CollectedProfileMeasurements,
-  billing: HostedReconciledBilling,
-  execution: HostedExecutionEnvironment,
-): HostedProfileMeasurementEntry {
-  assertHostedCollectionEnvironment(execution);
-  if (
-    typeof billing.currency !== "string" ||
-    !CURRENCY_CODE.test(billing.currency)
-  ) {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_INVALID_BILLING",
-      "Hosted billing requires a 3-letter ISO currency code.",
-    );
-  }
-  const provider = decodeSignedLedgerPayloadShape(
-    billing.provider,
-    "provider_usage_ledger",
-  );
-  const carrier = decodeSignedLedgerPayloadShape(
-    billing.carrier,
-    "carrier_usage_ledger",
-  );
-  if (!Number.isSafeInteger(provider.amount_micros + carrier.amount_micros)) {
-    throw new NativeVoiceCollectorError(
-      "COLLECTOR_INVALID_BILLING",
-      "Hosted projection requires reconciled provider_usage_ledger and carrier_usage_ledger entries.",
-    );
-  }
-  return {
-    candidate_id: profile.candidate_id,
-    runtime_profile_sha256: profile.runtime_profile_sha256,
-    cases: profile.cases.map((measured) => ({
-      scenario_id: measured.scenario_id,
-      input_audio_sha256: measured.input_audio_sha256,
-      outcome: measured.outcome,
-      first_audio_ms: measured.first_audio_ms,
-      barge_in_ms: measured.barge_in_ms,
-      reconnect_ms: measured.reconnect_ms,
-      checked_fields: measured.checked_fields,
-      correct_fields: measured.correct_fields,
-    })),
-    drills: {
-      barge_in: {
-        succeeded: profile.drills.barge_in.succeeded,
-        elapsed_ms: profile.drills.barge_in.elapsed_ms,
-      },
-      reconnect: {
-        succeeded: profile.drills.reconnect.succeeded,
-        elapsed_ms: profile.drills.reconnect.elapsed_ms,
-      },
-      handoff: {
-        succeeded: profile.drills.handoff.succeeded,
-        elapsed_ms: profile.drills.handoff.elapsed_ms,
-      },
-    },
-    // The signed ledger attestations are passed through unchanged (never
-    // unwrapped into plain numbers here): the hosted executor assembling
-    // this entry is not the trusted party for provider/carrier billing, so
-    // the actual Ed25519 signature verification against each side's own
-    // trusted public key is deferred to the final eval gate
-    // (`unattended-voice-eval.mjs`'s `validateBilledUsage`), which alone
-    // holds those keys.
-    billing: {
-      currency: billing.currency,
-      provider: billing.provider,
-      carrier: billing.carrier,
     },
   };
 }

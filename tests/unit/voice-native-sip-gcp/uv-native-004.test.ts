@@ -34,7 +34,6 @@ import {
 import {
   collectNativeVoiceComparison,
   NativeVoiceCollectorError,
-  projectProfileMeasurementsForHostedExecutor,
   sha256Hex,
   validateHostedAdmissionPlanForCollector,
   type CollectorClock,
@@ -586,31 +585,55 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       authorization_sha256: approvalDigest, environment: approval.environment, run: { ...approval.run },
       started_at: at(-30_000), finished_at: at(-5_000),
       holdout_sha256: approval.holdout_sha256, policy_sha256: approval.policy_sha256, load_multiplier: approval.load_multiplier,
-      profiles: profiles.map((profile, index) => ({
-        candidate_id: profile.id,
-        runtime_profile_sha256: profile.runtime_profile_sha256,
-        cases: scenarios.map(scenario => ({
+      profiles: profiles.map((profile, index) => {
+        const cases = scenarios.map(scenario => ({
           scenario_id: scenario.id, input_audio_sha256: scenarioAudio[scenario.id],
           outcome: scenario.ground_truth.expected_outcome,
           first_audio_ms: 200 + index, barge_in_ms: null, reconnect_ms: null, checked_fields: 2, correct_fields: 2,
-        })),
-        drills: {
+        }));
+        const drills = {
           barge_in: { succeeded: true, elapsed_ms: 240 + index },
           reconnect: { succeeded: true, elapsed_ms: 900 + index },
           handoff: { succeeded: index !== 2, elapsed_ms: index === 2 ? null : 550 },
-        },
-        billing: {
-          currency: approval.currency,
-          provider: signLedgerEntry(
-            { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
-            providerLedger.privateKey,
-          ),
-          carrier: signLedgerEntry(
-            { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000 },
-            carrierLedger.privateKey,
-          ),
-        },
-      })),
+        };
+        // Source-ledger binding (UV-NATIVE-004 R3): each attestation ties
+        // itself to this exact run/candidate/authorization, this exact
+        // profile, and a deterministic digest of this exact ordered
+        // case/drill measurement -- never reusable against a different
+        // comparison, candidate, or tampered case set.
+        const measurementSha256 = digest(Buffer.from(JSON.stringify({ cases, drills })));
+        const ledgerBinding = {
+          run: approval.run,
+          candidate_sha: candidateSha,
+          authorization_sha256: approvalDigest,
+          candidate_id: profile.id,
+          runtime_profile_sha256: profile.runtime_profile_sha256,
+          measurement_sha256: measurementSha256,
+        };
+        return {
+          candidate_id: profile.id,
+          runtime_profile_sha256: profile.runtime_profile_sha256,
+          cases,
+          drills,
+          billing: {
+            currency: approval.currency,
+            provider: signLedgerEntry(
+              {
+                source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+                ...ledgerBinding,
+              },
+              providerLedger.privateKey,
+            ),
+            carrier: signLedgerEntry(
+              {
+                source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000,
+                ...ledgerBinding,
+              },
+              carrierLedger.privateKey,
+            ),
+          },
+        };
+      }),
     };
     const env = {
       UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY: key(authority),
@@ -682,9 +705,22 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     "missing approved audio", "unexpected approved scenario", "malformed approved audio",
     "unsigned provider ledger", "provider and carrier ledger share a signer",
     "provider ledger signed by the hosted executor", "missing ledger public keys",
+    "provider ledger attestation for a different profile", "provider ledger attestation for a different run",
+    "provider ledger attestation with a stale measurement digest",
   ])("rejects %s without writing a live score", (problem) => {
     const f = fixtures();
     let signer = f.hosted.privateKey;
+    const ledgerBinding = (profileIndex = 0) => ({
+      run: f.approval.run,
+      candidate_sha: f.report.candidate_sha,
+      authorization_sha256: f.report.authorization_sha256,
+      candidate_id: f.report.profiles[profileIndex]!.candidate_id,
+      runtime_profile_sha256: f.report.profiles[profileIndex]!.runtime_profile_sha256,
+      measurement_sha256: digest(Buffer.from(JSON.stringify({
+        cases: f.report.profiles[profileIndex]!.cases,
+        drills: f.report.profiles[profileIndex]!.drills,
+      }))),
+    });
     switch (problem) {
       case "different SHA": f.report.candidate_sha = "f".repeat(40); break;
       case "different run": f.report.run.run_attempt++; break;
@@ -713,30 +749,62 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         break;
       case "modeled billing":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
-          { source: "model_rate_card", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
+          { source: "model_rate_card", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding() },
           f.providerLedger.privateKey,
         );
         break;
       case "unsigned provider ledger":
         f.report.profiles[0]!.billing.provider = {
-          source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+          source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding(),
         } as unknown as ReturnType<typeof signLedgerEntry>;
         break;
       case "provider and carrier ledger share a signer":
         f.report.profiles[0]!.billing.carrier = signLedgerEntry(
-          { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000 },
+          { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000, ...ledgerBinding() },
           f.providerLedger.privateKey,
         );
         break;
       case "provider ledger signed by the hosted executor":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
-          { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000 },
+          { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding() },
           f.hosted.privateKey,
         );
         break;
       case "missing ledger public keys":
         f.env.UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY = "";
         f.env.UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY = "";
+        break;
+      case "provider ledger attestation for a different profile":
+        f.report.profiles[0]!.billing.provider = signLedgerEntry(
+          {
+            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+            ...ledgerBinding(1),
+          },
+          f.providerLedger.privateKey,
+        );
+        break;
+      case "provider ledger attestation for a different run":
+        f.report.profiles[0]!.billing.provider = signLedgerEntry(
+          {
+            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+            ...ledgerBinding(), run: { ...f.approval.run, run_attempt: f.approval.run.run_attempt + 1 },
+          },
+          f.providerLedger.privateKey,
+        );
+        break;
+      case "provider ledger attestation with a stale measurement digest":
+        // Signed before this profile's cases/drills were tampered with --
+        // reusing (replaying) an attestation against changed measurement
+        // content must be rejected even though every other bound field
+        // still matches.
+        f.report.profiles[0]!.billing.provider = signLedgerEntry(
+          {
+            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+            ...ledgerBinding(),
+          },
+          f.providerLedger.privateKey,
+        );
+        f.report.profiles[0]!.cases[0]!.correct_fields = 0;
         break;
       case "transcript": Object.assign(f.report.profiles[0]!.cases[0]!, { caller_phone: "0999888777" }); break;
       case "missing drill": Reflect.deleteProperty(f.report.profiles[0]!.drills, "handoff"); break;
@@ -1949,18 +2017,6 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     const candidateSha = git("rev-parse", "HEAD");
     const authority = generateKeyPairSync("ed25519");
     const hosted = generateKeyPairSync("ed25519");
-    // Distinct trusted signers for the provider/carrier billing ledgers
-    // themselves -- neither the approval authority nor the hosted executor
-    // (see validateBilledUsage's source-ledger binding).
-    const providerLedger = generateKeyPairSync("ed25519");
-    const carrierLedger = generateKeyPairSync("ed25519");
-    const signLedgerEntry = (data: object, key: KeyObject) => {
-      const bytes = Buffer.from(JSON.stringify(data));
-      return {
-        payload: bytes.toString("base64url"),
-        signature: sign(null, bytes, key).toString("base64url"),
-      };
-    };
     const now = Date.now();
     const approval = {
       schema_version: 2,
@@ -2190,205 +2246,6 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     expect(rejected.status).not.toBe(0);
     expect(rejected.stderr).toContain("[FAIL_CLOSED]");
     expect(existsSync(rejectedOutputPath)).toBe(false);
-
-    // 7. Prove the collector itself refuses to launder this in-process fixture
-    //    collection into hosted evidence: projection requires genuinely
-    //    running as the approved isolated GitHub-hosted job, not merely a
-    //    plausible candidate SHA and billing shape. [FAIL_CLOSED]
-    const validBillingForOpenAi = {
-      currency: "TWD",
-      provider: signLedgerEntry(
-        {
-          source: "provider_usage_ledger",
-          evidence_sha256: "5".repeat(64),
-          amount_micros: 11_000,
-        },
-        providerLedger.privateKey,
-      ),
-      carrier: signLedgerEntry(
-        {
-          source: "carrier_usage_ledger",
-          evidence_sha256: "6".repeat(64),
-          amount_micros: 40_000,
-        },
-        carrierLedger.privateKey,
-      ),
-    };
-    const validBillingForGemini = {
-      currency: "TWD",
-      provider: signLedgerEntry(
-        {
-          source: "provider_usage_ledger",
-          evidence_sha256: "7".repeat(64),
-          amount_micros: 9_000,
-        },
-        providerLedger.privateKey,
-      ),
-      carrier: signLedgerEntry(
-        {
-          source: "carrier_usage_ledger",
-          evidence_sha256: "8".repeat(64),
-          amount_micros: 40_000,
-        },
-        carrierLedger.privateKey,
-      ),
-    };
-    // 7a. Outside the hosted job -- even with the real clean checkout at the
-    // exact candidate SHA and otherwise-valid reconciled billing -- this
-    // process's own ambient environment is not the approved isolated
-    // GitHub-hosted job, so projection must refuse to produce hosted evidence.
-    expect(() =>
-      projectProfileMeasurementsForHostedExecutor(
-        openAiProfile!,
-        validBillingForOpenAi,
-        { candidateSha, cwd: checkout },
-      ),
-    ).toThrow(NativeVoiceCollectorError);
-
-    const savedHostedEnv = {
-      GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,
-      RUNNER_ENVIRONMENT: process.env.RUNNER_ENVIRONMENT,
-      UNATTENDED_VOICE_RUN_ENVIRONMENT: process.env.UNATTENDED_VOICE_RUN_ENVIRONMENT,
-      GITHUB_SHA: process.env.GITHUB_SHA,
-    };
-    const restoreHostedEnv = () => {
-      for (const [key, value] of Object.entries(savedHostedEnv)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    };
-    try {
-      process.env.GITHUB_ACTIONS = "true";
-      process.env.RUNNER_ENVIRONMENT = "github-hosted";
-      process.env.UNATTENDED_VOICE_RUN_ENVIRONMENT = "isolated-pstn";
-      process.env.GITHUB_SHA = candidateSha;
-
-      // 7b. Even genuinely hosted, projection still rejects modeled (non-ledger) billing.
-      expect(() =>
-        projectProfileMeasurementsForHostedExecutor(
-          openAiProfile!,
-          {
-            currency: "TWD",
-            provider: {
-              source: "model_rate_card" as "provider_usage_ledger",
-              evidence_sha256: "5".repeat(64),
-              amount_micros: 12_000,
-            },
-            carrier: {
-              source: "carrier_usage_ledger",
-              evidence_sha256: "6".repeat(64),
-              amount_micros: 30_000,
-            },
-          },
-          { candidateSha, cwd: checkout },
-        ),
-      ).toThrow(NativeVoiceCollectorError);
-
-      // 7c. And still rejects a candidate SHA that does not match this clean checkout's HEAD.
-      expect(() =>
-        projectProfileMeasurementsForHostedExecutor(openAiProfile!, validBillingForOpenAi, {
-          candidateSha: "f".repeat(40),
-          cwd: checkout,
-        }),
-      ).toThrow(NativeVoiceCollectorError);
-
-      const projectedHostedEnvelope = {
-        schema_version: 2,
-        evidence_class: "live_pstn",
-        candidate_sha: candidateSha,
-        authorization_sha256: approvalDigest,
-        environment: approval.environment,
-        run: { ...approval.run },
-        started_at: new Date(now - 20_000).toISOString(),
-        finished_at: new Date(now - 1_000).toISOString(),
-        holdout_sha256: approval.holdout_sha256,
-        policy_sha256: approval.policy_sha256,
-        load_multiplier: approval.load_multiplier,
-        profiles: [
-          projectProfileMeasurementsForHostedExecutor(
-            openAiProfile!,
-            validBillingForOpenAi,
-            { candidateSha, cwd: checkout },
-          ),
-          projectProfileMeasurementsForHostedExecutor(
-            geminiProfile!,
-            validBillingForGemini,
-            { candidateSha, cwd: checkout },
-          ),
-        ],
-      };
-      const hostedEvidencePath = join(scratch, "hosted-projected.json");
-      storeSignedEnvelope(hostedEvidencePath, projectedHostedEnvelope, hosted.privateKey);
-      const scoreArgs = [
-        "--mode",
-        "live",
-        "--dataset",
-        "holdout",
-        "--load-multiplier",
-        "1.5",
-        "--authorization-ref",
-        approval.authorization_ref,
-        "--expected-sha",
-        candidateSha,
-        "--hosted-authorization",
-        approvalPath,
-        "--hosted-evidence",
-        hostedEvidencePath,
-      ];
-
-      // 7d. Even with every other gate satisfied (matching hosted context,
-      // genuinely clean checkout, a well-formed, correctly signed hosted
-      // evidence envelope with independently signed provider/carrier ledger
-      // entries), scoring still refuses when the final eval gate has no
-      // configured trusted provider/carrier ledger signing keys: billing
-      // evidence with no verifiable independent source attestation stays
-      // unscored rather than trusted on the hosted executor's say-so. [FAIL_CLOSED]
-      const refusedOutputPath = join(scratch, "refused-no-ledger-keys.json");
-      const refused = runWithEnv(repo, cliEnv, ...scoreArgs, "--output", refusedOutputPath);
-      expect(refused.status).not.toBe(0);
-      expect(refused.stderr).toContain("[FAIL_CLOSED]");
-      expect(existsSync(refusedOutputPath)).toBe(false);
-
-      // 7e. Only once genuinely independent, distinct provider and carrier
-      // ledger signers are configured does the same evidence score.
-      const cliEnvWithLedgerKeys = {
-        ...cliEnv,
-        UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY: providerLedger.publicKey
-          .export({ type: "spki", format: "pem" })
-          .toString(),
-        UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY: carrierLedger.publicKey
-          .export({ type: "spki", format: "pem" })
-          .toString(),
-      };
-      const scoredOutputPath = join(scratch, "scored.json");
-      const scored = runWithEnv(repo, cliEnvWithLedgerKeys, ...scoreArgs, "--output", scoredOutputPath);
-      expect(scored.status, scored.stderr).toBe(0);
-      const compared = JSON.parse(readFileSync(scoredOutputPath, "utf8"));
-      expect(compared).toMatchObject({
-        schema_version: 2,
-        mode: "live",
-        evidence_class: "live_pstn",
-        metrics_source: "signed_hosted_measurements",
-        candidates: {
-          openai_realtime: {
-            total_cases: 30,
-            matching_outcomes: 30,
-            first_audio_ms: { samples: 30, p50: 185, p95: 185 },
-            fields: { checked: 120, correct: 120 },
-            actual_cost: { currency: "TWD", total_micros: 51_000 },
-          },
-          gemini_live: {
-            total_cases: 30,
-            matching_outcomes: 30,
-            first_audio_ms: { samples: 30, p50: 240, p95: 240 },
-            fields: { checked: 120, correct: 120 },
-            actual_cost: { currency: "TWD", total_micros: 49_000 },
-          },
-        },
-      });
-    } finally {
-      restoreHostedEnv();
-    }
   });
 
   it("measures mid-scenario barge-in cancellation and disconnect-reconnect recovery across both duplex adapters", async () => {
