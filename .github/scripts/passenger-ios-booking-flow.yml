@@ -19,7 +19,7 @@ appId: com.cctechsupport.drts.passenger
     visible:
       id: auth-code
     timeout: 15000
-- takeScreenshot: 01-booking-demo-otp
+- takeScreenshot: ${SCREEN_DIR}/01-booking-demo-otp
 - tapOn:
     id: auth-code
 - inputText: "123456"
@@ -30,19 +30,28 @@ appId: com.cctechsupport.drts.passenger
     timeout: 30000
 - assertNotVisible:
     id: app-push-notice
+- takeScreenshot: ${SCREEN_DIR}/02-fee-disclosure
+- swipe:
+    start: 50%, 63%
+    end: 50%, 31%
+    duration: 500
 - scrollUntilVisible:
     element:
       id: booking-acknowledge-fees
     direction: DOWN
 - tapOn:
     id: booking-acknowledge-fees
+- swipe:
+    start: 50%, 32%
+    end: 50%, 62%
+    duration: 500
 - scrollUntilVisible:
     element:
       id: booking-origin-query
-    direction: UP
+    direction: DOWN
 - assertVisible:
     id: app-nav-account
-- takeScreenshot: 02-booking-home
+- takeScreenshot: ${SCREEN_DIR}/03-booking-home
 - scrollUntilVisible:
     element:
       id: booking-time
@@ -51,7 +60,7 @@ appId: com.cctechsupport.drts.passenger
     id: booking-time
 - assertVisible:
     id: booking-time-day-1
-- takeScreenshot: 03-booking-time
+- takeScreenshot: ${SCREEN_DIR}/04-booking-time
 - tapOn:
     id: booking-time-day-1
 - scrollUntilVisible:
@@ -67,7 +76,7 @@ appId: com.cctechsupport.drts.passenger
 - tapOn:
     id: booking-time-minute-25
 - assertVisible: 預約上車 .* 13:25
-- takeScreenshot: 04-booking-time-confirm
+- takeScreenshot: ${SCREEN_DIR}/05-booking-time-confirm
 - tapOn:
     id: booking-time-confirm
 - assertNotVisible:
@@ -83,9 +92,11 @@ appId: com.cctechsupport.drts.passenger
     id: booking-time-other-date
 - tapOn:
     id: booking-time-month-next
-- assertVisible:
-    id: booking-time-date-.*-15
-- takeScreenshot: 05-booking-calendar
+- scrollUntilVisible:
+    element:
+      id: booking-time-date-.*-15
+    direction: DOWN
+- takeScreenshot: ${SCREEN_DIR}/06-booking-calendar
 - tapOn:
     id: booking-time-date-.*-15
 - tapOn:
@@ -103,4 +114,4 @@ appId: com.cctechsupport.drts.passenger
     timeout: 15000
 - assertVisible:
     id: app-nav-payment
-- takeScreenshot: 06-booking-account-menu
+- takeScreenshot: ${SCREEN_DIR}/07-booking-account-menu

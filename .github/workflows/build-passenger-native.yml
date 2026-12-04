@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -119,7 +119,8 @@ jobs:
             flow="$GITHUB_WORKSPACE/.github/scripts/passenger-ios-booking-flow.yml"
           fi
           "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
-            test --test-output-dir "$screen_output" --flatten-debug-output "$flow"
+            test --test-output-dir "$screen_output" --flatten-debug-output \
+              -e "SCREEN_DIR=$screen_output" "$flow"
       - name: Capture the final frame for troubleshooting
         if: always() && env.PASSENGER_SIMULATOR_ID != ''
         run: |
