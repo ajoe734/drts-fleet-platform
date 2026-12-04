@@ -2467,6 +2467,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
 
     client.connect();
     expect(sockets).toHaveLength(1);
+    sockets[0]!.fire("open", {});
     expect(sockets[0]!.url).toContain("/ari/events");
     expect(sockets[0]!.url).toContain("app=drts-voice");
 
@@ -2494,6 +2495,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
       (error) => errors.push(error),
     );
     client.connect();
+    sockets[0]!.fire("open", {});
 
     expect(() =>
       sockets[0]!.fire("message", { data: "{not valid json" }),
@@ -2514,6 +2516,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
       (error) => errors.push(error),
     );
     client.connect();
+    sockets[0]!.fire("open", {});
 
     sockets[0]!.fire("message", {
       data: JSON.stringify({
@@ -2538,6 +2541,7 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
       (error) => errors.push(error),
     );
     client.connect();
+    sockets[0]!.fire("open", {});
 
     sockets[0]!.fire("message", {
       data: JSON.stringify({
@@ -2552,6 +2556,45 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     expect(errors).toHaveLength(0);
   });
 
+  it("fences messages before opening and after a retired ARI transport errors", () => {
+    const sockets: FakePbxWebSocket[] = [];
+    const handled = vi.fn();
+    const errors = vi.fn();
+    const client = new AriEventStreamClient(config, fakePbxWebSocketFactory(sockets), handled, errors);
+    const valid = { data: JSON.stringify({
+      type: "StasisStart", application: config.appName, args: ["fixture-did"],
+      channel: { id: "fixture-channel", name: "PJSIP/carrier-trunk-fixture" },
+    }) };
+    try {
+      client.connect();
+      const stale = sockets[0]!;
+      stale.fire("message", valid);
+      expect(handled).not.toHaveBeenCalled();
+      stale.fire("open", {});
+      stale.fire("message", valid);
+      expect(handled).toHaveBeenCalledOnce();
+      stale.fire("error", { data: "fixture-sensitive" });
+      expect(stale.closed).toBe(true);
+      expect(errors).toHaveBeenCalledExactlyOnceWith(new Error("ARI event stream connection error"));
+      stale.fire("open", {});
+      stale.fire("message", valid);
+      expect(client.connected).toBe(false);
+      expect(handled).toHaveBeenCalledOnce();
+
+      client.connect();
+      const fresh = sockets[1]!;
+      fresh.fire("open", {});
+      stale.fire("close", {});
+      stale.fire("message", valid);
+      expect(client.connected).toBe(true);
+      expect(handled).toHaveBeenCalledOnce();
+      fresh.fire("message", valid);
+      expect(handled).toHaveBeenCalledTimes(2);
+    } finally {
+      client.close();
+    }
+  });
+
   it("closes the underlying socket on close()", () => {
     const sockets: FakePbxWebSocket[] = [];
     const client = new AriEventStreamClient(
@@ -2562,6 +2605,246 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
     client.connect();
     client.close();
     expect(sockets[0]!.closed).toBe(true);
+  });
+
+  it("reconnects after transient error/close with capped backoff and resets wait after open", () => {
+    vi.useFakeTimers();
+    const sockets: FakePbxWebSocket[] = [];
+    const received: AriEvent[] = [];
+    const errors: Error[] = [];
+    const client = new AriEventStreamClient(
+      {
+        ...config,
+        reconnect: { initialDelayMs: 100, maxDelayMs: 400 },
+      },
+      fakePbxWebSocketFactory(sockets),
+      (event) => {
+        received.push(event);
+      },
+      (error) => {
+        errors.push(error);
+      },
+    );
+    try {
+      client.connect();
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.fire("open", {});
+      expect(client.connected).toBe(true);
+
+      // Transient error retires socket 0 and waits initialDelayMs (100ms).
+      sockets[0]!.fire("error", {});
+      expect(client.connected).toBe(false);
+      expect(sockets[0]!.closed).toBe(true);
+      expect(errors).toHaveLength(1);
+      expect(sockets).toHaveLength(1);
+
+      vi.advanceTimersByTime(99);
+      expect(sockets).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(2);
+      expect(client.connected).toBe(false);
+
+      // Backoff doubles while subsequent attempts fail before open: 200ms -> 400ms -> 400ms (cap).
+      sockets[1]!.fire("close", {});
+      vi.advanceTimersByTime(199);
+      expect(sockets).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(3);
+
+      sockets[2]!.fire("error", {});
+      vi.advanceTimersByTime(399);
+      expect(sockets).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(4);
+
+      sockets[3]!.fire("close", {});
+      vi.advanceTimersByTime(399);
+      expect(sockets).toHaveLength(4);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(5);
+
+      // Successful open resets the backoff delay back to initialDelayMs (100ms).
+      sockets[4]!.fire("open", {});
+      expect(client.connected).toBe(true);
+
+      sockets[4]!.fire("close", {});
+      expect(client.connected).toBe(false);
+      vi.advanceTimersByTime(99);
+      expect(sockets).toHaveLength(5);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(6);
+
+      sockets[5]!.fire("open", {});
+      expect(client.connected).toBe(true);
+      sockets[5]!.fire("message", {
+        data: JSON.stringify({
+          type: "StasisStart",
+          application: config.appName,
+          args: ["fixture-did"],
+          channel: { id: "chan-reconnected", name: "PJSIP/carrier-trunk-reconnected" },
+        }),
+      });
+      expect(received).toHaveLength(1);
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps at most one active socket, isolates stale socket events, and honors optional maxAttempts", () => {
+    vi.useFakeTimers();
+    const sockets: FakePbxWebSocket[] = [];
+    const handled = vi.fn();
+    const errors = vi.fn();
+    const client = new AriEventStreamClient(
+      {
+        ...config,
+        reconnect: { initialDelayMs: 100, maxDelayMs: 400, maxAttempts: 2 },
+      },
+      fakePbxWebSocketFactory(sockets),
+      handled,
+      errors,
+    );
+    const valid = {
+      data: JSON.stringify({
+        type: "StasisStart",
+        application: config.appName,
+        args: ["fixture-did"],
+        channel: { id: "chan-stale-check", name: "PJSIP/carrier-trunk-stale" },
+      }),
+    };
+    try {
+      client.connect();
+      client.connect();
+      expect(sockets).toHaveLength(1);
+
+      const first = sockets[0]!;
+      first.fire("open", {});
+      first.fire("error", {});
+      // Duplicate failure signals on the retired socket must not double-report or double-schedule.
+      first.fire("close", {});
+      first.fire("error", {});
+      expect(errors).toHaveBeenCalledTimes(1);
+
+      // Stale events while waiting for reconnect must stay fenced.
+      vi.advanceTimersByTime(50);
+      first.fire("open", {});
+      first.fire("message", valid);
+      expect(client.connected).toBe(false);
+      expect(handled).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(50);
+      expect(sockets).toHaveLength(2);
+      client.connect();
+      expect(sockets).toHaveLength(2);
+
+      const second = sockets[1]!;
+      second.fire("open", {});
+      expect(client.connected).toBe(true);
+
+      // Late events from the retired first socket cannot disturb the live replacement socket.
+      first.fire("close", {});
+      first.fire("error", {});
+      first.fire("message", valid);
+      expect(client.connected).toBe(true);
+      expect(second.closed).toBe(false);
+      expect(handled).not.toHaveBeenCalled();
+      expect(errors).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1_000);
+      expect(sockets).toHaveLength(2);
+
+      // Exhaust maxAttempts (2 consecutive reconnects without open) and verify retry stops.
+      second.fire("close", {});
+      vi.advanceTimersByTime(100);
+      expect(sockets).toHaveLength(3);
+      sockets[2]!.fire("close", {});
+      vi.advanceTimersByTime(200);
+      expect(sockets).toHaveLength(4);
+      sockets[3]!.fire("close", {});
+      vi.advanceTimersByTime(10_000);
+      expect(sockets).toHaveLength(4);
+      expect(client.connected).toBe(false);
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels scheduled reconnect on manual connect() or close() and sanitizes synchronous wsFactory throws", () => {
+    vi.useFakeTimers();
+    const sockets: FakePbxWebSocket[] = [];
+    const errors: Error[] = [];
+    let failFirstConnect = true;
+    const baseFactory = fakePbxWebSocketFactory(sockets);
+    const client = new AriEventStreamClient(
+      {
+        ...config,
+        reconnect: { initialDelayMs: 100, maxDelayMs: 400 },
+      },
+      (url) => {
+        if (failFirstConnect) {
+          failFirstConnect = false;
+          throw new Error(`connect ECONNREFUSED ${url}`);
+        }
+        return baseFactory(url);
+      },
+      () => {},
+      (error) => errors.push(error),
+    );
+    try {
+      client.connect();
+      expect(sockets).toHaveLength(0);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]!.message).toBe("ARI event stream connection error");
+      expect(errors[0]!.message).not.toMatch(/ari-pass|ari-user|api_key/);
+
+      // Backoff reconnect succeeds on attempt 2.
+      vi.advanceTimersByTime(100);
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.fire("open", {});
+      expect(client.connected).toBe(true);
+
+      // Manual connect() during backoff cancels the pending timer so only one socket is opened.
+      sockets[0]!.fire("close", {});
+      vi.advanceTimersByTime(50);
+      client.connect();
+      expect(sockets).toHaveLength(2);
+      vi.advanceTimersByTime(1_000);
+      expect(sockets).toHaveLength(2);
+
+      // close() during backoff permanently cancels reconnect and blocks subsequent connect().
+      sockets[1]!.fire("close", {});
+      vi.advanceTimersByTime(50);
+      client.close();
+      vi.advanceTimersByTime(60_000);
+      expect(sockets).toHaveLength(2);
+      client.connect();
+      expect(sockets).toHaveLength(2);
+      expect(client.connected).toBe(false);
+
+      // Synchronous close() inside onError must also suppress any scheduled reconnect.
+      const errorCloseSockets: FakePbxWebSocket[] = [];
+      const closingClient: AriEventStreamClient = new AriEventStreamClient(
+        {
+          ...config,
+          reconnect: { initialDelayMs: 50, maxDelayMs: 200 },
+        },
+        fakePbxWebSocketFactory(errorCloseSockets),
+        () => {},
+        () => {
+          closingClient.close();
+        },
+      );
+      closingClient.connect();
+      errorCloseSockets[0]!.fire("open", {});
+      errorCloseSockets[0]!.fire("error", {});
+      vi.advanceTimersByTime(60_000);
+      expect(errorCloseSockets).toHaveLength(1);
+      expect(closingClient.connected).toBe(false);
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -2699,6 +2982,7 @@ describe("UV-PBX-002: PbxGateway (admission, media correlation, audio relay and 
 
     gateway.start();
     expect(ariSockets).toHaveLength(1);
+    ariSockets[0]!.fire("open", {});
 
     // The inbound call arrives entirely through the real ARI event-stream
     // entry point (a JSON text frame), not a direct call into the
@@ -2753,6 +3037,10 @@ describe("UV-PBX-002: PbxGateway (admission, media correlation, audio relay and 
       sessionId: "session-1",
       digit: "5",
     });
+
+    await expect(gateway.drain(10, () => false)).resolves.toBe(true);
+    expect(ariSockets[0]!.closed).toBe(false);
+    expect(mediaSockets[0]!.closed).toBe(false);
 
     gateway.stop();
     expect(ariSockets[0]!.closed).toBe(true);

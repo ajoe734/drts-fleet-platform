@@ -33,6 +33,7 @@ import {
   type VoiceCallAuthorityVerifier,
 } from "./call-authority";
 import type { VoiceSessionComposer } from "./session-composer";
+import type { PbxGatewayStatus } from "../pbx/pbx-gateway";
 import type {
   VoiceSessionBinding,
   VoiceSessionBindingResolver,
@@ -52,12 +53,24 @@ type RecordingCheckpointPublisher = Pick<
 > &
   Partial<Pick<VoiceApiClient, "acceptPbxBookingConfirmation">>;
 
+function waitForDrainWork(
+  work: Promise<void> | undefined,
+  deadline?: Promise<true>,
+): Promise<boolean> {
+  if (!work) return Promise.resolve(false);
+  const completed = work.then(() => false);
+  return deadline ? Promise.race([completed, deadline]) : completed;
+}
+
 export interface MediaWorkerServerConfig {
   port?: number | undefined;
   host?: string | undefined;
   maxConcurrentSessions?: number | undefined;
   wsTimeoutMs?: number | undefined;
   drainTimeoutMs?: number | undefined;
+  /** Quiesce carrier ingress immediately and report whether callers exceeded the drain budget. */
+  drainPbx?: ((timeoutMs: number) => Promise<boolean>) | undefined;
+  pbxStatus?: (() => PbxGatewayStatus) | undefined;
   serviceVersion?: string | undefined;
   recordingAdapter?: MediaRecordingAdapter | undefined;
   recordingContinuation?: RecordingContinuation | undefined;
@@ -145,6 +158,10 @@ export class MediaWorkerServer extends EventEmitter {
   private readonly sessionAuthority: VoiceMediaSessionAuthority;
   private readonly sessionGrantTtlMs: number;
   private isDraining = false;
+  private isStopping = false;
+  private drainResult?: Promise<{ drainedSessions: number; timedOut: boolean }>;
+  private readonly drainPbx: MediaWorkerServerConfig["drainPbx"];
+  private readonly pbxStatus: MediaWorkerServerConfig["pbxStatus"];
   private totalAdmitted = 0;
   private isRunning = false;
   private recordingAdapter?: MediaRecordingAdapter | undefined;
@@ -165,6 +182,8 @@ export class MediaWorkerServer extends EventEmitter {
 
   constructor(config?: MediaWorkerServerConfig) {
     super();
+    this.drainPbx = config?.drainPbx;
+    this.pbxStatus = config?.pbxStatus;
     this.recordingAdapter = config?.recordingAdapter;
     this.recordingContinuation = config?.recordingContinuation;
     this.recordingConfirmationLedger = config?.recordingConfirmationLedger;
@@ -309,19 +328,56 @@ export class MediaWorkerServer extends EventEmitter {
    * 3. Notifies existing sessions and allows in-flight audio/processing to complete.
    * 4. Closes server after all sessions finish or drain timeout expires.
    */
-  async drain(
+  drain(
     customTimeoutMs?: number,
   ): Promise<{ drainedSessions: number; timedOut: boolean }> {
-    if (this.isDraining && !this.isRunning) {
-      return { drainedSessions: 0, timedOut: false };
-    }
+    if (this.drainResult) return this.drainResult;
+    if (this.isStopping)
+      return Promise.resolve({ drainedSessions: 0, timedOut: false });
 
     this.isDraining = true;
-    this.emit("draining");
-
     const timeout = customTimeoutMs ?? this.config.drainTimeoutMs;
     const initialSessionCount = this.activeSessions.size;
+    const pbxDrain = this.drainPbx?.(timeout) ?? Promise.resolve(false);
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<true>((resolve) => {
+      timeoutTimer = setTimeout(() => resolve(true), timeout);
+    });
+    this.drainResult = this.finishDrain(
+      initialSessionCount,
+      pbxDrain,
+      deadline,
+    ).finally(() => clearTimeout(timeoutTimer));
+    this.emit("draining");
+    return this.drainResult;
+  }
 
+  private async finishDrain(
+    initialSessionCount: number,
+    pbxDrain: Promise<boolean>,
+    deadline: Promise<true>,
+  ) {
+    let mediaTimedOut = false;
+    let pbxTimedOut = false;
+    try {
+      [mediaTimedOut, pbxTimedOut] = await Promise.all([
+        this.drainSessions(deadline),
+        pbxDrain,
+      ]);
+    } finally {
+      const shutdownTimedOut = await this.finishStop(deadline, mediaTimedOut);
+      mediaTimedOut ||= shutdownTimedOut;
+    }
+    const timedOut = mediaTimedOut || pbxTimedOut;
+    if (timedOut)
+      console.warn("[voice-media-worker] Graceful drain reached its deadline", {
+        mediaTimedOut,
+        pbxTimedOut,
+      });
+    return { drainedSessions: initialSessionCount, timedOut };
+  }
+
+  private async drainSessions(deadline: Promise<true>): Promise<boolean> {
     // Send drain/closing notice to active WebSocket channels
     for (const session of this.activeSessions.values()) {
       if (session.channel && !session.channel.destroyed) {
@@ -334,69 +390,68 @@ export class MediaWorkerServer extends EventEmitter {
       }
     }
 
-    // Receive final ASR events while the peer channel can still carry them.
-    // Provider cleanup has its own bounded EOS window; the subsequent timeout
-    // governs how long to wait for peers to finish/acknowledge shutdown.
-    await this.sessionComposer?.drain();
-    let timedOut = false;
-    if (this.activeSessions.size > 0) {
-      timedOut = await new Promise<boolean>((resolve) => {
-        const checkInterval = setInterval(() => {
-          if (this.activeSessions.size === 0) {
-            clearInterval(checkInterval);
-            clearTimeout(drainTimer);
-            resolve(false);
-          }
+    // Provider final audio and peer shutdown share the configured budget.
+    if (await waitForDrainWork(this.sessionComposer?.drain(), deadline))
+      return true;
+    if (this.activeSessions.size === 0) return false;
+
+    let checkInterval: ReturnType<typeof setInterval> | undefined;
+    try {
+      const peersClosed = new Promise<void>((resolve) => {
+        checkInterval = setInterval(() => {
+          if (this.activeSessions.size === 0) resolve();
         }, 50);
-
-        const drainTimer = setTimeout(() => {
-          clearInterval(checkInterval);
-          // Force close any remaining sessions
-          for (const session of this.activeSessions.values()) {
-            if (session.channel) {
-              session.channel.close(1001, "Server drain timeout reached");
-            }
-          }
-          this.activeSessions.clear();
-          resolve(true);
-        }, timeout);
       });
+      return await waitForDrainWork(peersClosed, deadline);
+    } finally {
+      clearInterval(checkInterval);
     }
-
-    await this.stop();
-    return { drainedSessions: initialSessionCount, timedOut };
   }
 
   async stop(): Promise<void> {
+    if (this.drainResult) {
+      await this.drainResult;
+      return;
+    }
     this.isDraining = true;
+    this.isStopping = true;
     await this.sessionComposer?.drain();
+    await this.finishStop();
+  }
+
+  private async finishStop(
+    deadline?: Promise<true>,
+    mediaTimedOut = false,
+  ): Promise<boolean> {
+    this.isStopping = true;
     for (const session of this.activeSessions.values()) {
       if (session.channel && !session.channel.destroyed) {
-        session.channel.close(1000, "Server stopping");
+        session.channel.close(
+          mediaTimedOut ? 1001 : 1000,
+          mediaTimedOut ? "Server drain timeout reached" : "Server stopping",
+        );
       }
     }
     this.activeSessions.clear();
 
-    // Closing each channel above synchronously starts the composer's
-    // `closeAsr()` teardown (bounded by each provider's own drain, e.g.
-    // `TwmAsrNetworkAdapter`'s `eosDrainMs`) for every still-attached
-    // session. Awaiting it here -- unconditionally, independent of whether
-    // the HTTP listener itself was ever started -- is what makes shutdown
-    // actually wait for that teardown instead of returning the instant the
-    // channel's "close" event was *emitted* (R11): a provider resource can
-    // easily outlive "closed the channel" by the whole configured drain
-    // window.
-    await this.sessionComposer?.awaitPendingCloses();
+    // Closing each channel can start additional ASR teardown. Direct stop
+    // awaits it fully, while a drain waits only for its remaining time.
+    const closesTimedOut = await waitForDrainWork(
+      this.sessionComposer?.awaitPendingCloses(),
+      deadline,
+    );
+    if (!this.isRunning) return closesTimedOut;
 
-    if (!this.isRunning) return;
-
-    return new Promise<void>((resolve, reject) => {
+    const listenerClosed = new Promise<void>((resolve, reject) => {
       this.server.close((err) => {
         this.isRunning = false;
         if (err) reject(err);
         else resolve();
       });
     });
+    const listenerTimedOut = await waitForDrainWork(listenerClosed, deadline);
+    if (listenerTimedOut) this.server.closeAllConnections();
+    return closesTimedOut || listenerTimedOut;
   }
 
   /**
@@ -665,6 +720,17 @@ export class MediaWorkerServer extends EventEmitter {
         );
         return;
       }
+      const pbx = this.pbxStatus?.();
+      if (pbx && !pbx.ariConnected) {
+        res.statusCode = 503;
+        res.end(
+          JSON.stringify({
+            ready: false,
+            reason: "pbx_event_stream_unavailable",
+          }),
+        );
+        return;
+      }
       if (this.activeSessions.size >= this.config.maxConcurrentSessions) {
         res.statusCode = 503;
         res.end(
@@ -702,6 +768,7 @@ export class MediaWorkerServer extends EventEmitter {
           draining: this.isDraining,
           activeSessions: this.activeSessions.size,
           totalAdmitted: this.totalAdmitted,
+          pbx: this.pbxStatus?.(),
           maxConcurrentSessions: this.config.maxConcurrentSessions,
           wsTimeoutMs: this.config.wsTimeoutMs,
           drainTimeoutMs: this.config.drainTimeoutMs,
@@ -720,7 +787,9 @@ export class MediaWorkerServer extends EventEmitter {
       }
       res.statusCode = 202;
       res.end(JSON.stringify({ status: "drain_initiated" }));
-      void this.drain();
+      void this.drain().catch((error) => {
+        console.error("[voice-media-worker] Graceful drain failed:", error);
+      });
       return;
     }
 
@@ -998,9 +1067,10 @@ export class MediaWorkerServer extends EventEmitter {
         this.respondAuthError(res, err);
         return;
       }
-      if (this.isDraining) {
+      // Already-authorized recording work can finish while carrier sessions drain.
+      if (this.isStopping) {
         res.statusCode = 503;
-        res.end(JSON.stringify({ error: "Server is draining" }));
+        res.end(JSON.stringify({ error: "Server is stopping" }));
         return;
       }
       this.readBoundedBody(req, this.config.maxHttpBodyBytes)
@@ -1222,7 +1292,7 @@ export class MediaWorkerServer extends EventEmitter {
     const ledger = this.recordingConfirmationLedger;
     const publisher = this.recordingCheckpointPublisher;
     if (
-      this.isDraining ||
+      this.isStopping ||
       !this.config.internalKey?.trim() ||
       !continuation ||
       !ledger ||

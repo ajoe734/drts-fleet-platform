@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 
 import type { PbxPairedCapture } from "../recording/pbx-paired-pcm";
 
@@ -21,6 +22,13 @@ import {
   type PbxRecordingNoticeTime,
 } from "./stasis-call-controller";
 import type { AriClient } from "./ari-client";
+
+export interface PbxGatewayStatus {
+  ariConnected: boolean;
+  activeCarrierCalls: number;
+  draining: boolean;
+  pendingCarrierWork: boolean;
+}
 
 export interface PbxGatewayConfig {
   stasisAppName: string;
@@ -333,8 +341,29 @@ export class PbxGateway extends EventEmitter {
     return { ...playback, ...observation };
   }
 
+  get status(): PbxGatewayStatus {
+    return {
+      ariConnected: this.eventStream.connected,
+      activeCarrierCalls: this.controller.activeCarrierCalls,
+      draining: this.controller.isDraining,
+      pendingCarrierWork: this.controller.hasPendingDrainWork,
+    };
+  }
+
   start(): void {
     this.eventStream.connect();
+  }
+
+  /** Prevent new calls while retaining the ARI stream for admitted carriers. */
+  async drain(timeoutMs: number, hasPendingPersistence: () => boolean): Promise<boolean> {
+    this.controller.beginDrain();
+    const deadline = performance.now() + timeoutMs;
+    while (this.controller.hasPendingDrainWork || hasPendingPersistence()) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) return true;
+      await delay(Math.min(25, remainingMs));
+    }
+    return false;
   }
 
   stop(): void {

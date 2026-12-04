@@ -134,6 +134,7 @@ interface DirectionalRecordingOwner {
   recordingStartedAt: string;
   acknowledged: boolean;
   pendingTerminal?: AriRecordingTerminalEvent;
+  drainUntil?: number;
 }
 
 type CarrierChannelIdentity = Pick<AriChannel, "name" | "creationtime">;
@@ -287,6 +288,8 @@ export interface StasisCallControllerOptions {
  */
 export class StasisCallController extends EventEmitter {
   private readonly calls = new Map<string, CallState>();
+  private draining = false;
+  private pendingDrainOperations = 0;
   private readonly pendingRecordingEnds = new Map<
     string,
     PendingRecordingEnd
@@ -325,6 +328,40 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
+  get activeCarrierCalls(): number {
+    return this.calls.size;
+  }
+
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  beginDrain(): void {
+    this.draining = true;
+  }
+
+  get hasPendingDrainWork(): boolean {
+    if (this.calls.size > 0 || this.pendingDrainOperations > 0) return true;
+    const now = Date.now();
+    for (const pending of this.pendingRecordingEnds.values()) {
+      if (pending.expiresAt > now) return true;
+    }
+    for (const recording of this.recordingNameToCall.values()) {
+      if (recording.drainUntil !== undefined && recording.drainUntil > now)
+        return true;
+    }
+    return false;
+  }
+
+  private async trackDrainOperation(run: () => Promise<void>): Promise<void> {
+    this.pendingDrainOperations++;
+    try {
+      await run();
+    } finally {
+      this.pendingDrainOperations--;
+    }
+  }
+
   async handleEvent(event: AriEvent): Promise<void> {
     switch (event.type) {
       case "StasisStart":
@@ -344,7 +381,9 @@ export class StasisCallController extends EventEmitter {
         return;
       case "RecordingFinished":
       case "RecordingFailed":
-        await this.handleRecordingTerminal(event);
+        await this.trackDrainOperation(() =>
+          this.handleRecordingTerminal(event),
+        );
         return;
       default:
         return;
@@ -397,6 +436,12 @@ export class StasisCallController extends EventEmitter {
       // (including one still mid-admission). Never re-admit or re-create
       // bridges/media for it.
       this.emit("call.replay_ignored", { channelId });
+      return;
+    }
+
+    if (this.draining) {
+      this.emit("call.rejected", { channelId, reason: "worker_draining" });
+      await this.safeHangup(channelId);
       return;
     }
 
@@ -655,7 +700,7 @@ export class StasisCallController extends EventEmitter {
         reason: "media_setup_failed",
         error: err instanceof Error ? err.message : String(err),
       });
-      await this.teardownCall(call);
+      await this.trackDrainOperation(() => this.teardownCall(call));
       return;
     }
 
@@ -809,7 +854,7 @@ export class StasisCallController extends EventEmitter {
         channelId: emChannelId,
         reason: "bridge_attach_failed",
       });
-      await this.teardownCall(call);
+      await this.trackDrainOperation(() => this.teardownCall(call));
       return;
     }
 
@@ -1159,7 +1204,10 @@ export class StasisCallController extends EventEmitter {
         }
         owner.acknowledged = true;
         if (owner.pendingTerminal) {
-          void this.handleRecordingTerminal(owner.pendingTerminal);
+          const terminal = owner.pendingTerminal;
+          void this.trackDrainOperation(() =>
+            this.handleRecordingTerminal(terminal),
+          );
         }
         if (!isCurrent()) {
           await this.safeStopRecording(recordingName);
@@ -1367,11 +1415,13 @@ export class StasisCallController extends EventEmitter {
     }
     const end = new Date(endedAt).toISOString();
     if (pairedCaptureId) {
-      void this.publishFinalPairedRecording(
-        sessionId,
-        event.channel.id,
-        pairedCaptureId,
-        end,
+      void this.trackDrainOperation(() =>
+        this.publishFinalPairedRecording(
+          sessionId,
+          event.channel.id,
+          pairedCaptureId,
+          end,
+        ),
       );
     } else {
       this.emit("call.recording_call_ended", { sessionId, endedAt: end });
@@ -1583,7 +1633,7 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async endCall(call: CallState, reason: string): Promise<void> {
-    await this.teardownCall(call);
+    await this.trackDrainOperation(() => this.teardownCall(call));
     this.emit("call.ended", {
       channelId: call.channelId,
       sessionId: call.sessionId,
@@ -1616,6 +1666,8 @@ export class StasisCallController extends EventEmitter {
     const recordingCleanup = (["in", "out"] as const).map(async (direction) => {
       const armed = call.directionalRecording?.[direction];
       if (!armed) return;
+      const owner = this.recordingNameToCall.get(armed.name);
+      if (owner) owner.drainUntil = Date.now() + RECORDING_END_GRACE_MS;
       await this.safeStopRecording(armed.name);
       await this.safeHangup(armed.snoopChannelId);
     });
