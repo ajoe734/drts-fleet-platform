@@ -68,6 +68,7 @@ env:
   DEV_MAP_PROVIDER_ALLOWED_ORIGINS: ${{ vars.DEV_MAP_PROVIDER_ALLOWED_ORIGINS }}
   # Explicit shared rehearsal selection. No public access or role policy change.
   DEV_PAX_REVIEW_DEMO_ENABLED: ${{ vars.DEV_PAX_REVIEW_DEMO_ENABLED }}
+  DEV_REQUIRE_SMS_VERIFICATION: ${{ vars.DEV_REQUIRE_SMS_VERIFICATION }}
   # Hostname of the Cloud IAP public front door provisioned by
   # operations/deployment/passenger-bureau-entry/setup-passenger-public-entry.sh
   # (see domain-mappings-dev.yml). Empty until that workflow has been run for
@@ -1330,7 +1331,17 @@ jobs:
             env_vars="${env_vars}@PASSWORD_PEPPER_CURRENT_VERSION=${DEV_PASSWORD_PEPPER_CURRENT_VERSION:-v1}"
           fi
           env_vars="${env_vars}@PASSWORD_LOGIN_ENABLED=${password_login_enabled_effective}"
-          env_vars="${env_vars}@OAUTH_REDIRECT_ALLOWLIST=${oauth_redirect_allowlist}@REQUIRE_SMS_VERIFICATION=false"
+          require_sms_verification_raw="${DEV_REQUIRE_SMS_VERIFICATION:-false}"
+          require_sms_verification_normalized="$(printf '%s' "$require_sms_verification_raw" | tr '[:upper:]' '[:lower:]')"
+          case "$require_sms_verification_normalized" in
+            true) require_sms_verification_effective="true" ;;
+            false|"") require_sms_verification_effective="false" ;;
+            *)
+              echo "::error::Invalid DEV_REQUIRE_SMS_VERIFICATION value: ${require_sms_verification_raw}. Use true or false."
+              exit 1
+              ;;
+          esac
+          env_vars="${env_vars}@OAUTH_REDIRECT_ALLOWLIST=${oauth_redirect_allowlist}@REQUIRE_SMS_VERIFICATION=${require_sms_verification_effective}"
           env_vars="${env_vars}@PAX_REVIEW_DEMO_ENABLED=${DEV_PAX_REVIEW_DEMO_ENABLED:-false}"
           # Dev-only test-driver buttons on the referral embed demo (bureau inspection).
           env_vars="${env_vars}@REFERRAL_DEMO_TRIP_ENABLED=true"

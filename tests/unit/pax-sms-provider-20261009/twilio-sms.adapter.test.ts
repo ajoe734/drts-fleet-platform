@@ -477,4 +477,19 @@ describe("deploy-dev.yml Twilio SMS secret group all-or-nothing contract", () =>
     );
     expect(res.outputs.api).not.toContain("TWILIO_");
   });
+
+  it("wires DEV_REQUIRE_SMS_VERIFICATION in deploy-dev.yml with false default and true opt-in", () => {
+    expect(deployWorkflow).toContain(
+      "DEV_REQUIRE_SMS_VERIFICATION: ${{ vars.DEV_REQUIRE_SMS_VERIFICATION }}",
+    );
+    expect(deployWorkflow).toContain(
+      'require_sms_verification_raw="${DEV_REQUIRE_SMS_VERIFICATION:-false}"',
+    );
+    expect(deployWorkflow).toContain(
+      'true) require_sms_verification_effective="true" ;;',
+    );
+    expect(deployWorkflow).toContain(
+      "@REQUIRE_SMS_VERIFICATION=${require_sms_verification_effective}",
+    );
+  });
 });
