@@ -11,9 +11,12 @@ import {
 } from "../recording/asterisk-wav";
 import {
   MAX_NATIVE_READBACK_AUDIO_MS,
+  type NativePassengerNarrationRenderer,
   type NativeVoiceOutputAuthority,
   type NativeVoiceReadbackOutput,
 } from "./native-voice-route";
+import type { NativePassengerNarration } from "../dialogue/call-turn-coordinator";
+import { MAX_SPOKEN_REPLY_CHARS } from "../dialogue/reply-guard";
 import type {
   GetSessionResult,
   PbxBookingReceipt,
@@ -99,6 +102,48 @@ function toCarrierFrames(
     frames.push(pcm16ToMuLaw(samples));
   }
   return frames;
+}
+
+export function createNativePassengerNarrationRenderer(
+  client: Pick<VoiceApiClient, "getSession">,
+  renderWav: NativeBookingWavRenderer,
+): NativePassengerNarrationRenderer {
+  const matches = (session: Session, prompt: NativePassengerNarration) =>
+    isCurrent(session, prompt.sessionId) &&
+    session.resourceScopeId === prompt.resourceScopeId &&
+    session.routeProfileVersion === prompt.routeProfileVersion &&
+    session.leaseEpoch === prompt.leaseEpoch &&
+    session.sessionVersion === prompt.sessionVersion &&
+    session.inputEpoch === prompt.inputEpoch &&
+    session.pendingInput === false;
+  return async (prompt, signal) => {
+    if (
+      !prompt.text.trim() ||
+      prompt.text.length > MAX_SPOKEN_REPLY_CHARS ||
+      !Number.isFinite(prompt.expiresAt) ||
+      Date.now() >= prompt.expiresAt
+    )
+      return undefined;
+    signal.throwIfAborted();
+    const { session } = await client.getSession(prompt.sessionId, signal);
+    signal.throwIfAborted();
+    if (!matches(session, prompt) || Date.now() >= prompt.expiresAt)
+      return undefined;
+    const wav = await renderWav(
+      { sessionId: prompt.sessionId, text: prompt.text },
+      signal,
+    );
+    signal.throwIfAborted();
+    if (Date.now() >= prompt.expiresAt) return undefined;
+    const { session: current } = await client.getSession(
+      prompt.sessionId,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!matches(current, prompt) || Date.now() >= prompt.expiresAt)
+      return undefined;
+    return toCarrierFrames(wav);
+  };
 }
 
 export function createNativeBookingStatusAuthority(
