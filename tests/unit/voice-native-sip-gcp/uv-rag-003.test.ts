@@ -15,6 +15,7 @@ import {
 } from "../../../apps/voice-media-worker/src/dialogue/intent-routing/passenger-input-route";
 import type {
   NativeVoiceDuplexEvent,
+  NativeVoiceTransportEvent,
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
@@ -476,7 +477,7 @@ it.each([
     );
     const query = "寵物提籠";
     const attachment = coordinator.attach(binding.voiceSessionId, binding);
-    const speak = vi.fn(async () => {});
+    const speak = vi.fn<(text: string) => Promise<void>>(async () => {});
     try {
       const event = {
         type: "asr.segment.final",
@@ -885,15 +886,18 @@ describe("UV-RAG-003 composed Native-003 R1/R2/R3 and policy narration fences", 
   class InMemoryDuplexTransport implements NativeVoiceTransportLike {
     private readonly listeners = new Map<
       string,
-      Array<(event: unknown) => void>
+      Array<(event: NativeVoiceTransportEvent) => void>
     >();
     send(): void {}
     close(): void {}
-    addEventListener(type: string, listener: (event: unknown) => void): void {
+    addEventListener(
+      type: "open" | "message" | "close" | "error",
+      listener: (event: NativeVoiceTransportEvent) => void,
+    ): void {
       const existing = this.listeners.get(type) ?? [];
       this.listeners.set(type, [...existing, listener]);
     }
-    fire(type: string, payload: unknown = {}): void {
+    fire(type: string, payload: NativeVoiceTransportEvent = {}): void {
       for (const listener of this.listeners.get(type) ?? []) listener(payload);
     }
     serverEvent(event: unknown): void {
