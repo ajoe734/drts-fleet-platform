@@ -94,6 +94,16 @@ on:
         required: false
         default: false
         type: boolean
+      fleet_human_role_second_fleet_partner_id:
+        description: "fleet_human_roles only: id of the already-existing, already-approved second Fleet partner used for the read-only cross-fleet negative control; not a secret, kept out of logs/artifacts; never creates or modifies that partner"
+        required: false
+        default: ""
+        type: string
+      fleet_human_role_second_fleet_readiness_driver_id:
+        description: "fleet_human_roles only: id of an existing readiness driver already affiliated with that same second Fleet partner, used for the same negative control; not a secret, kept out of logs/artifacts"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -548,16 +558,30 @@ jobs:
       EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
       DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
       DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+      FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: ${{ inputs.fleet_human_role_second_fleet_partner_id }}
+      FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: ${{ inputs.fleet_human_role_second_fleet_readiness_driver_id }}
     steps:
       - name: Validate immutable definition and current dev target before authentication
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID:-}" ]]; then
+            echo "::add-mask::${FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID}"
+          fi
+          if [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID:-}" ]]; then
+            echo "::add-mask::${FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID}"
+          fi
           [[ "$EXPECTED_DEFINITION_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$EXPECTED_RUNTIME_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
           [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
           [[ "$DEV_GCP_REGION" == us-central1 ]]
+          # Fail closed before checkout, GCP auth or any Fleet/SMTP work: the
+          # cross-fleet negative control needs both pre-approved fixture ids
+          # from outside this run (see protocol.ts resolveSecondFleetFixtureRefs),
+          # never a fabricated id.
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID:-}" ]]
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID:-}" ]]
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
