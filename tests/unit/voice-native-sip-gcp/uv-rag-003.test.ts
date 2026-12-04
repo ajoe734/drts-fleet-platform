@@ -33,7 +33,10 @@ import {
   NativeVoiceCallRoute,
   type NativeVoiceCallRouteOptions,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
-import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import type {
+  GetSessionResult,
+  VoiceApiClient,
+} from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import type { VoiceSessionBinding } from "../../../apps/voice-media-worker/src/dialogue/voice-session-binding";
 
 const LEASH_POLICY = "小型寵物放進上蓋封閉的提籠即可搭乘。";
@@ -232,7 +235,7 @@ it.each([
             ? 800
             : 3_000),
     };
-    const session = {
+    const session: GetSessionResult["session"] = {
       voiceSessionId: narration.sessionId,
       resourceScopeId: narration.resourceScopeId,
       routeProfileVersion: narration.routeProfileVersion,
