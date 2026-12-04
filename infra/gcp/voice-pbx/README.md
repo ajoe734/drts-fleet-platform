@@ -41,6 +41,17 @@
   與其 pinned-source build 說明；本 VM 未編譯/未載入，詳見該目錄的
   README 的「VERIFICATION BOUNDARY」。
 
+## Asterisk 節點身分
+
+核准部署時，先確認各 PBX 的 Asterisk Entity ID 彼此獨立，再把渲染出的
+`asterisk-node-options.conf` 放在 `asterisk.conf` 的同一設定目錄，並在生效的
+`[options]` 區段之後加入 `#include asterisk-node-options.conf`。節點名稱由 GCE
+專案、zone 與 instance 名稱產生。部署驗收要用該節點的私人 ARI 確認
+`/asterisk/info` 回傳相同的 `config.name`。
+
+Worker 要確認重啟前後的 Entity ID 與節點名稱相同、新啟動時間晚於原通道建立時間，
+還要從此次啟動的 ARI 確認原通道已消失，才會關閉原通話與派工。
+
 ## 秘密處理
 
 所有範本中的密碼欄位渲染為固定字面字串 `${SECRET:<key>}`（例如 `${SECRET:ariPassword}`），

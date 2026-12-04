@@ -1,6 +1,7 @@
 import {
   renderAriConf,
   renderAsteriskBuildManifest,
+  renderAsteriskNodeOptions,
   renderExtensionsConf,
   renderFirewallRulesPlan,
   renderGceInstancePlan,
@@ -46,6 +47,7 @@ export function renderVoicePbxPilot(
     "secret-manager-plan.yaml": renderSecretManagerPlan(config),
     "reserved-ip-and-dns.yaml": renderReservedIpAndDnsPlan(config),
     "asterisk-build-manifest.yaml": renderAsteriskBuildManifest(),
+    "asterisk-node-options.conf": renderAsteriskNodeOptions(config),
     "media-contract.yaml": renderMediaContractPlan(config),
   };
 
