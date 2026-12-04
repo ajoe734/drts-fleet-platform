@@ -234,6 +234,7 @@ interface VoicePbxRecordingNoticeAsset {
   expectedDigit: string;
   consentEvidenceRef: string;
   disclosureTextVersion: string;
+  pairedDisclosure?: { audioSha256: string; format: "ulaw" };
 }
 
 function readRecordingNoticeAsset(
@@ -256,12 +257,22 @@ function readRecordingNoticeAsset(
     !isNonEmptyString(policy.disclosureTextVersion)
   )
     return undefined;
+  const paired = policy.pairedDisclosureAudio;
+  const pairedDisclosure =
+    paired?.format === "ulaw" &&
+    asset.format === "ulaw" &&
+    typeof paired.sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(paired.sha256) &&
+    paired.sha256 !== asset.sha256
+      ? { audioSha256: paired.sha256, format: "ulaw" as const }
+      : undefined;
   return {
     audioSha256: asset.sha256,
     format: asset.format,
     expectedDigit: asset.expectedDigit,
     consentEvidenceRef: policy.consentEvidenceRef,
     disclosureTextVersion: policy.disclosureTextVersion,
+    ...(pairedDisclosure && { pairedDisclosure }),
   };
 }
 
@@ -270,6 +281,7 @@ export interface VoiceRecordingEligibilityPolicy {
   consentEvidenceRef: string;
   disclosureTextVersion: string;
   noticeAudio?: { sha256: string; format: string; expectedDigit: string };
+  pairedDisclosureAudio?: { sha256: string; format: string };
   scope: {
     brandIds: readonly string[];
     providerAccountIds: readonly string[];
@@ -1547,9 +1559,60 @@ export class VoicePbxAdmissionService {
     mediaEpoch: number,
     consentEventSourceId: string,
   ): Promise<string | undefined> {
+    const grant = await this.readScopedRecordingConsent(
+      claims,
+      legId,
+      mediaEpoch,
+      consentEventSourceId,
+    );
+    if (!grant) return undefined;
+    return this.signToken({
+      principalId: claims.servicePrincipalId,
+      sessionId: claims.voiceSessionId,
+      epoch: 1,
+      operation: "admit",
+      ttlSeconds: 30,
+      scope: grant.scope,
+    });
+  }
+
+  async verifyPairedRecordingDisclosure(
+    claims: VoiceCapabilityTokenClaims,
+    legId: string,
+    input: {
+      mediaEpoch: number;
+      consentSourceEventId: string;
+      audioSha256: string;
+      disclosureTextVersion: string;
+      captureStartedAt: string;
+      asteriskId: string;
+    },
+  ): Promise<boolean> {
+    const grant = await this.readScopedRecordingConsent(
+      claims,
+      legId,
+      input.mediaEpoch,
+      input.consentSourceEventId,
+    );
+    return (
+      grant?.approvedAsset.pairedDisclosure?.audioSha256 ===
+        input.audioSha256 &&
+      grant.approvedAsset.disclosureTextVersion ===
+        input.disclosureTextVersion &&
+      grant.asteriskId === input.asteriskId &&
+      Date.parse(input.captureStartedAt) >= grant.consentAt
+    );
+  }
+
+  private async readScopedRecordingConsent(
+    claims: VoiceCapabilityTokenClaims,
+    legId: string,
+    mediaEpoch: number,
+    consentEventSourceId: string,
+  ) {
     if (!/^asterisk-dtmf:[a-f0-9]{64}$/.test(consentEventSourceId))
       return undefined;
-    const grant = await this.repository.withTransaction(async (tx) => {
+    return this.repository.withTransaction(async (tx) => {
       const result = await tx.query<PbxConsentGrantRow>(
         `
           SELECT s.call_id, scope.brand_id, s.provider_account_id, s.line_binding_id,
@@ -1681,20 +1744,16 @@ export class VoicePbxAdmissionService {
         .update(JSON.stringify([claims.voiceSessionId, row.leg_id]))
         .digest("hex");
       return {
-        brandId: row.brand_id,
-        callId: row.call_id,
-        legId: row.leg_id,
-        recordingId,
+        scope: {
+          brandId: row.brand_id,
+          callId: row.call_id,
+          legId: row.leg_id,
+          recordingId,
+        },
+        approvedAsset,
+        consentAt,
+        asteriskId: consent.asteriskId,
       };
-    });
-    if (!grant) return undefined;
-    return this.signToken({
-      principalId: claims.servicePrincipalId,
-      sessionId: claims.voiceSessionId,
-      epoch: 1,
-      operation: "admit",
-      ttlSeconds: 30,
-      scope: grant,
     });
   }
 

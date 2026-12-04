@@ -47,7 +47,16 @@ export const DEFAULT_HTTP_MAX_BODY_BYTES = 1_048_576; // 1 MiB
 
 class PayloadTooLargeError extends Error {}
 
-function waitForDrainWork(work: Promise<void> | undefined, deadline?: Promise<true>): Promise<boolean> {
+type RecordingCheckpointPublisher = Pick<
+  VoiceApiClient,
+  "createRecordingCheckpoint"
+> &
+  Partial<Pick<VoiceApiClient, "acceptPbxBookingConfirmation">>;
+
+function waitForDrainWork(
+  work: Promise<void> | undefined,
+  deadline?: Promise<true>,
+): Promise<boolean> {
   if (!work) return Promise.resolve(false);
   const completed = work.then(() => false);
   return deadline ? Promise.race([completed, deadline]) : completed;
@@ -66,7 +75,7 @@ export interface MediaWorkerServerConfig {
   recordingAdapter?: MediaRecordingAdapter | undefined;
   recordingContinuation?: RecordingContinuation | undefined;
   recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
-  recordingCheckpointPublisher?: Pick<VoiceApiClient, "createRecordingCheckpoint"> | undefined;
+  recordingCheckpointPublisher?: RecordingCheckpointPublisher | undefined;
   /** Shared secret callers must present via the `x-drts-internal-key` header
    * to reach `/drain`, `/sessions`, `/recording/finalize`, or open a
    * WebSocket session. Defaults to `VOICE_MEDIA_INTERNAL_KEY`. */
@@ -157,8 +166,12 @@ export class MediaWorkerServer extends EventEmitter {
   private isRunning = false;
   private recordingAdapter?: MediaRecordingAdapter | undefined;
   private readonly recordingContinuation?: RecordingContinuation | undefined;
-  private readonly recordingConfirmationLedger?: RecordingConfirmationLedger | undefined;
-  private readonly recordingCheckpointPublisher?: Pick<VoiceApiClient, "createRecordingCheckpoint"> | undefined;
+  private readonly recordingConfirmationLedger?:
+    | RecordingConfirmationLedger
+    | undefined;
+  private readonly recordingCheckpointPublisher?:
+    | RecordingCheckpointPublisher
+    | undefined;
   private readonly callAuthorityVerifier:
     | VoiceCallAuthorityVerifier
     | undefined;
@@ -319,7 +332,8 @@ export class MediaWorkerServer extends EventEmitter {
     customTimeoutMs?: number,
   ): Promise<{ drainedSessions: number; timedOut: boolean }> {
     if (this.drainResult) return this.drainResult;
-    if (this.isStopping) return Promise.resolve({ drainedSessions: 0, timedOut: false });
+    if (this.isStopping)
+      return Promise.resolve({ drainedSessions: 0, timedOut: false });
 
     this.isDraining = true;
     const timeout = customTimeoutMs ?? this.config.drainTimeoutMs;
@@ -329,24 +343,37 @@ export class MediaWorkerServer extends EventEmitter {
     const deadline = new Promise<true>((resolve) => {
       timeoutTimer = setTimeout(() => resolve(true), timeout);
     });
-    this.drainResult = this.finishDrain(initialSessionCount, pbxDrain, deadline)
-      .finally(() => clearTimeout(timeoutTimer));
+    this.drainResult = this.finishDrain(
+      initialSessionCount,
+      pbxDrain,
+      deadline,
+    ).finally(() => clearTimeout(timeoutTimer));
     this.emit("draining");
     return this.drainResult;
   }
 
-  private async finishDrain(initialSessionCount: number, pbxDrain: Promise<boolean>, deadline: Promise<true>) {
+  private async finishDrain(
+    initialSessionCount: number,
+    pbxDrain: Promise<boolean>,
+    deadline: Promise<true>,
+  ) {
     let mediaTimedOut = false;
     let pbxTimedOut = false;
     try {
-      [mediaTimedOut, pbxTimedOut] = await Promise.all([this.drainSessions(deadline), pbxDrain]);
+      [mediaTimedOut, pbxTimedOut] = await Promise.all([
+        this.drainSessions(deadline),
+        pbxDrain,
+      ]);
     } finally {
       const shutdownTimedOut = await this.finishStop(deadline, mediaTimedOut);
       mediaTimedOut ||= shutdownTimedOut;
     }
     const timedOut = mediaTimedOut || pbxTimedOut;
     if (timedOut)
-      console.warn("[voice-media-worker] Graceful drain reached its deadline", { mediaTimedOut, pbxTimedOut });
+      console.warn("[voice-media-worker] Graceful drain reached its deadline", {
+        mediaTimedOut,
+        pbxTimedOut,
+      });
     return { drainedSessions: initialSessionCount, timedOut };
   }
 
@@ -364,7 +391,8 @@ export class MediaWorkerServer extends EventEmitter {
     }
 
     // Provider final audio and peer shutdown share the configured budget.
-    if (await waitForDrainWork(this.sessionComposer?.drain(), deadline)) return true;
+    if (await waitForDrainWork(this.sessionComposer?.drain(), deadline))
+      return true;
     if (this.activeSessions.size === 0) return false;
 
     let checkInterval: ReturnType<typeof setInterval> | undefined;
@@ -391,18 +419,27 @@ export class MediaWorkerServer extends EventEmitter {
     await this.finishStop();
   }
 
-  private async finishStop(deadline?: Promise<true>, mediaTimedOut = false): Promise<boolean> {
+  private async finishStop(
+    deadline?: Promise<true>,
+    mediaTimedOut = false,
+  ): Promise<boolean> {
     this.isStopping = true;
     for (const session of this.activeSessions.values()) {
       if (session.channel && !session.channel.destroyed) {
-        session.channel.close(mediaTimedOut ? 1001 : 1000, mediaTimedOut ? "Server drain timeout reached" : "Server stopping");
+        session.channel.close(
+          mediaTimedOut ? 1001 : 1000,
+          mediaTimedOut ? "Server drain timeout reached" : "Server stopping",
+        );
       }
     }
     this.activeSessions.clear();
 
     // Closing each channel can start additional ASR teardown. Direct stop
     // awaits it fully, while a drain waits only for its remaining time.
-    const closesTimedOut = await waitForDrainWork(this.sessionComposer?.awaitPendingCloses(), deadline);
+    const closesTimedOut = await waitForDrainWork(
+      this.sessionComposer?.awaitPendingCloses(),
+      deadline,
+    );
     if (!this.isRunning) return closesTimedOut;
 
     const listenerClosed = new Promise<void>((resolve, reject) => {
@@ -686,7 +723,12 @@ export class MediaWorkerServer extends EventEmitter {
       const pbx = this.pbxStatus?.();
       if (pbx && !pbx.ariConnected) {
         res.statusCode = 503;
-        res.end(JSON.stringify({ ready: false, reason: "pbx_event_stream_unavailable" }));
+        res.end(
+          JSON.stringify({
+            ready: false,
+            reason: "pbx_event_stream_unavailable",
+          }),
+        );
         return;
       }
       if (this.activeSessions.size >= this.config.maxConcurrentSessions) {
@@ -1009,9 +1051,11 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
 
-    if (req.method === "POST" && (
-      pathname === "/recording/checkpoints/read" || pathname === "/recording/checkpoints/seal"
-    )) {
+    if (
+      req.method === "POST" &&
+      (pathname === "/recording/checkpoints/read" ||
+        pathname === "/recording/checkpoints/seal")
+    ) {
       void this.handleRecordingCheckpoint(req, res, pathname.endsWith("/seal"));
       return;
     }
@@ -1255,7 +1299,9 @@ export class MediaWorkerServer extends EventEmitter {
       (seal && !publisher)
     ) {
       res.statusCode = 503;
-      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }));
+      res.end(
+        JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }),
+      );
       return;
     }
     try {
@@ -1265,7 +1311,8 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
     const authorization = req.headers.authorization;
-    const credential = typeof authorization === "string" ? authorization.trim() : "";
+    const credential =
+      typeof authorization === "string" ? authorization.trim() : "";
     const capability = /^Bearer\s+(\S+)$/i.exec(credential)?.[1];
     if (!capability) {
       res.statusCode = 401;
@@ -1283,9 +1330,12 @@ export class MediaWorkerServer extends EventEmitter {
       voiceSessionId?: unknown;
       manifestVersion?: unknown;
       throughMs?: unknown;
+      confirmationId?: unknown;
     } | null;
     try {
-      input = JSON.parse(await this.readBoundedBody(req, this.config.maxHttpBodyBytes));
+      input = JSON.parse(
+        await this.readBoundedBody(req, this.config.maxHttpBodyBytes),
+      );
     } catch (error) {
       res.statusCode = error instanceof PayloadTooLargeError ? 413 : 400;
       res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
@@ -1318,30 +1368,68 @@ export class MediaWorkerServer extends EventEmitter {
     };
     try {
       if (seal && publisher) {
-        const { voiceSessionId, manifestVersion, throughMs } = input ?? {};
+        const { voiceSessionId, manifestVersion, throughMs, confirmationId } =
+          input ?? {};
+        const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
         if (
           typeof voiceSessionId !== "string" ||
-          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(voiceSessionId) ||
-          typeof manifestVersion !== "number" || !Number.isSafeInteger(manifestVersion) ||
-          manifestVersion < 1 || manifestVersion > 2_147_483_647 ||
-          typeof throughMs !== "number" || !Number.isSafeInteger(throughMs) || throughMs < 1
+          !uuid.test(voiceSessionId) ||
+          typeof manifestVersion !== "number" ||
+          !Number.isSafeInteger(manifestVersion) ||
+          manifestVersion < 1 ||
+          manifestVersion > 2_147_483_647 ||
+          typeof throughMs !== "number" ||
+          !Number.isSafeInteger(throughMs) ||
+          throughMs < 1 ||
+          (confirmationId !== undefined &&
+            (typeof confirmationId !== "string" || !uuid.test(confirmationId)))
         ) {
           res.statusCode = 400;
-          res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }));
+          res.end(
+            JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_INVALID" }),
+          );
+          return;
+        }
+        if (confirmationId && !publisher.acceptPbxBookingConfirmation) {
+          res.statusCode = 503;
+          res.end(
+            JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNAVAILABLE" }),
+          );
           return;
         }
         const ref = await continuation.sealConfirmedCheckpoint(
-          voiceSessionId, ledger, credential, checkedBinding, throughMs,
+          voiceSessionId,
+          ledger,
+          credential,
+          checkedBinding,
+          throughMs,
         );
         const checkpointId = await publisher.createRecordingCheckpoint(
-          voiceSessionId, capability, {
+          voiceSessionId,
+          capability,
+          {
             recordingId: checkedBinding.scope.recordingId,
             manifestVersion,
             manifest: ref,
           },
         );
+        const confirmation = confirmationId
+          ? await publisher.acceptPbxBookingConfirmation?.(
+              voiceSessionId,
+              capability,
+              { confirmationId, checkpointId },
+            )
+          : undefined;
         res.statusCode = 200;
-        res.end(JSON.stringify({ checkpointId, manifest: ref }));
+        res.end(
+          JSON.stringify({
+            checkpointId,
+            manifest: ref,
+            ...(confirmation
+              ? { confirmationId: confirmation.confirmationId }
+              : {}),
+          }),
+        );
         return;
       }
       if (!manifest.success) {
@@ -1350,13 +1438,18 @@ export class MediaWorkerServer extends EventEmitter {
         return;
       }
       const result = await continuation.readConfirmedCheckpoint(
-        ledger, credential, checkedBinding, manifest.data,
+        ledger,
+        credential,
+        checkedBinding,
+        manifest.data,
       );
       res.statusCode = 200;
       res.end(JSON.stringify(result));
     } catch {
       res.statusCode = 409;
-      res.end(JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNVERIFIED" }));
+      res.end(
+        JSON.stringify({ code: "VOICE_RECORDING_CHECKPOINT_UNVERIFIED" }),
+      );
     }
   }
 

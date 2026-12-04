@@ -11,6 +11,8 @@ import {
 import {
   VoiceCapabilityScopeSchema,
   VoiceContactCorrectionSchema,
+  voicePbxBookingReadbackEvidenceSchema,
+  voicePbxRecordedDisclosureSchema,
   voiceRecordingManifestRefSchema,
   voiceRecordingScopeSchema,
   type VoiceCapabilityScope,
@@ -43,6 +45,10 @@ import {
   type VoiceUsageServiceType,
 } from "./voice-usage.service";
 import { VoiceCommandRunnerService } from "./voice-command-runner.service";
+import {
+  VoiceBookingCommandService,
+  voiceCommandPayloadHash,
+} from "./voice-booking-command.service";
 import {
   VoiceSessionService,
   type InputResolution,
@@ -131,6 +137,8 @@ export class VoiceBookingController {
     private readonly voicePolicyService?: VoicePolicyService,
     @Optional()
     private readonly voiceEvidenceService?: VoiceEvidenceService,
+    @Optional()
+    private readonly voiceBookingCommandService?: VoiceBookingCommandService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -603,12 +611,16 @@ export class VoiceBookingController {
       );
     }
     try {
-      const checkpoint = await evidence.checkpoint(credential, {
-        callId: session.callId,
-        recordingId,
-        manifestVersion,
-        manifest: manifest.data,
-      }, session);
+      const checkpoint = await evidence.checkpoint(
+        credential,
+        {
+          callId: session.callId,
+          recordingId,
+          manifestVersion,
+          manifest: manifest.data,
+        },
+        session,
+      );
       return toApiSuccessEnvelope(
         { checkpointId: checkpoint.checkpointId },
         requestId,
@@ -871,18 +883,25 @@ export class VoiceBookingController {
   @OpenRoute()
   async readPbxRecordingConfirmation(
     @Headers("authorization") credential: string,
-    @Body() body: {
+    @Body()
+    body: {
       scope?: unknown;
       snapshotHash?: unknown;
       readbackPlaybackId?: unknown;
       mediaEpoch?: unknown;
+      manifest?: unknown;
     },
     @Headers("x-request-id") requestId?: string,
   ) {
     const scope = voiceRecordingScopeSchema.safeParse(body?.scope);
+    const manifest =
+      body?.manifest === undefined
+        ? undefined
+        : voiceRecordingManifestRefSchema.safeParse(body.manifest);
     if (
       typeof credential !== "string" ||
       !scope.success ||
+      manifest?.success === false ||
       typeof body?.snapshotHash !== "string" ||
       !/^[a-f0-9]{64}$/.test(body.snapshotHash) ||
       typeof body.readbackPlaybackId !== "string" ||
@@ -902,34 +921,24 @@ export class VoiceBookingController {
       this.voiceEvidenceService,
       "voiceEvidenceService",
     );
-    const receipt = await evidence.resolveRecordingConfirmation(credential, {
-      scope: scope.data,
-      snapshotHash: body.snapshotHash,
-      readbackPlaybackId: body.readbackPlaybackId,
-      mediaEpoch: body.mediaEpoch,
-    });
+    const receipt = await evidence.resolveRecordingConfirmation(
+      credential,
+      {
+        scope: scope.data,
+        snapshotHash: body.snapshotHash,
+        readbackPlaybackId: body.readbackPlaybackId,
+        mediaEpoch: body.mediaEpoch,
+      },
+      manifest?.data,
+    );
     return toApiSuccessEnvelope({ receipt }, requestId);
   }
 
-  @Post("sessions/:sessionId/pbx-recording-events")
-  @RequireRealms("system")
-  @RequireScopes("voice:capability:issue")
-  async recordPbxRecordingEvidence(
-    @Param("sessionId") sessionId: string,
-    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
-    @Headers("x-drts-voice-capability") sessionCapability: string,
-    @Body()
-    body: {
-      sourceEventId: string;
-      occurredAt: string;
-      sequence: number;
-      mediaEpoch: number;
-      eventType: string;
-      payload?: unknown;
-    },
-    @Headers("x-request-id") requestId?: string,
+  private async requirePbxRecordingWorkload(
+    sessionId: string,
+    identity: BootstrapRequestIdentity | null,
+    sessionCapability: string,
   ) {
-    const command = structuredClone(body);
     const principalId = identity?.principalId ?? identity?.actorId;
     if (
       identity?.actorType !== "system" ||
@@ -960,10 +969,502 @@ export class VoiceBookingController {
         "Recording evidence is bound to a different session or workload.",
       );
     }
+    return { claims, principalId };
+  }
+
+  @Post("sessions/:sessionId/pbx-recorded-disclosure")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxRecordedDisclosure(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") credential: string,
+    @Body() body: unknown,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const { claims, principalId } = await this.requirePbxRecordingWorkload(
+      sessionId,
+      identity,
+      credential,
+    );
+    const parsed = voicePbxRecordedDisclosureSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "Invalid paired recording disclosure.",
+      );
+    }
+    const input = parsed.data;
+    if (
+      input.startMs >= input.endMs ||
+      !(
+        Date.parse(input.captureStartedAt) + input.endMs <=
+        Date.parse(input.playbackCompletedAt)
+      )
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "The disclosure is outside the PBX playback window.",
+      );
+    }
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    const session = await repository.findSessionById(sessionId);
+    const admission = this.requireVoiceApplicationDependency(
+      this.voicePbxAdmissionService,
+      "voicePbxAdmissionService",
+    );
+    if (
+      !session ||
+      session.providerCallId !== input.carrierChannelId ||
+      session.leaseEpoch !== claims.leaseEpoch ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      (await repository.resolvePbxRecordingLeg(
+        session,
+        principalId,
+        input.mediaEpoch,
+      )) !== input.carrierLegId ||
+      !(await admission.verifyPairedRecordingDisclosure(
+        claims,
+        input.carrierLegId,
+        input,
+      ))
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_PBX_EVIDENCE_NOT_ATTACHED",
+        "The paired disclosure is not authorized.",
+      );
+    }
+    const sessions = this.requireVoiceApplicationDependency(
+      this.voiceSessionService,
+      "voiceSessionService",
+    );
+    const result = await sessions.recordPbxDisclosureEvent(
+      input.sessionVersion,
+      {
+        voiceSessionId: sessionId,
+        legId: input.carrierLegId,
+        source: PBX_RECORDING_EVIDENCE_SOURCE,
+        providerAccountId: session.providerAccountId,
+        sourceEventId: `asterisk-recording-disclosure:${input.markerId}`,
+        occurredAt: input.playbackCompletedAt,
+        sequence: input.controlSequence + 1,
+        mediaEpoch: input.mediaEpoch,
+        leaseEpoch: claims.leaseEpoch,
+        eventType: "recording_disclosure_completed",
+        payload: {
+          captureId: input.captureId,
+          captureStartedAt: input.captureStartedAt,
+          audioSha256: input.audioSha256,
+          disclosureTextVersion: input.disclosureTextVersion,
+          consentSourceEventId: input.consentSourceEventId,
+          asteriskId: input.asteriskId,
+          playbackMarkerId: input.markerId,
+          completionSource: "provider_playback",
+          outcome: "completed",
+          recordingWindow: {
+            startMs: input.startMs,
+            endMs: input.endMs,
+            timingSource: "provider",
+            timingPrecision: "exact",
+          },
+        },
+      },
+    );
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/pbx-booking-readback-evidence")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxBookingReadback(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") credential: string,
+    @Body() body: unknown,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const { claims, principalId } = await this.requirePbxRecordingWorkload(
+      sessionId,
+      identity,
+      credential,
+    );
+    const parsed = voicePbxBookingReadbackEvidenceSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "Invalid PBX booking readback.",
+      );
+    }
+    const input = parsed.data;
+    const origin = Date.parse(input.captureStartedAt);
+    const completion = Date.parse(input.playbackCompletedAt);
+    const answerAt = Date.parse(input.answer.occurredAt);
+    if (
+      input.readbackStartMs >= input.readbackEndMs ||
+      origin + input.readbackEndMs > completion ||
+      !(answerAt - input.answer.durationMs > completion) ||
+      answerAt - origin !== input.recordedThroughMs
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_PBX_EVIDENCE_INVALID",
+        "PBX playback and answer timing is inconsistent.",
+      );
+    }
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    const session = await repository.findSessionById(sessionId);
+    const confirmation = await repository.findConfirmationById(
+      input.confirmationId,
+    );
+    const plan = confirmation?.evidence as Record<string, unknown> | undefined;
+    if (
+      !session ||
+      session.providerCallId !== input.carrierChannelId ||
+      session.leaseEpoch !== claims.leaseEpoch ||
+      session.routeProfileVersion !== claims.routeProfileVersion ||
+      session.resourceScopeId !== claims.resourceScopeId ||
+      !confirmation ||
+      confirmation.voiceSessionId !== sessionId ||
+      confirmation.state !== "readback_playing" ||
+      confirmation.leaseEpoch !== claims.leaseEpoch ||
+      confirmation.mediaEpoch !== input.mediaEpoch ||
+      confirmation.controlSequence !== input.controlSequence ||
+      confirmation.inputEpoch !== input.inputEpoch ||
+      confirmation.snapshotHash !== input.snapshotHash ||
+      confirmation.readbackPlaybackId !== input.readbackPlaybackId ||
+      plan?.sessionVersion !== input.sessionVersion ||
+      plan.readbackScriptHash !== input.readbackScriptHash ||
+      typeof plan.preparedAt !== "string" ||
+      !(origin + input.readbackStartMs >= Date.parse(plan.preparedAt)) ||
+      !(answerAt <= Date.parse(confirmation.expiresAt)) ||
+      !(Date.parse(confirmation.expiresAt) > Date.now()) ||
+      (await repository.resolvePbxRecordingLeg(
+        session,
+        principalId,
+        input.mediaEpoch,
+      )) !== input.carrierLegId
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PBX_EVIDENCE_NOT_ATTACHED",
+        "The current PBX readback is unavailable.",
+      );
+    }
+    const bound = {
+      voiceSessionId: sessionId,
+      legId: input.carrierLegId,
+      source: PBX_RECORDING_EVIDENCE_SOURCE,
+      providerAccountId: session.providerAccountId,
+      leaseEpoch: claims.leaseEpoch,
+      mediaEpoch: input.mediaEpoch,
+    };
+    const sessions = this.requireVoiceApplicationDependency(
+      this.voiceSessionService,
+      "voiceSessionService",
+    );
+    const result = await sessions.recordPbxReadbackEvents(input, [
+      {
+        ...bound,
+        sourceEventId: `asterisk-booking-readback:${input.markerId}`,
+        occurredAt: input.playbackCompletedAt,
+        sequence: input.controlSequence + 1,
+        eventType: "playback_completed",
+        payload: {
+          readbackPlaybackId: input.readbackPlaybackId,
+          readbackScriptHash: input.readbackScriptHash,
+          audioVersion: input.audioSha256,
+          captureId: input.captureId,
+          captureStartedAt: input.captureStartedAt,
+          asteriskId: input.asteriskId,
+          playbackMarkerId: input.markerId,
+          completionSource: "provider_playback",
+          outcome: "completed",
+          recordingWindow: {
+            startMs: input.readbackStartMs,
+            endMs: input.readbackEndMs,
+            timingSource: "provider",
+            timingPrecision: "exact",
+          },
+        },
+      },
+      {
+        ...bound,
+        sourceEventId: input.answer.sourceEventId,
+        occurredAt: input.answer.occurredAt,
+        sequence: input.controlSequence + 2,
+        eventType: "dtmf",
+        payload: {
+          readbackPlaybackId: input.readbackPlaybackId,
+          snapshotHash: input.snapshotHash,
+          digit: input.answer.digit,
+          durationMs: input.answer.durationMs,
+          captureId: input.captureId,
+          recordedThroughMs: input.recordedThroughMs,
+          expectedDigit: "1",
+          timingSource: "provider",
+          replay: false,
+        },
+      },
+    ]);
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/pbx-booking-confirmations")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async acceptPbxBookingConfirmation(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { confirmationId?: unknown; checkpointId?: unknown } | null,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    await this.requirePbxRecordingWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const { confirmationId, checkpointId } = body ?? {};
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (
+      typeof confirmationId !== "string" ||
+      !uuid.test(confirmationId) ||
+      typeof checkpointId !== "string" ||
+      !uuid.test(checkpointId)
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_INVALID_RECORDING_CONFIRMATION",
+        "Confirmation and verified checkpoint IDs are required.",
+      );
+    }
+    const confirmation = this.requireVoiceApplicationDependency(
+      this.voiceConfirmationService,
+      "voiceConfirmationService",
+    );
+    try {
+      const accepted = await confirmation.acceptRegisteredPbxCheckpoint(
+        sessionCapability,
+        sessionId,
+        { confirmationId, checkpointId },
+      );
+      return toApiSuccessEnvelope(accepted, requestId);
+    } catch (error) {
+      if (!(error instanceof CheckpointJournalError)) throw error;
+      throw new ApiRequestError(
+        409,
+        error.code,
+        "Recording checkpoint could not be verified.",
+      );
+    }
+  }
+
+  @Post("sessions/:sessionId/pbx-booking-commands")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async submitPbxBookingCommand(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { confirmationId?: unknown } | null,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const { claims } = await this.requirePbxRecordingWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const confirmationId = body?.confirmationId;
+    if (
+      typeof confirmationId !== "string" ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(confirmationId)
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_INVALID_RECORDING_CONFIRMATION",
+        "A confirmation ID is required.",
+      );
+    }
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    const session = await repository.findSessionById(sessionId);
+    const confirmation = await repository.findConfirmationById(confirmationId);
+    if (
+      !session ||
+      confirmation?.voiceSessionId !== sessionId ||
+      session.leaseEpoch !== claims.leaseEpoch
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_CONFIRMATION_REQUIRED",
+        "A current booking confirmation is required.",
+      );
+    }
+    const commands = this.requireVoiceApplicationDependency(
+      this.voiceBookingCommandService,
+      "voiceBookingCommandService",
+    );
+    const receipt = await commands.accept(sessionCapability, {
+      voiceSessionId: sessionId,
+      intentId: confirmation.intentId,
+      confirmationId,
+      snapshotHash: confirmation.snapshotHash,
+      draftVersion: confirmation.draftVersion,
+      sessionVersion: session.sessionVersion,
+      inputEpoch: confirmation.inputEpoch,
+      leaseEpoch: claims.leaseEpoch,
+      controlCutoff: {
+        mediaEpoch: confirmation.mediaEpoch,
+        controlSequence: confirmation.controlSequence,
+      },
+    });
+    return toApiSuccessEnvelope({ receipt }, requestId);
+  }
+
+  @Get([
+    "sessions/:sessionId/pbx-booking-receipt",
+    "sessions/:sessionId/pbx-booking-receipts/:confirmationId",
+  ])
+  @OpenRoute()
+  async readPbxBookingReceipt(
+    @Param("sessionId") sessionId: string,
+    @Param("confirmationId") confirmationId: string | undefined,
+    @Headers("authorization") credential: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const token =
+      typeof credential === "string" &&
+      /^Bearer\s+(\S+)$/i.exec(credential.trim())?.[1];
+    if (!token) {
+      throw new ApiRequestError(
+        401,
+        "VOICE_INVALID_PROOF",
+        "A voice capability is required.",
+      );
+    }
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (
+      !uuid.test(sessionId) ||
+      (confirmationId !== undefined && !uuid.test(confirmationId))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_INVALID_BOOKING_RECEIPT",
+        "Invalid session or confirmation ID.",
+      );
+    }
+    const capability = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityService,
+      "voiceCapabilityService",
+    );
+    const claims = capability.verify(token);
+    if (claims.voiceSessionId !== sessionId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "The voice capability is bound to another session.",
+      );
+    }
+    if (!claims.scopes.includes("order_read_bound"))
+      assertVoiceCapabilityScope(claims, "session_execute");
+    const repository = this.requireVoiceApplicationDependency(
+      this.voiceBookingRepository,
+      "voiceBookingRepository",
+    );
+    if (confirmationId === undefined) {
+      assertVoiceCapabilityScope(claims, "order_read_bound");
+      const session = await repository.findSessionById(sessionId);
+      if (
+        !session ||
+        session.resourceScopeId !== claims.resourceScopeId ||
+        session.routeProfileVersion !== claims.routeProfileVersion ||
+        session.leaseEpoch !== claims.leaseEpoch ||
+        session.controlOwner !== "ai" ||
+        session.dialogState === "closed"
+      ) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_SCOPE_FORBIDDEN",
+          "The current booking receipt is unavailable.",
+        );
+      }
+      const commands = this.requireVoiceApplicationDependency(
+        this.voiceBookingCommandService,
+        "voiceBookingCommandService",
+      );
+      const intent = await repository.findActiveCreateIntent(sessionId);
+      const receipt = intent
+        ? await commands.query(credential, sessionId, intent.intentId)
+        : null;
+      return toApiSuccessEnvelope({ receipt }, requestId);
+    }
+    const confirmation = await repository.findConfirmationById(confirmationId);
+    if (confirmation?.voiceSessionId !== sessionId) {
+      return toApiSuccessEnvelope({ receipt: null }, requestId);
+    }
+    const commands = this.requireVoiceApplicationDependency(
+      this.voiceBookingCommandService,
+      "voiceBookingCommandService",
+    );
+    const receipt = await commands.query(
+      credential,
+      sessionId,
+      confirmation.intentId,
+    );
+    return toApiSuccessEnvelope(
+      {
+        receipt:
+          receipt?.payloadHash === voiceCommandPayloadHash(confirmation)
+            ? receipt
+            : null,
+      },
+      requestId,
+    );
+  }
+
+  @Post("sessions/:sessionId/pbx-recording-events")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxRecordingEvidence(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      sourceEventId: string;
+      occurredAt: string;
+      sequence: number;
+      mediaEpoch: number;
+      eventType: string;
+      payload?: unknown;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const command = structuredClone(body);
+    const { claims, principalId } = await this.requirePbxRecordingWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
     if (
       typeof command?.sourceEventId !== "string" ||
       !command.sourceEventId.trim() ||
       command.sourceEventId.length > 150 ||
+      command.sourceEventId.startsWith("asterisk-recording-disclosure:") ||
+      command.sourceEventId.startsWith("asterisk-booking-readback:") ||
       typeof command.occurredAt !== "string" ||
       !Number.isFinite(Date.parse(command.occurredAt)) ||
       !Number.isSafeInteger(command.sequence) ||
@@ -983,13 +1484,21 @@ export class VoiceBookingController {
       "voiceBookingRepository",
     );
     const session = await repository.findSessionById(sessionId);
-    const legId = session &&
+    const legId =
+      session &&
       session.leaseEpoch === claims.leaseEpoch &&
       session.resourceScopeId === claims.resourceScopeId &&
       session.routeProfileVersion === claims.routeProfileVersion
         ? isPbxRecordingConsentEvent(command.eventType)
-          ? await repository.findCurrentPbxCarrierLeg(session, command.mediaEpoch)
-          : await repository.resolvePbxRecordingLeg(session, principalId, command.mediaEpoch)
+          ? await repository.findCurrentPbxCarrierLeg(
+              session,
+              command.mediaEpoch,
+            )
+          : await repository.resolvePbxRecordingLeg(
+              session,
+              principalId,
+              command.mediaEpoch,
+            )
         : null;
     if (!session || !legId) {
       throw new ApiRequestError(
@@ -1025,10 +1534,16 @@ export class VoiceBookingController {
         "voicePbxAdmissionService",
       );
       const recordingAuthorityToken = await admission.issueRecordingAuthority(
-        claims, legId, command.mediaEpoch, command.sourceEventId,
+        claims,
+        legId,
+        command.mediaEpoch,
+        command.sourceEventId,
       );
       if (recordingAuthorityToken) {
-        return toApiSuccessEnvelope({ ...result, recordingAuthorityToken }, requestId);
+        return toApiSuccessEnvelope(
+          { ...result, recordingAuthorityToken },
+          requestId,
+        );
       }
     }
     return toApiSuccessEnvelope(result, requestId);

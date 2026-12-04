@@ -174,19 +174,31 @@ export interface NativeVoiceDuplexSessionFactoryConfig {
  */
 export function composeNativeVoiceDuplexSessionFactory(
   config: NativeVoiceDuplexSessionFactoryConfig = {},
-): ((sessionId: string, fence: VoiceMediaOutputFence) => NativeAudioDuplexSession) | undefined {
+):
+  | ((
+      sessionId: string,
+      fence: VoiceMediaOutputFence,
+    ) => NativeAudioDuplexSession)
+  | undefined {
   const env = config.env ?? process.env;
   const transportFactory = config.transportFactory;
   if (!transportFactory) return undefined;
   const token = env.VOICE_NATIVE_REALTIME_API_KEY?.trim();
   if (!token) return undefined;
-  const url = env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
-  return (_sessionId: string, fence: VoiceMediaOutputFence) =>
-    new OpenAiRealtimeDuplexSession(
+  const url =
+    env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
+  const inputTranscriptionModel =
+    env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim();
+  return (_sessionId: string, fence: VoiceMediaOutputFence) => {
+    const session = new OpenAiRealtimeDuplexSession(
       transportFactory,
       url,
       token,
       NATIVE_VOICE_DUPLEX_PROFILE,
       { fence },
     );
+    if (inputTranscriptionModel)
+      session.configureInputTranscription(inputTranscriptionModel);
+    return session;
+  };
 }

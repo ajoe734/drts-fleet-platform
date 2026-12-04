@@ -34,7 +34,10 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
-import { PBX_RECORDING_EVIDENCE_SOURCE, isPbxRecordingConsentEvent } from "./voice-evidence.service";
+import {
+  PBX_RECORDING_EVIDENCE_SOURCE,
+  isPbxRecordingConsentEvent,
+} from "./voice-evidence.service";
 
 /**
  * SD §5: the session state machine, ordered-event application and
@@ -74,8 +77,13 @@ export type RecordControlEventResult = {
   session: VoiceSessionRecord;
 };
 
-function isPbxOpeningEvent(event: Pick<RecordControlEventCommand, "source" | "eventType">): boolean {
-  return event.source === PBX_RECORDING_EVIDENCE_SOURCE && isPbxRecordingConsentEvent(event.eventType);
+function isPbxOpeningEvent(
+  event: Pick<RecordControlEventCommand, "source" | "eventType">,
+): boolean {
+  return (
+    event.source === PBX_RECORDING_EVIDENCE_SOURCE &&
+    isPbxRecordingConsentEvent(event.eventType)
+  );
 }
 
 export type ControlCutoff = {
@@ -397,17 +405,124 @@ export class VoiceSessionService {
   async recordControlEvent(
     command: RecordControlEventCommand,
   ): Promise<RecordControlEventResult> {
-    if (isPbxOpeningEvent(command) && typeof this.repository.withTransaction === "function") {
-      return this.repository.withTransaction((tx) => this.applyControlEvent(command, tx));
+    if (
+      isPbxOpeningEvent(command) &&
+      typeof this.repository.withTransaction === "function"
+    ) {
+      return this.repository.withTransaction((tx) =>
+        this.applyControlEvent(command, tx),
+      );
     }
     return this.applyControlEvent(command);
+  }
+
+  async recordPbxDisclosureEvent(
+    expectedSessionVersion: number,
+    command: RecordControlEventCommand,
+  ) {
+    return this.repository.withTransaction(async (tx) => {
+      const session = await this.requireSession(
+        command.voiceSessionId,
+        tx,
+        true,
+      );
+      const conflict = () =>
+        new ApiRequestError(
+          409,
+          "VOICE_DRAFT_STALE",
+          "The PBX disclosure no longer matches the session.",
+        );
+      if (session.controlOwner !== "ai" || session.dialogState === "closed")
+        throw conflict();
+      const replay =
+        session.sessionVersion === expectedSessionVersion + 1 &&
+        session.lastAppliedControlSequence === command.sequence;
+      if (
+        !replay &&
+        (session.sessionVersion !== expectedSessionVersion ||
+          session.lastAppliedControlSequence !== command.sequence - 1)
+      )
+        throw conflict();
+      const result = await this.applyControlEvent(command, tx, true);
+      if (
+        result.gap ||
+        result.appliedThroughSequence !== command.sequence ||
+        (replay ? !result.deduped : !result.applied)
+      )
+        throw conflict();
+      return result;
+    });
+  }
+
+  /** Record a verified PBX readback and its later caller answer together.
+   * A conflicting control event rolls back both rows. Only exact retries
+   * of an already applied pair may reuse the original session version. */
+  async recordPbxReadbackEvents(
+    expected: { sessionVersion: number; inputEpoch: number },
+    events: readonly [RecordControlEventCommand, RecordControlEventCommand],
+  ): Promise<RecordControlEventResult> {
+    const [playback, answer] = events;
+    return this.repository.withTransaction(async (tx) => {
+      const session = await this.requireSession(
+        playback.voiceSessionId,
+        tx,
+        true,
+      );
+      const conflict = () =>
+        new ApiRequestError(
+          409,
+          "VOICE_DRAFT_STALE",
+          "The PBX readback no longer matches the session.",
+        );
+      if (
+        session.controlOwner !== "ai" ||
+        session.dialogState === "closed" ||
+        session.confirmationState !== "readback_playing" ||
+        session.pendingInput ||
+        session.inputEpoch !== expected.inputEpoch ||
+        session.lastResolvedInputEpoch !== expected.inputEpoch
+      )
+        throw conflict();
+      const replay =
+        session.lastAppliedControlSequence === answer.sequence &&
+        session.sessionVersion === expected.sessionVersion + 2;
+      if (
+        !replay &&
+        (session.lastAppliedControlSequence !== playback.sequence - 1 ||
+          session.sessionVersion !== expected.sessionVersion)
+      )
+        throw conflict();
+
+      const played = await this.applyControlEvent(playback, tx, true);
+      if (
+        played.gap ||
+        (replay
+          ? !played.deduped
+          : !played.applied ||
+            played.appliedThroughSequence !== playback.sequence)
+      )
+        throw conflict();
+      const answered = await this.applyControlEvent(answer, tx, true);
+      if (
+        answered.gap ||
+        answered.appliedThroughSequence !== answer.sequence ||
+        (replay ? !answered.deduped : !answered.applied)
+      )
+        throw conflict();
+      return answered;
+    });
   }
 
   private async applyControlEvent(
     command: RecordControlEventCommand,
     tx?: VoiceQueryExecutor,
+    strictSourceIdentity = false,
   ): Promise<RecordControlEventResult> {
-    const session = await this.requireSession(command.voiceSessionId, tx, tx !== undefined);
+    const session = await this.requireSession(
+      command.voiceSessionId,
+      tx,
+      tx !== undefined,
+    );
 
     // SD §5.3 fencing applies to control-event ingestion too: a worker whose
     // lease has already been superseded (handoff/reclaim advanced
@@ -424,17 +539,27 @@ export class VoiceSessionService {
 
     // A timed-out opening call can still reach this endpoint after dialogue
     // starts. Only the next slot or an exact replay may affect the ledger.
-    if (isPbxOpeningEvent(command) && command.sequence > session.lastAppliedControlSequence) {
-      const appliedEpoch = session.lastAppliedControlSequence > 0
-        ? await this.repository.findAppliedMediaEpoch(command.voiceSessionId, tx)
-        : null;
+    if (
+      isPbxOpeningEvent(command) &&
+      command.sequence > session.lastAppliedControlSequence
+    ) {
+      const appliedEpoch =
+        session.lastAppliedControlSequence > 0
+          ? await this.repository.findAppliedMediaEpoch(
+              command.voiceSessionId,
+              tx,
+            )
+          : null;
       if (
         command.sequence !== session.lastAppliedControlSequence + 1 ||
         (appliedEpoch !== null && command.mediaEpoch !== appliedEpoch)
       ) {
         return {
-          deduped: false, applied: false, gap: true,
-          appliedThroughSequence: session.lastAppliedControlSequence, session,
+          deduped: false,
+          applied: false,
+          gap: true,
+          appliedThroughSequence: session.lastAppliedControlSequence,
+          session,
         };
       }
     }
@@ -451,21 +576,24 @@ export class VoiceSessionService {
     // sequence/epoch/payload than `command` claims (a reused sourceEventId
     // pointed at new content). `command.*` must never again drive gap/apply
     // decisions below -- only `event`, the row actually proven durable, may.
-    const { event, deduped } = await this.repository.insertControlEvent({
-      voiceSessionId: command.voiceSessionId,
-      legId: command.legId ?? null,
-      source: command.source,
-      providerAccountId: command.providerAccountId ?? null,
-      sourceEventId: command.sourceEventId ?? null,
-      occurredAt: command.occurredAt,
-      sequence: command.sequence,
-      mediaEpoch: command.mediaEpoch,
-      inputEpoch: session.inputEpoch,
-      leaseEpoch: command.leaseEpoch,
-      eventType: command.eventType,
-      payload: command.payload,
-      payloadRef: command.payloadRef ?? null,
-    }, tx);
+    const { event, deduped } = await this.repository.insertControlEvent(
+      {
+        voiceSessionId: command.voiceSessionId,
+        legId: command.legId ?? null,
+        source: command.source,
+        providerAccountId: command.providerAccountId ?? null,
+        sourceEventId: command.sourceEventId ?? null,
+        occurredAt: command.occurredAt,
+        sequence: command.sequence,
+        mediaEpoch: command.mediaEpoch,
+        inputEpoch: session.inputEpoch,
+        leaseEpoch: command.leaseEpoch,
+        eventType: command.eventType,
+        payload: command.payload,
+        payloadRef: command.payloadRef ?? null,
+      },
+      tx,
+    );
 
     if (event.voiceSessionId !== command.voiceSessionId) {
       // The source identity this command claims is already durable under a
@@ -482,8 +610,15 @@ export class VoiceSessionService {
       deduped &&
       (event.sequence !== command.sequence ||
         event.source !== command.source ||
-        ((isPbxOpeningEvent(event) || isPbxOpeningEvent(command)) &&
+        ((strictSourceIdentity ||
+          isPbxOpeningEvent(event) ||
+          isPbxOpeningEvent(command)) &&
           (event.sourceEventId ?? null) !== (command.sourceEventId ?? null)) ||
+        (strictSourceIdentity &&
+          (event.legId !== command.legId ||
+            event.providerAccountId !== command.providerAccountId ||
+            event.leaseEpoch !== command.leaseEpoch ||
+            Date.parse(event.occurredAt) !== Date.parse(command.occurredAt))) ||
         event.mediaEpoch !== command.mediaEpoch ||
         event.eventType !== command.eventType ||
         !isDeepStrictEqual(event.payload ?? null, command.payload ?? null))
@@ -508,7 +643,10 @@ export class VoiceSessionService {
     // hit -- so every gap/apply decision uses `event`'s own stored fields.
     const appliedEpoch =
       session.lastAppliedControlSequence > 0
-        ? await this.repository.findAppliedMediaEpoch(command.voiceSessionId, tx)
+        ? await this.repository.findAppliedMediaEpoch(
+            command.voiceSessionId,
+            tx,
+          )
         : null;
 
     const isBootstrap = appliedEpoch === null;
@@ -675,10 +813,14 @@ export class VoiceSessionService {
     occupied: VoiceSessionEventRecord,
   ): Promise<RecordControlEventResult | undefined> {
     if (
-      command.source !== "voice_media_worker" || !command.sourceEventId ||
-      !isPbxOpeningEvent(occupied) || occupied.sequence !== command.sequence ||
-      occupied.mediaEpoch !== command.mediaEpoch || occupied.leaseEpoch !== command.leaseEpoch
-    ) return undefined;
+      command.source !== "voice_media_worker" ||
+      !command.sourceEventId ||
+      !isPbxOpeningEvent(occupied) ||
+      occupied.sequence !== command.sequence ||
+      occupied.mediaEpoch !== command.mediaEpoch ||
+      occupied.leaseEpoch !== command.leaseEpoch
+    )
+      return undefined;
 
     const session = await this.requireSession(command.voiceSessionId);
     const appliedThrough = session.lastAppliedControlSequence;
@@ -686,17 +828,25 @@ export class VoiceSessionService {
     // The opening contributes at most a disclosure and its answer. Every
     // skipped position must belong to that opening in the same ownership
     // epoch. Keep the ordinary conflict behavior for any dialogue event.
-    if (session.leaseEpoch !== command.leaseEpoch || skipped < 1 || skipped > 2) return undefined;
+    if (session.leaseEpoch !== command.leaseEpoch || skipped < 1 || skipped > 2)
+      return undefined;
     const events = await this.repository.findControlEventsAfter(
-      command.voiceSessionId, command.mediaEpoch, command.sequence - 1, skipped,
+      command.voiceSessionId,
+      command.mediaEpoch,
+      command.sequence - 1,
+      skipped,
     );
     if (
       events.length !== skipped ||
-      !events.every((event, offset) =>
-        isPbxOpeningEvent(event) && event.sequence === command.sequence + offset &&
-        event.leaseEpoch === command.leaseEpoch && event.legId === occupied.legId,
+      !events.every(
+        (event, offset) =>
+          isPbxOpeningEvent(event) &&
+          event.sequence === command.sequence + offset &&
+          event.leaseEpoch === command.leaseEpoch &&
+          event.legId === occupied.legId,
       )
-    ) return undefined;
+    )
+      return undefined;
     return {
       deduped: false,
       applied: false,

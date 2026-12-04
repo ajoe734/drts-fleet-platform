@@ -9,7 +9,11 @@ import {
   type OpenAiRealtimeGaServerEvent,
   type OpenAiRealtimeGaSessionConfig,
 } from "./types";
-import { DRTS_REALTIME_TOOLS, parseRealtimeFunctionCall, RealtimeSharedGateBridge } from "./shared-gate-bridge";
+import {
+  DRTS_REALTIME_TOOLS,
+  parseRealtimeFunctionCall,
+  RealtimeSharedGateBridge,
+} from "./shared-gate-bridge";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -111,14 +115,21 @@ function bytesToBase64(bytes: Uint8Array): string {
  * explicit allowlist, not a type cast or rest-spread, so any other
  * unanticipated response-only field the server adds is dropped too instead
  * of silently riding along in the real (untyped-at-runtime) JSON. */
-function toClientWritableSessionConfig(session: OpenAiRealtimeGaSessionConfig): OpenAiRealtimeGaSessionConfig {
+function toClientWritableSessionConfig(
+  session: OpenAiRealtimeGaSessionConfig,
+): OpenAiRealtimeGaSessionConfig {
   const writable: OpenAiRealtimeGaSessionConfig = { type: "realtime" };
-  if (session.output_modalities !== undefined) writable.output_modalities = session.output_modalities;
-  if (session.instructions !== undefined) writable.instructions = session.instructions;
+  if (session.output_modalities !== undefined)
+    writable.output_modalities = session.output_modalities;
+  if (session.instructions !== undefined)
+    writable.instructions = session.instructions;
   if (session.tools !== undefined) writable.tools = session.tools;
-  if (session.tool_choice !== undefined) writable.tool_choice = session.tool_choice;
-  if (session.temperature !== undefined) writable.temperature = session.temperature;
-  if (session.max_output_tokens !== undefined) writable.max_output_tokens = session.max_output_tokens;
+  if (session.tool_choice !== undefined)
+    writable.tool_choice = session.tool_choice;
+  if (session.temperature !== undefined)
+    writable.temperature = session.temperature;
+  if (session.max_output_tokens !== undefined)
+    writable.max_output_tokens = session.max_output_tokens;
   if (session.audio !== undefined) writable.audio = session.audio;
   return writable;
 }
@@ -127,7 +138,9 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   readonly candidateId = "openai_realtime" as const;
 
   private readonly bridge: RealtimeSharedGateBridge;
-  private readonly listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+  private readonly listeners = new Set<
+    (event: NativeVoiceDuplexEvent) => void
+  >();
   private readonly seenEventIds: string[] = [];
   private readonly seenEventIdSet = new Set<string>();
 
@@ -148,7 +161,9 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
    * later transport event ever fires (R3e/R3f). Once `settle` has run once
    * (cancelled, errored, closed, or opened) the attempt is terminal: a late
    * "open" on the same transport must never promote it (R6). */
-  private pendingAttempt: { transport: NativeVoiceTransportLike; settle: (error?: Error) => void } | undefined;
+  private pendingAttempt:
+    | { transport: NativeVoiceTransportLike; settle: (error?: Error) => void }
+    | undefined;
   /** The in-flight open attempt's promise, shared by concurrent `connect()`
    * callers instead of each starting its own transport (R3c). */
   private pendingOpen: Promise<void> | undefined;
@@ -174,7 +189,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     readonly profile: NativeVoiceProfile = DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
     options: OpenAiRealtimeDuplexSessionOptions = {},
   ) {
-    this.bridge = new RealtimeSharedGateBridge(options.fence, options.confirmationController);
+    this.bridge = new RealtimeSharedGateBridge(
+      options.fence,
+      options.confirmationController,
+    );
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
@@ -195,6 +213,16 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
 
   get supportsInputTranscript(): boolean {
     return this.sessionConfig.audio?.input?.transcription != null;
+  }
+
+  get inputSilenceDurationMs(): number | undefined {
+    const silenceMs =
+      this.sessionConfig.audio?.input?.turn_detection?.silence_duration_ms;
+    return typeof silenceMs === "number" &&
+      Number.isFinite(silenceMs) &&
+      silenceMs > 0
+      ? silenceMs
+      : undefined;
   }
 
   /** Opt-in: enables the optional `audio.input.transcription` capability
@@ -229,7 +257,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         "voice_fixture_forbidden",
         "OpenAI Realtime duplex session has no verified production account; " +
           "real credentials and SIP trunks are gated at UV-EXEC-027 and UV-EXEC-028.",
-        { candidateId: this.profile.candidateId, modelId: this.profile.modelId, docs: OPENAI_REALTIME_DOCS_REF },
+        {
+          candidateId: this.profile.candidateId,
+          modelId: this.profile.modelId,
+          docs: OPENAI_REALTIME_DOCS_REF,
+        },
       );
     }
     if (!this.authorizationToken || !this.authorizationToken.trim()) {
@@ -251,8 +283,14 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     // required rates conflict -- a conflicting pair can never both satisfy
     // the single shared `sampleRateHz`, so this also rejects every mixed
     // combination without a separate check).
-    this.assertAudioDirectionRateSupported("input", this.profile.inputAudioFormat);
-    this.assertAudioDirectionRateSupported("output", this.profile.outputAudioFormat);
+    this.assertAudioDirectionRateSupported(
+      "input",
+      this.profile.inputAudioFormat,
+    );
+    this.assertAudioDirectionRateSupported(
+      "output",
+      this.profile.outputAudioFormat,
+    );
   }
 
   private assertAudioDirectionRateSupported(
@@ -265,7 +303,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         `GA Realtime PCM ${direction} is fixed at 24000 Hz; profile declares pcm16 at ${this.profile.sampleRateHz} Hz.`,
       );
     }
-    if ((format === "g711_ulaw" || format === "g711_alaw") && this.profile.sampleRateHz !== 8000) {
+    if (
+      (format === "g711_ulaw" || format === "g711_alaw") &&
+      this.profile.sampleRateHz !== 8000
+    ) {
       throw new NativeVoiceSessionError(
         "NATIVE_VOICE_UNSUPPORTED_G711_RATE",
         `GA Realtime G.711 ${direction} is fixed at 8000 Hz; profile declares ${format} at ${this.profile.sampleRateHz} Hz.`,
@@ -356,7 +397,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
 
   private openTransport(generation: number): Promise<void> {
     const transport = this.transportFactory(this.url, this.buildHeaders());
-    const isCurrent = () => generation === this.connectGeneration && !this.terminated;
+    const isCurrent = () =>
+      generation === this.connectGeneration && !this.terminated;
     let settled = false;
 
     return new Promise<void>((resolve, reject) => {
@@ -369,7 +411,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       const settle = (error?: Error) => {
         if (settled) return;
         settled = true;
-        if (this.pendingAttempt?.transport === transport) this.pendingAttempt = undefined;
+        if (this.pendingAttempt?.transport === transport)
+          this.pendingAttempt = undefined;
         if (error) reject(error);
         else resolve();
       };
@@ -402,17 +445,25 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         }
         this.transport = transport;
         settle();
-        this.sendClientEvent({ type: "session.update", session: this.sessionConfig });
+        this.sendClientEvent({
+          type: "session.update",
+          session: this.sessionConfig,
+        });
       });
 
       transport.addEventListener("error", (event) => {
         const wasEstablished = this.transport === transport;
-        const message = typeof event.data === "string" ? event.data : "Native voice transport error.";
+        const message =
+          typeof event.data === "string"
+            ? event.data
+            : "Native voice transport error.";
         if (wasEstablished) {
           this.failEstablishedTransport(transport, message);
           return;
         }
-        settle(new NativeVoiceSessionError("NATIVE_VOICE_TRANSPORT_ERROR", message));
+        settle(
+          new NativeVoiceSessionError("NATIVE_VOICE_TRANSPORT_ERROR", message),
+        );
       });
 
       transport.addEventListener("close", () => {
@@ -456,7 +507,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   /** An established transport failing after it was already open: emit an
    * observable failure and fence it off, instead of silently swallowing the
    * error and leaving `isConnected()` true (R4). */
-  private failEstablishedTransport(transport: NativeVoiceTransportLike, message: string): void {
+  private failEstablishedTransport(
+    transport: NativeVoiceTransportLike,
+    message: string,
+  ): void {
     if (this.transport !== transport) return;
     this.transport = undefined;
     this.sessionReady = false;
@@ -483,7 +537,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
 
   sendAudioFrame(frame: Uint8Array): void {
     this.assertNotTerminated();
-    this.sendClientEvent({ type: "input_audio_buffer.append", audio: bytesToBase64(frame) });
+    this.sendClientEvent({
+      type: "input_audio_buffer.append",
+      audio: bytesToBase64(frame),
+    });
   }
 
   commitInput(): void {
@@ -614,7 +671,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     try {
       event = JSON.parse(data) as OpenAiRealtimeGaServerEvent;
     } catch {
-      this.emit({ kind: "error", code: "voice_native_malformed_event", message: "Received malformed JSON from the Realtime transport." });
+      this.emit({
+        kind: "error",
+        code: "voice_native_malformed_event",
+        message: "Received malformed JSON from the Realtime transport.",
+      });
       return;
     }
     if (!this.markSeen(event.event_id)) {
@@ -634,12 +695,18 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
    * the pre-review version, this never adopts an unknown response id as
    * active on first sighting -- a response-scoped event with no preceding
    * `response.created` is always stale (R5b). */
-  private checkActiveResponse(event: OpenAiRealtimeGaServerEvent & { response_id: string }): boolean {
+  private checkActiveResponse(
+    event: OpenAiRealtimeGaServerEvent & { response_id: string },
+  ): boolean {
     if (event.response_id === this.activeResponseId) return true;
     this.emit({
       kind: "diagnostic",
       code: "stale_response_ignored",
-      detail: { responseId: event.response_id, activeResponseId: this.activeResponseId, type: event.type },
+      detail: {
+        responseId: event.response_id,
+        activeResponseId: this.activeResponseId,
+        type: event.type,
+      },
     });
     return false;
   }
@@ -653,7 +720,10 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       case "session.updated": {
-        this.sessionConfig = { ...this.sessionConfig, ...toClientWritableSessionConfig(event.session) };
+        this.sessionConfig = {
+          ...this.sessionConfig,
+          ...toClientWritableSessionConfig(event.session),
+        };
         return;
       }
       case "response.created": {
@@ -665,7 +735,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
           this.emit({
             kind: "diagnostic",
             code: "stale_response_ignored",
-            detail: { responseId, activeResponseId: this.activeResponseId, type: event.type },
+            detail: {
+              responseId,
+              activeResponseId: this.activeResponseId,
+              type: event.type,
+            },
           });
           return;
         }
@@ -720,7 +794,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
-        this.emit({ kind: "input_transcript", itemId: event.item_id, transcript: event.transcript });
+        this.emit({
+          kind: "input_transcript",
+          itemId: event.item_id,
+          transcript: event.transcript,
+        });
         return;
       }
       case "conversation.item.input_audio_transcription.failed": {
@@ -738,7 +816,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
           this.emit({
             kind: "diagnostic",
             code: "stale_response_ignored",
-            detail: { responseId, activeResponseId: this.activeResponseId, type: event.type },
+            detail: {
+              responseId,
+              activeResponseId: this.activeResponseId,
+              type: event.type,
+            },
           });
           return;
         }
@@ -746,7 +828,11 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         if (event.response.status === "cancelled") {
           this.emit({ kind: "cancelled", responseId });
         } else {
-          this.emit({ kind: "response_terminal", responseId, status: event.response.status });
+          this.emit({
+            kind: "response_terminal",
+            responseId,
+            status: event.response.status,
+          });
         }
         if (event.response.usage) {
           this.emit({
@@ -769,10 +855,17 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       }
       case "input_audio_buffer.speech_started":
       case "input_audio_buffer.speech_stopped":
-        // Barge-in detection/truncation is driven explicitly by this
-        // session's own `truncate()`/`cancelResponse()` callers (UV-NATIVE-002
-        // wires the actual caller-audio trigger); this session does not
-        // infer it from VAD events on its own.
+        // These provider observations correlate input items. Only local
+        // carrier speech controls interruption and opens the snapshot turn.
+        if (this.supportsInputTranscript) {
+          this.emit({
+            kind:
+              event.type === "input_audio_buffer.speech_started"
+                ? "input_speech_started"
+                : "input_speech_stopped",
+            itemId: event.item_id,
+          });
+        }
         return;
       default:
         return;

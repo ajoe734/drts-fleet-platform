@@ -3,7 +3,10 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { VoiceCapabilityTokenEnvelope, VoiceRecordingContinuationEvent } from "@drts/contracts";
+import type {
+  VoiceCapabilityTokenEnvelope,
+  VoiceRecordingContinuationEvent,
+} from "@drts/contracts";
 
 import type {
   AriClient,
@@ -12,7 +15,10 @@ import type {
   RecordChannelParams,
 } from "../../../apps/voice-media-worker/src/pbx/ari-client";
 import type { AriChannel } from "../../../apps/voice-media-worker/src/pbx/ari-events";
-import { AriHttpClient, AriHttpError } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
+import {
+  AriHttpClient,
+  AriHttpError,
+} from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import {
   StasisCallController,
   type PbxAdmissionPort,
@@ -122,18 +128,15 @@ const { pbxGatewayHolder, voiceApiClientHolder, mediaWorkerServerConfigs } =
     voiceApiClientHolder: { current: undefined as unknown },
     mediaWorkerServerConfigs: [] as unknown[],
   }));
-vi.mock(
-  "../../../apps/voice-media-worker/src/pbx/pbx-gateway",
-  async () => {
-    const actual = await vi.importActual<
-      typeof import("../../../apps/voice-media-worker/src/pbx/pbx-gateway")
-    >("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
-    return {
-      ...actual,
-      createPbxGatewayFromEnv: () => pbxGatewayHolder.current,
-    };
-  },
-);
+vi.mock("../../../apps/voice-media-worker/src/pbx/pbx-gateway", async () => {
+  const actual = await vi.importActual<
+    typeof import("../../../apps/voice-media-worker/src/pbx/pbx-gateway")
+  >("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
+  return {
+    ...actual,
+    createPbxGatewayFromEnv: () => pbxGatewayHolder.current,
+  };
+});
 vi.mock(
   "../../../apps/voice-media-worker/src/server/media-worker-server",
   () => ({
@@ -328,7 +331,10 @@ const END = "2026-11-28T12:00:01.000Z";
 
 describe("UV-REC-002: recording-adapter-factory GCS/S3 provider wiring", () => {
   it("returns undefined for both the legacy adapter and the continuation when the provider is unset or disabled", () => {
-    for (const env of [{}, { VOICE_RECORDING_OBJECT_STORE_PROVIDER: "disabled" }]) {
+    for (const env of [
+      {},
+      { VOICE_RECORDING_OBJECT_STORE_PROVIDER: "disabled" },
+    ]) {
       expect(createVoiceRecordingAdapter(env)).toBeUndefined();
       expect(
         createVoiceRecordingContinuation(
@@ -375,30 +381,37 @@ describe("UV-REC-002: recording-adapter-factory GCS/S3 provider wiring", () => {
     s3ClientConstructions.length = 0;
     const storage = new FakeGcsStorage();
     const metadataRequests: URL[] = [];
-    const fetchDouble = vi.fn(async (
-      input: string | URL | Request,
-      init?: RequestInit,
-    ): Promise<Response> => {
-      const request = new Request(input, init);
-      const url = new URL(request.url);
-      if (url.hostname === "metadata.google.internal") {
-        metadataRequests.push(url);
-        expect(request.headers.get("metadata-flavor")).toBe("Google");
-        expect(url.searchParams.get("scopes")).toBe(GCS_DEVSTORAGE_SCOPE);
-        return new Response(
-          JSON.stringify({ access_token: FIXTURE_METADATA_TOKEN, expires_in: 3600 }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return storage.fetch(input, init);
-    });
+    const fetchDouble = vi.fn(
+      async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.hostname === "metadata.google.internal") {
+          metadataRequests.push(url);
+          expect(request.headers.get("metadata-flavor")).toBe("Google");
+          expect(url.searchParams.get("scopes")).toBe(GCS_DEVSTORAGE_SCOPE);
+          return new Response(
+            JSON.stringify({
+              access_token: FIXTURE_METADATA_TOKEN,
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return storage.fetch(input, init);
+      },
+    );
     vi.stubGlobal("fetch", fetchDouble);
     try {
       const env = {
         VOICE_RECORDING_OBJECT_STORE_PROVIDER: "gcs",
         VOICE_RECORDING_GCS_BUCKET: "voice-recordings-test",
       };
-      const authorizedChannels: readonly ("inbound" | "outbound")[] = ["inbound"];
+      const authorizedChannels: readonly ("inbound" | "outbound")[] = [
+        "inbound",
+      ];
       const source: RecordingContinuationSource = {
         subscribe: () => ({ close() {} }),
         ingress: {
@@ -418,7 +431,11 @@ describe("UV-REC-002: recording-adapter-factory GCS/S3 provider wiring", () => {
         read: async () => rows as never,
       };
 
-      const continuation = createVoiceRecordingContinuation(env, source, journal);
+      const continuation = createVoiceRecordingContinuation(
+        env,
+        source,
+        journal,
+      );
       expect(continuation).toBeDefined();
 
       const bytes = new TextEncoder().encode("recorded-audio-bytes");
@@ -447,17 +464,19 @@ describe("UV-REC-002: recording-adapter-factory GCS/S3 provider wiring", () => {
 describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-identity token minting)", () => {
   it("requests the devstorage.read_write scope from the metadata server with the required header, caches the result, and never falls back silently on failure", async () => {
     const requests: URL[] = [];
-    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      requests.push(url);
-      expect((init?.headers as Record<string, string>)["Metadata-Flavor"]).toBe(
-        "Google",
-      );
-      return new Response(
-        JSON.stringify({ access_token: "token-1", expires_in: 3600 }),
-        { status: 200 },
-      );
-    });
+    const fetchImpl = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        requests.push(url);
+        expect(
+          (init?.headers as Record<string, string>)["Metadata-Flavor"],
+        ).toBe("Google");
+        return new Response(
+          JSON.stringify({ access_token: "token-1", expires_in: 3600 }),
+          { status: 200 },
+        );
+      },
+    );
     const source = new GoogleMetadataGcsAccessTokenSource({ fetchImpl });
 
     const first = await source.getAccessToken();
@@ -497,67 +516,128 @@ describe("UV-REC-002: GoogleMetadataGcsAccessTokenSource (GCS-scoped workload-id
 });
 
 describe("UV-REC-002 API finalize work boundary", () => {
-  it.each(["valid", "different authority session", "different closure key", "different closure scope",
-    "different finalized key", "different finalized scope"] as const)("validates the API finalization boundary (%s)", async (scenario) => {
-    const sessionId = "fixture-finalize-session";
-    const wrongScope = { ...SCOPE, legId: "fixture-other-leg" };
-    const expected = {
-      scope: SCOPE,
-      recordingId: SCOPE.recordingId,
-      manifestRef: {
-        objectKey: "fixture-private/manifest",
-        objectVersion: "4",
-        checksum: "a".repeat(64),
-        byteLength: 500,
-        durableAt: END,
-      },
-      coverage: { startMs: 0, endMs: 1_000, channels: ["inbound", "outbound"], closedEventId: "fixture-close-1", endedAt: END },
-      verifiedAt: END,
-    };
-    const readRecordingContinuation = vi.fn()
-      .mockResolvedValueOnce([{
-        kind: "closure",
-        eventKey: scenario === "different closure key" ? "other-close" : "closure",
-        scope: scenario === "different closure scope" ? wrongScope : SCOPE,
-        payload: { endMs: 1_000, closedEventId: "fixture-close-1", endedAt: END, checkpointRefs: [] },
-      }])
-      .mockResolvedValueOnce([{
-        kind: "finalized",
-        eventKey: scenario === "different finalized key" ? "other-final" : "finalized",
-        scope: scenario === "different finalized scope" ? wrongScope : SCOPE,
-        payload: expected,
-      }]);
-    const repository = {
-      resolveRecordingContinuationScope: async () => SCOPE,
-      readRecordingContinuation,
-    } as unknown as VoiceBookingRepository;
-    const authority = { resolve: vi.fn(async () => ({
-      sessionId: scenario === "different authority session" ? "fixture-other-session" : sessionId,
-      callAuthorityToken: "test-finalize-token",
-    })) };
-    const fetchImpl = vi.fn(async () => Response.json(expected));
-    const adapter = new FirstPartyVoiceMediaRecordingAdapter(repository, authority, {
-      baseUrl: "https://recording-worker.example.invalid",
-      internalKey: "test-internal-key",
-      fetchImpl,
-    });
-    const finalization = adapter.finalizeRecording({ voiceSessionId: sessionId, scope: SCOPE });
-    if (scenario === "valid") {
-      await expect(finalization).resolves.toEqual(expected);
-      expect(fetchImpl).toHaveBeenCalledWith(new URL("https://recording-worker.example.invalid/recording/finalize"),
-        expect.objectContaining({ redirect: "error", body: JSON.stringify({ sessionId, callAuthorityToken: "test-finalize-token" }) }));
-      expect(readRecordingContinuation).toHaveBeenCalledTimes(2);
-    } else if (scenario === "different authority session") {
-      await expect(finalization).rejects.toThrow("voice_recording_finalize_session_mismatch");
-      expect(fetchImpl).not.toHaveBeenCalled();
-    } else if (scenario === "different closure key" || scenario === "different closure scope") {
-      await expect(finalization).rejects.toThrow("voice_recording_closure_unavailable");
-      expect(authority.resolve).not.toHaveBeenCalled();
-      expect(fetchImpl).not.toHaveBeenCalled();
-    } else {
-      await expect(finalization).rejects.toThrow("voice_recording_final_manifest_not_journaled");
-    }
-  });
+  it.each([
+    "valid",
+    "different authority session",
+    "different closure key",
+    "different closure scope",
+    "different finalized key",
+    "different finalized scope",
+  ] as const)(
+    "validates the API finalization boundary (%s)",
+    async (scenario) => {
+      const sessionId = "fixture-finalize-session";
+      const wrongScope = { ...SCOPE, legId: "fixture-other-leg" };
+      const expected = {
+        scope: SCOPE,
+        recordingId: SCOPE.recordingId,
+        manifestRef: {
+          objectKey: "fixture-private/manifest",
+          objectVersion: "4",
+          checksum: "a".repeat(64),
+          byteLength: 500,
+          durableAt: END,
+        },
+        coverage: {
+          startMs: 0,
+          endMs: 1_000,
+          channels: ["inbound", "outbound"],
+          closedEventId: "fixture-close-1",
+          endedAt: END,
+        },
+        verifiedAt: END,
+      };
+      const readRecordingContinuation = vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            kind: "closure",
+            eventKey:
+              scenario === "different closure key" ? "other-close" : "closure",
+            scope: scenario === "different closure scope" ? wrongScope : SCOPE,
+            payload: {
+              endMs: 1_000,
+              closedEventId: "fixture-close-1",
+              endedAt: END,
+              checkpointRefs: [],
+            },
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            kind: "finalized",
+            eventKey:
+              scenario === "different finalized key"
+                ? "other-final"
+                : "finalized",
+            scope:
+              scenario === "different finalized scope" ? wrongScope : SCOPE,
+            payload: expected,
+          },
+        ]);
+      const repository = {
+        resolveRecordingContinuationScope: async () => SCOPE,
+        readRecordingContinuation,
+      } as unknown as VoiceBookingRepository;
+      const authority = {
+        resolve: vi.fn(async () => ({
+          sessionId:
+            scenario === "different authority session"
+              ? "fixture-other-session"
+              : sessionId,
+          callAuthorityToken: "test-finalize-token",
+        })),
+      };
+      const fetchImpl = vi.fn(async () => Response.json(expected));
+      const adapter = new FirstPartyVoiceMediaRecordingAdapter(
+        repository,
+        authority,
+        {
+          baseUrl: "https://recording-worker.example.invalid",
+          internalKey: "test-internal-key",
+          fetchImpl,
+        },
+      );
+      const finalization = adapter.finalizeRecording({
+        voiceSessionId: sessionId,
+        scope: SCOPE,
+      });
+      if (scenario === "valid") {
+        await expect(finalization).resolves.toEqual(expected);
+        expect(fetchImpl).toHaveBeenCalledWith(
+          new URL(
+            "https://recording-worker.example.invalid/recording/finalize",
+          ),
+          expect.objectContaining({
+            redirect: "error",
+            body: JSON.stringify({
+              sessionId,
+              callAuthorityToken: "test-finalize-token",
+            }),
+          }),
+        );
+        expect(readRecordingContinuation).toHaveBeenCalledTimes(2);
+      } else if (scenario === "different authority session") {
+        await expect(finalization).rejects.toThrow(
+          "voice_recording_finalize_session_mismatch",
+        );
+        expect(fetchImpl).not.toHaveBeenCalled();
+      } else if (
+        scenario === "different closure key" ||
+        scenario === "different closure scope"
+      ) {
+        await expect(finalization).rejects.toThrow(
+          "voice_recording_closure_unavailable",
+        );
+        expect(authority.resolve).not.toHaveBeenCalled();
+        expect(fetchImpl).not.toHaveBeenCalled();
+      } else {
+        await expect(finalization).rejects.toThrow(
+          "voice_recording_final_manifest_not_journaled",
+        );
+      }
+    },
+  );
 });
 
 describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize over a real GcsObjectStoreClient", () => {
@@ -595,13 +675,24 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
         resolve: async (credential, claimed) => {
           expect(claimed).toEqual(SCOPE);
           return credential === closureCredential
-            ? { endMs: 1000, endedAt: END, closedEventId: "fixture-close-1", checkpointRefs: [] }
+            ? {
+                endMs: 1000,
+                endedAt: END,
+                closedEventId: "fixture-close-1",
+                checkpointRefs: [],
+              }
             : null;
         },
       },
     };
-    const pbxSource = gateway ? createPbxRecordingContinuationSource(gateway, journal) : undefined;
-    const continuation = new RecordingContinuation(store, journal, pbxSource ?? source);
+    const pbxSource = gateway
+      ? createPbxRecordingContinuationSource(gateway, journal)
+      : undefined;
+    const continuation = new RecordingContinuation(
+      store,
+      journal,
+      pbxSource ?? source,
+    );
     const fork = (
       channel: "inbound" | "outbound",
       sample: number,
@@ -615,15 +706,19 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
         channel,
         startMs,
         endMs: startMs + 1_000,
-        utcStart: new Date(Date.parse(START) + startMs + utcSkewMs).toISOString(),
+        utcStart: new Date(
+          Date.parse(START) + startMs + utcSkewMs,
+        ).toISOString(),
         utcEnd: new Date(Date.parse(END) + startMs + utcSkewMs).toISOString(),
         bytes: Uint8Array.of(sample, sample + 1, sample + 2, sample + 3),
       });
     const closeWith = (credential: string) =>
       continuation.recordClosure(session, SCOPE, credential);
-    const writes = () => storage.calls.filter((call) => call.method === "PUT").length;
+    const writes = () =>
+      storage.calls.filter((call) => call.method === "PUT").length;
     const count = (kind: string) =>
-      (rows as { kind: string }[]).filter((event) => event.kind === kind).length;
+      (rows as { kind: string }[]).filter((event) => event.kind === kind)
+        .length;
     return {
       storage,
       journal,
@@ -647,160 +742,270 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     { scenario: "aligned", startMs: 0, utcSkewMs: 0 },
     { scenario: "late outbound", startMs: 550, utcSkewMs: 0 },
     { scenario: "false common origin", startMs: 0, utcSkewMs: 550 },
-  ])("requires both tracks to cover the same booking window ($scenario)", async ({ scenario, startMs, utcSkewMs }) => {
-    const sessionId = "22222222-2222-4222-8222-222222222222";
-    const h = makeHarness(sessionId);
-    h.setAuthorizedChannels(["inbound", "outbound"]);
-    const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "admission");
-    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "attachment");
-    await h.fork("inbound", 1);
+  ])(
+    "requires both tracks to cover the same booking window ($scenario)",
+    async ({ scenario, startMs, utcSkewMs }) => {
+      const sessionId = "22222222-2222-4222-8222-222222222222";
+      const h = makeHarness(sessionId);
+      h.setAuthorizedChannels(["inbound", "outbound"]);
+      const admission = {
+        admissionId: "fixture-admission",
+        principalId: "fixture-principal",
+        epoch: 1,
+      };
+      await h.continuation.recordAdmission(
+        sessionId,
+        SCOPE,
+        admission,
+        "admission",
+      );
+      await h.continuation.recordAdmission(
+        sessionId,
+        SCOPE,
+        admission,
+        "attachment",
+      );
+      await h.fork("inbound", 1);
 
-    const binding: ConfirmationBinding = {
-      scope: SCOPE,
-      snapshotHash: "a".repeat(64),
-      readbackPlaybackId: "pbx-booking-readback",
-      mediaEpoch: 4,
-    };
-    const providerWindow = (startMs: number, endMs: number) => ({
-      startMs, endMs, timingSource: "provider" as const, timingPrecision: "exact" as const,
-    });
-    const receipt: RecordedConfirmationReceipt = {
-      ...binding,
-      disclosure: providerWindow(0, 100),
-      corrections: [providerWindow(110, 140)],
-      readback: {
-        ...providerWindow(150, 500),
-        completedEventId: "fixture-played",
-        outcome: "completed",
-        completionSource: "provider_playback",
-        sequence: 10,
-      },
-      confirmation: {
-        method: "dtmf",
-        eventId: "fixture-authoritative-answer",
-        readbackPlaybackId: binding.readbackPlaybackId,
-        snapshotHash: binding.snapshotHash,
-        mediaEpoch: binding.mediaEpoch,
-        sequence: 11,
-        digit: "1",
-        expectedDigit: "1",
-        timingSource: "provider",
-        timingPrecision: "event_order",
-      },
-    };
-    let trusted = false;
-    let rejectPublication = false;
-    const resolve = vi.fn(async () => trusted ? receipt : null);
-    const published: RecordingManifestRef[] = [];
-    const api = new VoiceApiClient({
-      baseUrl: "https://fixture-api.invalid",
-      fetchImpl: async (input, init) => {
-        const request = new Request(input, init);
-        expect(request.url).toBe(
-          `https://fixture-api.invalid/callcenter/voice/sessions/${sessionId}/recording-checkpoints`,
-        );
-        expect(request.headers.get("authorization")).toBe("Bearer fixture-capability");
-        const body = await request.json();
-        expect(body.recordingId).toBe(SCOPE.recordingId);
-        expect(body.manifestVersion).toBe(1);
-        const verified = await callWorker("read", { binding, manifest: body.manifest });
-        expect(verified.status).toBe(200);
-        expect(verified.body.confirmationReceipt).toEqual(receipt);
-        if (rejectPublication) {
-          return Response.json({ error: { code: "VOICE_RECORDING_NOT_DURABLE" } }, { status: 409 });
-        }
-        await h.continuation.recordCheckpoint(sessionId, SCOPE, body.manifest);
-        published.push(body.manifest);
-        return Response.json({ data: { checkpointId: "fixture-checkpoint" } });
-      },
-    }, { getToken: async () => "fixture-workload" });
-    const { MediaWorkerServer } = await vi.importActual<
-      typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
-    >("../../../apps/voice-media-worker/src/server/media-worker-server");
-    const server = new MediaWorkerServer({
-      internalKey: "fixture-worker-key",
-      recordingContinuation: h.continuation,
-      recordingConfirmationLedger: { resolve },
-      recordingCheckpointPublisher: api,
-    });
-    const clientBody = { binding, voiceSessionId: sessionId, manifestVersion: 1, throughMs: 700 };
-    function callWorker(
-      route: "read" | "seal",
-      body: object = clientBody,
-      key = "fixture-worker-key",
-    ): Promise<{ status: number; body: Record<string, unknown> }> {
-      const request = Object.assign(Readable.from([JSON.stringify(body)]), {
-        method: "POST",
-        url: `/recording/checkpoints/${route}`,
-        headers: { "x-drts-internal-key": key, authorization: "Bearer fixture-capability" },
+      const binding: ConfirmationBinding = {
+        scope: SCOPE,
+        snapshotHash: "a".repeat(64),
+        readbackPlaybackId: "pbx-booking-readback",
+        mediaEpoch: 4,
+      };
+      const providerWindow = (startMs: number, endMs: number) => ({
+        startMs,
+        endMs,
+        timingSource: "provider" as const,
+        timingPrecision: "exact" as const,
       });
-      return new Promise((done) => {
-        const response = {
-          statusCode: 0,
-          setHeader() {},
-          end(payload: string) {
-            done({ status: response.statusCode, body: JSON.parse(payload) });
+      const receipt: RecordedConfirmationReceipt = {
+        ...binding,
+        disclosure: providerWindow(0, 100),
+        corrections: [providerWindow(110, 140)],
+        readback: {
+          ...providerWindow(150, 500),
+          completedEventId: "fixture-played",
+          outcome: "completed",
+          completionSource: "provider_playback",
+          sequence: 10,
+        },
+        confirmation: {
+          method: "dtmf",
+          eventId: "fixture-authoritative-answer",
+          readbackPlaybackId: binding.readbackPlaybackId,
+          snapshotHash: binding.snapshotHash,
+          mediaEpoch: binding.mediaEpoch,
+          sequence: 11,
+          digit: "1",
+          expectedDigit: "1",
+          timingSource: "provider",
+          timingPrecision: "event_order",
+        },
+      };
+      let trusted = false;
+      let rejectPublication = false;
+      let rejectConfirmation = false;
+      const confirmationId = "33333333-3333-4333-8333-333333333333";
+      const checkpointId = "44444444-4444-4444-8444-444444444444";
+      const confirmations: string[] = [];
+      const resolve = vi.fn(async () => (trusted ? receipt : null));
+      const published: RecordingManifestRef[] = [];
+      const api = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (input, init) => {
+            const request = new Request(input, init);
+            if (request.url.endsWith("/pbx-booking-confirmations")) {
+              expect(request.headers.get("authorization")).toBe(
+                "Bearer fixture-workload",
+              );
+              expect(request.headers.get("x-drts-voice-capability")).toBe(
+                "Bearer fixture-capability",
+              );
+              expect(await request.json()).toEqual({
+                confirmationId,
+                checkpointId,
+              });
+              expect(h.count("checkpoint")).toBe(1);
+              confirmations.push(checkpointId);
+              if (rejectConfirmation) {
+                return Response.json(
+                  { error: { code: "VOICE_CONFIRMATION_REQUIRED" } },
+                  { status: 409 },
+                );
+              }
+              return Response.json({ data: { confirmationId, checkpointId } });
+            }
+            expect(request.url).toBe(
+              `https://fixture-api.invalid/callcenter/voice/sessions/${sessionId}/recording-checkpoints`,
+            );
+            expect(request.headers.get("authorization")).toBe(
+              "Bearer fixture-capability",
+            );
+            const body = await request.json();
+            expect(body.recordingId).toBe(SCOPE.recordingId);
+            expect(body.manifestVersion).toBe(1);
+            const verified = await callWorker("read", {
+              binding,
+              manifest: body.manifest,
+            });
+            expect(verified.status).toBe(200);
+            expect(verified.body.confirmationReceipt).toEqual(receipt);
+            if (rejectPublication) {
+              return Response.json(
+                { error: { code: "VOICE_RECORDING_NOT_DURABLE" } },
+                { status: 409 },
+              );
+            }
+            await h.continuation.recordCheckpoint(
+              sessionId,
+              SCOPE,
+              body.manifest,
+            );
+            published.push(body.manifest);
+            return Response.json({ data: { checkpointId } });
           },
-        };
-        server.httpServer.emit("request", request, response);
+        },
+        { getToken: async () => "fixture-workload" },
+      );
+      const { MediaWorkerServer } = await vi.importActual<
+        typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
+      >("../../../apps/voice-media-worker/src/server/media-worker-server");
+      const server = new MediaWorkerServer({
+        internalKey: "fixture-worker-key",
+        recordingContinuation: h.continuation,
+        recordingConfirmationLedger: { resolve },
+        recordingCheckpointPublisher: api,
       });
-    }
+      const clientBody = {
+        binding,
+        voiceSessionId: sessionId,
+        manifestVersion: 1,
+        throughMs: 700,
+      };
+      function callWorker(
+        route: "read" | "seal",
+        body: object = clientBody,
+        key = "fixture-worker-key",
+      ): Promise<{ status: number; body: Record<string, unknown> }> {
+        const request = Object.assign(Readable.from([JSON.stringify(body)]), {
+          method: "POST",
+          url: `/recording/checkpoints/${route}`,
+          headers: {
+            "x-drts-internal-key": key,
+            authorization: "Bearer fixture-capability",
+          },
+        });
+        return new Promise((done) => {
+          const response = {
+            statusCode: 0,
+            setHeader() {},
+            end(payload: string) {
+              done({ status: response.statusCode, body: JSON.parse(payload) });
+            },
+          };
+          server.httpServer.emit("request", request, response);
+        });
+      }
 
-    const denied = await callWorker("seal", clientBody, "wrong-key");
-    expect(denied.status).toBe(401);
-    expect(resolve).not.toHaveBeenCalled();
-    expect((await callWorker("seal")).status).toBe(409);
-    trusted = true;
-    expect((await callWorker("seal")).status).toBe(409);
-    expect(published).toEqual([]);
-    expect(h.count("checkpoint")).toBe(0);
-
-    await h.fork("outbound", 9, SCOPE.legId, startMs, utcSkewMs);
-    if (scenario !== "aligned") {
+      const denied = await callWorker("seal", clientBody, "wrong-key");
+      expect(denied.status).toBe(401);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(
+        (await callWorker("seal", { ...clientBody, confirmationId })).status,
+      ).toBe(409);
+      trusted = true;
       expect((await callWorker("seal")).status).toBe(409);
       expect(published).toEqual([]);
-      expect(h.count("segment")).toBe(2);
       expect(h.count("checkpoint")).toBe(0);
-      return;
-    }
-    h.storage.forgeNextReadGeneration("incorrect-segment-generation");
-    expect((await callWorker("seal")).status).toBe(409);
-    expect((await callWorker("seal", { ...clientBody, throughMs: 450 })).status).toBe(409);
-    expect(published).toEqual([]);
-    expect(h.count("checkpoint")).toBe(0);
 
-    rejectPublication = true;
-    expect((await callWorker("seal")).status).toBe(409);
-    expect(h.count("checkpoint")).toBe(0);
-    rejectPublication = false;
-    server.admitSession("existing-media");
-    const draining = server.drain(1_000);
-    try {
-      const created = await callWorker("seal");
-      expect(created.status).toBe(200);
-      expect(created.body.checkpointId).toBe("fixture-checkpoint");
-      expect(created.body.manifest).toEqual(published[0]);
-      expect(published[0]?.objectVersion).toMatch(/^[0-9]+$/);
-      expect(published[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
-      expect(h.count("checkpoint")).toBe(1);
-      expect(h.count("closure")).toBe(0);
-      expect(await callWorker("seal")).toEqual(created);
-      expect(published[1]).toEqual(published[0]);
-      expect(h.count("checkpoint")).toBe(1);
-    } finally {
-      server.closeSession("existing-media");
-      await draining;
-    }
-    expect((await callWorker("seal")).status).toBe(503);
-  });
+      await h.fork("outbound", 9, SCOPE.legId, startMs, utcSkewMs);
+      if (scenario !== "aligned") {
+        expect((await callWorker("seal")).status).toBe(409);
+        expect(published).toEqual([]);
+        expect(h.count("segment")).toBe(2);
+        expect(h.count("checkpoint")).toBe(0);
+        return;
+      }
+      h.storage.forgeNextReadGeneration("incorrect-segment-generation");
+      expect((await callWorker("seal")).status).toBe(409);
+      expect(
+        (await callWorker("seal", { ...clientBody, throughMs: 450 })).status,
+      ).toBe(409);
+      expect(published).toEqual([]);
+      expect(h.count("checkpoint")).toBe(0);
+
+      rejectPublication = true;
+      expect(
+        (await callWorker("seal", { ...clientBody, confirmationId })).status,
+      ).toBe(409);
+      expect(h.count("checkpoint")).toBe(0);
+      expect(confirmations).toEqual([]);
+      rejectPublication = false;
+      server.admitSession("existing-media");
+      const draining = server.drain(1_000);
+      try {
+        const created = await callWorker("seal");
+        expect(created.status).toBe(200);
+        expect(created.body.checkpointId).toBe(checkpointId);
+        expect(created.body.confirmationId).toBeUndefined();
+        expect(created.body.manifest).toEqual(published[0]);
+        expect(published[0]?.objectVersion).toMatch(/^[0-9]+$/);
+        expect(published[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
+        expect(h.count("checkpoint")).toBe(1);
+        expect(h.count("closure")).toBe(0);
+        expect(await callWorker("seal")).toEqual(created);
+        expect(published[1]).toEqual(published[0]);
+        expect(h.count("checkpoint")).toBe(1);
+        rejectConfirmation = true;
+        expect(
+          (await callWorker("seal", { ...clientBody, confirmationId })).status,
+        ).toBe(409);
+        rejectConfirmation = false;
+        const confirmed = await callWorker("seal", {
+          ...clientBody,
+          confirmationId,
+        });
+        expect(confirmed).toEqual({
+          status: 200,
+          body: { ...created.body, confirmationId },
+        });
+        expect(confirmations).toEqual([checkpointId, checkpointId]);
+        expect(
+          published.every(
+            (manifest) =>
+              manifest.objectVersion === published[0]?.objectVersion,
+          ),
+        ).toBe(true);
+      } finally {
+        server.closeSession("existing-media");
+        await draining;
+      }
+      expect((await callWorker("seal")).status).toBe(503);
+    },
+  );
 
   it("only completes already-authorized recordings during graceful drain", async () => {
     const sessionId = "22222222-2222-4222-8222-222222222222";
     const h = makeHarness(sessionId);
-    const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "admission");
-    await h.continuation.recordAdmission(sessionId, SCOPE, admission, "attachment");
+    const admission = {
+      admissionId: "fixture-admission",
+      principalId: "fixture-principal",
+      epoch: 1,
+    };
+    await h.continuation.recordAdmission(
+      sessionId,
+      SCOPE,
+      admission,
+      "admission",
+    );
+    await h.continuation.recordAdmission(
+      sessionId,
+      SCOPE,
+      admission,
+      "attachment",
+    );
     h.setAuthorizedChannels(["inbound", "outbound"]);
     await h.fork("inbound", 1);
     await h.fork("outbound", 9);
@@ -822,30 +1027,35 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       callAuthorityVerifier: { verifySessionAuthority },
     });
     function finalize(callAuthorityToken: string, key = "fixture-worker-key") {
-      const request = Object.assign(Readable.from([
-        JSON.stringify({ sessionId, callAuthorityToken }),
-      ]), {
-        method: "POST",
-        url: "/recording/finalize",
-        headers: { "x-drts-internal-key": key },
-      });
-      return new Promise<{ status: number; body: Record<string, unknown> }>((done) => {
-        const response = {
-          statusCode: 0,
-          setHeader() {},
-          end(payload: string) {
-            done({ status: response.statusCode, body: JSON.parse(payload) });
-          },
-        };
-        server.httpServer.emit("request", request, response);
-      });
+      const request = Object.assign(
+        Readable.from([JSON.stringify({ sessionId, callAuthorityToken })]),
+        {
+          method: "POST",
+          url: "/recording/finalize",
+          headers: { "x-drts-internal-key": key },
+        },
+      );
+      return new Promise<{ status: number; body: Record<string, unknown> }>(
+        (done) => {
+          const response = {
+            statusCode: 0,
+            setHeader() {},
+            end(payload: string) {
+              done({ status: response.statusCode, body: JSON.parse(payload) });
+            },
+          };
+          server.httpServer.emit("request", request, response);
+        },
+      );
     }
 
     server.admitSession("existing-media");
     const draining = server.drain(1_000);
     try {
       expect(server.draining).toBe(true);
-      expect(() => server.admitSession("new-media")).toThrow(/MEDIA_WORKER_DRAINING/);
+      expect(() => server.admitSession("new-media")).toThrow(
+        /MEDIA_WORKER_DRAINING/,
+      );
       expect((await finalize("authorized", "wrong-key")).status).toBe(401);
       expect(verifySessionAuthority).not.toHaveBeenCalled();
       expect((await finalize("wrong-session")).status).toBe(403);
@@ -877,20 +1087,45 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       byteLength: 300,
       durableAt: END,
     };
-    const request = { callId: SCOPE.callId, recordingId: SCOPE.recordingId, manifestVersion: 1, manifest: ref };
+    const request = {
+      callId: SCOPE.callId,
+      recordingId: SCOPE.recordingId,
+      manifestVersion: 1,
+      manifest: ref,
+    };
     const context = { voiceSessionId, sessionVersion: 7 };
-    const admission = { admissionId: "fixture-admission", principalId: "fixture-worker", epoch: 1 };
+    const admission = {
+      admissionId: "fixture-admission",
+      principalId: "fixture-worker",
+      epoch: 1,
+    };
     const opening = [
-      { kind: "admission", eventKey: "admission:1", scope: SCOPE, payload: admission },
-      { kind: "attachment", eventKey: "attachment:1", scope: SCOPE, payload: admission },
+      {
+        kind: "admission",
+        eventKey: "admission:1",
+        scope: SCOPE,
+        payload: admission,
+      },
+      {
+        kind: "attachment",
+        eventKey: "attachment:1",
+        scope: SCOPE,
+        payload: admission,
+      },
     ] as const;
-    type TransactionState = { canonical: Record<string, unknown>[]; index: unknown[] };
+    type TransactionState = {
+      canonical: Record<string, unknown>[];
+      index: unknown[];
+    };
     let committed: TransactionState = { canonical: [], index: [] };
     let pending: TransactionState | undefined;
     let failIndex = true;
     let transactionSessionVersion = 7;
     const trace: string[] = [];
-    const rows = (values: unknown[]) => ({ rows: values, rowCount: values.length });
+    const rows = (values: unknown[]) => ({
+      rows: values,
+      rowCount: values.length,
+    });
     const tx = {
       async query(sql: string, values: readonly unknown[] = []) {
         const statement = sql.trim();
@@ -905,35 +1140,75 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
           return rows([]);
         }
         expect(pending).toBeDefined();
-        if (statement.startsWith("SELECT voice_session_id FROM voice.session")) return rows([{}]);
+        if (statement.startsWith("SELECT voice_session_id FROM voice.session"))
+          return rows([{}]);
         if (statement.startsWith("INSERT INTO voice.recording_checkpoint")) {
-          const [callId, recordingId, manifestVersion, manifest, manifestHash, coverage, policyVersion] = values;
-          if (pending!.canonical.some((row) => row.manifest_version === manifestVersion)) return rows([]);
+          const [
+            callId,
+            recordingId,
+            manifestVersion,
+            manifest,
+            manifestHash,
+            coverage,
+            policyVersion,
+          ] = values;
+          if (
+            pending!.canonical.some(
+              (row) => row.manifest_version === manifestVersion,
+            )
+          )
+            return rows([]);
           const row = {
-            checkpoint_id: "fixture-checkpoint-id", call_id: callId, recording_id: recordingId,
-            manifest_version: manifestVersion, manifest: JSON.parse(String(manifest)),
-            manifest_hash: manifestHash, coverage: JSON.parse(String(coverage)),
-            policy_version: policyVersion, verified_at: END,
+            checkpoint_id: "fixture-checkpoint-id",
+            call_id: callId,
+            recording_id: recordingId,
+            manifest_version: manifestVersion,
+            manifest: JSON.parse(String(manifest)),
+            manifest_hash: manifestHash,
+            coverage: JSON.parse(String(coverage)),
+            policy_version: policyVersion,
+            verified_at: END,
           };
           pending!.canonical.push(row);
           return rows([row]);
         }
         if (statement.startsWith("SELECT * FROM voice.recording_checkpoint")) {
-          return rows(pending!.canonical.filter((row) =>
-            row.manifest_version === values[2] && row.manifest_hash === values[4],
-          ));
+          return rows(
+            pending!.canonical.filter(
+              (row) =>
+                row.manifest_version === values[2] &&
+                row.manifest_hash === values[4],
+            ),
+          );
         }
-        if (statement.startsWith("INSERT INTO voice.recording_continuation_event")) {
+        if (
+          statement.startsWith("INSERT INTO voice.recording_continuation_event")
+        ) {
           if (failIndex) throw new Error("fixture index unavailable");
           const event = JSON.parse(String(values[5]));
-          if (pending!.index.some((entry) => (entry as { eventKey: string }).eventKey === event.eventKey)) return rows([]);
+          if (
+            pending!.index.some(
+              (entry) =>
+                (entry as { eventKey: string }).eventKey === event.eventKey,
+            )
+          )
+            return rows([]);
           pending!.index.push(event);
           return rows([{ payload: event }]);
         }
-        if (statement.startsWith("SELECT payload FROM voice.recording_continuation_event")) {
-          return rows(pending!.index
-            .filter((entry) => (entry as { eventKey: string }).eventKey === values[2])
-            .map((payload) => ({ payload })));
+        if (
+          statement.startsWith(
+            "SELECT payload FROM voice.recording_continuation_event",
+          )
+        ) {
+          return rows(
+            pending!.index
+              .filter(
+                (entry) =>
+                  (entry as { eventKey: string }).eventKey === values[2],
+              )
+              .map((payload) => ({ payload })),
+          );
         }
         throw new Error("Unexpected checkpoint SQL in fixture");
       },
@@ -943,20 +1218,47 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       isEnabled: () => true,
       connect: async () => tx,
     } as never);
-    const readSession = vi.spyOn(repository, "findSessionById").mockImplementation(async () => ({
-      voiceSessionId, callId: SCOPE.callId, resourceScopeId: "scope",
-      sessionVersion: transactionSessionVersion,
-    }) as never);
-    vi.spyOn(repository, "findResourceScopeById").mockResolvedValue({ brandId: SCOPE.brandId } as never);
-    vi.spyOn(repository, "readRecordingContinuation").mockImplementation(async () => [
-      ...opening, ...pending!.index,
-    ] as never);
-    const evidence = new VoiceEvidenceService(
-      new VoiceCheckpointRepository(), repository,
-      { resolve: async () => ({ binding, policyVersion: "fixture-policy", voiceSessionId }) },
-      { readTrusted: async () => ({ startMs: 0, endMs: 500, confirmationReceipt: { readback: "fixture" } }) },
+    const readSession = vi
+      .spyOn(repository, "findSessionById")
+      .mockImplementation(
+        async () =>
+          ({
+            voiceSessionId,
+            callId: SCOPE.callId,
+            resourceScopeId: "scope",
+            sessionVersion: transactionSessionVersion,
+          }) as never,
+      );
+    vi.spyOn(repository, "findResourceScopeById").mockResolvedValue({
+      brandId: SCOPE.brandId,
+    } as never);
+    vi.spyOn(repository, "readRecordingContinuation").mockImplementation(
+      async () => [...opening, ...pending!.index] as never,
     );
-    const publish = (manifest = ref) => evidence.checkpoint("fixture-capability", { ...request, manifest }, context);
+    const evidence = new VoiceEvidenceService(
+      new VoiceCheckpointRepository(),
+      repository,
+      {
+        resolve: async () => ({
+          binding,
+          policyVersion: "fixture-policy",
+          voiceSessionId,
+        }),
+      },
+      {
+        readTrusted: async () => ({
+          startMs: 0,
+          endMs: 500,
+          confirmationReceipt: { readback: "fixture" },
+        }),
+      },
+    );
+    const publish = (manifest = ref) =>
+      evidence.checkpoint(
+        "fixture-capability",
+        { ...request, manifest },
+        context,
+      );
 
     await expect(publish()).rejects.toThrow("cannot join the closure index");
     expect(committed).toEqual({ canonical: [], index: [] });
@@ -966,10 +1268,13 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
 
     const created = await publish();
     expect(committed.canonical).toHaveLength(1);
-    expect(committed.index).toMatchObject([{ kind: "checkpoint", scope: SCOPE, payload: ref }]);
+    expect(committed.index).toMatchObject([
+      { kind: "checkpoint", scope: SCOPE, payload: ref },
+    ]);
     expect(await publish()).toEqual(created);
-    await expect(publish({ ...ref, objectVersion: "45", checksum: "d".repeat(64) }))
-      .rejects.toThrow("Checkpoint version conflict");
+    await expect(
+      publish({ ...ref, objectVersion: "45", checksum: "d".repeat(64) }),
+    ).rejects.toThrow("Checkpoint version conflict");
     transactionSessionVersion += 1;
     await expect(publish()).rejects.toThrow("session changed");
     expect(committed.canonical).toHaveLength(1);
@@ -1061,11 +1366,18 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     const sessionId = h.session;
     const recorder = h.continuation.attach(sessionId, SCOPE);
     try {
-      for (const [channel, sample] of [["in", 3], ["out", 7]] as const) {
+      for (const [channel, sample] of [
+        ["in", 3],
+        ["out", 7],
+      ] as const) {
         gateway.emit("call.recording_segment_ready", {
-          sessionId, channel, bytes: new Uint8Array(16_000).fill(sample),
-          durationMs: 1_000, recordingStartedAt: START,
-          name: `terminal-${channel}`, pairedCaptureId: "fixture-terminal",
+          sessionId,
+          channel,
+          bytes: new Uint8Array(16_000).fill(sample),
+          durationMs: 1_000,
+          recordingStartedAt: START,
+          name: `terminal-${channel}`,
+          pairedCaptureId: "fixture-terminal",
         });
       }
       gateway.emit("call.ended", { channelId: "fixture-carrier", sessionId });
@@ -1074,7 +1386,9 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       expect(lostReplies).toBe(1);
       expect(h.count("segment")).toBe(2);
       expect(h.writes()).toBe(2);
-      await expect(h.continuation.finalize(sessionId, SCOPE)).resolves.toMatchObject({
+      await expect(
+        h.continuation.finalize(sessionId, SCOPE),
+      ).resolves.toMatchObject({
         coverage: { endMs: 1_000, channels: ["inbound", "outbound"] },
       });
     } finally {
@@ -1083,14 +1397,19 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
   });
 
   it.each(["absent", "other generation", "wrong ACK key"] as const)(
-    "does not acknowledge a segment without the exact journal event (%s)", async (scenario) => {
+    "does not acknowledge a segment without the exact journal event (%s)",
+    async (scenario) => {
       const h = makeHarness();
       const append = h.journal.append.bind(h.journal);
       vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
         if (event.kind !== "segment") throw new Error("unexpected event kind");
-        if (scenario === "wrong ACK key") return { ...event, eventKey: "different-key" };
+        if (scenario === "wrong ACK key")
+          return { ...event, eventKey: "different-key" };
         if (scenario === "other generation") {
-          await append(id, { ...event, payload: { ...event.payload, objectVersion: "other" } });
+          await append(id, {
+            ...event,
+            payload: { ...event.payload, objectVersion: "other" },
+          });
         }
         throw new Error("segment append response lost");
       });
@@ -1105,7 +1424,10 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     const sessionId = h.session;
     const recorder = h.continuation.attach(sessionId, SCOPE);
     try {
-      for (const [channel, sample] of [["in", 7], ["out", 9]] as const) {
+      for (const [channel, sample] of [
+        ["in", 7],
+        ["out", 9],
+      ] as const) {
         gateway.emit("call.recording_segment_ready", {
           sessionId,
           channel,
@@ -1122,13 +1444,24 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       gateway.emit("call.ended", { channelId: "fixture-carrier", sessionId });
       gateway.emit("call.recording_call_ended", { sessionId, endedAt: END });
 
-      await vi.waitFor(() => expect(h.storage.calls.length).toBeGreaterThanOrEqual(callsBeforeClose + 2));
+      await vi.waitFor(() =>
+        expect(h.storage.calls.length).toBeGreaterThanOrEqual(
+          callsBeforeClose + 2,
+        ),
+      );
       expect(h.count("closure")).toBe(0);
       expect(h.pbxSource?.hasPendingPersistence).toBe(true);
-      await vi.waitFor(() => expect(h.count("closure")).toBe(1), { timeout: 2_000 });
-      await vi.waitFor(() => expect(h.pbxSource?.hasPendingPersistence).toBe(false));
-      await expect(h.continuation.finalize(sessionId, SCOPE))
-        .resolves.toMatchObject({ coverage: { endMs: 1_000, channels: ["inbound", "outbound"] } });
+      await vi.waitFor(() => expect(h.count("closure")).toBe(1), {
+        timeout: 2_000,
+      });
+      await vi.waitFor(() =>
+        expect(h.pbxSource?.hasPendingPersistence).toBe(false),
+      );
+      await expect(
+        h.continuation.finalize(sessionId, SCOPE),
+      ).resolves.toMatchObject({
+        coverage: { endMs: 1_000, channels: ["inbound", "outbound"] },
+      });
       expect(h.count("closure")).toBe(1);
     } finally {
       recorder.close();
@@ -1152,7 +1485,9 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     expect(final.coverage.channels).toEqual(["inbound", "outbound"]);
 
     const writesAfterFinalization = h.writes();
-    await expect(h.continuation.finalize(h.session, SCOPE)).resolves.toEqual(final);
+    await expect(h.continuation.finalize(h.session, SCOPE)).resolves.toEqual(
+      final,
+    );
     expect(h.writes()).toBe(writesAfterFinalization);
 
     h.storage.forgeNextReadGeneration("fixture-invalid-generation");
@@ -1161,7 +1496,11 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     expect(h.count("finalized")).toBe(1);
   });
 
-  it.each(["different ACK", "different coverage", "matching concurrent"] as const)(
+  it.each([
+    "different ACK",
+    "different coverage",
+    "matching concurrent",
+  ] as const)(
     "validates the final journal acknowledgement and recovery (%s)",
     async (scenario) => {
       const h = makeHarness();
@@ -1174,17 +1513,26 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       const verifiedAt = "2026-12-02T12:00:00.000Z";
       vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
         if (event.kind !== "finalized") return append(id, event);
-        if (scenario === "different ACK") return { ...event, eventKey: "other-finalized" };
-        const payload = scenario === "different coverage"
-          ? { ...event.payload, coverage: { ...event.payload.coverage, closedEventId: "other-close" } }
-          : { ...event.payload, verifiedAt };
+        if (scenario === "different ACK")
+          return { ...event, eventKey: "other-finalized" };
+        const payload =
+          scenario === "different coverage"
+            ? {
+                ...event.payload,
+                coverage: {
+                  ...event.payload.coverage,
+                  closedEventId: "other-close",
+                },
+              }
+            : { ...event.payload, verifiedAt };
         await append(id, { ...event, payload });
         throw new Error("final journal append response lost");
       });
       const final = h.continuation.finalize(h.session, SCOPE);
       if (scenario === "matching concurrent") {
         await expect(final).resolves.toMatchObject({
-          verifiedAt, coverage: { closedEventId: "fixture-close-1" },
+          verifiedAt,
+          coverage: { closedEventId: "fixture-close-1" },
         });
         expect(h.count("finalized")).toBe(1);
       } else {
@@ -1212,15 +1560,24 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       segments,
       startMs: 0,
       endMs: 1_000,
-      finalization: { closedEventId: "other-close", endedAt: END, checkpointRefs: [] },
+      finalization: {
+        closedEventId: "other-close",
+        endedAt: END,
+        checkpointRefs: [],
+      },
     });
     const history = await h.journal.read(h.session, SCOPE);
-    vi.spyOn(h.journal, "read").mockResolvedValue(history.map((event) =>
-      event.kind === "finalized" ? { ...event, payload: { ...event.payload, manifestRef } } : event,
-    ));
+    vi.spyOn(h.journal, "read").mockResolvedValue(
+      history.map((event) =>
+        event.kind === "finalized"
+          ? { ...event, payload: { ...event.payload, manifestRef } }
+          : event,
+      ),
+    );
     const writes = h.writes();
-    await expect(h.continuation.finalize(h.session, SCOPE))
-      .rejects.toThrow("Durable recording finalization does not match closure");
+    await expect(h.continuation.finalize(h.session, SCOPE)).rejects.toThrow(
+      "Durable recording finalization does not match closure",
+    );
     expect(h.writes()).toBe(writes);
   });
 
@@ -1233,15 +1590,21 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
       await h.fork("outbound", 9);
       h.setClosureCredential("fixture-verified-close");
       const append = h.journal.append.bind(h.journal);
-      const appendSpy = vi.spyOn(h.journal, "append").mockImplementation(async (id, event) => {
-        if (event.kind !== "closure") return append(id, event);
-        if (incident === "wrong ACK key") return { ...event, eventKey: "other-close" };
-        if (incident === "durable") await append(id, event);
-        if (incident === "different close") {
-          await append(id, { ...event, payload: { ...event.payload, closedEventId: "other-close" } });
-        }
-        throw new Error("closure append response lost");
-      });
+      const appendSpy = vi
+        .spyOn(h.journal, "append")
+        .mockImplementation(async (id, event) => {
+          if (event.kind !== "closure") return append(id, event);
+          if (incident === "wrong ACK key")
+            return { ...event, eventKey: "other-close" };
+          if (incident === "durable") await append(id, event);
+          if (incident === "different close") {
+            await append(id, {
+              ...event,
+              payload: { ...event.payload, closedEventId: "other-close" },
+            });
+          }
+          throw new Error("closure append response lost");
+        });
 
       const writes = h.writes();
       const closing = h.closeWith("fixture-verified-close");
@@ -1260,118 +1623,170 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     },
   );
 
-  it.each(["published before closure", "checkpoint reply lost", "published during closure", "closure retry reply lost", "closure identity changed"])("joins the trusted closure to its API-recorded checkpoint index (%s)", async (scenario) => {
-    const storage = new FakeGcsStorage();
-    const client = makeGcsClient(storage);
-    const store = new ObjectStoreRecorderObjectStore(client);
-    const rows: unknown[] = [];
-    let publishConcurrentCheckpoint: (() => Promise<void>) | undefined;
-    const journal: RecordingContinuationJournal = {
-      read: async () => structuredClone(rows) as never,
-      append: async (_id, event) => {
-        if (event.kind === "closure" && publishConcurrentCheckpoint) {
-          const publish = publishConcurrentCheckpoint;
-          publishConcurrentCheckpoint = undefined;
-          await publish();
-          throw new Error("voice_recording_closure_checkpoint_index_changed");
-        }
-        rows.push(structuredClone(event));
-        if ((scenario === "checkpoint reply lost" && event.kind === "checkpoint") ||
-          (scenario === "closure retry reply lost" && event.kind === "closure"))
-          throw new Error("journal append response lost");
-        return structuredClone(event) as never;
-      },
-    };
-    let closureCheckpointRefs: readonly RecordingManifestRef[] = [];
-    let closedEventId = "fixture-close-1";
-    const source: RecordingContinuationSource = {
-      subscribe: () => ({ close() {} }),
-      ingress: {
-        authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
-      },
-      closure: {
-        resolve: async () => ({
-          endMs: 1000,
-          endedAt: END,
-          closedEventId,
-          checkpointRefs: closureCheckpointRefs,
-        }),
-      },
-    };
-    const continuation = new RecordingContinuation(store, journal, source);
-    const session = "session-fixture";
-    const inboundSegment = await continuation.recordFork(session, SCOPE, "fixture-fork", {
-      ...SCOPE,
-      channel: "inbound",
-      startMs: 0,
-      endMs: 1000,
-      utcStart: START,
-      utcEnd: END,
-      bytes: Uint8Array.of(1, 2, 3, 4),
-    });
-    const outboundSegment = await continuation.recordFork(session, SCOPE, "fixture-fork", {
-      ...SCOPE,
-      channel: "outbound",
-      startMs: 0,
-      endMs: 1000,
-      utcStart: START,
-      utcEnd: END,
-      bytes: Uint8Array.of(9, 10, 11, 12),
-    });
-
-    // Seal a checkpoint manifest independently (mirrors an API-side
-    // pre-booking checkpoint write) over the two real recorded segments.
-    const manifests = new ImmutableRecordingManifests(store);
-    const checkpointRef = await manifests.seal({
-      schemaVersion: 1,
-      scope: SCOPE,
-      startMs: 0,
-      endMs: 1000,
-      segments: [inboundSegment, outboundSegment],
-    });
-
-    // A trusted close that claims a checkpoint index this call's own
-    // journal never recorded (via `recordCheckpoint`) is rejected --
-    // sealing a checkpoint manifest alone is never enough; the API
-    // checkpoint event and the trusted closure's own index must agree.
-    closureCheckpointRefs = [checkpointRef];
-    await expect(continuation.recordClosure(session, SCOPE, "any")).rejects.toThrow(
-      /Trusted closure checkpoint index mismatch/,
-    );
-    expect(
-      (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
-    ).toBe(0);
-
-    if (scenario === "published before closure" || scenario === "checkpoint reply lost") {
-      await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
-    } else {
-      closureCheckpointRefs = [];
-      publishConcurrentCheckpoint = async () => {
-        await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
-        closureCheckpointRefs = [checkpointRef];
-        if (scenario === "closure identity changed") closedEventId = "another-close";
+  it.each([
+    "published before closure",
+    "checkpoint reply lost",
+    "published during closure",
+    "closure retry reply lost",
+    "closure identity changed",
+  ])(
+    "joins the trusted closure to its API-recorded checkpoint index (%s)",
+    async (scenario) => {
+      const storage = new FakeGcsStorage();
+      const client = makeGcsClient(storage);
+      const store = new ObjectStoreRecorderObjectStore(client);
+      const rows: unknown[] = [];
+      let publishConcurrentCheckpoint: (() => Promise<void>) | undefined;
+      const journal: RecordingContinuationJournal = {
+        read: async () => structuredClone(rows) as never,
+        append: async (_id, event) => {
+          if (event.kind === "closure" && publishConcurrentCheckpoint) {
+            const publish = publishConcurrentCheckpoint;
+            publishConcurrentCheckpoint = undefined;
+            await publish();
+            throw new Error("voice_recording_closure_checkpoint_index_changed");
+          }
+          rows.push(structuredClone(event));
+          if (
+            (scenario === "checkpoint reply lost" &&
+              event.kind === "checkpoint") ||
+            (scenario === "closure retry reply lost" &&
+              event.kind === "closure")
+          )
+            throw new Error("journal append response lost");
+          return structuredClone(event) as never;
+        },
       };
-    }
+      let closureCheckpointRefs: readonly RecordingManifestRef[] = [];
+      let closedEventId = "fixture-close-1";
+      const source: RecordingContinuationSource = {
+        subscribe: () => ({ close() {} }),
+        ingress: {
+          authorize: async () => ({
+            source: "recording_fork",
+            channels: ["inbound", "outbound"],
+          }),
+        },
+        closure: {
+          resolve: async () => ({
+            endMs: 1000,
+            endedAt: END,
+            closedEventId,
+            checkpointRefs: closureCheckpointRefs,
+          }),
+        },
+      };
+      const continuation = new RecordingContinuation(store, journal, source);
+      const session = "session-fixture";
+      const inboundSegment = await continuation.recordFork(
+        session,
+        SCOPE,
+        "fixture-fork",
+        {
+          ...SCOPE,
+          channel: "inbound",
+          startMs: 0,
+          endMs: 1000,
+          utcStart: START,
+          utcEnd: END,
+          bytes: Uint8Array.of(1, 2, 3, 4),
+        },
+      );
+      const outboundSegment = await continuation.recordFork(
+        session,
+        SCOPE,
+        "fixture-fork",
+        {
+          ...SCOPE,
+          channel: "outbound",
+          startMs: 0,
+          endMs: 1000,
+          utcStart: START,
+          utcEnd: END,
+          bytes: Uint8Array.of(9, 10, 11, 12),
+        },
+      );
 
-    const closing = continuation.recordClosure(session, SCOPE, "any");
-    if (scenario === "closure identity changed") {
-      await expect(closing).rejects.toThrow("voice_recording_closure_checkpoint_index_changed");
-    } else {
-      await closing;
-    }
-    expect((await journal.read(session)).filter((e) => e.kind === "closure"))
-      .toEqual(scenario === "closure identity changed" ? [] : [
-        expect.objectContaining({ payload: expect.objectContaining({ checkpointRefs: [checkpointRef] }) }),
-      ]);
-  });
+      // Seal a checkpoint manifest independently (mirrors an API-side
+      // pre-booking checkpoint write) over the two real recorded segments.
+      const manifests = new ImmutableRecordingManifests(store);
+      const checkpointRef = await manifests.seal({
+        schemaVersion: 1,
+        scope: SCOPE,
+        startMs: 0,
+        endMs: 1000,
+        segments: [inboundSegment, outboundSegment],
+      });
+
+      // A trusted close that claims a checkpoint index this call's own
+      // journal never recorded (via `recordCheckpoint`) is rejected --
+      // sealing a checkpoint manifest alone is never enough; the API
+      // checkpoint event and the trusted closure's own index must agree.
+      closureCheckpointRefs = [checkpointRef];
+      await expect(
+        continuation.recordClosure(session, SCOPE, "any"),
+      ).rejects.toThrow(/Trusted closure checkpoint index mismatch/);
+      expect(
+        (rows as { kind: string }[]).filter((event) => event.kind === "closure")
+          .length,
+      ).toBe(0);
+
+      if (
+        scenario === "published before closure" ||
+        scenario === "checkpoint reply lost"
+      ) {
+        await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
+      } else {
+        closureCheckpointRefs = [];
+        publishConcurrentCheckpoint = async () => {
+          await continuation.recordCheckpoint(session, SCOPE, checkpointRef);
+          closureCheckpointRefs = [checkpointRef];
+          if (scenario === "closure identity changed")
+            closedEventId = "another-close";
+        };
+      }
+
+      const closing = continuation.recordClosure(session, SCOPE, "any");
+      if (scenario === "closure identity changed") {
+        await expect(closing).rejects.toThrow(
+          "voice_recording_closure_checkpoint_index_changed",
+        );
+      } else {
+        await closing;
+      }
+      expect(
+        (await journal.read(session)).filter((e) => e.kind === "closure"),
+      ).toEqual(
+        scenario === "closure identity changed"
+          ? []
+          : [
+              expect.objectContaining({
+                payload: expect.objectContaining({
+                  checkpointRefs: [checkpointRef],
+                }),
+              }),
+            ],
+      );
+    },
+  );
 });
 
 describe("UV-REC-002: ConfirmedRecordingManifests checkpoint sealing (consent/epoch/playback boundaries)", () => {
   function windowOf(
     startMs: number,
     endMs: number,
-  ): { startMs: number; endMs: number; timingSource: "provider"; timingPrecision: "exact" } {
-    return { startMs, endMs, timingSource: "provider", timingPrecision: "exact" };
+  ): {
+    startMs: number;
+    endMs: number;
+    timingSource: "provider";
+    timingPrecision: "exact";
+  } {
+    return {
+      startMs,
+      endMs,
+      timingSource: "provider",
+      timingPrecision: "exact",
+    };
   }
 
   it("rejects sealing without a trusted consent receipt, when playback was only a local send (not provider-confirmed), or when confirmation binds a stale media epoch -- and seals exactly once a verified ledger pairs with the two recorded directions", async () => {
@@ -1385,7 +1800,10 @@ describe("UV-REC-002: ConfirmedRecordingManifests checkpoint sealing (consent/ep
       legId: "leg-2",
     };
     const ingress: RecorderIngress = {
-      authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
+      authorize: async () => ({
+        source: "recording_fork",
+        channels: ["inbound", "outbound"],
+      }),
     };
     const recorder = new SealedRecorder(ingress, store);
     const segments = [];
@@ -1444,16 +1862,29 @@ describe("UV-REC-002: ConfirmedRecordingManifests checkpoint sealing (consent/ep
         },
       },
     );
-    const manifest = { schemaVersion: 1 as const, scope, startMs: 0, endMs: 1000, segments };
-    const seal = () => checkpoints.seal("fixture-confirmation-ledger", manifest, binding);
-    const writes = () => storage.calls.filter((call) => call.method === "PUT").length;
+    const manifest = {
+      schemaVersion: 1 as const,
+      scope,
+      startMs: 0,
+      endMs: 1000,
+      segments,
+    };
+    const seal = () =>
+      checkpoints.seal("fixture-confirmation-ledger", manifest, binding);
+    const writes = () =>
+      storage.calls.filter((call) => call.method === "PUT").length;
     const before = writes();
 
-    await expect(seal()).rejects.toThrow(/Missing trusted confirmation receipt/);
+    await expect(seal()).rejects.toThrow(
+      /Missing trusted confirmation receipt/,
+    );
 
     receipt = {
       ...trustedReceipt,
-      readback: { ...trustedReceipt.readback, completionSource: "local_send" as const },
+      readback: {
+        ...trustedReceipt.readback,
+        completionSource: "local_send" as const,
+      },
     };
     await expect(seal()).rejects.toThrow(/Readback playback not proven/);
 
@@ -1471,14 +1902,20 @@ describe("UV-REC-002: ConfirmedRecordingManifests checkpoint sealing (consent/ep
     expect(ref.checksum).toMatch(/^[a-f0-9]{64}$/);
 
     const read = (checkpointRef: typeof ref) =>
-      checkpoints.readTrusted("fixture-confirmation-ledger", binding, checkpointRef);
+      checkpoints.readTrusted(
+        "fixture-confirmation-ledger",
+        binding,
+        checkpointRef,
+      );
     const confirmed = await read(ref);
     expect(confirmed.confirmationReceipt).toEqual(trustedReceipt);
 
     await expect(read({ ...ref, objectVersion: "99999" })).rejects.toThrow();
 
     receipt = null;
-    await expect(read(ref)).rejects.toThrow(/Missing trusted confirmation receipt/);
+    await expect(read(ref)).rejects.toThrow(
+      /Missing trusted confirmation receipt/,
+    );
     expect(writes()).toBe(before + 1);
   });
 });
@@ -1538,7 +1975,10 @@ class FakeAriClient implements AriClient {
     this.bridgeMembership.get(bridgeId)?.add(channelId);
   }
 
-  async removeChannelFromBridge(bridgeId: string, channelId: string): Promise<void> {
+  async removeChannelFromBridge(
+    bridgeId: string,
+    channelId: string,
+  ): Promise<void> {
     this.calls.push(`removeFromBridge:${bridgeId}:${channelId}`);
     this.bridgeMembership.get(bridgeId)?.delete(channelId);
   }
@@ -1602,12 +2042,20 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
   it("never admits a session (so no recording scope ever exists to attach) when a hangup/StasisEnd races ahead of a still-pending admission", async () => {
     const ari = new FakeAriClient();
     const gate = deferred<PbxCallAdmission>();
-    const admission: PbxAdmissionPort = { admitCall: vi.fn(async () => gate.promise) };
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const admission: PbxAdmissionPort = {
+      admitCall: vi.fn(async () => gate.promise),
+    };
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const admitted = vi.fn();
     controller.on("call.admitted", admitted);
 
-    const started = controller.handleEvent(inboundStasisStart("chan-1", "0288001000", "0912345678"));
+    const started = controller.handleEvent(
+      inboundStasisStart("chan-1", "0288001000", "0912345678"),
+    );
     await controller.handleEvent({
       type: "StasisEnd",
       application: "drts-voice",
@@ -1638,7 +2086,10 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
   it("never allocates ExternalMedia (so no recording fork channel ever opens) when a hangup/StasisEnd races in while this call's own bridge-create is still pending", async () => {
     const ari = new FakeAriClient();
     const gate = deferred<void>();
-    ari.createBridgeGate = { bridgeId: "bridge-session-1", promise: gate.promise };
+    ari.createBridgeGate = {
+      bridgeId: "bridge-session-1",
+      promise: gate.promise,
+    };
     const admission: PbxAdmissionPort = {
       admitCall: vi.fn(async () => ({
         sessionId: "session-1",
@@ -1646,7 +2097,11 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
         lineCapability: FIXTURE_LINE_CAPABILITY,
       })),
     };
-    const controller = new StasisCallController(ari, admission, CONTROLLER_OPTIONS);
+    const controller = new StasisCallController(
+      ari,
+      admission,
+      CONTROLLER_OPTIONS,
+    );
     const ended = vi.fn();
     controller.on("call.ended", ended);
 
@@ -1665,7 +2120,9 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
     gate.resolve();
     await started;
 
-    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(false);
+    expect(ari.calls.some((c) => c.startsWith("createExternalMedia:"))).toBe(
+      false,
+    );
     expect(ari.calls.some((c) => c.startsWith("addToBridge:"))).toBe(false);
     expect(ended).toHaveBeenCalled();
     // Bidirectional recording-fork authorization is always scoped to an
@@ -1693,12 +2150,20 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
     const source: RecordingContinuationSource = {
       subscribe: () => ({ close() {} }),
       ingress: {
-        authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
+        authorize: async () => ({
+          source: "recording_fork",
+          channels: ["inbound", "outbound"],
+        }),
       },
       closure: {
         resolve: async (credential) =>
           credential === "pbx-call-authority-verified-close"
-            ? { endMs: 1000, endedAt: END, closedEventId: "close-1", checkpointRefs: [] }
+            ? {
+                endMs: 1000,
+                endedAt: END,
+                closedEventId: "close-1",
+                checkpointRefs: [],
+              }
             : null,
       },
     };
@@ -1713,7 +2178,9 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
       bytes: Uint8Array.of(1, 2, 3, 4),
     });
 
-    const writesBefore = storage.calls.filter((call) => call.method === "PUT").length;
+    const writesBefore = storage.calls.filter(
+      (call) => call.method === "PUT",
+    ).length;
     for (const untrustedSignal of [
       "media.closed:carrier_hangup",
       "outbound_frame_sent",
@@ -1723,9 +2190,12 @@ describe("UV-REC-002: PBX lifecycle signals are not a trusted recording source",
         continuation.recordClosure("session-fixture", SCOPE, untrustedSignal),
       ).rejects.toThrow(RecordingEvidenceError);
     }
-    expect(storage.calls.filter((call) => call.method === "PUT").length).toBe(writesBefore);
+    expect(storage.calls.filter((call) => call.method === "PUT").length).toBe(
+      writesBefore,
+    );
     expect(
-      (rows as { kind: string }[]).filter((event) => event.kind === "closure").length,
+      (rows as { kind: string }[]).filter((event) => event.kind === "closure")
+        .length,
     ).toBe(0);
   });
 });
@@ -1766,7 +2236,9 @@ describe("UV-REC-002: bounded deadlines on the metadata-server and GCS XML API t
     const client = new GcsObjectStoreClient(
       { bucket: "voice-recording-test", maxAttempts: 1, requestTimeoutMs: 20 },
       {
-        accessTokenSource: { getAccessToken: async () => FIXTURE_METADATA_TOKEN },
+        accessTokenSource: {
+          getAccessToken: async () => FIXTURE_METADATA_TOKEN,
+        },
         fetchImpl: stalledFetch(),
       },
     );
@@ -1798,20 +2270,25 @@ describe("UV-REC-002: bounded deadlines on the metadata-server and GCS XML API t
 describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
   it("ingress.authorize always fails closed -- no fabricated recording-fork grant", async () => {
     const source = createPbxRecordingContinuationSource(new EventEmitter());
-    await expect(source.ingress.authorize("any-credential", SCOPE)).rejects.toThrow(
-      RecordingEvidenceError,
-    );
+    await expect(
+      source.ingress.authorize("any-credential", SCOPE),
+    ).rejects.toThrow(RecordingEvidenceError);
   });
 
   it("closure.resolve always returns null -- no fabricated trusted closure", async () => {
     const source = createPbxRecordingContinuationSource(new EventEmitter());
-    await expect(source.closure.resolve("any-credential", SCOPE)).resolves.toBeNull();
+    await expect(
+      source.closure.resolve("any-credential", SCOPE),
+    ).resolves.toBeNull();
   });
 
   it("replays a real end-of-call segment completion instead of dropping it when a live pre-booking-checkpoint read (sealLiveSegments) is still writing the same direction", async () => {
     const sessionId = "session-live-write-race";
     const scope: RecordingScope = {
-      brandId: "fixture-brand", callId: "call-race", recordingId: "recording-race", legId: "leg-race",
+      brandId: "fixture-brand",
+      callId: "call-race",
+      recordingId: "recording-race",
+      legId: "leg-race",
     };
     const gateway = Object.assign(new EventEmitter(), {
       readActivePairedRecording: async () => ({
@@ -1830,7 +2307,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
     const started: string[] = [];
     const forked: string[] = [];
     const fork = vi.fn(
-      async (event: { input: { channel: string; startMs: number; endMs: number } }) => {
+      async (event: {
+        input: { channel: string; startMs: number; endMs: number };
+      }) => {
         const key = `${event.input.channel}:${event.input.startMs}-${event.input.endMs}`;
         started.push(key);
         if (key === "inbound:0-500") {
@@ -1848,7 +2327,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
       closed: vi.fn(async () => {}),
     });
     try {
-      const live = source.sealLiveSegments!(sessionId, scope, 500, AbortSignal.timeout(2_000));
+      const live = source.sealLiveSegments!(
+        sessionId,
+        scope,
+        500,
+        AbortSignal.timeout(2_000),
+      );
       // `sealLiveSegments` writes "inbound" before "outbound"; wait until
       // its own fork call for "inbound" has started (and is now blocked)
       // before racing the real end-of-call completion against it.
@@ -1859,11 +2343,16 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
       // arrives while that direction's live write is still in flight.
       gateway.emit("call.ended", { channelId: "carrier-race", sessionId });
       gateway.emit("call.recording_call_ended", {
-        sessionId, endedAt: new Date(Date.parse(START) + 1_000).toISOString(),
+        sessionId,
+        endedAt: new Date(Date.parse(START) + 1_000).toISOString(),
       });
       gateway.emit("call.recording_segment_ready", {
-        sessionId, channel: "in", bytes: new Uint8Array(16_000).fill(17),
-        durationMs: 1_000, recordingStartedAt: START, name: "final-in",
+        sessionId,
+        channel: "in",
+        bytes: new Uint8Array(16_000).fill(17),
+        durationMs: 1_000,
+        recordingStartedAt: START,
+        name: "final-in",
         pairedCaptureId: "capture-race",
       });
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -1875,7 +2364,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource", () => {
       // "inbound" completion must still be replayed, never silently
       // dropped just because it raced this failed checkpoint attempt.
       released.resolve();
-      await expect(live).rejects.toThrow("Call ended while sealing the live checkpoint segment");
+      await expect(live).rejects.toThrow(
+        "Call ended while sealing the live checkpoint segment",
+      );
       await vi.waitFor(() => expect(forked).toContain("inbound:0-1000"));
     } finally {
       handle.close();
@@ -2021,7 +2512,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   class DirectionalRecordingAriClient extends FakeAriClient {
     readonly storedFiles = new Map<string, Uint8Array>();
 
-    verifyPairedRecordingBridge: NonNullable<AriClient["verifyPairedRecordingBridge"]> = async () => {};
+    verifyPairedRecordingBridge: NonNullable<
+      AriClient["verifyPairedRecordingBridge"]
+    > = async () => {};
 
     async createExternalMediaChannel(
       params: CreateExternalMediaChannelParams,
@@ -2086,7 +2579,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     return {
       type: "RecordingFailed" as const,
       application: "drts-voice",
-      recording: { name, format: "wav", target_uri: targetUri, cause: "hangup" },
+      recording: {
+        name,
+        format: "wav",
+        target_uri: targetUri,
+        cause: "hangup",
+      },
     };
   }
 
@@ -2131,10 +2629,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       args: [sessionId],
       channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
     });
-    expect(gateway.controller.handleExternalMediaTextFrame(
-      "conn-dir-1",
-      "MEDIA_START connection_id:conn-dir-1 channel:WebSocket/conn-dir-1/1 format:ulaw optimal_frame_size:160 ptime:20",
-    )).toMatchObject({ kind: "media_start", sessionId });
+    expect(
+      gateway.controller.handleExternalMediaTextFrame(
+        "conn-dir-1",
+        "MEDIA_START connection_id:conn-dir-1 channel:WebSocket/conn-dir-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+      ),
+    ).toMatchObject({ kind: "media_start", sessionId });
   }
 
   async function admitAndAttach(
@@ -2146,8 +2646,12 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     await attachCallMedia(ari, gateway, channelId, sessionId);
     await gateway.activateAuthorizedRecording(sessionId, `grant-${sessionId}`);
     await vi.waitFor(() => {
-      expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
-      expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
+      expect(ari.calls).toContain(
+        `record:snoop-in-${sessionId}:rec-in-${sessionId}`,
+      );
+      expect(ari.calls).toContain(
+        `record:snoop-out-${sessionId}:rec-out-${sessionId}`,
+      );
     });
   }
 
@@ -2187,7 +2691,13 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     );
   }
 
-  it.each(["ready", "short-outbound", "wrong-target", "stopped-during-read", "finalized-header"] as const)(
+  it.each([
+    "ready",
+    "short-outbound",
+    "wrong-target",
+    "stopped-during-read",
+    "finalized-header",
+  ] as const)(
     "reads both directional WAV prefixes while the ARI recording is live (%s)",
     async (mode) => {
       const channelId = "chan-dir-live";
@@ -2201,20 +2711,32 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         ariPassword: "fixture",
         async fetchImpl(input, options) {
           const path = new URL(input.toString()).pathname;
-          expect(new Headers(options?.headers).get("authorization")).toMatch(/^Basic\s/);
+          expect(new Headers(options?.headers).get("authorization")).toMatch(
+            /^Basic\s/,
+          );
           requests.push(path);
-          const [, kind, name] = /\/recordings\/(live|stored)\/([^/]+)/.exec(path)!;
+          const [, kind, name] = /\/recordings\/(live|stored)\/([^/]+)/.exec(
+            path,
+          )!;
           const direction = name!.startsWith("rec-in-") ? "in" : "out";
           if (kind === "live") {
             return Response.json({
-              name, format: "wav",
-              state: mode === "stopped-during-read" && fileReads.has(name!) ? "done" : "recording",
-              target_uri: mode === "wrong-target" && direction === "out"
-                ? "channel:foreign-snoop" : `channel:snoop-${direction}-${sessionId}`,
+              name,
+              format: "wav",
+              state:
+                mode === "stopped-during-read" && fileReads.has(name!)
+                  ? "done"
+                  : "recording",
+              target_uri:
+                mode === "wrong-target" && direction === "out"
+                  ? "channel:foreign-snoop"
+                  : `channel:snoop-${direction}-${sessionId}`,
             });
           }
           fileReads.add(name!);
-          const audio = recordingWav(mode === "short-outbound" && direction === "out" ? 5 : 40);
+          const audio = recordingWav(
+            mode === "short-outbound" && direction === "out" ? 5 : 40,
+          );
           if (mode !== "finalized-header") {
             audio.writeUInt32LE(0, 4);
             audio.writeUInt32LE(0, 40);
@@ -2229,23 +2751,36 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const ari = new AriWithActiveSpool();
       const gateway = makeGateway(ari);
       const sampleCounts = { inbound: 80, outbound: 240 };
-      const take = (leg = legId) => gateway.controller.readActiveRecordingPcm(
-        sessionId, leg, sampleCounts, AbortSignal.timeout(1_000),
-      );
+      const take = (leg = legId) =>
+        gateway.controller.readActiveRecordingPcm(
+          sessionId,
+          leg,
+          sampleCounts,
+          AbortSignal.timeout(1_000),
+        );
       await attachCallMedia(ari, gateway, channelId, sessionId);
       await expect(take()).rejects.toThrow("pbx_live_recording_unavailable");
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-grant");
-      await expect(take("other-leg")).rejects.toThrow("pbx_live_recording_unavailable");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-live-grant",
+      );
+      await expect(take("other-leg")).rejects.toThrow(
+        "pbx_live_recording_unavailable",
+      );
       expect(requests).toEqual([]);
       if (mode === "ready") {
         const snapshot = await take();
         expect(snapshot.inbound).toEqual(new Uint8Array(160).fill(7));
         expect(snapshot.outbound).toEqual(new Uint8Array(480).fill(9));
-        expect(requests.filter((path) => path.includes("/live/"))).toHaveLength(4);
+        expect(requests.filter((path) => path.includes("/live/"))).toHaveLength(
+          4,
+        );
       } else {
         await expect(take()).rejects.toMatchObject({ status: 409 });
       }
-      expect(ari.calls.some((call) => call.startsWith("stopRecording:"))).toBe(false);
+      expect(ari.calls.some((call) => call.startsWith("stopRecording:"))).toBe(
+        false,
+      );
       await gateway.controller.handleEvent({
         type: "StasisEnd",
         application: "drts-voice",
@@ -2255,7 +2790,13 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     },
   );
 
-  it.each(["paired", "unpatched", "wrong-technology", "foreign-peer", "extra-peer"] as const)(
+  it.each([
+    "paired",
+    "unpatched",
+    "wrong-technology",
+    "foreign-peer",
+    "extra-peer",
+  ] as const)(
     "uses real ARI bridge verification before arming paired recording (%s)",
     async (mode) => {
       const channelId = "route-carrier";
@@ -2268,7 +2809,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         ariPassword: "fixture-password",
         fetchImpl: async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : input);
-          expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
+          expect(new Headers(init?.headers).get("authorization")).toMatch(
+            /^Basic /,
+          );
           const bridgeId = url.searchParams.get("bridgeId");
           if (init?.method === "POST") {
             expect(url.pathname).toBe("/ari/bridges");
@@ -2276,16 +2819,24 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
             order.push(`create:${type}`);
             if (type === "mixing") {
               expect(bridgeId).toBe(`bridge-${sessionId}`);
-              return Response.json({ id: bridgeId, technology: "simple_bridge", bridge_type: "mixing" });
+              return Response.json({
+                id: bridgeId,
+                technology: "simple_bridge",
+                bridge_type: "mixing",
+              });
             }
             expect(type).toBe("drts_paired");
             requestedBridgeId = bridgeId;
-            expect(requestedBridgeId).toMatch(new RegExp(`^bridge-${sessionId}-paired-[a-f0-9-]{36}$`));
-            if (mode === "unpatched") return new Response(null, { status: 500 });
+            expect(requestedBridgeId).toMatch(
+              new RegExp(`^bridge-${sessionId}-paired-[a-f0-9-]{36}$`),
+            );
+            if (mode === "unpatched")
+              return new Response(null, { status: 500 });
             return Response.json({
               id: requestedBridgeId,
               bridge_type: "mixing",
-              technology: mode === "wrong-technology" ? "simple_bridge" : "softmix",
+              technology:
+                mode === "wrong-technology" ? "simple_bridge" : "softmix",
               channels: [],
             });
           }
@@ -2300,18 +2851,20 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
             id: requestedBridgeId,
             bridge_type: "mixing",
             technology: "softmix",
-            channels: mode === "foreign-peer"
-              ? [channelId, "foreign-media"]
-              : mode === "extra-peer"
-                ? [channelId, "em-dir-1", "added-channel"]
-                : ["em-dir-1", channelId],
+            channels:
+              mode === "foreign-peer"
+                ? [channelId, "foreign-media"]
+                : mode === "extra-peer"
+                  ? [channelId, "em-dir-1", "added-channel"]
+                  : ["em-dir-1", channelId],
           });
         },
       });
       class PairedBridgeAriClient extends DirectionalRecordingAriClient {
         createBridge = http.createBridge.bind(http);
         destroyBridge = http.destroyBridge.bind(http);
-        verifyPairedRecordingBridge = http.verifyPairedRecordingBridge.bind(http);
+        verifyPairedRecordingBridge =
+          http.verifyPairedRecordingBridge.bind(http);
         armPairedRecording = vi.fn(async (carrier: string) => {
           expect(carrier).toBe(channelId);
           order.push("arm");
@@ -2333,21 +2886,39 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       gateway.controller.on("call.recording_setup_failed", setupFailed);
       await attachCallMedia(ari, gateway, channelId, sessionId);
       expect(ari.armPairedRecording).not.toHaveBeenCalled();
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-recording-grant");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-recording-grant",
+      );
 
       if (mode === "paired") {
-        expect(order).toEqual(["create:drts_paired", "verify-membership", "attach", "arm"]);
+        expect(order).toEqual([
+          "create:drts_paired",
+          "verify-membership",
+          "attach",
+          "arm",
+        ]);
         expect(setupFailed).not.toHaveBeenCalled();
       } else {
         expect(attach).not.toHaveBeenCalled();
         expect(ari.armPairedRecording).not.toHaveBeenCalled();
         expect(setupFailed).toHaveBeenCalledTimes(1);
         if (mode === "unpatched" || mode === "wrong-technology") {
-          expect(order).toEqual(["create:drts_paired", "destroy:trial", "create:mixing"]);
-          expect(setupFailed).toHaveBeenCalledWith(expect.objectContaining({ reason: "paired_bridge_unavailable" }));
+          expect(order).toEqual([
+            "create:drts_paired",
+            "destroy:trial",
+            "create:mixing",
+          ]);
+          expect(setupFailed).toHaveBeenCalledWith(
+            expect.objectContaining({ reason: "paired_bridge_unavailable" }),
+          );
         } else {
           expect(order).toEqual(["create:drts_paired", "verify-membership"]);
-          expect(setupFailed).toHaveBeenCalledWith(expect.objectContaining({ reason: "paired_bridge_membership_unavailable" }));
+          expect(setupFailed).toHaveBeenCalledWith(
+            expect.objectContaining({
+              reason: "paired_bridge_membership_unavailable",
+            }),
+          );
         }
       }
     },
@@ -2357,19 +2928,30 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const channelId = "route-hangup";
     const sessionId = `session-${channelId}`;
     let confirmMembership!: () => void;
-    const membership = new Promise<void>((resolve) => { confirmMembership = resolve; });
+    const membership = new Promise<void>((resolve) => {
+      confirmMembership = resolve;
+    });
     class DelayedPairedBridgeAriClient extends DirectionalRecordingAriClient {
       verifyPairedRecordingBridge = vi.fn(async () => membership);
       armPairedRecording = vi.fn(async () => {});
-      async readPairedRecording(): Promise<never> { throw new Error("no PCM expected"); }
-      async readFinalPairedRecording(): Promise<never> { throw new Error("no PCM expected"); }
+      async readPairedRecording(): Promise<never> {
+        throw new Error("no PCM expected");
+      }
+      async readFinalPairedRecording(): Promise<never> {
+        throw new Error("no PCM expected");
+      }
     }
     const ari = new DelayedPairedBridgeAriClient();
     const attach = vi.fn(async () => ({ close() {} }));
     const gateway = makeGateway(ari, attach, true);
     await attachCallMedia(ari, gateway, channelId, sessionId);
-    const activation = gateway.activateAuthorizedRecording(sessionId, "fixture-recording-grant");
-    await vi.waitFor(() => expect(ari.verifyPairedRecordingBridge).toHaveBeenCalledTimes(1));
+    const activation = gateway.activateAuthorizedRecording(
+      sessionId,
+      "fixture-recording-grant",
+    );
+    await vi.waitFor(() =>
+      expect(ari.verifyPairedRecordingBridge).toHaveBeenCalledTimes(1),
+    );
     await gateway.controller.handleEvent({
       type: "StasisEnd",
       application: CONTROLLER_OPTIONS.stasisAppName,
@@ -2382,7 +2964,13 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     expect(ari.armPairedRecording).not.toHaveBeenCalled();
   });
 
-  it.each(["matching", "rewritten-prefix", "different-origin", "paired", "paired-rewritten-prefix"] as const)(
+  it.each([
+    "matching",
+    "rewritten-prefix",
+    "different-origin",
+    "paired",
+    "paired-rewritten-prefix",
+  ] as const)(
     "keeps the pre-booking segment generations through a genuine hangup (%s)",
     async (mode) => {
       const channelId = "chan-prefix-finalization";
@@ -2393,7 +2981,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const rows: VoiceRecordingContinuationEvent[] = [];
       const closureWrite = deferred<void>();
       const closureStarted = vi.fn();
-      let drainResult: Promise<{ drainedSessions: number; timedOut: boolean }> | undefined;
+      let drainResult:
+        | Promise<{ drainedSessions: number; timedOut: boolean }>
+        | undefined;
       const journal: RecordingContinuationJournal = {
         read: async () => structuredClone(rows),
         append: async (_id, event) => {
@@ -2413,7 +3003,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const paired = mode === "paired" || mode === "paired-rewritten-prefix";
       const matchesPrefix = mode === "matching" || mode === "paired";
       const fixture = {
-        armed: undefined as { channelId: string; captureId: string } | undefined,
+        armed: undefined as
+          | { channelId: string; captureId: string }
+          | undefined,
         terminalReads: 0,
       };
       class PairedRecordingAriClient extends DirectionalRecordingAriClient {
@@ -2435,10 +3027,17 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           };
         }
 
-        async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+        async readFinalPairedRecording(
+          channelId: string,
+          captureId: string,
+          endedAt: string,
+        ) {
           expect(fixture.armed).toEqual({ channelId, captureId });
-          expect(endedAt).toEqual(new Date(Date.parse(START) + 2_020).toISOString());
-          if (++fixture.terminalReads === 1) throw new AriHttpError(404, "waiting for provider sidecar");
+          expect(endedAt).toEqual(
+            new Date(Date.parse(START) + 2_020).toISOString(),
+          );
+          if (++fixture.terminalReads === 1)
+            throw new AriHttpError(404, "waiting for provider sidecar");
           const live = await this.readPairedRecording(channelId, captureId);
           const inbound = new Uint8Array(32_000).fill(31);
           const outbound = new Uint8Array(32_000).fill(43);
@@ -2446,19 +3045,31 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           outbound.set(live.outbound);
           if (mode === "paired-rewritten-prefix") outbound[0] = 255;
           return {
-            ...live, endMs: 2_000, utcEnd: new Date(Date.parse(START) + 2_000).toISOString(),
-            stasisEndAt: endedAt, inbound, outbound,
+            ...live,
+            endMs: 2_000,
+            utcEnd: new Date(Date.parse(START) + 2_000).toISOString(),
+            stasisEndAt: endedAt,
+            inbound,
+            outbound,
           };
         }
       }
-      const ari = paired ? new PairedRecordingAriClient() : new DirectionalRecordingAriClient();
+      const ari = paired
+        ? new PairedRecordingAriClient()
+        : new DirectionalRecordingAriClient();
       const gateway = makeGateway(ari, undefined, paired);
       const source = createPbxRecordingContinuationSource(gateway, journal);
       const continuation = new RecordingContinuation(store, journal, source);
       const subscription = continuation.attach(sessionId, scope);
-      const recorder = new SealedRecorder({
-        authorize: async () => ({ source: "recording_fork", channels: ["inbound", "outbound"] }),
-      }, store);
+      const recorder = new SealedRecorder(
+        {
+          authorize: async () => ({
+            source: "recording_fork",
+            channels: ["inbound", "outbound"],
+          }),
+        },
+        store,
+      );
       const origin = Date.parse(START);
       const inputs = [
         { track: "inbound", direction: "in", prefix: 17, tail: 31 },
@@ -2471,33 +3082,71 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       try {
         await attachCallMedia(ari, gateway, channelId, sessionId);
         const readLive = (legId = scope.legId) =>
-          gateway.readActivePairedRecording(sessionId, legId, AbortSignal.timeout(1_000));
+          gateway.readActivePairedRecording(
+            sessionId,
+            legId,
+            AbortSignal.timeout(1_000),
+          );
         if (paired) {
           expect(fixture.armed).toBeUndefined();
-          await expect(readLive()).rejects.toThrow("pbx_paired_recording_unavailable");
+          await expect(readLive()).rejects.toThrow(
+            "pbx_paired_recording_unavailable",
+          );
         }
         vi.setSystemTime(mode === "different-origin" ? origin + 50 : origin);
-        await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
+        await gateway.activateAuthorizedRecording(
+          sessionId,
+          "fixture-live-authorization",
+        );
         let live: Awaited<ReturnType<typeof readLive>> | undefined;
         if (paired) {
           expect(fixture.armed).toMatchObject({ channelId });
-          expect(ari.calls.some((call) => call.startsWith("snoop:"))).toBe(false);
-          await expect(readLive("another-leg")).rejects.toThrow("pbx_paired_recording_unavailable");
+          expect(ari.calls.some((call) => call.startsWith("snoop:"))).toBe(
+            false,
+          );
+          await expect(readLive("another-leg")).rejects.toThrow(
+            "pbx_paired_recording_unavailable",
+          );
           live = await readLive();
         } else {
-          expect(ari.calls).toContain(`record:snoop-in-${sessionId}:rec-in-${sessionId}`);
-          expect(ari.calls).toContain(`record:snoop-out-${sessionId}:rec-out-${sessionId}`);
+          expect(ari.calls).toContain(
+            `record:snoop-in-${sessionId}:rec-in-${sessionId}`,
+          );
+          expect(ari.calls).toContain(
+            `record:snoop-out-${sessionId}:rec-out-${sessionId}`,
+          );
         }
         vi.setSystemTime(origin + 1_000);
-        const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-        await continuation.recordAdmission(sessionId, scope, admission, "admission");
-        await continuation.recordAdmission(sessionId, scope, admission, "attachment");
-        const saved = await Promise.all(inputs.map(({ track, prefix }) =>
-          recorder.seal("fixture-live-prefix", {
-            ...scope, channel: track, startMs: 0, endMs: 1_000, utcStart: START, utcEnd: END,
-            bytes: live?.[track] ?? new Uint8Array(16_000).fill(prefix),
-          }),
-        ));
+        const admission = {
+          admissionId: "fixture-admission",
+          principalId: "fixture-principal",
+          epoch: 1,
+        };
+        await continuation.recordAdmission(
+          sessionId,
+          scope,
+          admission,
+          "admission",
+        );
+        await continuation.recordAdmission(
+          sessionId,
+          scope,
+          admission,
+          "attachment",
+        );
+        const saved = await Promise.all(
+          inputs.map(({ track, prefix }) =>
+            recorder.seal("fixture-live-prefix", {
+              ...scope,
+              channel: track,
+              startMs: 0,
+              endMs: 1_000,
+              utcStart: START,
+              utcEnd: END,
+              bytes: live?.[track] ?? new Uint8Array(16_000).fill(prefix),
+            }),
+          ),
+        );
         for (const segment of saved) {
           await journal.append(sessionId, {
             kind: "segment",
@@ -2508,7 +3157,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         }
         const manifests = new ImmutableRecordingManifests(store);
         const checkpointRef = await manifests.seal({
-          schemaVersion: 1, scope, startMs: 0, endMs: 1_000, segments: saved,
+          schemaVersion: 1,
+          scope,
+          startMs: 0,
+          endMs: 1_000,
+          segments: saved,
         });
         await continuation.recordCheckpoint(sessionId, scope, checkpointRef);
 
@@ -2521,24 +3174,35 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           ari.storedFiles.set(`rec-${direction}-${sessionId}`, wav);
         }
         const endedAt = new Date(origin + 2_000).toISOString();
-        const carrier = { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` };
+        const carrier = {
+          id: channelId,
+          name: `PJSIP/carrier-trunk-${channelId}`,
+        };
         if (paired) {
           if (mode === "paired") {
             const { MediaWorkerServer } = await vi.importActual<
               typeof import("../../../apps/voice-media-worker/src/server/media-worker-server")
-            >("../../../apps/voice-media-worker/src/server/media-worker-server");
+            >(
+              "../../../apps/voice-media-worker/src/server/media-worker-server",
+            );
             const worker = new MediaWorkerServer({
-              drainPbx: timeout => gateway.drain(timeout, () => source.hasPendingPersistence),
+              drainPbx: (timeout) =>
+                gateway.drain(timeout, () => source.hasPendingPersistence),
             });
             drainResult = worker.drain(2_000);
             expect(worker.drain()).toBe(drainResult);
             const rejected = vi.fn();
             gateway.on("call.rejected", rejected);
             await gateway.controller.handleEvent(
-              inboundStasisStart("new-during-drain", "0288001000", "0912345678"),
+              inboundStasisStart(
+                "new-during-drain",
+                "0288001000",
+                "0912345678",
+              ),
             );
             expect(rejected).toHaveBeenCalledWith({
-              channelId: "new-during-drain", reason: "worker_draining",
+              channelId: "new-during-drain",
+              reason: "worker_draining",
             });
             expect(ari.calls).toContain("hangup:new-during-drain");
             expect(await readLive()).toEqual(live);
@@ -2556,8 +3220,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
             timestamp: endedAt,
           });
           expect(fixture.terminalReads).toBe(0);
-          if (mode === "paired") expect(gateway.controller.hasPendingDrainWork).toBe(true);
-          await expect(readLive()).rejects.toThrow("pbx_paired_recording_unavailable");
+          if (mode === "paired")
+            expect(gateway.controller.hasPendingDrainWork).toBe(true);
+          await expect(readLive()).rejects.toThrow(
+            "pbx_paired_recording_unavailable",
+          );
         }
         await gateway.controller.handleEvent({
           type: "StasisEnd",
@@ -2566,41 +3233,75 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
           timestamp: paired ? new Date(origin + 2_020).toISOString() : endedAt,
         });
         for (const { direction } of inputs) {
-          await gateway.controller.handleEvent(recordingFinishedEvent(
-            `rec-${direction}-${sessionId}`, `channel:snoop-${direction}-${sessionId}`, 2,
-          ));
+          await gateway.controller.handleEvent(
+            recordingFinishedEvent(
+              `rec-${direction}-${sessionId}`,
+              `channel:snoop-${direction}-${sessionId}`,
+              2,
+            ),
+          );
         }
 
         if (!matchesPrefix) {
           await vi.waitFor(() => expect(expectedFailure).toHaveBeenCalled());
           expect(rows.some((row) => row.kind === "closure")).toBe(false);
-          await expect(continuation.finalize(sessionId, scope)).rejects.toThrow("Durable call closure unavailable");
-          expect((await manifests.read(scope, checkpointRef)).segments).toEqual(saved);
+          await expect(continuation.finalize(sessionId, scope)).rejects.toThrow(
+            "Durable call closure unavailable",
+          );
+          expect((await manifests.read(scope, checkpointRef)).segments).toEqual(
+            saved,
+          );
           return;
         }
         if (mode === "paired") {
           await vi.waitFor(() => expect(closureStarted).toHaveBeenCalledOnce());
           expect(gateway.controller.hasPendingDrainWork).toBe(false);
           expect(source.hasPendingPersistence).toBe(true);
-          expect(rows.some(row => row.kind === "closure")).toBe(false);
+          expect(rows.some((row) => row.kind === "closure")).toBe(false);
           const probe = {};
-          expect(await Promise.race([drainResult!, Promise.resolve(probe)])).toBe(probe);
+          expect(
+            await Promise.race([drainResult!, Promise.resolve(probe)]),
+          ).toBe(probe);
           closureWrite.resolve();
-          await expect(drainResult).resolves.toEqual({ drainedSessions: 0, timedOut: false });
+          await expect(drainResult).resolves.toEqual({
+            drainedSessions: 0,
+            timedOut: false,
+          });
           expect(source.hasPendingPersistence).toBe(false);
         }
-        await vi.waitFor(() => expect(rows.find((row) => row.kind === "closure")?.payload)
-          .toMatchObject({ endedAt, endMs: 2_000, checkpointRefs: [checkpointRef] }));
-        const finalized = await continuation.finalize(sessionId, scope, admission);
+        await vi.waitFor(() =>
+          expect(
+            rows.find((row) => row.kind === "closure")?.payload,
+          ).toMatchObject({
+            endedAt,
+            endMs: 2_000,
+            checkpointRefs: [checkpointRef],
+          }),
+        );
+        const finalized = await continuation.finalize(
+          sessionId,
+          scope,
+          admission,
+        );
         if (paired) expect(fixture.terminalReads).toBe(2);
         const final = await manifests.read(scope, finalized.manifestRef);
         expect(final.finalization?.checkpointRefs).toEqual([checkpointRef]);
-        expect(final.segments.filter((segment) => segment.startMs === 0)).toEqual(saved);
-        expect(final.segments.filter((segment) => segment.startMs === 1_000)).toEqual(
-          inputs.map(({ track, tail }) => expect.objectContaining({
-            channel: track, startMs: 1_000, endMs: 2_000,
-            checksum: createHash("sha256").update(new Uint8Array(16_000).fill(tail)).digest("hex"),
-          })),
+        expect(
+          final.segments.filter((segment) => segment.startMs === 0),
+        ).toEqual(saved);
+        expect(
+          final.segments.filter((segment) => segment.startMs === 1_000),
+        ).toEqual(
+          inputs.map(({ track, tail }) =>
+            expect.objectContaining({
+              channel: track,
+              startMs: 1_000,
+              endMs: 2_000,
+              checksum: createHash("sha256")
+                .update(new Uint8Array(16_000).fill(tail))
+                .digest("hex"),
+            }),
+          ),
         );
       } finally {
         closureWrite.resolve();
@@ -2653,7 +3354,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         };
       }
 
-      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+      async readFinalPairedRecording(
+        channelId: string,
+        captureId: string,
+        endedAt: string,
+      ) {
         // Deliberately does not call (and count against) `readPairedRecording`
         // above -- finalization is a real, separate ARI read this fixture
         // does not need to track for this test's own live-read assertions.
@@ -2683,7 +3388,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       mediaEpoch: 4,
     };
     const providerWindow = (startMs: number, endMs: number) => ({
-      startMs, endMs, timingSource: "provider" as const, timingPrecision: "exact" as const,
+      startMs,
+      endMs,
+      timingSource: "provider" as const,
+      timingPrecision: "exact" as const,
     });
     const receipt: RecordedConfirmationReceipt = {
       ...binding,
@@ -2711,29 +3419,67 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     try {
       await attachCallMedia(ari, gateway, channelId, sessionId);
       vi.setSystemTime(origin);
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-live-authorization",
+      );
       expect(ari.calls.some((call) => call.startsWith("snoop:"))).toBe(false);
-      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-      await continuation.recordAdmission(sessionId, scope, admission, "admission");
-      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+      const admission = {
+        admissionId: "fixture-admission",
+        principalId: "fixture-principal",
+        epoch: 1,
+      };
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "admission",
+      );
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "attachment",
+      );
 
       vi.setSystemTime(origin + 1_000);
-      await expect(continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 600, AbortSignal.timeout(1_000),
-      )).rejects.toThrow();
+      await expect(
+        continuation.sealConfirmedCheckpoint(
+          sessionId,
+          ledger,
+          "fixture-confirmation-ledger",
+          binding,
+          600,
+          AbortSignal.timeout(1_000),
+        ),
+      ).rejects.toThrow();
       expect(reads).toBe(0);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
       const ref = await continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
+        sessionId,
+        ledger,
+        "fixture-confirmation-ledger",
+        binding,
+        1_000,
+        AbortSignal.timeout(1_000),
       );
       expect(reads).toBe(1);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(2);
-      expect(rows.filter((row) => row.kind === "segment").map((row) => row.payload.endMs)).toEqual([1_000, 1_000]);
+      expect(
+        rows
+          .filter((row) => row.kind === "segment")
+          .map((row) => row.payload.endMs),
+      ).toEqual([1_000, 1_000]);
 
       // Replay with the exact same window: the journal already covers it,
       // so this must never re-read the live capture.
       const replay = await continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
+        sessionId,
+        ledger,
+        "fixture-confirmation-ledger",
+        binding,
+        1_000,
+        AbortSignal.timeout(1_000),
       );
       expect(replay).toEqual(ref);
       expect(reads).toBe(1);
@@ -2743,24 +3489,44 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       liveEndMs = 2_000;
       vi.setSystemTime(origin + 2_000);
       await continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 2_000, AbortSignal.timeout(1_000),
+        sessionId,
+        ledger,
+        "fixture-confirmation-ledger",
+        binding,
+        2_000,
+        AbortSignal.timeout(1_000),
       );
       expect(reads).toBe(2);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(4);
 
       const endedAt = new Date(origin + 2_000).toISOString();
-      const carrier = { id: channelId, name: `PJSIP/carrier-trunk-${channelId}` };
+      const carrier = {
+        id: channelId,
+        name: `PJSIP/carrier-trunk-${channelId}`,
+      };
       await gateway.controller.handleEvent({
-        type: "StasisEnd", application: "drts-voice", channel: carrier, timestamp: endedAt,
+        type: "StasisEnd",
+        application: "drts-voice",
+        channel: carrier,
+        timestamp: endedAt,
       });
 
       // A window beyond anything ever live-read, now that the call has
       // ended: there is no real evidence for it, so this must fail closed
       // rather than fabricate coverage from a worker clock, DTMF, or the
       // fact that media was once sent.
-      await expect(continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 3_000, AbortSignal.timeout(1_000),
-      )).rejects.toThrow("Call has already ended; use the finalized recording instead");
+      await expect(
+        continuation.sealConfirmedCheckpoint(
+          sessionId,
+          ledger,
+          "fixture-confirmation-ledger",
+          binding,
+          3_000,
+          AbortSignal.timeout(1_000),
+        ),
+      ).rejects.toThrow(
+        "Call has already ended; use the finalized recording instead",
+      );
       expect(reads).toBe(2);
     } finally {
       subscription.close();
@@ -2790,17 +3556,32 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       async readPairedRecording(channelId: string, captureId: string) {
         reads++;
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: END,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: END,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
 
-      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+      async readFinalPairedRecording(
+        channelId: string,
+        captureId: string,
+        endedAt: string,
+      ) {
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: endedAt, stasisEndAt: endedAt,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: endedAt,
+          stasisEndAt: endedAt,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
     }
@@ -2811,22 +3592,49 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const subscription = continuation.attach(sessionId, scope);
     const origin = Date.parse(START);
     const binding: ConfirmationBinding = {
-      scope, snapshotHash: "a".repeat(64), readbackPlaybackId: "fixture-readback", mediaEpoch: 4,
+      scope,
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "fixture-readback",
+      mediaEpoch: 4,
     };
     const ledger = { resolve: async () => null };
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       await attachCallMedia(ari, gateway, channelId, sessionId);
       vi.setSystemTime(origin);
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
-      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-      await continuation.recordAdmission(sessionId, scope, admission, "admission");
-      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-live-authorization",
+      );
+      const admission = {
+        admissionId: "fixture-admission",
+        principalId: "fixture-principal",
+        epoch: 1,
+      };
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "admission",
+      );
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "attachment",
+      );
 
       vi.setSystemTime(origin + 1_000);
-      await expect(continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
-      )).rejects.toThrow("Missing trusted confirmation receipt");
+      await expect(
+        continuation.sealConfirmedCheckpoint(
+          sessionId,
+          ledger,
+          "fixture-confirmation-ledger",
+          binding,
+          1_000,
+          AbortSignal.timeout(1_000),
+        ),
+      ).rejects.toThrow("Missing trusted confirmation receipt");
       expect(reads).toBe(0);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
     } finally {
@@ -2857,17 +3665,32 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       async readPairedRecording(channelId: string, captureId: string) {
         reads++;
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: END,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: END,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
 
-      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+      async readFinalPairedRecording(
+        channelId: string,
+        captureId: string,
+        endedAt: string,
+      ) {
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: endedAt, stasisEndAt: endedAt,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: endedAt,
+          stasisEndAt: endedAt,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
     }
@@ -2878,7 +3701,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const subscription = continuation.attach(sessionId, scope);
     const origin = Date.parse(START);
     const binding: ConfirmationBinding = {
-      scope, snapshotHash: "a".repeat(64), readbackPlaybackId: "fixture-readback", mediaEpoch: 4,
+      scope,
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "fixture-readback",
+      mediaEpoch: 4,
     };
     const ledger = {
       resolve: async () => {
@@ -2889,15 +3715,39 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     try {
       await attachCallMedia(ari, gateway, channelId, sessionId);
       vi.setSystemTime(origin);
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
-      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-      await continuation.recordAdmission(sessionId, scope, admission, "admission");
-      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-live-authorization",
+      );
+      const admission = {
+        admissionId: "fixture-admission",
+        principalId: "fixture-principal",
+        epoch: 1,
+      };
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "admission",
+      );
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "attachment",
+      );
 
       vi.setSystemTime(origin + 1_000);
-      await expect(continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
-      )).rejects.toThrow("Trusted confirmation ledger unavailable");
+      await expect(
+        continuation.sealConfirmedCheckpoint(
+          sessionId,
+          ledger,
+          "fixture-confirmation-ledger",
+          binding,
+          1_000,
+          AbortSignal.timeout(1_000),
+        ),
+      ).rejects.toThrow("Trusted confirmation ledger unavailable");
       expect(reads).toBe(0);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
     } finally {
@@ -2928,17 +3778,32 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       async readPairedRecording(channelId: string, captureId: string) {
         reads++;
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: END,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: END,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
 
-      async readFinalPairedRecording(channelId: string, captureId: string, endedAt: string) {
+      async readFinalPairedRecording(
+        channelId: string,
+        captureId: string,
+        endedAt: string,
+      ) {
         return {
-          carrierChannelId: channelId, captureId, startMs: 0, endMs: 1_000,
-          utcStart: START, utcEnd: endedAt, stasisEndAt: endedAt,
-          inbound: new Uint8Array(16_000).fill(17), outbound: new Uint8Array(16_000).fill(29),
+          carrierChannelId: channelId,
+          captureId,
+          startMs: 0,
+          endMs: 1_000,
+          utcStart: START,
+          utcEnd: endedAt,
+          stasisEndAt: endedAt,
+          inbound: new Uint8Array(16_000).fill(17),
+          outbound: new Uint8Array(16_000).fill(29),
         };
       }
     }
@@ -2949,10 +3814,16 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     const subscription = continuation.attach(sessionId, scope);
     const origin = Date.parse(START);
     const binding: ConfirmationBinding = {
-      scope, snapshotHash: "a".repeat(64), readbackPlaybackId: "fixture-readback", mediaEpoch: 4,
+      scope,
+      snapshotHash: "a".repeat(64),
+      readbackPlaybackId: "fixture-readback",
+      mediaEpoch: 4,
     };
     const providerWindow = (startMs: number, endMs: number) => ({
-      startMs, endMs, timingSource: "provider" as const, timingPrecision: "exact" as const,
+      startMs,
+      endMs,
+      timingSource: "provider" as const,
+      timingPrecision: "exact" as const,
     });
     // A fully-formed, otherwise-valid receipt -- but for a different leg
     // (`scope.legId`) than this exact request's own binding. A caller must
@@ -2985,15 +3856,39 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     try {
       await attachCallMedia(ari, gateway, channelId, sessionId);
       vi.setSystemTime(origin);
-      await gateway.activateAuthorizedRecording(sessionId, "fixture-live-authorization");
-      const admission = { admissionId: "fixture-admission", principalId: "fixture-principal", epoch: 1 };
-      await continuation.recordAdmission(sessionId, scope, admission, "admission");
-      await continuation.recordAdmission(sessionId, scope, admission, "attachment");
+      await gateway.activateAuthorizedRecording(
+        sessionId,
+        "fixture-live-authorization",
+      );
+      const admission = {
+        admissionId: "fixture-admission",
+        principalId: "fixture-principal",
+        epoch: 1,
+      };
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "admission",
+      );
+      await continuation.recordAdmission(
+        sessionId,
+        scope,
+        admission,
+        "attachment",
+      );
 
       vi.setSystemTime(origin + 1_000);
-      await expect(continuation.sealConfirmedCheckpoint(
-        sessionId, ledger, "fixture-confirmation-ledger", binding, 1_000, AbortSignal.timeout(1_000),
-      )).rejects.toThrow("Confirmation scope mismatch");
+      await expect(
+        continuation.sealConfirmedCheckpoint(
+          sessionId,
+          ledger,
+          "fixture-confirmation-ledger",
+          binding,
+          1_000,
+          AbortSignal.timeout(1_000),
+        ),
+      ).rejects.toThrow("Confirmation scope mismatch");
       expect(reads).toBe(0);
       expect(rows.filter((row) => row.kind === "segment")).toHaveLength(0);
     } finally {
@@ -3006,8 +3901,14 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
   it("seals both directions and closes once both ARI recordings genuinely finish and the call ends -- fork/closed activate for real, ingress rejects any other scope or credential", async () => {
     const ari = new DirectionalRecordingAriClient();
     const sessionId = "session-chan-dir-1";
-    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(30_000, [1, 2, 3, 4]));
-    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(28_000, [5, 6, 7, 8, 9]));
+    ari.storedFiles.set(
+      `rec-in-${sessionId}`,
+      recordingWav(30_000, [1, 2, 3, 4]),
+    );
+    ari.storedFiles.set(
+      `rec-out-${sessionId}`,
+      recordingWav(28_000, [5, 6, 7, 8, 9]),
+    );
     const gateway = makeGateway(ari);
     const source = createPbxRecordingContinuationSource(gateway);
     const fork = vi.fn();
@@ -3019,7 +3920,11 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       recordingId: "recording-dir-1",
       legId: "leg-dir-1",
     };
-    const handle = source.subscribe(sessionId, scope, { fork, checkpoint, closed });
+    const handle = source.subscribe(sessionId, scope, {
+      fork,
+      checkpoint,
+      closed,
+    });
 
     await admitAndAttach(ari, gateway, "chan-dir-1", sessionId);
 
@@ -3035,12 +3940,19 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
 
     const firstForkCall = fork.mock.calls[0]![0] as {
       credential: string;
-      input: { channel: string; bytes: Uint8Array; endMs: number; utcStart: string };
+      input: {
+        channel: string;
+        bytes: Uint8Array;
+        endMs: number;
+        utcStart: string;
+      };
     };
     expect(firstForkCall.input.channel).toBe("inbound");
     expect(firstForkCall.input.endMs).toBe(30_000);
     expect(firstForkCall.input.bytes).toHaveLength(480_044);
-    expect([...firstForkCall.input.bytes.subarray(44, 48)]).toEqual([1, 2, 3, 4]);
+    expect([...firstForkCall.input.bytes.subarray(44, 48)]).toEqual([
+      1, 2, 3, 4,
+    ]);
 
     // ingress.authorize must accept this exact, genuinely-minted credential
     // for its own exact scope/channel, and reject it for any other scope.
@@ -3078,7 +3990,9 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       type: "StasisEnd",
       application: "drts-voice",
       channel: { id: "chan-dir-1", name: "PJSIP/carrier-trunk-chan-dir-1" },
-      timestamp: new Date(Date.parse(firstForkCall.input.utcStart) + 28_000).toISOString(),
+      timestamp: new Date(
+        Date.parse(firstForkCall.input.utcStart) + 28_000,
+      ).toISOString(),
     });
 
     await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
@@ -3093,7 +4007,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       checkpointRefs: [],
     });
     await expect(
-      source.closure.resolve(closureCredential, { ...scope, legId: "other-leg" }),
+      source.closure.resolve(closureCredential, {
+        ...scope,
+        legId: "other-leg",
+      }),
     ).resolves.toBeNull();
 
     handle.close();
@@ -3117,7 +4034,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     // envelope's own `duration` field could still claim a full 500ms (or
     // more) for either; only measuring the actual stored bytes catches
     // this.
-    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(500).subarray(0, -2));
+    ari.storedFiles.set(
+      `rec-out-${sessionId}`,
+      recordingWav(500).subarray(0, -2),
+    );
     const gateway = makeGateway(ari);
     const ready = vi.fn();
     const failed = vi.fn();
@@ -3126,10 +4046,18 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
 
     await admitAndAttach(ari, gateway, "chan-dir-wav", sessionId);
     await gateway.controller.handleEvent(
-      recordingFinishedEvent(`rec-in-${sessionId}`, `channel:snoop-in-${sessionId}`, 5),
+      recordingFinishedEvent(
+        `rec-in-${sessionId}`,
+        `channel:snoop-in-${sessionId}`,
+        5,
+      ),
     );
     await gateway.controller.handleEvent(
-      recordingFinishedEvent(`rec-out-${sessionId}`, `channel:snoop-out-${sessionId}`, 5),
+      recordingFinishedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+        5,
+      ),
     );
 
     expect(ready).toHaveBeenCalledTimes(1);
@@ -3137,7 +4065,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       expect.objectContaining({ channel: "in", durationMs: 500 }),
     );
     expect(failed).toHaveBeenCalledWith(
-      expect.objectContaining({ direction: "out", reason: "invalid_recording_wav" }),
+      expect.objectContaining({
+        direction: "out",
+        reason: "invalid_recording_wav",
+      }),
     );
   });
 
@@ -3324,75 +4255,78 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     { carrierEndMs: 1_000, closes: true },
     { carrierEndMs: 2_000, closes: false },
     { carrierEndMs: 5_000, closes: false },
-  ])("requires a late carrier StasisEnd and rejects a missing recording tail ($carrierEndMs ms)", async ({ carrierEndMs, closes }) => {
-    const ari = new DirectionalRecordingAriClient();
-    const sessionId = "session-chan-dir-soft";
-    ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(1_000, [1]));
-    ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(1_000, [2]));
-    const gateway = makeGateway(ari);
-    const source = createPbxRecordingContinuationSource(gateway);
-    const fork = vi.fn();
-    const closed = vi.fn();
-    const scope: RecordingScope = {
-      brandId: "fixture-brand",
-      callId: "call-dir-soft",
-      recordingId: "recording-dir-soft",
-      legId: "leg-dir-soft",
-    };
-    const handle = source.subscribe(sessionId, scope, {
-      fork,
-      checkpoint: vi.fn(),
-      closed,
-    });
+  ])(
+    "requires a late carrier StasisEnd and rejects a missing recording tail ($carrierEndMs ms)",
+    async ({ carrierEndMs, closes }) => {
+      const ari = new DirectionalRecordingAriClient();
+      const sessionId = "session-chan-dir-soft";
+      ari.storedFiles.set(`rec-in-${sessionId}`, recordingWav(1_000, [1]));
+      ari.storedFiles.set(`rec-out-${sessionId}`, recordingWav(1_000, [2]));
+      const gateway = makeGateway(ari);
+      const source = createPbxRecordingContinuationSource(gateway);
+      const fork = vi.fn();
+      const closed = vi.fn();
+      const scope: RecordingScope = {
+        brandId: "fixture-brand",
+        callId: "call-dir-soft",
+        recordingId: "recording-dir-soft",
+        legId: "leg-dir-soft",
+      };
+      const handle = source.subscribe(sessionId, scope, {
+        fork,
+        checkpoint: vi.fn(),
+        closed,
+      });
 
-    await admitAndAttach(ari, gateway, "chan-dir-soft", sessionId);
+      await admitAndAttach(ari, gateway, "chan-dir-soft", sessionId);
 
-    await gateway.controller.handleEvent(
-      recordingFinishedEvent(
-        `rec-in-${sessionId}`,
-        `channel:snoop-in-${sessionId}`,
-        1,
-      ),
-    );
-    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
-    await gateway.controller.handleEvent(
-      recordingFinishedEvent(
-        `rec-out-${sessionId}`,
-        `channel:snoop-out-${sessionId}`,
-        1,
-      ),
-    );
-    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
+      await gateway.controller.handleEvent(
+        recordingFinishedEvent(
+          `rec-in-${sessionId}`,
+          `channel:snoop-in-${sessionId}`,
+          1,
+        ),
+      );
+      await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+      await gateway.controller.handleEvent(
+        recordingFinishedEvent(
+          `rec-out-${sessionId}`,
+          `channel:snoop-out-${sessionId}`,
+          1,
+        ),
+      );
+      await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(2));
 
-    const recordingStart = Date.parse(fork.mock.calls[0]![0].input.utcStart);
-    await gateway.controller.handleEvent({
-      type: "ChannelHangupRequest",
-      application: "drts-voice",
-      channel: {
-        id: "chan-dir-soft",
-        name: "PJSIP/carrier-trunk-chan-dir-soft",
-      },
-      timestamp: new Date(recordingStart + 1_000).toISOString(),
-    });
-    expect(closed).not.toHaveBeenCalled();
-
-    await gateway.controller.handleEvent({
-      type: "StasisEnd",
-      application: "drts-voice",
-      channel: {
-        id: "chan-dir-soft",
-        name: "PJSIP/carrier-trunk-chan-dir-soft",
-      },
-      timestamp: new Date(recordingStart + carrierEndMs).toISOString(),
-    });
-
-    if (closes) {
-      await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
-    } else {
+      const recordingStart = Date.parse(fork.mock.calls[0]![0].input.utcStart);
+      await gateway.controller.handleEvent({
+        type: "ChannelHangupRequest",
+        application: "drts-voice",
+        channel: {
+          id: "chan-dir-soft",
+          name: "PJSIP/carrier-trunk-chan-dir-soft",
+        },
+        timestamp: new Date(recordingStart + 1_000).toISOString(),
+      });
       expect(closed).not.toHaveBeenCalled();
-    }
-    handle.close();
-  });
+
+      await gateway.controller.handleEvent({
+        type: "StasisEnd",
+        application: "drts-voice",
+        channel: {
+          id: "chan-dir-soft",
+          name: "PJSIP/carrier-trunk-chan-dir-soft",
+        },
+        timestamp: new Date(recordingStart + carrierEndMs).toISOString(),
+      });
+
+      if (closes) {
+        await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+      } else {
+        expect(closed).not.toHaveBeenCalled();
+      }
+      handle.close();
+    },
+  );
 
   it("never seals a fork for a RecordingFinished whose target_uri does not match the snoop channel this controller itself created (wrong-scope/spoofed completion)", async () => {
     const ari = new DirectionalRecordingAriClient();
@@ -3455,7 +4389,10 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     await admitAndAttach(ari, gateway, "chan-dir-4", sessionId);
 
     await gateway.controller.handleEvent(
-      recordingFailedEvent(`rec-out-${sessionId}`, `channel:snoop-out-${sessionId}`),
+      recordingFailedEvent(
+        `rec-out-${sessionId}`,
+        `channel:snoop-out-${sessionId}`,
+      ),
     );
     expect(fork).not.toHaveBeenCalled();
 
@@ -3483,63 +4420,70 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     handle.close();
   });
 
-  it.each([false, true])("continues the call without taps for policy eligibility %s and no recording grant", async (recordingEligible) => {
-    const ari = new DirectionalRecordingAriClient();
-    const sessionId = "session-chan-dir-ineligible";
-    const carrierLegId = "fixture-no-grant-leg";
-    const noopSocketFactory = () => ({
-      send: () => {},
-      close: () => {},
-      addEventListener: () => {},
-    });
-    const admissionPort: PbxAdmissionPort = {
-      admitCall: async () => ({
+  it.each([false, true])(
+    "continues the call without taps for policy eligibility %s and no recording grant",
+    async (recordingEligible) => {
+      const ari = new DirectionalRecordingAriClient();
+      const sessionId = "session-chan-dir-ineligible";
+      const carrierLegId = "fixture-no-grant-leg";
+      const noopSocketFactory = () => ({
+        send: () => {},
+        close: () => {},
+        addEventListener: () => {},
+      });
+      const admissionPort: PbxAdmissionPort = {
+        admitCall: async () => ({
+          sessionId,
+          callAuthorityToken: "ordinary-admission-token",
+          carrierLegId,
+          lineCapability: FIXTURE_LINE_CAPABILITY,
+          recordingEligible,
+        }),
+      };
+      const attachRecording = vi.fn(async () => undefined);
+      const gateway = new PbxGateway(
+        {
+          ...CONTROLLER_OPTIONS,
+          ariHttpBaseUrl: "http://fixture-ari.invalid",
+          ariWsBaseUrl: "ws://fixture-ari.invalid",
+          ariUsername: "fixture-user",
+          ariPassword: "fixture-pass",
+        },
+        ari,
+        admissionPort,
+        noopSocketFactory,
+        noopSocketFactory,
+        attachRecording,
+      );
+      const notEligible = vi.fn();
+      const attached = vi.fn();
+      gateway.on("call.recording_not_eligible", notEligible);
+      gateway.on("call.media_attached", attached);
+
+      await gateway.controller.handleEvent(
+        inboundStasisStart("chan-dir-ineligible", "0288001000", "0912345678"),
+      );
+      await vi.waitFor(() => {
+        expect(ari.calls).toContain(`createExternalMedia:${sessionId}:ulaw`);
+      });
+      await gateway.controller.handleEvent({
+        type: "StasisStart",
+        application: "drts-voice",
+        args: [sessionId],
+        channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
+      });
+
+      expect(attached).toHaveBeenCalledWith({
+        channelId: "chan-dir-ineligible",
         sessionId,
-        callAuthorityToken: "ordinary-admission-token",
         carrierLegId,
-        lineCapability: FIXTURE_LINE_CAPABILITY,
-        recordingEligible,
-      }),
-    };
-    const attachRecording = vi.fn(async () => undefined);
-    const gateway = new PbxGateway(
-      {
-        ...CONTROLLER_OPTIONS,
-        ariHttpBaseUrl: "http://fixture-ari.invalid",
-        ariWsBaseUrl: "ws://fixture-ari.invalid",
-        ariUsername: "fixture-user",
-        ariPassword: "fixture-pass",
-      },
-      ari,
-      admissionPort,
-      noopSocketFactory,
-      noopSocketFactory,
-      attachRecording,
-    );
-    const notEligible = vi.fn();
-    const attached = vi.fn();
-    gateway.on("call.recording_not_eligible", notEligible);
-    gateway.on("call.media_attached", attached);
-
-    await gateway.controller.handleEvent(
-      inboundStasisStart("chan-dir-ineligible", "0288001000", "0912345678"),
-    );
-    await vi.waitFor(() => {
-      expect(ari.calls).toContain(`createExternalMedia:${sessionId}:ulaw`);
-    });
-    await gateway.controller.handleEvent({
-      type: "StasisStart",
-      application: "drts-voice",
-      args: [sessionId],
-      channel: { id: "em-dir-1", name: "WebSocket/conn-dir-1/1" },
-    });
-
-    expect(attached).toHaveBeenCalledWith({ channelId: "chan-dir-ineligible", sessionId, carrierLegId });
-    expect(notEligible).toHaveBeenCalledTimes(recordingEligible ? 0 : 1);
-    expect(attachRecording).not.toHaveBeenCalled();
-    expect(ari.calls.some((c) => c.startsWith("snoop:"))).toBe(false);
-    expect(ari.calls.some((c) => c.startsWith("record:"))).toBe(false);
-  });
+      });
+      expect(notEligible).toHaveBeenCalledTimes(recordingEligible ? 0 : 1);
+      expect(attachRecording).not.toHaveBeenCalled();
+      expect(ari.calls.some((c) => c.startsWith("snoop:"))).toBe(false);
+      expect(ari.calls.some((c) => c.startsWith("record:"))).toBe(false);
+    },
+  );
 
   it.each(["ready", "hangup", "wrong-leg"] as const)(
     "redeems the durable consent response on the same connected carrier leg once (%s)",
@@ -3551,44 +4495,68 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       const grant = "fixture-recording-authority";
       const activation: Promise<void>[] = [];
       const resume = deferred<void>();
-      const recordAdmission = vi.fn<RecordingContinuation["recordAdmission"]>(async () => {});
+      const recordAdmission = vi.fn<RecordingContinuation["recordAdmission"]>(
+        async () => {},
+      );
       const attach = vi.fn(() => ({ close() {} }));
       let responseSequence = 0;
-      const client = new VoiceApiClient({
-        baseUrl: "https://fixture-api.invalid",
-        fetchImpl: async (url) => {
-          if (url.toString().endsWith("/pbx/call-authority/verify")) {
-            await resume.promise;
-            return Response.json({ data: { claims: {
-              principalId: "recorder-workload",
-              sessionId,
-              epoch: 1,
-              scope: {
-                brandId: "brand",
-                callId: "call",
-                recordingId: "fixture-recording",
-                legId: outcome === "wrong-leg" ? "foreign-leg" : legId,
+      const client = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (url) => {
+            if (url.toString().endsWith("/pbx/call-authority/verify")) {
+              await resume.promise;
+              return Response.json({
+                data: {
+                  claims: {
+                    principalId: "recorder-workload",
+                    sessionId,
+                    epoch: 1,
+                    scope: {
+                      brandId: "brand",
+                      callId: "call",
+                      recordingId: "fixture-recording",
+                      legId: outcome === "wrong-leg" ? "foreign-leg" : legId,
+                    },
+                  },
+                },
+              });
+            }
+            expect(url.toString()).toMatch(/\/pbx-recording-events$/);
+            return Response.json({
+              data: {
+                gap: false,
+                appliedThroughSequence: responseSequence,
+                session: { voiceSessionId: sessionId },
+                recordingAuthorityToken: grant,
               },
-            } } });
-          }
-          expect(url.toString()).toMatch(/\/pbx-recording-events$/);
-          return Response.json({ data: {
-            gap: false,
-            appliedThroughSequence: responseSequence,
-            session: { voiceSessionId: sessionId },
-            recordingAuthorityToken: grant,
-          } });
+            });
+          },
+          onPbxRecordingAuthority: (session, token, signal) => {
+            expect(token).toBe(grant);
+            const armed = gateway.activateAuthorizedRecording(
+              session,
+              token,
+              signal,
+            );
+            activation.push(armed);
+            return armed;
+          },
         },
-        onPbxRecordingAuthority: (session, token, signal) => {
-          expect(token).toBe(grant);
-          const armed = gateway.activateAuthorizedRecording(session, token, signal);
-          activation.push(armed);
-          return armed;
-        },
-      }, { getToken: async () => "fixture-workload-token" });
-      const verifier = new PbxCallAuthorityVerifier((token, op) => client.verifyPbxCallAuthority(token, op));
+        { getToken: async () => "fixture-workload-token" },
+      );
+      const verifier = new PbxCallAuthorityVerifier((token, op) =>
+        client.verifyPbxCallAuthority(token, op),
+      );
       const gateway = makeGateway(ari, (session, leg, token, isCurrent) =>
-        attachAuthorizedPbxRecording(verifier, { recordAdmission, attach }, session, leg, token, isCurrent),
+        attachAuthorizedPbxRecording(
+          verifier,
+          { recordAdmission, attach },
+          session,
+          leg,
+          token,
+          isCurrent,
+        ),
       );
       await attachCallMedia(ari, gateway, channelId, sessionId);
       expect(ari.calls.filter((c) => c.startsWith("snoop:"))).toEqual([]);
@@ -3600,15 +4568,26 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
         mediaEpoch: 0,
         eventType: "recording_consent_received",
       };
-      await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+      await client.recordPbxRecordingEvidence(
+        sessionId,
+        "fixture-capability",
+        command,
+      );
       expect(activation).toHaveLength(0);
 
       responseSequence = 2;
       let openingReleased = false;
-      const opening = client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command)
-        .then(() => { openingReleased = true; });
+      const opening = client
+        .recordPbxRecordingEvidence(sessionId, "fixture-capability", command)
+        .then(() => {
+          openingReleased = true;
+        });
       await vi.waitFor(() => expect(activation).toHaveLength(1));
-      await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+      await client.recordPbxRecordingEvidence(
+        sessionId,
+        "fixture-capability",
+        command,
+      );
       expect(activation).toHaveLength(2);
       expect(openingReleased).toBe(false);
       expect(recordAdmission).not.toHaveBeenCalled();
@@ -3623,13 +4602,24 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
       await opening;
       expect(openingReleased).toBe(true);
       const count = outcome === "ready" ? 2 : 0;
-      expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(count);
+      expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(
+        count,
+      );
       expect(recordAdmission).toHaveBeenCalledTimes(count);
       if (outcome === "ready") {
-        expect(recordAdmission.mock.calls.map((args) => args[3])).toEqual(["admission", "attachment"]);
-        await client.recordPbxRecordingEvidence(sessionId, "fixture-capability", command);
+        expect(recordAdmission.mock.calls.map((args) => args[3])).toEqual([
+          "admission",
+          "attachment",
+        ]);
+        await client.recordPbxRecordingEvidence(
+          sessionId,
+          "fixture-capability",
+          command,
+        );
         await Promise.all(activation);
-        expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(2);
+        expect(ari.calls.filter((c) => c.startsWith("record:"))).toHaveLength(
+          2,
+        );
       }
     },
   );
@@ -3648,8 +4638,12 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
       stereo.setInt16(i * 4 + 2, 300 + i, true);
     }
     const cursor = {
-      captureId, carrierChannelId: channelId, rateHz: 8000, sampleZeroUtc,
-      committedSamples, prefixSha256: createHash("sha256").update(raw).digest("hex"),
+      captureId,
+      carrierChannelId: channelId,
+      rateHz: 8000,
+      sampleZeroUtc,
+      committedSamples,
+      prefixSha256: createHash("sha256").update(raw).digest("hex"),
       gapFree: true,
     };
     return { raw, cursor };
@@ -3669,16 +4663,26 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
       fetchImpl: async (input, init) => {
         const url = new URL(input instanceof Request ? input.url : input);
         requests.push(url.pathname);
-        expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
-        if (url.pathname === `/ari/recordings/stored/${captureId}/file`) return new Response(bytes);
+        expect(new Headers(init?.headers).get("authorization")).toMatch(
+          /^Basic /,
+        );
+        if (url.pathname === `/ari/recordings/stored/${captureId}/file`)
+          return new Response(bytes);
         expect(url.pathname).toBe(`/ari/channels/${channelId}/variable`);
         if (init?.method === "POST") {
-          expect(["DRTS_RECORDING_CONSENT", "DRTS_PAIRED_RECORDING()"]).toContain(url.searchParams.get("variable"));
+          expect([
+            "DRTS_RECORDING_CONSENT",
+            "DRTS_PAIRED_RECORDING()",
+          ]).toContain(url.searchParams.get("variable"));
           expect(url.searchParams.get("value")).toBe(captureId);
           return new Response(null, { status: 204 });
         }
-        expect(url.searchParams.get("variable")).toBe("DRTS_PAIRED_RECORDING()");
-        return Response.json({ value: JSON.stringify(observations++ === 0 ? first : last) });
+        expect(url.searchParams.get("variable")).toBe(
+          "DRTS_PAIRED_RECORDING()",
+        );
+        return Response.json({
+          value: JSON.stringify(observations++ === 0 ? first : last),
+        });
       },
     });
     return { ari, requests };
@@ -3691,16 +4695,22 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
     await ari.armPairedRecording(channelId, captureId, signal);
     const result = await ari.readPairedRecording(channelId, captureId, signal);
     expect(result).toMatchObject({
-      captureId, carrierChannelId: channelId, startMs: 0, endMs: 20,
-      utcStart: sampleZeroUtc, utcEnd: "2026-12-02T17:00:03.267Z",
+      captureId,
+      carrierChannelId: channelId,
+      startMs: 0,
+      endMs: 20,
+      utcStart: sampleZeroUtc,
+      utcEnd: "2026-12-02T17:00:03.267Z",
     });
     expect(result.inbound.readInt16LE(0)).toBe(-900);
     expect(result.outbound.readInt16LE(0)).toBe(300);
     expect(result.inbound.readInt16LE(318)).toBe(-741);
     expect(result.outbound.readInt16LE(318)).toBe(459);
     expect(requests).toEqual([
-      `/ari/channels/${channelId}/variable`, `/ari/channels/${channelId}/variable`,
-      `/ari/channels/${channelId}/variable`, `/ari/recordings/stored/${captureId}/file`,
+      `/ari/channels/${channelId}/variable`,
+      `/ari/channels/${channelId}/variable`,
+      `/ari/channels/${channelId}/variable`,
+      `/ari/recordings/stored/${captureId}/file`,
       `/ari/channels/${channelId}/variable`,
     ]);
   });
@@ -3712,13 +4722,21 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
     { committedSamples: 159 },
     { committedSamples: 8000 * 60 * 30 },
     { sampleZeroUtc: "worker-clock" },
-  ])("rejects unproven provider cursors before loading audio %j", async (patch) => {
-    const { raw, cursor } = captureFixture();
-    const { ari, requests } = transport({ ...cursor, ...patch }, raw);
-    await expect(ari.readPairedRecording(channelId, captureId, AbortSignal.timeout(1000)))
-      .rejects.toMatchObject({ status: 409 });
-    expect(requests).toHaveLength(1);
-  });
+  ])(
+    "rejects unproven provider cursors before loading audio %j",
+    async (patch) => {
+      const { raw, cursor } = captureFixture();
+      const { ari, requests } = transport({ ...cursor, ...patch }, raw);
+      await expect(
+        ari.readPairedRecording(
+          channelId,
+          captureId,
+          AbortSignal.timeout(1000),
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(requests).toHaveLength(1);
+    },
+  );
 
   it("rejects truncated and tampered PCM and a changed provider sample origin", async () => {
     const { raw, cursor } = captureFixture();
@@ -3727,11 +4745,19 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
     const captures = [
       transport(cursor, raw.subarray(0, 400)),
       transport(cursor, tampered),
-      transport(cursor, raw, { ...cursor, sampleZeroUtc: "2026-12-02T17:00:03.248Z" }),
+      transport(cursor, raw, {
+        ...cursor,
+        sampleZeroUtc: "2026-12-02T17:00:03.248Z",
+      }),
     ];
     for (const { ari } of captures) {
-      await expect(ari.readPairedRecording(channelId, captureId, AbortSignal.timeout(1000)))
-        .rejects.toMatchObject({ status: 409 });
+      await expect(
+        ari.readPairedRecording(
+          channelId,
+          captureId,
+          AbortSignal.timeout(1000),
+        ),
+      ).rejects.toMatchObject({ status: 409 });
     }
   });
 
@@ -3749,7 +4775,9 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
       fetchImpl: async (input, init) => {
         const url = new URL(input instanceof Request ? input.url : input);
         requests.push(url.pathname);
-        expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
+        expect(new Headers(init?.headers).get("authorization")).toMatch(
+          /^Basic /,
+        );
         expect(init?.redirect).toBe("error");
         if (url.pathname === `/ari/recordings/stored/${captureId}-final/file`) {
           return Response.json(observations++ === 0 ? first : last);
@@ -3764,7 +4792,11 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
   it.each(["allowed", "denied", "aborted"] as const)(
     "scopes the post-consent marker and only then requests arming (%s)",
     async (mode) => {
-      const observed: { channel: string; variable: string | null; value: string | null }[] = [];
+      const observed: {
+        channel: string;
+        variable: string | null;
+        value: string | null;
+      }[] = [];
       const abort = new AbortController();
       const ari = new AriHttpClient({
         baseUrl: "https://pbx-fixture.invalid",
@@ -3773,9 +4805,13 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
         fetchImpl: async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : input);
           expect(init?.method).toBe("POST");
-          expect(new Headers(init?.headers).get("authorization")).toMatch(/^Basic /);
+          expect(new Headers(init?.headers).get("authorization")).toMatch(
+            /^Basic /,
+          );
           observed.push({
-            channel: url.pathname, variable: url.searchParams.get("variable"), value: url.searchParams.get("value"),
+            channel: url.pathname,
+            variable: url.searchParams.get("variable"),
+            value: url.searchParams.get("value"),
           });
           if (mode === "denied") return new Response(null, { status: 403 });
           if (mode === "aborted") abort.abort(new Error("call ended"));
@@ -3784,10 +4820,21 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
       });
       const start = ari.armPairedRecording(channelId, captureId, abort.signal);
       const carrier = `/ari/channels/${channelId}/variable`;
-      const marker = { channel: carrier, variable: "DRTS_RECORDING_CONSENT", value: captureId };
+      const marker = {
+        channel: carrier,
+        variable: "DRTS_RECORDING_CONSENT",
+        value: captureId,
+      };
       if (mode === "allowed") {
         await start;
-        expect(observed).toEqual([marker, { channel: carrier, variable: "DRTS_PAIRED_RECORDING()", value: captureId }]);
+        expect(observed).toEqual([
+          marker,
+          {
+            channel: carrier,
+            variable: "DRTS_PAIRED_RECORDING()",
+            value: captureId,
+          },
+        ]);
       } else {
         await expect(start).rejects.toBeDefined();
         expect(observed).toEqual([marker]);
@@ -3799,17 +4846,37 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
     const early = captureFixture();
     const later = captureFixture(320);
     const signal = AbortSignal.timeout(1000);
-    const live = await transport(early.cursor, early.raw).ari.readPairedRecording(channelId, captureId, signal);
+    const live = await transport(
+      early.cursor,
+      early.raw,
+    ).ari.readPairedRecording(channelId, captureId, signal);
     const stasisEndAt = "2026-12-02T17:00:03.303Z";
     const terminalCutoff = { carrierEndSample: 288, stasisEndAt };
-    const { ari, requests } = terminalTransport({ ...later.cursor, terminal: true, terminalCutoff }, later.raw);
-    const result = await ari.readFinalPairedRecording(channelId, captureId, stasisEndAt, signal);
+    const { ari, requests } = terminalTransport(
+      { ...later.cursor, terminal: true, terminalCutoff },
+      later.raw,
+    );
+    const result = await ari.readFinalPairedRecording(
+      channelId,
+      captureId,
+      stasisEndAt,
+      signal,
+    );
     expect(result).toMatchObject({
-      captureId, carrierChannelId: channelId, startMs: 0, endMs: 36,
-      utcStart: sampleZeroUtc, utcEnd: "2026-12-02T17:00:03.283Z", stasisEndAt,
+      captureId,
+      carrierChannelId: channelId,
+      startMs: 0,
+      endMs: 36,
+      utcStart: sampleZeroUtc,
+      utcEnd: "2026-12-02T17:00:03.283Z",
+      stasisEndAt,
     });
-    expect(result.inbound.subarray(0, live.inbound.length)).toEqual(live.inbound);
-    expect(result.outbound.subarray(0, live.outbound.length)).toEqual(live.outbound);
+    expect(result.inbound.subarray(0, live.inbound.length)).toEqual(
+      live.inbound,
+    );
+    expect(result.outbound.subarray(0, live.outbound.length)).toEqual(
+      live.outbound,
+    );
     expect(result.inbound.byteLength).toBe(576);
     expect(result.outbound.byteLength).toBe(576);
     expect(requests).toEqual([
@@ -3829,20 +4896,67 @@ describe("UV-REC-002: ARI paired provider PCM cursor", () => {
     const cases = [
       terminalTransport(cursor, raw),
       terminalTransport({ ...cursor, terminal: true }, raw),
-      terminalTransport({ ...terminal, carrierChannelId: "foreign-carrier" }, raw),
-      terminalTransport({ ...terminal, terminalCutoff: { ...terminalCutoff, stasisEndAt: "2026-12-02T17:00:03.246Z" } }, raw),
-      terminalTransport({ ...terminal, terminalCutoff: { ...terminalCutoff, stasisEndAt: "2026-12-02T17:00:03.288Z" } }, raw),
-      terminalTransport({ ...terminal, terminalCutoff: { ...terminalCutoff, carrierEndSample: 161 } }, raw),
-      terminalTransport({ ...terminal, terminalCutoff: { ...terminalCutoff, carrierEndSample: 159 } }, raw),
+      terminalTransport(
+        { ...terminal, carrierChannelId: "foreign-carrier" },
+        raw,
+      ),
+      terminalTransport(
+        {
+          ...terminal,
+          terminalCutoff: {
+            ...terminalCutoff,
+            stasisEndAt: "2026-12-02T17:00:03.246Z",
+          },
+        },
+        raw,
+      ),
+      terminalTransport(
+        {
+          ...terminal,
+          terminalCutoff: {
+            ...terminalCutoff,
+            stasisEndAt: "2026-12-02T17:00:03.288Z",
+          },
+        },
+        raw,
+      ),
+      terminalTransport(
+        {
+          ...terminal,
+          terminalCutoff: { ...terminalCutoff, carrierEndSample: 161 },
+        },
+        raw,
+      ),
+      terminalTransport(
+        {
+          ...terminal,
+          terminalCutoff: { ...terminalCutoff, carrierEndSample: 159 },
+        },
+        raw,
+      ),
       terminalTransport(terminal, extra),
-      terminalTransport(terminal, raw, { ...terminal, terminalCutoff: { ...terminalCutoff, carrierEndSample: 152 } }),
-      terminalTransport(terminal, raw, { ...terminal, sampleZeroUtc: "2026-12-02T17:00:03.248Z" }),
+      terminalTransport(terminal, raw, {
+        ...terminal,
+        terminalCutoff: { ...terminalCutoff, carrierEndSample: 152 },
+      }),
+      terminalTransport(terminal, raw, {
+        ...terminal,
+        sampleZeroUtc: "2026-12-02T17:00:03.248Z",
+      }),
     ];
     for (const { ari } of cases) {
-      await expect(ari.readFinalPairedRecording(channelId, captureId, endedAt, AbortSignal.timeout(1000)))
-        .rejects.toMatchObject({ status: 409 });
+      await expect(
+        ari.readFinalPairedRecording(
+          channelId,
+          captureId,
+          endedAt,
+          AbortSignal.timeout(1000),
+        ),
+      ).rejects.toMatchObject({ status: 409 });
     }
-    expect(cases.slice(0, 7).every(({ requests }) => requests.length === 1)).toBe(true);
+    expect(
+      cases.slice(0, 7).every(({ requests }) => requests.length === 1),
+    ).toBe(true);
   });
 });
 
@@ -3896,7 +5010,11 @@ describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-poli
 
   it("denies as disabled when the operator's own published policy explicitly turns recording off", () => {
     expect(
-      resolveRecordingEligibility({ ...VALID_POLICY, enabled: false }, SCOPE, NOW),
+      resolveRecordingEligibility(
+        { ...VALID_POLICY, enabled: false },
+        SCOPE,
+        NOW,
+      ),
     ).toEqual({ eligible: false, reason: "disabled" });
   });
 
@@ -3920,7 +5038,10 @@ describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-poli
   it("denies as scope_mismatch for a policy approved for a different brand, provider trunk, or line binding", () => {
     expect(
       resolveRecordingEligibility(
-        { ...VALID_POLICY, scope: { ...VALID_POLICY.scope, brandIds: ["other-brand"] } },
+        {
+          ...VALID_POLICY,
+          scope: { ...VALID_POLICY.scope, brandIds: ["other-brand"] },
+        },
         SCOPE,
         NOW,
       ),
@@ -3957,7 +5078,10 @@ describe("UV-REC-002: resolveRecordingEligibility (admission-time recording-poli
     ).toEqual({ eligible: false, reason: "scope_mismatch" });
     expect(
       resolveRecordingEligibility(
-        { ...VALID_POLICY, scope: { ...VALID_POLICY.scope, brandIds: "brand-1" } },
+        {
+          ...VALID_POLICY,
+          scope: { ...VALID_POLICY.scope, brandIds: "brand-1" },
+        },
         SCOPE,
         NOW,
       ),
@@ -4030,7 +5154,8 @@ describe("UV-REC-002: main() wires a real (non-test) RecordingContinuationSource
     const priorSigterm = process.listeners("SIGTERM");
     const priorSigint = process.listeners("SIGINT");
     try {
-      const { main } = await import("../../../apps/voice-media-worker/src/server");
+      const { main } =
+        await import("../../../apps/voice-media-worker/src/server");
       await main();
     } finally {
       for (const name of ["SIGTERM", "SIGINT"] as const) {
@@ -4152,7 +5277,9 @@ describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforce
     eventKey: `checkpoint:${id}`,
     payload: manifest(id),
   });
-  const closureEvent = (checkpointRefs: Array<ReturnType<typeof manifest>>) => ({
+  const closureEvent = (
+    checkpointRefs: Array<ReturnType<typeof manifest>>,
+  ) => ({
     kind: "closure" as const,
     scope,
     eventKey: "closure",
@@ -4230,7 +5357,9 @@ describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforce
         }
         if (sql.includes("FROM voice.resource_scope")) {
           expect(rowLockChecked).toBe(true);
-          return { rows: [{ scope_id: "fixture-scope", brand_id: scope.brandId }] };
+          return {
+            rows: [{ scope_id: "fixture-scope", brand_id: scope.brandId }],
+          };
         }
         if (
           sql.includes("FROM voice.recording_continuation_event") &&
@@ -4297,9 +5426,10 @@ describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforce
   }
 
   it("rejects a closure that omits a checkpoint this call's own history already recorded, and never enqueues finalize for it", async () => {
-    const result = await replay([checkpointEvent("one"), checkpointEvent("two")], [
-      manifest("one"),
-    ]);
+    const result = await replay(
+      [checkpointEvent("one"), checkpointEvent("two")],
+      [manifest("one")],
+    );
     expect(result).toMatchObject({
       accepted: false,
       reason: "voice_recording_closure_checkpoint_index_changed",
@@ -4309,10 +5439,10 @@ describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforce
   });
 
   it("accepts a closure whose checkpointRefs exactly match this recording's own recorded checkpoint history, in order, and enqueues exactly one finalize", async () => {
-    const result = await replay([checkpointEvent("one"), checkpointEvent("two")], [
-      manifest("one"),
-      manifest("two"),
-    ]);
+    const result = await replay(
+      [checkpointEvent("one"), checkpointEvent("two")],
+      [manifest("one"), manifest("two")],
+    );
     expect(result).toMatchObject({
       accepted: true,
       refs: ["one", "two"],
@@ -4437,7 +5567,9 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
       admissionPort,
       () => socket,
       () => {
-        throw new Error("event-stream socket factory should not be used in this fixture");
+        throw new Error(
+          "event-stream socket factory should not be used in this fixture",
+        );
       },
     );
 
@@ -4465,21 +5597,27 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     signal: AbortSignal,
   ) {
     let value:
-      | { accepted: true; receipt: Awaited<ReturnType<PbxGateway["awaitPlaybackBoundary"]>> }
+      | {
+          accepted: true;
+          receipt: Awaited<ReturnType<PbxGateway["awaitPlaybackBoundary"]>>;
+        }
       | { accepted: false; reason: string }
       | undefined;
-    const task = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, signal).then(
-      (receipt) => {
-        value = { accepted: true, receipt };
-        return value;
-      },
-      (error: Error) => {
-        value = { accepted: false, reason: error.message };
-        return value;
-      },
-    );
+    const task = f.gateway
+      .awaitPlaybackBoundary(f.sessionId, fence, signal)
+      .then(
+        (receipt) => {
+          value = { accepted: true, receipt };
+          return value;
+        },
+        (error: Error) => {
+          value = { accepted: false, reason: error.message };
+          return value;
+        },
+      );
     const lastCommand = f.outgoing.at(-1);
-    if (!lastCommand) throw new Error("expected a STOP_MEDIA_BUFFERING command to be sent");
+    if (!lastCommand)
+      throw new Error("expected a STOP_MEDIA_BUFFERING command to be sent");
     return { task, read: () => value, id: lastCommand.split(" ")[1]! };
   }
 
@@ -4507,11 +5645,20 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     const good = await marker.task;
     expect(good).toMatchObject({
       accepted: true,
-      receipt: { sessionId: f.sessionId, connectionId: "conn-playback-1", markerId: marker.id },
+      receipt: {
+        sessionId: f.sessionId,
+        connectionId: "conn-playback-1",
+        markerId: marker.id,
+      },
     });
 
-    await expect(f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500)))
-      .rejects.toThrow("pbx_playback_fence_stale");
+    await expect(
+      f.gateway.awaitPlaybackBoundary(
+        f.sessionId,
+        fence,
+        AbortSignal.timeout(1500),
+      ),
+    ).rejects.toThrow("pbx_playback_fence_stale");
     const nextFence = f.gateway.capturePlaybackFence(f.sessionId);
     f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(2));
     const replayed = pendingMarker(f, nextFence, AbortSignal.timeout(1500));
@@ -4520,13 +5667,20 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     expect(replayed.read()).toBeUndefined();
     f.gateway.flush(f.sessionId);
     const afterFlush = await replayed.task;
-    expect(afterFlush).toMatchObject({ accepted: false, reason: "pbx_playback_boundary_invalidated" });
+    expect(afterFlush).toMatchObject({
+      accepted: false,
+      reason: "pbx_playback_boundary_invalidated",
+    });
   });
 
   it("does not issue a playback marker for an empty playback", async () => {
     const f = await fixture();
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
-    const result = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500));
+    const result = f.gateway.awaitPlaybackBoundary(
+      f.sessionId,
+      fence,
+      AbortSignal.timeout(1500),
+    );
     completeIssuedMarker(f);
     await expect(result).rejects.toThrow("pbx_playback_boundary_audio_missing");
     expect(f.outgoing).toEqual([]);
@@ -4537,9 +5691,15 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
     f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
     f.onFrame("MEDIA_XOFF");
-    expect(f.gateway.sendAudio(f.sessionId, Uint8Array.of(1, 2))).toBe("queued");
+    expect(f.gateway.sendAudio(f.sessionId, Uint8Array.of(1, 2))).toBe(
+      "queued",
+    );
     f.onFrame("MEDIA_XON");
-    const result = f.gateway.awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500));
+    const result = f.gateway.awaitPlaybackBoundary(
+      f.sessionId,
+      fence,
+      AbortSignal.timeout(1500),
+    );
     completeIssuedMarker(f);
     await expect(result).rejects.toThrow("pbx_playback_fence_stale");
     expect(f.outgoing).toEqual(["(audio)", "(audio)"]);
@@ -4552,7 +5712,10 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     f.gateway.flush(f.sessionId);
     const stale = await f.gateway
       .awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500))
-      .then(() => "unexpected receipt", (error: Error) => error.message);
+      .then(
+        () => "unexpected receipt",
+        (error: Error) => error.message,
+      );
     expect(stale).toMatch(/pbx_playback_fence_stale/);
 
     const other = await fixture();
@@ -4562,7 +5725,10 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
         { connectionId: "different-connection", generation: 0 },
         AbortSignal.timeout(1500),
       )
-      .then(() => "unexpected receipt", (error: Error) => error.message);
+      .then(
+        () => "unexpected receipt",
+        (error: Error) => error.message,
+      );
     expect(wrongLeg).toMatch(/pbx_playback_fence_stale/);
   });
 
@@ -4574,7 +5740,10 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     const waiting = pendingMarker(f, fence, controller.signal);
     controller.abort();
     const afterAbort = await waiting.task;
-    expect(afterAbort).toMatchObject({ accepted: false, reason: "pbx_playback_boundary_aborted" });
+    expect(afterAbort).toMatchObject({
+      accepted: false,
+      reason: "pbx_playback_boundary_aborted",
+    });
   });
 
   it("invalidates the fence once queued audio is actually dropped under sustained MEDIA_XOFF backpressure, before any marker is ever sent", async () => {
@@ -4592,7 +5761,10 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     expect(discardedFrames).toBe(1);
     const rejected = await f.gateway
       .awaitPlaybackBoundary(f.sessionId, fence, AbortSignal.timeout(1500))
-      .then(() => "unexpected receipt", (error: Error) => error.message);
+      .then(
+        () => "unexpected receipt",
+        (error: Error) => error.message,
+      );
     expect(rejected).toMatch(/pbx_playback_fence_stale/);
     expect(f.outgoing).toEqual([]);
   });
@@ -4632,7 +5804,9 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
     const lockedOpening: string[] = [];
     const transaction = {};
     const service = new VoiceSessionService({
-      async withTransaction<T>(work: (tx: unknown) => Promise<T>) { return work(transaction); },
+      async withTransaction<T>(work: (tx: unknown) => Promise<T>) {
+        return work(transaction);
+      },
       async findSessionById(_id: string, tx?: unknown, lock = false) {
         if (tx) {
           expect(tx).toBe(transaction);
@@ -4640,7 +5814,10 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
         }
         return { ...state };
       },
-      async insertControlEvent(command: RecordControlEventCommand, tx?: unknown) {
+      async insertControlEvent(
+        command: RecordControlEventCommand,
+        tx?: unknown,
+      ) {
         if (tx === transaction) lockedOpening.push(command.eventType);
         const existing = events.get(command.sequence);
         if (existing) return { event: existing, deduped: true };
@@ -4650,11 +5827,24 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
       async findAppliedMediaEpoch() {
         return events.get(state.lastAppliedControlSequence)?.mediaEpoch ?? null;
       },
-      async findControlEventsAfter(_id: string, epoch: number, sequence: number, limit = 200) {
-        return [...events.values()].filter((event) => event.sequence > sequence && event.mediaEpoch === epoch)
-          .sort((a, b) => a.sequence - b.sequence).slice(0, limit);
+      async findControlEventsAfter(
+        _id: string,
+        epoch: number,
+        sequence: number,
+        limit = 200,
+      ) {
+        return [...events.values()]
+          .filter(
+            (event) => event.sequence > sequence && event.mediaEpoch === epoch,
+          )
+          .sort((a, b) => a.sequence - b.sequence)
+          .slice(0, limit);
       },
-      async casUpdateSessionControl(_id: string, version: number, patch: object) {
+      async casUpdateSessionControl(
+        _id: string,
+        version: number,
+        patch: object,
+      ) {
         if (version !== state.sessionVersion) return null;
         Object.assign(state, patch);
         state.sessionVersion += 1;
@@ -4670,59 +5860,117 @@ describe("UV-REC-002: shared PBX opening and dialogue sequence", () => {
       occurredAt: "2026-12-02T16:00:00.000Z",
     };
     await service.recordControlEvent({
-      ...opening, eventType: "recording_notice_delivered", sourceEventId: "opening-notice", sequence: 1,
+      ...opening,
+      eventType: "recording_notice_delivered",
+      sourceEventId: "opening-notice",
+      sequence: 1,
     });
-    const client = new VoiceApiClient({
-      baseUrl: "https://sequence-fixture.invalid",
-      async fetchImpl(input, options) {
-        const path = new URL(input.toString()).pathname;
-        if (path.endsWith("/capabilities")) return Response.json({ data: { token: "fixture-capability" } });
-        if (path.endsWith("/dialogue-snapshot")) {
-          const oldSnapshot = { ...state };
-          await service.recordControlEvent({
-            ...opening, eventType: "recording_consent_received", sourceEventId: "opening-answer", sequence: 2,
-          });
-          return Response.json({ data: { session: oldSnapshot, snapshot: null } });
-        }
-        expect(path).toMatch(/\/events$/);
-        const command = JSON.parse(String(options?.body)) as RecordControlEventCommand;
-        insertedSpeech.push(command.sequence);
-        try {
-          return Response.json({ data: await service.recordControlEvent({
-            ...command, voiceSessionId: state.voiceSessionId, leaseEpoch: opening.leaseEpoch,
-          }) });
-        } catch (error) {
-          return Response.json({ error: { code: (error as { code?: string }).code } }, { status: 409 });
-        }
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://sequence-fixture.invalid",
+        async fetchImpl(input, options) {
+          const path = new URL(input.toString()).pathname;
+          if (path.endsWith("/capabilities"))
+            return Response.json({ data: { token: "fixture-capability" } });
+          if (path.endsWith("/dialogue-snapshot")) {
+            const oldSnapshot = { ...state };
+            await service.recordControlEvent({
+              ...opening,
+              eventType: "recording_consent_received",
+              sourceEventId: "opening-answer",
+              sequence: 2,
+            });
+            return Response.json({
+              data: { session: oldSnapshot, snapshot: null },
+            });
+          }
+          expect(path).toMatch(/\/events$/);
+          const command = JSON.parse(
+            String(options?.body),
+          ) as RecordControlEventCommand;
+          insertedSpeech.push(command.sequence);
+          try {
+            return Response.json({
+              data: await service.recordControlEvent({
+                ...command,
+                voiceSessionId: state.voiceSessionId,
+                leaseEpoch: opening.leaseEpoch,
+              }),
+            });
+          } catch (error) {
+            return Response.json(
+              { error: { code: (error as { code?: string }).code } },
+              { status: 409 },
+            );
+          }
+        },
       },
-    }, { getToken: async () => "fixture-workload" });
+      { getToken: async () => "fixture-workload" },
+    );
     const coordinator = new VoiceCallTurnCoordinator(
       () => ({
-        mode: "fixture", profileVersion: "fixture-opening",
-        propose: () => { throw new Error("speech start does not run a dialogue turn"); },
+        mode: "fixture",
+        profileVersion: "fixture-opening",
+        propose: () => {
+          throw new Error("speech start does not run a dialogue turn");
+        },
       }),
-      1_500, undefined, false, client,
+      1_500,
+      undefined,
+      false,
+      client,
     );
     const attachment = coordinator.attach(state.voiceSessionId, { ...state });
     try {
-      coordinator.handle(attachment, {
-        type: "speech.started", sessionId: state.voiceSessionId, mediaEpoch: 0, controlSequence: 1,
-        occurredAt: "2026-12-02T16:00:06.000Z",
-      }, { currentMediaEpoch: () => 0, speak: async () => {} });
+      coordinator.handle(
+        attachment,
+        {
+          type: "speech.started",
+          sessionId: state.voiceSessionId,
+          mediaEpoch: 0,
+          controlSequence: 1,
+          occurredAt: "2026-12-02T16:00:06.000Z",
+        },
+        { currentMediaEpoch: () => 0, speak: async () => {} },
+      );
       await vi.waitFor(() => expect(state.lastAppliedControlSequence).toBe(3));
       expect(insertedSpeech).toEqual([2, 3]);
       expect(events.get(3)?.eventType).toBe("speech_start");
       expect(state.inputEpoch).toBe(1);
-      expect(lockedOpening).toEqual(["recording_notice_delivered", "recording_consent_received"]);
-      await expect(service.recordControlEvent({
-        ...events.get(3)!, sourceEventId: "reconstructed-speech-after-lost-response",
-      })).resolves.toMatchObject({ deduped: true, gap: false, appliedThroughSequence: 3 });
-      await expect(service.recordControlEvent({
-        ...opening, eventType: "recording_consent_received", sourceEventId: "different-pbx-observation", sequence: 2,
-      })).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
-      await expect(service.recordControlEvent({
-        ...opening, eventType: "recording_consent_received", sourceEventId: "future-answer", sequence: 5,
-      })).resolves.toMatchObject({ gap: true, applied: false, appliedThroughSequence: 3 });
+      expect(lockedOpening).toEqual([
+        "recording_notice_delivered",
+        "recording_consent_received",
+      ]);
+      await expect(
+        service.recordControlEvent({
+          ...events.get(3)!,
+          sourceEventId: "reconstructed-speech-after-lost-response",
+        }),
+      ).resolves.toMatchObject({
+        deduped: true,
+        gap: false,
+        appliedThroughSequence: 3,
+      });
+      await expect(
+        service.recordControlEvent({
+          ...opening,
+          eventType: "recording_consent_received",
+          sourceEventId: "different-pbx-observation",
+          sequence: 2,
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
+      await expect(
+        service.recordControlEvent({
+          ...opening,
+          eventType: "recording_consent_received",
+          sourceEventId: "future-answer",
+          sequence: 5,
+        }),
+      ).resolves.toMatchObject({
+        gap: true,
+        applied: false,
+        appliedThroughSequence: 3,
+      });
       expect(events.has(5)).toBe(false);
     } finally {
       coordinator.release(attachment);

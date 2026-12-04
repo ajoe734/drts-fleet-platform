@@ -1,4 +1,7 @@
-import type { VoiceRecordingContinuationEvent, VoiceRecordingFinalization } from "@drts/contracts";
+import type {
+  VoiceRecordingContinuationEvent,
+  VoiceRecordingFinalization,
+} from "@drts/contracts";
 import { validateFinalRecordingResult } from "./voice-media-recording.adapter";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
@@ -41,7 +44,9 @@ export const PBX_RECORDING_NOTICE = "recording_notice_delivered";
 export const PBX_RECORDING_CONSENT = "recording_consent_received";
 
 export function isPbxRecordingConsentEvent(eventType: string): boolean {
-  return eventType === PBX_RECORDING_NOTICE || eventType === PBX_RECORDING_CONSENT;
+  return (
+    eventType === PBX_RECORDING_NOTICE || eventType === PBX_RECORDING_CONSENT
+  );
 }
 export const PBX_RECORDING_EVIDENCE_TYPES: ReadonlySet<string> = new Set([
   PBX_RECORDING_NOTICE,
@@ -55,6 +60,9 @@ export const PBX_RECORDING_EVIDENCE_TYPES: ReadonlySet<string> = new Set([
 
 export const VOICE_EVIDENCE_ACCESS = Symbol("VOICE_EVIDENCE_ACCESS");
 export const VOICE_EVIDENCE_READER = Symbol("VOICE_EVIDENCE_READER");
+export const VOICE_COMMAND_CHECKPOINT_ACCESS = Symbol(
+  "VOICE_COMMAND_CHECKPOINT_ACCESS",
+);
 export const VOICE_MEDIA_RECORDING_ADAPTER = Symbol(
   "VOICE_MEDIA_RECORDING_ADAPTER",
 );
@@ -97,15 +105,33 @@ export interface VoiceEvidenceAccess {
   } | null>;
 }
 
+export interface VoiceCommandCheckpointAccess {
+  resolve(
+    credential: string,
+    ref: EvidenceManifestRef,
+  ): Promise<{
+    checkpointId: string;
+    binding: EvidenceBinding;
+    policyVersion: string;
+    voiceSessionId: string;
+    confirmationReceipt: unknown;
+  } | null>;
+}
+
 function attachedRecordingScope(events: VoiceRecordingContinuationEvent[]) {
   const admission = events
     .filter((event) => event.kind === "admission")
     .sort((a, b) => b.payload.epoch - a.payload.epoch)[0];
-  if (!admission || !events.some((event) =>
-    event.kind === "attachment" &&
-    isDeepStrictEqual(event.scope, admission.scope) &&
-    isDeepStrictEqual(event.payload, admission.payload)
-  )) return null;
+  if (
+    !admission ||
+    !events.some(
+      (event) =>
+        event.kind === "attachment" &&
+        isDeepStrictEqual(event.scope, admission.scope) &&
+        isDeepStrictEqual(event.payload, admission.payload),
+    )
+  )
+    return null;
   return admission.scope;
 }
 
@@ -182,7 +208,9 @@ export function createVoiceEvidenceAccess(
       );
       const scope = attachedRecordingScope(events);
       if (
-        !scope || scope.callId !== callId || scope.recordingId !== recordingId
+        !scope ||
+        scope.callId !== callId ||
+        scope.recordingId !== recordingId
       ) {
         return null;
       }
@@ -254,87 +282,136 @@ function resolvePbxConfirmationReceipt(
     session.inputEpoch !== session.lastResolvedInputEpoch ||
     !Number.isSafeInteger(cutoff) ||
     cutoff < 1 ||
-    events.some((event) =>
-      event.mediaEpoch > binding.mediaEpoch ||
-      (event.mediaEpoch === binding.mediaEpoch && event.sequence > cutoff)
+    events.some(
+      (event) =>
+        event.mediaEpoch > binding.mediaEpoch ||
+        (event.mediaEpoch === binding.mediaEpoch && event.sequence > cutoff),
     )
   ) {
     return null;
   }
-  const stream = events.filter((event) => event.mediaEpoch === binding.mediaEpoch);
+  const stream = events.filter(
+    (event) => event.mediaEpoch === binding.mediaEpoch,
+  );
   if (
     stream.length !== cutoff ||
-    stream.some((event, index) =>
-      event.sequence !== index + 1 ||
-      event.voiceSessionId !== session.voiceSessionId ||
-      event.leaseEpoch !== session.leaseEpoch ||
-      event.providerAccountId !== session.providerAccountId ||
-      !event.sourceEventId
+    stream.some(
+      (event, index) =>
+        event.sequence !== index + 1 ||
+        event.voiceSessionId !== session.voiceSessionId ||
+        event.leaseEpoch !== session.leaseEpoch ||
+        event.providerAccountId !== session.providerAccountId ||
+        !event.sourceEventId,
     )
   ) {
     return null;
   }
-  const recorded = stream.filter((event) =>
-    event.source === PBX_RECORDING_EVIDENCE_SOURCE &&
-    event.legId === binding.scope.legId
+  const recorded = stream.filter(
+    (event) =>
+      event.source === PBX_RECORDING_EVIDENCE_SOURCE &&
+      event.legId === binding.scope.legId,
   );
   const plan = eventPayload(confirmation.evidence);
-  if (typeof plan.readbackScriptHash !== "string" || !plan.readbackScriptHash) return null;
+  if (typeof plan.readbackScriptHash !== "string" || !plan.readbackScriptHash)
+    return null;
   const playbacks = recorded.filter((event) => {
     if (event.eventType !== "playback_completed") return false;
     const payload = eventPayload(event.payload);
-    return payload.readbackPlaybackId === binding.readbackPlaybackId &&
+    return (
+      payload.readbackPlaybackId === binding.readbackPlaybackId &&
       payload.readbackScriptHash === plan.readbackScriptHash &&
-      typeof payload.audioVersion === "string" && !!payload.audioVersion.trim() &&
+      typeof payload.audioVersion === "string" &&
+      !!payload.audioVersion.trim() &&
       payload.completionSource === "provider_playback" &&
-      payload.outcome === "completed";
+      payload.outcome === "completed"
+    );
   });
   const playback = playbacks.length === 1 ? playbacks[0] : undefined;
   if (!playback) return null;
   const accepted = confirmation.state === "accepted";
-  if (accepted
-    ? playback.eventId !== confirmation.readbackCompletedEventId
-    : playback.sequence <= confirmation.controlSequence
+  if (
+    accepted
+      ? playback.eventId !== confirmation.readbackCompletedEventId
+      : playback.sequence <= confirmation.controlSequence
   ) {
     return null;
   }
 
-  const disclosure = recorded.filter((event) =>
-    event.eventType === "recording_disclosure_completed" &&
-    event.sequence < playback.sequence &&
-    eventPayload(event.payload).outcome === "completed"
-  ).at(-1);
+  const pairedReadback = playback.sourceEventId?.startsWith(
+    "asterisk-booking-readback:",
+  );
+  const playbackPayload = eventPayload(playback.payload);
+  const disclosure = recorded
+    .filter((event) => {
+      if (
+        event.eventType !== "recording_disclosure_completed" ||
+        event.sequence >= playback.sequence
+      )
+        return false;
+      const payload = eventPayload(event.payload);
+      return (
+        payload.outcome === "completed" &&
+        (!pairedReadback ||
+          (event.sourceEventId?.startsWith("asterisk-recording-disclosure:") &&
+            typeof plan.controlSequence === "number" &&
+            event.sequence <= plan.controlSequence &&
+            payload.completionSource === "provider_playback" &&
+            payload.captureId === playbackPayload.captureId &&
+            payload.captureStartedAt === playbackPayload.captureStartedAt))
+      );
+    })
+    .at(-1);
   const readback = evidenceWindow(playback);
   if (!disclosure || !readback) return null;
   const disclosureWindow = evidenceWindow(disclosure);
-  if (!disclosureWindow || disclosureWindow.endMs > readback.startMs) return null;
-  const corrections = recorded.filter((event) =>
-    event.eventType === "recording_correction_completed" &&
-    event.sequence > disclosure.sequence &&
-    event.sequence < playback.sequence
-  ).map(evidenceWindow);
-  if (corrections.some((window) => !window || window.endMs > readback.startMs)) return null;
+  if (!disclosureWindow || disclosureWindow.endMs > readback.startMs)
+    return null;
+  const corrections = recorded
+    .filter(
+      (event) =>
+        event.eventType === "recording_correction_completed" &&
+        event.sequence > disclosure.sequence &&
+        event.sequence < playback.sequence,
+    )
+    .map(evidenceWindow);
+  if (corrections.some((window) => !window || window.endMs > readback.startMs))
+    return null;
 
   const candidates = recorded.filter((event) => {
     const payload = eventPayload(event.payload);
-    return (event.eventType === "dtmf" || event.eventType === "asr_final") &&
+    return (
+      (event.eventType === "dtmf" || event.eventType === "asr_final") &&
       event.sequence > playback.sequence &&
       event.inputEpoch === session.inputEpoch &&
       payload.readbackPlaybackId === binding.readbackPlaybackId &&
       payload.snapshotHash === binding.snapshotHash &&
-      payload.replay === false;
+      payload.replay === false
+    );
   });
   const answer = candidates.length === 1 ? candidates[0] : undefined;
   if (!answer) return null;
   if (
     (accepted &&
-      answer.eventId !== (answer.eventType === "dtmf" ? plan.eventId : plan.finalEventId)) ||
-    stream.some((event) =>
-      event.sequence > answer.sequence && event.eventType !== "input_resolved_irrelevant"
+      answer.eventId !==
+        (answer.eventType === "dtmf" ? plan.eventId : plan.finalEventId)) ||
+    stream.some(
+      (event) =>
+        event.sequence > answer.sequence &&
+        event.eventType !== "input_resolved_irrelevant",
     ) ||
-    stream.some((event) =>
-      event.sequence > (accepted ? playback.sequence : confirmation.controlSequence) &&
-      ["clear", "playback_cleared", "material_edit", "language_switch", "owner_switch", "asr_disconnected", "input_unknown"].includes(event.eventType)
+    stream.some(
+      (event) =>
+        event.sequence >
+          (accepted ? playback.sequence : confirmation.controlSequence) &&
+        [
+          "clear",
+          "playback_cleared",
+          "material_edit",
+          "language_switch",
+          "owner_switch",
+          "asr_disconnected",
+          "input_unknown",
+        ].includes(event.eventType),
     )
   ) {
     return null;
@@ -350,7 +427,22 @@ function resolvePbxConfirmationReceipt(
   };
   let answerEvidence;
   if (answer.eventType === "dtmf") {
-    if (payload.digit !== "1" || payload.expectedDigit !== "1" || payload.timingSource !== "provider") return null;
+    if (
+      payload.digit !== "1" ||
+      payload.expectedDigit !== "1" ||
+      payload.timingSource !== "provider"
+    )
+      return null;
+    const recordedThroughMs = payload.recordedThroughMs;
+    if (
+      pairedReadback &&
+      (typeof recordedThroughMs !== "number" ||
+        !Number.isSafeInteger(recordedThroughMs) ||
+        recordedThroughMs <= readback.endMs ||
+        typeof payload.captureId !== "string" ||
+        payload.captureId !== eventPayload(playback.payload).captureId)
+    )
+      return null;
     answerEvidence = {
       ...answerBinding,
       method: "dtmf" as const,
@@ -358,15 +450,28 @@ function resolvePbxConfirmationReceipt(
       expectedDigit: "1",
       timingSource: "provider" as const,
       timingPrecision: "event_order" as const,
+      ...(pairedReadback && typeof recordedThroughMs === "number"
+        ? { recordedThroughMs }
+        : {}),
     };
   } else {
     const affirmation = evidenceWindow(answer);
-    if (!affirmation || affirmation.startMs < readback.endMs ||
-      payload.isFinal !== true || payload.intent !== "confirm_booking" ||
-      payload.sourceAttribution !== "passenger" || payload.vadPassed !== true ||
-      payload.echoDetected !== false || payload.competingSpeech !== false
-    ) return null;
-    answerEvidence = { ...answerBinding, method: "speech" as const, affirmation };
+    if (
+      !affirmation ||
+      affirmation.startMs < readback.endMs ||
+      payload.isFinal !== true ||
+      payload.intent !== "confirm_booking" ||
+      payload.sourceAttribution !== "passenger" ||
+      payload.vadPassed !== true ||
+      payload.echoDetected !== false ||
+      payload.competingSpeech !== false
+    )
+      return null;
+    answerEvidence = {
+      ...answerBinding,
+      method: "speech" as const,
+      affirmation,
+    };
   }
   return {
     ...binding,
@@ -397,6 +502,9 @@ export class VoiceEvidenceService {
     @Optional()
     @Inject(VOICE_MEDIA_RECORDING_ADAPTER)
     private readonly mediaAdapter?: VoiceMediaRecordingAdapter,
+    @Optional()
+    @Inject(VOICE_COMMAND_CHECKPOINT_ACCESS)
+    private readonly commandCheckpointAccess?: VoiceCommandCheckpointAccess,
   ) {}
 
   hasMediaAdapter(): boolean {
@@ -421,16 +529,36 @@ export class VoiceEvidenceService {
   async resolveRecordingConfirmation(
     credential: string,
     binding: EvidenceBinding,
+    manifest?: EvidenceManifestRef,
   ) {
+    if (manifest) {
+      const sealed = await this.commandCheckpointAccess?.resolve(
+        credential,
+        manifest,
+      );
+      if (sealed) {
+        return isDeepStrictEqual(sealed.binding, binding)
+          ? sealed.confirmationReceipt
+          : null;
+      }
+    }
     const resolved = await this.access?.resolve(
       credential,
       binding.scope.callId,
       binding.scope.recordingId,
     );
-    if (!resolved?.voiceSessionId || !isDeepStrictEqual(resolved.binding, binding)) return null;
-    const session = await this.repository.findSessionById(resolved.voiceSessionId);
+    if (
+      !resolved?.voiceSessionId ||
+      !isDeepStrictEqual(resolved.binding, binding)
+    )
+      return null;
+    const session = await this.repository.findSessionById(
+      resolved.voiceSessionId,
+    );
     if (!session || session.callId !== binding.scope.callId) return null;
-    const intent = await this.repository.findActiveCreateIntent(session.voiceSessionId);
+    const intent = await this.repository.findActiveCreateIntent(
+      session.voiceSessionId,
+    );
     if (!intent) return null;
     const confirmation = await this.repository.findActiveConfirmation(
       intent.intentId,
@@ -446,9 +574,14 @@ export class VoiceEvidenceService {
       confirmation.mediaEpoch !== binding.mediaEpoch ||
       !Number.isFinite(Date.parse(confirmation.expiresAt)) ||
       Date.parse(confirmation.expiresAt) <= Date.now()
-    ) return null;
-    const events = await this.repository.listSessionEvents(session.voiceSessionId);
-    const current = await this.repository.findSessionById(session.voiceSessionId);
+    )
+      return null;
+    const events = await this.repository.listSessionEvents(
+      session.voiceSessionId,
+    );
+    const current = await this.repository.findSessionById(
+      session.voiceSessionId,
+    );
     if (current?.sessionVersion !== session.sessionVersion) return null;
     const stillAuthorized = await this.access?.resolve(
       credential,
@@ -456,7 +589,12 @@ export class VoiceEvidenceService {
       binding.scope.recordingId,
     );
     if (!isDeepStrictEqual(resolved, stillAuthorized)) return null;
-    return resolvePbxConfirmationReceipt(binding, session, confirmation, events);
+    return resolvePbxConfirmationReceipt(
+      binding,
+      session,
+      confirmation,
+      events,
+    );
   }
 
   async checkpoint(
@@ -490,30 +628,53 @@ export class VoiceEvidenceService {
     };
     if (!expectedSession) return this.checkpoints.appendVerified(append);
     if (voiceSessionId !== expectedSession.voiceSessionId) {
-      throw new CheckpointJournalError("Recording checkpoint belongs to another session");
+      throw new CheckpointJournalError(
+        "Recording checkpoint belongs to another session",
+      );
     }
     // Storage readback completed above. Commit the booking checkpoint and
     // its exact closure-index entry together while the session is locked.
     return this.repository.withTransaction(async (tx) => {
-      const current = await this.repository.findSessionById(voiceSessionId, tx, true);
-      if (!current || current.sessionVersion !== expectedSession.sessionVersion) {
-        throw new CheckpointJournalError("Recording checkpoint session changed");
+      const current = await this.repository.findSessionById(
+        voiceSessionId,
+        tx,
+        true,
+      );
+      if (
+        !current ||
+        current.sessionVersion !== expectedSession.sessionVersion
+      ) {
+        throw new CheckpointJournalError(
+          "Recording checkpoint session changed",
+        );
       }
       const scope = verified.coverage.scope;
-      const history = await this.repository.readRecordingContinuation(voiceSessionId, undefined, tx);
+      const history = await this.repository.readRecordingContinuation(
+        voiceSessionId,
+        undefined,
+        tx,
+      );
       if (!isDeepStrictEqual(attachedRecordingScope(history), scope)) {
-        throw new CheckpointJournalError("Recording checkpoint attachment changed");
+        throw new CheckpointJournalError(
+          "Recording checkpoint attachment changed",
+        );
       }
       const checkpoint = await this.checkpoints.appendVerified(append, tx);
       try {
-        await this.repository.appendRecordingContinuation(voiceSessionId, {
-          kind: "checkpoint",
-          eventKey: `checkpoint:${input.manifest.objectKey}:${input.manifest.objectVersion}`,
-          scope,
-          payload: input.manifest,
-        }, tx);
+        await this.repository.appendRecordingContinuation(
+          voiceSessionId,
+          {
+            kind: "checkpoint",
+            eventKey: `checkpoint:${input.manifest.objectKey}:${input.manifest.objectVersion}`,
+            scope,
+            payload: input.manifest,
+          },
+          tx,
+        );
       } catch {
-        throw new CheckpointJournalError("Recording checkpoint cannot join the closure index");
+        throw new CheckpointJournalError(
+          "Recording checkpoint cannot join the closure index",
+        );
       }
       return checkpoint;
     });
@@ -536,6 +697,7 @@ export class VoiceEvidenceService {
       callId,
       row.recordingId,
       ref,
+      checkpointId,
     );
     if (
       row.manifestHash !== ref.checksum ||
@@ -552,16 +714,19 @@ export class VoiceEvidenceService {
     callId: string,
     recordingId: string,
     ref: EvidenceManifestRef,
+    checkpointId?: string,
   ) {
     try {
-      if (!this.access || !this.reader || !credential.trim()) throw new Error();
-      const resolved = await this.access.resolve(
-        credential,
-        callId,
-        recordingId,
-      );
+      if (!this.reader || !credential.trim()) throw new Error();
+      const sealed = checkpointId
+        ? await this.commandCheckpointAccess?.resolve(credential, ref)
+        : null;
+      if (sealed && sealed.checkpointId !== checkpointId) throw new Error();
+      const resolved =
+        sealed ?? (await this.access?.resolve(credential, callId, recordingId));
       if (!resolved) throw new Error();
-      const { binding, policyVersion, voiceSessionId } = structuredClone(resolved);
+      const { binding, policyVersion, voiceSessionId } =
+        structuredClone(resolved);
       if (
         binding.scope.callId !== callId ||
         binding.scope.recordingId !== recordingId ||

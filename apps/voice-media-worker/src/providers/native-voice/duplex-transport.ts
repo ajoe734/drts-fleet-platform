@@ -101,6 +101,11 @@ export interface NativeVoiceAudioOutputDoneEvent {
   contentIndex: number;
 }
 
+export interface NativeVoiceInputSpeechEvent {
+  kind: "input_speech_started" | "input_speech_stopped";
+  itemId: string;
+}
+
 /** Emitted only when `NativeAudioDuplexSession.supportsInputTranscript` is
  * `true` for this session's configuration. */
 export interface NativeVoiceInputTranscriptEvent {
@@ -176,6 +181,7 @@ export type NativeVoiceDuplexEvent =
   | NativeVoiceResponseStartedEvent
   | NativeVoiceAudioOutputEvent
   | NativeVoiceAudioOutputDoneEvent
+  | NativeVoiceInputSpeechEvent
   | NativeVoiceInputTranscriptEvent
   | NativeVoiceToolProposalEvent
   | NativeVoiceUsageEvent
@@ -194,6 +200,8 @@ export type NativeVoiceDuplexEvent =
 export interface NativeAudioDuplexSession {
   readonly candidateId: string;
   readonly supportsInputTranscript: boolean;
+  /** Provider server-VAD silence window (ms) that ends an input item, if known. */
+  readonly inputSilenceDurationMs?: number | undefined;
   connect(): Promise<void>;
   /** Closes the current transport (if any) and opens a fresh one via the
    * injected factory, re-sending this session's configuration. Fences every

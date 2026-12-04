@@ -73,7 +73,14 @@ export const commandGate: (
 ) => asserts ok = (ok, code, message) => {
   if (!ok) throw new VoiceBookingRejection(code, message);
 };
-export function voiceCommandPayloadHash(request: CommitVoiceBooking) {
+export function voiceCommandPayloadHash(
+  request:
+    | CommitVoiceBooking
+    | Pick<
+        CommitVoiceBooking,
+        "confirmationId" | "draftVersion" | "snapshotHash"
+      >,
+) {
   // Lease/session versions are transport fences, not business identity. A
   // retry may use a new reader capability without changing the original key.
   return voiceSnapshotHash({

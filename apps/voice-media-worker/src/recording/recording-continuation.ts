@@ -20,7 +20,10 @@ import {
 } from "./sealed-recorder";
 import { MediaRecordingAdapter } from "./media-recording-adapter";
 import type { RecordingClosureLedger } from "./final-manifest";
-import { ImmutableRecordingManifests, type RecordingManifestRef } from "./immutable-manifest";
+import {
+  ImmutableRecordingManifests,
+  type RecordingManifestRef,
+} from "./immutable-manifest";
 import {
   ConfirmedRecordingManifests,
   type RecordingConfirmationLedger,
@@ -202,7 +205,10 @@ export class RecordingContinuation {
 
   private async appendSealedEvent(
     voiceSessionId: string,
-    event: Extract<VoiceRecordingContinuationEvent, { kind: "segment" | "checkpoint" | "closure" }>,
+    event: Extract<
+      VoiceRecordingContinuationEvent,
+      { kind: "segment" | "checkpoint" | "closure" }
+    >,
     retryAfterUnconfirmedWrite?: (error: unknown) => Promise<void>,
   ): Promise<void> {
     let saved: VoiceRecordingContinuationEvent;
@@ -217,7 +223,9 @@ export class RecordingContinuation {
       throw error;
     }
     if (!isDeepStrictEqual(saved, event))
-      throw new RecordingEvidenceError("Recording journal acknowledgement mismatch");
+      throw new RecordingEvidenceError(
+        "Recording journal acknowledgement mismatch",
+      );
   }
 
   async sealConfirmedCheckpoint(
@@ -231,12 +239,16 @@ export class RecordingContinuation {
     binding = structuredClone(binding);
     const scope = binding.scope;
     await this.readAttachedAdmission(voiceSessionId, scope);
-    const segmentsThrough = (events: readonly VoiceRecordingContinuationEvent[]) =>
+    const segmentsThrough = (
+      events: readonly VoiceRecordingContinuationEvent[],
+    ) =>
       events
         .filter((event) => event.kind === "segment")
         .map((event) => event.payload)
         .filter((segment) => segment.startMs < throughMs)
-        .sort((a, b) => a.channel.localeCompare(b.channel) || a.startMs - b.startMs);
+        .sort(
+          (a, b) => a.channel.localeCompare(b.channel) || a.startMs - b.startMs,
+        );
     const covers = (segments: readonly RecorderSegment[]) => {
       try {
         assertBidirectionalCoverage(scope, segments, 0, throughMs);
@@ -260,38 +272,59 @@ export class RecordingContinuation {
       try {
         receipt = await ledger.resolve(credential, binding);
       } catch {
-        throw new RecordingEvidenceError("Trusted confirmation ledger unavailable");
+        throw new RecordingEvidenceError(
+          "Trusted confirmation ledger unavailable",
+        );
       }
-      if (!receipt) throw new RecordingEvidenceError("Missing trusted confirmation receipt");
+      if (!receipt)
+        throw new RecordingEvidenceError(
+          "Missing trusted confirmation receipt",
+        );
       if (!isDeepStrictEqual(receipt.scope, scope))
         throw new RecordingEvidenceError("Confirmation scope mismatch");
-      const requiredEnd = receipt.confirmation.method === "speech"
-        ? receipt.confirmation.affirmation.endMs
-        : receipt.readback.endMs;
+      const requiredEnd =
+        receipt.confirmation.method === "speech"
+          ? receipt.confirmation.affirmation.endMs
+          : (receipt.confirmation.recordedThroughMs ?? receipt.readback.endMs);
       if (
         receipt.snapshotHash !== binding.snapshotHash ||
         receipt.readbackPlaybackId !== binding.readbackPlaybackId ||
         receipt.mediaEpoch !== binding.mediaEpoch ||
         receipt.readback.outcome !== "completed" ||
         receipt.readback.completionSource !== "provider_playback" ||
-        !Number.isSafeInteger(requiredEnd) || requiredEnd <= 0 || throughMs < requiredEnd
-      ) throw new RecordingEvidenceError("Live checkpoint does not cover a verified confirmation");
+        !Number.isSafeInteger(requiredEnd) ||
+        requiredEnd <= 0 ||
+        throughMs < requiredEnd
+      )
+        throw new RecordingEvidenceError(
+          "Live checkpoint does not cover a verified confirmation",
+        );
       // The manifest seal checks the current receipt again after the writes.
       signal.throwIfAborted();
-      await this.source.sealLiveSegments(voiceSessionId, scope, throughMs, signal);
+      await this.source.sealLiveSegments(
+        voiceSessionId,
+        scope,
+        throughMs,
+        signal,
+      );
       history = await this.journal.read(voiceSessionId, scope);
       segments = segmentsThrough(history);
     }
     const manifests = new ConfirmedRecordingManifests(
-      new ImmutableRecordingManifests(this.store), ledger,
+      new ImmutableRecordingManifests(this.store),
+      ledger,
     );
-    return manifests.seal(credential, {
-      schemaVersion: 1,
-      scope,
-      startMs: 0,
-      endMs: throughMs,
-      segments,
-    }, binding);
+    return manifests.seal(
+      credential,
+      {
+        schemaVersion: 1,
+        scope,
+        startMs: 0,
+        endMs: throughMs,
+        segments,
+      },
+      binding,
+    );
   }
 
   async readConfirmedCheckpoint(
@@ -305,7 +338,9 @@ export class RecordingContinuation {
       ledger,
     ).readTrusted(credential, binding, ref);
     if (manifest.finalization) {
-      throw new RecordingEvidenceError("Final recording cannot be a checkpoint");
+      throw new RecordingEvidenceError(
+        "Final recording cannot be a checkpoint",
+      );
     }
     return {
       startMs: manifest.startMs,
@@ -403,8 +438,12 @@ export class RecordingContinuation {
       voiceRecordingContinuationEventSchema.parse(e),
     );
     const closure = events.find((e) => e.kind === "closure");
-    if (!closure || closure.kind !== "closure" || closure.eventKey !== "closure" ||
-        !isDeepStrictEqual(closure.scope, scope))
+    if (
+      !closure ||
+      closure.kind !== "closure" ||
+      closure.eventKey !== "closure" ||
+      !isDeepStrictEqual(closure.scope, scope)
+    )
       throw new RecordingEvidenceError("Durable call closure unavailable");
     const adapter = new MediaRecordingAdapter(this.store, {
       resolve: async () => structuredClone(closure.payload),
@@ -423,20 +462,24 @@ export class RecordingContinuation {
     const mismatch = "Durable recording finalization does not match closure";
     const verifyManifest = async (ref: RecordingManifestRef) => {
       const manifest = await adapter.readFinalRecording(scope, ref);
-      if (manifest.endMs !== endMs ||
-          !isDeepStrictEqual(manifest.finalization, terminalEvidence) ||
-          !isDeepStrictEqual(manifest.segments, segments))
+      if (
+        manifest.endMs !== endMs ||
+        !isDeepStrictEqual(manifest.finalization, terminalEvidence) ||
+        !isDeepStrictEqual(manifest.segments, segments)
+      )
         throw new RecordingEvidenceError(mismatch);
     };
     const verifySaved = async (
       saved: Extract<VoiceRecordingContinuationEvent, { kind: "finalized" }>,
     ) => {
       const payload = voiceRecordingFinalizationSchema.parse(saved.payload);
-      if (saved.eventKey !== "finalized" ||
-          !isDeepStrictEqual(saved.scope, scope) ||
-          !isDeepStrictEqual(payload.scope, scope) ||
-          payload.recordingId !== scope.recordingId ||
-          !isDeepStrictEqual(payload.coverage, coverage))
+      if (
+        saved.eventKey !== "finalized" ||
+        !isDeepStrictEqual(saved.scope, scope) ||
+        !isDeepStrictEqual(payload.scope, scope) ||
+        payload.recordingId !== scope.recordingId ||
+        !isDeepStrictEqual(payload.coverage, coverage)
+      )
         throw new RecordingEvidenceError(mismatch);
       await verifyManifest(payload.manifestRef);
       await assertAdmission();
@@ -474,7 +517,9 @@ export class RecordingContinuation {
       return verifySaved(recovered);
     }
     if (!isDeepStrictEqual(acknowledged, event))
-      throw new RecordingEvidenceError("Recording journal acknowledgement mismatch");
+      throw new RecordingEvidenceError(
+        "Recording journal acknowledgement mismatch",
+      );
     await assertAdmission();
     return final;
   }
