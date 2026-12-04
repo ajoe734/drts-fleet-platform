@@ -158,6 +158,7 @@ export interface CloseSessionWithFinalizeRecordingCommand {
   voiceSessionId: string;
   expectedSessionVersion: number;
   expectedLeaseEpoch?: number | undefined;
+  pbxCarrierLegId?: string | undefined;
   closeEvent?:
     | {
         source?: string | undefined;
@@ -1058,6 +1059,10 @@ export class VoiceSessionService {
    */
   async closeSessionWithFinalizeRecording(
     command: CloseSessionWithFinalizeRecordingCommand,
+    transaction?: {
+      executor?: VoiceQueryExecutor | undefined;
+      afterCommit: (callback: () => void) => void;
+    },
   ): Promise<CloseSessionWithFinalizeRecordingResult> {
     const runWork = async (tx?: VoiceQueryExecutor) => {
       const session = await this.repository.findSessionById(
@@ -1159,6 +1164,36 @@ export class VoiceSessionService {
       const payload = closeEvent?.payload ?? null;
       const payloadRef = closeEvent?.payloadRef ?? null;
 
+      if (command.pbxCarrierLegId) {
+        if (!tx)
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "Closing a PBX leg requires durable storage.",
+          );
+        const leg = await tx.query<{ leg_id: string }>(
+          `UPDATE voice.call_leg
+             SET ended_at = GREATEST(started_at, $5::timestamptz)
+           WHERE leg_id = $1 AND voice_session_id = $2 AND provider_account_id = $3
+             AND provider_leg_id = $4 AND leg_role = 'inbound_carrier' AND ended_at IS NULL
+           RETURNING leg_id`,
+          [
+            command.pbxCarrierLegId,
+            session.voiceSessionId,
+            session.providerAccountId,
+            session.providerCallId,
+            occurredAt,
+          ],
+        );
+        if (leg.rows[0]?.leg_id !== command.pbxCarrierLegId) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The exact inbound PBX carrier leg could not be closed.",
+          );
+        }
+      }
+
       // 1. Insert session event
       if (tx?.query) {
         await tx.query(
@@ -1169,7 +1204,7 @@ export class VoiceSessionService {
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
             session.voiceSessionId,
-            null,
+            command.pbxCarrierLegId ?? null,
             source,
             session.providerAccountId,
             sourceEventId,
@@ -1229,11 +1264,20 @@ export class VoiceSessionService {
       return { session: updated, workItemEnqueued: true, deduped: false };
     };
 
-    const result =
-      typeof this.repository.withTransaction === "function"
+    const result = transaction
+      ? await runWork(transaction.executor)
+      : typeof this.repository.withTransaction === "function"
         ? await this.repository.withTransaction(runWork)
         : await runWork();
+    const emitMetrics = () => this.emitSessionCloseMetrics(result);
+    if (transaction) transaction.afterCommit(emitMetrics);
+    else emitMetrics();
+    return result;
+  }
 
+  private emitSessionCloseMetrics(
+    result: CloseSessionWithFinalizeRecordingResult,
+  ): void {
     if (this.usageService && result.workItemEnqueued) {
       try {
         const durationSec = Math.max(
@@ -1263,8 +1307,6 @@ export class VoiceSessionService {
         this.logger.warn(`Failed to record session metric on close: ${err}`);
       }
     }
-
-    return result;
   }
 
   /**

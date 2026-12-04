@@ -11,6 +11,7 @@ import {
   type HandoffQueueItem,
   type HandoffQueueStatus,
   OPEN_HANDOFF_STATUSES,
+  type QueueExecutor,
   VoiceHandoffQueueRepository,
 } from "./voice-handoff-queue.repository";
 
@@ -46,6 +47,7 @@ export interface EnqueueHandoffInput {
 @Injectable()
 export class VoiceHandoffQueueService {
   private readonly items = new Map<string, HandoffQueueItem>();
+  private readonly memoryUpdates = new Map<string, Promise<unknown>>();
 
   constructor(
     @Optional() private readonly repository?: VoiceHandoffQueueRepository,
@@ -58,7 +60,6 @@ export class VoiceHandoffQueueService {
   async enqueue(input: EnqueueHandoffInput): Promise<HandoffQueueItem> {
     const handoffId = input.handoffId ?? randomUUID();
     const now = new Date().toISOString();
-    const existing = await this.getHandoffItem(handoffId);
 
     const item: HandoffQueueItem = {
       handoffId,
@@ -72,20 +73,46 @@ export class VoiceHandoffQueueService {
       targetKind: input.targetKind ?? "human_queue",
       target: input.target ?? "ops-default-queue",
       summary: input.summary ?? null,
-      // Re-enqueueing the same handoff (a second AI handoff request for a
-      // session that is still waiting) keeps its place in the queue.
-      enqueuedAt: existing?.enqueuedAt ?? now,
+      enqueuedAt: now,
       updatedAt: now,
-      redispatchCount: existing?.redispatchCount ?? 0,
-      bridgeAttempts: existing?.bridgeAttempts ?? 0,
+      redispatchCount: 0,
+      bridgeAttempts: 0,
       lastError: null,
     };
 
     if (this.durable) {
       return this.repository!.save(item);
     }
-    this.items.set(handoffId, item);
-    return { ...item };
+    return this.withMemoryUpdate(handoffId, () => {
+      const existing = this.items.get(handoffId);
+      if (
+        existing &&
+        (existing.voiceSessionId !== item.voiceSessionId ||
+          existing.callId !== item.callId ||
+          existing.resourceScopeId !== item.resourceScopeId)
+      ) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_IDENTITY_MISMATCH",
+          "Handoff is already bound to a different call.",
+        );
+      }
+      const next = existing
+        ? {
+            ...existing,
+            reason: item.reason,
+            priority: item.priority,
+            summary:
+              existing.status === "connected" ? existing.summary : item.summary,
+            updatedAt: now,
+            ...(existing.status === "queued"
+              ? { target: item.target, targetKind: item.targetKind }
+              : {}),
+          }
+        : item;
+      this.items.set(handoffId, next);
+      return { ...next };
+    });
   }
 
   async getHandoffItem(handoffId: string): Promise<HandoffQueueItem | null> {
@@ -109,6 +136,24 @@ export class VoiceHandoffQueueService {
         OPEN_HANDOFF_STATUSES.includes(candidate.status),
     );
     return item ? { ...item } : null;
+  }
+
+  async listPbxCarrierRecovery(
+    principalId: string,
+    entityId: string,
+    startedAt: string,
+    afterHandoffId: string | null,
+    nodeName: string | null,
+  ): Promise<HandoffQueueItem[]> {
+    return this.durable
+      ? this.repository!.listPbxCarrierRecovery(
+          principalId,
+          entityId,
+          startedAt,
+          afterHandoffId,
+          nodeName,
+        )
+      : [];
   }
 
   /** Open items (waiting, being bridged or connected), most urgent first. */
@@ -140,12 +185,15 @@ export class VoiceHandoffQueueService {
     });
   }
 
-  async claimSession(input: {
-    callId: string;
-    operatorId: string;
-  }): Promise<HandoffQueueItem | null> {
+  async claimSession(
+    input: {
+      callId: string;
+      operatorId: string;
+    },
+    executor?: QueueExecutor,
+  ): Promise<HandoffQueueItem | null> {
     const open = this.durable
-      ? await this.repository!.findOpenByCallId(input.callId)
+      ? await this.repository!.findOpenByCallId(input.callId, executor)
       : ([...this.items.values()].find(
           (i) =>
             i.callId === input.callId &&
@@ -154,14 +202,38 @@ export class VoiceHandoffQueueService {
     if (!open) {
       return null;
     }
-    return this.mutate(open.handoffId, (item) => {
-      item.assignedAgentId = input.operatorId;
-      // A human who already holds the call keeps it; only waiting items move.
-      if (item.status !== "connected" && item.status !== "bridging") {
-        item.status = "assigned";
-      }
-      return item;
-    });
+    return this.mutate(
+      open.handoffId,
+      (item) => {
+        if (!OPEN_HANDOFF_STATUSES.includes(item.status)) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_INVALID_STATE",
+            "This handoff is no longer open.",
+          );
+        }
+        if (
+          item.status === "assigned" ||
+          item.status === "bridging" ||
+          item.status === "connected"
+        ) {
+          if (item.assignedAgentId === input.operatorId) return null;
+          if (item.assignedAgentId !== null) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_ALREADY_ASSIGNED",
+              "Another operator already owns this handoff.",
+            );
+          }
+        }
+        const status =
+          item.status === "bridging" || item.status === "connected"
+            ? item.status
+            : "assigned";
+        return { ...item, assignedAgentId: input.operatorId, status };
+      },
+      executor,
+    );
   }
 
   /**
@@ -176,13 +248,27 @@ export class VoiceHandoffQueueService {
     requestedProviderName?: string,
     fromCallLegId?: string,
   ): Promise<HandoffQueueItem> {
+    let reserved = false;
     const item = await this.mutate(handoffId, (current) => {
-      current.status = "bridging";
-      current.bridgeAttempts += 1;
-      return current;
+      if (current.status === "bridging" || current.status === "connected")
+        return null;
+      if (current.status !== "assigned" && current.status !== "queued") {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_INVALID_STATE",
+          "This handoff is not waiting for a bridge.",
+        );
+      }
+      reserved = true;
+      return {
+        ...current,
+        status: "bridging",
+        bridgeAttempts: current.bridgeAttempts + 1,
+        lastError: null,
+      };
     });
 
-    if (!ctiAdapter || !requestedProviderName) {
+    if (!reserved || !ctiAdapter || !requestedProviderName) {
       return item;
     }
     let lastError: string | null = null;
@@ -210,8 +296,45 @@ export class VoiceHandoffQueueService {
       return item;
     }
     return this.mutate(handoffId, (current) => {
-      current.lastError = lastError;
-      return current;
+      if (
+        current.status !== "bridging" ||
+        current.bridgeAttempts !== item.bridgeAttempts
+      )
+        return null;
+      return { ...current, lastError };
+    });
+  }
+
+  async reserveAssignedBridge<T>(
+    handoffId: string,
+    bind: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<T | null>,
+    summary?: (
+      item: HandoffQueueItem,
+      binding: T,
+      bridgeAttempt: number,
+    ) => HandoffQueueItem["summary"],
+  ): Promise<{ binding: T; bridgeAttempt: number } | null> {
+    return this.updateWithResult(handoffId, async (item, executor) => {
+      if (item.status !== "assigned" || !item.assignedAgentId)
+        return { result: null, next: null };
+      const binding = await bind(item, executor);
+      if (binding === null) return { result: null, next: null };
+      const bridgeAttempt = item.bridgeAttempts + 1;
+      return {
+        result: { binding, bridgeAttempt },
+        next: {
+          ...item,
+          status: "bridging",
+          bridgeAttempts: bridgeAttempt,
+          lastError: null,
+          summary: summary
+            ? summary(item, binding, bridgeAttempt)
+            : item.summary,
+        },
+      };
     });
   }
 
@@ -220,9 +343,129 @@ export class VoiceHandoffQueueService {
    */
   async confirmBridge(handoffId: string): Promise<HandoffQueueItem> {
     return this.mutate(handoffId, (item) => {
-      item.status = "connected";
-      return item;
+      if (item.status === "connected") return null;
+      if (item.status !== "bridging") {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_INVALID_STATE",
+          "This handoff has no active bridge attempt.",
+        );
+      }
+      return { ...item, status: "connected" };
     });
+  }
+
+  /**
+   * Confirm the queue and session together after external bridge verification.
+   * A replay reads the already committed state without rewriting either row.
+   */
+  async completeBridgeWith<T>(
+    handoffId: string,
+    complete: (item: HandoffQueueItem, executor?: QueueExecutor) => Promise<T>,
+    connectedSummary?: (item: HandoffQueueItem) => unknown,
+  ): Promise<T> {
+    return this.updateWithResult(handoffId, async (item, executor) => {
+      if (item.status !== "bridging" && item.status !== "connected") {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_INVALID_STATE",
+          "Handoff is not awaiting bridge confirmation.",
+        );
+      }
+      const result = await complete(item, executor);
+      const next =
+        item.status === "connected"
+          ? null
+          : {
+              ...item,
+              status: "connected" as const,
+              summary: connectedSummary ? connectedSummary(item) : item.summary,
+            };
+      return { result, next };
+    });
+  }
+
+  async finishCallDropWith<T>(
+    handoffId: string,
+    dropReason: VoiceHangupReason,
+    callerStillConnected: boolean,
+    finish: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<{
+      result: T;
+      replay?: boolean;
+      summary?: HandoffQueueItem["summary"];
+    }>,
+  ): Promise<T> {
+    return this.updateWithResult(handoffId, async (item, executor) => {
+      const active = callerStillConnected
+        ? item.status === "connected"
+        : OPEN_HANDOFF_STATUSES.includes(item.status) ||
+          item.status === "caller_dropped";
+      if (!active) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_INVALID_STATE",
+          "The handoff has no current leg for this drop.",
+        );
+      }
+
+      const { result, replay, summary } = await finish(item, executor);
+      if (replay) return { result, next: null };
+      if (callerStillConnected) {
+        return {
+          result,
+          next: {
+            ...item,
+            summary: summary ?? item.summary,
+            status: "queued",
+            assignedAgentId: null,
+            redispatchCount: item.redispatchCount + 1,
+            lastError: `agent_drop:${dropReason}`,
+          },
+        };
+      }
+      return {
+        result,
+        next: {
+          ...item,
+          status: "caller_dropped",
+          lastError: `caller_hangup:${dropReason}`,
+        },
+      };
+    });
+  }
+
+  async readWith<T>(
+    handoffId: string,
+    read: (item: HandoffQueueItem, executor?: QueueExecutor) => Promise<T>,
+  ): Promise<T> {
+    return this.updateWithResult(handoffId, async (item, executor) => ({
+      result: await read(item, executor),
+      next: null,
+    }));
+  }
+
+  async updateSummaryWith<T>(
+    handoffId: string,
+    build: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<{ result: T; summary?: HandoffQueueItem["summary"] }>,
+    executor?: QueueExecutor,
+  ): Promise<T> {
+    return this.updateWithResult(
+      handoffId,
+      async (item, tx) => {
+        const { result, summary } = await build(item, tx);
+        return {
+          result,
+          next: summary === undefined ? null : { ...item, summary },
+        };
+      },
+      executor,
+    );
   }
 
   /**
@@ -236,6 +479,25 @@ export class VoiceHandoffQueueService {
       item.status = "unanswered";
       item.lastError = reason ?? "agent_unanswered_timeout";
       return item;
+    });
+  }
+
+  async recordReservedBridgeFailure(
+    handoffId: string,
+    error: string,
+    verify: (item: HandoffQueueItem, executor?: QueueExecutor) => Promise<void>,
+  ): Promise<void> {
+    await this.mutate(handoffId, async (item, executor) => {
+      await verify(item, executor);
+      if (item.status === "unanswered" && item.lastError === error) return null;
+      if (item.status !== "bridging") {
+        throw new ApiRequestError(
+          409,
+          "VOICE_HANDOFF_INVALID_STATE",
+          "The reserved attempt is no longer awaiting an answer.",
+        );
+      }
+      return { ...item, status: "unanswered", lastError: error };
     });
   }
 
@@ -297,11 +559,39 @@ export class VoiceHandoffQueueService {
     });
   }
 
+  private async updateWithResult<T>(
+    handoffId: string,
+    change: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<{ result: T; next: HandoffQueueItem | null }>,
+    executor?: QueueExecutor,
+  ): Promise<T> {
+    let result!: T;
+    await this.mutate(
+      handoffId,
+      async (item, executor) => {
+        const changed = await change(item, executor);
+        result = changed.result;
+        return changed.next;
+      },
+      executor,
+    );
+    return result;
+  }
+
   private async mutate(
     handoffId: string,
-    change: (item: HandoffQueueItem) => HandoffQueueItem,
+    change: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => HandoffQueueItem | null | Promise<HandoffQueueItem | null>,
+    executor?: QueueExecutor,
   ): Promise<HandoffQueueItem> {
-    const apply = (current: HandoffQueueItem | null) => {
+    const apply = async (
+      current: HandoffQueueItem | null,
+      executor?: QueueExecutor,
+    ) => {
       if (!current) {
         throw new ApiRequestError(
           404,
@@ -309,15 +599,33 @@ export class VoiceHandoffQueueService {
           `Handoff queue item '${handoffId}' not found.`,
         );
       }
-      const next = change({ ...current });
-      next.updatedAt = new Date().toISOString();
+      const next = await change({ ...current }, executor);
+      if (next) next.updatedAt = new Date().toISOString();
       return next;
     };
     if (this.durable) {
-      return this.repository!.update(handoffId, apply);
+      return this.repository!.update(handoffId, apply, executor);
     }
-    const next = apply(this.items.get(handoffId) ?? null);
-    this.items.set(handoffId, next);
-    return { ...next };
+    return this.withMemoryUpdate(handoffId, async () => {
+      const current = this.items.get(handoffId) ?? null;
+      const next = await apply(current);
+      if (next) this.items.set(handoffId, next);
+      return { ...(next ?? current!) };
+    });
+  }
+
+  private withMemoryUpdate<T>(
+    handoffId: string,
+    update: () => T | Promise<T>,
+  ): Promise<T> {
+    const previous = this.memoryUpdates.get(handoffId) ?? Promise.resolve();
+    const current = previous.then(update, update);
+    this.memoryUpdates.set(handoffId, current);
+    const settled = () => {
+      if (this.memoryUpdates.get(handoffId) === current)
+        this.memoryUpdates.delete(handoffId);
+    };
+    void current.then(settled, settled);
+    return current;
   }
 }

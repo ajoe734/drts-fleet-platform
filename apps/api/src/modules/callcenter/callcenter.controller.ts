@@ -26,7 +26,11 @@ import {
   ApiRequestError,
   toApiSuccessEnvelope,
 } from "../../common/api-envelope";
-import { CurrentIdentity, RequireRealms } from "../../common/auth";
+import {
+  CurrentIdentity,
+  RequireRealms,
+  RequireScopes,
+} from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import { CallcenterAssistService } from "../callcenter-assist/callcenter-assist.service";
 import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-places.service";
@@ -433,16 +437,41 @@ export class CallcenterController {
   }
 
   @Post("sessions/:callId/takeover")
+  @RequireRealms("platform", "ops")
+  @RequireScopes("callcenter:write")
   async takeoverAiCallSession(
     @Param("callId") callId: string,
-    @Body() command: { operatorId: string; reason?: string },
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body() command: { reason?: string },
     @Headers("x-request-id") requestId?: string,
   ) {
+    if (
+      !identity?.actorId ||
+      !identity.scopes.includes("callcenter:write") ||
+      (identity.actorType !== "ops_user" &&
+        identity.actorType !== "platform_admin")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "CALLCENTER_TAKEOVER_FORBIDDEN",
+        "Takeover requires an authenticated operator.",
+      );
+    }
+    const session = await this.callcenterService.takeoverAiCallSession(
+      callId,
+      {
+        operatorId: identity.actorId,
+        ...(command?.reason === undefined ? {} : { reason: command.reason }),
+      },
+      requestId,
+      identity,
+    );
     return toApiSuccessEnvelope(
-      await this.callcenterService.takeoverAiCallSession(
+      this.callcenterService.getCallSession(
         callId,
-        command,
         requestId,
+        identity,
+        session,
       ),
       requestId,
     );

@@ -1,6 +1,7 @@
 import { Injectable, Optional } from "@nestjs/common";
 import type { QueryResultRow } from "pg";
 
+import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
 import type { VoiceCtiTransferTargetKind } from "./voice-cti.adapter";
 
@@ -118,7 +119,7 @@ function mapRow(row: HandoffRow): HandoffQueueItem {
   };
 }
 
-type QueueExecutor = Pick<DatabaseService, "query">;
+export type QueueExecutor = Pick<DatabaseService, "query">;
 
 /**
  * Durable storage for the human handoff queue in `voice.handoff`. Before
@@ -136,23 +137,28 @@ export class VoiceHandoffQueueRepository {
 
   async save(item: HandoffQueueItem): Promise<HandoffQueueItem> {
     const result = await this.databaseService!.query<HandoffRow>(
-      `INSERT INTO voice.handoff (
+      `INSERT INTO voice.handoff AS handoff (
          handoff_id, voice_session_id, call_id, resource_scope_id, reason,
          state, queue_status, agent_id, priority, target_kind, target,
          summary, enqueued_at, redispatch_count, bridge_attempts, last_error
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16)
        ON CONFLICT (handoff_id) DO UPDATE SET
          reason = EXCLUDED.reason,
-         state = EXCLUDED.state,
-         queue_status = EXCLUDED.queue_status,
-         agent_id = EXCLUDED.agent_id,
+         call_id = COALESCE(handoff.call_id, EXCLUDED.call_id),
+         resource_scope_id = COALESCE(handoff.resource_scope_id, EXCLUDED.resource_scope_id),
          priority = EXCLUDED.priority,
-         target_kind = EXCLUDED.target_kind,
-         target = EXCLUDED.target,
-         summary = EXCLUDED.summary,
-         redispatch_count = EXCLUDED.redispatch_count,
-         bridge_attempts = EXCLUDED.bridge_attempts,
-         last_error = EXCLUDED.last_error
+         target_kind = CASE WHEN handoff.queue_status = 'queued' THEN EXCLUDED.target_kind ELSE handoff.target_kind END,
+         target = CASE WHEN handoff.queue_status = 'queued' THEN EXCLUDED.target ELSE handoff.target END,
+         summary = CASE
+           WHEN handoff.queue_status = 'connected' THEN handoff.summary
+           WHEN handoff.summary ? 'pbxCarrierRecovery' THEN
+             (CASE WHEN jsonb_typeof(EXCLUDED.summary) = 'object' THEN EXCLUDED.summary ELSE '{}'::jsonb END)
+             || jsonb_build_object('pbxCarrierRecovery', handoff.summary -> 'pbxCarrierRecovery')
+           ELSE EXCLUDED.summary
+         END
+       WHERE handoff.voice_session_id = EXCLUDED.voice_session_id
+         AND (handoff.call_id IS NULL OR handoff.call_id = EXCLUDED.call_id)
+         AND (handoff.resource_scope_id IS NULL OR handoff.resource_scope_id = EXCLUDED.resource_scope_id)
        RETURNING *`,
       [
         item.handoffId,
@@ -173,7 +179,14 @@ export class VoiceHandoffQueueRepository {
         item.lastError,
       ],
     );
-    return mapRow(result.rows[0]!);
+    if (!result.rows[0]) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Handoff is already bound to a different call.",
+      );
+    }
+    return mapRow(result.rows[0]);
   }
 
   async find(
@@ -200,11 +213,50 @@ export class VoiceHandoffQueueRepository {
     return result.rows[0] ? mapRow(result.rows[0]) : null;
   }
 
-  async findOpenByCallId(callId: string): Promise<HandoffQueueItem | null> {
+  async listPbxCarrierRecovery(
+    principalId: string,
+    entityId: string,
+    startedAt: string,
+    afterHandoffId: string | null,
+    nodeName: string | null,
+  ): Promise<HandoffQueueItem[]> {
     const result = await this.databaseService!.query<HandoffRow>(
-      `SELECT * FROM voice.handoff
-       WHERE call_id = $1 AND queue_status = ANY($2::text[])
-       ORDER BY enqueued_at DESC
+      `SELECT h.* FROM voice.handoff AS h
+       JOIN voice.session AS s ON s.voice_session_id = h.voice_session_id
+         AND s.call_id = h.call_id AND s.resource_scope_id = h.resource_scope_id
+       WHERE h.state IN ('queued', 'claimed', 'active') AND s.media_state = 'active'
+         AND ((s.dialog_state = 'handoff_pending' AND s.control_owner IN ('coordinator', 'handoff'))
+           OR (s.dialog_state = 'human_controlled' AND s.control_owner = 'human' AND h.queue_status = 'connected'))
+         AND h.summary #>> '{pbxCarrierRecovery,principalId}' = $1
+         AND h.summary #>> '{pbxCarrierRecovery,proof,instance,entityId}' = $2
+         AND (
+           (h.summary #>> '{pbxCarrierRecovery,proof,instance,startedAt}' = $3
+             AND (h.summary #>> '{pbxCarrierRecovery,proof,instance,nodeName}' IS NULL
+               OR h.summary #>> '{pbxCarrierRecovery,proof,instance,nodeName}' = $5))
+           OR ($5::text IS NOT NULL AND h.summary #>> '{pbxCarrierRecovery,proof,instance,nodeName}' = $5
+             AND h.summary #>> '{pbxCarrierRecovery,proof,channelCreatedAt}' < $3)
+         )
+         AND ($4::uuid IS NULL OR h.handoff_id > $4::uuid)
+       ORDER BY h.handoff_id
+       LIMIT 25`,
+      [principalId, entityId, startedAt, afterHandoffId, nodeName],
+    );
+    return result.rows.map(mapRow);
+  }
+
+  async findOpenByCallId(
+    callId: string,
+    executor: QueueExecutor = this.databaseService!,
+  ): Promise<HandoffQueueItem | null> {
+    const result = await executor.query<HandoffRow>(
+      `SELECT handoff.* FROM voice.handoff AS handoff
+       WHERE handoff.call_id = $1 AND handoff.queue_status = ANY($2::text[])
+         AND NOT EXISTS (
+           SELECT 1 FROM voice.session AS s
+            WHERE s.voice_session_id = handoff.voice_session_id AND s.call_id = handoff.call_id
+              AND (s.dialog_state = 'closed' OR s.media_state = 'ended')
+         )
+       ORDER BY handoff.enqueued_at DESC
        LIMIT 1`,
       [callId, OPEN_HANDOFF_STATUSES],
     );
@@ -213,10 +265,15 @@ export class VoiceHandoffQueueRepository {
 
   async listOpen(limit = 200): Promise<HandoffQueueItem[]> {
     const result = await this.databaseService!.query<HandoffRow>(
-      `SELECT * FROM voice.handoff
-       WHERE state IN ('queued', 'claimed', 'active')
-       ORDER BY CASE priority WHEN 'emergency' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
-                enqueued_at
+      `SELECT handoff.* FROM voice.handoff AS handoff
+       WHERE handoff.state IN ('queued', 'claimed', 'active')
+         AND NOT EXISTS (
+           SELECT 1 FROM voice.session AS s
+            WHERE s.voice_session_id = handoff.voice_session_id AND s.call_id = handoff.call_id
+              AND (s.dialog_state = 'closed' OR s.media_state = 'ended')
+         )
+       ORDER BY CASE handoff.priority WHEN 'emergency' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                handoff.enqueued_at
        LIMIT $1`,
       [limit],
     );
@@ -226,38 +283,61 @@ export class VoiceHandoffQueueRepository {
   /** Atomic read-modify-write of one item; `mutate` may throw to abort. */
   async update(
     handoffId: string,
-    mutate: (item: HandoffQueueItem | null) => HandoffQueueItem,
+    mutate: (
+      item: HandoffQueueItem | null,
+      executor: QueueExecutor,
+    ) => HandoffQueueItem | null | Promise<HandoffQueueItem | null>,
+    executor?: QueueExecutor,
   ): Promise<HandoffQueueItem> {
+    if (executor) return this.updateLocked(handoffId, mutate, executor);
     const client = await this.databaseService!.connect();
     try {
       await client.query("BEGIN");
       await client.query("SET LOCAL lock_timeout = '3s'");
-      const current = await this.find(handoffId, client, true);
-      const next = mutate(current ? { ...current } : null);
-      const result = await client.query<HandoffRow>(
-        `UPDATE voice.handoff SET
-           state = $2, queue_status = $3, agent_id = $4, target = $5,
-           redispatch_count = $6, bridge_attempts = $7, last_error = $8
-         WHERE handoff_id = $1
-         RETURNING *`,
-        [
-          handoffId,
-          coarseHandoffState(next.status),
-          next.status,
-          next.assignedAgentId,
-          next.target,
-          next.redispatchCount,
-          next.bridgeAttempts,
-          next.lastError,
-        ],
-      );
+      const result = await this.updateLocked(handoffId, mutate, client);
       await client.query("COMMIT");
-      return mapRow(result.rows[0]!);
+      return result;
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  private async updateLocked(
+    handoffId: string,
+    mutate: (
+      item: HandoffQueueItem | null,
+      executor: QueueExecutor,
+    ) => HandoffQueueItem | null | Promise<HandoffQueueItem | null>,
+    executor: QueueExecutor,
+  ): Promise<HandoffQueueItem> {
+    const current = await this.find(handoffId, executor, true);
+    const next = await mutate(current ? { ...current } : null, executor);
+    if (!next) {
+      if (!current)
+        throw new Error("Cannot retain a missing handoff queue item.");
+      return current;
+    }
+    const result = await executor.query<HandoffRow>(
+      `UPDATE voice.handoff SET
+         state = $2, queue_status = $3, agent_id = $4, target = $5,
+         redispatch_count = $6, bridge_attempts = $7, last_error = $8, summary = $9::jsonb
+       WHERE handoff_id = $1
+       RETURNING *`,
+      [
+        handoffId,
+        coarseHandoffState(next.status),
+        next.status,
+        next.assignedAgentId,
+        next.target,
+        next.redispatchCount,
+        next.bridgeAttempts,
+        next.lastError,
+        JSON.stringify(next.summary ?? null),
+      ],
+    );
+    return mapRow(result.rows[0]!);
   }
 }
