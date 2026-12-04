@@ -317,6 +317,56 @@ describe("Agency portal client language switch and logout/CSRF preservation", ()
     });
   });
 
+  it("exposes the full navigation list in a keyboard-reachable overlay drawer, alongside the language and logout controls, once the narrow-width toggle is activated", () => {
+    render(
+      React.createElement(LanguageProvider, {
+        defaultLocale: "en",
+        children: React.createElement(PortalShell, {
+          agencyName: "Taipei City DOT",
+          children: React.createElement("div", null, "content"),
+        }),
+      }),
+    );
+
+    // The toggle is only ever revealed by the <480px CSS media query, which
+    // jsdom does not evaluate, so it is queried by test id rather than by
+    // role/name even though it's always present in the DOM for keyboard/AT
+    // users once that breakpoint applies.
+    const toggle = screen.getByTestId("canvas-shell-nav-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("Open navigation menu");
+    expect(
+      screen.queryByRole("navigation", { name: "Main navigation" }),
+    ).toBeNull();
+
+    // Same row as the other header controls that must stay reachable.
+    screen.getByRole("button", {
+      name: "Switch language to Traditional Chinese",
+    });
+    screen.getByRole("button", { name: "Sign out" });
+
+    fireEvent.click(toggle);
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.getAttribute("aria-label")).toBe("Close navigation menu");
+
+    const drawer = screen.getByRole("navigation", { name: "Main navigation" });
+    const homeLink = within(drawer).getByRole("link", { name: "Home" });
+    const tripRecordsLink = within(drawer).getByRole("link", {
+      name: "Trip Records",
+    });
+    expect(homeLink.getAttribute("href")).toBe("/");
+    expect(tripRecordsLink.getAttribute("href")).toBe("/trip-records");
+    // Opening the drawer moves focus straight to its first link.
+    expect(document.activeElement).toBe(homeLink);
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen.queryByRole("navigation", { name: "Main navigation" }),
+    ).toBeNull();
+  });
+
   it("keeps R11 export inputs inactive before client attachment, then previews the exact entered record", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ data: { record_count: 1 } }), {

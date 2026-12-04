@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   buildCanvasTheme,
   type CanvasRealm,
@@ -154,8 +155,14 @@ export interface ShellProps {
    * (breadcrumb, then controls) wrap onto additional rows instead of being
    * squeezed and clipped by the shell's own `overflow: hidden`. Off by
    * default so existing desktop-only consoles keep their current layout.
+   * A toggle button in the header reveals the same nav links in an overlay
+   * drawer, so the sidebar's links stay keyboard-reachable even though the
+   * fixed column itself is hidden at this width.
    */
   responsiveHeader?: boolean;
+  navDrawerLabel?: string;
+  navToggleOpenLabel?: string;
+  navToggleCloseLabel?: string;
 }
 
 function isItemActive(
@@ -318,6 +325,9 @@ export function Shell({
   headerControls,
   style,
   responsiveHeader = false,
+  navDrawerLabel = "Main navigation",
+  navToggleOpenLabel = "Open navigation menu",
+  navToggleCloseLabel = "Close navigation menu",
 }: ShellProps) {
   const theme = resolveTheme(providedTheme);
   const resolvedBrandLabel = brandLabel ?? "DRTS";
@@ -325,6 +335,49 @@ export function Shell({
     brandSubLabel === undefined ? theme.surfaceName : brandSubLabel;
   const resolvedBrandMark = brandMark ?? "D";
   const resolvedVersionLabel = versionLabel ?? "v2.14.3";
+  const [navOpen, setNavOpen] = useState(false);
+  const navToggleRef = useRef<HTMLButtonElement>(null);
+  const navDrawerRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!responsiveHeader || !navOpen) {
+      return;
+    }
+    const firstFocusable = navDrawerRef.current?.querySelector<HTMLElement>(
+      "a[href], button",
+    );
+    firstFocusable?.focus();
+  }, [responsiveHeader, navOpen]);
+
+  function closeNavDrawer() {
+    setNavOpen(false);
+    navToggleRef.current?.focus();
+  }
+
+  const navList = nav.map((item, index) =>
+    item.divider ? (
+      <div
+        key={`${item.divider}-${index}`}
+        style={{
+          margin: "8px 8px 4px",
+          fontSize: 10,
+          fontWeight: 600,
+          letterSpacing: 0.6,
+          color: theme.textDim,
+          textTransform: "uppercase",
+        }}
+      >
+        {item.divider}
+      </div>
+    ) : (
+      <NavItem
+        key={item.key ?? item.href ?? `nav-${index}`}
+        theme={theme}
+        item={item}
+        active={isItemActive(item, active, currentPath)}
+      />
+    ),
+  );
 
   return (
     <div
@@ -367,8 +420,53 @@ export function Shell({
               justify-content: flex-end !important;
               row-gap: 6px !important;
             }
+            .canvas-shell--responsive > .canvas-shell__header .canvas-shell__nav-toggle {
+              display: inline-flex !important;
+            }
           }
         `}</style>
+      ) : null}
+      {responsiveHeader && navOpen ? (
+        <div
+          role="presentation"
+          onClick={closeNavDrawer}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.4)",
+            zIndex: 40,
+          }}
+        />
+      ) : null}
+      {responsiveHeader && navOpen ? (
+        <nav
+          id="canvas-shell-nav-drawer"
+          ref={navDrawerRef}
+          aria-label={navDrawerLabel}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              closeNavDrawer();
+            }
+          }}
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            bottom: 0,
+            width: "min(82vw, 280px)",
+            background: theme.surface,
+            borderRight: `1px solid ${theme.border}`,
+            zIndex: 41,
+            overflow: "auto",
+            padding: "8px 6px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 1,
+          }}
+        >
+          {navList}
+        </nav>
       ) : null}
       <aside
         className="canvas-shell__aside"
@@ -453,30 +551,7 @@ export function Shell({
             gap: 1,
           }}
         >
-          {nav.map((item, index) =>
-            item.divider ? (
-              <div
-                key={`${item.divider}-${index}`}
-                style={{
-                  margin: "8px 8px 4px",
-                  fontSize: 10,
-                  fontWeight: 600,
-                  letterSpacing: 0.6,
-                  color: theme.textDim,
-                  textTransform: "uppercase",
-                }}
-              >
-                {item.divider}
-              </div>
-            ) : (
-              <NavItem
-                key={item.key ?? item.href ?? `nav-${index}`}
-                theme={theme}
-                item={item}
-                active={isItemActive(item, active, currentPath)}
-              />
-            ),
-          )}
+          {navList}
         </nav>
 
         {sidebarFooter ? (
@@ -593,6 +668,49 @@ export function Shell({
           className="canvas-shell__header-controls"
           style={{ display: "flex", alignItems: "center", gap: 8 }}
         >
+          {responsiveHeader ? (
+            <button
+              ref={navToggleRef}
+              type="button"
+              className="canvas-shell__nav-toggle"
+              data-testid="canvas-shell-nav-toggle"
+              aria-expanded={navOpen}
+              aria-controls="canvas-shell-nav-drawer"
+              aria-label={navOpen ? navToggleCloseLabel : navToggleOpenLabel}
+              onClick={() => setNavOpen((open) => !open)}
+              style={{
+                display: "none",
+                width: 28,
+                height: 28,
+                flexShrink: 0,
+                borderRadius: 7,
+                background: "transparent",
+                border: `1px solid ${theme.border}`,
+                color: theme.textMuted,
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 0,
+                cursor: "pointer",
+              }}
+            >
+              <svg
+                width={15}
+                height={15}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.8}
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                {navOpen ? (
+                  <path d="M6 6l12 12M18 6L6 18" />
+                ) : (
+                  <path d="M4 6h16M4 12h16M4 18h16" />
+                )}
+              </svg>
+            </button>
+          ) : null}
           {headerControls ?? (
             <>
               <SearchBox

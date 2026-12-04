@@ -79,6 +79,13 @@ export function PortalShell({
         ]}
         hideEnv
         responsiveHeader
+        navDrawerLabel={t("shell.navAriaLabel")}
+        navToggleOpenLabel={
+          locale === "zh" ? "開啟導覽選單" : "Open navigation menu"
+        }
+        navToggleCloseLabel={
+          locale === "zh" ? "關閉導覽選單" : "Close navigation menu"
+        }
         style={{ height: "100dvh", minHeight: "100dvh" }}
         headerControls={
           <>
