@@ -68,21 +68,19 @@ appId: com.cctechsupport.drts.passenger
 - takeScreenshot: 04-booking-time
 - tapOn:
     id: booking-time-day-1
-- scrollUntilVisible:
-    element:
-      id: booking-time-hour-13
-    direction: DOWN
-    centerElement: true
+- swipe:
+    start: 96%, 52%
+    end: 96%, 29%
+    duration: 400
+- swipe:
+    start: 96%, 52%
+    end: 96%, 29%
+    duration: 400
 - tapOn:
-    id: booking-time-hour-13
-- scrollUntilVisible:
-    element:
-      id: booking-time-minute-25
-    direction: DOWN
-    centerElement: true
+    id: booking-time-hour-18
 - tapOn:
     id: booking-time-minute-25
-- assertVisible: 預約上車 .* 13:25
+- assertVisible: 預約上車 .* 18:25
 - takeScreenshot: 05-booking-time-confirm
 - tapOn:
     id: booking-time-confirm
@@ -97,13 +95,17 @@ appId: com.cctechsupport.drts.passenger
       id: booking-time
     direction: DOWN
     centerElement: true
-- assertVisible: 選擇預約時間，目前 .* 13:25
+- assertVisible: 選擇預約時間，目前 .* 18:25
 - tapOn:
     id: booking-time
 - tapOn:
     id: booking-time-other-date
 - tapOn:
     id: booking-time-month-next
+- swipe:
+    start: 96%, 52%
+    end: 96%, 38%
+    duration: 600
 - scrollUntilVisible:
     element:
       id: booking-time-date-.*-15
@@ -111,6 +113,7 @@ appId: com.cctechsupport.drts.passenger
 - takeScreenshot: 06-booking-calendar
 - tapOn:
     id: booking-time-date-.*-15
+- assertVisible: 預約上車 [0-9]{4}-[0-9]{2}-15 18:25
 - tapOn:
     id: booking-time-back
 - swipe:
@@ -121,7 +124,7 @@ appId: com.cctechsupport.drts.passenger
     element:
       id: booking-time
     direction: DOWN
-- assertVisible: 選擇預約時間，目前 .* 13:25
+- assertVisible: 選擇預約時間，目前 .* 18:25
 - tapOn:
     id: app-nav-account
 - extendedWaitUntil:
@@ -131,3 +134,20 @@ appId: com.cctechsupport.drts.passenger
 - assertVisible:
     id: app-nav-payment
 - takeScreenshot: 07-booking-account-menu
+- tapOn:
+    id: app-nav-history
+- extendedWaitUntil:
+    visible:
+      id: history-demo-banner
+    timeout: 15000
+- tapOn:
+    id: app-nav-account
+- extendedWaitUntil:
+    visible:
+      id: app-nav-payment
+    timeout: 15000
+- tapOn:
+    id: app-nav-payment
+- assertVisible:
+    id: payment-demo-notice
+- takeScreenshot: 08-booking-payment-methods
