@@ -303,7 +303,14 @@ class PbxRecordingClosureLedger implements RecordingClosureLedger {
 export function createPbxRecordingContinuationSource(
   pbxGateway: PbxGatewayRecordingEvents,
   journal?: Pick<RecordingContinuationJournal, "read">,
-): RecordingContinuationSource {
+): RecordingContinuationSource & { readonly hasPendingPersistence: boolean } {
+  const pendingPersistence = new Set<Promise<void>>();
+  function trackPersistence(work: Promise<void>): Promise<void> {
+    pendingPersistence.add(work);
+    const settled = () => { pendingPersistence.delete(work); };
+    void work.then(settled, settled);
+    return work;
+  }
   const forkCredentials = new Map<string, ForkCredentialEntry>();
   const closureCredentials = new Map<string, ClosureCredentialEntry>();
   const sessions = new Map<string, TrackedSession>();
@@ -343,7 +350,8 @@ export function createPbxRecordingContinuationSource(
     });
     // ARI can send the verified carrier cutoff only once. Retry the same
     // closure while its subscription can still verify both stored tracks.
-    void persistClosure(voiceSessionId, tracked, credential);
+    // Carrier drain must retain the subscription until those retries settle.
+    void trackPersistence(persistClosure(voiceSessionId, tracked, credential));
   }
 
   async function persistClosure(voiceSessionId: string, tracked: TrackedSession, credential: string) {
@@ -470,7 +478,7 @@ export function createPbxRecordingContinuationSource(
       })();
       tracked.pendingWrites[channel] = write;
       try {
-        await write;
+        await trackPersistence(write);
       } finally {
         delete tracked.pendingWrites[channel];
       }
@@ -478,6 +486,7 @@ export function createPbxRecordingContinuationSource(
   }
 
   return {
+    get hasPendingPersistence() { return pendingPersistence.size > 0; },
     sealLiveSegments,
     ingress: new PbxRecorderIngress(forkCredentials),
     closure: new PbxRecordingClosureLedger(closureCredentials, journal),
@@ -594,7 +603,7 @@ export function createPbxRecordingContinuationSource(
             );
           });
         tracked.pendingWrites[channel] = write;
-        void write.finally(() => {
+        void trackPersistence(write).finally(() => {
           if (tracked.pendingWrites[channel] === write) delete tracked.pendingWrites[channel];
         });
       };

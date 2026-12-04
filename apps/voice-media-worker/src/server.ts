@@ -228,12 +228,12 @@ async function main(
   // authorization or closure exists upstream yet, see that module's own
   // doc), but no longer `undefined` purely for lack of any real
   // implementation at all.
+  const pbxRecordingSource = !options.recordingSource && pbxGateway
+    ? createPbxRecordingContinuationSource(pbxGateway, recordingJournal)
+    : undefined;
   const recordingContinuation = createVoiceRecordingContinuation(
     process.env,
-    options.recordingSource ??
-      (pbxGateway
-        ? createPbxRecordingContinuationSource(pbxGateway, recordingJournal)
-        : undefined),
+    options.recordingSource ?? pbxRecordingSource,
     recordingJournal,
   );
   const sessionComposer = new VoiceSessionComposer(
@@ -280,6 +280,27 @@ async function main(
     : undefined;
 
   const server = new MediaWorkerServer({
+    pbxStatus: pbxGateway ? () => {
+      const status = pbxGateway.status;
+      return {
+        ...status,
+        pendingCarrierWork: status.pendingCarrierWork || (pbxRecordingSource?.hasPendingPersistence ?? false),
+      };
+    } : undefined,
+    drainPbx: pbxGateway ? async (timeoutMs) => {
+      try {
+        return await pbxGateway.drain(
+          timeoutMs,
+          () => pbxRecordingSource?.hasPendingPersistence ?? false,
+        );
+      } finally {
+        try {
+          nativeVoiceBridge?.close();
+        } finally {
+          pbxGateway.stop();
+        }
+      }
+    } : undefined,
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
@@ -349,8 +370,6 @@ async function main(
       `[voice-media-worker] Received ${signal}, starting graceful drain...`,
     );
     try {
-      nativeVoiceBridge?.close();
-      pbxGateway?.stop();
       const result = await server.drain();
       console.log(
         `[voice-media-worker] Drain complete. Drained ${result.drainedSessions} sessions (timedOut: ${result.timedOut}). Exiting.`,
