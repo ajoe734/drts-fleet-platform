@@ -81,7 +81,6 @@ export class ConfirmedRecordingManifests {
   ): Promise<Readonly<RecordingManifest>> {
     binding = snapshotBinding(binding);
     ref = Object.freeze({ ...ref });
-    const manifest = await this.read(binding, ref);
     let receipt: RecordedConfirmationReceipt | null;
     try {
       receipt = await this.ledger.resolve(credential, binding);
@@ -90,6 +89,17 @@ export class ConfirmedRecordingManifests {
         "Trusted confirmation ledger unavailable",
       );
     }
+    if (!receipt)
+      throw new RecordingEvidenceError("Missing trusted confirmation receipt");
+    if (
+      !isDeepStrictEqual(receipt.scope, binding.scope) ||
+      receipt.snapshotHash !== binding.snapshotHash ||
+      receipt.readbackPlaybackId !== binding.readbackPlaybackId ||
+      receipt.mediaEpoch !== binding.mediaEpoch
+    ) {
+      throw new RecordingEvidenceError("Trusted confirmation binding unavailable");
+    }
+    const manifest = await this.read(binding, ref);
     assertConfirmationCoverage(manifest, receipt, binding);
     if (!isDeepStrictEqual(receipt, manifest.confirmationReceipt)) {
       throw new RecordingEvidenceError("Confirmation ledger mismatch");

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import type {
   PbxWebSocketEvent,
   PbxWebSocketLike,
@@ -5,11 +7,23 @@ import type {
 import {
   buildFlushMediaCommand,
   buildHangupCommand,
+  buildStopMediaBufferingCommand,
 } from "./external-media-protocol";
 import type {
   ExternalMediaTextFrameResult,
   StasisCallController,
 } from "./stasis-call-controller";
+
+export interface PbxPlaybackFence {
+  connectionId: string;
+  generation: number;
+}
+
+export interface PbxPlaybackBoundary {
+  connectionId: string;
+  sessionId: string;
+  markerId: string;
+}
 
 export interface ExternalMediaSocketCallbacks {
   /** Fired once this leg's `MEDIA_START` greeting is parsed, validated
@@ -56,6 +70,13 @@ export class ExternalMediaSocket {
     onDiscarded?: () => void;
   }> = [];
   private closed = false;
+  private optimalFrameSize: number | undefined;
+  private playbackGeneration = 0;
+  private playbackCapture?: { fence: PbxPlaybackFence; sentAudio: boolean };
+  private pendingBoundary?: {
+    markerId: string;
+    finish: (error?: Error) => void;
+  };
 
   constructor(
     private readonly connectionId: string,
@@ -90,6 +111,7 @@ export class ExternalMediaSocket {
    */
   private handleTransportDetach(reason: string): void {
     this.closed = true;
+    this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
     for (const entry of discarded) entry.onDiscarded?.();
     this.callbacks.onClosed?.(reason);
@@ -120,6 +142,7 @@ export class ExternalMediaSocket {
       case "media_start":
         this.ready = true;
         this.sessionId = result.sessionId;
+        this.optimalFrameSize = result.optimalFrameSize;
         this.callbacks.onReady?.(result.sessionId);
         this.flushQueue();
         return;
@@ -129,6 +152,14 @@ export class ExternalMediaSocket {
       case "xon":
         this.paused = false;
         this.flushQueue();
+        return;
+      case "media_buffering_completed":
+        if (
+          this.sessionId === result.sessionId &&
+          this.pendingBoundary?.markerId === result.markerId
+        ) {
+          this.pendingBoundary.finish();
+        }
         return;
       case "rejected":
         // Fail closed: an unrecognized/invalid/replayed text frame on
@@ -180,11 +211,12 @@ export class ExternalMediaSocket {
       });
       while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
         const evicted = this.queue.shift();
+        this.invalidatePlaybackBoundary();
         evicted?.onDiscarded?.();
       }
       return "queued";
     }
-    this.socket.send(chunk);
+    this.transmitAudio(chunk);
     onTransmitted?.();
   }
 
@@ -203,6 +235,7 @@ export class ExternalMediaSocket {
    * flush from one it could not verify.
    */
   flush(): void {
+    this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
     for (const entry of discarded) entry.onDiscarded?.();
     if (this.closed) {
@@ -213,11 +246,104 @@ export class ExternalMediaSocket {
     this.socket.send(buildFlushMediaCommand());
   }
 
+  /** Capture before producing a controlled readback. Any audio loss or clear
+   * invalidates the fence, even if it occurs before the marker is sent.
+   */
+  capturePlaybackFence(): PbxPlaybackFence {
+    if (
+      !this.ready || this.closed || this.paused ||
+      this.queue.length !== 0 || this.pendingBoundary
+    ) {
+      throw new Error("pbx_playback_boundary_unavailable");
+    }
+    const fence = {
+      connectionId: this.connectionId,
+      generation: ++this.playbackGeneration,
+    };
+    this.playbackCapture = { fence, sentAudio: false };
+    return fence;
+  }
+
+  /** Call only after every readback frame has confirmed transmission. The
+   * marker proves release by the PBX queue for this leg, not carrier receipt.
+   */
+  async awaitPlaybackBoundary(
+    fence: PbxPlaybackFence,
+    signal: AbortSignal,
+  ): Promise<PbxPlaybackBoundary> {
+    if (this.playbackCapture?.fence !== fence) {
+      throw new Error("pbx_playback_fence_stale");
+    }
+    const sessionId = this.sessionId;
+    if (!sessionId || !this.ready || this.closed || this.queue.length !== 0 || this.pendingBoundary) {
+      throw new Error("pbx_playback_boundary_unavailable");
+    }
+    if (!this.playbackCapture.sentAudio) {
+      throw new Error("pbx_playback_boundary_audio_missing");
+    }
+    if (signal.aborted) throw new Error("pbx_playback_boundary_aborted");
+    const markerId = randomUUID();
+    return new Promise((resolve, reject) => {
+      const abort = () => finish(new Error("pbx_playback_boundary_aborted"));
+      const finish = (error?: Error) => {
+        if (this.pendingBoundary?.markerId !== markerId) return;
+        delete this.pendingBoundary;
+        delete this.playbackCapture;
+        signal.removeEventListener("abort", abort);
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve({ connectionId: this.connectionId, sessionId, markerId });
+      };
+      this.pendingBoundary = { markerId, finish };
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        this.socket.send(buildStopMediaBufferingCommand(markerId));
+      } catch {
+        finish(new Error("pbx_playback_boundary_send_failed"));
+      }
+    });
+  }
+
+  isPlaybackFenceCurrent(fence: PbxPlaybackFence): boolean {
+    return this.ready && !this.closed && fence.connectionId === this.connectionId &&
+      fence.generation === this.playbackGeneration;
+  }
+
+  private invalidatePlaybackBoundary(): void {
+    this.playbackGeneration++;
+    delete this.playbackCapture;
+    this.pendingBoundary?.finish(new Error("pbx_playback_boundary_invalidated"));
+  }
+
+  private transmitAudio(chunk: Uint8Array): void {
+    try {
+      this.socket.send(chunk);
+    } catch (error) {
+      this.invalidatePlaybackBoundary();
+      throw error;
+    }
+    const capture = this.playbackCapture;
+    if (!capture) return;
+    // Asterisk 22.6.0 discards tails shorter than its frame size during
+    // ordinary sends, but still echoes a later STOP_MEDIA_BUFFERING marker.
+    if (
+      !this.optimalFrameSize ||
+      chunk.byteLength === 0 ||
+      chunk.byteLength % this.optimalFrameSize !== 0
+    ) {
+      this.invalidatePlaybackBoundary();
+      return;
+    }
+    capture.sentAudio = true;
+  }
+
   private flushQueue(): void {
     while (this.queue.length > 0 && this.ready && !this.paused) {
       const entry = this.queue.shift();
       if (!entry) continue;
-      this.socket.send(entry.chunk);
+      this.transmitAudio(entry.chunk);
       entry.onTransmitted?.();
     }
   }
@@ -225,6 +351,7 @@ export class ExternalMediaSocket {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.invalidatePlaybackBoundary();
     try {
       this.socket.send(buildHangupCommand());
     } catch {

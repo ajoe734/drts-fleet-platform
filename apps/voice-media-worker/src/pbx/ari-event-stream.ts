@@ -15,6 +15,19 @@ const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "StasisEnd",
   "ChannelHangupRequest",
   "ChannelDtmfReceived",
+  "ChannelVarset",
+  "RecordingFinished",
+  "RecordingFailed",
+]);
+
+/** `RecordingFinished`/`RecordingFailed` carry a `recording` object, never a
+ * `channel` one (UV-REC-002: `1321-rec-002-asterisk-22-6-ari-reference.md`,
+ * "`RecordingFinished` and `RecordingFailed` have separate types and carry
+ * a `LiveRecording` object") -- a structurally distinct shape from every
+ * other event this stream already models. */
+const RECORDING_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "RecordingFinished",
+  "RecordingFailed",
 ]);
 
 /** `null`: malformed (missing/wrong-shaped required fields) -- an anomaly
@@ -38,6 +51,17 @@ function parseKnownAriEvent(
   if (typeof record.type !== "string") return null;
   if (!KNOWN_EVENT_TYPES.has(record.type)) return "unknown";
   if (typeof record.application !== "string") return null;
+
+  if (RECORDING_EVENT_TYPES.has(record.type)) {
+    if (typeof record.recording !== "object" || record.recording === null) {
+      return null;
+    }
+    const recording = record.recording as Record<string, unknown>;
+    if (typeof recording.name !== "string") return null;
+    if (record.application !== appName) return "other_app";
+    return value as AriEvent;
+  }
+
   if (typeof record.channel !== "object" || record.channel === null) {
     return null;
   }

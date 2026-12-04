@@ -894,8 +894,7 @@ export class VoiceCallTurnCoordinator {
         "voice_control_event_aborted: request was aborted while awaiting capability issuance.",
       );
     }
-    const sequence = turnSession.controlSequence ?? 1;
-    const result = await apiClient.recordControlEvent(
+    const submit = (sequence: number) => apiClient.recordControlEvent(
       binding.voiceSessionId,
       capability.token,
       {
@@ -908,6 +907,22 @@ export class VoiceCallTurnCoordinator {
       },
       signal,
     );
+    let sequence = turnSession.controlSequence ?? 1;
+    let result = await submit(sequence);
+    // The opening PBX consent turn shares this durable ledger. An opening
+    // write can finish after the dialogue attachment reads its watermark.
+    for (let attempt = 0; attempt < 2 && !signal.aborted; attempt += 1) {
+      const retry = result.retryAtSequence;
+      if (
+        !result.gap || retry === undefined || !Number.isSafeInteger(retry) ||
+        retry <= sequence || retry > sequence + 2 ||
+        retry !== result.appliedThroughSequence + 1 ||
+        result.session.voiceSessionId !== binding.voiceSessionId
+      ) break;
+      sequence = retry;
+      turnSession.controlSequence = sequence;
+      result = await submit(sequence);
+    }
     if (signal.aborted) {
       throw new Error(
         "voice_control_event_aborted: request was aborted while awaiting the control-event response.",
