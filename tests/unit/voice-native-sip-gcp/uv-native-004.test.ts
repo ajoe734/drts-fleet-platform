@@ -2048,7 +2048,7 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     };
     const approvalPath = join(scratch, "approval.json");
     const admissionPath = join(scratch, "admission.json");
-    const approvalDigest = storeSignedEnvelope(approvalPath, approval, authority.privateKey);
+    storeSignedEnvelope(approvalPath, approval, authority.privateKey);
     const cliEnv = {
       UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY: authority.publicKey
         .export({ type: "spki", format: "pem" })
