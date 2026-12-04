@@ -259,10 +259,10 @@ it("rejects callback consent evidence answered after the offer's own expiry wind
     const carrier = { sessionId: "session-1", carrierChannelId: "carrier-1", carrierLegId: "leg-1", asteriskId: "fixture-pbx" };
     const playback = { ...carrier, connectionId: "carrier-media",
       markerId: "11111111-1111-4111-8111-111111111111", occurredAt: new Date(observed).toISOString() };
-    const input = { ...carrier, digit: "1" as const, sourceEventId: `asterisk-dtmf:${hash}:expired`,
+    const input = { ...carrier, digit: "1" as const, sourceEventId: `asterisk-dtmf:${hash}`,
       occurredAt: new Date(observed + 160).toISOString(), durationMs: 40 };
     await expect(submit({ ...offer, playback, input }))
-      .rejects.toMatchObject({ code: "CALLBACK_CONSENT_REQUIRED" });
+      .rejects.toMatchObject({ status: 409, code: "CALLBACK_CONSENT_REQUIRED" });
     expect(f.tasks).toHaveLength(0);
   } finally {
     vi.useRealTimers();
@@ -283,7 +283,7 @@ it("rejects a brand-new consent proof once an operator takeover has advanced the
   const input = { ...carrier, digit: "1" as const, sourceEventId: `asterisk-dtmf:${hash}`,
     occurredAt: new Date(observed + 160).toISOString(), durationMs: 40 };
   await expect(submit({ ...offer, playback, input }))
-    .rejects.toMatchObject({ code: "CALLBACK_CONSENT_REQUIRED" });
+    .rejects.toMatchObject({ status: 409, code: "CALLBACK_CONSENT_REQUIRED" });
   expect(f.tasks).toHaveLength(0);
 });
 
