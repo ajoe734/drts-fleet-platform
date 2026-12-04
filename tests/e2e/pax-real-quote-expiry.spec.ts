@@ -269,7 +269,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     }
   }
   const pages: Record<string, Page> = {};
-  let journeyFailed = false;
+  let cleanupError: unknown;
   let orderId = "";
   let cancelled = false;
   let browserRidePOSTCount = 0;
@@ -676,12 +676,11 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       },
     );
   } catch (error) {
-    journeyFailed = true;
     // A parent preparation deadline can interrupt a child before its catch.
     // Persist that last safe operation before any cancellation/context close.
-    const active = confirmation.stages.findLast(
-      (stage) => stage.state === "started",
-    );
+    const active = [...confirmation.stages]
+      .reverse()
+      .find((stage) => stage.state === "started");
     if (active) {
       active.state = "failed";
       confirmation.failure ??= {
@@ -693,7 +692,6 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     saveConfirmation();
     throw error;
   } finally {
-    let cleanupError: unknown;
     try {
       if (orderId && !cancelled) {
         const response = await pax.request.post(
@@ -710,6 +708,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
             actualCancelHTTPStatus: response.status(),
           }),
         });
+        expect(response.status()).toBe(201);
         confirmation.cleanup.push("cancel-passed");
       }
     } catch (error) {
@@ -726,8 +725,8 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       if (result.status === "rejected") cleanupError ??= result.reason;
     }
     saveConfirmation();
-    // Cleanup must run for every page, but must not replace the action failure
-    // (the previous hosted report exposed only browserContext.close).
-    if (!journeyFailed && cleanupError) throw cleanupError;
   }
+  // A rethrown action failure bypasses this statement after all pages close.
+  // Cleanup errors still fail an otherwise successful journey.
+  if (cleanupError) throw cleanupError;
 });
