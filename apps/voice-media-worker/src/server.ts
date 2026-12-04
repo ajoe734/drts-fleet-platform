@@ -18,6 +18,7 @@ import type { RecordingConfirmationLedger } from "./recording/confirmed-manifest
 import { attachAuthorizedPbxRecording } from "./server/pbx-recording-attachment";
 import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
 import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
+import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import {
@@ -36,6 +37,7 @@ import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-bindi
 import {
   attachNativeVoiceCallBridge,
   composeNativeVoiceRoute,
+  createPbxNativeAttachGate,
   type NativeVoiceOutputAuthority,
   type NativeVoiceReadbackPlayer,
 } from "./server/native-voice-route";
@@ -231,12 +233,16 @@ async function main(
             isCurrent,
           )
         : undefined,
+    voiceApiClient,
   );
   const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
-  const beforeNativeAttach =
+  const recordingNotice =
     pbxGateway && voiceApiClient && noticeDirectory
       ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
       : undefined;
+  const beforeNativeAttach = voiceApiClient
+    ? createPbxNativeAttachGate(voiceApiClient, recordingNotice)
+    : undefined;
   pbxGateway?.on("ari_stream.error", (error: Error) => {
     console.warn(
       `[voice-media-worker] ARI event stream error: ${error.message}`,
@@ -421,6 +427,9 @@ async function main(
           : {}),
       })
     : undefined;
+  const closeHandoffWorker = pbxGateway && voiceApiClient
+    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient)
+    : undefined;
 
   const server = new MediaWorkerServer({
     pbxStatus: pbxGateway
@@ -443,9 +452,13 @@ async function main(
             );
           } finally {
             try {
-              nativeVoiceBridge?.close();
+              closeHandoffWorker?.();
             } finally {
-              pbxGateway.stop();
+              try {
+                nativeVoiceBridge?.close();
+              } finally {
+                pbxGateway.stop();
+              }
             }
           }
         }

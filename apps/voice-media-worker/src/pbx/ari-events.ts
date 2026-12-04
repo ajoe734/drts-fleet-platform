@@ -42,6 +42,7 @@ export interface AriChannel {
 export interface AriStasisStartEvent {
   type: "StasisStart";
   application: string;
+  asterisk_id?: string;
   args: string[];
   channel: AriChannel;
 }
@@ -57,6 +58,19 @@ export interface AriStasisEndEvent {
    * Optional only so other fixtures unrelated to that check are not
    * forced to fabricate one. */
   timestamp?: string;
+}
+
+export interface AriChannelStateChangeEvent {
+  type: "ChannelStateChange";
+  application: string;
+  channel: AriChannel;
+}
+
+export interface AriChannelDestroyedEvent {
+  type: "ChannelDestroyed";
+  application: string;
+  channel: AriChannel;
+  cause: number;
 }
 
 export interface AriChannelHangupRequestEvent {
@@ -131,6 +145,8 @@ export type AriEvent =
   | AriStasisStartEvent
   | AriStasisEndEvent
   | AriChannelHangupRequestEvent
+  | AriChannelDestroyedEvent
+  | AriChannelStateChangeEvent
   | AriChannelDtmfReceivedEvent
   | AriChannelVarsetEvent
   | AriRecordingFinishedEvent

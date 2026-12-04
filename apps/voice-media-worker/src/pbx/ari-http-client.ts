@@ -17,6 +17,7 @@ import {
 } from "../recording/pbx-paired-pcm";
 import type {
   AriClient,
+  AriOriginateHandoffParams,
   CreateExternalMediaChannelParams,
   CreateSnoopChannelParams,
   RecordChannelParams,
@@ -36,12 +37,16 @@ const DEFAULT_ARI_REQUEST_TIMEOUT_MS = 8000;
 const MAX_LIVE_PREFIX_SAMPLES = ASTERISK_WAV_SAMPLE_RATE * 60 * 15;
 const MAX_TERMINAL_CURSOR_BYTES = 2048;
 
-function isPairedSoftmixBridge(
-  payload: unknown,
-  bridgeId: string,
-): payload is { id: string; channels?: unknown } {
+function isPairedSoftmixBridge(payload: unknown, bridgeId: string): boolean {
   const bridge = payload as { id?: unknown; technology?: unknown; bridge_type?: unknown } | null | undefined;
   return bridge?.id === bridgeId && bridge.technology === "softmix" && bridge.bridge_type === "mixing";
+}
+
+function hasExactBridgeMembers(snapshot: unknown, bridgeId: string, first: string, second: string): boolean {
+  const bridge = snapshot as { id?: unknown; bridge_type?: unknown; channels?: unknown } | null | undefined;
+  return bridge?.id === bridgeId && bridge.bridge_type === "mixing" &&
+    first !== second && Array.isArray(bridge.channels) && bridge.channels.length === 2 &&
+    bridge.channels.includes(first) && bridge.channels.includes(second);
 }
 
 export interface AriHttpClientConfig {
@@ -106,6 +111,74 @@ export class AriHttpClient implements AriClient {
     return payload;
   }
 
+  async originateHandoffChannel(
+    params: AriOriginateHandoffParams,
+    signal: AbortSignal,
+  ): Promise<AriChannel> {
+    const result = await this.call("POST", `/channels/${encodeURIComponent(params.channelId)}`, {
+      endpoint: params.endpoint,
+      app: params.app,
+      appArgs: params.appArgs.join(","),
+      originator: params.originator,
+      timeout: String(params.timeoutSeconds),
+    }, signal);
+    return this.readChannelIdentity(result, params.channelId);
+  }
+
+  async createHandoffChannel(
+    params: Omit<AriOriginateHandoffParams, "timeoutSeconds">,
+    signal: AbortSignal,
+  ): Promise<AriChannel> {
+    const result = await this.call("POST", "/channels/create", {
+      channelId: params.channelId,
+      endpoint: params.endpoint,
+      app: params.app,
+      appArgs: params.appArgs.join(","),
+      originator: params.originator,
+    }, signal);
+    return this.readChannelIdentity(result, params.channelId);
+  }
+
+  async dialHandoffChannel(channelId: string, callerChannelId: string, timeoutSeconds: number, signal: AbortSignal): Promise<void> {
+    await this.call("POST", `/channels/${encodeURIComponent(channelId)}/dial`, {
+      caller: callerChannelId,
+      timeout: String(timeoutSeconds),
+    }, signal);
+  }
+
+  async getInstanceIdentity(signal: AbortSignal): Promise<{ entityId: string; startedAt: string; nodeName?: string }> {
+    const info = await this.call("GET", "/asterisk/info", undefined, signal) as {
+      system?: { entity_id?: unknown };
+      status?: { startup_time?: unknown };
+      config?: { name?: unknown };
+    } | undefined;
+    const entityId = info?.system?.entity_id;
+    const startup = info?.status?.startup_time;
+    if (typeof entityId !== "string" || !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(entityId) ||
+        entityId === "00:00:00:00:00:00" || typeof startup !== "string" || !Number.isFinite(Date.parse(startup))) {
+      throw new AriHttpError(502, "ARI returned an incomplete Asterisk instance identity");
+    }
+    const nodeName = info?.config?.name;
+    return {
+      entityId: entityId.toLowerCase(),
+      startedAt: new Date(startup).toISOString(),
+      ...(typeof nodeName === "string" && /^drts-pbx-[0-9a-f]{10}$/.test(nodeName) ? { nodeName } : {}),
+    };
+  }
+
+  async getChannel(channelId: string, signal: AbortSignal): Promise<AriChannel> {
+    const result = await this.call("GET", `/channels/${encodeURIComponent(channelId)}`, undefined, signal);
+    return this.readChannelIdentity(result, channelId);
+  }
+
+  private readChannelIdentity(result: unknown, channelId: string): AriChannel {
+    const channel = result as Partial<AriChannel> | undefined;
+    if (channel?.id !== channelId || typeof channel.name !== "string" || !channel.name) {
+      throw new AriHttpError(502, "ARI returned an unexpected channel identity");
+    }
+    return channel as AriChannel;
+  }
+
   async answerChannel(channelId: string): Promise<void> {
     await this.call("POST", `/channels/${encodeURIComponent(channelId)}/answer`);
   }
@@ -144,10 +217,21 @@ export class AriHttpClient implements AriClient {
   ): Promise<void> {
     const snapshot = await this.call("GET", `/bridges/${encodeURIComponent(bridgeId)}`, undefined, signal);
     if (
-      !isPairedSoftmixBridge(snapshot, bridgeId) || !Array.isArray(snapshot.channels) ||
-      carrierChannelId === mediaChannelId || snapshot.channels.length !== 2 ||
-      !snapshot.channels.includes(carrierChannelId) || !snapshot.channels.includes(mediaChannelId)
+      !isPairedSoftmixBridge(snapshot, bridgeId) ||
+      !hasExactBridgeMembers(snapshot, bridgeId, carrierChannelId, mediaChannelId)
     ) throw new AriHttpError(409, "PBX paired softmix bridge or channel membership changed");
+  }
+
+  async verifyHandoffBridge(
+    bridgeId: string,
+    agentChannelId: string,
+    relayChannelId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const snapshot = await this.call("GET", `/bridges/${encodeURIComponent(bridgeId)}`, undefined, signal);
+    if (!hasExactBridgeMembers(snapshot, bridgeId, agentChannelId, relayChannelId)) {
+      throw new AriHttpError(409, "PBX handoff bridge or channel membership changed");
+    }
   }
 
   async addChannelToBridge(bridgeId: string, channelId: string): Promise<void> {

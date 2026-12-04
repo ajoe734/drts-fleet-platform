@@ -81,7 +81,7 @@ export class ExternalMediaSocket {
   constructor(
     private readonly connectionId: string,
     private readonly socket: PbxWebSocketLike,
-    private readonly controller: StasisCallController,
+    private readonly controller: Pick<StasisCallController, "handleExternalMediaTextFrame">,
     private readonly callbacks: ExternalMediaSocketCallbacks = {},
   ) {
     this.socket.addEventListener("message", (event) =>
@@ -118,6 +118,7 @@ export class ExternalMediaSocket {
   }
 
   private handleMessage(event: PbxWebSocketEvent): void {
+    if (this.closed) return;
     const data = event.data;
     if (data === undefined) return;
     if (typeof data === "string") {
