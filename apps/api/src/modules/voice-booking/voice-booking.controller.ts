@@ -63,7 +63,16 @@ import {
   handOffOnKeypress,
   isHumanHandoffKeypress,
 } from "./voice-dtmf-handoff";
-import { VoiceHandoffService } from "./voice-handoff.service";
+import {
+  PBX_DIAL_FAILURES,
+  VoiceHandoffService,
+  type PbxCarrierRecoveryProof,
+  type PbxInstanceIdentity,
+  type PbxDialFailure,
+  type PbxDialOriginProof,
+  type PbxDialPlanProof,
+  type PbxHandoffBridgeProof,
+} from "./voice-handoff.service";
 import { VoiceToolGatewayService } from "./voice-tool-gateway.service";
 import { VoiceHandoffOnlyToolPorts } from "./voice-handoff-tool-ports";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
@@ -90,6 +99,158 @@ import {
 
 const DEFAULT_TOOL_TURN_TIMEOUT_MS = 8_000;
 const MAX_TOOL_TURN_TIMEOUT_MS = 30_000;
+const PBX_CREATED_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+function readPbxHandoffProof(
+  value: unknown,
+): PbxHandoffBridgeProof | undefined {
+  if (!value || typeof value !== "object") return;
+  const proof = value as Partial<PbxHandoffBridgeProof>;
+  const { agentChannelId, relayChannelId, bridgeId } = proof;
+  const isCreatedId = (id: unknown): id is string =>
+    typeof id === "string" && PBX_CREATED_ID.test(id);
+  if (
+    typeof proof.carrierChannelId !== "string" ||
+    !proof.carrierChannelId.trim() ||
+    typeof proof.endpointName !== "string" ||
+    !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(proof.endpointName) ||
+    !isCreatedId(agentChannelId) ||
+    !isCreatedId(relayChannelId) ||
+    !isCreatedId(bridgeId) ||
+    new Set([
+      proof.carrierChannelId,
+      proof.agentChannelId,
+      proof.relayChannelId,
+      proof.bridgeId,
+    ]).size !== 4
+  )
+    return;
+  return {
+    carrierChannelId: proof.carrierChannelId,
+    agentChannelId,
+    relayChannelId,
+    bridgeId,
+    endpointName: proof.endpointName,
+  };
+}
+
+function readPbxDialPlanProof(value: unknown): PbxDialPlanProof | undefined {
+  if (!value || typeof value !== "object") return;
+  const { carrierChannelId, agentChannelId, endpointName } =
+    value as Partial<PbxDialPlanProof>;
+  if (
+    typeof carrierChannelId !== "string" ||
+    !carrierChannelId.trim() ||
+    carrierChannelId === agentChannelId ||
+    typeof agentChannelId !== "string" ||
+    !PBX_CREATED_ID.test(agentChannelId) ||
+    typeof endpointName !== "string" ||
+    !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(endpointName)
+  )
+    return;
+  return { carrierChannelId, agentChannelId, endpointName };
+}
+
+function readPbxDialOriginProof(
+  value: unknown,
+): PbxDialOriginProof | undefined {
+  const plan = readPbxDialPlanProof(value);
+  if (!plan) return;
+  const { channelName, channelCreatedAt } =
+    value as Partial<PbxDialOriginProof>;
+  if (
+    typeof channelName !== "string" ||
+    typeof channelCreatedAt !== "string" ||
+    !Number.isFinite(Date.parse(channelCreatedAt))
+  )
+    return;
+  const prefix = `PJSIP/${plan.endpointName}-`;
+  if (
+    !channelName.startsWith(prefix) ||
+    !/^[a-f0-9]{8}$/.test(channelName.slice(prefix.length))
+  )
+    return;
+  return { ...plan, channelName, channelCreatedAt };
+}
+
+function readPbxInstance(value: unknown): PbxInstanceIdentity | undefined {
+  if (!value || typeof value !== "object") return;
+  const { entityId, startedAt, nodeName } =
+    value as Partial<PbxInstanceIdentity>;
+  if (
+    typeof entityId !== "string" ||
+    !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(entityId) ||
+    entityId === "00:00:00:00:00:00" ||
+    typeof startedAt !== "string" ||
+    !Number.isFinite(Date.parse(startedAt)) ||
+    (nodeName !== undefined &&
+      (typeof nodeName !== "string" ||
+        !/^drts-pbx-[0-9a-f]{10}$/.test(nodeName)))
+  )
+    return;
+  return {
+    entityId: entityId.toLowerCase(),
+    startedAt: new Date(startedAt).toISOString(),
+    ...(nodeName ? { nodeName } : {}),
+  };
+}
+
+function readPbxCarrierRecoveryProof(
+  value: unknown,
+): PbxCarrierRecoveryProof | undefined {
+  if (!value || typeof value !== "object") return;
+  const {
+    carrierChannelId,
+    carrierLegId,
+    instance: rawInstance,
+    channelCreatedAt,
+  } = value as Partial<PbxCarrierRecoveryProof>;
+  const instance = readPbxInstance(rawInstance);
+  if (
+    !instance ||
+    typeof carrierChannelId !== "string" ||
+    !carrierChannelId.trim() ||
+    typeof carrierLegId !== "string" ||
+    !PBX_CREATED_ID.test(carrierLegId) ||
+    typeof channelCreatedAt !== "string" ||
+    !Number.isFinite(Date.parse(channelCreatedAt)) ||
+    Date.parse(instance.startedAt) > Date.parse(channelCreatedAt)
+  )
+    return;
+  return {
+    carrierChannelId,
+    carrierLegId,
+    channelCreatedAt: new Date(channelCreatedAt).toISOString(),
+    instance,
+  };
+}
+
+type PbxCompletionBody = {
+  expectedBridgeAttempt: number;
+  expectedSessionVersion: number;
+  agentId: string;
+  proof: PbxHandoffBridgeProof;
+};
+
+function requirePbxCompletion(body: PbxCompletionBody): PbxCompletionBody {
+  const proof = readPbxHandoffProof(body?.proof);
+  if (
+    !proof ||
+    typeof body.agentId !== "string" ||
+    !body.agentId.trim() ||
+    !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+    body.expectedBridgeAttempt < 1 ||
+    !Number.isSafeInteger(body.expectedSessionVersion) ||
+    body.expectedSessionVersion < 1
+  ) {
+    throw new ApiRequestError(
+      400,
+      "VOICE_HANDOFF_IDENTITY_MISMATCH",
+      "A complete, distinct PBX bridge binding is required.",
+    );
+  }
+  return { ...body, proof };
+}
 
 @Controller("callcenter/voice")
 export class VoiceBookingController {
@@ -452,6 +613,748 @@ export class VoiceBookingController {
     );
     const claims = service.verifyCallAuthorityToken(body.token, body.operation);
     return toApiSuccessEnvelope({ claims }, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-owner/verify")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async verifyPbxHandoffOwner(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      agentId: string;
+      carrierChannelId: string;
+      expectedBridgeAttempt: number;
+      proof?: PbxHandoffBridgeProof;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const proof = readPbxHandoffProof(body?.proof);
+    if (
+      typeof body?.agentId !== "string" ||
+      !body.agentId.trim() ||
+      typeof body.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1 ||
+      (body.proof !== undefined &&
+        (!proof || proof.carrierChannelId !== body.carrierChannelId))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid agent, carrier or handoff attempt.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.verifyPbxHandoffOwner({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      agentId: body.agentId,
+      carrierChannelId: body.carrierChannelId,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+      proof,
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/pbx-handoff-recovery")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async readRecoverablePbxHandoff(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { carrierChannelId: string },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    if (
+      typeof body?.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim()
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "A PBX carrier channel is required.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const binding = await service.readRecoverablePbxHandoff({
+      voiceSessionId: sessionId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      carrierChannelId: body.carrierChannelId,
+    });
+    const proof =
+      binding?.state === "originated"
+        ? readPbxDialOriginProof(binding.proof)
+        : binding?.state === "planned"
+          ? readPbxDialPlanProof(binding.proof)
+          : readPbxHandoffProof(binding?.proof);
+    return toApiSuccessEnvelope(
+      {
+        binding:
+          binding && proof?.carrierChannelId === body.carrierChannelId
+            ? { ...binding, proof }
+            : null,
+      },
+      requestId,
+    );
+  }
+
+  @Post("sessions/:sessionId/pbx-handoff-reservation")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async reservePbxHandoff(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { carrierChannelId: string; agentChannelId?: string },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    if (
+      typeof body?.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim() ||
+      (body.agentChannelId !== undefined &&
+        (typeof body.agentChannelId !== "string" ||
+          !PBX_CREATED_ID.test(body.agentChannelId) ||
+          body.agentChannelId === body.carrierChannelId))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "A PBX carrier channel is required.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const reservation = await service.reservePbxHandoff({
+      voiceSessionId: sessionId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      carrierChannelId: body.carrierChannelId,
+      ...(body.agentChannelId !== undefined
+        ? { agentChannelId: body.agentChannelId }
+        : {}),
+    });
+    return toApiSuccessEnvelope({ reservation }, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-dial-origin")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxDialOrigin(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: Omit<PbxCompletionBody, "proof"> & { proof: PbxDialOriginProof },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const proof = readPbxDialOriginProof(body?.proof);
+    if (
+      !proof ||
+      typeof body.agentId !== "string" ||
+      !body.agentId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1 ||
+      !Number.isSafeInteger(body.expectedSessionVersion) ||
+      body.expectedSessionVersion < 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid originated PBX channel binding.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const receipt = await service.recordPbxDialOrigin({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      expectedSessionVersion: body.expectedSessionVersion,
+      carrierChannelId: proof.carrierChannelId,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+      agentId: body.agentId,
+      proof,
+    });
+    return toApiSuccessEnvelope(receipt, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-completion-prepare")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async preparePbxHandoffCompletion(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: PbxCompletionBody,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const command = requirePbxCompletion(body);
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const receipt = await service.preparePbxHandoffCompletion({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      expectedLeaseEpoch: claims.leaseEpoch,
+      expectedSessionVersion: command.expectedSessionVersion,
+      expectedBridgeAttempt: command.expectedBridgeAttempt,
+      agentId: command.agentId,
+      pbx: {
+        routeProfileVersion: claims.routeProfileVersion,
+        proof: command.proof,
+      },
+    });
+    return toApiSuccessEnvelope(receipt, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-completion")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async completePbxHandoff(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: PbxCompletionBody,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const command = requirePbxCompletion(body);
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const session = await service.completeHandoffToHuman({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      expectedLeaseEpoch: claims.leaseEpoch,
+      expectedSessionVersion: command.expectedSessionVersion,
+      expectedBridgeAttempt: command.expectedBridgeAttempt,
+      agentId: command.agentId,
+      pbx: {
+        routeProfileVersion: claims.routeProfileVersion,
+        proof: command.proof,
+      },
+    });
+    return toApiSuccessEnvelope(
+      {
+        sessionVersion: session.sessionVersion,
+        leaseEpoch: session.leaseEpoch,
+      },
+      requestId,
+    );
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-dial-failure")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async reportPbxDialFailure(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      agentId: string;
+      carrierChannelId: string;
+      expectedBridgeAttempt: number;
+      reason: PbxDialFailure;
+      prepared?: { sessionVersion: number; proof: PbxHandoffBridgeProof };
+      originated?: { sessionVersion: number; proof: PbxDialOriginProof };
+      planned?: { sessionVersion: number; proof: PbxDialPlanProof };
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    if (
+      typeof body?.agentId !== "string" ||
+      !body.agentId.trim() ||
+      typeof body.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1 ||
+      !PBX_DIAL_FAILURES.includes(body.reason)
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX dialing outcome.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const prepared = body.prepared;
+    const proof = readPbxHandoffProof(prepared?.proof);
+    if (
+      prepared !== undefined &&
+      (!prepared ||
+        !proof ||
+        proof.carrierChannelId !== body.carrierChannelId ||
+        !Number.isSafeInteger(prepared.sessionVersion) ||
+        prepared.sessionVersion < 1 ||
+        body.reason !== "agent_ended")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid prepared PBX retirement binding.",
+      );
+    }
+    const originated = body.originated;
+    const origin = readPbxDialOriginProof(originated?.proof);
+    if (
+      originated !== undefined &&
+      (!originated ||
+        prepared ||
+        !origin ||
+        origin.carrierChannelId !== body.carrierChannelId ||
+        !Number.isSafeInteger(originated.sessionVersion) ||
+        originated.sessionVersion < 1 ||
+        body.reason !== "agent_ended")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid originated PBX retirement binding.",
+      );
+    }
+    const planned = body.planned;
+    const plan = readPbxDialPlanProof(planned?.proof);
+    if (
+      planned !== undefined &&
+      (!planned ||
+        prepared ||
+        originated ||
+        !plan ||
+        plan.carrierChannelId !== body.carrierChannelId ||
+        !Number.isSafeInteger(planned.sessionVersion) ||
+        planned.sessionVersion < 1 ||
+        body.reason !== "agent_ended")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid planned PBX retirement binding.",
+      );
+    }
+    await service.reportPbxDialFailure({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      agentId: body.agentId,
+      carrierChannelId: body.carrierChannelId,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+      reason: body.reason,
+      ...(prepared && proof
+        ? { prepared: { sessionVersion: prepared.sessionVersion, proof } }
+        : {}),
+      ...(originated && origin
+        ? {
+            originated: {
+              sessionVersion: originated.sessionVersion,
+              proof: origin,
+            },
+          }
+        : {}),
+      ...(planned && plan
+        ? { planned: { sessionVersion: planned.sessionVersion, proof: plan } }
+        : {}),
+    });
+    return toApiSuccessEnvelope({ status: "unanswered" as const }, requestId);
+  }
+
+  @Post("pbx-carrier-recovery")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async queryPbxCarrierRecovery(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body() body: { instance: PbxInstanceIdentity; afterHandoffId?: string },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const principalId = this.requirePbxWorkloadPrincipal(identity);
+    const instance = readPbxInstance(body?.instance);
+    const after = body?.afterHandoffId ?? null;
+    if (
+      !instance ||
+      (after !== null &&
+        (typeof after !== "string" || !PBX_CREATED_ID.test(after)))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX recovery instance or cursor.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.listPbxCarrierRecovery(
+      principalId,
+      instance,
+      after,
+    );
+    return toApiSuccessEnvelope(
+      {
+        ...result,
+        candidates: result.candidates.flatMap((candidate) => {
+          const proof = readPbxCarrierRecoveryProof(candidate.proof);
+          return proof
+            ? [{ voiceSessionId: candidate.voiceSessionId, proof }]
+            : [];
+        }),
+      },
+      requestId,
+    );
+  }
+
+  @Post("sessions/:sessionId/pbx-carrier-recovery")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async bindPbxCarrierRecovery(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: PbxCarrierRecoveryProof,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const proof = readPbxCarrierRecoveryProof(body);
+    if (!proof)
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "A valid PBX instance binding is required.",
+      );
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.bindPbxCarrierRecovery({
+      voiceSessionId: sessionId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      principalId: claims.servicePrincipalId,
+      carrierChannelId: proof.carrierChannelId,
+      proof,
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/pbx-handoff-carrier-close")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async closePbxHandoffCarrier(
+    @Param("sessionId") sessionId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      carrierChannelId: string;
+      carrierLegId: string;
+      occurredAt: string;
+      recovery?: PbxCarrierRecoveryProof;
+      observedInstance?: PbxInstanceIdentity;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    if (
+      typeof body?.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim() ||
+      typeof body.carrierLegId !== "string" ||
+      !PBX_CREATED_ID.test(body.carrierLegId) ||
+      typeof body.occurredAt !== "string" ||
+      !Number.isFinite(Date.parse(body.occurredAt))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "A verified carrier-end binding is required.",
+      );
+    }
+    const proof = readPbxCarrierRecoveryProof(body.recovery);
+    const observedInstance =
+      body.observedInstance === undefined
+        ? proof?.instance
+        : readPbxInstance(body.observedInstance);
+    if (
+      (body.recovery !== undefined || body.observedInstance !== undefined) &&
+      (!proof ||
+        !observedInstance ||
+        proof.carrierLegId !== body.carrierLegId ||
+        proof.carrierChannelId !== body.carrierChannelId ||
+        Date.parse(proof.channelCreatedAt) > Date.parse(body.occurredAt))
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX recovery observation.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.closePbxHandoffCarrier({
+      voiceSessionId: sessionId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      carrierChannelId: body.carrierChannelId,
+      carrierLegId: body.carrierLegId,
+      occurredAt: new Date(body.occurredAt).toISOString(),
+      ...(proof && observedInstance
+        ? {
+            recovery: {
+              proof,
+              observedInstance,
+              principalId: claims.servicePrincipalId,
+            },
+          }
+        : {}),
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-drop")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async reportPbxHandoffDrop(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      agentId: string;
+      expectedBridgeAttempt: number;
+      leg: "caller" | "agent";
+      proof: PbxHandoffBridgeProof;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const proof = readPbxHandoffProof(body?.proof);
+    if (
+      !proof ||
+      typeof body.agentId !== "string" ||
+      !body.agentId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1 ||
+      (body.leg !== "caller" && body.leg !== "agent")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX drop binding.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.handlePostBridgeDrop({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      expectedLeaseEpoch: claims.leaseEpoch,
+      expectedSessionVersion: undefined,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+      agentId: body.agentId,
+      hangupReason: body.leg === "caller" ? "caller_hangup" : "callee_hangup",
+      callerStillConnected: body.leg === "agent",
+      pbx: { routeProfileVersion: claims.routeProfileVersion, proof },
+    });
+    return toApiSuccessEnvelope(
+      {
+        redispatched: result.redispatched,
+        sessionClosed: result.sessionClosed,
+      },
+      requestId,
+    );
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-drop-receipt")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async verifyPbxAgentDrop(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body()
+    body: {
+      agentId: string;
+      expectedBridgeAttempt: number;
+      priorLeaseEpoch: number;
+      proof: PbxHandoffBridgeProof;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const proof = readPbxHandoffProof(body?.proof);
+    if (
+      !proof ||
+      typeof body.agentId !== "string" ||
+      !body.agentId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1 ||
+      !Number.isSafeInteger(body.priorLeaseEpoch) ||
+      body.priorLeaseEpoch < 1 ||
+      claims.leaseEpoch !== body.priorLeaseEpoch + 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX drop receipt binding.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.verifyPbxAgentDrop({
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      agentId: body.agentId,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+      priorLeaseEpoch: body.priorLeaseEpoch,
+      carrierChannelId: proof.carrierChannelId,
+      proof,
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  private requirePbxWorkloadPrincipal(
+    identity: BootstrapRequestIdentity | null,
+  ): string {
+    const principalId = identity?.principalId ?? identity?.actorId;
+    if (
+      identity?.actorType !== "system" ||
+      !principalId ||
+      !identity.scopes?.includes("voice:capability:issue")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_DENIED",
+        "PBX handoff verification requires an authenticated voice workload.",
+      );
+    }
+    return principalId;
+  }
+
+  private async authenticatePbxHandoffWorkload(
+    sessionId: string,
+    identity: BootstrapRequestIdentity | null,
+    sessionCapability: string,
+  ) {
+    const principalId = this.requirePbxWorkloadPrincipal(identity);
+    const guard = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityGuard,
+      "voiceCapabilityGuard",
+    );
+    const claims = await guard.authenticate({
+      authorization: sessionCapability,
+    });
+    assertVoiceCapabilityScope(claims, "session_execute");
+    if (
+      claims.voiceSessionId !== sessionId ||
+      claims.servicePrincipalId !== principalId
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Capability belongs to another session or workload.",
+      );
+    }
+    return claims;
   }
 
   /**

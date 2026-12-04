@@ -7,6 +7,9 @@ import type {
   VoicePbxBookingReadbackEvidence,
   VoicePbxRecordedDisclosure,
   VoiceDialogueSnapshotContent,
+  VoiceDialogState,
+  VoiceMediaState,
+  VoiceControlOwner,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
 import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
@@ -126,8 +129,9 @@ export interface GetSessionResult {
     leaseEpoch: number;
     sessionVersion: number;
     inputEpoch?: number;
-    controlOwner?: string;
-    dialogState?: string;
+    controlOwner?: VoiceControlOwner | "coordinator";
+    dialogState?: VoiceDialogState;
+    mediaState?: VoiceMediaState;
     confirmationState?: string;
     commitStatus?: string;
     pendingInput?: boolean;
@@ -312,6 +316,83 @@ export interface RequestHandoffCommand {
 export interface RequestHandoffResult {
   results: ReadonlyArray<unknown>;
 }
+
+export interface PbxHandoffReservation {
+  voiceSessionId: string;
+  carrierChannelId: string;
+  handoffId: string;
+  agentId: string;
+  agentChannelId?: string;
+  endpointName: string;
+  expectedBridgeAttempt: number;
+  expectedSessionVersion: number;
+  leaseEpoch: number;
+}
+
+export interface CompletePbxHandoffCommand {
+  expectedBridgeAttempt: number;
+  expectedSessionVersion: number;
+  agentId: string;
+  proof: {
+    carrierChannelId: string;
+    agentChannelId: string;
+    relayChannelId: string;
+    bridgeId: string;
+    endpointName: string;
+  };
+}
+
+export type PbxHandoffAttempt = Pick<
+  PbxHandoffReservation,
+  "voiceSessionId" | "handoffId" | "agentId" | "expectedBridgeAttempt"
+>;
+
+export interface PbxCarrierRecoveryProof {
+  carrierChannelId: string;
+  carrierLegId: string;
+  channelCreatedAt: string;
+  instance: { entityId: string; startedAt: string; nodeName?: string };
+}
+
+export interface PbxDialPlanProof {
+  carrierChannelId: string;
+  agentChannelId: string;
+  endpointName: string;
+}
+
+export interface PbxDialOriginProof extends PbxDialPlanProof {
+  channelName: string;
+  channelCreatedAt: string;
+}
+
+export type PbxRecoverableHandoff = PbxHandoffAttempt & {
+  leaseEpoch: number;
+  sessionVersion: number;
+} & (
+    | {
+        state: "prepared" | "connected";
+        proof: CompletePbxHandoffCommand["proof"];
+      }
+    | { state: "originated"; proof: PbxDialOriginProof }
+    | { state: "planned"; proof: PbxDialPlanProof }
+  );
+
+type PbxDialFailureEvidence =
+  | {
+      prepared: {
+        sessionVersion: number;
+        proof: CompletePbxHandoffCommand["proof"];
+      };
+    }
+  | { originated: { sessionVersion: number; proof: PbxDialOriginProof } }
+  | { planned: { sessionVersion: number; proof: PbxDialPlanProof } };
+
+export type PbxDialFailure =
+  | "busy"
+  | "no_answer"
+  | "agent_ended"
+  | "unavailable"
+  | "setup_failed";
 
 /** Mirrors `RecordControlEventCommand` (apps/api's
  * `voice-session.service.ts`) minus `voiceSessionId`/`leaseEpoch`, which
@@ -904,6 +985,243 @@ export class VoiceApiClient {
       capabilityToken,
       command,
       signal,
+    );
+  }
+
+  async verifyPbxHandoffOwner(
+    sessionId: string,
+    handoffId: string,
+    capabilityToken: string,
+    command: {
+      agentId: string;
+      carrierChannelId: string;
+      expectedBridgeAttempt: number;
+      proof?: CompletePbxHandoffCommand["proof"];
+    },
+    signal: AbortSignal,
+  ): Promise<{ sessionVersion: number }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-owner/verify`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async bindPbxCarrierRecovery(
+    sessionId: string,
+    capabilityToken: string,
+    proof: PbxCarrierRecoveryProof,
+    signal: AbortSignal,
+  ): Promise<{ bound: boolean }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-carrier-recovery`,
+      proof,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async listPbxCarrierRecovery(
+    instance: PbxCarrierRecoveryProof["instance"],
+    afterHandoffId: string | null,
+    signal: AbortSignal,
+  ): Promise<{
+    candidates: Array<{
+      voiceSessionId: string;
+      proof: PbxCarrierRecoveryProof;
+    }>;
+    nextHandoffId: string | null;
+  }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      "/callcenter/voice/pbx-carrier-recovery",
+      { instance, afterHandoffId },
+      signal,
+    );
+  }
+
+  async closePbxHandoffCarrier(
+    sessionId: string,
+    capabilityToken: string,
+    evidence: {
+      carrierChannelId: string;
+      carrierLegId: string;
+      occurredAt: string;
+      recovery?: PbxCarrierRecoveryProof;
+      observedInstance?: PbxCarrierRecoveryProof["instance"];
+    },
+    signal: AbortSignal,
+  ): Promise<{ sessionClosed: boolean }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-handoff-carrier-close`,
+      evidence,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async readRecoverablePbxHandoff(
+    sessionId: string,
+    capabilityToken: string,
+    carrierChannelId: string,
+    signal: AbortSignal,
+  ): Promise<{ binding: PbxRecoverableHandoff | null }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-handoff-recovery`,
+      { carrierChannelId },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async reservePbxHandoff(
+    sessionId: string,
+    capabilityToken: string,
+    carrierChannelId: string,
+    signal: AbortSignal,
+    agentChannelId?: string,
+  ): Promise<{ reservation: PbxHandoffReservation | null }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/pbx-handoff-reservation`,
+      {
+        carrierChannelId,
+        ...(agentChannelId !== undefined ? { agentChannelId } : {}),
+      },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async recordPbxDialOrigin(
+    reservation: PbxHandoffReservation,
+    capabilityToken: string,
+    proof: PbxDialOriginProof,
+    signal: AbortSignal,
+  ): Promise<{ recorded: true }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-dial-origin`,
+      {
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        expectedSessionVersion: reservation.expectedSessionVersion,
+        agentId: reservation.agentId,
+        proof,
+      },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async preparePbxHandoffCompletion(
+    sessionId: string,
+    handoffId: string,
+    capabilityToken: string,
+    command: CompletePbxHandoffCommand,
+    signal: AbortSignal,
+  ): Promise<{ prepared: true }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-completion-prepare`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async completePbxHandoff(
+    sessionId: string,
+    handoffId: string,
+    capabilityToken: string,
+    command: CompletePbxHandoffCommand,
+    signal: AbortSignal,
+  ): Promise<{ sessionVersion: number; leaseEpoch: number }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-completion`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async reportPbxDialFailure(
+    reservation: PbxHandoffAttempt & { carrierChannelId: string },
+    capabilityToken: string,
+    reason: PbxDialFailure,
+    signal: AbortSignal,
+    evidence?: PbxDialFailureEvidence,
+  ): Promise<{ status: "unanswered" }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-dial-failure`,
+      {
+        agentId: reservation.agentId,
+        carrierChannelId: reservation.carrierChannelId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        reason,
+        ...evidence,
+      },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async reportPbxHandoffDrop(
+    reservation: PbxHandoffAttempt,
+    capabilityToken: string,
+    proof: CompletePbxHandoffCommand["proof"],
+    leg: "caller" | "agent",
+    signal: AbortSignal,
+  ): Promise<{ redispatched: boolean; sessionClosed: boolean }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-drop`,
+      {
+        agentId: reservation.agentId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        leg,
+        proof,
+      },
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async verifyPbxAgentDrop(
+    reservation: PbxHandoffAttempt,
+    capabilityToken: string,
+    proof: CompletePbxHandoffCommand["proof"],
+    priorLeaseEpoch: number,
+    signal: AbortSignal,
+  ): Promise<{ redispatched: true }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-drop-receipt`,
+      {
+        agentId: reservation.agentId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        priorLeaseEpoch,
+        proof,
+      },
+      signal,
+      undefined,
+      capabilityToken,
     );
   }
 

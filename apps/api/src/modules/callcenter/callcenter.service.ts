@@ -544,17 +544,7 @@ export class CallcenterService implements OnModuleInit {
     persistedSession?: CallSessionRecord,
   ) {
     const rawSession = persistedSession ?? this.requireSession(callId);
-    if (
-      identity?.tenantId &&
-      (rawSession as any).brandId &&
-      (rawSession as any).brandId !== identity.tenantId
-    ) {
-      throw new ApiRequestError(
-        HttpStatus.FORBIDDEN,
-        "UNAUTHORIZED_BRAND",
-        `Access to call session '${callId}' under brand '${(rawSession as any).brandId}' is not authorized.`,
-      );
-    }
+    this.assertCallSessionBrand(rawSession, identity);
 
     const isTenant =
       identity?.realm === "tenant" ||
@@ -1650,53 +1640,105 @@ export class CallcenterService implements OnModuleInit {
     callId: string,
     command: { operatorId: string; reason?: string },
     requestId?: string,
+    identity?: EvidenceAccessIdentity | null,
   ) {
-    const session = this.requireSession(callId);
-    if (session.status === "closed") {
-      throw new ApiRequestError(
-        HttpStatus.CONFLICT,
-        "SESSION_CLOSED",
-        `Cannot takeover closed call session '${callId}'.`,
-      );
-    }
+    return this.runPhoneSessionWrite(callId, async (write) => {
+      const current = write
+        ? this.requireWriteSession(callId, write)
+        : this.requireSession(callId);
+      this.assertCallSessionBrand(current, identity);
+      if (current.status === "closed") {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "SESSION_CLOSED",
+          `Cannot takeover closed call session '${callId}'.`,
+        );
+      }
 
-    session.agentId = command.operatorId;
-    this.addFlag(session, "human_takeover");
-    this.removeFlag(session, "ai_session_autonomous");
-    this.persistSessions([session], "takeover_ai_session");
+      if (
+        identity &&
+        write &&
+        (current as CallSessionRecord & { sourceChannel?: string })
+          .sourceChannel === "voice_agent"
+      ) {
+        const voice = await this.voiceBookingRepository?.findSessionByCallId(
+          callId,
+          write.executor,
+        );
+        const scope =
+          voice &&
+          (await this.voiceBookingRepository?.findResourceScopeById(
+            voice.resourceScopeId,
+            write.executor,
+          ));
+        if (
+          !scope ||
+          scope.status !== "active" ||
+          (identity.tenantId && scope.brandId !== identity.tenantId)
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.FORBIDDEN,
+            "UNAUTHORIZED_BRAND",
+            "The voice call is outside the operator's active scope.",
+          );
+        }
+      }
 
-    if (this.voiceHandoffQueueService) {
-      try {
-        // The shared, durable queue (CALLCENTER-AI-ASSIST-20261111) marks the
-        // AI's waiting handoff as taken by this operator.
-        await this.voiceHandoffQueueService.claimSession({
+      await this.voiceHandoffQueueService?.claimSession(
+        {
           callId,
           operatorId: command.operatorId,
-        });
-      } catch {
-        // Voice handoff queue sync fallback
-      }
-    }
-
-    this.recordAudit(
-      {
-        actorId: command.operatorId,
-        actorType: "ops_user",
-        tenantId: null,
-        moduleName: "callcenter",
-        actionName: "takeover_ai_session",
-        resourceType: "call_session",
-        resourceId: session.callId,
-        newValuesSummary: {
-          callId: session.callId,
-          operatorId: command.operatorId,
-          reason: command.reason ?? "human_takeover",
         },
-      },
-      requestId,
-    );
+        write?.executor,
+      );
 
-    return this.cloneSession(session);
+      const session = this.cloneSession(current);
+      session.agentId = command.operatorId;
+      this.addFlag(session, "human_takeover");
+      this.removeFlag(session, "ai_session_autonomous");
+      return this.finishPhoneSessionMutation(
+        session,
+        write,
+        "takeover_ai_session",
+        () => {
+          this.recordAudit(
+            {
+              actorId: command.operatorId,
+              actorType:
+                (identity?.actorType as
+                  | AuditLogRecord["actorType"]
+                  | undefined) ?? "ops_user",
+              tenantId: identity?.tenantId ?? null,
+              moduleName: "callcenter",
+              actionName: "takeover_ai_session",
+              resourceType: "call_session",
+              resourceId: session.callId,
+              newValuesSummary: {
+                callId: session.callId,
+                operatorId: command.operatorId,
+                reason: command.reason ?? "human_takeover",
+              },
+            },
+            requestId,
+          );
+        },
+        () => {},
+      );
+    });
+  }
+
+  private assertCallSessionBrand(
+    session: CallSessionRecord,
+    identity?: EvidenceAccessIdentity | null,
+  ): void {
+    const { brandId } = session as CallSessionRecord & { brandId?: string };
+    if (identity?.tenantId && brandId && brandId !== identity.tenantId) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "UNAUTHORIZED_BRAND",
+        `Access to call session '${session.callId}' under brand '${brandId}' is not authorized.`,
+      );
+    }
   }
 
   linkOrderToCallSession(
