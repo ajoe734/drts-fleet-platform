@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -28,6 +28,7 @@ import {
 import {
   StasisCallController,
   type PbxAdmissionPort,
+  type PbxCarrierDtmfEvent,
   type PbxCarrierEnded,
   type PbxRecordingAttacher,
   type PbxRecordingNoticeTime,
@@ -91,6 +92,20 @@ interface HandoffRelay {
   close: (relayLost?: boolean) => void;
 }
 
+export interface PbxHandoffCallbackPrompt {
+  offerId: string;
+  audioSha256: string;
+  format: string;
+  audio: Uint8Array;
+}
+
+export interface PbxHandoffCallbackConsent {
+  offerId: string;
+  audioSha256: string;
+  playback: PbxPlaybackBoundary & PbxRecordingNoticeTime;
+  input: PbxCarrierDtmfEvent;
+}
+
 function handoffBridgeProof(
   leg: PbxAnsweredAgentLeg,
   prepared: PbxPreparedAgentBridge,
@@ -125,6 +140,7 @@ export class PbxGateway extends EventEmitter {
   private readonly handoffMedia = new Map<string, HandoffRelay>();
   private readonly carrierHandoff = new Map<string, HandoffRelay | null>();
   private readonly reservedAnswers = new WeakMap<PbxAnsweredAgentLeg, PbxHandoffReservation>();
+  private readonly callbackEligibleAttempts = new WeakSet<PbxHandoffReservation>();
   private readonly handoffLifetime = new AbortController();
   private readonly pendingRetiredHandoffs = new Set<HandoffRelay>();
   private readonly pendingCarrierClosures = new Set<string>();
@@ -595,7 +611,109 @@ export class PbxGateway extends EventEmitter {
       // Keep the reservation in flight while the recorded agent remains.
       return { status: "unassigned" };
     }
+    if (dial.status === "busy" || dial.status === "no_answer") this.callbackEligibleAttempts.add(boundReservation);
     return { ...dial, reservation: boundReservation };
+  }
+
+  async collectHandoffCallbackConsent(
+    reservation: PbxHandoffReservation,
+    prompt: PbxHandoffCallbackPrompt,
+    signal: AbortSignal,
+  ): Promise<PbxHandoffCallbackConsent | undefined> {
+    const { voiceSessionId: sessionId, carrierChannelId } = reservation;
+    const { offerId, audioSha256 } = prompt;
+    const carrierLegId = this.controller.getHandoffCarrierLeg(sessionId, carrierChannelId);
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const carrier = connectionId ? this.startedCarrierMedia.get(connectionId) : undefined;
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (!carrierLegId || !connectionId || !carrier || !socket || signal.aborted ||
+        this.carrierHandoff.get(connectionId) !== null || !this.callbackEligibleAttempts.has(reservation) ||
+        !offerId || prompt.format !== carrier.format || prompt.audio.byteLength === 0 ||
+        prompt.audio.byteLength > 1024 * 1024 || prompt.audio.byteLength % carrier.optimalFrameSize !== 0) return;
+    const audio = Uint8Array.from(prompt.audio);
+    if (createHash("sha256").update(audio).digest("hex") !== audioSha256) return;
+    this.callbackEligibleAttempts.delete(reservation);
+    const closed = new AbortController();
+    const deadline = AbortSignal.any([signal, closed.signal, AbortSignal.timeout(24_000)]);
+    const stillOwnsSocket = () => this.sessionToConnection.get(sessionId) === connectionId &&
+      this.mediaSockets.get(connectionId) === socket && this.carrierHandoff.get(connectionId) === null &&
+      this.controller.getHandoffCarrierLeg(sessionId, carrierChannelId) === carrierLegId;
+    const current = () => !deadline.aborted && stillOwnsSocket();
+    const close = (event: { sessionId?: string }) => {
+      if (event.sessionId === sessionId) closed.abort();
+    };
+    const events: PbxCarrierDtmfEvent[] = [];
+    let nextInput: (() => void) | undefined;
+    const capture = (input: PbxCarrierDtmfEvent) => {
+      if (input.sessionId !== sessionId || input.carrierChannelId !== carrierChannelId ||
+          input.carrierLegId !== carrierLegId || (input.digit !== "1" && input.digit !== "2")) return;
+      if (events.length >= 16) events.shift();
+      events.push(input);
+      nextInput?.();
+    };
+    this.on("media.closed", close);
+    this.on("call.carrier_dtmf", capture);
+    let fence: PbxPlaybackFence | undefined;
+    let played = false;
+    try {
+      socket.flush();
+      fence = socket.capturePlaybackFence();
+      const playbackDeadline = AbortSignal.any([deadline, AbortSignal.timeout(12_000)]);
+      for (let offset = 0; offset < audio.length; offset += carrier.optimalFrameSize) {
+        if (!current()) return;
+        await this.sendCallbackPromptFrame(socket, audio.subarray(offset, offset + carrier.optimalFrameSize), playbackDeadline);
+      }
+      const marker = await socket.awaitPlaybackBoundary(fence, playbackDeadline);
+      const observation = await this.controller.observeRecordingNoticeTime(sessionId, carrierLegId, playbackDeadline);
+      if (!current() || !socket.isPlaybackFenceCurrent(fence) || !observation.asteriskId) return;
+      played = true;
+      const answerDeadline = AbortSignal.any([deadline, AbortSignal.timeout(12_000)]);
+      const afterPrompt = () => events.find((input) => input.asteriskId === observation.asteriskId &&
+        Date.parse(input.occurredAt) - input.durationMs > Date.parse(observation.occurredAt));
+      const answer = afterPrompt() ?? await new Promise<PbxCarrierDtmfEvent | undefined>((resolve) => {
+        if (answerDeadline.aborted) return resolve(undefined);
+        const abort = () => resolve(undefined);
+        answerDeadline.addEventListener("abort", abort, { once: true });
+        nextInput = () => {
+          const input = afterPrompt();
+          if (!input) return;
+          answerDeadline.removeEventListener("abort", abort);
+          resolve(input);
+        };
+      });
+      if (answer?.digit === "1" && current() && socket.isPlaybackFenceCurrent(fence) && !answerDeadline.aborted) {
+        return { offerId, audioSha256, playback: { ...marker, ...observation }, input: answer };
+      }
+    } catch {
+      // Incomplete playback or an unverified input cannot authorise callback.
+    } finally {
+      this.off("media.closed", close);
+      this.off("call.carrier_dtmf", capture);
+      if (!played && fence && stillOwnsSocket() && socket.isPlaybackFenceCurrent(fence)) {
+        try { socket.flush(); } catch { /* The transport already closed. */ }
+      }
+    }
+  }
+
+  private async sendCallbackPromptFrame(
+    socket: ExternalMediaSocket,
+    frame: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: unknown) => {
+        signal.removeEventListener("abort", abort);
+        if (error) reject(error); else resolve();
+      };
+      const abort = () => finish(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        socket.sendAudio(frame, () => finish(), () => finish(new Error("pbx_callback_prompt_frame_discarded")));
+      } catch (error) {
+        finish(error);
+      }
+    });
   }
 
   verifyHumanHandoffLeg(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {

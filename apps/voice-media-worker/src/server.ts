@@ -32,7 +32,7 @@ import { createNativeDialogueInputStarter } from "./server/native-dialogue-input
 import type { VoiceDialogueProvider } from "./dialogue/voice-dialogue-provider";
 import { createPbxBookingReadbackPlayer } from "./server/pbx-booking-readback";
 import { createPbxBookingCompleter } from "./server/pbx-booking-completion";
-import { attachPbxRecordingConsent } from "./server/pbx-recording-consent";
+import { attachPbxRecordingConsent, createPbxCallbackPort } from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
 import {
   attachNativeVoiceCallBridge,
@@ -427,8 +427,10 @@ async function main(
           : {}),
       })
     : undefined;
+  const callbackDirectory = process.env.VOICE_PBX_CALLBACK_NOTICE_DIR?.trim();
   const closeHandoffWorker = pbxGateway && voiceApiClient
-    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient)
+    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient,
+        callbackDirectory ? createPbxCallbackPort(voiceApiClient, callbackDirectory) : undefined)
     : undefined;
 
   const server = new MediaWorkerServer({

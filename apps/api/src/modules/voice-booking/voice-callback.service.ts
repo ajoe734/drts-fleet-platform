@@ -143,6 +143,26 @@ export interface CreateVoiceCallbackDurableInput {
   dueAt?: string | null | undefined;
 }
 
+/** Internal input after the PBX offer and affirmative carrier proof have been
+ * authenticated by the handoff coordinator. The Ops controller never receives it. */
+export interface CreatePbxCallbackInput {
+  voiceSessionId: string;
+  resourceScopeId: string;
+  handoffId: string;
+  bridgeAttempt: number;
+  callerRevision: number;
+  consentRef: string;
+  consentProofHash: string;
+  scheduledAt: string;
+  dueAt: string;
+  authoriseHandoff: (executor: VoiceQueryExecutor) => Promise<void>;
+}
+
+interface PbxCallbackContact {
+  callerRevision: number;
+  authoriseHandoff: CreatePbxCallbackInput["authoriseHandoff"];
+}
+
 export interface ClaimVoiceCallbackInput {
   taskId: string;
   operatorId: string;
@@ -1280,6 +1300,16 @@ export class VoiceCallbackService {
     );
   }
 
+  private assertPbxCallbackWindow(task: VoiceCallbackTaskRecord, now: number): number | undefined {
+    if (!task.actionKey.startsWith(`${task.voiceSessionId}:pbx_callback:`)) return;
+    const startsAt = Date.parse(task.scheduledAt ?? "");
+    const endsAt = Date.parse(task.dueAt);
+    if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || now < startsAt || now >= endsAt) {
+      throw new ApiRequestError(409, "CALLBACK_CONSENT_WINDOW_CLOSED", "A new callback attempt requires the agreed time window.");
+    }
+    return endsAt;
+  }
+
   private async claimDbTask(
     input: ClaimVoiceCallbackInput,
     task: VoiceCallbackTaskRecord,
@@ -1287,6 +1317,7 @@ export class VoiceCallbackService {
   ): Promise<VoiceCallbackTaskRecord> {
     this.assertMutableDbTask(task, input.expectedVersion);
     const now = new Date();
+    const consentEndsAt = this.assertPbxCallbackWindow(task, now.getTime());
     if (
       task.assignedOperatorId &&
       task.assignedOperatorId !== input.operatorId &&
@@ -1299,9 +1330,8 @@ export class VoiceCallbackService {
         `Task is currently claimed by operator '${task.assignedOperatorId}'.`,
       );
     }
-    const expiresAt = new Date(
-      now.getTime() + (input.leaseDurationMs ?? 300000),
-    ).toISOString();
+    const requestedExpiresAt = now.getTime() + (input.leaseDurationMs ?? 300000);
+    const expiresAt = new Date(Math.min(requestedExpiresAt, consentEndsAt ?? requestedExpiresAt)).toISOString();
     await tx.query(
       "UPDATE voice.callback_task SET status = 'claimed', owner_claim_lease = $2, version = version + 1, updated_at = now() WHERE task_id = $1",
       [input.taskId, `${input.operatorId}:${expiresAt}`],
@@ -1327,6 +1357,7 @@ export class VoiceCallbackService {
     attempt: VoiceCallbackAttemptRecord;
   }> {
     this.assertMutableDbTask(task, input.expectedVersion);
+    this.assertPbxCallbackWindow(task, Date.now());
     const numbers = await tx.query<{ next_number: number }>(
       "SELECT COALESCE(MAX(attempt_number), 0) + 1 AS next_number FROM voice.callback_attempt WHERE task_id = $1",
       [input.taskId],
@@ -1624,7 +1655,27 @@ export class VoiceCallbackService {
    * Legacy rows without a saved command retain their task identity; no command
    * receipt or missing consent is fabricated for them.
    */
-  async createCallbackDurable(input: CreateVoiceCallbackDurableInput): Promise<{
+  createCallbackDurable(input: CreateVoiceCallbackDurableInput) {
+    return this.persistCallback(input);
+  }
+
+  createPbxCallback(input: CreatePbxCallbackInput) {
+    const { voiceSessionId, handoffId, bridgeAttempt, resourceScopeId, consentRef, consentProofHash, scheduledAt, dueAt } = input;
+    if (!voiceSessionId || !handoffId || !resourceScopeId || !Number.isSafeInteger(bridgeAttempt) || bridgeAttempt < 1 ||
+        !Number.isSafeInteger(input.callerRevision) || input.callerRevision < 1 || !consentRef.trim() ||
+        !/^[a-f0-9]{64}$/.test(consentProofHash) || !Number.isFinite(Date.parse(scheduledAt)) ||
+        !Number.isFinite(Date.parse(dueAt)) || Date.parse(dueAt) <= Date.parse(scheduledAt)) {
+      throw new ApiRequestError(400, "CALLBACK_CONSENT_REQUIRED", "A confirmed PBX offer, recipient, and callback window are required.");
+    }
+    return this.persistCallback({
+      voiceSessionId, resourceScopeId,
+      actionKey: `${voiceSessionId}:pbx_callback:${handoffId}:${bridgeAttempt}`,
+      consentRef, consentSnapshotHash: consentProofHash,
+      reason: "pbx_unanswered_callback_opt_in", scheduledAt, dueAt,
+    }, { callerRevision: input.callerRevision, authoriseHandoff: input.authoriseHandoff });
+  }
+
+  private async persistCallback(input: CreateVoiceCallbackDurableInput, pbx?: PbxCallbackContact): Promise<{
     task: VoiceCallbackTaskRecord;
     receipt: CallbackCommandReceipt | null;
     replayed: boolean;
@@ -1643,7 +1694,7 @@ export class VoiceCallbackService {
       );
     }
     const contactPhoneEncrypted = input.contactPhoneEncrypted?.trim();
-    if (!contactPhoneEncrypted && input.contactRevisionNumber === undefined) {
+    if (!pbx && !contactPhoneEncrypted && input.contactRevisionNumber === undefined) {
       throw new ApiRequestError(
         400,
         "INVALID_CONTACT_PHONE",
@@ -1652,7 +1703,10 @@ export class VoiceCallbackService {
     }
     const actionKey =
       input.actionKey?.trim() || `${input.voiceSessionId}:create_callback`;
-    const payloadHash = this.callbackCreatePayloadHash(input);
+    const requestHash = this.callbackCreatePayloadHash(input);
+    const payloadHash = pbx
+      ? this.sha256(JSON.stringify([requestHash, pbx.callerRevision]))
+      : requestHash;
     const previous = await this.replayDbCallbackCreate(actionKey, payloadHash);
     if (previous) return previous;
 
@@ -1660,12 +1714,25 @@ export class VoiceCallbackService {
     const client = await db.connect();
     try {
       await client.query("BEGIN");
+      // Queue before session matches the ownership-transfer lock order.
+      if (pbx) await pbx.authoriseHandoff(client);
       // Serialize contact selection with role writers on the original session lock.
-      await this.sessionRepository?.findSessionById(
+      const session = await this.sessionRepository?.findSessionById(
         input.voiceSessionId,
         client,
         true,
       );
+      let requestedContactRevision = input.contactRevisionNumber;
+      if (pbx) {
+        if (!this.contactService || !session || session.resourceScopeId !== input.resourceScopeId ||
+            session.mediaState !== "active" || session.dialogState !== "handoff_pending" ||
+            (session.controlOwner !== "coordinator" && session.controlOwner !== "handoff")) {
+          throw new ApiRequestError(409, "VOICE_SESSION_NOT_OWNER", "The PBX callback no longer has a current handoff.");
+        }
+        requestedContactRevision = await this.contactService.bindPbxCallbackCaller(
+          input.voiceSessionId, pbx.callerRevision, input.consentRef!, client,
+        );
+      }
       const effective = await this.contactService?.getEffectiveContactsDurable(
         input.voiceSessionId,
         client,
@@ -1688,7 +1755,7 @@ export class VoiceCallbackService {
         }
         bindRevisionNumber = effective.callbackRecipientRevisionNumber;
         if (
-          input.contactRevisionNumber !== bindRevisionNumber ||
+          requestedContactRevision !== bindRevisionNumber ||
           input.consentRef !== effective.callbackRecipientConsentRef
         ) {
           throw new ApiRequestError(
@@ -1727,6 +1794,7 @@ export class VoiceCallbackService {
             role: effective.callbackRecipientRole,
             phone: effective.callbackRecipient.phone,
             consentRef: effective.callbackRecipientConsentRef,
+            ...(pbx ? { providerProofHash: consentSnapshotHash } : {}),
           }),
         );
       }
@@ -1786,9 +1854,12 @@ export class VoiceCallbackService {
       };
     } catch (error: unknown) {
       await client.query("ROLLBACK").catch(() => {});
-      if ((error as { code?: string }).code !== "23505") throw error;
-      const replay = await this.replayDbCallbackCreate(actionKey, payloadHash);
-      if (replay) return replay;
+      const conflict = (error as { code?: string }).code === "23505";
+      if (pbx || conflict) {
+        const replay = await this.replayDbCallbackCreate(actionKey, payloadHash);
+        if (replay) return replay;
+      }
+      if (!conflict) throw error;
 
       const active = await db.query<CallbackDbTaskRow>(
         `SELECT * FROM voice.callback_task WHERE voice_session_id = $1
