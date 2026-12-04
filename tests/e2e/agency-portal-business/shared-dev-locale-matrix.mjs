@@ -1515,12 +1515,48 @@ export async function narrowShellViewport(
   if (requireLogout) {
     const logout = page.getByRole("button", { name: /^(登出|Sign out)$/ });
     const logoutFocus = await focusedVisibleInBounds(page, logout);
+    const { focused, outlineVisible, inBounds } = logoutFocus;
     check(
-      logoutFocus.focused && logoutFocus.outlineVisible && logoutFocus.inBounds,
-      "logout-button-not-visible-or-focusable-in-viewport",
+      focused && outlineVisible && inBounds,
+      `logout-focus-f${Number(Boolean(focused))}-o${Number(Boolean(outlineVisible))}-b${Number(Boolean(inBounds))}`,
     );
     facts.logoutVisible = true;
   }
+  return facts;
+}
+
+// Keep receipt reasons short and finite. Native browser errors may include
+// request details that the hosted receipt must not persist.
+function narrowViewportFailureCode(error) {
+  const reason = error instanceof Error ? error.message : "";
+  if (reason === "page-horizontal-overflow-at-width") return "overflow";
+  if (reason === "language-switch-not-visible-or-focusable-in-viewport")
+    return "language-focus";
+  if (/^logout-focus-f[01]-o[01]-b[01]$/.test(reason)) return reason;
+  return "browser";
+}
+
+export async function authenticatedNarrowShellViewports(page) {
+  const facts = {};
+  const outcomes = [];
+  // A failure at the first width must not hide the second observed width.
+  for (const width of [360, 768]) {
+    try {
+      facts[`narrow${width}`] = await narrowShellViewport(page, width, {
+        requireLogout: true,
+      });
+      outcomes.push(`${width}-ok`);
+    } catch (error) {
+      outcomes.push(`${width}-${narrowViewportFailureCode(error)}`);
+    }
+  }
+  const receipt = `narrow-${outcomes.join("-")}`;
+  try {
+    await page.setViewportSize({ width: 1280, height: 900 });
+  } catch {
+    throw new Error(`${receipt}-restore-failed`);
+  }
+  check(facts.narrow360 && facts.narrow768, receipt);
   return facts;
 }
 
