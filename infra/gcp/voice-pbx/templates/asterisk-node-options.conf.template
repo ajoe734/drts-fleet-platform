@@ -1,0 +1,3 @@
+; Include this file after the existing [options] category in asterisk.conf.
+[options](+)
+systemname = {{PBX_SYSTEM_NAME}}
