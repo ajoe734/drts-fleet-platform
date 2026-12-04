@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Injectable, Logger, Optional } from "@nestjs/common";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -21,6 +21,8 @@ import {
   type VoiceQueryExecutor,
 } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
+import { VoiceCallbackService } from "./voice-callback.service";
+import { VoiceContactService } from "./voice-contact.service";
 
 export interface HandoffDraftSummary {
   draftVersion: number;
@@ -315,6 +317,93 @@ function handoffSummaryFields(summary: unknown): Record<string, unknown> {
     : {};
 }
 
+type PbxCallbackBinding = VerifyPbxHandoffOwnerCommand & { servicePrincipalId: string };
+
+interface PbxCallbackPolicy {
+  brandId: string;
+  routeProfileVersion: number;
+  policyId: string;
+  audioSha256: string;
+  format: string;
+  windowSeconds: number;
+}
+
+interface StoredPbxCallbackOffer {
+  offerId: string;
+  carrierLegId: string;
+  callerRevision: number;
+  agentId: string;
+  servicePrincipalId: string;
+  bridgeAttempt: number;
+  leaseEpoch: number;
+  issuedAt: number;
+  expiresAt: number;
+  policy: PbxCallbackPolicy;
+}
+
+export interface PbxCallbackConsentEvidence {
+  offerId: string;
+  audioSha256: string;
+  playback: {
+    sessionId: string;
+    carrierChannelId: string;
+    carrierLegId: string;
+    markerId: string;
+    occurredAt: string;
+    asteriskId: string;
+  };
+  input: {
+    sessionId: string;
+    carrierChannelId: string;
+    carrierLegId: string;
+    sourceEventId: string;
+    digit: "1";
+    durationMs: number;
+    occurredAt: string;
+    asteriskId: string;
+  };
+}
+
+function pbxCallbackPolicy(brandId: string, routeProfileVersion: number): PbxCallbackPolicy | undefined {
+  try {
+    const configured: unknown = JSON.parse(process.env.VOICE_PBX_CALLBACK_OFFER_POLICIES ?? "[]");
+    if (!Array.isArray(configured)) return;
+    const matches = configured.filter((row: Partial<PbxCallbackPolicy> | null) =>
+      row?.brandId === brandId && row.routeProfileVersion === routeProfileVersion);
+    if (matches.length !== 1) return;
+    const row = matches[0] as Partial<PbxCallbackPolicy>;
+    if (typeof row.policyId !== "string" || !row.policyId.trim() ||
+        typeof row.audioSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.audioSha256) ||
+        (row.format !== "ulaw" && row.format !== "alaw") ||
+        typeof row.windowSeconds !== "number" || !Number.isSafeInteger(row.windowSeconds) ||
+        row.windowSeconds < 60 || row.windowSeconds > 3_600) return;
+    return { brandId, routeProfileVersion, policyId: row.policyId,
+      audioSha256: row.audioSha256, format: row.format, windowSeconds: row.windowSeconds };
+  } catch {
+    return;
+  }
+}
+
+function storedPbxCallbackOffer(item: HandoffQueueItem): StoredPbxCallbackOffer | undefined {
+  const offer = handoffSummaryFields(handoffSummaryFields(item.summary).pbxCallbackOffer);
+  const policy = handoffSummaryFields(offer.policy);
+  if (typeof offer.offerId !== "string" || typeof offer.carrierLegId !== "string" ||
+      typeof offer.callerRevision !== "number" || typeof offer.agentId !== "string" ||
+      typeof offer.servicePrincipalId !== "string" || typeof offer.bridgeAttempt !== "number" ||
+      typeof offer.leaseEpoch !== "number" || typeof offer.issuedAt !== "number" ||
+      typeof offer.expiresAt !== "number" || typeof policy.policyId !== "string" ||
+      typeof policy.brandId !== "string" || typeof policy.routeProfileVersion !== "number" ||
+      typeof policy.audioSha256 !== "string" || typeof policy.format !== "string" ||
+      typeof policy.windowSeconds !== "number") return;
+  return {
+    offerId: offer.offerId, carrierLegId: offer.carrierLegId, callerRevision: offer.callerRevision,
+    agentId: offer.agentId, servicePrincipalId: offer.servicePrincipalId, bridgeAttempt: offer.bridgeAttempt,
+    leaseEpoch: offer.leaseEpoch, issuedAt: offer.issuedAt, expiresAt: offer.expiresAt,
+    policy: { policyId: policy.policyId, brandId: policy.brandId, routeProfileVersion: policy.routeProfileVersion,
+      audioSha256: policy.audioSha256, format: policy.format, windowSeconds: policy.windowSeconds },
+  };
+}
+
 export interface PostBridgeDropCommand {
   voiceSessionId: string;
   handoffId: string;
@@ -369,6 +458,8 @@ export class VoiceHandoffService {
     private readonly handoffQueueService: VoiceHandoffQueueService,
     @Optional() private readonly auditService?: AuditNotificationService,
     @Optional() private readonly assistService?: CallcenterAssistService,
+    @Optional() private readonly callbackService?: VoiceCallbackService,
+    @Optional() private readonly contactService?: VoiceContactService,
   ) {}
 
   /**
@@ -1456,6 +1547,100 @@ export class VoiceHandoffService {
         }
       },
     );
+  }
+
+  private async currentPbxCallback(
+    item: HandoffQueueItem,
+    binding: PbxCallbackBinding,
+    executor: VoiceQueryExecutor | undefined,
+  ) {
+    if (!executor) throw new ApiRequestError(503, "VOICE_API_UNREACHABLE", "Durable PBX callback requires storage.");
+    const session = await this.sessionRepository.findSessionById(binding.voiceSessionId, executor, true);
+    if (!matchesActivePbxSession(session, item, binding) ||
+        (session.controlOwner !== "handoff" && session.controlOwner !== "coordinator") ||
+        session.dialogState !== "handoff_pending" || item.status !== "unanswered" ||
+        (item.lastError !== "pbx_dial:busy" && item.lastError !== "pbx_dial:no_answer") ||
+        item.assignedAgentId !== binding.agentId || item.bridgeAttempts !== binding.expectedBridgeAttempt) {
+      throw new ApiRequestError(409, "VOICE_HANDOFF_IDENTITY_MISMATCH", "Callback requires the matching unanswered PBX attempt.");
+    }
+    const carrierLegId = await findHandoffCarrierLeg(session, executor);
+    const scope = await this.bookingRepository.findResourceScopeById(session.resourceScopeId, executor);
+    const policy = scope?.status === "active" ? pbxCallbackPolicy(scope.brandId, session.routeProfileVersion) : undefined;
+    return { carrierLegId, policy };
+  }
+
+  async offerPbxCallback(binding: PbxCallbackBinding): Promise<{ offerId: string; audioSha256: string; format: string } | null> {
+    if (!this.callbackService || !this.contactService) return null;
+    const contacts = this.contactService;
+    return this.handoffQueueService.updateSummaryWith(binding.handoffId, async (item, executor) => {
+      const { carrierLegId, policy } = await this.currentPbxCallback(item, binding, executor);
+      if (!carrierLegId || !policy || !executor) return { result: null };
+      const summary = handoffSummaryFields(item.summary);
+      if (summary.pbxCallbackConsent) return { result: null };
+      const existing = storedPbxCallbackOffer(item);
+      if (existing?.bridgeAttempt === binding.expectedBridgeAttempt) {
+        if (existing.expiresAt <= Date.now() || existing.leaseEpoch !== binding.leaseEpoch ||
+            existing.carrierLegId !== carrierLegId || existing.servicePrincipalId !== binding.servicePrincipalId ||
+            existing.agentId !== binding.agentId || !isDeepStrictEqual(existing.policy, policy)) return { result: null };
+        return { result: { offerId: existing.offerId, audioSha256: policy.audioSha256, format: policy.format } };
+      }
+      const effective = await contacts.getEffectiveContactsDurable(binding.voiceSessionId, executor);
+      const callerRevision = effective?.activeRevisions.caller?.revision;
+      if (callerRevision === undefined) return { result: null };
+      const issuedAt = Date.now();
+      const offer: StoredPbxCallbackOffer = {
+        offerId: randomUUID(), carrierLegId, callerRevision, agentId: binding.agentId,
+        servicePrincipalId: binding.servicePrincipalId, bridgeAttempt: binding.expectedBridgeAttempt,
+        leaseEpoch: binding.leaseEpoch, issuedAt, expiresAt: issuedAt + 45_000, policy,
+      };
+      return {
+        result: { offerId: offer.offerId, audioSha256: policy.audioSha256, format: policy.format },
+        summary: { ...summary, pbxCallbackOffer: offer },
+      };
+    });
+  }
+
+  async acceptPbxCallback(binding: PbxCallbackBinding, evidence: PbxCallbackConsentEvidence) {
+    if (!this.callbackService) throw new ApiRequestError(503, "VOICE_API_UNREACHABLE", "PBX callback storage is unavailable.");
+    const item = await this.handoffQueueService.getHandoffItem(binding.handoffId);
+    const offer = item ? storedPbxCallbackOffer(item) : undefined;
+    const { playback, input } = evidence;
+    const playedAt = Date.parse(playback.occurredAt);
+    const answeredAt = Date.parse(input.occurredAt);
+    if (!item || item.voiceSessionId !== binding.voiceSessionId || item.resourceScopeId !== binding.resourceScopeId ||
+        !offer || evidence.offerId !== offer.offerId || evidence.audioSha256 !== offer.policy.audioSha256 ||
+        offer.bridgeAttempt !== binding.expectedBridgeAttempt || offer.agentId !== binding.agentId ||
+        offer.servicePrincipalId !== binding.servicePrincipalId || binding.leaseEpoch < offer.leaseEpoch ||
+        offer.policy.routeProfileVersion !== binding.routeProfileVersion ||
+        [playback, input].some((event) => event.sessionId !== binding.voiceSessionId ||
+          event.carrierChannelId !== binding.carrierChannelId || event.carrierLegId !== offer.carrierLegId) ||
+        playback.asteriskId !== input.asteriskId || !Number.isFinite(playedAt) || !Number.isFinite(answeredAt) ||
+        playedAt < offer.issuedAt - 2_000 || answeredAt > offer.expiresAt || answeredAt > Date.now() + 2_000 ||
+        answeredAt - input.durationMs <= playedAt) {
+      throw new ApiRequestError(409, "CALLBACK_CONSENT_REQUIRED", "No approved PBX offer matches the verified caller input.");
+    }
+    const proofHash = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+    const outcome = await this.callbackService.createPbxCallback({
+      voiceSessionId: binding.voiceSessionId, resourceScopeId: binding.resourceScopeId,
+      handoffId: binding.handoffId, bridgeAttempt: binding.expectedBridgeAttempt, callerRevision: offer.callerRevision,
+      consentRef: `${offer.offerId}:${input.sourceEventId}`, consentProofHash: proofHash,
+      scheduledAt: new Date(answeredAt).toISOString(),
+      dueAt: new Date(answeredAt + offer.policy.windowSeconds * 1_000).toISOString(),
+      authoriseHandoff: async (tx) => {
+        await this.handoffQueueService.updateSummaryWith(binding.handoffId, async (current, executor) => {
+          const { carrierLegId, policy } = await this.currentPbxCallback(current, binding, executor);
+          const summary = handoffSummaryFields(current.summary);
+          if (binding.leaseEpoch !== offer.leaseEpoch || Date.now() > offer.expiresAt ||
+              carrierLegId !== offer.carrierLegId || !isDeepStrictEqual(policy, offer.policy) ||
+              !isDeepStrictEqual(offer, storedPbxCallbackOffer(current)) || summary.pbxCallbackConsent) {
+            throw new ApiRequestError(409, "CALLBACK_CONSENT_REQUIRED", "The PBX callback offer is no longer valid.");
+          }
+          return { result: undefined, summary: { ...summary, pbxCallbackConsent: { proofHash, evidence } } };
+        }, tx);
+      },
+    });
+    if (!outcome.receipt) throw new Error("PBX callback receipt missing");
+    return { taskId: outcome.task.taskId, commandId: outcome.receipt.commandId, replayed: outcome.replayed };
   }
 
   async bindPbxCarrierRecovery(

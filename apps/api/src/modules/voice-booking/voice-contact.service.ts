@@ -435,6 +435,35 @@ export class VoiceContactService {
     return this.getEffectiveContacts(voiceSessionId);
   }
 
+  /** Called under the session lock by callback creation. Consent is scoped to
+   * the immutable inbound number selected when the PBX offer was authorised. */
+  async bindPbxCallbackCaller(
+    voiceSessionId: string,
+    expectedCallerRevision: number,
+    consentRef: string,
+    executor: VoiceQueryExecutor,
+  ): Promise<number> {
+    const state = await this.coldReconstructState(voiceSessionId, executor);
+    const caller = state?.revisions.filter((revision) => revision.role === "caller").at(-1);
+    if (!state || !caller || caller.revision !== expectedCallerRevision || !consentRef.trim()) {
+      throw new ApiRequestError(409, "CALLBACK_CONTACT_REVISION_CHANGED", "The PBX offer no longer binds the canonical caller.");
+    }
+    const previous = state.revisions.filter((revision) => revision.role === "callbackRecipient").at(-1);
+    const revision: ContactRevision = {
+      revision: state.latestRevisionNumber + 1,
+      role: "callbackRecipient",
+      name: caller.name,
+      phone: caller.phone,
+      consentRef,
+      reason: "pbx_unanswered_callback_opt_in",
+      roleSource: "explicit",
+      updatedAt: new Date().toISOString(),
+      replacedRevision: previous?.revision ?? null,
+    };
+    await this.persistRevision(voiceSessionId, revision, this.requireEncryptionKey(), executor);
+    return revision.revision;
+  }
+
   /** Consume only the current durable turn's typed contact data. A proposal
    * cannot overwrite ANI or create consent. Both A/B corrections and proof
    * invalidation commit under the original session lock. */

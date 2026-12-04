@@ -1225,6 +1225,35 @@ export class VoiceApiClient {
     );
   }
 
+  async getPbxCallbackOffer(
+    reservation: PbxHandoffReservation,
+    capabilityToken: string,
+    signal: AbortSignal,
+  ): Promise<{ offer: { offerId: string; audioSha256: string; format: string } | null }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-callback-offer`,
+      { agentId: reservation.agentId, carrierChannelId: reservation.carrierChannelId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt },
+      signal, undefined, capabilityToken,
+    );
+  }
+
+  async submitPbxCallbackConsent(
+    reservation: PbxHandoffReservation,
+    capabilityToken: string,
+    evidence: import("../pbx/pbx-gateway").PbxHandoffCallbackConsent,
+    signal: AbortSignal,
+  ): Promise<{ taskId: string; commandId: string; replayed: boolean }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-callback-consent`,
+      { agentId: reservation.agentId, carrierChannelId: reservation.carrierChannelId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt, evidence },
+      signal, undefined, capabilityToken,
+    );
+  }
+
   /** `signal` is forwarded to the real `fetch` so an in-flight request is
    * actually cancelled on abort, not merely ignored after the fact --
    * callers (e.g. `createTrustedDialoguePersistPort`) still must re-check

@@ -66,6 +66,7 @@ import {
 import {
   PBX_DIAL_FAILURES,
   VoiceHandoffService,
+  type PbxCallbackConsentEvidence,
   type PbxCarrierRecoveryProof,
   type PbxInstanceIdentity,
   type PbxDialFailure,
@@ -250,6 +251,32 @@ function requirePbxCompletion(body: PbxCompletionBody): PbxCompletionBody {
     );
   }
   return { ...body, proof };
+}
+
+type PbxCallbackCommandBody = { agentId: string; carrierChannelId: string; expectedBridgeAttempt: number };
+
+function readPbxCallbackEvidence(raw: PbxCallbackConsentEvidence | undefined): PbxCallbackConsentEvidence | undefined {
+  const readEvent = (event: PbxCallbackConsentEvidence["playback"] | PbxCallbackConsentEvidence["input"] | undefined) => {
+    if (!event || typeof event.sessionId !== "string" || typeof event.carrierChannelId !== "string" ||
+        typeof event.carrierLegId !== "string" || typeof event.asteriskId !== "string" ||
+        !event.asteriskId.trim() || event.asteriskId.length > 128 || typeof event.occurredAt !== "string" ||
+        !Number.isFinite(Date.parse(event.occurredAt))) return;
+    return { sessionId: event.sessionId, carrierChannelId: event.carrierChannelId, carrierLegId: event.carrierLegId,
+      asteriskId: event.asteriskId, occurredAt: new Date(event.occurredAt).toISOString() };
+  };
+  const playback = readEvent(raw?.playback);
+  const input = readEvent(raw?.input);
+  if (!raw || !playback || !input || typeof raw.offerId !== "string" || !PBX_CREATED_ID.test(raw.offerId) ||
+      typeof raw.audioSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.audioSha256) ||
+      typeof raw.playback.markerId !== "string" || !PBX_CREATED_ID.test(raw.playback.markerId) ||
+      raw.input.digit !== "1" || typeof raw.input.durationMs !== "number" ||
+      !Number.isSafeInteger(raw.input.durationMs) || raw.input.durationMs < 1 || raw.input.durationMs > 10_000 ||
+      typeof raw.input.sourceEventId !== "string" || !/^asterisk-dtmf:[a-f0-9]{64}$/.test(raw.input.sourceEventId)) return;
+  return {
+    offerId: raw.offerId, audioSha256: raw.audioSha256,
+    playback: { ...playback, markerId: raw.playback.markerId },
+    input: { ...input, digit: "1", sourceEventId: raw.input.sourceEventId, durationMs: raw.input.durationMs },
+  };
 }
 
 @Controller("callcenter/voice")
@@ -1310,6 +1337,55 @@ export class VoiceBookingController {
       proof,
     });
     return toApiSuccessEnvelope(result, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-callback-offer")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async offerPbxCallback(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: PbxCallbackCommandBody,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const binding = await this.authorisePbxCallback(sessionId, handoffId, identity, sessionCapability, body);
+    const service = this.requireVoiceApplicationDependency(this.voiceHandoffService, "voiceHandoffService");
+    return toApiSuccessEnvelope({ offer: await service.offerPbxCallback(binding) }, requestId);
+  }
+
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-callback-consent")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async acceptPbxCallback(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: PbxCallbackCommandBody & { evidence: PbxCallbackConsentEvidence },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const binding = await this.authorisePbxCallback(sessionId, handoffId, identity, sessionCapability, body);
+    const evidence = readPbxCallbackEvidence(body.evidence);
+    if (!evidence) throw new ApiRequestError(400, "CALLBACK_CONSENT_REQUIRED", "Invalid PBX callback consent proof.");
+    const service = this.requireVoiceApplicationDependency(this.voiceHandoffService, "voiceHandoffService");
+    return toApiSuccessEnvelope(await service.acceptPbxCallback(binding, evidence), requestId);
+  }
+
+  private async authorisePbxCallback(
+    sessionId: string, handoffId: string, identity: BootstrapRequestIdentity | null,
+    sessionCapability: string, body: PbxCallbackCommandBody,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(sessionId, identity, sessionCapability);
+    if (typeof body?.agentId !== "string" || !body.agentId.trim() ||
+        typeof body.carrierChannelId !== "string" || !body.carrierChannelId.trim() ||
+        !Number.isSafeInteger(body.expectedBridgeAttempt) || body.expectedBridgeAttempt < 1) {
+      throw new ApiRequestError(400, "VOICE_HANDOFF_IDENTITY_MISMATCH", "Invalid PBX callback attempt binding.");
+    }
+    return { voiceSessionId: sessionId, handoffId, resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion, leaseEpoch: claims.leaseEpoch, servicePrincipalId: claims.servicePrincipalId,
+      agentId: body.agentId, carrierChannelId: body.carrierChannelId, expectedBridgeAttempt: body.expectedBridgeAttempt };
   }
 
   private requirePbxWorkloadPrincipal(

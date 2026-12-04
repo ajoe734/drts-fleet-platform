@@ -1,12 +1,26 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { PbxGateway } from "../pbx/pbx-gateway";
+import type { PbxGateway, PbxHandoffCallbackConsent, PbxHandoffCallbackPrompt } from "../pbx/pbx-gateway";
 import type { PbxDialFailure, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
 
 type HandoffGateway = Pick<PbxGateway, "on" | "off" |
   "fencePendingHumanHandoff" | "recoverDetachedPbxHandoff" | "bindPbxCarrierRecovery" |
   "reserveAndDialHumanHandoff" | "prepareHumanHandoffMedia" | "completeReservedHumanHandoff" |
-  "activateHumanHandoffMedia" | "discardHumanHandoffLeg">;
+  "activateHumanHandoffMedia" | "discardHumanHandoffLeg" | "collectHandoffCallbackConsent">;
 type HandoffApi = Pick<VoiceApiClient, "getSession" | "issueCapability" | "reportPbxDialFailure">;
+
+export interface PbxHandoffCallbackPort {
+  getPrompt(
+    reservation: PbxHandoffReservation,
+    coordinatorToken: string,
+    signal: AbortSignal,
+  ): Promise<PbxHandoffCallbackPrompt | null>;
+  submitConsent(
+    reservation: PbxHandoffReservation,
+    coordinatorToken: string,
+    consent: PbxHandoffCallbackConsent,
+    signal: AbortSignal,
+  ): Promise<void>;
+}
 
 interface AttachedCall {
   attached: boolean;
@@ -19,6 +33,7 @@ async function processHandoff(
   api: HandoffApi,
   voiceSessionId: string,
   signal: AbortSignal,
+  callback?: PbxHandoffCallbackPort,
 ): Promise<"wait" | "finished"> {
   const { session } = await api.getSession(voiceSessionId, AbortSignal.any([signal, AbortSignal.timeout(6_000)]));
   if (session.voiceSessionId !== voiceSessionId || session.mediaState === "ended" ||
@@ -46,17 +61,23 @@ async function processHandoff(
   const coordinator = await capabilityFor(session.leaseEpoch);
   await gateway.bindPbxCarrierRecovery(voiceSessionId, coordinator.token, signal);
   const reportFailure = async (reservation: PbxHandoffReservation, reason: PbxDialFailure) => {
+    let unanswered = false;
     for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
       try {
         const receipt = await api.reportPbxDialFailure(
           reservation, coordinator.token, reason, AbortSignal.any([signal, AbortSignal.timeout(6_000)]),
         );
-        if (receipt.status === "unanswered") return "wait" as const;
+        if (receipt.status === "unanswered") {
+          unanswered = true;
+          break;
+        }
       } catch {
         // The same exact attempt and outcome can be retried after a lost reply.
       }
     }
-    return "finished" as const;
+    if (!unanswered || signal.aborted) return "finished" as const;
+    if (!callback || (reason !== "busy" && reason !== "no_answer")) return "wait" as const;
+    return await promptForCallback(gateway, callback, reservation, coordinator.token, signal);
   };
   const outcome = await gateway.reserveAndDialHumanHandoff(
     voiceSessionId, { capabilityToken: coordinator.token, leaseEpoch: session.leaseEpoch }, signal,
@@ -92,15 +113,56 @@ async function processHandoff(
   }
 }
 
+async function promptForCallback(
+  gateway: HandoffGateway,
+  callback: PbxHandoffCallbackPort,
+  reservation: PbxHandoffReservation,
+  coordinatorToken: string,
+  signal: AbortSignal,
+): Promise<"wait" | "finished"> {
+  const offerDeadline = AbortSignal.any([signal, AbortSignal.timeout(6_000)]);
+  let prompt: PbxHandoffCallbackPrompt | null = null;
+  for (let attempt = 0; attempt < 3 && !offerDeadline.aborted; attempt++) {
+    try {
+      prompt = await callback.getPrompt(
+        reservation, coordinatorToken, AbortSignal.any([offerDeadline, AbortSignal.timeout(2_000)]),
+      );
+      break;
+    } catch {
+      // A lost response may already have created this exact offer.
+    }
+  }
+  if (!prompt || offerDeadline.aborted) return "wait";
+  const consent = await gateway.collectHandoffCallbackConsent(reservation, prompt, signal);
+  if (!consent || signal.aborted) return "wait";
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+  let submitted = false;
+  for (let attempt = 0; attempt < 3 && !deadline.aborted; attempt++) {
+    try {
+      await callback.submitConsent(
+        reservation, coordinatorToken, consent, AbortSignal.any([deadline, AbortSignal.timeout(2_500)]),
+      );
+      submitted = true;
+      break;
+    } catch {
+      // The callback API must replay the same proof if its first reply was lost.
+    }
+  }
+  // All 3 attempts can fail on a transient API error or a concurrent
+  // operator takeover (409); the carrier call may still be live, so the
+  // worker must keep polling rather than exit the loop permanently.
+  return submitted ? "finished" : "wait";
+}
+
 /** Start one bounded polling loop per admitted media attachment. The API
  * reservation decides when an authenticated operator has claimed the call. */
-export function attachPbxHandoffWorker(gateway: HandoffGateway, api: HandoffApi) {
+export function attachPbxHandoffWorker(gateway: HandoffGateway, api: HandoffApi, callback?: PbxHandoffCallbackPort) {
   const calls = new Map<string, AttachedCall>();
 
   async function run(sessionId: string, signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
-        if (await processHandoff(gateway, api, sessionId, signal) === "finished") return;
+        if (await processHandoff(gateway, api, sessionId, signal, callback) === "finished") return;
       } catch {
         // Keep the loop available for a current, authenticated readback.
       }

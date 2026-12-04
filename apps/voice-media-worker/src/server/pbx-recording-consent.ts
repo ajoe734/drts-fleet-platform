@@ -8,10 +8,8 @@ import { matchPbxRecordedAudio } from "../recording/pbx-recorded-playback";
 
 import type { PbxGateway } from "../pbx/pbx-gateway";
 import type { PbxPlaybackFence } from "../pbx/external-media-socket";
-import type {
-  PbxCarrierDtmfEvent,
-  PbxRecordingNoticeAsset,
-} from "../pbx/stasis-call-controller";
+import type { PbxCarrierDtmfEvent } from "../pbx/stasis-call-controller";
+import type { PbxHandoffCallbackPort } from "../handoff/pbx-handoff-worker";
 import type { VoiceApiClient } from "./voice-api-client";
 
 const MAX_NOTICE_BYTES = 1024 * 1024;
@@ -32,7 +30,7 @@ type RecordingNoticeApi = Pick<
 
 async function readApprovedAudio(
   directory: string,
-  notice: Pick<PbxRecordingNoticeAsset, "audioSha256" | "format">,
+  notice: { audioSha256: string; format: string },
 ) {
   if (
     !/^[a-f0-9]{64}$/.test(notice.audioSha256) ||
@@ -73,6 +71,24 @@ async function readApprovedAudio(
   } finally {
     await file.close();
   }
+}
+
+export function createPbxCallbackPort(
+  api: Pick<VoiceApiClient, "getPbxCallbackOffer" | "submitPbxCallbackConsent">,
+  directory: string,
+): PbxHandoffCallbackPort {
+  return {
+    async getPrompt(reservation, token, signal) {
+      const { offer } = await api.getPbxCallbackOffer(reservation, token, signal);
+      if (!offer || signal.aborted) return null;
+      const audio = await readApprovedAudio(directory, offer);
+      return signal.aborted ? null : { ...offer, audio };
+    },
+    async submitConsent(reservation, token, evidence, signal) {
+      const receipt = await api.submitPbxCallbackConsent(reservation, token, evidence, signal);
+      if (!receipt?.taskId || !receipt.commandId) throw new Error("pbx_callback_receipt_missing");
+    },
+  };
 }
 
 async function sendNoticeFrame(
