@@ -136,17 +136,22 @@ async function promptForCallback(
   const consent = await gateway.collectHandoffCallbackConsent(reservation, prompt, signal);
   if (!consent || signal.aborted) return "wait";
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+  let submitted = false;
   for (let attempt = 0; attempt < 3 && !deadline.aborted; attempt++) {
     try {
       await callback.submitConsent(
         reservation, coordinatorToken, consent, AbortSignal.any([deadline, AbortSignal.timeout(2_500)]),
       );
+      submitted = true;
       break;
     } catch {
       // The callback API must replay the same proof if its first reply was lost.
     }
   }
-  return "finished";
+  // All 3 attempts can fail on a transient API error or a concurrent
+  // operator takeover (409); the carrier call may still be live, so the
+  // worker must keep polling rather than exit the loop permanently.
+  return submitted ? "finished" : "wait";
 }
 
 /** Start one bounded polling loop per admitted media attachment. The API
