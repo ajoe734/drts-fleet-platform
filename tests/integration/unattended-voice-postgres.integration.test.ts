@@ -139,6 +139,8 @@ describe("UV-EXEC-024 Real PostgreSQL Two-Instance Race & Fault Matrix", () => {
     );
 
     for (const name of [
+      "V0014__feature_flags.sql",
+      "V0031__feature_flags_tenant_override_constraint_fix.sql",
       "V0086__voice_persistence_domain_schema.sql",
       "V0087__dispatch_resource_reservations.sql",
       "V0088__voice_runtime_identity_linkage.sql",
@@ -152,9 +154,18 @@ describe("UV-EXEC-024 Real PostgreSQL Two-Instance Race & Fault Matrix", () => {
       "V0121__voice_callback_create_receipt.sql",
       "V0122__voice_contact_role_revision.sql",
       "V0125__voice_recording_continuation_event.sql",
+      "V0146__voice_pbx_admission_stop.sql",
     ]) {
       await pool.query(migration(name));
     }
+    // UV-PBX-004-BOOKING-COMMAND-STOP: VoiceBookingCommandService.acceptNew now
+    // reads this shared global flag inside its own transaction before writing a
+    // new command. V0146 seeds it stopped; this suite's races/faults are not
+    // about that flag, so disable it once for this disposable database -- every
+    // product/cloud environment keeps the seeded default.
+    await pool.query(
+      "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
+    );
   });
 
   afterAll(async () => {

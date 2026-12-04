@@ -114,6 +114,16 @@ jobs:
           pnpm db:migrate
           pnpm db:seed
 
+      - name: Allow voice command mutations on this disposable loopback database
+        # UV-PBX-004-BOOKING-COMMAND-STOP: VoiceBookingCommandService.acceptNew
+        # now reads the shared `voice.admissionStopped` flag before writing a
+        # new command. `pnpm db:migrate` seeds it stopped, same as every real
+        # product/cloud environment; prepare-voice-callback-workbench.ts needs
+        # a new command to actually commit, so explicitly disable the flag
+        # only on this workflow's own disposable drts_ops_shell database.
+        run: |
+          psql "$DATABASE_URL" -c "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped';"
+
       - name: Build applications for browser acceptance
         env:
           NODE_ENV: production
