@@ -19,6 +19,7 @@ import type {
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
 import { isStrictVoiceMediaEnvironment } from "./environment";
+import type { VoiceApiClient } from "./voice-api-client";
 
 /**
  * UV-NATIVE-002: wires an already-verified native (speech-to-speech) duplex
@@ -1190,8 +1191,8 @@ export interface NativeVoiceCallBridgeOptions {
   playReadback?: NativeVoiceReadbackPlayer;
   beginDialogueInput?: NativeDialogueInputStarter;
   renderPassengerNarration?: NativePassengerNarrationRenderer;
-  /** Releases the native route after the opening recording-consent turn. */
-  beforeAttach?: (sessionId: string) => Promise<void> | undefined;
+  /** Authorizes creation of the native route after the opening consent turn. */
+  beforeAttach?: (sessionId: string) => Promise<void | "blocked"> | undefined;
   /** Builds this call's own native duplex session. Absent -- the
    * production default in every environment today, since no verified
    * native-voice provider account or real network transport exists yet
@@ -1228,6 +1229,26 @@ export interface NativeVoiceCallBridgeOptions {
  * outright) up to this bound, then replayed in order once a
  * `NativeVoiceCallRoute` is actually created for it. */
 const MAX_PENDING_ATTACH_AUDIO_FRAMES = 200;
+
+export function createPbxNativeAttachGate(
+  api: Pick<VoiceApiClient, "getSession">,
+  recordingNotice?: (sessionId: string) => Promise<void> | undefined,
+): (sessionId: string) => Promise<void | "blocked"> {
+  return async (sessionId) => {
+    const ownsMedia = async () => {
+      const signal = AbortSignal.timeout(6_000);
+      const session = await api.getSession(sessionId, signal).then((result) => result.session).catch(() => undefined);
+      return !signal.aborted && session?.voiceSessionId === sessionId && session.controlOwner === "ai" &&
+        session.dialogState !== "closed" && session.mediaState !== "ended";
+    };
+    if (!await ownsMedia()) return "blocked";
+    const notice = recordingNotice?.(sessionId);
+    if (notice) {
+      await notice.catch(() => undefined);
+      if (!await ownsMedia()) return "blocked";
+    }
+  };
+}
 
 export interface NativeVoiceCallBridge {
   /** The route this bridge attached for a session id, if any -- exposed
@@ -1328,13 +1349,18 @@ export function attachNativeVoiceCallBridge(
       if (openingTurn) {
         state.beforeAttachPending = true;
         state.bufferedAudio.length = 0;
-        const finish = () => {
+        const finish = (decision?: void | "blocked") => {
           if (pending.get(sessionId) !== state) return;
+          if (decision === "blocked") {
+            pending.delete(sessionId);
+            blocked.add(sessionId);
+            return;
+          }
           state.beforeAttachPending = false;
           state.beforeAttachCompleted = true;
           tryCreateRoute(sessionId);
         };
-        void openingTurn.then(finish, finish);
+        void openingTurn.then(finish, () => finish());
         return;
       }
     }

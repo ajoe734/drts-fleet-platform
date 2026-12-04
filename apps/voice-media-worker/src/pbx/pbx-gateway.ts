@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
+import type { PbxAgentDialResult, PbxAnsweredAgentLeg, PbxPreparedAgentBridge } from "../handoff/pbx-agent-leg";
+
 import type { PbxPairedCapture } from "../recording/pbx-paired-pcm";
+import type { CompletePbxHandoffCommand, PbxCarrierRecoveryProof, PbxHandoffAttempt, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
 
 import { AriHttpClient } from "./ari-http-client";
 import { AriEventStreamClient } from "./ari-event-stream";
@@ -10,6 +14,12 @@ import {
   type PbxPlaybackBoundary,
   type PbxPlaybackFence,
 } from "./external-media-socket";
+import {
+  isMediaXoff,
+  isMediaXon,
+  parseMediaStartFrame,
+  validateMediaStartAgainstCarrierContract,
+} from "./external-media-protocol";
 import { createPbxAdmissionPortFromEnv } from "./pbx-admission-client";
 import {
   createNativePbxWebSocketFactory,
@@ -18,10 +28,11 @@ import {
 import {
   StasisCallController,
   type PbxAdmissionPort,
+  type PbxCarrierEnded,
   type PbxRecordingAttacher,
   type PbxRecordingNoticeTime,
 } from "./stasis-call-controller";
-import type { AriClient } from "./ari-client";
+import { canRecoverCarrierOnPbxInstance, type AriClient, type AriInstanceIdentity } from "./ari-client";
 
 export interface PbxGatewayStatus {
   ariConnected: boolean;
@@ -35,10 +46,60 @@ export interface PbxGatewayConfig {
   carrierEndpointName: string;
   negotiatedFormat: string;
   pairedRecording?: boolean;
+  handoffAgentEndpointName?: string | undefined;
+  recoverDetachedCarriers?: boolean;
   ariHttpBaseUrl: string;
   ariWsBaseUrl: string;
   ariUsername: string;
   ariPassword: string;
+}
+
+interface StartedCarrierMedia {
+  connectionId: string;
+  sessionId: string;
+  format: string;
+  ptimeMs: number;
+  optimalFrameSize: number;
+}
+
+type PbxHandoffApi = Pick<VoiceApiClient, "verifyPbxHandoffOwner"> &
+  Partial<Pick<VoiceApiClient, "reservePbxHandoff" | "completePbxHandoff" | "readRecoverablePbxHandoff" | "preparePbxHandoffCompletion" | "recordPbxDialOrigin" |
+    "getSession" | "issueCapability" | "reportPbxDialFailure" | "reportPbxHandoffDrop" | "verifyPbxAgentDrop" | "closePbxHandoffCarrier" | "bindPbxCarrierRecovery" | "listPbxCarrierRecovery">>;
+
+type ReservedHumanHandoffDial = (PbxAgentDialResult & { reservation?: PbxHandoffReservation }) |
+  { status: "unassigned" };
+
+export interface PbxHandoffOwnerBinding {
+  handoffId: string;
+  agentId: string;
+  expectedBridgeAttempt: number;
+  capabilityToken: string;
+}
+
+interface HandoffRelay {
+  leg: PbxAnsweredAgentLeg;
+  prepared: PbxPreparedAgentBridge;
+  carrierConnectionId: string;
+  frameSize: number;
+  ready: boolean;
+  activating: boolean;
+  completing?: boolean;
+  completionStarted?: boolean;
+  preparationAcknowledged?: boolean;
+  completion?: { sessionVersion: number; leaseEpoch: number };
+  socket?: ExternalMediaSocket;
+  close: (relayLost?: boolean) => void;
+}
+
+function handoffBridgeProof(
+  leg: PbxAnsweredAgentLeg,
+  prepared: PbxPreparedAgentBridge,
+  endpointName: string,
+): CompletePbxHandoffCommand["proof"] {
+  return {
+    carrierChannelId: leg.carrierChannelId, agentChannelId: leg.agentChannelId,
+    relayChannelId: prepared.relayChannelId, bridgeId: prepared.bridgeId, endpointName,
+  };
 }
 
 /**
@@ -60,6 +121,15 @@ export class PbxGateway extends EventEmitter {
   private readonly eventStream: AriEventStreamClient;
   private readonly mediaSockets = new Map<string, ExternalMediaSocket>();
   private readonly sessionToConnection = new Map<string, string>();
+  private readonly startedCarrierMedia = new Map<string, StartedCarrierMedia>();
+  private readonly handoffMedia = new Map<string, HandoffRelay>();
+  private readonly carrierHandoff = new Map<string, HandoffRelay | null>();
+  private readonly reservedAnswers = new WeakMap<PbxAnsweredAgentLeg, PbxHandoffReservation>();
+  private readonly handoffLifetime = new AbortController();
+  private readonly pendingRetiredHandoffs = new Set<HandoffRelay>();
+  private readonly pendingCarrierClosures = new Set<string>();
+  private readonly carrierRecoveryTracked = new Set<string>();
+  private carrierRecoveryRunning = false;
 
   constructor(
     private readonly config: PbxGatewayConfig,
@@ -68,6 +138,7 @@ export class PbxGateway extends EventEmitter {
     private readonly mediaSocketFactory: PbxWebSocketFactory,
     eventStreamSocketFactory: PbxWebSocketFactory,
     attachRecording?: PbxRecordingAttacher,
+    private readonly handoffApi?: PbxHandoffApi,
   ) {
     super();
     this.controller = new StasisCallController(ariClient, admissionPort, {
@@ -75,6 +146,7 @@ export class PbxGateway extends EventEmitter {
       carrierEndpointName: config.carrierEndpointName,
       negotiatedFormat: config.negotiatedFormat,
       pairedRecording: config.pairedRecording ?? false,
+      handoffAgentEndpointName: config.handoffAgentEndpointName,
       attachRecording,
     });
 
@@ -135,18 +207,16 @@ export class PbxGateway extends EventEmitter {
         this.emit("call.media_attached", payload);
       },
     );
+    this.controller.on("call.handoff_carrier_ended", (evidence: PbxCarrierEnded) => {
+      void this.closeEndedPendingHandoff(evidence);
+    });
     this.controller.on("call.carrier_dtmf", (evidence: unknown) => {
       this.emit("call.carrier_dtmf", evidence);
     });
     this.controller.on(
       "media.started",
-      (payload: {
-        connectionId: string;
-        sessionId: string;
-        format: string;
-        ptimeMs: number;
-        optimalFrameSize: number;
-      }) => {
+      (payload: StartedCarrierMedia) => {
+        this.startedCarrierMedia.set(payload.connectionId, { ...payload });
         this.emit("media.started", payload);
       },
     );
@@ -193,9 +263,18 @@ export class PbxGateway extends EventEmitter {
           this.emit("media.ready", { sessionId: readySessionId });
         },
         onInboundAudio: (audioSessionId, chunk) => {
-          this.emit("audio.inbound", { sessionId: audioSessionId, chunk });
+          const handoff = this.carrierHandoff.get(connectionId);
+          if (handoff === undefined) {
+            this.emit("audio.inbound", { sessionId: audioSessionId, chunk });
+          } else if (handoff?.socket) {
+            this.forwardHandoffAudio(handoff, handoff.socket, chunk);
+          }
         },
         onClosed: (reason) => {
+          this.closeHandoffMediaForCarrier(connectionId);
+          this.carrierHandoff.delete(connectionId);
+          this.startedCarrierMedia.delete(connectionId);
+          this.carrierRecoveryTracked.delete(connectionId);
           this.mediaSockets.delete(connectionId);
           this.sessionToConnection.delete(sessionId);
           this.emit("media.closed", { sessionId, reason });
@@ -209,9 +288,28 @@ export class PbxGateway extends EventEmitter {
   private closeMediaSocket(sessionId: string): void {
     const connectionId = this.sessionToConnection.get(sessionId);
     if (!connectionId) return;
+    this.closeHandoffMediaForCarrier(connectionId);
+    this.carrierHandoff.delete(connectionId);
+    this.startedCarrierMedia.delete(connectionId);
     this.mediaSockets.get(connectionId)?.close();
+    this.carrierRecoveryTracked.delete(connectionId);
     this.mediaSockets.delete(connectionId);
     this.sessionToConnection.delete(sessionId);
+  }
+
+  private closeHandoffMediaForCarrier(connectionId: string): void {
+    for (const relay of this.handoffMedia.values()) {
+      if (relay.carrierConnectionId === connectionId) relay.close();
+    }
+  }
+
+  private forwardHandoffAudio(relay: HandoffRelay, target: ExternalMediaSocket, chunk: Uint8Array): void {
+    if (chunk.byteLength === 0 || chunk.byteLength % relay.frameSize !== 0) return;
+    try {
+      target.sendAudio(chunk);
+    } catch {
+      relay.close(target === relay.socket);
+    }
   }
 
   readActivePairedRecording(
@@ -248,7 +346,7 @@ export class PbxGateway extends EventEmitter {
     const socket = connectionId
       ? this.mediaSockets.get(connectionId)
       : undefined;
-    if (!socket) {
+    if (!socket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
       onDiscarded?.();
       return "queued";
     }
@@ -277,7 +375,7 @@ export class PbxGateway extends EventEmitter {
     const mediaSocket = connectionId
       ? this.mediaSockets.get(connectionId)
       : undefined;
-    if (!mediaSocket) {
+    if (!mediaSocket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
       throw new Error(
         "pbx_media_flush_failed: no ready media socket for this session.",
       );
@@ -288,7 +386,9 @@ export class PbxGateway extends EventEmitter {
   private getPlaybackSocket(sessionId: string): ExternalMediaSocket {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
-    if (!socket) throw new Error("pbx_playback_boundary_unavailable");
+    if (!socket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
+      throw new Error("pbx_playback_boundary_unavailable");
+    }
     return socket;
   }
 
@@ -307,7 +407,8 @@ export class PbxGateway extends EventEmitter {
   isRecordingNoticeCurrent(sessionId: string, fence: PbxPlaybackFence): boolean {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
-    return socket?.isPlaybackFenceCurrent(fence) ?? false;
+    return (connectionId !== undefined && !this.carrierHandoff.has(connectionId) &&
+      socket?.isPlaybackFenceCurrent(fence)) ?? false;
   }
 
   async activateAuthorizedRecording(
@@ -341,24 +442,765 @@ export class PbxGateway extends EventEmitter {
     return { ...playback, ...observation };
   }
 
+  dialHumanHandoff(
+    sessionId: string,
+    signal: AbortSignal,
+    timeoutSeconds?: number,
+  ): Promise<PbxAgentDialResult> {
+    return this.controller.dialHumanHandoff(sessionId, signal, timeoutSeconds);
+  }
+
+  /** Fence AI audio while coordinator or human control owns the session. */
+  fencePendingHumanHandoff(sessionId: string): boolean {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const carrier = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (!connectionId || !carrier) return false;
+    if (this.carrierHandoff.has(connectionId)) return true;
+    this.carrierHandoff.set(connectionId, null);
+    try {
+      carrier.flush();
+      return true;
+    } catch {
+      // Keep provider traffic fenced. Completion must confirm its own flush.
+      return false;
+    }
+  }
+
+  /** Recover the persisted owner of a carrier admitted by this gateway.
+   * An unattached carrier or an inconclusive ARI result cannot release it. */
+  async recoverDetachedPbxHandoff(
+    sessionId: string,
+    authority: { capabilityToken: string; leaseEpoch: number; state: "pending" | "connected" },
+    signal: AbortSignal,
+  ): Promise<"finished" | "wait"> {
+    const api = this.handoffApi;
+    const connectionId = this.sessionToConnection.get(sessionId);
+    const carrierChannelId = this.controller.getHandoffCarrierChannel(sessionId);
+    if (!api?.readRecoverablePbxHandoff || !connectionId || !carrierChannelId || signal.aborted) return "finished";
+    const { capabilityToken, leaseEpoch, state } = authority;
+    if ((state === "connected" && !api.reportPbxHandoffDrop) ||
+        (state === "pending" && !api.reportPbxDialFailure)) return "finished";
+
+    const hasLocalRelay = () => [...this.handoffMedia.values(), ...this.pendingRetiredHandoffs]
+      .some((relay) => relay.carrierConnectionId === connectionId);
+    const current = () => this.sessionToConnection.get(sessionId) === connectionId &&
+      this.carrierHandoff.get(connectionId) === null && !hasLocalRelay();
+    if (!current()) return "wait";
+    const deadline = AbortSignal.any([signal, this.handoffLifetime.signal, AbortSignal.timeout(6_000)]);
+    const { binding } = await api.readRecoverablePbxHandoff(sessionId, capabilityToken, carrierChannelId, deadline);
+    if (!binding || !current() || deadline.aborted ||
+        binding.voiceSessionId !== sessionId || binding.proof?.carrierChannelId !== carrierChannelId ||
+        typeof binding.proof.agentChannelId !== "string" || !binding.proof.agentChannelId ||
+        (state === "connected" ? binding.state !== "connected"
+          : binding.state !== "prepared" && binding.state !== "originated" && binding.state !== "planned") ||
+        binding.leaseEpoch !== leaseEpoch || !binding.handoffId || !binding.agentId ||
+        !Number.isSafeInteger(binding.sessionVersion) || binding.sessionVersion < 1 ||
+        !Number.isSafeInteger(binding.expectedBridgeAttempt) || binding.expectedBridgeAttempt < 1) {
+      return state === "connected" ? "finished" : "wait";
+    }
+
+    if (binding.state === "planned") {
+      const channel = await this.controller.observeUndialedHandoffChannel(
+        binding.proof.agentChannelId, binding.proof.endpointName, deadline,
+      );
+      if (channel === undefined ||
+          !await this.controller.verifyHandoffCarrierConnected(sessionId, carrierChannelId, deadline) ||
+          !current() || deadline.aborted) return "wait";
+      const receipt = await api.reportPbxDialFailure?.(
+        { ...binding, carrierChannelId }, capabilityToken, "agent_ended", deadline,
+        { planned: { proof: binding.proof, sessionVersion: binding.sessionVersion } },
+      );
+      if (receipt?.status === "unanswered" && channel) {
+        await this.controller.discardUndialedHandoffChannel(channel, binding.proof.endpointName, deadline);
+      }
+      return "wait";
+    }
+    if (!await this.controller.verifyHandoffChannelGone(binding.proof.agentChannelId, deadline) ||
+        !await this.controller.verifyHandoffCarrierConnected(sessionId, carrierChannelId, deadline) ||
+        !current() || deadline.aborted) return "wait";
+    if (binding.state === "connected") {
+      await this.writePbxHandoffDrop(binding, capabilityToken, binding.proof, "agent", leaseEpoch, deadline);
+    } else {
+      await api.reportPbxDialFailure?.(
+        { ...binding, carrierChannelId }, capabilityToken, "agent_ended", deadline,
+        binding.state === "originated"
+          ? { originated: { proof: binding.proof, sessionVersion: binding.sessionVersion } }
+          : { prepared: { proof: binding.proof, sessionVersion: binding.sessionVersion } },
+      );
+    }
+    return "wait";
+  }
+
+  async reserveAndDialHumanHandoff(
+    sessionId: string,
+    authority: { capabilityToken: string; leaseEpoch: number },
+    signal: AbortSignal,
+    timeoutSeconds?: number,
+  ): Promise<ReservedHumanHandoffDial> {
+    const api = this.handoffApi;
+    const carrierChannelId = this.controller.getHandoffCarrierChannel(sessionId);
+    if (!carrierChannelId) return { status: "caller_ended" };
+    if (!api?.reservePbxHandoff || signal.aborted || !authority.capabilityToken ||
+        !Number.isSafeInteger(authority.leaseEpoch) || authority.leaseEpoch < 1) return { status: "unavailable" };
+
+    const recordOrigin = api.recordPbxDialOrigin;
+    const agentChannelId = recordOrigin ? randomUUID() : undefined;
+    let reservation: PbxHandoffReservation | null;
+    try {
+      ({ reservation } = await api.reservePbxHandoff(
+        sessionId, authority.capabilityToken, carrierChannelId,
+        AbortSignal.any([signal, AbortSignal.timeout(8_000)]), agentChannelId,
+      ));
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (reservation === null) return { status: "unassigned" };
+    if (!reservation || reservation.voiceSessionId !== sessionId || reservation.carrierChannelId !== carrierChannelId ||
+        reservation.leaseEpoch !== authority.leaseEpoch || reservation.agentChannelId !== agentChannelId ||
+        typeof reservation.handoffId !== "string" || !reservation.handoffId ||
+        typeof reservation.agentId !== "string" || !reservation.agentId ||
+        typeof reservation.endpointName !== "string" ||
+        !Number.isSafeInteger(reservation.expectedBridgeAttempt) || reservation.expectedBridgeAttempt < 1 ||
+        !Number.isSafeInteger(reservation.expectedSessionVersion) || reservation.expectedSessionVersion < 1) {
+      return { status: "unavailable" };
+    }
+    const boundReservation = Object.freeze({ ...reservation });
+    let originatedChannelId: string | undefined;
+    const dial = await this.controller.dialHumanHandoff(
+      sessionId, signal, timeoutSeconds, boundReservation,
+      recordOrigin && agentChannelId ? {
+        channelId: agentChannelId,
+        async recordOrigin(origin, deadline) {
+          originatedChannelId = origin.id;
+          const proof = {
+            carrierChannelId, agentChannelId: origin.id, endpointName: boundReservation.endpointName,
+            channelName: origin.name, channelCreatedAt: origin.creationtime,
+          };
+          for (let attempt = 0; attempt < 2 && !deadline.aborted; attempt++) {
+            const receipt = await recordOrigin.call(api, boundReservation, authority.capabilityToken, proof,
+              AbortSignal.any([deadline, AbortSignal.timeout(1_500)]),
+            ).catch(() => undefined);
+            if (receipt?.recorded === true && !deadline.aborted) return true;
+          }
+          return false;
+        },
+      } : undefined,
+    );
+    if (dial.status === "answered") {
+      this.reservedAnswers.set(dial.leg, boundReservation);
+    } else if (dial.status !== "caller_ended" && originatedChannelId &&
+        !await this.controller.verifyHandoffChannelGone(
+          originatedChannelId, AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+        )) {
+      // Keep the reservation in flight while the recorded agent remains.
+      return { status: "unassigned" };
+    }
+    return { ...dial, reservation: boundReservation };
+  }
+
+  verifyHumanHandoffLeg(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {
+    return this.controller.verifyHumanHandoffLeg(leg, signal);
+  }
+
+  prepareHumanHandoffBridge(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<PbxPreparedAgentBridge | undefined> {
+    return this.controller.prepareHumanHandoffBridge(leg, signal);
+  }
+
+  /** Verify the relay's own media connection before a caller can authorize
+   * forwarding. During preparation carrier and agent audio stay isolated. */
+  async prepareHumanHandoffMedia(
+    leg: PbxAnsweredAgentLeg,
+    signal: AbortSignal,
+  ): Promise<PbxPreparedAgentBridge | undefined> {
+    const carrierConnectionId = this.sessionToConnection.get(leg.sessionId);
+    const carrier = carrierConnectionId ? this.startedCarrierMedia.get(carrierConnectionId) : undefined;
+    const carrierSocket = carrierConnectionId ? this.mediaSockets.get(carrierConnectionId) : undefined;
+    if (signal.aborted || !carrier || !carrierSocket) return;
+    const prepared = await this.prepareHumanHandoffBridge(leg, signal);
+    if (!prepared) return;
+
+    const id = prepared.relayConnectionId;
+    const deadline = AbortSignal.any([signal, prepared.ended, AbortSignal.timeout(8_000)]);
+    const carrierIsCurrent = () => this.startedCarrierMedia.get(carrier.connectionId) === carrier &&
+      this.sessionToConnection.get(leg.sessionId) === carrier.connectionId;
+    if (deadline.aborted || !carrierIsCurrent() || this.mediaSockets.has(id) || this.handoffMedia.has(id)) {
+      await this.discardHumanHandoffLeg(leg);
+      return;
+    }
+
+    let finishHandshake!: (ready: boolean) => void;
+    const handshake = new Promise<boolean>((resolve) => { finishHandshake = resolve; });
+    let acceptedGreeting = false;
+    let closed = false;
+    const close = (relayLost = false) => {
+      if (closed) return;
+      closed = true;
+      this.handoffMedia.delete(id);
+      const wasActive = this.carrierHandoff.get(carrier.connectionId) === relay;
+      const reason: unknown = prepared.ended.reason;
+      if (wasActive) {
+        this.carrierHandoff.set(carrier.connectionId, null);
+        try {
+          carrierSocket.flush();
+        } catch {
+          // A lost carrier socket has already discarded the transport.
+        }
+        if (reason === "agent_ended" || reason === "caller_ended") {
+          void this.publishHandoffDrop(relay, reason === "agent_ended" ? "agent" : "caller");
+        }
+      }
+      prepared.ended.removeEventListener("abort", end);
+      deadline.removeEventListener("abort", end);
+      finishHandshake(false);
+      try {
+        relay.socket?.close();
+      } catch {
+        // ARI cleanup still owns the relay if closing its WebSocket fails.
+      } finally {
+        const cleanup = this.discardHumanHandoffLeg(leg);
+        if (wasActive && relayLost && relay.completion && reason !== "agent_ended" && reason !== "caller_ended") {
+          void this.reconcileLostHandoffRelay(relay, cleanup);
+        } else if (!wasActive && relay.completionStarted && !this.handoffLifetime.signal.aborted) {
+          void this.reconcileRetiredHandoff(relay, cleanup, reason === "caller_ended" ? "caller" : "agent");
+        }
+      }
+    };
+    const end = () => close();
+    const relay: HandoffRelay = {
+      leg, prepared, carrierConnectionId: carrier.connectionId, frameSize: carrier.optimalFrameSize,
+      ready: false, activating: false, close,
+    };
+    this.handoffMedia.set(id, relay);
+    prepared.ended.addEventListener("abort", end, { once: true });
+    deadline.addEventListener("abort", end, { once: true });
+    try {
+      relay.socket = new ExternalMediaSocket(
+        id,
+        this.mediaSocketFactory(new URL(`/media/${id}`, this.config.ariWsBaseUrl).toString()),
+        {
+          handleExternalMediaTextFrame(_, text) {
+            if (isMediaXoff(text)) return { kind: "xoff" };
+            if (isMediaXon(text)) return { kind: "xon" };
+            const greeting = parseMediaStartFrame(text);
+            if (acceptedGreeting || !greeting || greeting.connectionId !== id ||
+                greeting.channel !== prepared.relayChannelName || greeting.format !== carrier.format ||
+                greeting.ptimeMs !== carrier.ptimeMs || greeting.optimalFrameSize !== carrier.optimalFrameSize ||
+                greeting.optimalFrameSize !== greeting.ptimeMs * 8 ||
+                validateMediaStartAgainstCarrierContract(greeting).length > 0) {
+              close();
+              return { kind: "rejected", reason: "handoff_relay_media_mismatch" };
+            }
+            acceptedGreeting = true;
+            return { kind: "media_start", sessionId: leg.sessionId, optimalFrameSize: greeting.optimalFrameSize };
+          },
+        },
+        {
+          onReady: () => finishHandshake(true),
+          onInboundAudio: (_, chunk) => {
+            if (this.carrierHandoff.get(carrier.connectionId) === relay) {
+              this.forwardHandoffAudio(relay, carrierSocket, chunk);
+            }
+          },
+          onClosed: () => close(true),
+        },
+      );
+      if (closed) relay.socket.close();
+      if (await handshake && !closed && carrierIsCurrent() &&
+          await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, deadline) &&
+          !closed && !deadline.aborted && carrierIsCurrent()) {
+        relay.ready = true;
+        return prepared;
+      }
+    } catch {
+      close();
+    } finally {
+      deadline.removeEventListener("abort", end);
+    }
+    close();
+    await this.discardHumanHandoffLeg(leg);
+    return undefined;
+  }
+
+  /** Recheck the exact ARI bridge and fence AI output before reporting the
+   * reserved handoff as connected to the durable owner service. */
+  async completeReservedHumanHandoff(
+    leg: PbxAnsweredAgentLeg,
+    prepared: PbxPreparedAgentBridge,
+    coordinatorCapability: string,
+    signal: AbortSignal,
+  ): Promise<{ sessionVersion: number; leaseEpoch: number } | undefined> {
+    const api = this.handoffApi;
+    const reservation = this.reservedAnswers.get(leg);
+    const relay = this.handoffMedia.get(prepared.relayConnectionId);
+    if (!api?.completePbxHandoff || !api.preparePbxHandoffCompletion || !coordinatorCapability || !reservation || !relay?.ready ||
+        relay.leg !== leg || relay.prepared !== prepared || relay.completing ||
+        signal.aborted || prepared.ended.aborted) return;
+    if (relay.completion) return relay.completion;
+    const carrierId = relay.carrierConnectionId;
+    const carrier = this.mediaSockets.get(carrierId);
+    if (!carrier || this.carrierHandoff.get(carrierId)) return;
+
+    const deadline = AbortSignal.any([signal, prepared.ended, AbortSignal.timeout(8_000)]);
+    const isCurrent = () => !deadline.aborted &&
+      this.handoffMedia.get(prepared.relayConnectionId) === relay && this.mediaSockets.get(carrierId) === carrier &&
+      this.sessionToConnection.get(leg.sessionId) === carrierId;
+    relay.completing = true;
+    try {
+      if (!await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, deadline) || !isCurrent()) return;
+      this.carrierHandoff.set(carrierId, null);
+      carrier.flush();
+      const proof = handoffBridgeProof(leg, prepared, reservation.endpointName);
+      const command = {
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        expectedSessionVersion: reservation.expectedSessionVersion,
+        agentId: reservation.agentId,
+        proof,
+      };
+      relay.completionStarted = true;
+      for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
+        const receipt = await api.preparePbxHandoffCompletion(
+          leg.sessionId, reservation.handoffId, coordinatorCapability, command,
+          AbortSignal.any([deadline, AbortSignal.timeout(1_500)]),
+        ).catch(() => undefined);
+        if (receipt?.prepared === true) {
+          relay.preparationAcknowledged = true;
+          break;
+        }
+      }
+      if (!relay.preparationAcknowledged || !isCurrent() ||
+          !await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, deadline) || !isCurrent()) return;
+      const writeDeadline = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
+      const acknowledged = await api.completePbxHandoff(
+        leg.sessionId, reservation.handoffId, coordinatorCapability, command, writeDeadline,
+      ).catch(() => undefined);
+      if (!isCurrent()) return;
+      const completion = acknowledged?.sessionVersion === reservation.expectedSessionVersion + 1 &&
+        acknowledged.leaseEpoch === reservation.leaseEpoch + 1
+        ? acknowledged
+        : await this.recoverCommittedPbxHandoff(reservation, proof, deadline);
+      if (!completion || !isCurrent()) return;
+      relay.completion = Object.freeze({ ...completion });
+      return relay.completion;
+    } catch {
+      return;
+    } finally {
+      relay.completing = false;
+    }
+  }
+
+  private async recoverCommittedPbxHandoff(
+    reservation: PbxHandoffReservation,
+    proof: CompletePbxHandoffCommand["proof"],
+    signal: AbortSignal,
+    waits: readonly number[] = [0, 125, 250],
+  ): Promise<{ sessionVersion: number; leaseEpoch: number } | undefined> {
+    // A lost write response can be followed by a stale read or a temporary
+    // read failure. Recheck the same proof within the live relay's deadline.
+    for (const waitMs of waits) {
+      if (waitMs > 0) await delay(waitMs, undefined, { signal, ref: false });
+      signal.throwIfAborted();
+      const readDeadline = AbortSignal.any([signal, AbortSignal.timeout(1_500)]);
+      const completion = await this.readCommittedPbxHandoff(reservation, proof, readDeadline)
+        .catch(() => undefined);
+      if (completion && !readDeadline.aborted) return completion;
+    }
+  }
+
+  private async readCommittedPbxHandoff(
+    reservation: PbxHandoffReservation,
+    proof: CompletePbxHandoffCommand["proof"],
+    signal: AbortSignal,
+  ): Promise<{ sessionVersion: number; leaseEpoch: number } | undefined> {
+    const api = this.handoffApi;
+    if (!api?.getSession || !api.issueCapability) return;
+    const { session } = await api.getSession(reservation.voiceSessionId, signal);
+    if (session.voiceSessionId !== reservation.voiceSessionId || session.controlOwner !== "human" ||
+        session.dialogState !== "human_controlled" || session.mediaState !== "active" ||
+        session.leaseEpoch !== reservation.leaseEpoch + 1 || signal.aborted) return;
+    // The old coordinator capability is fenced as soon as the write commits.
+    const capability = await api.issueCapability({
+      voiceSessionId: session.voiceSessionId, resourceScopeId: session.resourceScopeId,
+      routeProfileVersion: session.routeProfileVersion, leaseEpoch: session.leaseEpoch, scopes: ["session_execute"],
+    }, signal);
+    signal.throwIfAborted();
+    const owner = await api.verifyPbxHandoffOwner(session.voiceSessionId, reservation.handoffId, capability.token, {
+      agentId: reservation.agentId, expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+      carrierChannelId: proof.carrierChannelId, proof,
+    }, signal);
+    if (Number.isSafeInteger(owner?.sessionVersion) && owner.sessionVersion >= reservation.expectedSessionVersion + 1) {
+      return { sessionVersion: owner.sessionVersion, leaseEpoch: session.leaseEpoch };
+    }
+  }
+
+  /** Fence provider traffic before asking the API for the committed human
+   * owner. Keep the original carrier bridge and recording feed in place. */
+  async activateHumanHandoffMedia(
+    leg: PbxAnsweredAgentLeg,
+    prepared: PbxPreparedAgentBridge,
+    binding: PbxHandoffOwnerBinding,
+    signal: AbortSignal,
+  ): Promise<{ sessionVersion: number } | undefined> {
+    const verifier = this.handoffApi;
+    const id = prepared.relayConnectionId;
+    const relay = this.handoffMedia.get(id);
+    if (!verifier || !relay?.ready || relay.prepared !== prepared || relay.leg !== leg ||
+        relay.activating || (this.reservedAnswers.has(leg) && !relay.completion) ||
+        signal.aborted || prepared.ended.aborted) return;
+    const carrierConnectionId = relay.carrierConnectionId;
+    const carrier = this.mediaSockets.get(carrierConnectionId);
+    if (!carrier || this.carrierHandoff.get(carrierConnectionId)) return;
+
+    const deadline = AbortSignal.any([signal, prepared.ended, AbortSignal.timeout(8_000)]);
+    const isCurrent = () => !deadline.aborted && this.handoffMedia.get(id) === relay &&
+      this.mediaSockets.get(carrierConnectionId) === carrier &&
+      this.sessionToConnection.get(leg.sessionId) === carrierConnectionId;
+    relay.activating = true;
+    this.carrierHandoff.set(carrierConnectionId, null);
+    try {
+      carrier.flush();
+      const reservation = this.reservedAnswers.get(leg);
+      const owner = await verifier.verifyPbxHandoffOwner(leg.sessionId, binding.handoffId, binding.capabilityToken, {
+        agentId: binding.agentId,
+        expectedBridgeAttempt: binding.expectedBridgeAttempt,
+        carrierChannelId: leg.carrierChannelId,
+        ...(reservation ? { proof: handoffBridgeProof(leg, prepared, reservation.endpointName) } : {}),
+      }, deadline);
+      if (!isCurrent() || !Number.isSafeInteger(owner?.sessionVersion) || owner.sessionVersion < 1) return;
+      if (!await this.controller.claimPreparedHumanHandoffBridge(leg, prepared, deadline) || !isCurrent()) return;
+      this.carrierHandoff.set(carrierConnectionId, relay);
+      return owner;
+    } catch {
+      return;
+    } finally {
+      if (this.carrierHandoff.get(carrierConnectionId) !== relay) relay.close();
+    }
+  }
+
+  async bindPbxCarrierRecovery(sessionId: string, capabilityToken: string, signal: AbortSignal): Promise<void> {
+    const api = this.handoffApi;
+    const connectionId = this.sessionToConnection.get(sessionId);
+    if (!this.config.recoverDetachedCarriers || !api?.bindPbxCarrierRecovery || !connectionId ||
+        this.carrierRecoveryTracked.has(connectionId) || signal.aborted) return;
+    const deadline = AbortSignal.any([signal, this.handoffLifetime.signal, AbortSignal.timeout(3_000)]);
+    try {
+      const proof = await this.controller.readPbxCarrierRecoveryBinding(sessionId, deadline);
+      if (!proof || deadline.aborted || this.sessionToConnection.get(sessionId) !== connectionId) return;
+      const result = await api.bindPbxCarrierRecovery(sessionId, capabilityToken, proof, deadline);
+      if (result.bound && this.sessionToConnection.get(sessionId) === connectionId) this.carrierRecoveryTracked.add(connectionId);
+    } catch {
+      // The call's live recovery ports can continue during a tracking outage.
+    }
+  }
+
+  private async sweepDetachedPbxCarriers(signal: AbortSignal): Promise<void> {
+    const api = this.handoffApi;
+    if (!api?.listPbxCarrierRecovery) return;
+    let after: string | null = null;
+    let priorInstance: AriInstanceIdentity | undefined;
+    try {
+      await delay(250, undefined, { signal, ref: false });
+      while (!signal.aborted) {
+        let nextPollMs = 20_000;
+        try {
+          const readSignal = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
+          const instance = await this.controller.readAsteriskInstance(readSignal);
+          if (instance && !readSignal.aborted) {
+            if (!priorInstance || priorInstance.entityId !== instance.entityId || priorInstance.startedAt !== instance.startedAt ||
+                priorInstance.nodeName !== instance.nodeName) after = null;
+            const page = await api.listPbxCarrierRecovery(instance, after, readSignal);
+            priorInstance = instance;
+            for (const candidate of page.candidates) {
+              if (signal.aborted) return;
+              await this.recoverUnattachedPbxCarrier(candidate.voiceSessionId, candidate.proof, instance, signal);
+            }
+            after = page.nextHandoffId;
+            if (after) nextPollMs = 250;
+          }
+        } catch {
+          // Retry the same page at the regular polling interval after a read failure.
+        }
+        await delay(nextPollMs, undefined, { signal, ref: false });
+      }
+    } catch {
+      // A shutdown signal wakes the loop and stops any additional reads.
+    }
+  }
+
+  private async recoverUnattachedPbxCarrier(
+    sessionId: string, proof: PbxCarrierRecoveryProof, instance: AriInstanceIdentity, signal: AbortSignal,
+  ): Promise<void> {
+    if (!sessionId || !proof?.carrierChannelId || !proof.instance ||
+        !canRecoverCarrierOnPbxInstance(proof.instance, instance, proof.channelCreatedAt) ||
+        this.sessionToConnection.has(sessionId) || this.pendingCarrierClosures.has(sessionId)) return;
+    await this.closeEndedPendingHandoff({
+      sessionId, carrierChannelId: proof.carrierChannelId, carrierLegId: proof.carrierLegId,
+      occurredAt: new Date().toISOString(),
+    }, { proof, observedInstance: instance }, signal);
+  }
+
+  private async closeEndedPendingHandoff(
+    { sessionId, ...evidence }: PbxCarrierEnded,
+    recovery?: { proof: PbxCarrierRecoveryProof; observedInstance: AriInstanceIdentity },
+    outerSignal = this.handoffLifetime.signal,
+  ): Promise<void> {
+    const api = this.handoffApi;
+    if (!api?.getSession || !api.issueCapability || !api.closePbxHandoffCarrier ||
+        this.handoffLifetime.signal.aborted || this.pendingCarrierClosures.has(sessionId)) return;
+    const deadline = AbortSignal.any([this.handoffLifetime.signal, outerSignal, AbortSignal.timeout(8_000)]);
+    this.pendingCarrierClosures.add(sessionId);
+    try {
+      for (const waitMs of [0, 200, 450]) {
+        if (waitMs > 0) await delay(waitMs, undefined, { signal: deadline, ref: false });
+        const signal = AbortSignal.any([deadline, AbortSignal.timeout(2_000)]);
+        try {
+          if (recovery && !await this.isCurrentPbxCarrierRecovery(sessionId, recovery.observedInstance, signal)) return;
+          if (!await this.controller.verifyHandoffChannelGone(evidence.carrierChannelId, signal)) continue;
+          const { session } = await api.getSession(sessionId, signal);
+          const pending = session.dialogState === "handoff_pending" &&
+            (session.controlOwner === "coordinator" || session.controlOwner === "handoff");
+          const human = recovery && session.dialogState === "human_controlled" && session.controlOwner === "human";
+          if (session.voiceSessionId !== sessionId || session.mediaState !== "active" || (!pending && !human)) return;
+          const capability = await api.issueCapability({
+            voiceSessionId: sessionId, resourceScopeId: session.resourceScopeId,
+            routeProfileVersion: session.routeProfileVersion, leaseEpoch: session.leaseEpoch, scopes: ["session_execute"],
+          }, signal);
+          if (!await this.controller.verifyHandoffChannelGone(evidence.carrierChannelId, signal) || signal.aborted) continue;
+          if (recovery && !await this.isCurrentPbxCarrierRecovery(sessionId, recovery.observedInstance, signal)) return;
+          const result = await api.closePbxHandoffCarrier(
+            sessionId, capability.token, {
+              ...evidence,
+              ...(recovery ? { recovery: recovery.proof, observedInstance: recovery.observedInstance } : {}),
+            }, signal,
+          );
+          if (result.sessionClosed) return;
+        } catch {
+          // The current lease and exact carrier are checked again after any lost reply.
+        }
+      }
+    } catch {
+      // The gateway shutdown signal cancels this bounded reconciliation.
+    } finally {
+      this.pendingCarrierClosures.delete(sessionId);
+    }
+  }
+
+  private async isCurrentPbxCarrierRecovery(
+    sessionId: string, expectedInstance: AriInstanceIdentity, signal: AbortSignal,
+  ): Promise<boolean> {
+    const observed = await this.controller.readAsteriskInstance(signal);
+    return !signal.aborted && !this.sessionToConnection.has(sessionId) &&
+      observed?.entityId === expectedInstance.entityId && observed?.startedAt === expectedInstance.startedAt &&
+      observed?.nodeName === expectedInstance.nodeName;
+  }
+
+  private async reconcileLostHandoffRelay(relay: HandoffRelay, cleanup: Promise<void>): Promise<void> {
+    try {
+      await cleanup;
+      if (this.sessionToConnection.get(relay.leg.sessionId) !== relay.carrierConnectionId ||
+          !await this.controller.verifyHandoffAgentGone(relay.leg, AbortSignal.timeout(4_000))) return;
+      await this.publishHandoffDrop(relay, "agent");
+    } catch (error) {
+      this.emit("handoff.drop_error", error);
+    }
+  }
+
+  /** A completion can commit after its local relay has already been
+   * released. Verify that exact attempt and a fresh ARI loss before
+   * returning ownership to the queue or closing an ended caller. */
+  private async reconcileRetiredHandoff(
+    relay: HandoffRelay, cleanup: Promise<void>, endedLeg: "caller" | "agent",
+  ): Promise<void> {
+    const reservation = this.reservedAnswers.get(relay.leg);
+    if (!reservation) return;
+    const deadline = AbortSignal.any([this.handoffLifetime.signal, AbortSignal.timeout(8_000)]);
+    const { leg, prepared } = relay;
+    let onAbort: (() => void) | undefined;
+    this.pendingRetiredHandoffs.add(relay);
+    try {
+      const aborted = new Promise<void>((resolve) => {
+        onAbort = resolve;
+        deadline.addEventListener("abort", onAbort, { once: true });
+      });
+      if (deadline.aborted) return;
+      await Promise.race([cleanup, aborted]);
+      if (deadline.aborted) return;
+      const verifyEnded = async () => endedLeg === "caller"
+        ? this.controller.verifyHandoffCarrierGone(leg, deadline)
+        : this.sessionToConnection.get(leg.sessionId) === relay.carrierConnectionId &&
+          this.controller.verifyHandoffAgentGone(leg, deadline);
+      if (!await verifyEnded() || deadline.aborted) return;
+      const proof = handoffBridgeProof(leg, prepared, reservation.endpointName);
+      const readback = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
+      let completion = relay.completion ??
+        await this.recoverCommittedPbxHandoff(reservation, proof, readback, [0, 250, 500, 1_000])
+          .catch(() => undefined);
+      if (!completion && endedLeg === "agent") {
+        for (let attempt = 0; attempt < 2 && !deadline.aborted; attempt++) {
+          if (!await verifyEnded() || deadline.aborted) return;
+          // A locked dial failure and bridge completion compete for the same
+          // attempt. A missing response from either write calls for readback.
+          const retired = await this.retireUncommittedPbxHandoff(
+            reservation, relay.preparationAcknowledged ? proof : undefined, deadline,
+          ).catch(() => false);
+          if (retired) {
+            if (await verifyEnded() && !deadline.aborted)
+              this.emit("handoff.attempt_retired", { sessionId: leg.sessionId });
+            return;
+          }
+          completion = await this.readCommittedPbxHandoff(
+            reservation, proof, AbortSignal.any([deadline, AbortSignal.timeout(1_500)]),
+          ).catch(() => undefined);
+          if (completion) break;
+        }
+      }
+      if (!completion || deadline.aborted || !await verifyEnded()) return;
+      relay.completion = Object.freeze({ ...completion });
+      await this.publishHandoffDrop(relay, endedLeg, deadline);
+    } catch {
+      if (!deadline.aborted) this.emit("handoff.drop_error", new Error("PBX retired handoff reconciliation failed"));
+    } finally {
+      if (onAbort) deadline.removeEventListener("abort", onAbort);
+      this.pendingRetiredHandoffs.delete(relay);
+    }
+  }
+
+  private async retireUncommittedPbxHandoff(
+    reservation: PbxHandoffReservation,
+    proof: CompletePbxHandoffCommand["proof"] | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const api = this.handoffApi;
+    if (!api?.getSession || !api.issueCapability || !api.reportPbxDialFailure) return false;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+    const { voiceSessionId, carrierChannelId, leaseEpoch } = reservation;
+    const { session } = await api.getSession(voiceSessionId, deadline);
+    if (session.voiceSessionId !== voiceSessionId ||
+        (session.controlOwner !== "coordinator" && session.controlOwner !== "handoff") ||
+        session.mediaState !== "active" || session.dialogState !== "handoff_pending" ||
+        session.leaseEpoch !== leaseEpoch || session.sessionVersion !== reservation.expectedSessionVersion ||
+        deadline.aborted ||
+        !await this.controller.verifyHandoffCarrierConnected(voiceSessionId, carrierChannelId, deadline)) return false;
+    const capability = await api.issueCapability({
+      voiceSessionId, resourceScopeId: session.resourceScopeId,
+      routeProfileVersion: session.routeProfileVersion, leaseEpoch, scopes: ["session_execute"],
+    }, deadline);
+    deadline.throwIfAborted();
+    const receipt = await api.reportPbxDialFailure(
+      reservation, capability.token, "agent_ended", deadline,
+      proof ? { prepared: { proof, sessionVersion: reservation.expectedSessionVersion } } : undefined,
+    );
+    return !deadline.aborted && receipt.status === "unanswered";
+  }
+
+  private async publishHandoffDrop(
+    relay: HandoffRelay, endedLeg: "caller" | "agent",
+    deadline = AbortSignal.any([this.handoffLifetime.signal, AbortSignal.timeout(8_000)]),
+  ): Promise<void> {
+    const reservation = this.reservedAnswers.get(relay.leg);
+    const api = this.handoffApi;
+    if (!reservation || !relay.completion || !api?.reportPbxHandoffDrop || !api.getSession || !api.issueCapability) return;
+    const { leg, prepared } = relay;
+    if (deadline.aborted) return;
+    if (endedLeg === "agent" &&
+        !await this.controller.verifyHandoffCarrierConnected(leg.sessionId, leg.carrierChannelId, deadline)) return;
+    try {
+      const { session } = await api.getSession(leg.sessionId, deadline);
+      if (session.voiceSessionId !== leg.sessionId || session.controlOwner !== "human" ||
+          session.leaseEpoch !== relay.completion.leaseEpoch) return;
+      const capability = await api.issueCapability({
+        voiceSessionId: leg.sessionId, resourceScopeId: session.resourceScopeId,
+        routeProfileVersion: session.routeProfileVersion, leaseEpoch: session.leaseEpoch,
+        scopes: ["session_execute"],
+      }, deadline);
+      deadline.throwIfAborted();
+      const proof = handoffBridgeProof(leg, prepared, reservation.endpointName);
+      const result = await this.writePbxHandoffDrop(
+        reservation, capability.token, proof, endedLeg, session.leaseEpoch, deadline,
+      );
+      if (result?.redispatched && this.sessionToConnection.get(leg.sessionId) === relay.carrierConnectionId &&
+          await this.controller.verifyHandoffCarrierConnected(leg.sessionId, leg.carrierChannelId, deadline)) {
+        this.emit("handoff.redispatched", { sessionId: leg.sessionId });
+      }
+    } catch (error) {
+      this.emit("handoff.drop_error", error);
+    }
+  }
+
+  private async writePbxHandoffDrop(
+    reservation: PbxHandoffAttempt,
+    token: string,
+    proof: CompletePbxHandoffCommand["proof"],
+    endedLeg: "caller" | "agent",
+    leaseEpoch: number,
+    deadline: AbortSignal,
+  ) {
+    const writeDeadline = endedLeg === "agent"
+      ? AbortSignal.any([deadline, AbortSignal.timeout(4_000)])
+      : deadline;
+    return this.handoffApi?.reportPbxHandoffDrop?.(reservation, token, proof, endedLeg, writeDeadline)
+      .catch(async (error: unknown) => {
+        if (endedLeg !== "agent" || !await this.readPbxAgentDrop(reservation, proof, leaseEpoch, deadline)) throw error;
+        return { redispatched: true, sessionClosed: false };
+      });
+  }
+
+  private async readPbxAgentDrop(
+    reservation: PbxHandoffAttempt,
+    proof: CompletePbxHandoffCommand["proof"],
+    priorLeaseEpoch: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const api = this.handoffApi;
+    if (!api?.getSession || !api.issueCapability || !api.verifyPbxAgentDrop) return false;
+    const { session } = await api.getSession(reservation.voiceSessionId, signal);
+    if (
+      session.voiceSessionId !== reservation.voiceSessionId ||
+      (session.controlOwner !== "coordinator" && session.controlOwner !== "handoff") ||
+      session.dialogState !== "handoff_pending" || session.mediaState !== "active" ||
+      session.leaseEpoch !== priorLeaseEpoch + 1 || signal.aborted
+    ) return false;
+    const capability = await api.issueCapability({
+      voiceSessionId: session.voiceSessionId, resourceScopeId: session.resourceScopeId,
+      routeProfileVersion: session.routeProfileVersion, leaseEpoch: session.leaseEpoch, scopes: ["session_execute"],
+    }, signal);
+    const receipt = await api.verifyPbxAgentDrop(reservation, capability.token, proof, priorLeaseEpoch, signal);
+    return receipt?.redispatched === true && !signal.aborted;
+  }
+
+  discardHumanHandoffLeg(leg: PbxAnsweredAgentLeg): Promise<void> {
+    return this.controller.discardHumanHandoffLeg(leg);
+  }
+
   get status(): PbxGatewayStatus {
     return {
       ariConnected: this.eventStream.connected,
       activeCarrierCalls: this.controller.activeCarrierCalls,
       draining: this.controller.isDraining,
-      pendingCarrierWork: this.controller.hasPendingDrainWork,
+      pendingCarrierWork:
+        this.controller.hasPendingDrainWork ||
+        this.pendingRetiredHandoffs.size > 0 ||
+        this.pendingCarrierClosures.size > 0,
     };
   }
 
   start(): void {
     this.eventStream.connect();
+    if (this.config.recoverDetachedCarriers && !this.carrierRecoveryRunning) {
+      this.carrierRecoveryRunning = true;
+      void this.sweepDetachedPbxCarriers(this.handoffLifetime.signal);
+    }
   }
 
   /** Prevent new calls while retaining the ARI stream for admitted carriers. */
   async drain(timeoutMs: number, hasPendingPersistence: () => boolean): Promise<boolean> {
     this.controller.beginDrain();
     const deadline = performance.now() + timeoutMs;
-    while (this.controller.hasPendingDrainWork || hasPendingPersistence()) {
+    while (
+      this.controller.hasPendingDrainWork ||
+      this.pendingRetiredHandoffs.size > 0 ||
+      this.pendingCarrierClosures.size > 0 ||
+      hasPendingPersistence()
+    ) {
       const remainingMs = deadline - performance.now();
       if (remainingMs <= 0) return true;
       await delay(Math.min(25, remainingMs));
@@ -367,10 +1209,15 @@ export class PbxGateway extends EventEmitter {
   }
 
   stop(): void {
+    this.handoffLifetime.abort();
+    this.controller.cancelHumanHandoffs();
+    for (const relay of this.handoffMedia.values()) relay.close();
     this.eventStream.close();
     for (const socket of this.mediaSockets.values()) socket.close();
     this.mediaSockets.clear();
     this.sessionToConnection.clear();
+    this.startedCarrierMedia.clear();
+    this.carrierHandoff.clear();
   }
 }
 
@@ -383,6 +1230,7 @@ export class PbxGateway extends EventEmitter {
 export function createPbxGatewayFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   attachRecording?: PbxRecordingAttacher,
+  handoffApi?: PbxHandoffApi,
 ): PbxGateway | undefined {
   const ariHttpBaseUrl = env.VOICE_PBX_ARI_HTTP_BASE_URL?.trim();
   const ariWsBaseUrl = env.VOICE_PBX_ARI_WS_BASE_URL?.trim();
@@ -419,6 +1267,8 @@ export function createPbxGatewayFromEnv(
       carrierEndpointName,
       negotiatedFormat,
       pairedRecording: env.VOICE_PBX_PAIRED_RECORDING === "true",
+      recoverDetachedCarriers: true,
+      handoffAgentEndpointName: env.VOICE_PBX_HANDOFF_AGENT_ENDPOINT_NAME?.trim(),
       ariHttpBaseUrl,
       ariWsBaseUrl,
       ariUsername,
@@ -429,5 +1279,6 @@ export function createPbxGatewayFromEnv(
     wsFactory,
     wsFactory,
     attachRecording,
+    handoffApi,
   );
 }

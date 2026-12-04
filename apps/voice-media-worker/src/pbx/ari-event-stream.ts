@@ -76,6 +76,8 @@ const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "StasisStart",
   "StasisEnd",
   "ChannelHangupRequest",
+  "ChannelDestroyed",
+  "ChannelStateChange",
   "ChannelDtmfReceived",
   "ChannelVarset",
   "RecordingFinished",
@@ -132,6 +134,9 @@ function parseKnownAriEvent(
     return null;
   }
   if (record.application !== appName) return "other_app";
+  // Staged handoffs subscribe to answer transitions. Other ARI channel
+  // state updates have no consumer in this Worker.
+  if (record.type === "ChannelStateChange" && channel.state !== "Up") return "unknown";
   return value as AriEvent;
 }
 

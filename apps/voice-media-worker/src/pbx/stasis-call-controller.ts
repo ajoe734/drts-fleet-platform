@@ -6,6 +6,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 
 import {
+  PbxAgentLegs,
+  type PbxAgentDialResult,
+  type PbxDurableAgentDial,
+  type PbxAnsweredAgentLeg,
+  type PbxPreparedAgentBridge,
+} from "../handoff/pbx-agent-leg";
+
+import {
   ASTERISK_WAV_SAMPLE_BYTES,
   ASTERISK_WAV_SAMPLE_RATE,
   getAsteriskWavPcm,
@@ -14,7 +22,7 @@ import type {
   PbxPairedCapture,
   PbxTerminalPairedCapture,
 } from "../recording/pbx-paired-pcm";
-import type { AriClient } from "./ari-client";
+import type { AriClient, AriInstanceIdentity } from "./ari-client";
 import { AriHttpError } from "./ari-http-client";
 import type {
   AriChannel,
@@ -139,6 +147,20 @@ interface DirectionalRecordingOwner {
 
 type CarrierChannelIdentity = Pick<AriChannel, "name" | "creationtime">;
 
+export interface PbxCarrierRecoveryBinding {
+  carrierChannelId: string;
+  carrierLegId: string;
+  channelCreatedAt: string;
+  instance: AriInstanceIdentity;
+}
+
+export interface PbxCarrierEnded {
+  sessionId: string;
+  carrierLegId: string;
+  carrierChannelId: string;
+  occurredAt: string;
+}
+
 export interface PbxCarrierDtmfEvent {
   sessionId: string;
   carrierChannelId: string;
@@ -195,9 +217,16 @@ function parseAriTime(timestamp: string | undefined): number {
     : Number.NaN;
 }
 
+function precedesCarrierCreation(channel: CarrierChannelIdentity, timestamp: string | undefined): boolean {
+  const createdAt = parseAriTime(channel.creationtime);
+  const occurredAt = parseAriTime(timestamp);
+  return Number.isFinite(createdAt) && Number.isFinite(occurredAt) && occurredAt < createdAt;
+}
+
 interface CallState {
   channelId: string;
   carrierChannel: CarrierChannelIdentity;
+  asteriskId?: string;
   dnis: string;
   ani: string | undefined;
   phase: CallPhase;
@@ -267,6 +296,7 @@ export interface StasisCallControllerOptions {
   negotiatedFormat: string;
   pairedRecording?: boolean;
   attachRecording?: PbxRecordingAttacher | undefined;
+  handoffAgentEndpointName?: string | undefined;
 }
 
 /**
@@ -288,6 +318,7 @@ export interface StasisCallControllerOptions {
  */
 export class StasisCallController extends EventEmitter {
   private readonly calls = new Map<string, CallState>();
+  private readonly agentLegs: PbxAgentLegs;
   private draining = false;
   private pendingDrainOperations = 0;
   private readonly pendingRecordingEnds = new Map<
@@ -321,6 +352,7 @@ export class StasisCallController extends EventEmitter {
     private readonly options: StasisCallControllerOptions,
   ) {
     super();
+    this.agentLegs = new PbxAgentLegs(ariClient, options.stasisAppName);
     if (!ALLOWED_CARRIER_CODECS.has(options.negotiatedFormat)) {
       throw new Error(
         `negotiatedFormat "${options.negotiatedFormat}" is not an allowed carrier codec (allowed: ${[...ALLOWED_CARRIER_CODECS].join(", ")})`,
@@ -362,7 +394,144 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
+  async dialHumanHandoff(
+    sessionId: string,
+    signal: AbortSignal,
+    timeoutSeconds?: number,
+    reservedTarget?: { carrierChannelId: string; endpointName: string },
+    durability?: PbxDurableAgentDial,
+  ): Promise<PbxAgentDialResult> {
+    const endpoint = reservedTarget?.endpointName ?? this.options.handoffAgentEndpointName;
+    if (!endpoint || !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(endpoint) ||
+        endpoint.toLowerCase() === this.options.carrierEndpointName.toLowerCase()) return { status: "unavailable" };
+    const carrier = this.sessionIdToCall.get(sessionId);
+    const call = carrier ? this.calls.get(carrier) : undefined;
+    if (!carrier || !call || call.phase !== "media_attached" ||
+        (reservedTarget && reservedTarget.carrierChannelId !== carrier)) return { status: "caller_ended" };
+    return this.agentLegs.dial(
+      sessionId,
+      carrier,
+      endpoint,
+      () => this.calls.get(carrier) === call && call.phase === "media_attached",
+      signal,
+      timeoutSeconds,
+      durability,
+    );
+  }
+
+  getHandoffCarrierChannel(sessionId: string): string | undefined {
+    const carrier = this.sessionIdToCall.get(sessionId);
+    if (carrier && this.calls.get(carrier)?.phase === "media_attached") return carrier;
+    return undefined;
+  }
+
+  async readPbxCarrierRecoveryBinding(
+    sessionId: string, signal: AbortSignal,
+  ): Promise<PbxCarrierRecoveryBinding | undefined> {
+    const carrierChannelId = this.getHandoffCarrierChannel(sessionId);
+    const call = carrierChannelId ? this.calls.get(carrierChannelId) : undefined;
+    if (!call?.asteriskId || !call.carrierLegId || !carrierChannelId || !this.ariClient.getInstanceIdentity) return;
+    const createdAt = parseAriTime(call.carrierChannel.creationtime);
+    if (!Number.isFinite(createdAt)) return;
+    const instance = await this.ariClient.getInstanceIdentity(signal);
+    if (instance.entityId !== call.asteriskId || Date.parse(instance.startedAt) > createdAt ||
+        !await this.verifyHandoffCarrierConnected(sessionId, carrierChannelId, signal)) return;
+    const confirmed = await this.ariClient.getInstanceIdentity(signal);
+    if (confirmed.entityId !== instance.entityId || confirmed.startedAt !== instance.startedAt ||
+        confirmed.nodeName !== instance.nodeName || signal.aborted || this.calls.get(carrierChannelId) !== call) return;
+    return {
+      carrierChannelId, carrierLegId: call.carrierLegId,
+      channelCreatedAt: new Date(createdAt).toISOString(), instance,
+    };
+  }
+
+  readAsteriskInstance(signal: AbortSignal): Promise<AriInstanceIdentity> | undefined {
+    return this.ariClient.getInstanceIdentity?.(signal);
+  }
+
+  async verifyHandoffCarrierConnected(sessionId: string, carrierChannelId: string, signal: AbortSignal): Promise<boolean> {
+    const call = this.calls.get(carrierChannelId);
+    if (!call || call.sessionId !== sessionId || call.phase !== "media_attached" || !this.ariClient.getChannel) return false;
+    try {
+      const channel = await this.ariClient.getChannel(carrierChannelId, signal);
+      return !signal.aborted && this.calls.get(carrierChannelId) === call && call.phase === "media_attached" &&
+        channel.id === carrierChannelId && channel.state === "Up" && isSameCarrierChannel(call.carrierChannel, channel);
+    } catch {
+      return false;
+    }
+  }
+
+  verifyHumanHandoffLeg(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {
+    return this.agentLegs.verify(leg, signal);
+  }
+
+  verifyHandoffAgentGone(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {
+    return this.verifyHandoffChannelGone(leg.agentChannelId, signal);
+  }
+
+  verifyHandoffCarrierGone(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {
+    return this.verifyHandoffChannelGone(leg.carrierChannelId, signal);
+  }
+
+  async observeUndialedHandoffChannel(
+    channelId: string, endpointName: string, signal: AbortSignal,
+  ): Promise<AriChannel | null | undefined> {
+    if (!this.ariClient.getChannel || signal.aborted) return;
+    try {
+      const channel = await this.ariClient.getChannel(channelId, signal);
+      const prefix = `PJSIP/${endpointName}-`;
+      if (!signal.aborted && channel.id === channelId && (channel.state === "Down" || channel.state === "Reserved") &&
+          channel.name.startsWith(prefix) && /^[a-f0-9]{8}$/.test(channel.name.slice(prefix.length)) &&
+          typeof channel.creationtime === "string" && Number.isFinite(Date.parse(channel.creationtime))) return channel;
+    } catch (error) {
+      if (error instanceof AriHttpError && error.status === 404 && !signal.aborted) return null;
+    }
+  }
+
+  async discardUndialedHandoffChannel(expected: AriChannel, endpointName: string, signal: AbortSignal): Promise<void> {
+    const current = await this.observeUndialedHandoffChannel(expected.id, endpointName, signal);
+    if (current && isSameCarrierChannel(expected, current) && !signal.aborted) await this.safeHangup(expected.id);
+  }
+
+  async verifyHandoffChannelGone(channelId: string, signal: AbortSignal): Promise<boolean> {
+    if (!this.ariClient.getChannel || signal.aborted) return false;
+    try {
+      await this.ariClient.getChannel(channelId, signal);
+      return false;
+    } catch (error) {
+      return !signal.aborted && error instanceof AriHttpError && error.status === 404;
+    }
+  }
+
+  prepareHumanHandoffBridge(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<PbxPreparedAgentBridge | undefined> {
+    return this.agentLegs.prepareBridge(leg, this.options.negotiatedFormat, signal);
+  }
+
+  verifyPreparedHumanHandoffBridge(
+    leg: PbxAnsweredAgentLeg,
+    prepared: PbxPreparedAgentBridge,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.agentLegs.verifyPreparedBridge(leg, prepared, signal);
+  }
+
+  claimPreparedHumanHandoffBridge(
+    leg: PbxAnsweredAgentLeg,
+    prepared: PbxPreparedAgentBridge,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.agentLegs.claimPreparedBridge(leg, prepared, signal);
+  }
+
+  async discardHumanHandoffLeg(leg: PbxAnsweredAgentLeg): Promise<void> {
+    await this.agentLegs.discard(leg);
+  }
+
+  cancelHumanHandoffs(): void {
+    this.agentLegs.cancelAll();
+  }
   async handleEvent(event: AriEvent): Promise<void> {
+    if (this.agentLegs.observe(event)) return;
     switch (event.type) {
       case "StasisStart":
         await this.handleStasisStart(event);
@@ -467,6 +636,7 @@ export class StasisCallController extends EventEmitter {
     }
     const call: CallState = {
       channelId,
+      ...(typeof event.asterisk_id === "string" ? { asteriskId: event.asterisk_id.toLowerCase() } : {}),
       carrierChannel: {
         name: event.channel.name,
         ...(event.channel.creationtime !== undefined
@@ -1325,6 +1495,7 @@ export class StasisCallController extends EventEmitter {
     const channelId = event.channel.id;
     const call = this.calls.get(channelId);
     if (call && isSameCarrierChannel(call.carrierChannel, event.channel)) {
+      if (precedesCarrierCreation(call.carrierChannel, event.timestamp)) return;
       if (
         call.sessionId &&
         (call.directionalRecording || call.pairedCaptureId)
@@ -1335,7 +1506,9 @@ export class StasisCallController extends EventEmitter {
           call.pairedCaptureId,
         );
       }
+      const carrierEnd = this.carrierEndEvidence(call, event);
       await this.endCall(call, "inbound_stasis_end");
+      if (carrierEnd) this.emit("call.handoff_carrier_ended", carrierEnd);
       return;
     }
     const pending = this.pendingRecordingEnds.get(channelId);
@@ -1376,9 +1549,8 @@ export class StasisCallController extends EventEmitter {
     event: AriChannelHangupRequestEvent,
   ): Promise<void> {
     const call = this.calls.get(event.channel.id);
-    if (!call || !isSameCarrierChannel(call.carrierChannel, event.channel)) {
-      return;
-    }
+    if (!call || !isSameCarrierChannel(call.carrierChannel, event.channel) ||
+        precedesCarrierCreation(call.carrierChannel, event.timestamp)) return;
     if (call.sessionId && (call.directionalRecording || call.pairedCaptureId)) {
       // Media teardown deletes the live call before its first await. Keep
       // only the carrier identity and session needed for a later StasisEnd.
@@ -1396,7 +1568,23 @@ export class StasisCallController extends EventEmitter {
         if (oldest !== undefined) this.pendingRecordingEnds.delete(oldest);
       }
     }
+    const carrierEnd = this.carrierEndEvidence(call, event);
     await this.endCall(call, "hangup_request");
+    if (carrierEnd) this.emit("call.handoff_carrier_ended", carrierEnd);
+  }
+
+  private carrierEndEvidence(call: CallState, event: AriStasisEndEvent | AriChannelHangupRequestEvent): PbxCarrierEnded | undefined {
+    if (event.application !== this.options.stasisAppName || !call.sessionId || !call.carrierLegId ||
+        call.phase !== "media_attached") return;
+    const createdAt = parseAriTime(call.carrierChannel.creationtime);
+    const endedAt = parseAriTime(event.timestamp);
+    if (!Number.isFinite(createdAt) || !Number.isFinite(endedAt) || endedAt < createdAt) return;
+    return {
+      sessionId: call.sessionId,
+      carrierLegId: call.carrierLegId,
+      carrierChannelId: call.channelId,
+      occurredAt: new Date(endedAt).toISOString(),
+    };
   }
 
   private emitTrustedRecordingEnd(
@@ -1644,6 +1832,7 @@ export class StasisCallController extends EventEmitter {
   private async teardownCall(call: CallState): Promise<void> {
     if (this.calls.get(call.channelId) !== call) return;
     this.calls.delete(call.channelId);
+    const agentCleanup = call.sessionId ? this.agentLegs.cancelSession(call.sessionId) : undefined;
     call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_call_ended"));
     const recordingAttachment = call.recordingAttachment;
     if (recordingAttachment) {
@@ -1694,7 +1883,7 @@ export class StasisCallController extends EventEmitter {
       await this.safeHangup(pendingChannelId);
     }
     await this.safeHangup(call.channelId);
-    await Promise.all(recordingCleanup);
+    await Promise.all([...recordingCleanup, agentCleanup]);
   }
 
   private async safeHangup(channelId: string): Promise<void> {

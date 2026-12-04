@@ -64,7 +64,36 @@ export interface RecordChannelParams {
  * only the real Asterisk HTTP boundary is ever mocked, never this
  * controller's own correlation/fail-closed logic.
  */
+export interface AriOriginateHandoffParams {
+  channelId: string;
+  endpoint: string;
+  app: string;
+  appArgs: readonly string[];
+  originator: string;
+  timeoutSeconds: number;
+}
+
+export interface AriInstanceIdentity {
+  entityId: string;
+  startedAt: string;
+  nodeName?: string;
+}
+
+export function canRecoverCarrierOnPbxInstance(
+  original: AriInstanceIdentity, observed: AriInstanceIdentity, channelCreatedAt: string,
+): boolean {
+  if (original.entityId !== observed.entityId || (original.nodeName && original.nodeName !== observed.nodeName)) return false;
+  if (original.startedAt === observed.startedAt) return true;
+  return Boolean(original.nodeName && original.nodeName === observed.nodeName &&
+    Date.parse(observed.startedAt) > Date.parse(channelCreatedAt));
+}
+
 export interface AriClient {
+  getInstanceIdentity?(signal: AbortSignal): Promise<AriInstanceIdentity>;
+  originateHandoffChannel?(params: AriOriginateHandoffParams, signal: AbortSignal): Promise<AriChannel>;
+  createHandoffChannel?(params: Omit<AriOriginateHandoffParams, "timeoutSeconds">, signal: AbortSignal): Promise<AriChannel>;
+  dialHandoffChannel?(channelId: string, callerChannelId: string, timeoutSeconds: number, signal: AbortSignal): Promise<void>;
+  getChannel?(channelId: string, signal: AbortSignal): Promise<AriChannel>;
   answerChannel(channelId: string): Promise<void>;
   hangupChannel(channelId: string, reason?: string): Promise<void>;
   setChannelVariable?(
@@ -78,6 +107,12 @@ export interface AriClient {
     bridgeId: string,
     carrierChannelId: string,
     mediaChannelId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+  verifyHandoffBridge?(
+    bridgeId: string,
+    agentChannelId: string,
+    relayChannelId: string,
     signal: AbortSignal,
   ): Promise<void>;
   addChannelToBridge(bridgeId: string, channelId: string): Promise<void>;
