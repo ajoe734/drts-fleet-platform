@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -248,6 +249,12 @@ export function renderReservedIpAndDnsPlan(config: VoicePbxPilotConfig): string 
     DNS_RECORD_NAME: toYamlStringOrNull(gce.dnsRecordName),
     DNS_MANAGED_ZONE: toYamlStringOrNull(gce.dnsManagedZone),
   });
+}
+
+export function renderAsteriskNodeOptions(config: VoicePbxPilotConfig): string {
+  const { projectId, zone, instanceName } = config.gce;
+  const suffix = createHash("sha256").update(JSON.stringify([projectId, zone, instanceName])).digest("hex").slice(0, 10);
+  return substitute(readTemplate("asterisk-node-options.conf.template"), { PBX_SYSTEM_NAME: `drts-pbx-${suffix}` });
 }
 
 export function renderAsteriskBuildManifest(): string {

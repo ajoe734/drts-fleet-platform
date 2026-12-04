@@ -30,6 +30,8 @@ import { VoiceBookingController } from "../../../apps/api/src/modules/voice-book
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { renderVoicePbxPilot } from "../../../infra/gcp/voice-pbx/lib";
+import { validVoicePbxPilotConfig } from "../../../infra/gcp/voice-pbx/fixtures/valid-pilot-config";
 
 function call(scopeId = "fixture-call") {
   const fence = new VoiceMediaOutputFence({
@@ -902,6 +904,21 @@ it("checks ownership again when an opening notice races with a human takeover", 
   const notice = vi.fn(async () => { owner = "human"; });
   await expect(createPbxNativeAttachGate(api, notice)("fixture-session")).resolves.toBe("blocked");
   expect(notice).toHaveBeenCalledExactlyOnceWith("fixture-session");
+});
+
+it("renders the same PBX node name for a repeat plan and distinct names for failover nodes", () => {
+  const copy = structuredClone(validVoicePbxPilotConfig);
+  const sibling = structuredClone(validVoicePbxPilotConfig);
+  sibling.gce.zone = `${validVoicePbxPilotConfig.gce.region}-${validVoicePbxPilotConfig.gce.zone.endsWith("-b") ? "c" : "b"}`;
+  const first = renderVoicePbxPilot(validVoicePbxPilotConfig);
+  const repeat = renderVoicePbxPilot(copy);
+  const different = renderVoicePbxPilot(sibling);
+  expect(first.ok && repeat.ok && different.ok).toBe(true);
+  const option = first.files?.["asterisk-node-options.conf"];
+  expect(option).toContain("[options](+)");
+  expect(option).toMatch(/^systemname = drts-pbx-[0-9a-f]{10}$/m);
+  expect(repeat.files?.["asterisk-node-options.conf"]).toBe(option);
+  expect(different.files?.["asterisk-node-options.conf"]).not.toBe(option);
 });
 
 it.each(["same-instance", "different-event-node"] as const)(
