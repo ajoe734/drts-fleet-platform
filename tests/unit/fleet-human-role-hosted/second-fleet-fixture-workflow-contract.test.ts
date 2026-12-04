@@ -7,16 +7,19 @@
  * protocol.test.ts) unless process.env carries
  * FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID and
  * FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID. This proves the
- * workflow itself actually binds both from the two new, explicitly
- * documented, non-secret workflow_dispatch inputs, and that the job's own
- * first step rejects a missing input -- before checkout, GCP auth or any
- * Fleet/SMTP work -- and never lets either value reach the step's own
- * stdout unmasked.
+ * workflow itself binds both from the two named repository secrets (never a
+ * workflow_dispatch input, which GitHub does not mask in step headers or in
+ * the dispatched run's own metadata -- see
+ * .local/supervisor-monitor-20261202/20261204T0503-fleet-input-log-visibility-evidence.json,
+ * which observed the raw value of an unrelated non-secret dispatch input
+ * printed in every step header of a real run in this repository), and that
+ * the job's own first step rejects a missing value -- before checkout, GCP
+ * auth or any Fleet/SMTP work.
  */
-import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 const require = createRequire(import.meta.url);
@@ -24,12 +27,6 @@ const { load } = createRequire(require.resolve("eslint/package.json"))(
   "js-yaml",
 );
 
-type Input = {
-  description?: string;
-  required?: boolean;
-  default?: unknown;
-  type?: string;
-};
 type Step = { name?: string; run?: string; [key: string]: unknown };
 type Job = { env?: Record<string, string>; steps: Step[]; [key: string]: unknown };
 
@@ -37,8 +34,9 @@ const workflowPath = path.resolve(
   __dirname,
   "../../../.github/workflows/ci-integ.yml",
 );
-const doc = load(readFileSync(workflowPath, "utf8")) as {
-  on: { workflow_dispatch: { inputs: Record<string, Input> } };
+const workflowText = readFileSync(workflowPath, "utf8");
+const doc = load(workflowText) as {
+  on: { workflow_dispatch: { inputs: Record<string, unknown> } };
   jobs: Record<string, Job>;
 };
 const inputs = doc.on.workflow_dispatch.inputs;
@@ -64,38 +62,22 @@ function runValidateStep(env: Record<string, string>) {
   });
 }
 
-describe("fleet_human_roles two new second-Fleet fixture inputs", () => {
-  it("declares both as optional, undocumented-default-empty, non-boolean string inputs", () => {
-    const partnerInput = inputs.fleet_human_role_second_fleet_partner_id;
-    const driverInput = inputs.fleet_human_role_second_fleet_readiness_driver_id;
-    for (const input of [partnerInput, driverInput]) {
-      expect(input).toBeDefined();
-      expect(input!.type).toBe("string");
-      expect(input!.required).toBe(false);
-      expect(input!.default).toBe("");
-      expect(typeof input!.description).toBe("string");
-      expect(input!.description!.length).toBeGreaterThan(0);
-    }
-  });
-
-  it("documents both as non-secret and kept out of logs/artifacts", () => {
-    expect(inputs.fleet_human_role_second_fleet_partner_id!.description).toMatch(
-      /not a secret/i,
-    );
-    expect(
-      inputs.fleet_human_role_second_fleet_readiness_driver_id!.description,
-    ).toMatch(/not a secret/i);
-  });
-});
-
-describe("fleet-human-role-hosted job wires both inputs through to the harness's own env names", () => {
-  it("binds the job env exactly to the harness's required env var names", () => {
+describe("fleet-human-role-hosted sources the second-Fleet fixture from repository secrets, never a workflow_dispatch input", () => {
+  it("binds the job env to secrets.*, matching the harness's own required env var names exactly", () => {
     expect(job.env!.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID).toBe(
-      "${{ inputs.fleet_human_role_second_fleet_partner_id }}",
+      "${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID }}",
     );
     expect(job.env!.FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID).toBe(
-      "${{ inputs.fleet_human_role_second_fleet_readiness_driver_id }}",
+      "${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID }}",
     );
+  });
+
+  it("never declares either fixture id as a workflow_dispatch input (not masked there, and visible in run metadata)", () => {
+    expect(inputs).not.toHaveProperty("fleet_human_role_second_fleet_partner_id");
+    expect(inputs).not.toHaveProperty(
+      "fleet_human_role_second_fleet_readiness_driver_id",
+    );
+    expect(workflowText).not.toMatch(/inputs\.fleet_human_role_second_fleet/);
   });
 
   it("keeps the job's first step as the pre-authentication, pre-checkout guard", () => {
@@ -109,7 +91,7 @@ describe("fleet-human-role-hosted job wires both inputs through to the harness's
   });
 });
 
-describe("fleet-human-role-hosted's pre-authentication guard rejects a missing second-Fleet fixture input", () => {
+describe("fleet-human-role-hosted's pre-authentication guard rejects a missing second-Fleet fixture secret", () => {
   it("passes with both fixture ids present and the existing SHA/project/region guards intact", () => {
     const result = runValidateStep({
       FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: "fleet-b",
@@ -117,36 +99,30 @@ describe("fleet-human-role-hosted's pre-authentication guard rejects a missing s
     });
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("::add-mask::fleet-b");
-    expect(result.stdout).toContain("::add-mask::driver-b");
   });
 
-  it("fails closed, before any Fleet/SMTP work, when the partner id input is missing", () => {
+  it("fails closed, before any Fleet/SMTP work, when the partner id secret is missing", () => {
     const result = runValidateStep({
       FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: "",
       FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: "driver-b",
     });
     expect(result.status).not.toBe(0);
-    expect(result.stdout).not.toContain("::add-mask::fleet-b");
-    expect(result.stdout).toContain("::add-mask::driver-b");
   });
 
-  it("fails closed when the readiness driver id input is missing", () => {
+  it("fails closed when the readiness driver id secret is missing", () => {
     const result = runValidateStep({
       FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: "fleet-b",
       FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: "",
     });
     expect(result.status).not.toBe(0);
-    expect(result.stdout).toContain("::add-mask::fleet-b");
   });
 
-  it("fails closed when both fixture inputs are left at their default empty string", () => {
+  it("fails closed when both fixture secrets are unset (the real, pre-grant default)", () => {
     const result = runValidateStep({
       FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: "",
       FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: "",
     });
     expect(result.status).not.toBe(0);
-    expect(result.stdout).not.toContain("::add-mask::");
   });
 
   it("still enforces the original SHA, project and region guards unchanged", () => {
