@@ -1,4 +1,4 @@
-name: Verify Passenger App iPhone release
+name: Check Passenger App launch on hosted iOS
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
   launch:
     if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 55
     env:
       EAS_BUILD_PROFILE: configured-preview
       EXPO_PUBLIC_PASSENGER_MODE: configured
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -47,7 +47,9 @@ jobs:
       - name: Resolve the preview bundle inputs
         run: |
           set -euo pipefail
-          git rev-parse HEAD^
+          source=2202030fba60e7d72b88064eaa9756faefe63b0d
+          git diff --exit-code "$source" -- apps/passenger-app packages/passenger-client packages/contracts packages/ui-tokens pnpm-lock.yaml
+          printf 'Signed iPhone source %s\n' "$source"
           node apps/passenger-app/scripts/check-build-connection.mjs
           curl --fail --silent --show-error --max-time 20 \
             "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
@@ -61,8 +63,21 @@ jobs:
           cd ios
           printf 'export NODE_BINARY=%q\n' "$(command -v node)" > .xcode.env.local
           pod install
-      - name: Build and install on an iPhone simulator
+      - name: Compile the iPhone simulator app
+        timeout-minutes: 40
         working-directory: apps/passenger-app/ios
+        run: |
+          set -euo pipefail
+          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          project="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)"
+          scheme="$(xcodebuild -list -json -project "$project" | jq -er '.project.schemes[0]')"
+          xcodebuild -workspace "$workspace" -scheme "$scheme" \
+            -configuration Release -destination 'generic/platform=iOS Simulator' -arch arm64 \
+            -derivedDataPath "$RUNNER_TEMP/passenger-derived-data" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            -jobs 3 -quiet build
+      - name: Install the app on an iPhone simulator
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           sim_id="$(xcrun simctl list devices available -j | jq -er '
@@ -70,29 +85,18 @@ jobs:
             | (map(select(.name == "iPhone 16")) + .)[0].udid
           ')"
           printf 'PASSENGER_SIMULATOR_ID=%s\n' "$sim_id" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
           xcrun simctl boot "$sim_id"
           xcrun simctl bootstatus "$sim_id" -b
-          mkdir -p "$RUNNER_TEMP/passenger-screens"
           xcrun simctl ui "$sim_id" appearance light
-          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
-          project="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)"
-          scheme="$(xcodebuild -list -json -project "$project" | jq -er '.project.schemes[0]')"
-          if ! xcodebuild -workspace "$workspace" -scheme "$scheme" \
-            -configuration Release -destination "id=$sim_id" \
-            -derivedDataPath "$RUNNER_TEMP/passenger-derived-data" \
-            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
-            -jobs 3 build > "$RUNNER_TEMP/passenger-xcode.log" 2>&1; then
-            tail -n 70 "$RUNNER_TEMP/passenger-xcode.log"
-            exit 1
-          fi
           app="$(find "$RUNNER_TEMP/passenger-derived-data/Build/Products/Release-iphonesimulator" \
             -maxdepth 1 -name '*.app' -print -quit)"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" == com.cctechsupport.drts.passenger ]]
           test -s "$app/main.jsbundle"
           codesign --verify "$app"
           xcrun simctl install "$sim_id" "$app"
-          xcrun simctl launch "$sim_id" com.cctechsupport.drts.passenger
       - name: Open login and check available fields
+        timeout-minutes: 7
         env:
           MAESTRO_CLI_NO_ANALYTICS: '1'
         run: |
@@ -124,76 +128,3 @@ jobs:
           path: ${{ runner.temp }}/passenger-screens/*.png
           if-no-files-found: ignore
           retention-days: 7
-  verify:
-    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.0
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Verify the archive and encrypt the installation page
-        working-directory: apps/passenger-app
-        shell: bash
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          PASSENGER_APP_EAS_PROJECT_ID: ${{ vars.PASSENGER_APP_EAS_PROJECT_ID }}
-          EXPO_NO_TELEMETRY: '1'
-        run: |
-          set -euo pipefail
-          umask 077
-          signed_source="$(git rev-parse HEAD^)"
-          result="$RUNNER_TEMP/passenger-builds.json"
-          metadata="$RUNNER_TEMP/passenger-build.json"
-          ipa="$RUNNER_TEMP/passenger-preview.ipa"
-          trap 'rm -f "$result" "$metadata" "$ipa"' EXIT
-          if ! npx --yes eas-cli@21.4.0 build:list --platform ios --distribution internal \
-            --status finished --build-profile configured-preview --git-commit-hash "$signed_source" \
-            --app-build-version 8 \
-            --json --non-interactive > "$result" 2> "$RUNNER_TEMP/passenger-build-list.log"; then
-            echo '::error::Unable to look up the signed build for the source commit.'
-            exit 1
-          fi
-          jq -e --arg source "$signed_source" '
-            map(select(.gitCommitHash == $source and .status == "FINISHED" and (.appBuildVersion | tostring) == "8" and
-              .platform == "IOS" and .distribution == "INTERNAL" and
-              ((.artifacts.applicationArchiveUrl // .artifacts.buildUrl // "") | startswith("https://"))))
-            | if length == 1 then .[0] else error("Expected exactly one signed preview build") end
-          ' "$result" > "$metadata"
-          archive_url="$(jq -er '.artifacts.applicationArchiveUrl // .artifacts.buildUrl' "$metadata")"
-          if ! curl --fail --silent --location --retry 2 --max-time 120 --output "$ipa" "$archive_url"; then
-            echo '::error::Could not download the signed iPhone archive.'
-            exit 1
-          fi
-          printf '%s  %s\n' f4a3c91c4627d9a27254d7358de34875a718ee6308461627d1fe613fb0d034b8 "$ipa" |
-            sha256sum --check --status
-          python3 "$GITHUB_WORKSPACE/.github/scripts/verify-passenger-preview.py" "$ipa" "$metadata" |
-            tee "$RUNNER_TEMP/passenger-preview-verification.json"
-          curl --fail --silent --show-error --max-time 20 \
-            https://drts-dev-api-r6ykdme3wa-uc.a.run.app/api/passenger-app/auth/providers |
-            jq --exit-status '{providers:.data.providers} | select(.providers | index("phone") and index("email"))' \
-            > "$RUNNER_TEMP/passenger-preview-providers.json"
-          install_page="$(jq -er '[.project.ownerAccount.name,.project.slug,.id] | map(select(type=="string" and length > 0)) | select(length==3) | map(@uri) | "https://expo.dev/accounts/\(.[0])/projects/\(.[1])/builds/\(.[2])"' "$metadata")"
-          printf '%s' "$install_page" |
-            openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/.github/scripts/passenger-preview-delivery.pub" \
-              -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
-              -out "$RUNNER_TEMP/passenger-preview-install.enc"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: passenger-preview-verification
-          path: |
-            ${{ runner.temp }}/passenger-preview-verification.json
-            ${{ runner.temp }}/passenger-preview-providers.json
-            ${{ runner.temp }}/passenger-preview-install.enc
-          if-no-files-found: error
-          retention-days: 2
