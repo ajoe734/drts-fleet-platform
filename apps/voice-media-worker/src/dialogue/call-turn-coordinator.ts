@@ -1625,7 +1625,7 @@ export class VoiceCallTurnCoordinator {
     // wide default -- see `attach()`'s doc.
     const persistPort = turnSession.persistPort ?? this.persistPort;
     let committedNativeInput = false;
-    let nativeBookingIntent = false;
+    let nativeAuthorisedIntent = false;
     const persistDraft = async (
       next: VoiceDialogueState,
       bounded: VoiceDialogueRequest,
@@ -1743,8 +1743,10 @@ export class VoiceCallTurnCoordinator {
       execute: (output, bounded) => {
         if (!onNativeSnapshot)
           return this.executeTools(output, turnSession, bounded);
-        nativeBookingIntent =
-          output.intent === "book" || output.intent === "reservation";
+        nativeAuthorisedIntent =
+          output.intent === "book" ||
+          output.intent === "reservation" ||
+          output.intent === "status";
         return Promise.resolve([]);
       },
     };
@@ -1773,7 +1775,7 @@ export class VoiceCallTurnCoordinator {
       const inputEpoch = turnSession.authoritativeInputEpoch;
       if (
         committedNativeInput &&
-        nativeBookingIntent &&
+        nativeAuthorisedIntent &&
         result.terminal !== "handoff" &&
         isCurrent &&
         binding &&

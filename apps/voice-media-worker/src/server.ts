@@ -349,7 +349,7 @@ async function main(
       : undefined;
   const fallbackOutput = options.nativeVoiceOutputAuthority;
   const statusAuthority =
-    voiceApiClient && renderBookingWav
+    voiceApiClient && renderBookingWav && beginNativeDialogue
       ? createNativeBookingStatusAuthority(voiceApiClient, renderBookingWav)
       : undefined;
   const readbackAuthority =

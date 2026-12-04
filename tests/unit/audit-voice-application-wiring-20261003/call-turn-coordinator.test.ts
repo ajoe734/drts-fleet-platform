@@ -862,6 +862,76 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     },
   );
 
+  it.each(["status", "status-handoff"] as const)(
+    "commits native status input and returns verified snapshot only when not diverted to handoff (%s)",
+    async (scenario) => {
+      const sessionBinding = binding({ providerAccountId: "carrier-provider" });
+      const { apiClient, requestHandoff } = fakeBoundApiClient(sessionBinding);
+      const output: VoiceDialogueOutput = {
+        intent: "status",
+        text: "",
+        slots: [],
+        tools:
+          scenario === "status"
+            ? [{ name: "get_bound_booking_status", args: {} }]
+            : [
+                {
+                  name: "request_handoff",
+                  args: { reason: "customer_requested" },
+                },
+              ],
+        usage: { inputTokens: null, outputTokens: null },
+        terminal: scenario === "status" ? "tool_required" : "handoff",
+      };
+      const coordinator = new VoiceCallTurnCoordinator(
+        () => boundProvider(output),
+        undefined,
+        undefined,
+        true,
+        apiClient,
+      );
+      const signal = new AbortController();
+      const initiate = createNativeDialogueInputStarter(
+        { resolve: async () => sessionBinding },
+        coordinator,
+      );
+      const submit = await initiate(
+        sessionBinding.voiceSessionId,
+        new Date().toISOString(),
+        signal.signal,
+      );
+      try {
+        const verified = await submit!(
+          "openai-status-item",
+          "請查詢目前叫車狀態",
+        );
+        expect(apiClient.recordControlEvent).toHaveBeenCalledWith(
+          sessionBinding.voiceSessionId,
+          expect.any(String),
+          expect.objectContaining({
+            providerAccountId: "carrier-provider",
+            eventType: "speech_start",
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(requestHandoff).not.toHaveBeenCalled();
+        if (scenario === "status") {
+          expect(verified).toEqual({
+            sessionId: sessionBinding.voiceSessionId,
+            inputEpoch: 1,
+            mediaEpoch: 0,
+            sessionVersion: sessionBinding.sessionVersion,
+          });
+        } else {
+          expect(verified).toBeUndefined();
+        }
+      } finally {
+        signal.abort();
+      }
+    },
+  );
+
   it("routes resolve_location through the real apiClient for a bound attachment, with the matching capability scope", async () => {
     const sessionBinding = binding();
     const { apiClient, issueCapability, requestHandoff } =

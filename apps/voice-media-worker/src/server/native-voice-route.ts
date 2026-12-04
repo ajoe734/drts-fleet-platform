@@ -152,6 +152,7 @@ interface NativeInputTurn {
   itemId?: string;
   stopped: boolean;
   consumed: boolean;
+  resumedLocalSpeechAt?: string;
 }
 
 interface PendingNativeOutput {
@@ -189,7 +190,6 @@ export class NativeVoiceCallRoute {
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
   private nativeInput: NativeInputTurn | undefined;
-  private readonly inputStarts: NativeInputTurn[] = [];
   private readonly seenInputItems = new Set<string>();
   private inputCorrelationLost = false;
   private closed = false;
@@ -289,6 +289,9 @@ export class NativeVoiceCallRoute {
       }
     } else {
       this.inSpeech = false;
+      if (this.nativeInput && !this.nativeInput.stopped) {
+        delete this.nativeInput.resumedLocalSpeechAt;
+      }
     }
   }
 
@@ -409,13 +412,30 @@ export class NativeVoiceCallRoute {
       this.inputCorrelationLost
     )
       return;
-    this.retireNativeInput();
-    // A missing provider item must never re-label a later transcript under
-    // an unrelated caller turn. Stop admitting business input on ambiguity.
-    if (this.inputStarts.length >= 16 || this.seenInputItems.size >= 1_024) {
-      this.inputCorrelationLost = true;
-      this.inputStarts.length = 0;
+    const occurredAt = new Date().toISOString();
+    // An intra-utterance quiet gap shorter than the provider's end-of-turn
+    // silence (e.g. a 20ms pause inside a 300ms server_vad turn) flips local
+    // `inSpeech` off and back on while the provider keeps the same input item.
+    // Immediate barge-in clearing (`handleBargeIn`) already ran above; keep
+    // the active unstopped turn alive so the provider's eventual stop and
+    // final transcript stay correlated instead of being dropped.
+    if (this.nativeInput && !this.nativeInput.stopped) {
+      if (this.nativeInput.itemId !== undefined) {
+        this.nativeInput.resumedLocalSpeechAt = occurredAt;
+      }
       return;
+    }
+    this.openNativeInputTurn(begin, occurredAt);
+  }
+
+  private openNativeInputTurn(
+    begin: NativeDialogueInputStarter,
+    occurredAt: string,
+  ): NativeInputTurn | undefined {
+    this.retireNativeInput();
+    if (this.seenInputItems.size >= 1_024) {
+      this.inputCorrelationLost = true;
+      return undefined;
     }
     const cancel = new AbortController();
     let confirm!: NativeInputTurn["confirm"];
@@ -424,7 +444,6 @@ export class NativeVoiceCallRoute {
         confirm = resolve;
       },
     );
-    const occurredAt = new Date().toISOString();
     const turn: NativeInputTurn = {
       cancel,
       begin: Promise.resolve()
@@ -436,7 +455,7 @@ export class NativeVoiceCallRoute {
       consumed: false,
     };
     this.nativeInput = turn;
-    this.inputStarts.push(turn);
+    return turn;
   }
 
   private retireNativeInput(): void {
@@ -446,8 +465,10 @@ export class NativeVoiceCallRoute {
   }
 
   private beginProviderInputItem(itemId: string): void {
+    const begin = this.options.beginDialogueInput;
     if (
-      !this.options.beginDialogueInput ||
+      !begin ||
+      !this.duplexSession.supportsInputTranscript ||
       this.inputCorrelationLost ||
       this.seenInputItems.has(itemId)
     )
@@ -462,8 +483,24 @@ export class NativeVoiceCallRoute {
       return;
     }
     this.seenInputItems.add(itemId);
-    const turn = this.inputStarts.shift();
-    if (turn && turn === this.nativeInput) turn.itemId = itemId;
+    const current = this.nativeInput;
+    if (!current) return;
+    if (current.itemId === undefined) {
+      current.itemId = itemId;
+      return;
+    }
+    // Never relabel an item-bound turn to a different provider item. If local
+    // non-echo speech resumed across the provider's end-of-turn boundary
+    // before `input_speech_stopped` arrived, open a fresh turn for the new
+    // provider item and invalidate any pending output from the prior item.
+    if (current.resumedLocalSpeechAt !== undefined) {
+      const resumedAt = current.resumedLocalSpeechAt;
+      if (this.pendingNativeOutput?.inputTurn === current) {
+        this.abortPendingNativeOutput();
+      }
+      const next = this.openNativeInputTurn(begin, resumedAt);
+      if (next) next.itemId = itemId;
+    }
   }
 
   private receiveNativeTranscript(itemId: string, transcript: string): void {
@@ -599,12 +636,12 @@ export class NativeVoiceCallRoute {
         return;
       case "reconnected":
         this.retireNativeInput();
-        this.inputStarts.length = 0;
+        this.inSpeech = false;
         this.abortPendingNativeOutput();
         return;
       case "ended":
         this.retireNativeInput();
-        this.inputStarts.length = 0;
+        this.inSpeech = false;
         // Disconnection safety net: never leave this route's own output
         // owner claiming a generation the (now gone) transport can no
         // longer honor. Any audio still queued for the (now gone)
@@ -659,7 +696,8 @@ export class NativeVoiceCallRoute {
           proposals.some(
             ({ proposal }) =>
               proposal.name === "prepare_booking_readback" ||
-              proposal.name === "check_booking_eligibility",
+              proposal.name === "check_booking_eligibility" ||
+              proposal.name === "get_bound_booking_status",
           )
         ) {
           const turn = pending.inputTurn;
@@ -787,7 +825,7 @@ export class NativeVoiceCallRoute {
     if (this.closed) return;
     this.closed = true;
     this.retireNativeInput();
-    this.inputStarts.length = 0;
+    this.inSpeech = false;
     if (!this.abortPendingNativeOutput()) this.fence.localClear();
     this.pendingInboundAudio.length = 0;
     this.unsubscribe();

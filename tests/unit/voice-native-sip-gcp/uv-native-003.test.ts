@@ -28,6 +28,7 @@ import { VoicePbxAdmissionService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import {
+  createNativeBookingEligibilityAuthority,
   createNativeBookingReadbackAuthority,
   createNativeBookingReceiptRenderer,
   createNativeBookingStatusAuthority,
@@ -37,8 +38,20 @@ import {
   type PbxBookingReceipt,
 } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import { createPbxBookingReadbackPlayer } from "../../../apps/voice-media-worker/src/server/pbx-booking-readback";
-import type { NativeVoiceReadbackOutput } from "../../../apps/voice-media-worker/src/server/native-voice-route";
-import type { NativeVoiceToolProposalEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import {
+  NativeVoiceCallRoute,
+  type NativeVoiceReadbackOutput,
+} from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import { createNativeDialogueInputStarter } from "../../../apps/voice-media-worker/src/server/native-dialogue-input";
+import { VoiceCallTurnCoordinator } from "../../../apps/voice-media-worker/src/dialogue/call-turn-coordinator";
+import {
+  DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+  OpenAiRealtimeDuplexSession,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import type {
+  NativeVoiceToolProposalEvent,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
   VoiceConfirmationController,
   type ControlledReadback,
@@ -1933,4 +1946,907 @@ describe("UV-NATIVE-003 durable paired recording evidence", () => {
       }
     },
   );
+});
+
+describe("UV-NATIVE-003 composed native status authority & intra-utterance pause reconciliation (R1/R2)", () => {
+  const LOUD_FRAME = new Uint8Array(160).fill(0x00);
+  const QUIET_FRAME = new Uint8Array(160).fill(0xff);
+
+  class InMemoryDuplexTransport implements NativeVoiceTransportLike {
+    private readonly listeners = new Map<
+      string,
+      Array<(event: unknown) => void>
+    >();
+    send(): void {}
+    close(): void {}
+    addEventListener(type: string, listener: (event: unknown) => void): void {
+      const existing = this.listeners.get(type) ?? [];
+      this.listeners.set(type, [...existing, listener]);
+    }
+    fire(type: string, payload: unknown = {}): void {
+      for (const listener of this.listeners.get(type) ?? []) listener(payload);
+    }
+    serverEvent(event: unknown): void {
+      this.fire("message", { data: JSON.stringify(event) });
+    }
+  }
+
+  function makeCarrierWav(frameCount = 1): Uint8Array {
+    const pcmBytes = frameCount * 160 * 2;
+    const wav = Buffer.alloc(44 + pcmBytes);
+    wav.write("RIFF", 0);
+    wav.writeUInt32LE(36 + pcmBytes, 4);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8_000, 24);
+    wav.writeUInt32LE(16_000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36);
+    wav.writeUInt32LE(pcmBytes, 40);
+    for (let index = 0; index < frameCount; index += 1) {
+      wav.writeInt16LE(7_000, 44 + index * 320);
+    }
+    return wav;
+  }
+
+  function buildComposedRouteFixture(
+    options: {
+      tool?: "get_bound_booking_status" | "check_booking_eligibility";
+      statusText?: string;
+      receipt?: PbxBookingReceipt | null;
+      sessionOverride?: Partial<{
+        voiceSessionId: string;
+        inputEpoch: number;
+        sessionVersion: number;
+        pendingInput: boolean;
+      }>;
+      renderDelay?: ReturnType<typeof deferred<Uint8Array>>;
+      wavFrames?: number;
+      holdXoff?: boolean;
+      useRealCoordinator?: boolean;
+      customBegin?: ReturnType<typeof vi.fn>;
+    } = {},
+  ) {
+    const tool = options.tool ?? "get_bound_booking_status";
+    const sessionId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const resourceScopeId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const binding = {
+      voiceSessionId: sessionId,
+      resourceScopeId,
+      providerAccountId: "carrier-provider",
+      routeProfileVersion: 4,
+      leaseEpoch: 2,
+      sessionVersion: 1,
+    };
+    let currentInputEpoch = 0;
+    let pendingInput = false;
+    let lastAppliedControlSequence = 0;
+
+    const api = {
+      getSession: vi.fn(async () => ({
+        session: {
+          voiceSessionId: binding.voiceSessionId,
+          resourceScopeId: binding.resourceScopeId,
+          routeProfileVersion: binding.routeProfileVersion,
+          leaseEpoch: binding.leaseEpoch,
+          sessionVersion: binding.sessionVersion,
+          controlOwner: "ai",
+          dialogState: "dialogue",
+          inputEpoch: currentInputEpoch,
+          pendingInput,
+          ...options.sessionOverride,
+        },
+      })),
+      issueCapability: vi.fn(async () => ({
+        token: "scoped-capability",
+        tokenType: "Bearer",
+        expiresIn: 120,
+      })),
+      getDialogueSnapshotRestoration: vi.fn(async () => ({
+        session: {
+          ...binding,
+          inputEpoch: currentInputEpoch,
+          pendingInput,
+          lastAppliedControlSequence,
+        },
+        snapshot: null,
+      })),
+      recordControlEvent: vi.fn(
+        async (_id: string, _token: string, command: { sequence: number }) => {
+          binding.sessionVersion += 1;
+          currentInputEpoch += 1;
+          pendingInput = true;
+          lastAppliedControlSequence = command.sequence;
+          return {
+            deduped: false,
+            applied: true,
+            gap: false,
+            appliedThroughSequence: command.sequence,
+            session: {
+              voiceSessionId: binding.voiceSessionId,
+              sessionVersion: binding.sessionVersion,
+              inputEpoch: currentInputEpoch,
+              pendingInput,
+            },
+          };
+        },
+      ),
+      resolveInput: vi.fn(
+        async (
+          _id: string,
+          _token: string,
+          command: { expectedSessionVersion: number; inputEpoch: number },
+        ) => {
+          binding.sessionVersion = command.expectedSessionVersion + 1;
+          pendingInput = false;
+          return {
+            session: {
+              ...binding,
+              inputEpoch: command.inputEpoch,
+              pendingInput,
+            },
+          };
+        },
+      ),
+      persistDialogueSnapshot: vi.fn(
+        async (
+          _id: string,
+          _token: string,
+          command: {
+            expectedSessionVersion: number;
+            inputEpoch: number;
+            mediaEpoch: number;
+            turnId: string;
+            content: unknown;
+          },
+        ) => ({
+          snapshot: {
+            snapshotId: `snap-${command.turnId}`,
+            voiceSessionId: binding.voiceSessionId,
+            sessionVersion: command.expectedSessionVersion,
+            inputEpoch: command.inputEpoch,
+            mediaEpoch: command.mediaEpoch,
+            turnId: command.turnId,
+            content: command.content,
+            createdAt: new Date().toISOString(),
+            retentionExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          },
+          deduped: false,
+        }),
+      ),
+      requestHandoff: vi.fn(async () => ({
+        results: [
+          tool === "get_bound_booking_status"
+            ? {
+                orderId: "bound-order-1",
+                status: options.statusText ?? "司機已接單，預計 7 分鐘到達",
+              }
+            : { status: "serviceable", reason: "canonical" },
+        ],
+      })),
+      readPbxBookingReceipt: vi.fn(async () =>
+        options.receipt === undefined
+          ? {
+              commandId: "receipt-cmd-1",
+              status: "succeeded" as const,
+              orderId: "bound-order-1",
+              resultVersion: 2,
+            }
+          : options.receipt,
+      ),
+      resolveDialogueSnapshotOutcome: vi.fn(),
+    };
+
+    const render = vi.fn(
+      async (
+        _request: { sessionId: string; text: string },
+        signal: AbortSignal,
+      ) => {
+        if (options.renderDelay) {
+          return await new Promise<Uint8Array>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            const onAbort = () => reject(signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+            void options.renderDelay!.promise.then((wav) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(wav);
+            }, reject);
+          });
+        }
+        return makeCarrierWav(options.wavFrames ?? 1);
+      },
+    );
+
+    const authority =
+      tool === "get_bound_booking_status"
+        ? createNativeBookingStatusAuthority(api as never, render)
+        : createNativeBookingEligibilityAuthority(api as never, render);
+
+    const coordinator = new VoiceCallTurnCoordinator(
+      () =>
+        ({
+          mode: "live",
+          profileVersion: "uv-native-003-test",
+          propose: async () => ({
+            intent: tool === "get_bound_booking_status" ? "status" : "book",
+            text: "",
+            slots: [],
+            tools: [{ name: tool, args: {} }],
+            usage: { inputTokens: null, outputTokens: null },
+            terminal: "tool_required" as const,
+          }),
+        }) as never,
+      undefined,
+      undefined,
+      true,
+      api as never,
+    );
+    const realStarter = createNativeDialogueInputStarter(
+      { resolve: async () => binding },
+      coordinator,
+    );
+    const beginSpy = vi.fn(
+      async (sid: string, occurredAt: string, signal: AbortSignal) => {
+        if (options.customBegin) {
+          return options.customBegin(sid, occurredAt, signal);
+        }
+        return realStarter(sid, occurredAt, signal);
+      },
+    );
+
+    const transport = new InMemoryDuplexTransport();
+    const sent: Uint8Array[] = [];
+    const discarded: Uint8Array[] = [];
+    const queued: Array<{
+      bytes: Uint8Array;
+      onTransmitted?: () => void;
+      onDiscarded?: () => void;
+    }> = [];
+    const flush = vi.fn(() => {
+      for (const entry of queued.splice(0, queued.length)) {
+        discarded.push(entry.bytes);
+        entry.onDiscarded?.();
+      }
+    });
+    const observedRequests: Array<Parameters<typeof authority>[0]> = [];
+
+    const route = new NativeVoiceCallRoute({
+      sessionId,
+      scopeId: resourceScopeId,
+      principalId: "native-principal",
+      outputSampleRateHz: 8_000,
+      pbx: {
+        flush,
+        sendAudio(_id, bytes, onTransmitted, onDiscarded) {
+          if (options.holdXoff) {
+            queued.push({
+              bytes,
+              ...(onTransmitted ? { onTransmitted } : {}),
+              ...(onDiscarded ? { onDiscarded } : {}),
+            });
+            return "queued";
+          }
+          sent.push(bytes);
+          onTransmitted?.();
+          return undefined;
+        },
+      },
+      beginDialogueInput: beginSpy,
+      outputAuthority: async (request, signal) => {
+        observedRequests.push(request);
+        return authority(request, signal);
+      },
+      createDuplexSession: (fence) => {
+        const duplex = new OpenAiRealtimeDuplexSession(
+          () => transport,
+          "wss://fixture.invalid",
+          "fixture-token",
+          DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+          { fence },
+        );
+        duplex.configureInputTranscription("fixture-transcriber");
+        return duplex;
+      },
+    });
+
+    const ready = async () => {
+      transport.fire("open");
+      await Promise.resolve();
+      transport.serverEvent({
+        type: "session.created",
+        event_id: "evt-session-created",
+        session: { type: "realtime", id: "provider-session-1" },
+      });
+    };
+
+    const proposeAndComplete = (
+      responseId: string,
+      proposedTool = tool,
+      callId = `call-${responseId}`,
+    ) => {
+      transport.serverEvent({
+        type: "response.created",
+        event_id: `evt-resp-start-${responseId}`,
+        response: { id: responseId, status: "in_progress" },
+      });
+      transport.serverEvent({
+        type: "response.function_call_arguments.done",
+        event_id: `evt-tool-${responseId}`,
+        response_id: responseId,
+        item_id: `item-tool-${responseId}`,
+        output_index: 0,
+        call_id: callId,
+        name: proposedTool,
+        arguments: "{}",
+      });
+      transport.serverEvent({
+        type: "response.done",
+        event_id: `evt-resp-done-${responseId}`,
+        response: { id: responseId, status: "completed", output: [] },
+      });
+    };
+
+    return {
+      sessionId,
+      binding,
+      api,
+      render,
+      beginSpy,
+      transport,
+      sent,
+      discarded,
+      queued,
+      flush,
+      observedRequests,
+      route,
+      ready,
+      proposeAndComplete,
+    };
+  }
+
+  it("R1: delivers authoritative dispatch/ETA through real coordinator + route + status authority", async () => {
+    const f = buildComposedRouteFixture({
+      tool: "get_bound_booking_status",
+      statusText: "司機已接單，預計 7 分鐘到達",
+    });
+    try {
+      await f.ready();
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-start-1",
+        item_id: "status-item-1",
+        audio_start_ms: 0,
+      });
+      f.route.handleInboundAudio(QUIET_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_stopped",
+        event_id: "evt-stop-1",
+        item_id: "status-item-1",
+        audio_end_ms: 120,
+      });
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-transcript-1",
+        item_id: "status-item-1",
+        content_index: 0,
+        transcript: "請查詢目前叫車狀態",
+      });
+      f.proposeAndComplete("resp-status-1");
+
+      await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+      expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+      expect(f.observedRequests).toHaveLength(1);
+      expect(f.observedRequests[0]?.verifiedInput).toEqual({
+        sessionId: f.sessionId,
+        inputEpoch: 1,
+        mediaEpoch: 0,
+        sessionVersion: f.binding.sessionVersion,
+      });
+      expect(f.render).toHaveBeenCalledExactlyOnceWith(
+        { sessionId: f.sessionId, text: "司機已接單，預計 7 分鐘到達" },
+        expect.any(AbortSignal),
+      );
+      expect(f.api.readPbxBookingReceipt).not.toHaveBeenCalled();
+    } finally {
+      f.route.close();
+    }
+  });
+
+  it.each([
+    [
+      "matching-receipt",
+      {
+        commandId: "c1",
+        status: "succeeded" as const,
+        orderId: "bound-order-1",
+        resultVersion: 2,
+      },
+      "已受理，正在找車",
+    ],
+    ["absent-receipt", null, "正在找車"],
+    [
+      "pending-receipt",
+      {
+        commandId: "c1",
+        status: "pending" as const,
+        orderId: null,
+        resultVersion: 1,
+      },
+      "正在找車",
+    ],
+    [
+      "foreign-receipt",
+      {
+        commandId: "c1",
+        status: "succeeded" as const,
+        orderId: "other-order",
+        resultVersion: 2,
+      },
+      "正在找車",
+    ],
+  ] as const)(
+    "R1: composed status route enforces durable receipt before saying accepted (%s)",
+    async (_scenario, receipt, expectedText) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        statusText: "已受理，正在找車",
+        receipt,
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-r",
+          item_id: "status-receipt-item",
+          audio_start_ms: 0,
+        });
+        f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-stop-r",
+          item_id: "status-receipt-item",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-tx-r",
+          item_id: "status-receipt-item",
+          content_index: 0,
+          transcript: "請問叫車受理了嗎",
+        });
+        f.proposeAndComplete("resp-receipt");
+
+        await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        expect(f.api.readPbxBookingReceipt).toHaveBeenCalledOnce();
+        expect(f.render).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: f.sessionId, text: expectedText },
+          expect.any(AbortSignal),
+        );
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it.each([
+    [
+      "foreign-session",
+      { voiceSessionId: "cccccccc-cccc-cccc-cccc-cccccccccccc" },
+    ],
+    ["stale-epoch", { inputEpoch: 99 }],
+    ["stale-version", { sessionVersion: 99 }],
+    ["pending-input", { pendingInput: true }],
+  ] as const)(
+    "R1: composed status route withholds audio on %s session mismatch",
+    async (_scenario, sessionOverride) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        sessionOverride,
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-s",
+          item_id: "status-stale-item",
+          audio_start_ms: 0,
+        });
+        f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-stop-s",
+          item_id: "status-stale-item",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-tx-s",
+          item_id: "status-stale-item",
+          content_index: 0,
+          transcript: "查狀態",
+        });
+        f.proposeAndComplete("resp-stale");
+
+        await vi.waitFor(() => expect(f.observedRequests).toHaveLength(1));
+        await vi.waitFor(() => expect(f.api.getSession).toHaveBeenCalledOnce());
+        expect(f.render).not.toHaveBeenCalled();
+        expect(f.sent).toHaveLength(0);
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it.each(["during-render", "during-xoff-playback"] as const)(
+    "R1: barge-in during a status read flushes PBX immediately and invalidates the turn (%s)",
+    async (phase) => {
+      const renderDelay =
+        phase === "during-render" ? deferred<Uint8Array>() : undefined;
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        ...(renderDelay ? { renderDelay } : {}),
+        ...(phase === "during-xoff-playback"
+          ? { holdXoff: true, wavFrames: 2 }
+          : {}),
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-b",
+          item_id: "status-barge-item",
+          audio_start_ms: 0,
+        });
+        f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-stop-b",
+          item_id: "status-barge-item",
+          audio_end_ms: 100,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-tx-b",
+          item_id: "status-barge-item",
+          content_index: 0,
+          transcript: "查詢訂單",
+        });
+        f.proposeAndComplete("resp-barge");
+
+        if (phase === "during-render") {
+          await vi.waitFor(() => expect(f.render).toHaveBeenCalledOnce());
+        } else {
+          await vi.waitFor(() => expect(f.queued).toHaveLength(1));
+        }
+
+        const flushesBefore = f.flush.mock.calls.length;
+        f.route.handleInboundAudio(LOUD_FRAME);
+        expect(f.flush.mock.calls.length).toBeGreaterThan(flushesBefore);
+        await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(2));
+
+        if (renderDelay) {
+          renderDelay.resolve(makeCarrierWav(1));
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(f.sent).toHaveLength(0);
+        if (phase === "during-xoff-playback") {
+          expect(f.discarded).toHaveLength(1);
+        }
+      } finally {
+        renderDelay?.resolve(makeCarrierWav(1));
+        f.route.close();
+      }
+    },
+  );
+
+  it.each([
+    ["single-pause-after-start", "get_bound_booking_status"],
+    ["multiple-pauses-after-start", "check_booking_eligibility"],
+    ["pause-before-start", "get_bound_booking_status"],
+  ] as const)(
+    "R2: retains the active provider input item across intra-utterance quiet gaps (%s, %s)",
+    async (pattern, tool) => {
+      const f = buildComposedRouteFixture({ tool });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        if (pattern === "pause-before-start") {
+          f.route.handleInboundAudio(QUIET_FRAME);
+          f.route.handleInboundAudio(LOUD_FRAME);
+        }
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-p",
+          item_id: "pause-item-1",
+          audio_start_ms: 0,
+        });
+        await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(1));
+
+        const gapCount =
+          pattern === "multiple-pauses-after-start"
+            ? 5
+            : pattern === "single-pause-after-start"
+              ? 1
+              : 0;
+        for (let gap = 0; gap < gapCount; gap += 1) {
+          f.route.handleInboundAudio(QUIET_FRAME);
+          f.route.handleInboundAudio(LOUD_FRAME);
+        }
+
+        f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-stop-p",
+          item_id: "pause-item-1",
+          audio_end_ms: 240,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-tx-p",
+          item_id: "pause-item-1",
+          content_index: 0,
+          transcript:
+            tool === "get_bound_booking_status"
+              ? "請問…目前司機到了嗎"
+              : "我要從…台北車站…去板橋",
+        });
+        f.proposeAndComplete("resp-pause");
+
+        await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        expect(f.beginSpy).toHaveBeenCalledTimes(1);
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(f.observedRequests[0]?.verifiedInput).toMatchObject({
+          sessionId: f.sessionId,
+          inputEpoch: 1,
+        });
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it.each(["after-stop", "overlapping-stop-race"] as const)(
+    "R2: transitions cleanly to a genuine second provider item and rejects late first-item transcript (%s)",
+    async (mode) => {
+      const f = buildComposedRouteFixture({
+        tool: "get_bound_booking_status",
+        statusText: "司機已接單，預計 5 分鐘到達",
+      });
+      try {
+        await f.ready();
+        f.route.handleInboundAudio(LOUD_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-1",
+          item_id: "item-1",
+          audio_start_ms: 0,
+        });
+        await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(1));
+        f.route.handleInboundAudio(QUIET_FRAME);
+
+        if (mode === "after-stop") {
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: "evt-stop-1",
+            item_id: "item-1",
+            audio_end_ms: 100,
+          });
+          f.route.handleInboundAudio(LOUD_FRAME);
+        } else {
+          // Caller resumes loudly before network delivers speech_stopped(item-1)
+          f.route.handleInboundAudio(LOUD_FRAME);
+          f.transport.serverEvent({
+            type: "input_audio_buffer.speech_stopped",
+            event_id: "evt-stop-1",
+            item_id: "item-1",
+            audio_end_ms: 100,
+          });
+        }
+
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: "evt-start-2",
+          item_id: "item-2",
+          audio_start_ms: 420,
+        });
+        await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(2));
+
+        // Delayed transcript for item-1 must be ignored and never relabeled as item-2.
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-late-1",
+          item_id: "item-1",
+          content_index: 0,
+          transcript: "舊的查詢",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(f.api.persistDialogueSnapshot).not.toHaveBeenCalled();
+
+        f.route.handleInboundAudio(QUIET_FRAME);
+        f.transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: "evt-stop-2",
+          item_id: "item-2",
+          audio_end_ms: 600,
+        });
+        f.transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          event_id: "evt-tx-2",
+          item_id: "item-2",
+          content_index: 0,
+          transcript: "改查最新狀態",
+        });
+        f.proposeAndComplete("resp-item-2");
+
+        await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(f.observedRequests[0]?.verifiedInput).toMatchObject({
+          sessionId: f.sessionId,
+          inputEpoch: 2,
+        });
+      } finally {
+        f.route.close();
+      }
+    },
+  );
+
+  it("R2: rejects premature, duplicate, and echo-driven provider transcripts", async () => {
+    const f = buildComposedRouteFixture({
+      tool: "check_booking_eligibility",
+    });
+    try {
+      await f.ready();
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-start-dup",
+        item_id: "item-dup",
+        audio_start_ms: 0,
+      });
+      await vi.waitFor(() => expect(f.beginSpy).toHaveBeenCalledTimes(1));
+
+      // Short intra-utterance pause followed by quiet before stop.
+      f.route.handleInboundAudio(QUIET_FRAME);
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.route.handleInboundAudio(QUIET_FRAME);
+
+      // Premature transcript before input_speech_stopped must be ignored.
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-early-dup",
+        item_id: "item-dup",
+        content_index: 0,
+        transcript: "太早到的逐字稿",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.api.persistDialogueSnapshot).not.toHaveBeenCalled();
+
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_stopped",
+        event_id: "evt-stop-dup",
+        item_id: "item-dup",
+        audio_end_ms: 200,
+      });
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-final-dup-1",
+        item_id: "item-dup",
+        content_index: 0,
+        transcript: "請檢查叫車資格",
+      });
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-final-dup-2",
+        item_id: "item-dup",
+        content_index: 0,
+        transcript: "重複送出的逐字稿",
+      });
+      await vi.waitFor(() =>
+        expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce(),
+      );
+
+      // Unsolicited / echo provider item without new local non-echo speech must not open a turn.
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-echo-start",
+        item_id: "item-echo",
+        audio_start_ms: 500,
+      });
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_stopped",
+        event_id: "evt-echo-stop",
+        item_id: "item-echo",
+        audio_end_ms: 600,
+      });
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-echo-tx",
+        item_id: "item-echo",
+        content_index: 0,
+        transcript: "回音觸發的假輸入",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.beginSpy).toHaveBeenCalledTimes(1);
+      expect(f.api.persistDialogueSnapshot).toHaveBeenCalledOnce();
+    } finally {
+      f.route.close();
+    }
+  });
+
+  it("R2: barge-in while a protected status output is awaiting its snapshot cancels the output and durably opens a new input turn", async () => {
+    const pendingSnapshot = deferred<{
+      sessionId: string;
+      inputEpoch: number;
+      mediaEpoch: number;
+      sessionVersion: number;
+    }>();
+    const submit = vi.fn(async () => pendingSnapshot.promise);
+    const customBegin = vi.fn(async () => submit);
+    const f = buildComposedRouteFixture({
+      tool: "get_bound_booking_status",
+      customBegin,
+    });
+    try {
+      await f.ready();
+      f.route.handleInboundAudio(LOUD_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_started",
+        event_id: "evt-start-await",
+        item_id: "item-await",
+        audio_start_ms: 0,
+      });
+      f.route.handleInboundAudio(QUIET_FRAME);
+      f.transport.serverEvent({
+        type: "input_audio_buffer.speech_stopped",
+        event_id: "evt-stop-await",
+        item_id: "item-await",
+        audio_end_ms: 100,
+      });
+      f.proposeAndComplete("resp-await");
+      f.transport.serverEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        event_id: "evt-tx-await",
+        item_id: "item-await",
+        content_index: 0,
+        transcript: "查詢狀態",
+      });
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+      expect(f.observedRequests).toHaveLength(0);
+
+      // Caller barges in before snapshot resolves.
+      const flushesBefore = f.flush.mock.calls.length;
+      f.route.handleInboundAudio(LOUD_FRAME);
+      expect(f.flush.mock.calls.length).toBeGreaterThan(flushesBefore);
+      await vi.waitFor(() => expect(customBegin).toHaveBeenCalledTimes(2));
+
+      // Resolving the superseded snapshot must never reach the authority.
+      pendingSnapshot.resolve({
+        sessionId: f.sessionId,
+        inputEpoch: 1,
+        mediaEpoch: 0,
+        sessionVersion: 2,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.observedRequests).toHaveLength(0);
+      expect(f.sent).toHaveLength(0);
+    } finally {
+      pendingSnapshot.resolve({
+        sessionId: f.sessionId,
+        inputEpoch: 1,
+        mediaEpoch: 0,
+        sessionVersion: 2,
+      });
+      f.route.close();
+    }
+  });
 });
