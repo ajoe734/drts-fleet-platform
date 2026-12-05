@@ -186,7 +186,7 @@
     },
     {
       "id": "runtime-packages",
-      "pattern": "^packages/(?:api-client|contracts|control-plane-auth|shared-types|tenant-auth|ui-tokens|ui-web|passenger-client)/",
+      "pattern": "^packages/(?:api-client|contracts|control-plane-auth|shared-types|tenant-auth|ui-tokens|ui-web|passenger-client|glob-v7-compat)/",
       "classification": "product_runtime",
       "status": "active"
     },

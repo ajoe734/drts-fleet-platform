@@ -31,7 +31,12 @@ raw filesystem walk order instead.
 
 Root `package.json` redirects each of the seven consumers above to this
 package via a per-dependent `pnpm.overrides` entry (`"<consumer>@<version>>glob":
-"file:packages/glob-v7-compat"`), rather than a blanket `glob@7.x` override,
-so any *other* future dependency that happens to request `glob@7.x` and
-relies on surface this shim does not implement (streams, the `Glob`
-event-emitter class, etc.) fails to resolve instead of silently breaking.
+"file:packages/glob-v7-compat"`), rather than a blanket `glob@7.x` override.
+Any *other* future dependency that happens to request `glob@7.x` is not
+redirected to this shim and resolves the real `glob@7.x` package normally;
+the repository's existing dependency audit gate
+(`tools/ci/dependency_security.py`) then flags that resolution as an
+unexcepted affected version for GHSA-c6wh-w8c3-cv3g / audit ID 1251594,
+the same way it does today, rather than this shim silently papering over
+surface (streams, the `Glob` event-emitter class, etc.) it does not
+implement.
