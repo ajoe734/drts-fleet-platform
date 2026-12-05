@@ -1,0 +1,17 @@
+{
+  "contractVersion": "passenger-knowledge-result.v1",
+  "status": "no_answer",
+  "reasonCode": "NEEDS_CLARIFICATION",
+  "decisionId": "7dd71faf-b998-5d4e-a445-6900d08c76a6",
+  "evidenceSetId": null,
+  "issuedAt": "2026-12-01T08:00:00Z",
+  "expiresAt": "2026-12-01T08:00:20Z",
+  "releaseId": "bddd2fa1-8f16-518e-8473-6c6867ac7192",
+  "corpusEpoch": 7,
+  "action": "clarify",
+  "clarification": {
+    "field": "product",
+    "promptKey": "synthetic.ask.product.v1"
+  },
+  "evidence": []
+}

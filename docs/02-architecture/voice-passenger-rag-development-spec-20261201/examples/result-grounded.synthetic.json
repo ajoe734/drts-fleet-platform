@@ -1,0 +1,34 @@
+{
+  "contractVersion": "passenger-knowledge-result.v1",
+  "status": "grounded",
+  "reasonCode": "GROUNDED",
+  "decisionId": "b480ec50-4390-539e-acc9-91c59d3b5f27",
+  "evidenceSetId": "c2708305-9813-50b3-b4a5-8806cdbd503e",
+  "issuedAt": "2026-12-01T08:00:00Z",
+  "expiresAt": "2026-12-01T08:00:20Z",
+  "releaseId": "bddd2fa1-8f16-518e-8473-6c6867ac7192",
+  "corpusEpoch": 7,
+  "action": "answer",
+  "clarification": null,
+  "evidence": [
+    {
+      "documentId": "e91fcec0-86d6-565e-93f4-69b7907ee224",
+      "documentVersion": 1,
+      "chunkId": "90a99ba7-e04d-50ec-9d73-d2bd02b3b021",
+      "sourceHash": "abe5bce5ff28d92ba7332829d08130e897e05dc1848b4398e95894e403ad0d4d",
+      "contentHash": "abbc461f15eb439a5ad80fbb852052547164fcd2fa8249766242930e0d6fdd38",
+      "effectiveFrom": "2026-01-01T00:00:00Z",
+      "effectiveTo": "2026-12-02T00:00:00Z",
+      "language": "zh-TW",
+      "publicTitle": "【合成測試】synthetic-pet-policy",
+      "answerUnits": [
+        {
+          "answerUnitId": "ad344480-ceae-52ed-ba84-d9942bd808ef",
+          "answerUnitVersion": 1,
+          "contentHash": "a4d5cf67a71d302c7258c8c59ae0830d1fb55d576298e99e90fbbc70d33cb2b8",
+          "text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。"
+        }
+      ]
+    }
+  ]
+}
