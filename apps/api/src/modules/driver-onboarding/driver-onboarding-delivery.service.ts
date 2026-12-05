@@ -29,6 +29,16 @@ const MAX_ATTEMPTS = 4;
 const CHANNELS = ["email", "sms"] as const;
 type FinalStatus = Exclude<DriverOnboardingStatus, "sending">;
 
+function emailOnly(): boolean {
+  const channels = process.env.DRIVER_ONBOARDING_CHANNELS || "dual";
+  if (channels === "dual" || channels === "email") return channels === "email";
+  throw new ApiRequestError(
+    HttpStatus.SERVICE_UNAVAILABLE,
+    "DRIVER_ONBOARDING_DELIVERY_UNAVAILABLE",
+    "Invalid driver onboarding channel configuration.",
+  );
+}
+
 function readDeliveryKey(): Buffer {
   const key = process.env.DRIVER_ONBOARDING_DELIVERY_KEY?.trim();
   if (!key || !/^[a-f0-9]{64}$/i.test(key)) {
@@ -129,6 +139,7 @@ export class DriverOnboardingDeliveryService {
       email: string | null | undefined;
     },
   ): Promise<void> {
+    const skipSms = emailOnly();
     const mobile = normalizeDriverOnboardingMobile(input.mobile);
     const email = normalizeDriverOnboardingEmail(input.email);
     if (!mobile) {
@@ -154,7 +165,8 @@ export class DriverOnboardingDeliveryService {
         executor,
       );
     for (const channel of CHANNELS) {
-      const recipient = channel === "email" ? email : mobile;
+      const disabled = channel === "sms" && skipSms;
+      const recipient = channel === "email" ? email : disabled ? null : mobile;
       const deliveryId = randomUUID();
       const { invitationId, expiresAt } = invitation;
       await this.outbox.enqueue(executor, {
@@ -163,7 +175,11 @@ export class DriverOnboardingDeliveryService {
         invitationId,
         channel,
         maskedRecipient: recipient ? maskRecipient(channel, recipient) : null,
-        reasonCode: recipient ? null : "contact_missing",
+        reasonCode: disabled
+          ? "channel_disabled"
+          : recipient
+            ? null
+            : "contact_missing",
         encryptedPayload: recipient
           ? seal(
               { recipient, registrationCode, activationToken, expiresAt },
@@ -187,9 +203,16 @@ export class DriverOnboardingDeliveryService {
     if (!this.isEnabled()) return { enabled: false, processed: 0, counts };
     this.requireDatabase();
     const key = readDeliveryKey();
+    const skipSms = emailOnly();
     const claims = await this.outbox.claimDue();
     const results = await Promise.allSettled(
-      claims.map((claim) => this.deliver(claim, key)),
+      claims.map((claim) =>
+        // A queued retry from a previous dual-channel revision must not send
+        // SMS after an operator switches this deployment to email only.
+        skipSms && claim.channel === "sms"
+          ? this.finish(claim, "skipped", "channel_disabled")
+          : this.deliver(claim, key),
+      ),
     );
     let processed = 0;
     for (const result of results) {
