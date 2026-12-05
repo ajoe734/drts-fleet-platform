@@ -36,7 +36,7 @@ export default function SharedOrderReviewOps() {
   const [job, setJob] = useState<DispatchJobRecord>();
   const [candidates, setCandidates] = useState<DispatchCandidate[]>([]);
   const [selected, setSelected] = useState(SUPPLY[0]!.driverId);
-  const [registrationCode, setRegistrationCode] = useState("");
+  const [activationUrl, setActivationUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const lock = useRef(false);
@@ -165,33 +165,35 @@ export default function SharedOrderReviewOps() {
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  const result = await command<{ registrationCode: string }>(
+                  const result = await command<{ activationToken: string }>(
                     "/api/auth/driver/device/invite",
                     { driverId: selected },
                   );
-                  setRegistrationCode(result.registrationCode);
+                  const url = new URL("/review-driver/driver-activate", window.location.origin);
+                  url.hash = new URLSearchParams({ token: result.activationToken }).toString();
+                  setActivationUrl(url.href);
                 })
               }
             >
               {t.invite}
             </button>
-            {registrationCode && (
+            {activationUrl && (
               <label>
                 {t.registrationNotice}
                 <input
                   type="password"
                   readOnly
-                  value={registrationCode}
+                  value={activationUrl}
                   aria-label={t.registrationLabel}
                 />
                 <button
                   onClick={() =>
-                    void navigator.clipboard.writeText(registrationCode)
+                    void navigator.clipboard.writeText(activationUrl)
                   }
                 >
                   {t.copyCode}
                 </button>
-                <button onClick={() => setRegistrationCode("")}>
+                <button onClick={() => setActivationUrl("")}>
                   {t.hideCode}
                 </button>
               </label>
@@ -199,7 +201,7 @@ export default function SharedOrderReviewOps() {
             <p>{t.trialInvitationNotice}</p>
             <p>
               <a
-                href="/review-driver/onboarding"
+                href={activationUrl || "/review-driver/onboarding"}
                 target="_blank"
                 rel="noreferrer"
               >

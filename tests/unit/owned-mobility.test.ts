@@ -5,13 +5,23 @@ import { domainFixture } from "./referral-embed-verified-session-canonical-journ
 import { ApiRequestError } from "../../apps/api/src/common/api-envelope";
 import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
 import type { BootstrapRequestIdentity } from "../../apps/api/src/common/auth";
-import type { MultiTaxiOperatingAuthorizationRecord } from "@drts/contracts";
+import type {
+  DispatchAssignmentRecord,
+  DispatchJobRecord,
+  DriverTaskRecord,
+  MultiTaxiOperatingAuthorizationRecord,
+  OwnedOrderRecord,
+} from "@drts/contracts";
 import { OpsDispatchEventsService } from "../../apps/api/src/common/ops-dispatch-events.service";
 import { CallcenterService } from "../../apps/api/src/modules/callcenter/callcenter.service";
 import { DriverProfileService } from "../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { OwnedMobilityController } from "../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import { OwnedMobilityRepository } from "../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityTaskEventsService } from "../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { ServiceProductService } from "../../apps/api/src/modules/service-product/service-product.service";
+import { VehicleEligibilityService } from "../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import { buildDriverTripNavigationModel } from "../../apps/driver-app/lib/driver-navigation";
 import { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import {
   type PersistTenantPartnerChanges,
@@ -2417,5 +2427,1343 @@ describe("driver task lifecycle is enforced everywhere, not in some places", () 
         acceptedAt: "2026-04-10T09:02:00Z",
       }),
     ).resolves.toMatchObject({ status: "accepted" });
+  });
+});
+
+describe("driver owned travel trip route revision, history, lock order, and readback", () => {
+  const ROUTE_TENANT = "tenant-demo-001";
+  const DRIVER_IDENTITY: BootstrapRequestIdentity = {
+    realm: "driver",
+    actorType: "driver_user",
+    actorId: "drv-demo-004",
+    tenantId: null,
+    scopes: ["driver:read", "driver:write"],
+  } as unknown as BootstrapRequestIdentity;
+
+  const routeTime = (minute: number) =>
+    `2026-12-03T12:${String(minute).padStart(2, "0")}:00.000Z`;
+
+  function createFakePostgresDb() {
+    type StoredState = {
+      orders: Map<
+        string,
+        { record: OwnedOrderRecord; aggregateVersion: number }
+      >;
+      dispatchJobs: Map<string, DispatchJobRecord>;
+      dispatchAssignments: Map<string, DispatchAssignmentRecord>;
+      driverTasks: Map<string, DriverTaskRecord>;
+      traceLogs: Array<{
+        traceId: string;
+        orderId: string;
+        eventType: string;
+        record: unknown;
+      }>;
+      reservations: Map<
+        string,
+        {
+          resourceType: string;
+          resourceId: string;
+          orderId: string;
+          assignmentId: string;
+          status: string;
+          version: number;
+        }
+      >;
+      outbox: Array<unknown>;
+    };
+
+    let committed: StoredState = {
+      orders: new Map(),
+      dispatchJobs: new Map(),
+      dispatchAssignments: new Map(),
+      driverTasks: new Map(),
+      traceLogs: [],
+      reservations: new Map(),
+      outbox: [],
+    };
+    const sqlLog: string[] = [];
+    let failNextCommit = false;
+    let forceCasConflictOnce = false;
+    let onOrderUpdateBeforeCas: (() => Promise<void>) | null = null;
+    let onDriverBundleLoad: (() => Promise<void>) | null = null;
+
+    const cloneState = (state: StoredState): StoredState => ({
+      orders: new Map(
+        [...state.orders.entries()].map(([k, v]) => [k, structuredClone(v)]),
+      ),
+      dispatchJobs: new Map(
+        [...state.dispatchJobs.entries()].map(([k, v]) => [
+          k,
+          structuredClone(v),
+        ]),
+      ),
+      dispatchAssignments: new Map(
+        [...state.dispatchAssignments.entries()].map(([k, v]) => [
+          k,
+          structuredClone(v),
+        ]),
+      ),
+      driverTasks: new Map(
+        [...state.driverTasks.entries()].map(([k, v]) => [
+          k,
+          structuredClone(v),
+        ]),
+      ),
+      traceLogs: structuredClone(state.traceLogs),
+      reservations: new Map(
+        [...state.reservations.entries()].map(([k, v]) => [
+          k,
+          structuredClone(v),
+        ]),
+      ),
+      outbox: structuredClone(state.outbox),
+    });
+
+    const executeSql = async (
+      state: StoredState,
+      sql: string,
+      params: unknown[] = [],
+    ) => {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      sqlLog.push(normalized);
+
+      if (normalized.includes("FROM ops.phase1_owned_orders")) {
+        if (normalized.includes("WHERE order_id = $1")) {
+          const entry = state.orders.get(String(params[0]));
+          return {
+            rows: entry
+              ? [
+                  {
+                    record: structuredClone(entry.record),
+                    aggregate_version: entry.aggregateVersion,
+                  },
+                ]
+              : [],
+          };
+        }
+        if (normalized.includes("booking_id = $1")) {
+          const bookingId = String(params[0]);
+          const tenantId = params[1] != null ? String(params[1]) : null;
+          const entry = [...state.orders.values()].find(
+            (row) =>
+              row.record.bookingId === bookingId &&
+              (tenantId === null || row.record.tenantId === tenantId),
+          );
+          return {
+            rows: entry
+              ? [
+                  {
+                    record: structuredClone(entry.record),
+                    aggregate_version: entry.aggregateVersion,
+                  },
+                ]
+              : [],
+          };
+        }
+        if (normalized.includes("WHERE order_id = ANY($1")) {
+          const ids = new Set((params[0] as string[]) ?? []);
+          return {
+            rows: [...state.orders.values()]
+              .filter((row) => ids.has(row.record.orderId))
+              .map((row) => ({
+                record: structuredClone(row.record),
+                aggregate_version: row.aggregateVersion,
+              })),
+          };
+        }
+        return {
+          rows: [...state.orders.values()].map((row) => ({
+            record: structuredClone(row.record),
+            aggregate_version: row.aggregateVersion,
+          })),
+        };
+      }
+
+      if (normalized.startsWith("UPDATE ops.phase1_owned_orders SET")) {
+        if (onOrderUpdateBeforeCas) {
+          const hook = onOrderUpdateBeforeCas;
+          onOrderUpdateBeforeCas = null;
+          await hook();
+        }
+        const orderId = String(params[0]);
+        const record = JSON.parse(String(params[13])) as OwnedOrderRecord;
+        const expectedVersion = Number(params[14]);
+        const existing = state.orders.get(orderId);
+        if (
+          forceCasConflictOnce ||
+          !existing ||
+          existing.aggregateVersion !== expectedVersion
+        ) {
+          forceCasConflictOnce = false;
+          return { rows: [] };
+        }
+        const nextVersion = expectedVersion + 1;
+        state.orders.set(orderId, {
+          record: { ...structuredClone(record), aggregateVersion: nextVersion },
+          aggregateVersion: nextVersion,
+        });
+        return { rows: [{ aggregate_version: nextVersion }] };
+      }
+
+      if (normalized.startsWith("INSERT INTO ops.phase1_owned_orders")) {
+        const orderId = String(params[0]);
+        const record = JSON.parse(String(params[14])) as OwnedOrderRecord;
+        const nextVersion =
+          record.aggregateVersion ??
+          state.orders.get(orderId)?.aggregateVersion ??
+          1;
+        state.orders.set(orderId, {
+          record: { ...structuredClone(record), aggregateVersion: nextVersion },
+          aggregateVersion: nextVersion,
+        });
+        return { rows: [{ aggregate_version: nextVersion }] };
+      }
+
+      if (normalized.includes("FROM ops.phase1_dispatch_assignments")) {
+        if (normalized.includes("SELECT count(*)")) {
+          const orderId = String(params[0]);
+          const count = [...state.dispatchAssignments.values()].filter(
+            (row) => row.orderId === orderId,
+          ).length;
+          return { rows: [{ count: String(count) }] };
+        }
+        if (
+          normalized.includes(
+            "WHERE assignment_id = ( SELECT assignment_id FROM ops.phase1_driver_tasks WHERE task_id = $1 )",
+          )
+        ) {
+          const task = state.driverTasks.get(String(params[0]));
+          const assignment = task
+            ? state.dispatchAssignments.get(task.assignmentId)
+            : undefined;
+          return {
+            rows: assignment ? [{ record: structuredClone(assignment) }] : [],
+          };
+        }
+        if (normalized.includes("WHERE assignment_id = $1")) {
+          const assignment = state.dispatchAssignments.get(String(params[0]));
+          return {
+            rows: assignment ? [{ record: structuredClone(assignment) }] : [],
+          };
+        }
+        if (
+          normalized.includes(
+            "WHERE order_id = $1 AND status IN ('assigned', 'accepted')",
+          )
+        ) {
+          const orderId = String(params[0]);
+          const rows = [...state.dispatchAssignments.values()]
+            .filter(
+              (row) =>
+                row.orderId === orderId &&
+                (row.status === "assigned" || row.status === "accepted"),
+            )
+            .sort((a, b) => a.assignmentId.localeCompare(b.assignmentId));
+          return {
+            rows: rows.map((row) => ({
+              assignment_id: row.assignmentId,
+              record: structuredClone(row),
+            })),
+          };
+        }
+        return {
+          rows: [...state.dispatchAssignments.values()].map((row) => ({
+            record: structuredClone(row),
+          })),
+        };
+      }
+
+      if (
+        normalized.startsWith("INSERT INTO ops.phase1_dispatch_assignments")
+      ) {
+        const assignment = JSON.parse(
+          String(params[7]),
+        ) as DispatchAssignmentRecord;
+        state.dispatchAssignments.set(
+          assignment.assignmentId,
+          structuredClone(assignment),
+        );
+        return { rows: [] };
+      }
+
+      if (normalized.includes("FROM ops.phase1_driver_tasks")) {
+        if (normalized.includes("WHERE assignment_id = $1")) {
+          const assignmentId = String(params[0]);
+          const rows = [...state.driverTasks.values()]
+            .filter((row) => row.assignmentId === assignmentId)
+            .sort((a, b) => a.taskId.localeCompare(b.taskId));
+          return {
+            rows: rows.map((row) => ({ record: structuredClone(row) })),
+          };
+        }
+        if (normalized.includes("WHERE task_id = $1")) {
+          const task = state.driverTasks.get(String(params[0]));
+          return { rows: task ? [{ record: structuredClone(task) }] : [] };
+        }
+        if (normalized.includes("WHERE order_id = $1")) {
+          const orderId = String(params[0]);
+          return {
+            rows: [...state.driverTasks.values()]
+              .filter((row) => row.orderId === orderId)
+              .map((row) => ({ record: structuredClone(row) })),
+          };
+        }
+        return {
+          rows: [...state.driverTasks.values()].map((row) => ({
+            record: structuredClone(row),
+          })),
+        };
+      }
+
+      if (normalized.startsWith("INSERT INTO ops.phase1_driver_tasks")) {
+        const task = JSON.parse(String(params[7])) as DriverTaskRecord;
+        state.driverTasks.set(task.taskId, structuredClone(task));
+        return { rows: [] };
+      }
+
+      if (normalized.includes("FROM ops.phase1_dispatch_jobs")) {
+        if (normalized.includes("WHERE dispatch_job_id = $1")) {
+          const job = state.dispatchJobs.get(String(params[0]));
+          return { rows: job ? [{ record: structuredClone(job) }] : [] };
+        }
+        if (normalized.includes("WHERE order_id = $1 AND status <> 'closed'")) {
+          const orderId = String(params[0]);
+          const rows = [...state.dispatchJobs.values()]
+            .filter((row) => row.orderId === orderId && row.status !== "closed")
+            .sort((a, b) => a.dispatchJobId.localeCompare(b.dispatchJobId));
+          return {
+            rows: rows.map((row) => ({
+              dispatch_job_id: row.dispatchJobId,
+              record: structuredClone(row),
+            })),
+          };
+        }
+        return {
+          rows: [...state.dispatchJobs.values()].map((row) => ({
+            record: structuredClone(row),
+          })),
+        };
+      }
+
+      if (normalized.startsWith("INSERT INTO ops.phase1_dispatch_jobs")) {
+        const job = JSON.parse(String(params[5])) as DispatchJobRecord;
+        state.dispatchJobs.set(job.dispatchJobId, structuredClone(job));
+        return { rows: [] };
+      }
+
+      if (normalized.startsWith("INSERT INTO ops.phase1_dispatch_trace_logs")) {
+        state.traceLogs.push({
+          traceId: String(params[0]),
+          orderId: String(params[1]),
+          eventType: String(params[2]),
+          record: JSON.parse(String(params[4])),
+        });
+        return { rows: [] };
+      }
+
+      if (
+        normalized.startsWith("INSERT INTO ops.dispatch_resource_reservations")
+      ) {
+        const resourceType = String(params[0]);
+        const resourceId = String(params[1]);
+        const orderId = String(params[2]);
+        const assignmentId = String(params[3]);
+        const key = `${resourceType}:${resourceId}:${assignmentId}`;
+        const row = {
+          resourceType,
+          resourceId,
+          orderId,
+          assignmentId,
+          status: "held",
+          version: 1,
+        };
+        state.reservations.set(key, row);
+        return {
+          rows: [
+            {
+              reservation_id: key,
+              resource_type: resourceType,
+              resource_id: resourceId,
+              order_id: orderId,
+              assignment_id: assignmentId,
+              reservation_group_id: String(params[4]),
+              status: "held",
+              expires_at: params[5] ?? null,
+              version: 1,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+
+      if (normalized.startsWith("UPDATE ops.dispatch_resource_reservations")) {
+        const assignmentId = String(params[0]);
+        let count = 0;
+        for (const row of state.reservations.values()) {
+          if (row.assignmentId === assignmentId) {
+            row.status = normalized.includes("'occupied'")
+              ? "occupied"
+              : "released";
+            row.version += 1;
+            count += 1;
+          }
+        }
+        return { rows: [], rowCount: count };
+      }
+
+      if (
+        normalized.includes(
+          "FROM mobility.phase1_order_partner_notification_routes",
+        ) ||
+        normalized.includes("FROM ops.phase1_dispatch_trace_logs") ||
+        normalized.includes("FROM ops.phase1_dispatch_attempts") ||
+        normalized.includes(
+          "FROM ops.passenger_dispatch_disclosure_snapshots",
+        ) ||
+        normalized.includes("FROM ops.consumer_notification_outbox")
+      ) {
+        return { rows: [] };
+      }
+
+      if (
+        normalized.startsWith("INSERT INTO ops.consumer_notification_outbox")
+      ) {
+        state.outbox.push(params);
+        return { rows: [] };
+      }
+
+      return { rows: [] };
+    };
+
+    const db = {
+      isEnabled: () => true,
+      query: async (sql: string, params?: unknown[]) =>
+        executeSql(committed, sql, params),
+      connect: async () => {
+        if (onDriverBundleLoad) {
+          const hook = onDriverBundleLoad;
+          onDriverBundleLoad = null;
+          await hook();
+        }
+        let txState: StoredState | null = null;
+        return {
+          query: async (sql: string, params?: unknown[]) => {
+            const normalized = sql.replace(/\s+/g, " ").trim();
+            if (normalized === "BEGIN") {
+              txState = cloneState(committed);
+              sqlLog.push("BEGIN");
+              return { rows: [] };
+            }
+            if (normalized === "COMMIT") {
+              if (failNextCommit) {
+                failNextCommit = false;
+                throw new Error("SIM route commit rejected");
+              }
+              if (txState) committed = txState;
+              txState = null;
+              sqlLog.push("COMMIT");
+              return { rows: [] };
+            }
+            if (normalized === "ROLLBACK") {
+              txState = null;
+              sqlLog.push("ROLLBACK");
+              return { rows: [] };
+            }
+            return executeSql(txState ?? committed, sql, params);
+          },
+          release: () => undefined,
+        };
+      },
+    };
+
+    return {
+      db,
+      sqlLog,
+      snapshot: () => cloneState(committed),
+      mutateCommittedTask: (
+        taskId: string,
+        mutate: (task: DriverTaskRecord) => void,
+      ) => {
+        const task = committed.driverTasks.get(taskId);
+        if (!task) throw new Error(`Missing committed task ${taskId}`);
+        mutate(task);
+      },
+      mutateCommittedOrder: (
+        orderId: string,
+        mutate: (order: OwnedOrderRecord) => void,
+      ) => {
+        const entry = committed.orders.get(orderId);
+        if (!entry) throw new Error(`Missing committed order ${orderId}`);
+        mutate(entry.record);
+      },
+      failNextCommit: () => {
+        failNextCommit = true;
+      },
+      forceCasConflictOnce: () => {
+        forceCasConflictOnce = true;
+      },
+      setOnDriverBundleLoad: (hook: (() => Promise<void>) | null) => {
+        onDriverBundleLoad = hook;
+      },
+    };
+  }
+
+  async function createAssignedTravelFixture(useRepository: boolean) {
+    const fakeDb = useRepository ? createFakePostgresDb() : null;
+    const repository = fakeDb
+      ? new OwnedMobilityRepository(fakeDb.db as never)
+      : undefined;
+    const auditService = new AuditNotificationService();
+    const callcenterService = new CallcenterService(auditService);
+    const serviceProductService = new ServiceProductService(
+      auditService,
+      undefined,
+    );
+    serviceProductService.createServiceProduct({
+      serviceProductType: "travel_agency_transfer",
+      displayName: "Travel Agency Transfer",
+      timing: "reservation",
+      active: true,
+      allowedLicenseTypes: ["business_vehicle"],
+      defaultBillingMode: "partner_settlement",
+      defaultProofRequirements: ["photo"],
+    } as never);
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      auditService,
+      new DriverProfileService(auditService),
+    );
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      regulatoryRegistryService,
+      undefined,
+      undefined,
+      serviceProductService,
+    );
+    const taskEventsService = new OwnedMobilityTaskEventsService(
+      new EventEmitter() as never,
+    );
+    const service = new OwnedMobilityService(
+      regulatoryRegistryService,
+      auditService,
+      callcenterService,
+      taskEventsService,
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      repository,
+      undefined,
+      vehicleEligibilityService,
+      serviceProductService,
+    );
+    const controller = new OwnedMobilityController(service, {} as never);
+
+    const stop = { address: "SIM repeated stop", lat: 25.04, lng: 121.51 };
+    const booking = await service.createTenantBooking(
+      {
+        businessDispatchSubtype: "travel_agency_transfer",
+        pickup: { address: "SIM pickup", lat: 25.01, lng: 121.5 },
+        dropoff: { address: "SIM dropoff", lat: 25.06, lng: 121.55 },
+        passenger: { name: "SIM Rider", phone: "0900000000" },
+        reservationWindowStart: defaultReservationWindowStart(4),
+        reservationWindowEnd: defaultReservationWindowEnd(5),
+        partnerBookingDetails: {
+          subtype: "travel_agency_transfer",
+          groupCode: "SIM-ROUTE-REV",
+          groupSize: 1,
+          itineraryLink: "https://travel.example.test/route-rev",
+          rosterPassengers: ["SIM Rider"],
+          meetingPoint: "SIM pickup",
+          routeStops: [stop, { ...stop }],
+        },
+      },
+      ROUTE_TENANT,
+    );
+    const dispatchJob = await service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    const assignment = await service.assignDispatch({
+      dispatchJobId: dispatchJob.dispatchJobId,
+      vehicleId: "veh-demo-004",
+      driverId: "drv-demo-004",
+    });
+    const driverIdentity: BootstrapRequestIdentity = {
+      ...DRIVER_IDENTITY,
+      actorId: "drv-demo-004",
+    };
+
+    return {
+      service,
+      controller,
+      repository,
+      fakeDb,
+      taskEventsService,
+      booking,
+      dispatchJob,
+      assignment,
+      driverId: "drv-demo-004",
+      vehicleId: "veh-demo-004",
+      driverIdentity,
+      taskId: assignment.taskId,
+    };
+  }
+
+  async function beginOnTrip(
+    f: Awaited<ReturnType<typeof createAssignedTravelFixture>>,
+  ) {
+    await f.service.acceptDriverTask(f.taskId, { acceptedAt: routeTime(0) });
+    await f.service.departDriverTask(f.taskId, { departedAt: routeTime(1) });
+    await f.service.arrivedPickup(f.taskId, { arrivedAt: routeTime(2) });
+    await f.service.startDriverTask(f.taskId, { startedAt: routeTime(3) });
+  }
+
+  async function completeRemainingStops(
+    f: Awaited<ReturnType<typeof createAssignedTravelFixture>>,
+  ) {
+    for (const sequence of [1, 2]) {
+      await f.service.arrivedPickup(f.taskId, {
+        waypointSequence: sequence,
+        arrivedAt: routeTime(4 + (sequence - 1) * 2),
+      });
+      await f.service.departDriverTask(f.taskId, {
+        waypointSequence: sequence,
+        departedAt: routeTime(5 + (sequence - 1) * 2),
+      });
+    }
+    await f.service.arrivedPickup(f.taskId, {
+      waypointSequence: 3,
+      arrivedAt: routeTime(8),
+    });
+    return f.service.completeDriverTask(f.taskId, {
+      completedAt: routeTime(10),
+      actualDistanceKm: 5.5,
+      actualDurationSec: 420,
+      proof: { photos: [SAMPLE_PROOF_PHOTO] },
+    });
+  }
+
+  for (const mode of ["memory", "repository"] as const) {
+    it(`reads back matching routeRevision and full routeHistory from Driver list/get task and order readback after normal edit (${mode})`, async () => {
+      const f = await createAssignedTravelFixture(mode === "repository");
+      await beginOnTrip(f);
+      const beforeTask = await f.service.getDriverTaskForRead(f.taskId);
+      const beforeOrder = await f.service.getOrderForRead(f.booking.orderId);
+      // Unedited assigned travel trips must preserve the exact legacy waypoint shape
+      // (no per-waypoint `routeRevision`, and no revision/history fields) until an
+      // ordinary booking route edit changes the route.
+      expect(beforeTask.routeProvided).toBe(true);
+      expect(beforeTask.routeRevision).toBeUndefined();
+      expect(beforeTask.routeHistory).toBeUndefined();
+      expect(beforeOrder.routeRevision).toBeUndefined();
+      expect(beforeOrder.routeHistory).toBeUndefined();
+      expect(
+        beforeTask.waypoints.every(
+          (point) =>
+            !Object.prototype.hasOwnProperty.call(point, "routeRevision"),
+        ),
+      ).toBe(true);
+      const beforePickup = structuredClone(beforeTask.waypoints[0]!);
+
+      const newPickup = {
+        address: "SIM revised pickup after visit",
+        lat: 25.025,
+        lng: 121.525,
+      };
+      const newDropoff = {
+        address: "SIM revised final dropoff",
+        lat: 25.085,
+        lng: 121.585,
+      };
+      await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        pickup: newPickup,
+        dropoff: newDropoff,
+      });
+
+      const listResponse = await f.controller.listDriverTasks(
+        f.driverIdentity,
+        undefined,
+        f.booking.orderId,
+      );
+      const listedTask = listResponse.data.items.find(
+        (item) => item.taskId === f.taskId,
+      );
+      const taskResponse = await f.controller.getDriverTask(
+        f.taskId,
+        f.driverIdentity,
+      );
+      const orderResponse = await f.controller.getDriverTaskOrder(
+        f.taskId,
+        f.driverIdentity,
+      );
+
+      expect(listedTask).toBeDefined();
+      expect(listedTask?.routeRevision).toBe(2);
+      expect(taskResponse.data.routeRevision).toBe(2);
+      expect(orderResponse.data.routeRevision).toBe(2);
+      expect(listedTask?.routeHistory).toEqual(taskResponse.data.routeHistory);
+      expect(orderResponse.data.routeHistory).toEqual(
+        taskResponse.data.routeHistory,
+      );
+      expect(taskResponse.data.routeHistory).toHaveLength(2);
+      expect(taskResponse.data.routeHistory?.[0]?.revision).toBe(1);
+      expect(taskResponse.data.routeHistory?.[1]?.revision).toBe(2);
+      expect(taskResponse.data.routeHistory?.[1]?.waypoints[0]).toMatchObject(
+        newPickup,
+      );
+      expect(taskResponse.data.routeHistory?.[1]?.waypoints[3]).toMatchObject(
+        newDropoff,
+      );
+      expect(orderResponse.data.pickup).toMatchObject(newPickup);
+      expect(orderResponse.data.dropoff).toMatchObject(newDropoff);
+
+      // Visited pickup keeps its immutable rev-1 geometry & timestamps; future stops are at rev 2.
+      expect(taskResponse.data.waypoints[0]).toEqual({
+        ...beforePickup,
+        routeRevision: 1,
+      });
+      expect(taskResponse.data.waypoints.map((p) => p.routeRevision)).toEqual([
+        1, 2, 2, 2,
+      ]);
+      expect(taskResponse.data.waypoints[3]).toMatchObject(newDropoff);
+
+      // Actual Driver navigation reader reconciles the live API task + order readback cleanly.
+      const navModel = buildDriverTripNavigationModel({
+        task: taskResponse.data,
+        order: orderResponse.data,
+      });
+      expect(navModel.waypointProgress).toMatchObject({
+        required: true,
+        complete: false,
+        unavailable: false,
+        next: { sequence: 1, action: "arrived" },
+      });
+      expect(navModel.stops.pickup.address).toBe("SIM pickup");
+      expect(navModel.stops.dropoff.address).toBe(newDropoff.address);
+
+      // Caller mutation of returned JSON cannot corrupt stored history.
+      taskResponse.data.routeHistory![0]!.waypoints[0]!.address =
+        "SIM caller mutation";
+      orderResponse.data.routeHistory![0]!.waypoints[0]!.address =
+        "SIM caller mutation";
+      expect(
+        (await f.service.getDriverTaskForRead(f.taskId)).routeHistory?.[0]
+          ?.waypoints[0]?.address,
+      ).toBe("SIM pickup");
+      expect(
+        (await f.service.getOrderForRead(f.booking.orderId)).routeHistory?.[0]
+          ?.waypoints[0]?.address,
+      ).toBe("SIM pickup");
+
+      // Normal no-op / repeated identical edit or notes-only edit must not bump revision or duplicate history.
+      await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        pickup: newPickup,
+        dropoff: newDropoff,
+      });
+      await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        notes: "SIM notes-only follow-up",
+      });
+      const afterNoopTask = await f.service.getDriverTaskForRead(f.taskId);
+      const afterNoopOrder = await f.service.getOrderForRead(f.booking.orderId);
+      expect(afterNoopTask.routeRevision).toBe(2);
+      expect(afterNoopTask.routeHistory).toHaveLength(2);
+      expect(afterNoopOrder.routeRevision).toBe(2);
+      expect(afterNoopOrder.routeHistory).toHaveLength(2);
+
+      // Same trip completes cleanly through the updated destination.
+      const completed = await completeRemainingStops(f);
+      expect(completed.status).toBe("completed");
+      expect(completed.waypoints[0]).toEqual({
+        ...beforePickup,
+        routeRevision: 1,
+      });
+      expect(completed.waypoints[3]).toMatchObject({
+        ...newDropoff,
+        routeRevision: 2,
+      });
+    });
+  }
+
+  it("enforces assignment->task->job->order lock order, order CAS, atomic rollback, and clean retry", async () => {
+    const f = await createAssignedTravelFixture(true);
+    const fakeDb = f.fakeDb!;
+    await beginOnTrip(f);
+
+    const beforeTask = await f.service.getDriverTaskForRead(f.taskId);
+    const beforeOrder = await f.service.getOrderForRead(f.booking.orderId);
+    const beforeDurable = fakeDb.snapshot();
+    const publishSpy = vi.spyOn(f.taskEventsService, "publishTaskUpdated");
+
+    // 1. Failed commit rolls back both order CAS and task update atomically with zero notifications.
+    fakeDb.failNextCommit();
+    await expect(
+      f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        dropoff: {
+          address: "SIM rolled-back destination",
+          lat: 25.09,
+          lng: 121.59,
+        },
+      }),
+    ).rejects.toThrow("SIM route commit rejected");
+    expect(publishSpy).not.toHaveBeenCalled();
+    expect(fakeDb.snapshot().orders.get(f.booking.orderId)).toEqual(
+      beforeDurable.orders.get(f.booking.orderId),
+    );
+    expect(fakeDb.snapshot().driverTasks.get(f.taskId)).toEqual(
+      beforeDurable.driverTasks.get(f.taskId),
+    );
+    expect(await f.service.getDriverTaskForRead(f.taskId)).toEqual(beforeTask);
+    expect(await f.service.getOrderForRead(f.booking.orderId)).toEqual(
+      beforeOrder,
+    );
+
+    // 2. CAS version conflict rolls back atomically without writing the driver task.
+    fakeDb.forceCasConflictOnce();
+    await expect(
+      f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        dropoff: {
+          address: "SIM cas-conflict destination",
+          lat: 25.091,
+          lng: 121.591,
+        },
+      }),
+    ).rejects.toThrow(/version/i);
+    expect(publishSpy).not.toHaveBeenCalled();
+    expect(
+      fakeDb.snapshot().driverTasks.get(f.taskId)?.routeRevision,
+    ).toBeUndefined();
+    expect(
+      fakeDb.snapshot().orders.get(f.booking.orderId)?.record.routeRevision,
+    ).toBeUndefined();
+
+    // 3. Clean retry succeeds in one transaction with exact assignment -> task -> job -> order lock order.
+    fakeDb.sqlLog.length = 0;
+    const retryDropoff = {
+      address: "SIM committed retry destination",
+      lat: 25.092,
+      lng: 121.592,
+    };
+    await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+      dropoff: retryDropoff,
+    });
+
+    const txStart = fakeDb.sqlLog.indexOf("BEGIN");
+    const txEnd = fakeDb.sqlLog.indexOf("COMMIT", txStart);
+    expect(txStart).toBeGreaterThanOrEqual(0);
+    expect(txEnd).toBeGreaterThan(txStart);
+    const txSql = fakeDb.sqlLog.slice(txStart + 1, txEnd);
+    const assignmentLockIdx = txSql.findIndex(
+      (s) =>
+        s.includes("FROM ops.phase1_dispatch_assignments") &&
+        s.includes("FOR UPDATE"),
+    );
+    const taskLockIdx = txSql.findIndex(
+      (s) =>
+        s.includes("FROM ops.phase1_driver_tasks") && s.includes("FOR UPDATE"),
+    );
+    const jobLockIdx = txSql.findIndex(
+      (s) =>
+        s.includes("FROM ops.phase1_dispatch_jobs") && s.includes("FOR UPDATE"),
+    );
+    const orderLockIdx = txSql.findIndex(
+      (s) =>
+        s.includes("FROM ops.phase1_owned_orders") && s.includes("FOR UPDATE"),
+    );
+    const casUpdateIdx = txSql.findIndex(
+      (s) =>
+        s.startsWith("UPDATE ops.phase1_owned_orders SET") &&
+        s.includes("AND aggregate_version = $15"),
+    );
+    const taskUpsertIdx = txSql.findIndex((s) =>
+      s.startsWith("INSERT INTO ops.phase1_driver_tasks"),
+    );
+
+    expect(assignmentLockIdx).toBeGreaterThanOrEqual(0);
+    expect(taskLockIdx).toBeGreaterThan(assignmentLockIdx);
+    expect(jobLockIdx).toBeGreaterThan(taskLockIdx);
+    expect(orderLockIdx).toBeGreaterThan(jobLockIdx);
+    expect(casUpdateIdx).toBeGreaterThan(orderLockIdx);
+    expect(taskUpsertIdx).toBeGreaterThan(casUpdateIdx);
+
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+    const afterTask = await f.service.getDriverTaskForRead(f.taskId);
+    const afterOrder = await f.service.getOrderForRead(f.booking.orderId);
+    expect(afterTask.routeRevision).toBe(2);
+    expect(afterOrder.routeRevision).toBe(2);
+    expect(afterTask.routeHistory).toEqual(afterOrder.routeHistory);
+    expect(afterTask.routeHistory).toHaveLength(2);
+    publishSpy.mockRestore();
+  });
+
+  it("bootstraps legacy unversioned records, handles text-only unlocated recovery, rejects malformed history, and preserves reassign/cancellation/window limits", async () => {
+    // A. Legacy persisted task & order without routeRevision/routeHistory
+    const legacy = await createAssignedTravelFixture(true);
+    legacy.fakeDb!.mutateCommittedTask(legacy.taskId, (task) => {
+      delete task.routeRevision;
+      delete task.routeHistory;
+      for (const point of task.waypoints) delete point.routeRevision;
+    });
+    legacy.fakeDb!.mutateCommittedOrder(legacy.booking.orderId, (order) => {
+      delete order.routeRevision;
+      delete order.routeHistory;
+    });
+    await legacy.service.updateTenantBooking(
+      ROUTE_TENANT,
+      legacy.booking.bookingId,
+      {
+        pickup: {
+          address: "SIM legacy upgraded pickup",
+          lat: 25.02,
+          lng: 121.52,
+        },
+      },
+    );
+    const upgradedTask = await legacy.service.getDriverTaskForRead(
+      legacy.taskId,
+    );
+    const upgradedOrder = await legacy.service.getOrderForRead(
+      legacy.booking.orderId,
+    );
+    expect(upgradedTask.routeRevision).toBe(2);
+    expect(upgradedOrder.routeRevision).toBe(2);
+    expect(upgradedTask.routeHistory).toEqual(upgradedOrder.routeHistory);
+    expect(upgradedTask.routeHistory).toHaveLength(2);
+    await beginOnTrip(legacy);
+    expect((await completeRemainingStops(legacy)).status).toBe("completed");
+    // Completed booking remains non-modifiable.
+    await expect(
+      legacy.service.updateTenantBooking(
+        ROUTE_TENANT,
+        legacy.booking.bookingId,
+        { dropoff: { address: "SIM too late", lat: 25.1, lng: 121.6 } },
+      ),
+    ).rejects.toMatchObject({ code: "ORDER_NOT_MODIFIABLE" });
+
+    // B. Text-only edit (missing coordinates) does not invent geometry, then recovers cleanly
+    const textEdit = await createAssignedTravelFixture(true);
+    await beginOnTrip(textEdit);
+    const beforeTextEdit = await textEdit.service.getDriverTaskForRead(
+      textEdit.taskId,
+    );
+    await textEdit.service.updateTenantBooking(
+      ROUTE_TENANT,
+      textEdit.booking.bookingId,
+      { dropoff: { address: "SIM unresolved destination" } },
+    );
+    const unlocatedTask = await textEdit.service.getDriverTaskForRead(
+      textEdit.taskId,
+    );
+    const unlocatedOrder = await textEdit.service.getOrderForRead(
+      textEdit.booking.orderId,
+    );
+    expect(unlocatedTask.routeProvided).toBe(false);
+    expect(unlocatedTask.routeRevision).toBe(1);
+    expect(unlocatedTask.routeHistory).toEqual([
+      {
+        revision: 1,
+        waypoints: beforeTextEdit.waypoints.map(
+          ({ sequence, label, address, lat, lng }) => ({
+            sequence,
+            label,
+            address,
+            lat,
+            lng,
+          }),
+        ),
+      },
+    ]);
+    expect(unlocatedOrder.routeRevision).toBe(1);
+    expect(unlocatedOrder.routeHistory).toEqual(unlocatedTask.routeHistory);
+    await textEdit.service.updateTenantBooking(
+      ROUTE_TENANT,
+      textEdit.booking.bookingId,
+      {
+        dropoff: {
+          address: "SIM located destination",
+          lat: 25.075,
+          lng: 121.575,
+        },
+      },
+    );
+    const recoveredTask = await textEdit.service.getDriverTaskForRead(
+      textEdit.taskId,
+    );
+    expect(recoveredTask.routeProvided).toBe(true);
+    expect(recoveredTask.routeRevision).toBe(2);
+    expect(recoveredTask.waypoints[0]).toEqual({
+      ...beforeTextEdit.waypoints[0]!,
+      routeRevision: 1,
+    });
+    expect(recoveredTask.waypoints[3]).toMatchObject({
+      address: "SIM located destination",
+      lat: 25.075,
+      lng: 121.575,
+      routeRevision: 2,
+    });
+    expect((await completeRemainingStops(textEdit)).status).toBe("completed");
+
+    // C. Malformed history fails closed without overwriting stored rows
+    const corrupt = await createAssignedTravelFixture(true);
+    corrupt.fakeDb!.mutateCommittedTask(corrupt.taskId, (task) => {
+      task.routeRevision = 2;
+      delete task.routeHistory;
+    });
+    const corruptBefore = corrupt.fakeDb!.snapshot();
+    await expect(
+      corrupt.service.updateTenantBooking(
+        ROUTE_TENANT,
+        corrupt.booking.bookingId,
+        { pickup: { address: "SIM should reject", lat: 25.03, lng: 121.53 } },
+      ),
+    ).rejects.toMatchObject({
+      code: "TRAVEL_WAYPOINTS_RECONCILIATION_REQUIRED",
+    });
+    expect(corrupt.fakeDb!.snapshot().driverTasks.get(corrupt.taskId)).toEqual(
+      corruptBefore.driverTasks.get(corrupt.taskId),
+    );
+
+    // C2. Order-side stale/partial history on an unversioned task also fails closed
+    const orderMismatch = await createAssignedTravelFixture(true);
+    orderMismatch.fakeDb!.mutateCommittedOrder(
+      orderMismatch.booking.orderId,
+      (order) => {
+        order.routeRevision = 2;
+      },
+    );
+    await expect(
+      orderMismatch.service.updateTenantBooking(
+        ROUTE_TENANT,
+        orderMismatch.booking.bookingId,
+        {
+          pickup: { address: "SIM order mismatch", lat: 25.031, lng: 121.531 },
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: "TRAVEL_WAYPOINTS_RECONCILIATION_REQUIRED",
+    });
+
+    // D. Reassign keeps superseded task history untouched while new task & order start clean and unversioned with current route
+    const reassign = await createAssignedTravelFixture(true);
+    const editedPickup = {
+      address: "SIM reassigned current pickup",
+      lat: 25.022,
+      lng: 121.522,
+    };
+    await reassign.service.updateTenantBooking(
+      ROUTE_TENANT,
+      reassign.booking.bookingId,
+      { pickup: editedPickup },
+    );
+    const oldTask = await reassign.service.getDriverTaskForRead(
+      reassign.taskId,
+    );
+    const replacement = await reassign.service.reassignDispatch({
+      dispatchJobId: oldTask.dispatchJobId,
+      driverId: reassign.driverId,
+      vehicleId: reassign.vehicleId,
+      reasonCode: "SIM route reassign",
+    });
+    const newTask = await reassign.service.getDriverTaskForRead(
+      replacement.taskId,
+    );
+    const supersededTask = await reassign.service.getDriverTaskForRead(
+      reassign.taskId,
+    );
+    const reassignedOrder = await reassign.service.getOrderForRead(
+      reassign.booking.orderId,
+    );
+    expect(newTask.routeProvided).toBe(true);
+    expect(newTask.routeRevision).toBeUndefined();
+    expect(newTask.routeHistory).toBeUndefined();
+    expect(newTask.waypoints[0]).toMatchObject(editedPickup);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        newTask.waypoints[0],
+        "routeRevision",
+      ),
+    ).toBe(false);
+    expect(reassignedOrder.routeRevision).toBeUndefined();
+    expect(reassignedOrder.routeHistory).toBeUndefined();
+    expect(
+      buildDriverTripNavigationModel({
+        task: newTask,
+        order: reassignedOrder,
+      }).waypointProgress.unavailable,
+    ).toBe(false);
+    expect(supersededTask.status).toBe("cancelled");
+    expect(supersededTask.routeRevision).toBe(2);
+    expect(supersededTask.routeHistory).toEqual(oldTask.routeHistory);
+    // Editing after reassignment cleanly versions the new task + order pair from its own rev 1 -> rev 2.
+    await reassign.service.updateTenantBooking(
+      ROUTE_TENANT,
+      reassign.booking.bookingId,
+      {
+        dropoff: {
+          address: "SIM post-reassign dropoff",
+          lat: 25.084,
+          lng: 121.584,
+        },
+      },
+    );
+    const postReassignTask = await reassign.service.getDriverTaskForRead(
+      replacement.taskId,
+    );
+    const postReassignOrder = await reassign.service.getOrderForRead(
+      reassign.booking.orderId,
+    );
+    expect(postReassignTask.routeRevision).toBe(2);
+    expect(postReassignOrder.routeRevision).toBe(2);
+    expect(postReassignTask.routeHistory).toEqual(
+      postReassignOrder.routeHistory,
+    );
+    expect(postReassignTask.routeHistory?.[0]?.waypoints[0]).toMatchObject(
+      editedPickup,
+    );
+
+    // E. Legacy unlocated unvisited task initializes cleanly at rev 1 without fabricating past visits
+    const legacyUnlocated = await createAssignedTravelFixture(true);
+    legacyUnlocated.fakeDb!.mutateCommittedTask(
+      legacyUnlocated.taskId,
+      (task) => {
+        task.routeProvided = false;
+        delete task.routeRevision;
+        delete task.routeHistory;
+        for (const point of task.waypoints) {
+          delete point.routeRevision;
+          point.lat = null;
+          point.lng = null;
+        }
+      },
+    );
+    legacyUnlocated.fakeDb!.mutateCommittedOrder(
+      legacyUnlocated.booking.orderId,
+      (order) => {
+        delete order.routeRevision;
+        delete order.routeHistory;
+      },
+    );
+    await legacyUnlocated.service.updateTenantBooking(
+      ROUTE_TENANT,
+      legacyUnlocated.booking.bookingId,
+      {
+        pickup: {
+          address: "SIM initialized legacy pickup",
+          lat: 25.024,
+          lng: 121.524,
+        },
+      },
+    );
+    const initializedTask = await legacyUnlocated.service.getDriverTaskForRead(
+      legacyUnlocated.taskId,
+    );
+    const initializedOrder = await legacyUnlocated.service.getOrderForRead(
+      legacyUnlocated.booking.orderId,
+    );
+    expect(initializedTask).toMatchObject({
+      routeProvided: true,
+      routeRevision: 1,
+    });
+    expect(initializedOrder.routeRevision).toBe(1);
+    expect(initializedOrder.routeHistory).toEqual(initializedTask.routeHistory);
+    expect(
+      initializedTask.waypoints.every(
+        (point) =>
+          point.arrivedAt === null &&
+          point.departedAt === null &&
+          point.routeRevision === 1,
+      ),
+    ).toBe(true);
+    await beginOnTrip(legacyUnlocated);
+    expect((await completeRemainingStops(legacyUnlocated)).status).toBe(
+      "completed",
+    );
+
+    // F. Visited destination stays bound to its rev-1 geometry when edited before completion
+    const visitedDrop = await createAssignedTravelFixture(true);
+    await beginOnTrip(visitedDrop);
+    for (const sequence of [1, 2]) {
+      await visitedDrop.service.arrivedPickup(visitedDrop.taskId, {
+        waypointSequence: sequence,
+        arrivedAt: routeTime(4 + (sequence - 1) * 2),
+      });
+      await visitedDrop.service.departDriverTask(visitedDrop.taskId, {
+        waypointSequence: sequence,
+        departedAt: routeTime(5 + (sequence - 1) * 2),
+      });
+    }
+    await visitedDrop.service.arrivedPickup(visitedDrop.taskId, {
+      waypointSequence: 3,
+      arrivedAt: routeTime(8),
+    });
+    const beforeDropEdit = await visitedDrop.service.getDriverTaskForRead(
+      visitedDrop.taskId,
+    );
+    const lateDropoff = {
+      address: "SIM late corrected dropoff",
+      lat: 25.095,
+      lng: 121.595,
+    };
+    await visitedDrop.service.updateTenantBooking(
+      ROUTE_TENANT,
+      visitedDrop.booking.bookingId,
+      { dropoff: lateDropoff },
+    );
+    const afterDropEdit = await visitedDrop.service.getDriverTaskForRead(
+      visitedDrop.taskId,
+    );
+    const afterDropOrder = await visitedDrop.service.getOrderForRead(
+      visitedDrop.booking.orderId,
+    );
+    const expectedVisitedWaypoints = beforeDropEdit.waypoints.map((point) => ({
+      ...point,
+      routeRevision: 1,
+    }));
+    expect(afterDropEdit.waypoints).toEqual(expectedVisitedWaypoints);
+    expect(afterDropEdit.routeRevision).toBe(2);
+    expect(afterDropOrder.routeRevision).toBe(2);
+    expect(afterDropEdit.routeHistory?.[1]?.waypoints[3]).toMatchObject(
+      lateDropoff,
+    );
+    expect(afterDropOrder.routeHistory).toEqual(afterDropEdit.routeHistory);
+    const completedLate = await visitedDrop.service.completeDriverTask(
+      visitedDrop.taskId,
+      {
+        completedAt: routeTime(10),
+        actualDistanceKm: 5.5,
+        actualDurationSec: 420,
+        proof: { photos: [SAMPLE_PROOF_PHOTO] },
+      },
+    );
+    expect(completedLate.status).toBe("completed");
+    expect(completedLate.waypoints).toEqual(expectedVisitedWaypoints);
+
+    // G. Forwarded task is not locally rewritten on booking update
+    const forwarded = await createAssignedTravelFixture(true);
+    forwarded.fakeDb!.mutateCommittedTask(forwarded.taskId, (task) => {
+      task.sourcePlatform = "SIM-external-platform";
+    });
+    const beforeForwarded = await forwarded.service.getDriverTaskForRead(
+      forwarded.taskId,
+    );
+    await forwarded.service.updateTenantBooking(
+      ROUTE_TENANT,
+      forwarded.booking.bookingId,
+      {
+        dropoff: {
+          address: "SIM ignored for forwarded",
+          lat: 25.09,
+          lng: 121.59,
+        },
+      },
+    );
+    const afterForwarded = await forwarded.service.getDriverTaskForRead(
+      forwarded.taskId,
+    );
+    expect(afterForwarded.waypoints).toEqual(beforeForwarded.waypoints);
+    expect(afterForwarded.routeRevision).toBe(beforeForwarded.routeRevision);
+  });
+
+  it("preserves a committed route edit when concurrent accept/depart/eta resumes after capturing a stale warm order", async () => {
+    for (const phase of ["accept", "depart", "eta"] as const) {
+      const f = await createAssignedTravelFixture(true);
+      if (phase === "depart" || phase === "eta") {
+        await f.service.acceptDriverTask(f.taskId, {
+          acceptedAt: routeTime(0),
+        });
+      }
+      const concurrentPickup = {
+        address: `SIM concurrent ${phase} pickup`,
+        lat: 25.028,
+        lng: 121.528,
+      };
+      f.fakeDb!.setOnDriverBundleLoad(async () => {
+        await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+          pickup: concurrentPickup,
+        });
+      });
+
+      const sqlCountBeforePhase = f.fakeDb!.sqlLog.length;
+      if (phase === "accept") {
+        await f.service.acceptDriverTask(f.taskId, {
+          acceptedAt: routeTime(0),
+        });
+      } else if (phase === "depart") {
+        await f.service.departDriverTask(f.taskId, {
+          departedAt: routeTime(1),
+        });
+      } else {
+        await f.service.updateDriverTaskEta(f.taskId, 12);
+      }
+      const phaseSql = f.fakeDb!.sqlLog.slice(sqlCountBeforePhase);
+
+      const persistedOrder = await f.service.getOrderForRead(f.booking.orderId);
+      const persistedTask = await f.service.getDriverTaskForRead(f.taskId);
+      expect(persistedOrder.pickup).toMatchObject(concurrentPickup);
+      expect(persistedOrder.routeRevision).toBe(2);
+      expect(persistedTask.routeRevision).toBe(2);
+      expect(persistedTask.waypoints[0]).toMatchObject({
+        ...concurrentPickup,
+        routeRevision: 2,
+      });
+      expect(persistedTask.status).toBe(
+        phase === "depart" ? "enroute_pickup" : "accepted",
+      );
+      if (phase === "eta") {
+        expect(persistedOrder.etaSnapshot?.etaMinutes).toBe(12);
+        const versionAfterEta = persistedOrder.aggregateVersion ?? 0;
+        expect(versionAfterEta).toBeGreaterThanOrEqual(3);
+        const casOrderUpdates = phaseSql.filter(
+          (s) =>
+            s.startsWith("UPDATE ops.phase1_owned_orders SET") &&
+            s.includes("AND aggregate_version = $15"),
+        );
+        const unconditionalOrderUpserts = phaseSql.filter((s) =>
+          s.startsWith("INSERT INTO ops.phase1_owned_orders"),
+        );
+        // Both concurrent booking edit and updateDriverTaskEta must persist via CAS UPDATE.
+        expect(casOrderUpdates).toHaveLength(2);
+        expect(unconditionalOrderUpserts).toHaveLength(0);
+        // Verify subsequent CAS booking edit still succeeds after updateOrderWithCas ETA bump.
+        await f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+          dropoff: {
+            address: "SIM post-eta CAS dropoff",
+            lat: 25.051,
+            lng: 121.551,
+          },
+        });
+        const postEtaOrder = await f.service.getOrderForRead(f.booking.orderId);
+        const postEtaTask = await f.service.getDriverTaskForRead(f.taskId);
+        expect(postEtaOrder.routeRevision).toBe(3);
+        expect(postEtaTask.routeRevision).toBe(3);
+        expect(postEtaOrder.aggregateVersion).toBe(versionAfterEta + 1);
+      }
+    }
+  });
+
+  it("serializes concurrent in-memory waypoint visit and booking edit without losing the reported visit", async () => {
+    const f = await createAssignedTravelFixture(false);
+    await beginOnTrip(f);
+    const [visitResult] = await Promise.all([
+      f.service.arrivedPickup(f.taskId, {
+        waypointSequence: 1,
+        arrivedAt: routeTime(4),
+      }),
+      f.service.updateTenantBooking(ROUTE_TENANT, f.booking.bookingId, {
+        dropoff: {
+          address: "SIM concurrent in-memory dropoff",
+          lat: 25.088,
+          lng: 121.588,
+        },
+      }),
+    ]);
+    expect(visitResult.waypoints[1]?.arrivedAt).toBe(routeTime(4));
+    const latestTask = await f.service.getDriverTaskForRead(f.taskId);
+    const latestOrder = await f.service.getOrderForRead(f.booking.orderId);
+    expect(latestTask.waypoints[1]?.arrivedAt).toBe(routeTime(4));
+    expect(latestTask.waypoints[1]?.routeRevision).toBe(1);
+    expect(latestTask.waypoints[3]).toMatchObject({
+      address: "SIM concurrent in-memory dropoff",
+      routeRevision: 2,
+    });
+    expect(latestTask.routeRevision).toBe(2);
+    expect(latestOrder.routeRevision).toBe(2);
+    expect(latestOrder.routeHistory).toEqual(latestTask.routeHistory);
   });
 });

@@ -10,8 +10,22 @@
 export const OPENAI_REALTIME_DOCS_REF = "https://developers.openai.com/api/docs/guides/realtime" as const;
 export const OPENAI_REALTIME_SIP_REF = "https://developers.openai.com/api/docs/guides/realtime-sip" as const;
 export const OPENAI_REALTIME_COSTS_REF = "https://developers.openai.com/api/docs/guides/realtime-costs" as const;
+export const OPENAI_REALTIME_REFERENCE_REF = "https://developers.openai.com/api/reference/resources/realtime" as const;
+export const OPENAI_REALTIME_DEPRECATIONS_REF = "https://developers.openai.com/api/docs/deprecations" as const;
+
+/** Retired beta identifiers (model shutdown 2026-05-07, `OpenAI-Beta: realtime=v1`
+ * header shutdown 2026-05-12 per `OPENAI_REALTIME_DEPRECATIONS_REF`). Kept only
+ * for `native-voice-adapter.ts`'s historical UV-EXEC-026 fixture trace, which
+ * this task's review (review-ccca10ed/review.md, R1, 2026-11-30) deliberately
+ * keeps isolated rather than migrated in place -- see
+ * `OPENAI_REALTIME_GA_MODEL_ID` below for the current (GA) identifier the new
+ * `openai-realtime-duplex-session.ts` session actually speaks on the wire. */
 export const OPENAI_REALTIME_MODEL_ID = "gpt-4o-realtime-preview-2024-12-17" as const;
 export const OPENAI_REALTIME_PROTOCOL_VERSION = "v1" as const;
+
+/** Current (GA) Realtime model id; no `OpenAI-Beta` header is sent for it --
+ * that interface was retired (see `OPENAI_REALTIME_MODEL_ID` doc comment). */
+export const OPENAI_REALTIME_GA_MODEL_ID = "gpt-realtime" as const;
 
 export type NativeVoiceCandidateId = "openai_realtime" | "gemini_live";
 export type NativeVoiceAudioFormat = "g711_ulaw" | "g711_alaw" | "pcm16";
@@ -26,11 +40,21 @@ export interface NativeVoiceTurnDetection {
 export interface NativeVoiceProfile {
   candidateId: "openai_realtime";
   provider: "openai";
-  modelId: typeof OPENAI_REALTIME_MODEL_ID;
-  protocolVersion: typeof OPENAI_REALTIME_PROTOCOL_VERSION;
+  modelId: typeof OPENAI_REALTIME_MODEL_ID | typeof OPENAI_REALTIME_GA_MODEL_ID;
+  /** `"ga"` marks the current protocol (`openai-realtime-duplex-session.ts`);
+   * the retired `"v1"` beta value is kept only for the UV-EXEC-026 fixture
+   * adapter's profile. Neither value is sent as a header for GA sessions. */
+  protocolVersion: typeof OPENAI_REALTIME_PROTOCOL_VERSION | "ga";
   inputAudioFormat: NativeVoiceAudioFormat;
   outputAudioFormat: NativeVoiceAudioFormat;
-  sampleRateHz: 8000 | 16000;
+  /** GA Realtime `audio/pcm` is wire-fixed at 24000 Hz and the G.711 formats
+   * (`g711_ulaw`/`g711_alaw`) are wire-fixed at 8000 Hz (fixed-rate, carry no
+   * `rate` field at all) -- `16000` is kept in this field's declared type for
+   * other candidates/profiles, but `OpenAiRealtimeDuplexSession.assertCanConnect()`
+   * rejects it, and any format/rate combination that does not match its
+   * format's single wire-fixed rate, for `openai_realtime` (review-270f948b
+   * R7, review-db1a34fc R8). */
+  sampleRateHz: 8000 | 16000 | 24000;
   voice: "shimmer" | "alloy" | "echo" | "ash" | "coral" | "fable" | "onyx" | "nova" | "sage" | "verse";
   turnDetection: NativeVoiceTurnDetection;
   /** Account/billing capability is strictly gated at UV-EXEC-027/028. */
@@ -161,6 +185,47 @@ export interface RealtimeSessionUpdatedEvent {
   session: RealtimeSessionConfig;
 }
 
+/**
+ * UV-NATIVE-001: server ack of `response.create`, carried before any
+ * `response.audio.delta`/`response.function_call_arguments.done`/
+ * `response.done` for that response. The duplex session contract
+ * (`../duplex-transport.ts`) uses this as the single authoritative point
+ * where a response id becomes "active" -- every later response-scoped event
+ * is checked against it so a stale or superseded response id is never
+ * mistaken for the live turn.
+ */
+export interface RealtimeResponseCreatedEvent {
+  event_id: string;
+  type: "response.created";
+  response: {
+    id: string;
+    status: "in_progress";
+  };
+}
+
+/** UV-NATIVE-001: optional input transcription (`session.input_audio_transcription`).
+ * Only sent when that session field is configured; the duplex session only
+ * surfaces this to callers when `supportsInputTranscript` is true. */
+export interface RealtimeInputAudioTranscriptionCompletedEvent {
+  event_id: string;
+  type: "conversation.item.input_audio_transcription.completed";
+  item_id: string;
+  content_index: number;
+  transcript: string;
+}
+
+export interface RealtimeInputAudioTranscriptionFailedEvent {
+  event_id: string;
+  type: "conversation.item.input_audio_transcription.failed";
+  item_id: string;
+  content_index: number;
+  error: {
+    type: string;
+    code?: string;
+    message: string;
+  };
+}
+
 export interface RealtimeSpeechStartedEvent {
   event_id: string;
   type: "input_audio_buffer.speech_started";
@@ -251,11 +316,171 @@ export interface RealtimeErrorEvent {
 export type RealtimeServerEvent =
   | RealtimeSessionCreatedEvent
   | RealtimeSessionUpdatedEvent
+  | RealtimeResponseCreatedEvent
   | RealtimeSpeechStartedEvent
   | RealtimeSpeechStoppedEvent
   | RealtimeAudioDeltaEvent
   | RealtimeAudioDoneEvent
   | RealtimeFunctionCallArgumentsDoneEvent
+  | RealtimeInputAudioTranscriptionCompletedEvent
+  | RealtimeInputAudioTranscriptionFailedEvent
+  | RealtimeResponseDoneEvent
+  | RealtimeErrorEvent;
+
+// ---------------------------------------------------------------------------
+// GA (current) protocol -- `openai-realtime-duplex-session.ts` only
+// (UV-NATIVE-001, review-ccca10ed/review.md R1, 2026-11-30). Session/response
+// configuration moved from flat `modalities`/`input_audio_format`/
+// `output_audio_format` fields to `output_modalities` plus a structured
+// `audio.input`/`audio.output` object per `OPENAI_REALTIME_REFERENCE_REF`;
+// server audio deltas moved from `response.audio.*` to
+// `response.output_audio.*`. Every other event name/shape above
+// (function call, response.done, error, transcription, speech, cancel,
+// truncate, input-audio-buffer) is unchanged and reused as-is by the GA
+// client/server unions below -- the review did not find those renamed.
+// ---------------------------------------------------------------------------
+
+export type OpenAiRealtimeGaAudioFormatType = "audio/pcmu" | "audio/pcma" | "audio/pcm";
+
+/** GA `session.update`/`response.create` accept exactly one output modality
+ * (never both `text` and `audio` together) per the official reference
+ * (`OPENAI_REALTIME_REFERENCE_REF`, confirmed in review-270f948b R1a-c,
+ * 2026-11-30); audio responses already carry an output transcript, so audio
+ * alone covers this session's needs. */
+export type OpenAiRealtimeGaOutputModalities = ["text"] | ["audio"];
+
+export interface OpenAiRealtimeGaAudioFormat {
+  type: OpenAiRealtimeGaAudioFormatType;
+  /** Only present for `audio/pcm`; `audio/pcmu`/`audio/pcma` are fixed-rate
+   * 8 kHz G.711 companding and carry no `rate`. */
+  rate?: 24000;
+}
+
+/** Maps this profile's provider-neutral `NativeVoiceAudioFormat` to the
+ * current GA wire format object. */
+export function toOpenAiRealtimeGaAudioFormat(
+  format: NativeVoiceAudioFormat,
+): OpenAiRealtimeGaAudioFormat {
+  switch (format) {
+    case "g711_ulaw":
+      return { type: "audio/pcmu" };
+    case "g711_alaw":
+      return { type: "audio/pcma" };
+    case "pcm16":
+      return { type: "audio/pcm", rate: 24000 };
+  }
+}
+
+export interface OpenAiRealtimeGaSessionAudioInput {
+  format: OpenAiRealtimeGaAudioFormat;
+  turn_detection?: NativeVoiceTurnDetection | null;
+  transcription?: { model: string } | null;
+}
+
+export interface OpenAiRealtimeGaSessionAudioOutput {
+  format: OpenAiRealtimeGaAudioFormat;
+  voice?: string;
+}
+
+export interface OpenAiRealtimeGaSessionConfig {
+  /** Required realtime-session discriminator (review-270f948b R1a); the
+   * retired beta protocol's `session.update` carried no such field. */
+  type: "realtime";
+  output_modalities?: OpenAiRealtimeGaOutputModalities;
+  instructions?: string;
+  tools?: RealtimeToolDefinition[];
+  tool_choice?: "auto" | "none" | "required" | { type: "function"; name: string };
+  temperature?: number;
+  max_output_tokens?: number | "inf";
+  audio?: {
+    input?: OpenAiRealtimeGaSessionAudioInput;
+    output?: OpenAiRealtimeGaSessionAudioOutput;
+  };
+}
+
+export interface OpenAiRealtimeGaSessionUpdateEvent {
+  event_id?: string;
+  type: "session.update";
+  session: OpenAiRealtimeGaSessionConfig;
+}
+
+export interface OpenAiRealtimeGaResponseCreateEvent {
+  event_id?: string;
+  type: "response.create";
+  response?: {
+    output_modalities?: OpenAiRealtimeGaOutputModalities;
+    instructions?: string;
+    tools?: RealtimeToolDefinition[];
+    tool_choice?: string;
+    temperature?: number;
+    max_output_tokens?: number | "inf";
+  };
+}
+
+export type OpenAiRealtimeGaClientEvent =
+  | OpenAiRealtimeGaSessionUpdateEvent
+  | RealtimeInputAudioBufferAppendEvent
+  | RealtimeInputAudioBufferCommitEvent
+  | RealtimeInputAudioBufferClearEvent
+  | RealtimeConversationItemCreateEvent
+  | RealtimeConversationItemTruncateEvent
+  | OpenAiRealtimeGaResponseCreateEvent
+  | RealtimeResponseCancelEvent;
+
+/** The GA Realtime API always returns these on a session resource
+ * (`session.created`/`session.updated`); they describe the existing
+ * server-side session, never a valid field of an outgoing `session.update`
+ * request (R9, review-41dc21c0/review.md). Optional here only because this
+ * task's synthetic fixtures may omit them -- a real server response always
+ * includes all three. */
+export interface OpenAiRealtimeGaSessionResponseMetadata {
+  id?: string;
+  object?: "realtime.session";
+  expires_at?: number;
+}
+
+export interface OpenAiRealtimeGaSessionCreatedEvent {
+  event_id: string;
+  type: "session.created";
+  session: OpenAiRealtimeGaSessionConfig & OpenAiRealtimeGaSessionResponseMetadata & { id: string };
+}
+
+export interface OpenAiRealtimeGaSessionUpdatedEvent {
+  event_id: string;
+  type: "session.updated";
+  session: OpenAiRealtimeGaSessionConfig & OpenAiRealtimeGaSessionResponseMetadata;
+}
+
+export interface OpenAiRealtimeGaAudioOutputDeltaEvent {
+  event_id: string;
+  type: "response.output_audio.delta";
+  response_id: string;
+  item_id: string;
+  output_index: number;
+  content_index: number;
+  delta: string; // base64 chunk
+}
+
+export interface OpenAiRealtimeGaAudioOutputDoneEvent {
+  event_id: string;
+  type: "response.output_audio.done";
+  response_id: string;
+  item_id: string;
+  output_index: number;
+  content_index: number;
+}
+
+export type OpenAiRealtimeGaServerEvent =
+  | OpenAiRealtimeGaSessionCreatedEvent
+  | OpenAiRealtimeGaSessionUpdatedEvent
+  | RealtimeResponseCreatedEvent
+  | RealtimeSpeechStartedEvent
+  | RealtimeSpeechStoppedEvent
+  | OpenAiRealtimeGaAudioOutputDeltaEvent
+  | OpenAiRealtimeGaAudioOutputDoneEvent
+  | RealtimeFunctionCallArgumentsDoneEvent
+  | RealtimeInputAudioTranscriptionCompletedEvent
+  | RealtimeInputAudioTranscriptionFailedEvent
   | RealtimeResponseDoneEvent
   | RealtimeErrorEvent;
 

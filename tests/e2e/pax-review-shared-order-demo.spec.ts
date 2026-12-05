@@ -10,6 +10,10 @@ import { trackInterruptedRehearsal } from "./pax-review-shared-order/interrupted
 import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
+import {
+  verifyHistoricalPlatformAdminReadback,
+  verifyPlatformAdminOriginalTripReadback,
+} from "./pax-review-shared-order/rating-readback";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import {
   observeSharedOrderDriverTasks,
@@ -218,57 +222,37 @@ async function registerDriver(
   step: JourneyStep,
   driverId = "pax-review-driver-a",
 ) {
-  const code = await step("Ops invite driver device", async () => {
+  const activationToken = await step("Ops invite driver device", async () => {
     await ops.getByLabel("演練司機", { exact: true }).selectOption(driverId);
     const invitation = ops.waitForResponse(
       (r) =>
         r.url().endsWith("/auth/driver/device/invite") &&
         r.request().method() === "POST",
     );
-    await ops.getByRole("button", { name: "發出既有司機裝置註冊碼" }).click();
+    await ops.getByRole("button", { name: "發出司機裝置啟用連結" }).click();
     const response = await invitation;
     expect(response.status()).toBeLessThan(300);
-    const code = camel(await response.json()).data.registrationCode;
-    expect(typeof code).toBe("string");
-    return code;
+    const activationToken = camel(await response.json()).data.activationToken;
+    expect(typeof activationToken).toBe("string");
+    return activationToken;
   });
-  await step("Driver open onboarding", () => driver.goto(`${base}/onboarding`));
-  const session = await step("Driver submit registration code", async () => {
-    await expect(
-      driver.getByLabel("裝置註冊碼", { exact: true }),
-    ).toBeVisible();
-    const legacyMode = driver.getByRole("button", {
-      name: "使用舊版註冊碼",
-      exact: true,
-    });
-    if (await legacyMode.count()) await legacyMode.click();
-    await expect(
-      driver.getByLabel("登記手機號碼", { exact: true }),
-    ).toHaveCount(0);
-    await driver.getByLabel("裝置註冊碼", { exact: true }).fill(code);
-    await expect(driver.getByLabel("裝置註冊碼", { exact: true })).toHaveValue(
-      code,
-    );
-    const registration = driver.waitForResponse(
-      (r) =>
-        r.url().endsWith("/auth/driver/device/register") &&
-        r.request().method() === "POST",
-    );
-    await driver
-      .getByRole("button", { name: "註冊此裝置", exact: true })
-      .click();
-    const registered = await registration;
-    expect(registered.status()).toBeLessThan(300);
-    const session = sharedOrderDriverSession(await registered.json(), driverId);
-    await expect(driver.getByLabel("裝置註冊碼", { exact: true })).toHaveCount(
-      0,
-    );
-    return session;
+  const session = await step("Driver opens the activation link", async () => {
+    const [registration] = await Promise.all([
+      driver.waitForResponse(
+        (r) =>
+          r.url().endsWith("/auth/driver/device/register") &&
+          r.request().method() === "POST",
+      ),
+      driver.goto(`${base}/driver-activate#token=${encodeURIComponent(activationToken)}`),
+    ]);
+    expect(registration.status()).toBeLessThan(300);
+    await expect(driver).not.toHaveURL(/\/driver-activate/);
+    return sharedOrderDriverSession(await registration.json(), driverId);
   });
   await step("Driver open jobs after registration", async () => {
     await driver.getByText("任務", { exact: true }).first().click();
     await expect(driver).toHaveURL(/\/jobs$/);
-    await ops.getByRole("button", { name: "隱藏註冊碼" }).click();
+    await ops.getByRole("button", { name: "隱藏啟用連結" }).click();
   });
   return session;
 }
@@ -1483,8 +1467,8 @@ test(threeRoleJourney, async ({ browser }, info) => {
     return c.newPage();
   };
   const pax = await step("Passenger browser context", () => newRole("pax")),
-    ops = await step("Ops browser context", () => newRole("ops")),
-    driver = await step("Driver browser context", () => newRole("driver"));
+    ops = await step("Ops browser context", () => newRole("ops"));
+  let driver = await step("Driver browser context", () => newRole("driver"));
   let activeDriver = { page: driver, base: DRIVER };
   const finalizeInterruptedOrders = trackInterruptedRehearsal(pax, info, PAX);
   const requests: {
@@ -1655,6 +1639,7 @@ test(threeRoleJourney, async ({ browser }, info) => {
     await step("A Ops create dispatch", () =>
       createDispatch(ops, normal, info),
     );
+    let normalAssignment: Awaited<ReturnType<typeof assignInOrdinaryWorkspace>>;
     await step(
       "A Ops assign then reassign while Passenger offline",
       async () => {
@@ -1666,7 +1651,14 @@ test(threeRoleJourney, async ({ browser }, info) => {
           )
           .toBe("pax-review-driver-b");
         await pax.context().setOffline(true);
-        await assignInOrdinaryWorkspace(ops, OPS, normal, "a", true, info);
+        normalAssignment = await assignInOrdinaryWorkspace(
+          ops,
+          OPS,
+          normal,
+          "a",
+          true,
+          info,
+        );
         await pax.context().setOffline(false);
         await expect(
           pax.getByText("SIM-1001", { exact: false }).first(),
@@ -1721,6 +1713,46 @@ test(threeRoleJourney, async ({ browser }, info) => {
         await submitLostItemForCompletedRide(pax, ops, normal, info);
       },
     );
+    await step("A Platform Admin exact original-trip readback", async () => {
+      // Obtain the same synthetic passenger's own completed-ride proof
+      // (E-04 receipt + rating) and confirm it already carries the exact
+      // completed-task tripId, distinct from the dispatch assignmentId,
+      // before asking Platform Admin to read the same identifier back.
+      const rideA = await authority(pax, normal);
+      expect(rideA.receipt.record.tripId).toBe(normalAssignment.taskId);
+      expect(rideA.receipt.record.tripId).not.toBe(
+        normalAssignment.assignmentId,
+      );
+      expect(rideA.rating).toMatchObject({
+        tripId: normalAssignment.taskId,
+        score: 5,
+      });
+      const result = await verifyPlatformAdminOriginalTripReadback(
+        ops,
+        PLATFORM_ADMIN,
+        {
+          tripId: normalAssignment.taskId,
+          assignmentId: normalAssignment.assignmentId,
+          orderId: normal,
+          driverId: "pax-review-driver-a",
+          score: 5,
+        },
+      );
+      if (!result.gap) {
+        expect(result.matchedRatingId).toBe(rideA.rating.ratingId);
+        expect(result.tripId).toBe(rideA.rating.tripId);
+        expect(result.matchedScore).toBe(rideA.rating.score);
+      }
+      await info.attach("A-platform-admin-original-trip-readback", {
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...result,
+          passengerReceiptTripId: rideA.receipt.record.tripId,
+          passengerRatingId: rideA.rating.ratingId,
+          passengerRatingTripId: rideA.rating.tripId,
+        }),
+      });
+    });
 
     const retryMethod = await step("B bind retry-once simulated PSP", () =>
       bind(pax, "retry_once"),
@@ -1729,10 +1761,13 @@ test(threeRoleJourney, async ({ browser }, info) => {
       bookAndCheckPassengerRide(pax, retryMethod),
     );
     expect(retry).not.toBe(normal);
-    await step("B Ops create dispatch and assign", async () => {
-      await createDispatch(ops, retry);
-      await assign(ops);
-    });
+    const retryAssignment = await step(
+      "B Ops create dispatch and assign",
+      async () => {
+        await createDispatch(ops, retry);
+        return assign(ops);
+      },
+    );
     // Exercise the production mount and its real Driver BFF/SQLite/WASM headers.
     // Shared dev hosts it on private Ops; source CI keeps its private PAX mount.
     const mountedDriver = await newRole("driver");
@@ -1812,6 +1847,55 @@ test(threeRoleJourney, async ({ browser }, info) => {
         await download(pax, retry, info);
       },
     );
+    await step("B Platform Admin exact original-trip readback", async () => {
+      const rideB = await authority(pax, retry);
+      expect(rideB.receipt.record.tripId).toBe(retryAssignment.taskId);
+      expect(rideB.receipt.record.tripId).not.toBe(
+        retryAssignment.assignmentId,
+      );
+      expect(rideB.rating).toMatchObject({
+        tripId: retryAssignment.taskId,
+        score: 1,
+      });
+      const result = await verifyPlatformAdminOriginalTripReadback(
+        ops,
+        PLATFORM_ADMIN,
+        {
+          tripId: retryAssignment.taskId,
+          assignmentId: retryAssignment.assignmentId,
+          orderId: retry,
+          driverId: "pax-review-driver-a",
+          score: 1,
+        },
+      );
+      if (!result.gap) {
+        expect(result.matchedRatingId).toBe(rideB.rating.ratingId);
+        expect(result.tripId).toBe(rideB.rating.tripId);
+        expect(result.matchedScore).toBe(rideB.rating.score);
+      }
+      await info.attach("B-platform-admin-original-trip-readback", {
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...result,
+          passengerReceiptTripId: rideB.receipt.record.tripId,
+          passengerRatingId: rideB.rating.ratingId,
+          passengerRatingTripId: rideB.rating.tripId,
+        }),
+      });
+    });
+    await step(
+      "Platform Admin exact original-trip readback for a pre-existing historical order",
+      async () => {
+        const result = await verifyHistoricalPlatformAdminReadback(
+          ops,
+          PLATFORM_ADMIN,
+        );
+        await info.attach("historical-platform-admin-original-trip-readback", {
+          contentType: "application/json",
+          body: JSON.stringify(result),
+        });
+      },
+    );
 
     await ops.goto(`${OPS}/review`);
     const cancelled = await step("C Passenger book", () =>
@@ -1853,6 +1937,10 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(
           (await authority(pax, cancelled)).assignment?.driver.driverId,
         ).toBe("pax-review-driver-a");
+        // B rebound the driver's account on another device. Open the new
+        // activation link in a fresh context with no cached session.
+        driver = await newRole("driver");
+        observe("driver", driver);
         activeDriver = { page: driver, base: DRIVER };
         const cancellationSession = await registerDriver(
           ops,

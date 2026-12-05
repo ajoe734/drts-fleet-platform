@@ -20,11 +20,18 @@ interface SharedTripSample {
   driverDisplayName: string;
   passengerSubjectRef: string;
   ratingId: string;
+  score: 1 | 2 | 3 | 4 | 5;
   receiptId: string;
   receiptNo: string;
   completedAt: string;
 }
 
+// Authorized 2026-11-19 shared-dev samples from run 44610538859 (commit
+// 134df5cc4a43, artifact 14576401033): both completed by pax-review-driver-a
+// (shared_A after reassignment from pax-review-driver-b -> pax-review-driver-a,
+// rated 5; shared_B after retry-once payment capture, rated 1 with rating_id
+// 8336e413-296c-43da-8fe6-e71a7924f760 and order_no
+// O-4afd07d5-daab-445b-ae56-8f570b29bddc).
 const SHARED_SAMPLES: readonly [SharedTripSample, SharedTripSample] = [
   {
     label: "shared_A",
@@ -32,27 +39,29 @@ const SHARED_SAMPLES: readonly [SharedTripSample, SharedTripSample] = [
     orderNo: "DRTS-PAX-20261119-001",
     tripId: "85f7a59f-ee43-4734-869a-42f2aa1031ae",
     assignmentId: "6c7e412a-2ae4-4fd6-946b-a55f9563c35b",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
-    driverDisplayName: "林志豪",
+    driverId: "pax-review-driver-a",
+    driverDisplayName: "演練司機 A（虛構）",
     passengerSubjectRef: "pax-subject-shared-a",
     ratingId: "ca5e20c7-470c-4a62-b107-654aa581d626",
+    score: 5,
     receiptId: "rcp-580e0ebf-c1e6-41c4-93dc-449bd92a010f",
     receiptNo: "RCP-20261119-001",
-    completedAt: "2026-11-19T12:24:10.000Z",
+    completedAt: "2026-11-19T21:03:21.281Z",
   },
   {
     label: "shared_B",
     orderId: "98e6e9fd-c986-4985-8339-3b00ee977e92",
-    orderNo: "DRTS-PAX-20261119-002",
+    orderNo: "O-4afd07d5-daab-445b-ae56-8f570b29bddc",
     tripId: "f034e18a-ac90-421a-9163-6f02ff8bf071",
     assignmentId: "59ac5668-5e3c-4685-9393-ab1b7e60feaa",
-    driverId: "2ef2301a-6a1f-44a4-b865-2fd7a035e2b5",
-    driverDisplayName: "林志豪",
+    driverId: "pax-review-driver-a",
+    driverDisplayName: "演練司機 A（虛構）",
     passengerSubjectRef: "pax-subject-shared-b",
-    ratingId: "c6ca4b9c-c3b0-4012-8b9f-73a1cc8f1210",
+    ratingId: "8336e413-296c-43da-8fe6-e71a7924f760",
+    score: 1,
     receiptId: "rcp-98e6e9fd-c986-4985-8339-3b00ee977e92",
     receiptNo: "RCP-20261119-002",
-    completedAt: "2026-11-19T13:18:45.000Z",
+    completedAt: "2026-11-19T21:07:23.201Z",
   },
 ] as const;
 
@@ -152,12 +161,27 @@ describe("PAX-RATING-CANONICAL-TRIP-LOOKUP-20261123 canonical completed trip ide
       storedOrder.orderNo = sample.orderNo;
       storedOrder.status = "completed";
       storedOrder.updatedAt = sample.completedAt;
+      if (sample.label === "shared_A") {
+        // Mirror 2026-11-19 run 44610538859: shared_A was assigned to
+        // pax-review-driver-b first, then reassigned to and completed by
+        // pax-review-driver-a.
+        internalOwned.driverTasks.push({
+          taskId: "superseded-shared-a-driver-b-task",
+          orderId: sample.orderId,
+          assignmentId: "superseded-shared-a-driver-b-assignment",
+          driverId: "pax-review-driver-b",
+          vehicleId: "pax-review-vehicle-b",
+          status: "cancelled",
+          completedAt: null,
+          updatedAt: "2026-11-19T21:00:10.000Z",
+        });
+      }
       internalOwned.driverTasks.push({
         taskId: sample.tripId,
         orderId: sample.orderId,
         assignmentId: sample.assignmentId,
         driverId: sample.driverId,
-        vehicleId: "veh-001",
+        vehicleId: "pax-review-vehicle-a",
         status: "completed",
         completedAt: sample.completedAt,
         updatedAt: sample.completedAt,
@@ -169,7 +193,7 @@ describe("PAX-RATING-CANONICAL-TRIP-LOOKUP-20261123 canonical completed trip ide
         tripId: sample.assignmentId,
         driverId: sample.driverId,
         passengerSubjectRef: sample.passengerSubjectRef,
-        score: 5,
+        score: sample.score,
         tags: ["clean_vehicle"],
         comment: `shared sample ${sample.label}`,
         status: "active",
@@ -197,6 +221,8 @@ describe("PAX-RATING-CANONICAL-TRIP-LOOKUP-20261123 canonical completed trip ide
       expect(byCertificateTripId.items[0]?.ratingId).toBe(sample.ratingId);
       expect(byCertificateTripId.items[0]?.orderId).toBe(sample.orderId);
       expect(byCertificateTripId.items[0]?.tripId).toBe(sample.tripId);
+      expect(byCertificateTripId.items[0]?.driverId).toBe(sample.driverId);
+      expect(byCertificateTripId.items[0]?.score).toBe(sample.score);
 
       // 2. Search by legacy assignment_id continues to work and projects canonical tripId
       const byAssignmentId = await service.listPassengerRatingReviews({
@@ -229,6 +255,8 @@ describe("PAX-RATING-CANONICAL-TRIP-LOOKUP-20261123 canonical completed trip ide
       expect(detail.rating.ratingId).toBe(sample.ratingId);
       expect(detail.rating.orderId).toBe(sample.orderId);
       expect(detail.rating.tripId).toBe(sample.tripId);
+      expect(detail.rating.driverId).toBe(sample.driverId);
+      expect(detail.rating.score).toBe(sample.score);
       expect(detail.orderNo).toBe(sample.orderNo);
 
       // 5. Passenger ride readback returns canonical completed tripId matching receipt
@@ -238,6 +266,8 @@ describe("PAX-RATING-CANONICAL-TRIP-LOOKUP-20261123 canonical completed trip ide
       );
       expect(rideView.rating?.ratingId).toBe(sample.ratingId);
       expect(rideView.rating?.tripId).toBe(sample.tripId);
+      expect(rideView.rating?.driverId).toBe(sample.driverId);
+      expect(rideView.rating?.score).toBe(sample.score);
     }
   });
 
@@ -456,12 +486,18 @@ CREATE TABLE multi_taxi_trip_operational_records (
 """)
 
 # Seed both 11/19 shared samples (rating.trip_id = assignment_id, receipt/task trip_id = task_id)
+cur.execute("INSERT OR IGNORE INTO phase1_registry_drivers VALUES ('pax-review-driver-b', '演練司機 B（虛構）')")
 for s in samples:
     cur.execute("INSERT INTO phase1_owned_orders VALUES (?, ?)", (s["orderId"], s["orderNo"]))
     cur.execute("INSERT OR IGNORE INTO phase1_registry_drivers VALUES (?, ?)", (s["driverId"], s["driverDisplayName"]))
+    if s["label"] == "shared_A":
+        cur.execute(
+            "INSERT INTO phase1_driver_tasks VALUES (?, ?, ?, 'cancelled', ?, ?)",
+            ("superseded-shared-a-driver-b-task", s["orderId"], "superseded-shared-a-driver-b-assignment", json.dumps({"driverId": "pax-review-driver-b"}), "2026-11-19T21:00:10.000Z"),
+        )
     cur.execute(
-        "INSERT INTO passenger_trip_ratings VALUES (?, ?, ?, ?, ?, 5, '[]', ?, 'active', ?, ?)",
-        (s["ratingId"], s["orderId"], s["assignmentId"], s["driverId"], s["passengerSubjectRef"], s["label"], s["completedAt"], s["completedAt"]),
+        "INSERT INTO passenger_trip_ratings VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 'active', ?, ?)",
+        (s["ratingId"], s["orderId"], s["assignmentId"], s["driverId"], s["passengerSubjectRef"], s["score"], s["label"], s["completedAt"], s["completedAt"]),
     )
     cur.execute(
         "INSERT INTO phase1_driver_tasks VALUES (?, ?, ?, 'completed', ?, ?)",
@@ -502,6 +538,8 @@ out = {
     "shared_A_by_assignmentId": run_search(samples[0]["assignmentId"]),
     "shared_A_by_orderId": run_search(samples[0]["orderId"]),
     "shared_A_by_orderNo": run_search(samples[0]["orderNo"]),
+    "shared_A_by_superseded_driver_b_task": run_search("superseded-shared-a-driver-b-task"),
+    "shared_A_by_superseded_driver_b_assignment": run_search("superseded-shared-a-driver-b-assignment"),
     "shared_A_detail": run_detail(samples[0]["ratingId"]),
     "shared_B_by_tripId": run_search(samples[1]["tripId"]),
     "shared_B_by_assignmentId": run_search(samples[1]["assignmentId"]),
@@ -545,11 +583,19 @@ print(json.dumps(out))
         expect(res.rows[0].rating_id).toBe(sample.ratingId);
         expect(res.rows[0].order_id).toBe(sample.orderId);
         expect(res.rows[0].trip_id).toBe(sample.tripId);
+        expect(res.rows[0].driver_id).toBe(sample.driverId);
+        expect(res.rows[0].score).toBe(sample.score);
       }
       const detail = sqliteResult[`${prefix}_detail`];
       expect(detail.rating_id).toBe(sample.ratingId);
       expect(detail.canonical_trip_id).toBe(sample.tripId);
+      expect(detail.driver_id).toBe(sample.driverId);
+      expect(detail.score).toBe(sample.score);
     }
+    expect(sqliteResult.shared_A_by_superseded_driver_b_task.total).toBe(0);
+    expect(sqliteResult.shared_A_by_superseded_driver_b_assignment.total).toBe(
+      0,
+    );
 
     // Reassigned order: matches completed task without duplicate rows or wrong driver
     expect(sqliteResult.reassign_by_completed_task.total).toBe(1);
@@ -607,9 +653,9 @@ print(json.dumps(out))
             rows: [
               {
                 scopes: ["ride:read", "ride:rate", "receipt:read"],
-                expires_at: "2026-11-20T12:00:00.000Z",
+                expires_at: "2026-11-20T22:00:00.000Z",
                 revoked_at: null,
-                database_now: "2026-11-19T13:00:00.000Z",
+                database_now: "2026-11-19T22:00:00.000Z",
               },
             ],
           };
@@ -663,7 +709,7 @@ print(json.dumps(out))
             rows: [
               {
                 completed_at: sample.completedAt,
-                database_now: "2026-11-19T13:00:00.000Z",
+                database_now: "2026-11-19T22:00:00.000Z",
                 task_id: sample.tripId,
                 assignment_id: sample.assignmentId,
               },
@@ -683,7 +729,7 @@ print(json.dumps(out))
                 rating_count: 1,
                 last_rated_at: sample.completedAt,
                 aggregate_version: 1,
-                calculated_at: "2026-11-19T13:00:00.000Z",
+                calculated_at: "2026-11-19T22:00:00.000Z",
               },
             ],
           };
@@ -1097,7 +1143,7 @@ print(json.dumps(out))
                 scopes: ["ride:read", "ride:rate", "receipt:read"],
                 expires_at: "2030-01-01T00:00:00.000Z",
                 revoked_at: null,
-                database_now: "2026-11-19T13:00:00.000Z",
+                database_now: "2026-11-19T22:00:00.000Z",
               },
             ],
           };
@@ -1110,7 +1156,7 @@ print(json.dumps(out))
             rows: [
               {
                 completed_at: sample.completedAt,
-                database_now: "2026-11-19T13:00:00.000Z",
+                database_now: "2026-11-19T22:00:00.000Z",
                 task_id: sample.tripId,
                 assignment_id: sample.assignmentId,
               },

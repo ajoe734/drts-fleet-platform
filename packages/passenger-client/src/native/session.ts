@@ -52,9 +52,15 @@ export class NativePassengerSession {
   ) {}
 
   async hydrate(): Promise<void> {
-    this.hydration ??= this.store.read().then((tokens) => {
-      this.tokens = tokens ? { ...tokens } : null;
-    });
+    this.hydration ??= this.store
+      .read()
+      .then((tokens) => {
+        this.tokens = tokens ? { ...tokens } : null;
+      })
+      .catch((error: unknown) => {
+        this.hydration = undefined;
+        throw error;
+      });
     await this.hydration;
   }
   async snapshot(): Promise<NativePassengerSessionSnapshot | null> {

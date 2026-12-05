@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Injectable, Logger, Optional } from "@nestjs/common";
 import { ApiRequestError } from "../../common/api-envelope";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
@@ -15,8 +16,13 @@ import {
 import type { VoiceHangupReason } from "../callcenter/voice-cti.adapter";
 import type { VoiceSessionRecord } from "./voice-booking.repository";
 import { VoiceBookingRepository } from "./voice-booking.repository";
-import { VoiceSessionRepository } from "./voice-session.repository";
+import {
+  VoiceSessionRepository,
+  type VoiceQueryExecutor,
+} from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
+import { VoiceCallbackService } from "./voice-callback.service";
+import { VoiceContactService } from "./voice-contact.service";
 
 export interface HandoffDraftSummary {
   draftVersion: number;
@@ -138,6 +144,264 @@ export interface CompleteHandoffCommand {
   expectedSessionVersion: number;
   expectedLeaseEpoch: number;
   agentId: string;
+  resourceScopeId: string;
+  expectedBridgeAttempt: number;
+  pbx?: { routeProfileVersion: number; proof: PbxHandoffBridgeProof };
+}
+
+export interface PbxHandoffBridgeProof {
+  carrierChannelId: string;
+  agentChannelId: string;
+  relayChannelId: string;
+  bridgeId: string;
+  endpointName: string;
+}
+
+export interface PbxInstanceIdentity {
+  entityId: string;
+  startedAt: string;
+  nodeName?: string;
+}
+
+export interface PbxCarrierRecoveryProof {
+  carrierChannelId: string;
+  carrierLegId: string;
+  channelCreatedAt: string;
+  instance: PbxInstanceIdentity;
+}
+
+export interface PbxDialPlanProof {
+  carrierChannelId: string;
+  agentChannelId: string;
+  endpointName: string;
+}
+
+export interface PbxDialOriginProof extends PbxDialPlanProof {
+  channelName: string;
+  channelCreatedAt: string;
+}
+
+export interface VerifyPbxHandoffOwnerCommand {
+  voiceSessionId: string;
+  handoffId: string;
+  resourceScopeId: string;
+  routeProfileVersion: number;
+  leaseEpoch: number;
+  expectedBridgeAttempt: number;
+  agentId: string;
+  carrierChannelId: string;
+  proof?: PbxHandoffBridgeProof | undefined;
+}
+
+type PbxCompletionCommand = CompleteHandoffCommand & {
+  pbx: NonNullable<CompleteHandoffCommand["pbx"]>;
+};
+
+type StoredPbxAttemptProof = {
+  bridgeAttempt: number;
+  agentId: string;
+  leaseEpoch: number;
+  sessionVersion: number;
+  proof: unknown;
+};
+
+function pbxAttemptProof(
+  summary: unknown,
+  field: "pbxPreparedBridge" | "pbxDialOrigin" | "pbxDialPlan",
+): StoredPbxAttemptProof | undefined {
+  const value = handoffSummaryFields(summary)[field];
+  if (!value || typeof value !== "object") return;
+  const candidate = value as StoredPbxAttemptProof;
+  if (
+    Number.isSafeInteger(candidate.bridgeAttempt) &&
+    typeof candidate.agentId === "string" &&
+    Number.isSafeInteger(candidate.leaseEpoch) &&
+    Number.isSafeInteger(candidate.sessionVersion)
+  )
+    return candidate;
+}
+
+function expectedPbxBridge(
+  command: PbxCompletionCommand,
+): StoredPbxAttemptProof {
+  return {
+    bridgeAttempt: command.expectedBridgeAttempt,
+    agentId: command.agentId,
+    leaseEpoch: command.expectedLeaseEpoch,
+    sessionVersion: command.expectedSessionVersion,
+    proof: command.pbx.proof,
+  };
+}
+
+type PbxHandoffSessionBinding = Omit<
+  VerifyPbxHandoffOwnerCommand,
+  "handoffId" | "expectedBridgeAttempt" | "agentId" | "proof"
+>;
+
+function matchesActivePbxSession(
+  session: VoiceSessionRecord | null,
+  item: HandoffQueueItem,
+  binding: PbxHandoffSessionBinding,
+): session is VoiceSessionRecord {
+  return (
+    session !== null &&
+    item.voiceSessionId === session.voiceSessionId &&
+    item.callId === session.callId &&
+    item.resourceScopeId === session.resourceScopeId &&
+    binding.resourceScopeId === session.resourceScopeId &&
+    session.routeProfileVersion === binding.routeProfileVersion &&
+    session.providerCallId === binding.carrierChannelId &&
+    session.mediaState === "active" &&
+    session.leaseEpoch === binding.leaseEpoch
+  );
+}
+
+export const PBX_DIAL_FAILURES = [
+  "busy",
+  "no_answer",
+  "agent_ended",
+  "unavailable",
+  "setup_failed",
+] as const;
+export type PbxDialFailure = (typeof PBX_DIAL_FAILURES)[number];
+
+function assignedPbxEndpoint(
+  brandId: string,
+  agentId: string,
+): string | undefined {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(
+      process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS ?? "[]",
+    );
+  } catch {
+    return;
+  }
+  if (!Array.isArray(entries)) return;
+  const configured = entries.filter(
+    (entry) =>
+      entry && entry.brandId === brandId && entry.operatorId === agentId,
+  );
+  if (configured.length !== 1) return;
+  const endpoint = configured[0].endpointName;
+  if (
+    typeof endpoint !== "string" ||
+    !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(endpoint) ||
+    entries.some(
+      (entry) =>
+        entry &&
+        entry.endpointName === endpoint &&
+        entry.operatorId !== agentId,
+    )
+  )
+    return;
+  return endpoint;
+}
+
+export async function findHandoffCarrierLeg(
+  session: VoiceSessionRecord,
+  executor: VoiceQueryExecutor,
+): Promise<string | null> {
+  const found = await executor.query<{ leg_id: string }>(
+    `SELECT leg_id FROM voice.call_leg
+     WHERE voice_session_id = $1 AND provider_account_id = $2 AND provider_leg_id = $3
+       AND leg_role = 'inbound_carrier' AND ended_at IS NULL LIMIT 2`,
+    [session.voiceSessionId, session.providerAccountId, session.providerCallId],
+  );
+  return found.rows.length === 1 ? (found.rows[0]?.leg_id ?? null) : null;
+}
+
+function handoffSummaryFields(summary: unknown): Record<string, unknown> {
+  return summary && typeof summary === "object" && !Array.isArray(summary)
+    ? (summary as Record<string, unknown>)
+    : {};
+}
+
+type PbxCallbackBinding = VerifyPbxHandoffOwnerCommand & { servicePrincipalId: string };
+
+interface PbxCallbackPolicy {
+  brandId: string;
+  routeProfileVersion: number;
+  policyId: string;
+  audioSha256: string;
+  format: string;
+  windowSeconds: number;
+}
+
+interface StoredPbxCallbackOffer {
+  offerId: string;
+  carrierLegId: string;
+  callerRevision: number;
+  agentId: string;
+  servicePrincipalId: string;
+  bridgeAttempt: number;
+  leaseEpoch: number;
+  issuedAt: number;
+  expiresAt: number;
+  policy: PbxCallbackPolicy;
+}
+
+export interface PbxCallbackConsentEvidence {
+  offerId: string;
+  audioSha256: string;
+  playback: {
+    sessionId: string;
+    carrierChannelId: string;
+    carrierLegId: string;
+    markerId: string;
+    occurredAt: string;
+    asteriskId: string;
+  };
+  input: {
+    sessionId: string;
+    carrierChannelId: string;
+    carrierLegId: string;
+    sourceEventId: string;
+    digit: "1";
+    durationMs: number;
+    occurredAt: string;
+    asteriskId: string;
+  };
+}
+
+function pbxCallbackPolicy(brandId: string, routeProfileVersion: number): PbxCallbackPolicy | undefined {
+  try {
+    const configured: unknown = JSON.parse(process.env.VOICE_PBX_CALLBACK_OFFER_POLICIES ?? "[]");
+    if (!Array.isArray(configured)) return;
+    const matches = configured.filter((row: Partial<PbxCallbackPolicy> | null) =>
+      row?.brandId === brandId && row.routeProfileVersion === routeProfileVersion);
+    if (matches.length !== 1) return;
+    const row = matches[0] as Partial<PbxCallbackPolicy>;
+    if (typeof row.policyId !== "string" || !row.policyId.trim() ||
+        typeof row.audioSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.audioSha256) ||
+        (row.format !== "ulaw" && row.format !== "alaw") ||
+        typeof row.windowSeconds !== "number" || !Number.isSafeInteger(row.windowSeconds) ||
+        row.windowSeconds < 60 || row.windowSeconds > 3_600) return;
+    return { brandId, routeProfileVersion, policyId: row.policyId,
+      audioSha256: row.audioSha256, format: row.format, windowSeconds: row.windowSeconds };
+  } catch {
+    return;
+  }
+}
+
+function storedPbxCallbackOffer(item: HandoffQueueItem): StoredPbxCallbackOffer | undefined {
+  const offer = handoffSummaryFields(handoffSummaryFields(item.summary).pbxCallbackOffer);
+  const policy = handoffSummaryFields(offer.policy);
+  if (typeof offer.offerId !== "string" || typeof offer.carrierLegId !== "string" ||
+      typeof offer.callerRevision !== "number" || typeof offer.agentId !== "string" ||
+      typeof offer.servicePrincipalId !== "string" || typeof offer.bridgeAttempt !== "number" ||
+      typeof offer.leaseEpoch !== "number" || typeof offer.issuedAt !== "number" ||
+      typeof offer.expiresAt !== "number" || typeof policy.policyId !== "string" ||
+      typeof policy.brandId !== "string" || typeof policy.routeProfileVersion !== "number" ||
+      typeof policy.audioSha256 !== "string" || typeof policy.format !== "string" ||
+      typeof policy.windowSeconds !== "number") return;
+  return {
+    offerId: offer.offerId, carrierLegId: offer.carrierLegId, callerRevision: offer.callerRevision,
+    agentId: offer.agentId, servicePrincipalId: offer.servicePrincipalId, bridgeAttempt: offer.bridgeAttempt,
+    leaseEpoch: offer.leaseEpoch, issuedAt: offer.issuedAt, expiresAt: offer.expiresAt,
+    policy: { policyId: policy.policyId, brandId: policy.brandId, routeProfileVersion: policy.routeProfileVersion,
+      audioSha256: policy.audioSha256, format: policy.format, windowSeconds: policy.windowSeconds },
+  };
 }
 
 export interface PostBridgeDropCommand {
@@ -145,7 +409,12 @@ export interface PostBridgeDropCommand {
   handoffId: string;
   hangupReason: VoiceHangupReason;
   callerStillConnected: boolean;
-  expectedSessionVersion: number;
+  expectedSessionVersion: number | undefined;
+  expectedLeaseEpoch: number;
+  resourceScopeId: string;
+  expectedBridgeAttempt: number;
+  agentId?: string | undefined;
+  pbx?: { routeProfileVersion: number; proof: PbxHandoffBridgeProof };
 }
 
 export interface PostBridgeDropResult {
@@ -189,6 +458,8 @@ export class VoiceHandoffService {
     private readonly handoffQueueService: VoiceHandoffQueueService,
     @Optional() private readonly auditService?: AuditNotificationService,
     @Optional() private readonly assistService?: CallcenterAssistService,
+    @Optional() private readonly callbackService?: VoiceCallbackService,
+    @Optional() private readonly contactService?: VoiceContactService,
   ) {}
 
   /**
@@ -238,14 +509,15 @@ export class VoiceHandoffService {
       );
     }
 
-    if (admission && (
-      session.voiceSessionId !== command.voiceSessionId ||
-      session.resourceScopeId !== admission.resourceScopeId ||
-      session.routeProfileVersion !== admission.routeProfileVersion ||
-      session.inputEpoch !== admission.inputEpoch ||
-      session.controlOwner !== "ai" ||
-      session.dialogState === "closed"
-    )) {
+    if (
+      admission &&
+      (session.voiceSessionId !== command.voiceSessionId ||
+        session.resourceScopeId !== admission.resourceScopeId ||
+        session.routeProfileVersion !== admission.routeProfileVersion ||
+        session.inputEpoch !== admission.inputEpoch ||
+        session.controlOwner !== "ai" ||
+        session.dialogState === "closed")
+    ) {
       throw new ApiRequestError(
         409,
         "VOICE_DRAFT_STALE",
@@ -353,10 +625,9 @@ export class VoiceHandoffService {
 
     // One open handoff per session (voice.handoff index): a repeated request
     // refreshes the waiting item instead of queueing the caller twice.
-    const existingHandoff =
-      await this.handoffQueueService.findActiveForSession(
-        session.voiceSessionId,
-      );
+    const existingHandoff = await this.handoffQueueService.findActiveForSession(
+      session.voiceSessionId,
+    );
     const handoffId = existingHandoff?.handoffId ?? randomUUID();
     const nextResponsibleParty = command.nextResponsibleParty ?? "human_agent";
     const collected = await this.collectedFields(session.voiceSessionId);
@@ -624,6 +895,208 @@ export class VoiceHandoffService {
     };
   }
 
+  async recordPbxDialOrigin(
+    command: Omit<VerifyPbxHandoffOwnerCommand, "proof"> & {
+      expectedSessionVersion: number;
+      proof: PbxDialOriginProof;
+    },
+  ): Promise<{ recorded: true }> {
+    return this.handoffQueueService.updateSummaryWith(
+      command.handoffId,
+      async (item, executor) => {
+        if (!executor)
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "PBX dial evidence requires durable storage.",
+          );
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          true,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          item.status !== "bridging" ||
+          item.assignedAgentId !== command.agentId ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending" ||
+          session.sessionVersion < command.expectedSessionVersion ||
+          command.proof.carrierChannelId !== command.carrierChannelId
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The originated channel no longer matches the reserved dial.",
+          );
+        }
+        const scope = await this.bookingRepository.findResourceScopeById(
+          session.resourceScopeId,
+          executor,
+        );
+        if (
+          scope?.status !== "active" ||
+          assignedPbxEndpoint(scope.brandId, command.agentId) !==
+            command.proof.endpointName
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "The originated channel does not match the assigned endpoint.",
+          );
+        }
+        const proof = {
+          bridgeAttempt: item.bridgeAttempts,
+          agentId: item.assignedAgentId,
+          sessionVersion: command.expectedSessionVersion,
+          leaseEpoch: session.leaseEpoch,
+          proof: command.proof,
+        };
+        const planned = pbxAttemptProof(item.summary, "pbxDialPlan");
+        const { carrierChannelId, agentChannelId, endpointName } =
+          command.proof;
+        if (
+          planned?.bridgeAttempt === item.bridgeAttempts &&
+          !isDeepStrictEqual(planned, {
+            ...proof,
+            proof: { carrierChannelId, agentChannelId, endpointName },
+          })
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "The created channel does not match the planned dial.",
+          );
+        }
+        const existing = pbxAttemptProof(item.summary, "pbxDialOrigin");
+        if (existing?.bridgeAttempt === item.bridgeAttempts) {
+          if (!isDeepStrictEqual(existing, proof)) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "This attempt already has a different originated channel.",
+            );
+          }
+          return { result: { recorded: true } };
+        }
+        return {
+          result: { recorded: true },
+          summary: {
+            ...handoffSummaryFields(item.summary),
+            pbxDialOrigin: proof,
+          },
+        };
+      },
+    );
+  }
+
+  async preparePbxHandoffCompletion(
+    command: PbxCompletionCommand,
+  ): Promise<{ prepared: true }> {
+    return this.handoffQueueService.updateSummaryWith(
+      command.handoffId,
+      async (item, executor) => {
+        if (!executor)
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "PBX bridge preparation requires durable storage.",
+          );
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          true,
+        );
+        const { routeProfileVersion, proof } = command.pbx;
+        if (
+          !matchesActivePbxSession(session, item, {
+            ...command,
+            routeProfileVersion,
+            carrierChannelId: proof.carrierChannelId,
+            leaseEpoch: command.expectedLeaseEpoch,
+          }) ||
+          item.status !== "bridging" ||
+          item.assignedAgentId !== command.agentId ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending" ||
+          session.sessionVersion !== command.expectedSessionVersion
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The prepared bridge no longer matches the reserved attempt.",
+          );
+        }
+        const scope = await this.bookingRepository.findResourceScopeById(
+          session.resourceScopeId,
+          executor,
+        );
+        if (
+          scope?.status !== "active" ||
+          assignedPbxEndpoint(scope.brandId, command.agentId) !==
+            proof.endpointName
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "The prepared bridge does not match the assigned endpoint.",
+          );
+        }
+        const origin = pbxAttemptProof(item.summary, "pbxDialOrigin");
+        const plan = pbxAttemptProof(item.summary, "pbxDialPlan");
+        if (
+          plan?.bridgeAttempt === item.bridgeAttempts &&
+          origin?.bridgeAttempt !== item.bridgeAttempts
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "The planned PBX channel has no creation receipt.",
+          );
+        }
+        if (origin?.bridgeAttempt === item.bridgeAttempts) {
+          const dial = origin.proof as PbxDialOriginProof | undefined;
+          if (
+            origin.leaseEpoch !== session.leaseEpoch ||
+            !dial ||
+            dial.agentChannelId !== proof.agentChannelId ||
+            dial.carrierChannelId !== proof.carrierChannelId ||
+            dial.endpointName !== proof.endpointName
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "The bridge did not use the recorded originated channel.",
+            );
+          }
+        }
+        const existing = pbxAttemptProof(item.summary, "pbxPreparedBridge");
+        const prepared = expectedPbxBridge(command);
+        if (existing?.bridgeAttempt === item.bridgeAttempts) {
+          if (!isDeepStrictEqual(existing, prepared)) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "This attempt already has a different prepared bridge.",
+            );
+          }
+          return { result: { prepared: true } };
+        }
+        return {
+          result: { prepared: true },
+          summary: {
+            ...handoffSummaryFields(item.summary),
+            pbxPreparedBridge: prepared,
+          },
+        };
+      },
+    );
+  }
+
   /**
    * Complete handoff to human agent when CTI confirms bridge.
    * CTI clear/bridge 不確定時保留 pending 而非宣稱已接通.
@@ -631,56 +1104,738 @@ export class VoiceHandoffService {
   async completeHandoffToHuman(
     command: CompleteHandoffCommand,
   ): Promise<VoiceSessionRecord> {
-    const session = await this.sessionRepository.findSessionById(
+    const pbx = command.pbx;
+    return this.handoffQueueService.completeBridgeWith(
+      command.handoffId,
+      async (item, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        if (!session) {
+          throw new ApiRequestError(
+            404,
+            "VOICE_SESSION_NOT_FOUND",
+            "Session not found.",
+          );
+        }
+        if (
+          item.voiceSessionId !== session.voiceSessionId ||
+          item.callId !== session.callId ||
+          item.resourceScopeId !== session.resourceScopeId ||
+          command.resourceScopeId !== session.resourceScopeId ||
+          !command.agentId.trim() ||
+          item.assignedAgentId !== command.agentId ||
+          !Number.isSafeInteger(command.expectedBridgeAttempt) ||
+          command.expectedBridgeAttempt < 1 ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "Handoff, scope, agent or bridge attempt does not match.",
+          );
+        }
+        if (pbx) {
+          const scope = await this.bookingRepository.findResourceScopeById(
+            session.resourceScopeId,
+            executor,
+          );
+          if (
+            session.providerCallId !== pbx.proof.carrierChannelId ||
+            session.routeProfileVersion !== pbx.routeProfileVersion ||
+            scope?.status !== "active" ||
+            assignedPbxEndpoint(scope.brandId, command.agentId) !==
+              pbx.proof.endpointName
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "The PBX bridge does not match the reserved carrier or endpoint.",
+            );
+          }
+        }
+        if (item.status === "connected") {
+          if (
+            session.controlOwner === "human" &&
+            session.dialogState === "human_controlled" &&
+            session.mediaState === "active" &&
+            session.leaseEpoch === command.expectedLeaseEpoch + 1 &&
+            session.sessionVersion === command.expectedSessionVersion + 1 &&
+            (!pbx ||
+              isDeepStrictEqual(
+                handoffSummaryFields(item.summary).pbxBridge,
+                pbx.proof,
+              ))
+          )
+            return session;
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "A newer session state superseded the completed handoff.",
+          );
+        }
+        if (
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending" ||
+          session.mediaState !== "active" ||
+          session.leaseEpoch !== command.expectedLeaseEpoch
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "Session no longer authorizes this bridge completion.",
+          );
+        }
+        if (session.sessionVersion !== command.expectedSessionVersion) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_DRAFT_STALE",
+            "Session revision stale; cannot complete handoff to human.",
+          );
+        }
+
+        const prepared = pbxAttemptProof(item.summary, "pbxPreparedBridge");
+        const origin = pbxAttemptProof(item.summary, "pbxDialOrigin");
+        const plan = pbxAttemptProof(item.summary, "pbxDialPlan");
+        const requiresPreparedBridge =
+          pbx !== undefined ||
+          plan?.bridgeAttempt === item.bridgeAttempts ||
+          origin?.bridgeAttempt === item.bridgeAttempts;
+        if (
+          requiresPreparedBridge &&
+          prepared?.bridgeAttempt !== item.bridgeAttempts
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "This PBX attempt has no prepared bridge.",
+          );
+        }
+        if (
+          prepared?.bridgeAttempt === item.bridgeAttempts &&
+          (!pbx ||
+            !isDeepStrictEqual(
+              prepared,
+              expectedPbxBridge({ ...command, pbx }),
+            ))
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "Completion does not match the prepared PBX bridge.",
+          );
+        }
+
+        const updated = await this.sessionRepository.casUpdateSessionControl(
+          session.voiceSessionId,
+          session.sessionVersion,
+          {
+            controlOwner: "human",
+            leaseEpoch: session.leaseEpoch + 1,
+            dialogState: "human_controlled",
+          },
+          executor,
+        );
+        if (!updated) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "Failed to transition control owner to human concurrently.",
+          );
+        }
+        return updated;
+      },
+      pbx
+        ? (item) => ({
+            ...handoffSummaryFields(item.summary),
+            pbxBridge: pbx.proof,
+          })
+        : undefined,
+    );
+  }
+
+  async readRecoverablePbxHandoff(command: PbxHandoffSessionBinding) {
+    const active = await this.handoffQueueService.findActiveForSession(
       command.voiceSessionId,
     );
-    if (!session) {
-      throw new ApiRequestError(
-        404,
-        "VOICE_SESSION_NOT_FOUND",
-        "Session not found.",
-      );
-    }
-
-    if (session.leaseEpoch !== command.expectedLeaseEpoch) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_SESSION_NOT_OWNER",
-        "Lease epoch stale; cannot complete handoff to human.",
-      );
-    }
-
-    if (session.sessionVersion !== command.expectedSessionVersion) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_DRAFT_STALE",
-        "Session revision stale; cannot complete handoff to human.",
-      );
-    }
-
-    // Advance leaseEpoch and set controlOwner to human
-    const updated = await this.sessionRepository.casUpdateSessionControl(
-      session.voiceSessionId,
-      session.sessionVersion,
-      {
-        controlOwner: "human",
-        leaseEpoch: session.leaseEpoch + 1,
-        dialogState: "human_controlled",
+    if (!active) return null;
+    return this.handoffQueueService.readWith(
+      active.handoffId,
+      async (item, executor) => {
+        if (
+          !executor ||
+          (item.status !== "connected" && item.status !== "bridging") ||
+          !item.assignedAgentId ||
+          !Number.isSafeInteger(item.bridgeAttempts) ||
+          item.bridgeAttempts < 1
+        )
+          return null;
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          true,
+        );
+        if (!matchesActivePbxSession(session, item, command)) return null;
+        const binding = {
+          voiceSessionId: session.voiceSessionId,
+          handoffId: item.handoffId,
+          agentId: item.assignedAgentId,
+          expectedBridgeAttempt: item.bridgeAttempts,
+          leaseEpoch: session.leaseEpoch,
+          sessionVersion: session.sessionVersion,
+        };
+        if (
+          item.status === "connected" &&
+          session.controlOwner === "human" &&
+          session.dialogState === "human_controlled"
+        ) {
+          return {
+            ...binding,
+            state: "connected" as const,
+            proof: handoffSummaryFields(item.summary).pbxBridge,
+          };
+        }
+        if (
+          item.status !== "bridging" ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending"
+        )
+          return null;
+        const stages = [
+          ["prepared", "pbxPreparedBridge"],
+          ["originated", "pbxDialOrigin"],
+          ["planned", "pbxDialPlan"],
+        ] as const;
+        for (const [state, field] of stages) {
+          const evidence = pbxAttemptProof(item.summary, field);
+          if (
+            evidence?.bridgeAttempt === item.bridgeAttempts &&
+            evidence.agentId === item.assignedAgentId &&
+            evidence.leaseEpoch === session.leaseEpoch
+          ) {
+            // The stored revision identifies the proof even if new caller input
+            // has since advanced the current session revision in the same lease.
+            return {
+              ...binding,
+              state,
+              sessionVersion: evidence.sessionVersion,
+              proof: evidence.proof,
+            };
+          }
+        }
+        return null;
       },
     );
+  }
 
-    if (!updated) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_SESSION_NOT_OWNER",
-        "Failed to transition control owner to human concurrently.",
-      );
+  async reservePbxHandoff(
+    command: PbxHandoffSessionBinding & { agentChannelId?: string },
+  ) {
+    const active = await this.handoffQueueService.findActiveForSession(
+      command.voiceSessionId,
+    );
+    if (!active) return null;
+    const reserved = await this.handoffQueueService.reserveAssignedBridge(
+      active.handoffId,
+      async (item, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          (session.controlOwner !== "handoff" &&
+            session.controlOwner !== "coordinator") ||
+          session.dialogState !== "handoff_pending" ||
+          !item.assignedAgentId
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The PBX worker no longer owns this handoff session.",
+          );
+        }
+        if (command.agentChannelId && !executor) {
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "PBX dial planning requires durable storage.",
+          );
+        }
+        const scope = await this.bookingRepository.findResourceScopeById(
+          session.resourceScopeId,
+          executor,
+        );
+        const endpointName =
+          scope?.status === "active"
+            ? assignedPbxEndpoint(scope.brandId, item.assignedAgentId)
+            : undefined;
+        if (!endpointName) return null;
+        return {
+          voiceSessionId: session.voiceSessionId,
+          carrierChannelId: session.providerCallId,
+          handoffId: item.handoffId,
+          agentId: item.assignedAgentId,
+          endpointName,
+          expectedSessionVersion: session.sessionVersion,
+          leaseEpoch: session.leaseEpoch,
+          ...(command.agentChannelId
+            ? { agentChannelId: command.agentChannelId }
+            : {}),
+        };
+      },
+      (item, binding, bridgeAttempt) => {
+        if (!binding.agentChannelId) return item.summary;
+        return {
+          ...handoffSummaryFields(item.summary),
+          pbxDialPlan: {
+            bridgeAttempt,
+            agentId: binding.agentId,
+            leaseEpoch: binding.leaseEpoch,
+            sessionVersion: binding.expectedSessionVersion,
+            proof: {
+              carrierChannelId: binding.carrierChannelId,
+              agentChannelId: binding.agentChannelId,
+              endpointName: binding.endpointName,
+            },
+          },
+        };
+      },
+    );
+    return (
+      reserved && {
+        ...reserved.binding,
+        expectedBridgeAttempt: reserved.bridgeAttempt,
+      }
+    );
+  }
+
+  /** Read the connected handoff and its session under the same locks used
+   * by completion and drop. This path cannot promote a pending handoff. */
+  async verifyPbxHandoffOwner(
+    command: VerifyPbxHandoffOwnerCommand,
+  ): Promise<{ sessionVersion: number }> {
+    return this.handoffQueueService.completeBridgeWith(
+      command.handoffId,
+      async (item, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          item.status !== "connected" ||
+          item.assignedAgentId !== command.agentId ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt ||
+          session.controlOwner !== "human" ||
+          session.dialogState !== "human_controlled" ||
+          !isDeepStrictEqual(
+            handoffSummaryFields(item.summary).pbxBridge,
+            command.proof,
+          )
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The PBX relay no longer matches the connected handoff owner.",
+          );
+        }
+        return { sessionVersion: session.sessionVersion };
+      },
+    );
+  }
+
+  async reportPbxDialFailure(
+    command: VerifyPbxHandoffOwnerCommand & {
+      reason: PbxDialFailure;
+      prepared?: { sessionVersion: number; proof: PbxHandoffBridgeProof };
+      originated?: { sessionVersion: number; proof: PbxDialOriginProof };
+      planned?: { sessionVersion: number; proof: PbxDialPlanProof };
+    },
+  ): Promise<void> {
+    await this.handoffQueueService.recordReservedBridgeFailure(
+      command.handoffId,
+      `pbx_dial:${command.reason}`,
+      async (item, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          item.assignedAgentId !== command.agentId ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending"
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "This diagnostic no longer matches the reserved PBX attempt.",
+          );
+        }
+        const prepared = command.prepared;
+        const stored = pbxAttemptProof(item.summary, "pbxPreparedBridge");
+        const requiresProof = stored?.bridgeAttempt === item.bridgeAttempts;
+        if (
+          command.planned &&
+          (requiresProof ||
+            !executor ||
+            command.reason !== "agent_ended" ||
+            pbxAttemptProof(item.summary, "pbxDialOrigin")?.bridgeAttempt ===
+              item.bridgeAttempts ||
+            !isDeepStrictEqual(pbxAttemptProof(item.summary, "pbxDialPlan"), {
+              bridgeAttempt: item.bridgeAttempts,
+              agentId: item.assignedAgentId,
+              sessionVersion: command.planned.sessionVersion,
+              leaseEpoch: session.leaseEpoch,
+              proof: command.planned.proof,
+            }))
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "The planned dial has changed or already advanced.",
+          );
+        }
+        if (
+          command.originated &&
+          (requiresProof ||
+            !executor ||
+            command.reason !== "agent_ended" ||
+            !isDeepStrictEqual(pbxAttemptProof(item.summary, "pbxDialOrigin"), {
+              bridgeAttempt: item.bridgeAttempts,
+              agentId: item.assignedAgentId,
+              sessionVersion: command.originated.sessionVersion,
+              leaseEpoch: session.leaseEpoch,
+              proof: command.originated.proof,
+            }))
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "Retirement does not match the recorded originated channel.",
+          );
+        }
+
+        if (
+          (requiresProof || prepared) &&
+          (!executor ||
+            !prepared ||
+            command.reason !== "agent_ended" ||
+            !isDeepStrictEqual(stored, {
+              bridgeAttempt: item.bridgeAttempts,
+              agentId: item.assignedAgentId,
+              sessionVersion: prepared.sessionVersion,
+              leaseEpoch: session.leaseEpoch,
+              proof: prepared.proof,
+            }))
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "Retirement does not match the prepared PBX bridge.",
+          );
+        }
+      },
+    );
+  }
+
+  private async currentPbxCallback(
+    item: HandoffQueueItem,
+    binding: PbxCallbackBinding,
+    executor: VoiceQueryExecutor | undefined,
+  ) {
+    if (!executor) throw new ApiRequestError(503, "VOICE_API_UNREACHABLE", "Durable PBX callback requires storage.");
+    const session = await this.sessionRepository.findSessionById(binding.voiceSessionId, executor, true);
+    if (!matchesActivePbxSession(session, item, binding) ||
+        (session.controlOwner !== "handoff" && session.controlOwner !== "coordinator") ||
+        session.dialogState !== "handoff_pending" || item.status !== "unanswered" ||
+        (item.lastError !== "pbx_dial:busy" && item.lastError !== "pbx_dial:no_answer") ||
+        item.assignedAgentId !== binding.agentId || item.bridgeAttempts !== binding.expectedBridgeAttempt) {
+      throw new ApiRequestError(409, "VOICE_HANDOFF_IDENTITY_MISMATCH", "Callback requires the matching unanswered PBX attempt.");
     }
+    const carrierLegId = await findHandoffCarrierLeg(session, executor);
+    const scope = await this.bookingRepository.findResourceScopeById(session.resourceScopeId, executor);
+    const policy = scope?.status === "active" ? pbxCallbackPolicy(scope.brandId, session.routeProfileVersion) : undefined;
+    return { carrierLegId, policy };
+  }
 
-    // Confirm bridge in queue service
-    await this.handoffQueueService.confirmBridge(command.handoffId);
+  async offerPbxCallback(binding: PbxCallbackBinding): Promise<{ offerId: string; audioSha256: string; format: string } | null> {
+    if (!this.callbackService || !this.contactService) return null;
+    const contacts = this.contactService;
+    return this.handoffQueueService.updateSummaryWith(binding.handoffId, async (item, executor) => {
+      const { carrierLegId, policy } = await this.currentPbxCallback(item, binding, executor);
+      if (!carrierLegId || !policy || !executor) return { result: null };
+      const summary = handoffSummaryFields(item.summary);
+      if (summary.pbxCallbackConsent) return { result: null };
+      const existing = storedPbxCallbackOffer(item);
+      if (existing?.bridgeAttempt === binding.expectedBridgeAttempt) {
+        if (existing.expiresAt <= Date.now() || existing.leaseEpoch !== binding.leaseEpoch ||
+            existing.carrierLegId !== carrierLegId || existing.servicePrincipalId !== binding.servicePrincipalId ||
+            existing.agentId !== binding.agentId || !isDeepStrictEqual(existing.policy, policy)) return { result: null };
+        return { result: { offerId: existing.offerId, audioSha256: policy.audioSha256, format: policy.format } };
+      }
+      const effective = await contacts.getEffectiveContactsDurable(binding.voiceSessionId, executor);
+      const callerRevision = effective?.activeRevisions.caller?.revision;
+      if (callerRevision === undefined) return { result: null };
+      const issuedAt = Date.now();
+      const offer: StoredPbxCallbackOffer = {
+        offerId: randomUUID(), carrierLegId, callerRevision, agentId: binding.agentId,
+        servicePrincipalId: binding.servicePrincipalId, bridgeAttempt: binding.expectedBridgeAttempt,
+        leaseEpoch: binding.leaseEpoch, issuedAt, expiresAt: issuedAt + 45_000, policy,
+      };
+      return {
+        result: { offerId: offer.offerId, audioSha256: policy.audioSha256, format: policy.format },
+        summary: { ...summary, pbxCallbackOffer: offer },
+      };
+    });
+  }
 
-    return updated;
+  async acceptPbxCallback(binding: PbxCallbackBinding, evidence: PbxCallbackConsentEvidence) {
+    if (!this.callbackService) throw new ApiRequestError(503, "VOICE_API_UNREACHABLE", "PBX callback storage is unavailable.");
+    const item = await this.handoffQueueService.getHandoffItem(binding.handoffId);
+    const offer = item ? storedPbxCallbackOffer(item) : undefined;
+    const { playback, input } = evidence;
+    const playedAt = Date.parse(playback.occurredAt);
+    const answeredAt = Date.parse(input.occurredAt);
+    if (!item || item.voiceSessionId !== binding.voiceSessionId || item.resourceScopeId !== binding.resourceScopeId ||
+        !offer || evidence.offerId !== offer.offerId || evidence.audioSha256 !== offer.policy.audioSha256 ||
+        offer.bridgeAttempt !== binding.expectedBridgeAttempt || offer.agentId !== binding.agentId ||
+        offer.servicePrincipalId !== binding.servicePrincipalId || binding.leaseEpoch < offer.leaseEpoch ||
+        offer.policy.routeProfileVersion !== binding.routeProfileVersion ||
+        [playback, input].some((event) => event.sessionId !== binding.voiceSessionId ||
+          event.carrierChannelId !== binding.carrierChannelId || event.carrierLegId !== offer.carrierLegId) ||
+        playback.asteriskId !== input.asteriskId || !Number.isFinite(playedAt) || !Number.isFinite(answeredAt) ||
+        playedAt < offer.issuedAt - 2_000 || answeredAt > offer.expiresAt || answeredAt > Date.now() + 2_000 ||
+        answeredAt - input.durationMs <= playedAt) {
+      throw new ApiRequestError(409, "CALLBACK_CONSENT_REQUIRED", "No approved PBX offer matches the verified caller input.");
+    }
+    const proofHash = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+    const outcome = await this.callbackService.createPbxCallback({
+      voiceSessionId: binding.voiceSessionId, resourceScopeId: binding.resourceScopeId,
+      handoffId: binding.handoffId, bridgeAttempt: binding.expectedBridgeAttempt, callerRevision: offer.callerRevision,
+      consentRef: `${offer.offerId}:${input.sourceEventId}`, consentProofHash: proofHash,
+      scheduledAt: new Date(answeredAt).toISOString(),
+      dueAt: new Date(answeredAt + offer.policy.windowSeconds * 1_000).toISOString(),
+      authoriseHandoff: async (tx) => {
+        await this.handoffQueueService.updateSummaryWith(binding.handoffId, async (current, executor) => {
+          const { carrierLegId, policy } = await this.currentPbxCallback(current, binding, executor);
+          const summary = handoffSummaryFields(current.summary);
+          if (binding.leaseEpoch !== offer.leaseEpoch || Date.now() > offer.expiresAt ||
+              carrierLegId !== offer.carrierLegId || !isDeepStrictEqual(policy, offer.policy) ||
+              !isDeepStrictEqual(offer, storedPbxCallbackOffer(current)) || summary.pbxCallbackConsent) {
+            throw new ApiRequestError(409, "CALLBACK_CONSENT_REQUIRED", "The PBX callback offer is no longer valid.");
+          }
+          return { result: undefined, summary: { ...summary, pbxCallbackConsent: { proofHash, evidence } } };
+        }, tx);
+      },
+    });
+    if (!outcome.receipt) throw new Error("PBX callback receipt missing");
+    return { taskId: outcome.task.taskId, commandId: outcome.receipt.commandId, replayed: outcome.replayed };
+  }
+
+  async bindPbxCarrierRecovery(
+    command: PbxHandoffSessionBinding & {
+      principalId: string;
+      proof: PbxCarrierRecoveryProof;
+    },
+  ): Promise<{ bound: boolean }> {
+    const handoff = await this.handoffQueueService.findActiveForSession(
+      command.voiceSessionId,
+    );
+    if (!handoff) return { bound: false };
+    return this.handoffQueueService.updateSummaryWith(
+      handoff.handoffId,
+      async (item, executor) => {
+        if (!executor) return { result: { bound: false } };
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          true,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          session.dialogState !== "handoff_pending" ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          (await findHandoffCarrierLeg(session, executor)) !==
+            command.proof.carrierLegId
+        ) {
+          return { result: { bound: false } };
+        }
+        const summary = handoffSummaryFields(item.summary);
+        const binding = {
+          principalId: command.principalId,
+          proof: command.proof,
+        };
+        if (summary.pbxCarrierRecovery !== undefined) {
+          return {
+            result: {
+              bound: isDeepStrictEqual(summary.pbxCarrierRecovery, binding),
+            },
+          };
+        }
+        return {
+          result: { bound: true },
+          summary: { ...summary, pbxCarrierRecovery: binding },
+        };
+      },
+    );
+  }
+
+  async listPbxCarrierRecovery(
+    principalId: string,
+    instance: PbxInstanceIdentity,
+    afterHandoffId: string | null,
+  ) {
+    const items = await this.handoffQueueService.listPbxCarrierRecovery(
+      principalId,
+      instance.entityId,
+      instance.startedAt,
+      afterHandoffId,
+      instance.nodeName ?? null,
+    );
+    return {
+      candidates: items.map((item) => {
+        const binding = handoffSummaryFields(item.summary)
+          .pbxCarrierRecovery as { proof?: unknown } | undefined;
+        return { voiceSessionId: item.voiceSessionId, proof: binding?.proof };
+      }),
+      nextHandoffId:
+        items.length === 25 ? (items.at(-1)?.handoffId ?? null) : null,
+    };
+  }
+
+  async closePbxHandoffCarrier(
+    command: PbxHandoffSessionBinding & {
+      carrierLegId: string;
+      occurredAt: string;
+      recovery?: {
+        principalId: string;
+        proof: PbxCarrierRecoveryProof;
+        observedInstance: PbxInstanceIdentity;
+      };
+    },
+  ): Promise<{ sessionClosed: boolean }> {
+    const handoff = await this.handoffQueueService.findActiveForSession(
+      command.voiceSessionId,
+    );
+    if (!handoff) return { sessionClosed: false };
+    let afterCommit: (() => void) | undefined;
+    const result = await this.handoffQueueService.finishCallDropWith(
+      handoff.handoffId,
+      "caller_hangup",
+      false,
+      async (item, executor) => {
+        if (!executor)
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "PBX carrier closure requires durable storage.",
+          );
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          true,
+        );
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          (await findHandoffCarrierLeg(session, executor)) !==
+            command.carrierLegId
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "Carrier end does not match the handoff.",
+          );
+        }
+        const summary = handoffSummaryFields(item.summary);
+        const pending =
+          (session.controlOwner === "coordinator" ||
+            session.controlOwner === "handoff") &&
+          session.dialogState === "handoff_pending";
+        const bridge = summary.pbxBridge as
+          | Partial<PbxHandoffBridgeProof>
+          | undefined;
+        const committed =
+          command.recovery &&
+          session.controlOwner === "human" &&
+          session.dialogState === "human_controlled" &&
+          item.status === "connected" &&
+          bridge?.carrierChannelId === command.carrierChannelId;
+        if (!pending && !committed) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The current handoff owner cannot be closed by this observation.",
+          );
+        }
+        if (command.recovery) {
+          const { proof, principalId, observedInstance } = command.recovery;
+          const original = proof.instance;
+          const sameBoot = original.startedAt === observedInstance.startedAt;
+          const sameNode =
+            original.entityId === observedInstance.entityId &&
+            (!original.nodeName ||
+              original.nodeName === observedInstance.nodeName);
+          const laterBoot =
+            original.nodeName &&
+            original.nodeName === observedInstance.nodeName &&
+            Date.parse(observedInstance.startedAt) >
+              Date.parse(proof.channelCreatedAt);
+          if (
+            !sameNode ||
+            (!sameBoot && !laterBoot) ||
+            Date.parse(command.occurredAt) <
+              Date.parse(observedInstance.startedAt) ||
+            !isDeepStrictEqual(summary.pbxCarrierRecovery, {
+              proof,
+              principalId,
+            })
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "Recovery does not match the original PBX node and startup order.",
+            );
+          }
+        }
+        await this.sessionService.closeSessionWithFinalizeRecording(
+          {
+            voiceSessionId: session.voiceSessionId,
+            expectedSessionVersion: session.sessionVersion,
+            expectedLeaseEpoch: session.leaseEpoch,
+            pbxCarrierLegId: command.carrierLegId,
+            closeEvent: {
+              occurredAt: command.occurredAt,
+              source: "pbx_handoff",
+              payload: {
+                carrierChannelId: command.carrierChannelId,
+                carrierLegId: command.carrierLegId,
+              },
+            },
+          },
+          {
+            executor,
+            afterCommit: (report) => {
+              afterCommit = report;
+            },
+          },
+        );
+        return { result: { sessionClosed: true } };
+      },
+    );
+    afterCommit?.();
+    return result;
   }
 
   /**
@@ -691,63 +1846,207 @@ export class VoiceHandoffService {
   async handlePostBridgeDrop(
     command: PostBridgeDropCommand,
   ): Promise<PostBridgeDropResult> {
-    const session = await this.sessionRepository.findSessionById(
-      command.voiceSessionId,
-    );
-    if (!session) {
-      throw new ApiRequestError(
-        404,
-        "VOICE_SESSION_NOT_FOUND",
-        "Session not found for post-bridge drop.",
-      );
-    }
+    let afterCommit: (() => void) | undefined;
+    const result =
+      await this.handoffQueueService.finishCallDropWith<PostBridgeDropResult>(
+        command.handoffId,
+        command.hangupReason,
+        command.callerStillConnected,
+        async (item, executor) => {
+          const session = await this.sessionRepository.findSessionById(
+            command.voiceSessionId,
+            executor,
+            executor !== undefined,
+          );
+          if (!session) {
+            throw new ApiRequestError(
+              404,
+              "VOICE_SESSION_NOT_FOUND",
+              "Session not found for post-bridge drop.",
+            );
+          }
+          if (
+            item.voiceSessionId !== session.voiceSessionId ||
+            item.callId !== session.callId ||
+            item.resourceScopeId !== session.resourceScopeId ||
+            command.resourceScopeId !== session.resourceScopeId ||
+            !Number.isSafeInteger(command.expectedBridgeAttempt) ||
+            command.expectedBridgeAttempt < 1 ||
+            item.bridgeAttempts !== command.expectedBridgeAttempt ||
+            (command.callerStillConnected &&
+              (!command.agentId || item.assignedAgentId !== command.agentId))
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "Drop does not match the current handoff, scope, agent or attempt.",
+            );
+          }
+          const pbx = command.pbx;
+          if (
+            pbx &&
+            (item.assignedAgentId !== command.agentId ||
+              session.routeProfileVersion !== pbx.routeProfileVersion ||
+              session.providerCallId !== pbx.proof.carrierChannelId ||
+              !isDeepStrictEqual(
+                handoffSummaryFields(item.summary).pbxBridge,
+                pbx.proof,
+              ))
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_HANDOFF_IDENTITY_MISMATCH",
+              "Drop does not match the committed PBX bridge.",
+            );
+          }
+          const callerClosed = {
+            callerStillConnected: false,
+            redispatched: false,
+            sessionClosed: true,
+          };
+          if (item.status === "caller_dropped") {
+            if (
+              session.dialogState === "closed" &&
+              session.mediaState === "ended" &&
+              session.leaseEpoch === command.expectedLeaseEpoch &&
+              (pbx ||
+                session.sessionVersion ===
+                  (command.expectedSessionVersion ?? -1) + 1)
+            )
+              return { result: callerClosed, replay: true };
+            throw new ApiRequestError(
+              409,
+              "VOICE_SESSION_NOT_OWNER",
+              "A newer state superseded this caller drop.",
+            );
+          }
+          if (
+            (session.controlOwner !== "human" &&
+              session.controlOwner !== "coordinator" &&
+              session.controlOwner !== "handoff") ||
+            session.mediaState !== "active" ||
+            session.leaseEpoch !== command.expectedLeaseEpoch ||
+            ((pbx || command.callerStillConnected) &&
+              (session.controlOwner !== "human" ||
+                session.dialogState !== "human_controlled"))
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_SESSION_NOT_OWNER",
+              "Session no longer authorizes this bridge drop.",
+            );
+          }
+          if (
+            !pbx &&
+            session.sessionVersion !== command.expectedSessionVersion
+          ) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_DRAFT_STALE",
+              "Session revision changed before recording the drop.",
+            );
+          }
+          if (!command.callerStillConnected) {
+            const carrierLegId =
+              pbx && executor
+                ? await findHandoffCarrierLeg(session, executor)
+                : null;
+            await this.sessionService.closeSessionWithFinalizeRecording(
+              {
+                voiceSessionId: session.voiceSessionId,
+                expectedSessionVersion: session.sessionVersion,
+                expectedLeaseEpoch: session.leaseEpoch,
+                ...(carrierLegId ? { pbxCarrierLegId: carrierLegId } : {}),
+              },
+              {
+                executor,
+                afterCommit: (report) => {
+                  afterCommit = report;
+                },
+              },
+            );
+            return { result: callerClosed };
+          }
 
-    await this.handoffQueueService.handleCallDrop(
+          const updated = await this.sessionRepository.casUpdateSessionControl(
+            session.voiceSessionId,
+            session.sessionVersion,
+            {
+              controlOwner: "coordinator",
+              leaseEpoch: session.leaseEpoch + 1,
+              dialogState: "handoff_pending",
+            },
+            executor,
+          );
+          if (!updated) {
+            throw new ApiRequestError(
+              409,
+              "VOICE_DRAFT_STALE",
+              "Session revision moved concurrently during agent drop redispatch.",
+            );
+          }
+          return {
+            result: {
+              callerStillConnected: true,
+              redispatched: true,
+              sessionClosed: false,
+              session: updated,
+            },
+            ...(pbx
+              ? {
+                  summary: {
+                    ...handoffSummaryFields(item.summary),
+                    pbxAgentDrop: {
+                      agentId: command.agentId,
+                      priorLeaseEpoch: session.leaseEpoch,
+                    },
+                  },
+                }
+              : {}),
+          };
+        },
+      );
+    afterCommit?.();
+    return result;
+  }
+
+  async verifyPbxAgentDrop(
+    command: VerifyPbxHandoffOwnerCommand & {
+      priorLeaseEpoch: number;
+      proof: PbxHandoffBridgeProof;
+    },
+  ): Promise<{ redispatched: true }> {
+    return this.handoffQueueService.readWith(
       command.handoffId,
-      command.hangupReason,
-      command.callerStillConnected,
-    );
-
-    if (!command.callerStillConnected) {
-      // Caller hung up: terminate session
-      await this.sessionService.closeSession(
-        command.voiceSessionId,
-        session.sessionVersion,
-      );
-      return {
-        callerStillConnected: false,
-        redispatched: false,
-        sessionClosed: true,
-      };
-    }
-
-    // Agent dropped, but caller is still on the phone:
-    // Re-dispatch! Transition session back to coordinator with new leaseEpoch.
-    const updated = await this.sessionRepository.casUpdateSessionControl(
-      session.voiceSessionId,
-      command.expectedSessionVersion,
-      {
-        controlOwner: "coordinator",
-        leaseEpoch: session.leaseEpoch + 1,
-        dialogState: "handoff_pending",
+      async (item, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        const summary = handoffSummaryFields(item.summary);
+        if (
+          !matchesActivePbxSession(session, item, command) ||
+          (session.controlOwner !== "coordinator" &&
+            session.controlOwner !== "handoff") ||
+          session.dialogState !== "handoff_pending" ||
+          session.leaseEpoch !== command.priorLeaseEpoch + 1 ||
+          (item.status !== "queued" && item.status !== "assigned") ||
+          item.bridgeAttempts !== command.expectedBridgeAttempt ||
+          !isDeepStrictEqual(summary.pbxBridge, command.proof) ||
+          !isDeepStrictEqual(summary.pbxAgentDrop, {
+            agentId: command.agentId,
+            priorLeaseEpoch: command.priorLeaseEpoch,
+          })
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_IDENTITY_MISMATCH",
+            "No redispatch receipt matches this PBX drop.",
+          );
+        }
+        return { redispatched: true };
       },
     );
-
-    if (!updated) {
-      throw new ApiRequestError(
-        409,
-        "VOICE_DRAFT_STALE",
-        "Session revision moved concurrently during agent drop redispatch.",
-      );
-    }
-
-    await this.handoffQueueService.redispatch(command.handoffId);
-
-    return {
-      callerStillConnected: true,
-      redispatched: true,
-      sessionClosed: false,
-      session: updated,
-    };
   }
 }

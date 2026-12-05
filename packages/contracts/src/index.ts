@@ -935,7 +935,7 @@ export type RegisterDriverDeviceCommand = {
 } & (
   | {
       registrationCode: string;
-      registrationContact?: string;
+      registrationContact: string;
       activationToken?: never;
     }
   | {
@@ -1025,12 +1025,11 @@ export interface DriverDeviceBindingRecord {
 
 export interface IssueDriverDeviceInvitationCommand {
   driverId: string;
-  registrationCode?: string;
   expiresInHours?: number;
 }
 
 export interface RevokeDriverDeviceInvitationCommand {
-  registrationCode: string;
+  activationToken: string;
 }
 
 export interface TenantPartnerSummary {
@@ -3388,6 +3387,36 @@ export type PartnerBookingDetails =
       itineraryLink: string;
       rosterPassengers: string[];
       meetingPoint: string;
+      /** Declared tour facts; optional for existing bookings. Not actual dispatch. */
+      guideName?: string;
+      guidePhone?: string;
+      viaStops?: string[];
+      /** Ordered places selected for this trip, separate from planned text. */
+      routeStops?: AddressPayload[];
+      signage?: string;
+      planSourceKind?: "sim" | "operator_declared";
+      planSourceId?: string;
+      planSourceRevision?: string;
+      planSourceLabel?: string;
+      planGroupSize?: number;
+      planLegId?: string;
+      planLegLabel?: string;
+      planPickupAddress?: string;
+      planDropoffAddress?: string;
+      planLegIndex?: number;
+      planLegCount?: number;
+      planBatchId?: string;
+      planBatchLabel?: string;
+      planWindowStart?: string;
+      planWindowEnd?: string;
+      planBatchIndex?: number;
+      planBatchCount?: number;
+      planVehicleId?: string;
+      planVehicleLabel?: string;
+      planVehicleSeats?: number;
+      planVehicleCount?: number;
+      planVehicleLabels?: string[];
+      planFareBasis?: "included_in_tour";
     }
   | {
       subtype: "insurance_replacement_vehicle";
@@ -3578,6 +3607,8 @@ export interface DriverRejectTaskCommand {
 
 export interface DriverDepartTaskCommand {
   departedAt: string;
+  /** Owned travel intermediate visit; absent retains the pickup-bound departure. */
+  waypointSequence?: number;
   currentLocation?: {
     lat: number;
     lng: number;
@@ -3586,6 +3617,8 @@ export interface DriverDepartTaskCommand {
 
 export interface DriverArrivedPickupCommand {
   arrivedAt: string;
+  /** Owned travel intermediate/destination visit; absent retains pickup arrival. */
+  waypointSequence?: number;
 }
 
 export interface DriverStartTaskCommand {
@@ -3667,6 +3700,15 @@ export interface OwnedOrderRecord {
   // (`ops.phase1_owned_orders.aggregate_version`, a generated column derived
   // from this same field) treats a missing value as version 1.
   aggregateVersion?: number;
+  // Monotonic route version for an owned travel order with an active Driver
+  // task, materialized and bumped only when an ordinary booking edit changes
+  // route geometry on an assigned task (never on initial assignment, no-op,
+  // failed, or retried edits). Absent on unedited, legacy, or non-dispatched
+  // orders; mirrored atomically onto the paired Driver task's
+  // `routeRevision`/`routeHistory` in the same durable transaction so Driver
+  // task list/get and restricted order readback agree.
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   recordingId: string | null;
   reservationWindowStart: string | null;
   reservationWindowEnd: string | null;
@@ -4120,7 +4162,16 @@ export interface DispatchAssignmentRecord {
   updatedAt: string;
 }
 
+/** Immutable geometry for one same-task route revision; visits retain their original revision. */
+export interface WaypointRouteRevision {
+  revision: number;
+  waypoints: Array<
+    Pick<WaypointRecord, "sequence" | "label" | "address" | "lat" | "lng">
+  >;
+}
+
 export interface WaypointRecord {
+  routeRevision?: number;
   sequence: number;
   label: string;
   address: string;
@@ -4143,6 +4194,8 @@ export interface DriverTaskRecord extends Partial<DriverDeclaredSurnameSnapshot>
   vehicleId: string;
   sourcePlatform: string | null;
   routeProvided: boolean;
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   waypoints: WaypointRecord[];
   status: DriverTaskStatus;
   acceptedAt: string | null;

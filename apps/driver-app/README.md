@@ -65,6 +65,15 @@ The native `ios/` project is committed, so a fresh clone does not need
 `expo prebuild`. The Simulator path requires Xcode but does not require an
 Apple Developer membership:
 
+> **Do not run `expo prebuild --clean`.** EAS builds the committed `android/`
+> and `ios/` projects, so the home-screen name (智行司機), launcher icons and
+> permission prompts live in those files as well as in `app.json`;
+> `tests/unit/driver-native-build/driver-app-identity.test.ts` keeps the name
+> and icons in step. A clean prebuild derives the iOS project name from
+> `app.json` `name`, and Expo turns 智行司機 into `app`, which breaks the
+> `DRTSDriverApp` Podfile target, the iOS packaging test and the artifact
+> verifier.
+
 ```bash
 pnpm install
 EXPO_PUBLIC_API_URL=https://drts-dev-api-4t7rg6fmeq-uc.a.run.app \

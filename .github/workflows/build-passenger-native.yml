@@ -77,6 +77,17 @@ jobs:
             ' eas.json > eas.json.tmp
           mv eas.json.tmp eas.json
 
+      - name: Validate passenger connection in the selected EAS environment
+        if: inputs.profile == 'configured-preview' || inputs.profile == 'production'
+        shell: bash
+        run: |
+          set -euo pipefail
+          environment="$(jq -er --arg profile "$BUILD_PROFILE" '.build[$profile].environment' eas.json)"
+          export EAS_BUILD_PROFILE="$BUILD_PROFILE"
+          export EXPO_PUBLIC_PASSENGER_MODE="$(jq -er --arg profile "$BUILD_PROFILE" '.build[$profile].env.EXPO_PUBLIC_PASSENGER_MODE' eas.json)"
+          npx --yes eas-cli@21.4.0 env:exec "$environment" \
+            'node scripts/check-build-connection.mjs' --non-interactive
+
       - name: Resolve selected native build configuration
         shell: bash
         run: |

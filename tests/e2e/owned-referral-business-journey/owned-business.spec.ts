@@ -1061,7 +1061,7 @@ test(journeyName, async ({ browser, request }) => {
           headers: { "x-idempotency-key": `${inviteNonce}-invite` },
         });
         const issuedInvitation = (supply.invitation = text(
-          invite.registrationCode,
+          invite.activationToken,
         ));
         mask(issuedInvitation);
         const boundDeviceId = (supply.deviceId = `${inviteNonce}-device`);
@@ -1071,7 +1071,7 @@ test(journeyName, async ({ browser, request }) => {
           {
             method: "POST",
             body: {
-              registrationCode: issuedInvitation,
+              activationToken: issuedInvitation,
               deviceId: boundDeviceId,
               deviceLabel: "明示合成示範裝置",
             },
@@ -1553,7 +1553,7 @@ test(journeyName, async ({ browser, request }) => {
                     },
                   },
                 );
-                firstSupply.invitation = text(invite.registrationCode);
+                firstSupply.invitation = text(invite.activationToken);
                 mask(firstSupply.invitation);
                 try {
                   return await tx.call(
@@ -1563,7 +1563,7 @@ test(journeyName, async ({ browser, request }) => {
                       method: "POST",
                       expected: [403],
                       body: {
-                        registrationCode: firstSupply.invitation,
+                        activationToken: firstSupply.invitation,
                         deviceId: `${nonce}-r14-expiry-probe-device`,
                         deviceLabel: "明示合成示範到期拒絕驗證",
                       },
@@ -1572,7 +1572,7 @@ test(journeyName, async ({ browser, request }) => {
                 } finally {
                   await call("api", "/api/auth/driver/device/invite/revoke", {
                     method: "POST",
-                    body: { registrationCode: firstSupply.invitation },
+                    body: { activationToken: firstSupply.invitation },
                   });
                   delete firstSupply.invitation;
                 }
@@ -5408,7 +5408,7 @@ test(journeyName, async ({ browser, request }) => {
         await cleanup("second-unused-invitation-revoked", () =>
           call("api", "/api/auth/driver/device/invite/revoke", {
             method: "POST",
-            body: { registrationCode: extraSupply.invitation },
+            body: { activationToken: extraSupply.invitation },
             headers: { "x-idempotency-key": `${nonce}-second-invite-revoke` },
           }),
         );
@@ -5432,7 +5432,7 @@ test(journeyName, async ({ browser, request }) => {
       await cleanup("own-unused-invitation-revoked", () =>
         call("api", "/api/auth/driver/device/invite/revoke", {
           method: "POST",
-          body: { registrationCode: invitation },
+          body: { activationToken: invitation },
           headers: { "x-idempotency-key": `${nonce}-invite-revoke` },
         }),
       );
