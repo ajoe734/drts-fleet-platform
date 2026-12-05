@@ -755,6 +755,29 @@ export class MediaWorkerServer extends EventEmitter {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/metrics/prometheus") {
+      const pbx = this.pbxStatus?.();
+      if (!pbx) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "PBX metrics are unavailable" }));
+        return;
+      }
+      const gauges = {
+        drts_voice_pbx_ari_connected: Number(pbx.ariConnected),
+        drts_voice_pbx_active_carrier_calls: pbx.activeCarrierCalls,
+        drts_voice_pbx_draining: Number(pbx.draining),
+        drts_voice_pbx_pending_carrier_work: Number(pbx.pendingCarrierWork),
+      };
+      res.statusCode = 200;
+      res.setHeader("content-type", "text/plain; version=0.0.4; charset=utf-8");
+      res.end(Object.entries(gauges).map(([name, value]) =>
+        `# TYPE ${name} gauge
+${name} ${value}
+`
+      ).join(""));
+      return;
+    }
+
     if (
       req.method === "GET" &&
       (pathname === "/status" || pathname === "/metrics")
