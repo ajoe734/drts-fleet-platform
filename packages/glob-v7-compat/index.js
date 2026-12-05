@@ -56,7 +56,7 @@ function sync(pattern, options) {
 }
 
 function hasMagic(pattern, options) {
-  return glob.hasMagic(pattern, translateOptions(options));
+  return glob.hasMagic(pattern, { ...translateOptions(options), magicalBraces: true });
 }
 
 function globCompat(pattern, options, cb) {
