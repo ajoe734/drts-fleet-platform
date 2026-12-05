@@ -43,7 +43,7 @@
 
 1. **Supervisor 協調原發布線。** Pi 保留原盤點／發布協調 lane；既有 SR-LIVE-ENTRY-001（Codex／Claude2，blocked）負責將確切 backendServices、regional networkEndpointGroups 的讀取差額與實際入口來源對齊。先查既有授權身份／已驗 metadata 是否可用；需要額外權限時列明缺少的具體資源與既有授權差額，交原維運流程處理。本 helper 不授權 IAM 寫入、切換身份或重試同 identity 403。
 2. **核實 agency 選定與 image 拒絕邊界。** 從原 topology／部署來源證明選定的 agency service，不能從 404 猜替代名。對 API／bank 的 IMAGE_CONTRACT，交出固定安全診斷下的最小可重現資料形狀與正式 validator 路徑；此 category 本身不能判定是現況部署或 collector 缺陷。若證實 source defect，由原 reviewer 決定 reopen；Supervisor 先核對 write_scopes／並行衝突，再由原 owner 修補，超出原 scope 時先記錄正確 producer。不得放寬契約、輸出 raw metadata／secret 或在本 helper 修改產品。
-3. **保留既有正式驗收工作。** SR-ACCEPT-001（現任 Codex／Codex2，todo）繼續保留 audience／agency 與其他正式證據缺口；Chairman 已於 2026-11-30T05:03:36Z 將 owner 由 Claude 改派 Codex，reviewer 不變。其目前依賴／驗收交接 next 不由本 helper 覆蓋，未解除依賴或授權立即 dispatch。registry、secret-version、public-entry-config、IAP／effective IAM、runtime provenance、restore 與完整角色旅程等原缺口仍由原任務處理，不以本規劃縮減。
+3. **保留既有正式驗收工作。** SR-ACCEPT-001（現任 Claude／Claude2，todo）繼續保留 audience／agency 與其他正式證據缺口。2026-11-30T05:03:36Z 的 Codex／Codex2 是歷史指派。其目前依賴／驗收交接 next 不由本 helper 覆蓋，未解除依賴或授權立即 dispatch。registry、secret-version、public-entry-config、IAP／effective IAM、runtime provenance、restore 與完整角色旅程等原缺口仍由原任務處理，不以本規劃縮減。
 4. **有新實證才恢復父卡驗收。** 新證據須有 project405416046689、實際 backend numeric id 字串、`/projects/<number>/global/backendServices/<id>` audience、唯一 backend／NEG／observed API／bank service，以及 agency Run／revision／policy metadata。原 owner 核對原 collector／serializer及證據版本、hash、run／attempt後交 Gemini2。僅來源真的變更或等效已驗證資料交回時才 dispatch；不重開 partial 執行卡、不另造 release ref、不以 dev metadata 冒 production。
 
 這些是原 parent 及既有任務的接辦路由，不宣稱新 producer 已建立或擴 scope 已批准。正式新工作若需登記，由 Supervisor 先寫入 machine truth。產品／部署／PG／browser／外部接受條件均未由本 helper 驗證；本 VM 未啟動產品、preview、browser test server 或 Docker。
