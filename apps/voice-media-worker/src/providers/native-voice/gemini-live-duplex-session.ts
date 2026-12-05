@@ -1,0 +1,498 @@
+import {
+  voiceToolProposalSchema,
+  VOICE_SPOKEN_REPLY_RULES,
+} from "@drts/contracts";
+
+import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceDuplexEvent,
+  NativeVoiceEndedReason,
+  NativeVoiceTransportFactory,
+  NativeVoiceTransportLike,
+} from "./duplex-transport";
+import { DRTS_REALTIME_TOOLS } from "./shared-gate-bridge";
+import type { NativeVoiceTruncationRecord } from "./types";
+
+const INPUT_MIME = "audio/pcm;rate=16000";
+const OUTPUT_MIME = "audio/pcm;rate=24000";
+const MAX_TOOL_CALLS = 512;
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+
+type JsonObject = Record<string, unknown>;
+
+interface Connection {
+  generation: number;
+  transport: NativeVoiceTransportLike;
+  ready: Promise<void>;
+  resolveReady: () => void;
+  rejectReady: (error: Error) => void;
+  deadline: ReturnType<typeof setTimeout>;
+  setupSent: boolean;
+  sessionReady: boolean;
+}
+
+export interface GeminiLiveSessionOptions {
+  url: string;
+  headers: Readonly<Record<string, string>>;
+  model: string;
+  voice: string;
+}
+
+/**
+ * Gemini Live BidiGenerateContent with automatic server VAD. The caller
+ * supplies the authorized transport and model. Both sides of the PBX
+ * interface use G.711 μ-law at 8 kHz.
+ */
+export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
+  readonly candidateId = "gemini_live";
+  readonly supportsInputTranscript = false;
+  private readonly listeners = new Set<
+    (event: NativeVoiceDuplexEvent) => void
+  >();
+  private readonly toolCalls = new Map<string, string | null>();
+  private connection: Connection | null = null;
+  private terminated = false;
+  private reconnects = 0;
+  private nextConnection = 0;
+  private nextResponse = 0;
+  private sequence = 0;
+  private responseId: string | null = null;
+  private mutedTurn = false;
+  private emittedAudio = false;
+  private previousInput: number | undefined;
+  private outputSum = 0;
+  private outputCount = 0;
+
+  constructor(
+    private readonly createTransport: NativeVoiceTransportFactory,
+    private readonly options: GeminiLiveSessionOptions,
+  ) {}
+
+  connect(): Promise<void> {
+    if (this.terminated)
+      return Promise.reject(new Error("Gemini Live session ended"));
+    if (this.connection) return this.connection.ready;
+    let transport: NativeVoiceTransportLike;
+    try {
+      transport = this.createTransport(this.options.url, this.options.headers);
+    } catch {
+      return Promise.reject(new Error("Gemini Live transport could not open"));
+    }
+
+    let resolveReady!: () => void;
+    let rejectReady!: (error: Error) => void;
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    const connection: Connection = {
+      generation: ++this.nextConnection,
+      transport,
+      ready,
+      resolveReady,
+      rejectReady,
+      setupSent: false,
+      sessionReady: false,
+      deadline: setTimeout(
+        () => this.fail(connection, "Gemini Live setup timed out"),
+        10_000,
+      ),
+    };
+    this.connection = connection;
+    transport.addEventListener("open", () => this.sendSetup(connection));
+    transport.addEventListener("message", (event) =>
+      this.receive(connection, event.data),
+    );
+    transport.addEventListener("close", () => {
+      if (this.connection === connection) this.disconnect("closed_by_provider");
+    });
+    transport.addEventListener("error", () =>
+      this.fail(connection, "Gemini Live transport failed"),
+    );
+    return ready;
+  }
+
+  async reconnect(): Promise<void> {
+    if (this.terminated) throw new Error("Gemini Live session ended");
+    this.disconnect();
+    const attempt = ++this.reconnects;
+    const ready = this.connect();
+    await ready;
+    if (this.connection?.ready === ready)
+      this.emit({ kind: "reconnected", attempt });
+  }
+
+  isConnected(): boolean {
+    return this.connection?.sessionReady ?? false;
+  }
+
+  isTerminated(): boolean {
+    return this.terminated;
+  }
+
+  onEvent(listener: (event: NativeVoiceDuplexEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  sendAudioFrame(frame: Uint8Array): void {
+    if (!frame.length) return;
+    const samples = muLawToPcm16(frame);
+    const data = Buffer.alloc(samples.length * 4);
+    let offset = 0;
+    let previousInput = this.previousInput;
+    for (const sample of samples) {
+      data.writeInt16LE(
+        Math.round(((previousInput ?? sample) + sample) / 2),
+        offset,
+      );
+      data.writeInt16LE(sample, offset + 2);
+      previousInput = sample;
+      offset += 4;
+    }
+    const connection = this.connection;
+    this.send({
+      realtimeInput: {
+        audio: { mimeType: INPUT_MIME, data: data.toString("base64") },
+      },
+    });
+    if (this.connection === connection) this.previousInput = previousInput;
+  }
+
+  commitInput(): void {
+    this.send({ realtimeInput: { audioStreamEnd: true } });
+    this.previousInput = undefined;
+  }
+
+  clearInput(): void {
+    throw new Error("Gemini Live has already received streamed input");
+  }
+
+  requestResponse(): void {
+    throw new Error(
+      "Gemini Live starts responses through voice activity detection",
+    );
+  }
+
+  cancelResponse(responseId = this.responseId): void {
+    if (!responseId || responseId !== this.responseId || this.mutedTurn) {
+      throw new Error("Gemini Live response is no longer active");
+    }
+    // Server VAD cancels generation when the caller audio arrives. Fence
+    // buffered chunks locally until Gemini reports the turn boundary.
+    this.muteCurrentTurn();
+  }
+
+  async truncate(): Promise<NativeVoiceTruncationRecord> {
+    throw new Error("Gemini Live has no timed output truncation");
+  }
+
+  sendToolResponse(callId: string, response: JsonObject): void {
+    const prefix = `${this.connection?.generation}:`;
+    if (!this.connection?.sessionReady || !callId.startsWith(prefix)) {
+      throw new Error("Gemini Live tool call is no longer active");
+    }
+    const wireId = callId.slice(prefix.length);
+    const name = this.toolCalls.get(wireId);
+    if (!name) throw new Error("Gemini Live tool call is no longer active");
+    this.toolCalls.set(wireId, null);
+    this.send({
+      toolResponse: { functionResponses: [{ id: wireId, name, response }] },
+    });
+  }
+
+  terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
+    if (this.terminated) return;
+    this.terminated = true;
+    this.disconnect(reason);
+  }
+
+  private emit(event: NativeVoiceDuplexEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private sendSetup(connection: Connection): void {
+    if (this.connection !== connection || connection.setupSent) return;
+    connection.setupSent = true;
+    try {
+      const functionDeclarations = DRTS_REALTIME_TOOLS.map(
+        ({ name, description, parameters }) => ({
+          name,
+          description,
+          parametersJsonSchema: parameters,
+        }),
+      );
+      connection.transport.send(
+        JSON.stringify({
+          setup: {
+            model: this.options.model,
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: this.options.voice },
+                },
+              },
+            },
+            systemInstruction: {
+              parts: [{ text: VOICE_SPOKEN_REPLY_RULES.join("\n") }],
+            },
+            tools: [{ functionDeclarations }],
+          },
+        }),
+      );
+    } catch {
+      this.fail(connection, "Gemini Live setup could not be sent");
+    }
+  }
+
+  private send(message: JsonObject): void {
+    const connection = this.connection;
+    if (!connection?.sessionReady)
+      throw new Error("Gemini Live setup is not complete");
+    try {
+      connection.transport.send(JSON.stringify(message));
+    } catch {
+      this.fail(connection, "Gemini Live message could not be sent");
+      throw new Error("Gemini Live message could not be sent");
+    }
+  }
+
+  private receive(connection: Connection, wire: unknown): void {
+    if (this.connection !== connection) return;
+    try {
+      const json = decodeMessage(wire);
+      if (!json) throw new Error("Invalid Gemini Live message");
+      const message = asObject(JSON.parse(json));
+      if (!message) throw new Error("Invalid Gemini Live message");
+      if (!connection.sessionReady) {
+        const setup = asObject(message.setupComplete);
+        if (!connection.setupSent || !setup) return;
+        connection.sessionReady = true;
+        clearTimeout(connection.deadline);
+        connection.resolveReady();
+        this.emit({
+          kind: "session_ready",
+          sessionId:
+            typeof setup.sessionId === "string"
+              ? setup.sessionId
+              : `gemini-live-${this.reconnects}`,
+        });
+        return;
+      }
+
+      if (asObject(message.goAway)) {
+        this.disconnect("closed_by_provider");
+        return;
+      }
+      const cancellation = asObject(message.toolCallCancellation);
+      if (Array.isArray(cancellation?.ids)) {
+        for (const id of cancellation.ids) {
+          if (typeof id === "string" && this.toolCalls.has(id))
+            this.toolCalls.set(id, null);
+        }
+      }
+      const content = asObject(message.serverContent);
+      if (content?.interrupted === true) this.muteCurrentTurn();
+      const calls = asObject(message.toolCall)?.functionCalls;
+      if (Array.isArray(calls)) this.receiveTools(connection, calls);
+      const parts = asObject(content?.modelTurn)?.parts;
+      if (Array.isArray(parts)) this.receiveAudio(connection, parts);
+      if (this.connection !== connection) return;
+      if (!this.mutedTurn) this.receiveUsage(asObject(message.usageMetadata));
+      if (this.connection === connection && content?.turnComplete === true)
+        this.finishTurn();
+    } catch {
+      this.fail(connection, "Invalid Gemini Live message");
+    }
+  }
+
+  private startTurn(): string {
+    if (this.responseId) return this.responseId;
+    const responseId = `gemini-response-${++this.nextResponse}`;
+    this.responseId = responseId;
+    this.emit({ kind: "response_started", responseId });
+    return responseId;
+  }
+
+  private receiveTools(connection: Connection, calls: unknown[]): void {
+    for (const raw of calls) {
+      if (this.connection !== connection || this.mutedTurn) return;
+      const call = asObject(raw);
+      const id = call?.id;
+      const result = voiceToolProposalSchema.safeParse({
+        name: call?.name,
+        args: call?.args ?? {},
+      });
+      if (typeof id !== "string" || !id || !result.success) {
+        this.emit({
+          kind: "error",
+          code: "voice_tool_proposal_invalid",
+          message: "Invalid Gemini Live tool call",
+        });
+        continue;
+      }
+      if (this.toolCalls.has(id)) continue;
+      if (this.toolCalls.size >= MAX_TOOL_CALLS)
+        throw new Error("Gemini Live tool replay limit");
+      this.toolCalls.set(id, result.data.name);
+      const responseId = this.startTurn();
+      if (this.connection !== connection || this.mutedTurn) return;
+      const callId = `${connection.generation}:${id}`;
+      this.emit({
+        kind: "tool_proposal",
+        responseId,
+        itemId: callId,
+        callId,
+        proposal: result.data,
+      });
+    }
+  }
+
+  private receiveAudio(connection: Connection, parts: unknown[]): void {
+    for (const part of parts) {
+      if (this.connection !== connection || this.mutedTurn) return;
+      const inline = asObject(asObject(part)?.inlineData);
+      if (!inline) continue;
+      if (
+        (inline.mimeType !== "audio/pcm" && inline.mimeType !== OUTPUT_MIME) ||
+        typeof inline.data !== "string" ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(inline.data) ||
+        inline.data.length % 4 !== 0
+      )
+        throw new Error("Invalid Gemini Live audio");
+      const bytes = Buffer.from(inline.data, "base64");
+      if (bytes.length % 2 !== 0) throw new Error("Unaligned Gemini Live PCM");
+      const samples: number[] = [];
+      for (let offset = 0; offset < bytes.length; offset += 2) {
+        this.outputSum += bytes.readInt16LE(offset);
+        if (++this.outputCount === 3) {
+          samples.push(Math.round(this.outputSum / 3));
+          this.outputSum = 0;
+          this.outputCount = 0;
+        }
+      }
+      if (!samples.length) continue;
+      const responseId = this.startTurn();
+      if (this.connection !== connection || this.mutedTurn) return;
+      this.emittedAudio = true;
+      this.emit({
+        kind: "audio_output",
+        responseId,
+        itemId: responseId,
+        outputIndex: 0,
+        contentIndex: 0,
+        sequence: ++this.sequence,
+        audio: pcm16ToMuLaw(Int16Array.from(samples)),
+      });
+    }
+  }
+
+  private receiveUsage(usage: JsonObject | null): void {
+    if (!this.responseId || !usage) return;
+    const {
+      totalTokenCount: totalTokens,
+      promptTokenCount: inputTokens,
+      candidatesTokenCount: outputTokens,
+    } = usage;
+    if (
+      !isTokenCount(totalTokens) ||
+      !isTokenCount(inputTokens) ||
+      !isTokenCount(outputTokens)
+    )
+      return;
+    this.emit({
+      kind: "usage",
+      responseId: this.responseId,
+      totalTokens,
+      inputTokens,
+      outputTokens,
+    });
+  }
+
+  private muteCurrentTurn(): void {
+    if (this.mutedTurn) return;
+    this.mutedTurn = true;
+    for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
+    if (this.responseId)
+      this.emit({ kind: "cancelled", responseId: this.responseId });
+  }
+
+  private finishTurn(): void {
+    const responseId = this.responseId;
+    const muted = this.mutedTurn;
+    const emittedAudio = this.emittedAudio;
+    this.resetTurn();
+    for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
+    if (!responseId || muted) return;
+    if (emittedAudio)
+      this.emit({
+        kind: "audio_output_done",
+        responseId,
+        itemId: responseId,
+        outputIndex: 0,
+        contentIndex: 0,
+      });
+    this.emit({ kind: "response_terminal", responseId, status: "completed" });
+  }
+
+  private resetTurn(): void {
+    this.responseId = null;
+    this.mutedTurn = false;
+    this.emittedAudio = false;
+    this.outputSum = 0;
+    this.outputCount = 0;
+  }
+
+  private fail(connection: Connection, message: string): void {
+    if (this.connection !== connection) return;
+    this.emit({ kind: "error", code: "voice_native_transport_error", message });
+    this.disconnect("transport_error");
+  }
+
+  private disconnect(reason?: NativeVoiceEndedReason): void {
+    const connection = this.connection;
+    const oldResponse = this.responseId;
+    const alreadyCancelled = this.mutedTurn;
+    this.connection = null;
+    this.resetTurn();
+    this.previousInput = undefined;
+    this.toolCalls.clear();
+    if (connection) {
+      clearTimeout(connection.deadline);
+      if (!connection.sessionReady)
+        connection.rejectReady(
+          new Error("Gemini Live disconnected before setup completed"),
+        );
+      try {
+        connection.transport.close(1000);
+      } catch {
+        // The old transport is already detached.
+      }
+    }
+    if (oldResponse && !alreadyCancelled)
+      this.emit({ kind: "cancelled", responseId: oldResponse });
+    if (reason && connection) this.emit({ kind: "ended", reason });
+  }
+}
+
+function decodeMessage(value: unknown): string | null {
+  if (typeof value === "string")
+    return Buffer.byteLength(value) <= MAX_MESSAGE_BYTES ? value : null;
+  if (value instanceof ArrayBuffer && value.byteLength <= MAX_MESSAGE_BYTES)
+    return Buffer.from(value).toString("utf8");
+  if (value instanceof Uint8Array && value.byteLength <= MAX_MESSAGE_BYTES)
+    return Buffer.from(value).toString("utf8");
+  return null;
+}
+
+function asObject(value: unknown): JsonObject | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as JsonObject)
+    : null;
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}

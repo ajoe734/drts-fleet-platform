@@ -38,6 +38,7 @@ export interface PassengerAccountScreenProps {
     onOpen(kind: "terms" | "privacy"): void;
   };
   demoOtpHint?: string;
+  accountActions?: React.ReactNode;
   beforeSessionEnd?(): Promise<string>;
   onSessionEndFailed?(): Promise<void>;
   oauth?: { browser: PassengerOAuthBrowserPort; callbackUri: string };
@@ -65,6 +66,7 @@ export function PassengerAccountScreen({
   onAccountChanged,
   policy,
   demoOtpHint,
+  accountActions,
   beforeSessionEnd,
   onSessionEndFailed,
   oauth,
@@ -368,6 +370,7 @@ export function PassengerAccountScreen({
         )}
       {!terminal && (
         <>
+          {accountActions}
           {action("account-reload", "重新讀取資料", reload)}
           {account && (
             <View>

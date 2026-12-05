@@ -214,10 +214,28 @@ export default function DriverTripMap({
           </Text>
         </View>
         <View style={styles.pinRow}>
-          <View style={[styles.pin, styles.pickupPin]} />
-          <View style={styles.pinConnector} />
-          <View style={[styles.pin, styles.dropoffPin]} />
+          {model.orderedStops.map((stop, index) => (
+            <View
+              key={stop.target}
+              accessibilityLabel={`${index + 1}. ${stop.label}: ${stop.coordinateLabel}`}
+              style={[
+                styles.pin,
+                !stop.coordinate
+                  ? styles.missingPin
+                  : index === 0
+                    ? styles.pickupPin
+                    : index === model.orderedStops.length - 1
+                      ? styles.dropoffPin
+                      : styles.waypointPin,
+              ]}
+            />
+          ))}
         </View>
+        <Text style={styles.previewMeta}>
+          {model.hasNavigableRoute
+            ? "停靠點依同步順序顯示，可逐站開啟外部導航；不代表已計算路線或預估到達時間。"
+            : "座標資料不完整；畫面保留地址與替代指引，導航按鈕僅在座標有效時啟用。"}
+        </Text>
       </View>
 
       <View
@@ -241,18 +259,15 @@ export default function DriverTripMap({
         </Text>
       ) : null}
 
-      <StopCoordinateCard
-        stop={model.stops.pickup}
-        onOpenNavigation={(stop, provider) =>
-          void handleOpenNavigation(stop, provider)
-        }
-      />
-      <StopCoordinateCard
-        stop={model.stops.dropoff}
-        onOpenNavigation={(stop, provider) =>
-          void handleOpenNavigation(stop, provider)
-        }
-      />
+      {model.orderedStops.map((stop) => (
+        <StopCoordinateCard
+          key={stop.target}
+          stop={stop}
+          onOpenNavigation={(selectedStop, provider) =>
+            void handleOpenNavigation(selectedStop, provider)
+          }
+        />
+      ))}
     </View>
   );
 }
@@ -321,8 +336,15 @@ const styles = StyleSheet.create({
     color: driverCanvasTheme.textMuted,
     fontFamily: driverCanvasTheme.fontFamily,
   },
+  previewMeta: {
+    fontSize: 11,
+    lineHeight: 15,
+    color: driverCanvasTheme.textMuted,
+    fontFamily: driverCanvasTheme.fontFamily,
+  },
   pinRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "center",
     gap: 8,
@@ -345,13 +367,12 @@ const styles = StyleSheet.create({
     backgroundColor: driverCanvasTheme.danger,
     shadowColor: driverCanvasTheme.danger,
   },
-  pinConnector: {
-    flex: 1,
-    maxWidth: 128,
-    height: 2,
-    borderTopWidth: 2,
-    borderStyle: "dashed",
-    borderColor: driverCanvasTheme.borderStrong,
+  waypointPin: {
+    backgroundColor: driverCanvasTheme.info,
+    shadowColor: driverCanvasTheme.info,
+  },
+  missingPin: {
+    backgroundColor: driverCanvasTheme.textMuted,
   },
   stopCard: {
     gap: 7,

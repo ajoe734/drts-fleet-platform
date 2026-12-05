@@ -1,10 +1,16 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
 
 import { ApiRequestError } from "../../common/api-envelope";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
 import { voiceAlertMetrics } from "../../observability/voice-alert-metrics";
 
 export const DEFAULT_VOICE_POLICY_VERSION = "uv-policy-20260906-v1";
+/** Managed by the existing platform /admin/flags route; tenant overrides cannot
+ * reopen a globally stopped admission path. Missing state is not permission. */
+export const VOICE_ADMISSION_STOP_FLAG = "voice.admissionStopped";
 
 export interface DisclosurePolicy {
   policyVersion: string;
@@ -301,9 +307,11 @@ export class VoicePolicyService {
       masked = masked.replace(pinRegex, "密碼: [REDACTED_SECRET]");
     }
 
-    // 5. One-time verification passwords (OTP)
+    // 5. One-time verification passwords (OTP). "簡訊" is optional so a
+    // plain "我的驗證碼是..." is masked the same as an explicit
+    // "簡訊驗證碼是..." -- the spoken digits are the secret either way.
     const otpRegex =
-      /(?:otp|動態密碼|簡訊驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
+      /(?:otp|動態密碼|(?:簡訊)?驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
     if (otpRegex.test(masked)) {
       detectedTypes.push("otp_code");
       masked = masked.replace(otpRegex, "驗證碼: [REDACTED_OTP]");
@@ -515,10 +523,14 @@ export class VoicePolicyService {
 
     const unverified: string[] = [];
     if (!status.verified) unverified.push("unverified_general_terms");
-    if (!status.dataResidencyVerified) unverified.push("unverified_data_residency");
-    if (!status.trainingOptOutVerified) unverified.push("unverified_training_opt_out");
-    if (!status.slaAgreementVerified) unverified.push("unverified_sla_agreement");
-    if (!status.dataRetentionCompliant) unverified.push("unverified_retention_compliance");
+    if (!status.dataResidencyVerified)
+      unverified.push("unverified_data_residency");
+    if (!status.trainingOptOutVerified)
+      unverified.push("unverified_training_opt_out");
+    if (!status.slaAgreementVerified)
+      unverified.push("unverified_sla_agreement");
+    if (!status.dataRetentionCompliant)
+      unverified.push("unverified_retention_compliance");
 
     if (unverified.length > 0) {
       throw new ApiRequestError(
@@ -535,6 +547,84 @@ export class VoicePolicyService {
   // ============================================================================
   // 5. Admission Kill Switch & Emergency Suspension (SD §13.2, §15.2, §15.4, UV-AC-030)
   // ============================================================================
+
+  /** Shared by admission and by an already-admitted session's new command
+   * mutation: both read the same row with FOR SHARE, so either orders
+   * correctly against the admin flag's UPDATE. Never falls back to an
+   * in-memory/default value, and never leaks SQL, connection details, or
+   * caller identifiers from a failed read. */
+  private async readAdmissionStopFlag(
+    tx: VoiceQueryExecutor,
+    unavailable: { code: string; message: string },
+  ): Promise<boolean> {
+    let enabled: unknown;
+    try {
+      const result = await tx.query<{ enabled: boolean }>(
+        `SELECT enabled FROM admin.feature_flags
+         WHERE flag_key = $1 AND tenant_id IS NULL FOR SHARE`,
+        [VOICE_ADMISSION_STOP_FLAG],
+      );
+      if (result.rows.length === 1) enabled = result.rows[0]?.enabled;
+    } catch {
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    }
+    if (typeof enabled !== "boolean")
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    return enabled;
+  }
+
+  /** Called only before creating a NEW PBX session. The shared flag is read
+   * through the admission transaction, not a replica's cache. FOR SHARE orders
+   * admission against the existing admin flag UPDATE: an admitted transaction
+   * finishes before a stop commits, or observes the committed stop and rejects.
+   * Existing authorized sessions/receipt readers deliberately do not use this.
+   */
+  async assertPbxAdmissionAllowed(
+    tx: VoiceQueryExecutor,
+    input: { brandId: string; lineId: string; dnis: string },
+  ): Promise<void> {
+    if (this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(
+        503,
+        "VOICE_PBX_ADMISSION_STOPPED",
+        "New voice admission is stopped.",
+      );
+    const enabled = await this.readAdmissionStopFlag(tx, {
+      code: "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+      message: "Voice admission control is unavailable.",
+    });
+    if (enabled || this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(
+        503,
+        "VOICE_PBX_ADMISSION_STOPPED",
+        "New voice admission is stopped.",
+      );
+  }
+
+  /** Called inside an already-admitted AI session's own command transaction,
+   * after its receipt-replay branch is handled and before the first new
+   * mutation (UV-PBX-004-BOOKING-COMMAND-STOP). Reuses the same global stop
+   * flag and FOR SHARE read as `assertPbxAdmissionAllowed`, so one authority
+   * stops both a fresh admission and a fresh command from an already-admitted
+   * session. Existing accepted receipts, their replay, and human/callback
+   * handling never call this and are never blocked by it. */
+  async assertCommandMutationAllowed(
+    tx: VoiceQueryExecutor,
+    input: { brandId: string },
+  ): Promise<void> {
+    const stopped = () =>
+      new ApiRequestError(
+        503,
+        "VOICE_COMMAND_MUTATION_STOPPED",
+        "New voice command mutation is stopped.",
+      );
+    if (this.isKillSwitchActive(input).active) throw stopped();
+    const enabled = await this.readAdmissionStopFlag(tx, {
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+      message: "Voice command control is unavailable.",
+    });
+    if (enabled || this.isKillSwitchActive(input).active) throw stopped();
+  }
 
   activateKillSwitch(params: {
     scope: KillSwitchScope;
@@ -557,7 +647,7 @@ export class VoicePolicyService {
 
     this.killSwitches.set(key, entry);
     this.logger.warn(
-      `[AdmissionKillSwitch] Activated kill switch for scope=${params.scope} id=${id}. Reason: ${params.reason}`,
+      `[AdmissionKillSwitch] Activated kill switch for scope=${params.scope}.`,
     );
     return entry;
   }
@@ -566,7 +656,7 @@ export class VoicePolicyService {
     const key = `${scope}:${scopeId}`;
     this.killSwitches.delete(key);
     this.logger.log(
-      `[AdmissionKillSwitch] Deactivated kill switch for scope=${scope} id=${scopeId}`,
+      `[AdmissionKillSwitch] Deactivated kill switch for scope=${scope}.`,
     );
   }
 
@@ -651,7 +741,10 @@ export class VoicePolicyService {
         provider: input.providerAccountId || "unknown",
         route_profile_version: 1,
       });
-      if (this.repository && typeof this.repository.insertCallAdmission === "function") {
+      if (
+        this.repository &&
+        typeof this.repository.insertCallAdmission === "function"
+      ) {
         await this.repository
           .insertCallAdmission({
             providerAccountId: input.providerAccountId,
@@ -663,7 +756,9 @@ export class VoicePolicyService {
             lineBindingId: input.lineId ?? null,
           })
           .catch((err) => {
-            this.logger.warn(`Failed to insert call admission overflow: ${err}`);
+            this.logger.warn(
+              `Failed to insert call admission overflow: ${err}`,
+            );
           });
       }
       return {
@@ -685,7 +780,10 @@ export class VoicePolicyService {
       };
     }
 
-    if (this.repository && typeof this.repository.insertCallAdmission === "function") {
+    if (
+      this.repository &&
+      typeof this.repository.insertCallAdmission === "function"
+    ) {
       await this.repository
         .insertCallAdmission({
           providerAccountId: input.providerAccountId,
@@ -744,7 +842,8 @@ export class VoicePolicyService {
         return {
           commandId: cmd.commandId,
           reconciled: true,
-          orderId: cmd.orderId ?? `reconciled-order-${cmd.commandId.slice(0, 8)}`,
+          orderId:
+            cmd.orderId ?? `reconciled-order-${cmd.commandId.slice(0, 8)}`,
           status: "succeeded",
           note: "Pending command reconciled and preserved during admission suspension.",
         };

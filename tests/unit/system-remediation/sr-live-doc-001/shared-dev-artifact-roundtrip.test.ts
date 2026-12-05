@@ -97,7 +97,7 @@ interface MockHarnessOptions {
   placardCreatePayload?: unknown;
   opsJwtToken?: string;
   driverJwtToken?: string;
-  registrationCode?: string;
+  activationToken?: string;
 }
 
 function createMockSharedDevHarness(options: MockHarnessOptions = {}) {
@@ -125,8 +125,8 @@ function createMockSharedDevHarness(options: MockHarnessOptions = {}) {
   const currentPlacardVersionId = 'placard-version-uat-001';
   const opsJwtToken = options.opsJwtToken ?? 'ops-jwt-token-001';
   const driverJwtToken = options.driverJwtToken ?? 'driver-jwt-token-001';
-  const registrationCode =
-    options.registrationCode ?? 'reg-code-drv-demo-001';
+  const activationToken =
+    options.activationToken ?? 'reg-code-drv-demo-001';
 
   const envList = [
     { name: 'DRTS_CANDIDATE_SHA', value: OBSERVED_RUNTIME_SHA },
@@ -421,7 +421,7 @@ function createMockSharedDevHarness(options: MockHarnessOptions = {}) {
       method === 'POST'
     ) {
       return jsonResponse(201, {
-        registration_code: registrationCode,
+        activation_token: activationToken,
         driver_id: 'drv-demo-001',
       });
     }
@@ -1103,7 +1103,7 @@ describe('SR-GCP-ARTIFACT-ACTIVATION-20261004 item 4 shared-dev artifact roundtr
       const successHarness = createMockSharedDevHarness({
         opsJwtToken: opsJwt,
         driverJwtToken: driverJwt,
-        registrationCode: regCode,
+        activationToken: regCode,
       });
 
       // Omit options.mask to exercise the real default mask behavior
@@ -1155,7 +1155,7 @@ describe('SR-GCP-ARTIFACT-ACTIVATION-20261004 item 4 shared-dev artifact roundtr
       const failureHarness = createMockSharedDevHarness({
         opsJwtToken: opsJwt,
         driverJwtToken: driverJwt,
-        registrationCode: regCode,
+        activationToken: regCode,
         placardCreateStatus: 500,
         placardCreatePayload: {
           error: {

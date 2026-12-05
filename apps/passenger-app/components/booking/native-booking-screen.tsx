@@ -26,6 +26,7 @@ import {
   type PassengerBookingClient,
   type PassengerPaymentClient,
   BOOKING_PROPOSAL_REFRESH_MS,
+  earliestBookingTime,
   PassengerApiError,
   fromLocalDateTime,
   isBookingTimeAllowed,
@@ -39,6 +40,9 @@ import {
   withBookableTime,
 } from "@drts/passenger-client";
 import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
+import { PassengerScreenHeader } from "../application/passenger-screen-header";
+import { NativeBookingTimePicker } from "./native-booking-time-picker";
+import { readWithTimeout } from "../../lib/native/read-with-timeout";
 
 type Field = "origin" | "destination";
 type Quote = Extract<FareQuoteResponse, { serviceAreaResult: "serviceable" }>;
@@ -47,7 +51,7 @@ interface Draft {
   origin: ResolvedAddressPayload | null;
   destination: ResolvedAddressPayload | null;
   localTime: string;
-  /** The app proposed localTime and keeps it current until the passenger types one. */
+  /** The app keeps its proposed time current until the passenger selects one. */
   localTimeAuto?: boolean;
   serviceSelection?: PassengerServiceSelection;
 }
@@ -88,11 +92,13 @@ function Button({
   id,
   label,
   disabled = false,
+  primary = false,
   onPress,
 }: {
   id: string;
   label: string;
   disabled?: boolean;
+  primary?: boolean;
   onPress(): void | Promise<void>;
 }) {
   return (
@@ -102,10 +108,14 @@ function Button({
       accessibilityLabel={label}
       disabled={disabled}
       accessibilityState={{ disabled }}
-      style={[styles.button, disabled ? styles.disabled : null]}
+      style={[
+        styles.button,
+        primary && styles.primaryButton,
+        disabled && styles.disabled,
+      ]}
       onPress={onPress}
     >
-      <Text style={styles.text}>{label}</Text>
+      <Text style={[styles.text, primary && styles.primaryText]}>{label}</Text>
     </Pressable>
   );
 }
@@ -160,6 +170,7 @@ export function NativeBookingScreen({
   const [methods, setMethods] = useState<PassengerPaymentMethod[]>([]);
   const [selected, setSelected] = useState("");
   const [draft, setDraft] = useState<Draft>(EMPTY);
+  const [selectingTime, setSelectingTime] = useState(false);
   const [queries, setQueries] = useState({ origin: "", destination: "" });
   const [candidates, setCandidates] = useState<
     Record<Field, GeocodeCandidate[]>
@@ -167,7 +178,7 @@ export function NativeBookingScreen({
   const [quote, setQuote] = useState<Quote>();
   const [checked, setChecked] = useState(false);
   const [feeExpanded, setFeeExpanded] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [recovering, setRecovering] = useState(false);
   const [created, setCreated] = useState<Ride>();
@@ -195,6 +206,7 @@ export function NativeBookingScreen({
   }
   function clearIdentity() {
     pending.current = null;
+    setSelectingTime(false);
     setRecovering(false);
     setQuote(undefined);
     setChecked(false);
@@ -224,12 +236,14 @@ export function NativeBookingScreen({
     const ticket = begin();
     if (ticket === null) return;
     try {
-      const [me, fares, configuration, cards] = await Promise.all([
-        client.getAccount(),
-        client.getFares(),
-        client.getSettings(),
-        paymentClient.getMethods(),
-      ]);
+      const [me, fares, configuration, cards] = await readWithTimeout(
+        Promise.all([
+          client.getAccount(),
+          client.getFares(),
+          client.getSettings(),
+          paymentClient.getMethods(),
+        ]),
+      );
       if (!live(ticket)) return;
       if (
         !me.account.drtsPassengerId ||
@@ -250,7 +264,9 @@ export function NativeBookingScreen({
       setQuote(undefined);
       setChecked(false);
     } catch (reason) {
-      await report(ticket, reason);
+      if (reason instanceof PassengerApiError && reason.status === 401)
+        await report(ticket, reason);
+      else if (live(ticket)) setError("暫時無法載入預約資料，請重試。");
     } finally {
       finish(ticket);
     }
@@ -618,6 +634,21 @@ export function NativeBookingScreen({
       ? !!account.contactPhone && account.contactPhoneVerified
       : !!(account.contactPhone || account.verifiedPhone));
   const disabled = busy || recovering || created !== undefined;
+  if (selectingTime && settings && draft.localTime) {
+    return (
+      <NativeBookingTimePicker
+        localTime={draft.localTime}
+        settings={settings}
+        now={now}
+        onCancel={() => setSelectingTime(false)}
+        onConfirm={(localTime) => {
+          changeDraft({ ...draft, localTime, localTimeAuto: false });
+          setError("");
+          setSelectingTime(false);
+        }}
+      />
+    );
+  }
   const fees = fare && (
     <View testID="booking-fee-rows" style={styles.card}>
       <Text style={styles.note}>
@@ -638,11 +669,12 @@ export function NativeBookingScreen({
       </Text>
     </View>
   );
-  return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      <Text accessibilityRole="header" style={styles.heading}>
-        預約叫車
-      </Text>
+  const content = (
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
       <Text testID="booking-reservation-only" style={styles.note}>
         本服務僅提供預約叫車。
       </Text>
@@ -652,16 +684,22 @@ export function NativeBookingScreen({
         </Text>
       )}
       {busy && (
-        <View testID="booking-loading">
-          <ActivityIndicator />
-          <Text style={styles.note}>正在讀取或確認預約資料…</Text>
+        <View
+          testID="booking-loading"
+          accessibilityRole="progressbar"
+          style={[styles.card, styles.loading]}
+        >
+          <ActivityIndicator color={p5.brand} />
+          <Text style={styles.note}>
+            {ready ? "正在處理預約資料…" : "正在載入預約資料…"}
+          </Text>
         </View>
       )}
       {error && (
         <Text
           testID="booking-error"
           accessibilityRole="alert"
-          style={styles.note}
+          style={styles.error}
         >
           {error}
         </Text>
@@ -677,18 +715,16 @@ export function NativeBookingScreen({
           />
         </View>
       ) : !ready ? (
-        <Button
-          id="booking-reload"
-          label="重新讀取預約資料"
-          disabled={busy}
-          onPress={load}
-        />
+        !busy && (
+          <Button id="booking-reload" label="重新載入預約資料" onPress={load} />
+        )
       ) : !acknowledged && !recovering ? (
         <>
           {fees}
           <Button
             id="booking-acknowledge-fees"
             label="我已閱讀費用說明"
+            primary
             disabled={busy}
             onPress={acknowledge}
           />
@@ -714,25 +750,6 @@ export function NativeBookingScreen({
                 聯絡手機尚未驗證。
               </Text>
             )}
-          {map.status === "ready" ? (
-            <View testID="booking-map">
-              {map.render({
-                origin: draft.origin,
-                destination: draft.destination,
-                disabled,
-                onPick: address,
-              })}
-              {map.kind === "synthetic" && (
-                <Text testID="booking-map-demo" style={styles.note}>
-                  地圖為模擬示意。
-                </Text>
-              )}
-            </View>
-          ) : (
-            <Text testID="booking-map-unavailable" style={styles.note}>
-              原生地圖尚未提供，此步驟略過；仍可搜尋及選擇地址。
-            </Text>
-          )}
           {(["origin", "destination"] as const).map((field) => (
             <View key={field} style={styles.card}>
               <Text style={styles.text}>
@@ -743,6 +760,10 @@ export function NativeBookingScreen({
                 accessibilityLabel={
                   field === "origin" ? "上車地址" : "下車地址"
                 }
+                placeholder={
+                  field === "origin" ? "輸入上車地址" : "輸入下車地址"
+                }
+                placeholderTextColor={p5.mut}
                 value={queries[field]}
                 editable={!disabled}
                 onChangeText={(value) => queryChanged(field, value)}
@@ -770,19 +791,51 @@ export function NativeBookingScreen({
               ))}
             </View>
           ))}
-          <TextInput
-            testID="booking-time"
-            accessibilityLabel="預約時間 YYYY-MM-DDTHH:mm"
-            value={draft.localTime}
-            editable={!disabled}
-            onChangeText={(localTime) =>
-              changeDraft({ ...draft, localTime, localTimeAuto: false })
-            }
-            style={styles.input}
-          />
-          <Text testID="booking-lead-policy" style={styles.note}>
-            請至少提前 {settings.minLeadTimeMinutes} 分鐘預約。
-          </Text>
+          <View style={styles.card}>
+            <Text style={styles.text}>預約時間</Text>
+            <Pressable
+              testID="booking-time"
+              accessibilityRole="button"
+              accessibilityLabel={`選擇預約時間，目前 ${draft.localTime.replace("T", " ")}`}
+              accessibilityState={{ disabled }}
+              disabled={disabled}
+              onPress={() => setSelectingTime(true)}
+              style={[
+                styles.button,
+                styles.timeButton,
+                disabled && styles.disabled,
+              ]}
+            >
+              <Text testID="booking-time-value" style={styles.text}>
+                {draft.localTime.replace("T", " ")}
+              </Text>
+              <Text style={styles.timeAction}>更改</Text>
+            </Pressable>
+            <Text testID="booking-lead-policy" style={styles.note}>
+              最早可預約{" "}
+              {earliestBookingTime(settings, now()).replace("T", " ")}
+              （需提前 {settings.minLeadTimeMinutes} 分鐘）
+            </Text>
+          </View>
+          {map.status === "ready" ? (
+            <View testID="booking-map">
+              {map.render({
+                origin: draft.origin,
+                destination: draft.destination,
+                disabled,
+                onPick: address,
+              })}
+              {map.kind === "synthetic" && (
+                <Text testID="booking-map-demo" style={styles.note}>
+                  地圖為模擬示意。
+                </Text>
+              )}
+            </View>
+          ) : (
+            <Text testID="booking-map-unavailable" style={styles.note}>
+              地圖暫時無法使用，仍可搜尋地址。
+            </Text>
+          )}
           <Pressable
             testID="booking-wheelchair-requirement"
             accessibilityRole="checkbox"
@@ -808,13 +861,14 @@ export function NativeBookingScreen({
           </Text>
           <Button
             id="booking-fee-expand"
-            label={feeExpanded ? "收合完整費用" : "展開完整費用"}
+            label={feeExpanded ? "收合費用說明" : "查看費用與優惠說明"}
             onPress={() => setFeeExpanded((value) => !value)}
           />
           {feeExpanded && !quote && fees}
           <Button
             id="booking-quote"
-            label="試算並確認預約"
+            label="下一步"
+            primary
             disabled={
               disabled ||
               !draft.origin ||
@@ -850,7 +904,7 @@ export function NativeBookingScreen({
             >
               <View testID="booking-e19b" style={styles.sheet}>
                 <Text accessibilityRole="header" style={styles.heading}>
-                  確認預約 E-19b
+                  確認預約
                 </Text>
                 <Text testID="booking-confirm-route" style={styles.text}>
                   {draft.origin?.address} → {draft.destination?.address}
@@ -973,6 +1027,19 @@ export function NativeBookingScreen({
       />
     </ScrollView>
   );
+  return (
+    <View style={styles.screen}>
+      <PassengerScreenHeader
+        title="預約叫車"
+        action={{
+          testID: "app-nav-account",
+          label: "我的帳號",
+          onPress: () => navigate(onAccount),
+        }}
+      />
+      {content}
+    </View>
+  );
 }
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: p5.bg },
@@ -980,7 +1047,16 @@ const styles = StyleSheet.create({
   heading: { fontSize: 22, fontWeight: "700", color: p5.ink },
   text: { fontSize: 16, color: p5.ink },
   note: { fontSize: 14, color: p5.mut },
+  error: {
+    fontSize: 14,
+    color: p5.danger,
+    backgroundColor: p5.dangerBg,
+    padding: 12,
+    borderRadius: 10,
+  },
+  loading: { flexDirection: "row", alignItems: "center" },
   card: {
+    backgroundColor: p5.surface,
     padding: 12,
     gap: 8,
     borderWidth: 1,
@@ -989,13 +1065,30 @@ const styles = StyleSheet.create({
   },
   button: {
     padding: 12,
+    minHeight: 44,
+    justifyContent: "center",
+    backgroundColor: p5.surface,
     borderWidth: 1,
     borderColor: p5.line,
     borderRadius: 8,
   },
+  primaryButton: {
+    backgroundColor: p5.brand,
+    borderColor: p5.brand,
+    alignItems: "center",
+  },
+  primaryText: { color: p5.surface, fontWeight: "700" },
+  timeButton: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 8,
+  },
+  timeAction: { color: p5.brand, fontSize: 14, fontWeight: "700" },
   disabled: { opacity: 0.45 },
   input: {
     padding: 12,
+    minHeight: 48,
     borderWidth: 1,
     borderColor: p5.line,
     borderRadius: 8,

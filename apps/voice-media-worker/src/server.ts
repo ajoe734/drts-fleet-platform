@@ -3,16 +3,50 @@ import { isStrictVoiceMediaEnvironment } from "./server/environment";
 import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
 import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
-import { composeVoiceDialogueProvider } from "./dialogue/dialogue-provider-composition";
+import {
+  composeVoiceDialogueProvider,
+  composeNativeVoiceDuplexSessionFactory,
+} from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
+import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
 import type {
   RecordingContinuationSource,
   RecordingContinuationJournal,
 } from "./recording/recording-continuation";
 import type { VoiceCallAuthorityVerifier } from "./server/call-authority";
+import type { RecordingConfirmationLedger } from "./recording/confirmed-manifest";
+import { attachAuthorizedPbxRecording } from "./server/pbx-recording-attachment";
+import { createPbxCallAuthorityVerifierFromEnv } from "./pbx/pbx-call-authority-verifier";
+import { createPbxGatewayFromEnv } from "./pbx/pbx-gateway";
+import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
+import {
+  createNativeBookingEligibilityAuthority,
+  createNativeBookingReadbackAuthority,
+  createNativeBookingReceiptRenderer,
+  createNativeBookingStatusAuthority,
+  createNativePassengerNarrationRenderer,
+  type NativeBookingWavRenderer,
+} from "./server/native-booking-output";
+import { createNativeDialogueInputStarter } from "./server/native-dialogue-input";
+import type { VoiceDialogueProvider } from "./dialogue/voice-dialogue-provider";
+import { createPbxBookingReadbackPlayer } from "./server/pbx-booking-readback";
+import { createPbxBookingCompleter } from "./server/pbx-booking-completion";
+import { attachPbxRecordingConsent, createPbxCallbackPort } from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
+import {
+  attachNativeVoiceCallBridge,
+  composeNativeVoiceRoute,
+  createPbxNativeAttachGate,
+  type NativeVoiceOutputAuthority,
+  type NativeVoiceReadbackPlayer,
+} from "./server/native-voice-route";
+import type { VoiceMediaOutputFence } from "./media/output-fence";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceTransportFactory,
+} from "./providers/native-voice/duplex-transport";
 
 /** The same canonical resolver consumed by main and socket-free composition. */
 export function createVoiceSessionBindingResolver(
@@ -40,6 +74,9 @@ export function createVoiceSessionBindingResolver(
       return {
         voiceSessionId: session.voiceSessionId,
         resourceScopeId: session.resourceScopeId,
+        ...(session.providerAccountId
+          ? { providerAccountId: session.providerAccountId }
+          : {}),
         brandId: recordingContext.brandId,
         callId: recordingContext.callId,
         routeProfileVersion: session.routeProfileVersion,
@@ -53,14 +90,53 @@ export function createVoiceSessionBindingResolver(
 async function main(
   options: {
     recordingSource?: RecordingContinuationSource;
+    recordingConfirmationLedger?: RecordingConfirmationLedger;
     callAuthorityVerifier?: VoiceCallAuthorityVerifier;
+    nativeVoiceOutputAuthority?: NativeVoiceOutputAuthority;
+    nativeVoiceReadbackPlayer?: NativeVoiceReadbackPlayer;
+    nativeBookingWavRenderer?: NativeBookingWavRenderer;
+    nativeDialogueProvider?: () => VoiceDialogueProvider;
+    /** Builds this call's own native (speech-to-speech) duplex session
+     * for `attachNativeVoiceCallBridge` below. Absent in every real
+     * invocation of `main()` today -- no verified native-voice provider
+     * account or real network transport exists yet (UV-EXEC-027/028; see
+     * `./providers/native-voice/openai-realtime-duplex-session.ts`'s own
+     * doc) -- which keeps the native route off regardless of
+     * `VOICE_NATIVE_ROUTE_ENABLED`. Tests inject a fake transport through
+     * this same seam to exercise the real `PbxGateway` ->
+     * `NativeVoiceCallRoute` wiring below, the same convention
+     * `callAuthorityVerifier` already uses. */
+    nativeVoiceDuplexSessionFactory?: (
+      sessionId: string,
+      fence: VoiceMediaOutputFence,
+    ) => NativeAudioDuplexSession;
+    /** A real network transport for `composeNativeVoiceDuplexSessionFactory`
+     * (`./dialogue/dialogue-provider-composition.ts`) to build the above
+     * factory from, when `nativeVoiceDuplexSessionFactory` itself is not
+     * directly supplied. Absent in every real invocation of `main()`
+     * today -- see that composition function's own doc for why -- which
+     * keeps its result `undefined` there regardless of any
+     * `VOICE_NATIVE_REALTIME_API_KEY`/`VOICE_NATIVE_REALTIME_URL`
+     * configuration. Tests inject an in-memory transport through this
+     * same seam. */
+    nativeVoiceTransportFactory?: NativeVoiceTransportFactory;
   } = {},
 ) {
   const composition = composeVoiceMediaProviders();
   // Opt-in, fail-closed-when-absent (see
   // ./server/voice-api-client-factory.ts) -- `undefined` in every
   // environment this worker runs in today.
-  const voiceApiClient = createVoiceApiClient();
+  const voiceApiClient = createVoiceApiClient(
+    process.env,
+    (sessionId, token, signal) =>
+      pbxGateway
+        ?.activateAuthorizedRecording(sessionId, token, signal)
+        .catch(() => {
+          console.warn(
+            "[voice-media-worker] Recording authority could not be applied",
+          );
+        }),
+  );
   // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real consumer
   // `MediaWorkerServer.admitSession`'s `POST /sessions` handler now calls
   // to resolve a `VoiceSessionBinding` for a call-authority-admitted
@@ -123,9 +199,78 @@ async function main(
             ),
         }
       : undefined;
+
+  // UV-PBX-002: the real production `VoiceCallAuthorityVerifier` --
+  // delegates to apps/api's `VoicePbxAdmissionService` over the network
+  // (see ./pbx/pbx-call-authority-verifier.ts), authenticated with this
+  // worker's own workload identity token (`createVoiceApiClient`), since
+  // this worker holds no signing-key material of its own. `undefined`
+  // whenever `VOICE_API_BASE_URL` is not configured, same
+  // fail-closed-unless-configured convention every other provider
+  // composition in this file already follows.
+  const callAuthorityVerifier =
+    options.callAuthorityVerifier ?? createPbxCallAuthorityVerifierFromEnv();
+
+  // UV-PBX-002: the real ARI/Stasis/ExternalMedia entry point -- connects
+  // Asterisk's ARI event stream to `StasisCallController`, issues the
+  // matching ARI REST actions, and dials out each call's own
+  // ExternalMedia WebSocket once its correlation is confirmed.
+  // `undefined` whenever the ARI host/credentials or the admission API
+  // client are not configured (every environment this worker runs in
+  // today) -- this worker simply never receives any PBX traffic until
+  // the pilot GCE/Asterisk host is actually provisioned and pointed at
+  // it (UV-LIVE-002), same posture as every other unconfigured provider
+  // seam here.
+  const pbxGateway = createPbxGatewayFromEnv(
+    process.env,
+    async (sessionId, carrierLegId, token, isCurrent) =>
+      callAuthorityVerifier && recordingContinuation
+        ? attachAuthorizedPbxRecording(
+            callAuthorityVerifier,
+            recordingContinuation,
+            sessionId,
+            carrierLegId,
+            token,
+            isCurrent,
+          )
+        : undefined,
+    voiceApiClient,
+  );
+  const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
+  const recordingNotice =
+    pbxGateway && voiceApiClient && noticeDirectory
+      ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
+      : undefined;
+  const beforeNativeAttach = voiceApiClient
+    ? createPbxNativeAttachGate(voiceApiClient, recordingNotice)
+    : undefined;
+  pbxGateway?.on("ari_stream.error", (error: Error) => {
+    console.warn(
+      `[voice-media-worker] ARI event stream error: ${error.message}`,
+    );
+  });
+
+  // UV-REC-002 review `1302-rec-002-normal-worker-entry-gap.json`: this
+  // call previously only ever received `options.recordingSource` (always
+  // `undefined` outside a test), so `createVoiceRecordingContinuation`
+  // returned `undefined` here in every real deployment regardless of the
+  // GCS/journal configuration above, leaving the booking
+  // `recordAdmission`/`readAttachedAdmission`/`finalize` evidence chain in
+  // `./server/media-worker-server.ts` permanently unreachable too, not
+  // just the live audio-fork path. `createPbxRecordingContinuationSource`
+  // (`./recording/pbx-recording-source.ts`) is a real, non-test-only
+  // `RecordingContinuationSource` backed by this same `pbxGateway` --
+  // still fail-closed for `ingress`/`closure` (no fabricated
+  // authorization or closure exists upstream yet, see that module's own
+  // doc), but no longer `undefined` purely for lack of any real
+  // implementation at all.
+  const pbxRecordingSource =
+    !options.recordingSource && pbxGateway
+      ? createPbxRecordingContinuationSource(pbxGateway, recordingJournal)
+      : undefined;
   const recordingContinuation = createVoiceRecordingContinuation(
     process.env,
-    options.recordingSource,
+    options.recordingSource ?? pbxRecordingSource,
     recordingJournal,
   );
   const sessionComposer = new VoiceSessionComposer(
@@ -134,11 +279,204 @@ async function main(
     recordingContinuation,
   );
 
+  // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
+  // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
+  // events onto a per-session `NativeVoiceCallRoute` (see
+  // ./server/native-voice-route.ts's own doc). `options.
+  // nativeVoiceDuplexSessionFactory` is `undefined` in every real
+  // invocation of `main()` today, so `attachNativeVoiceCallBridge` always
+  // returns its no-op bridge here regardless of
+  // `nativeVoiceRouteDecision.enabled` -- the existing ASR/TTS
+  // `VoiceSessionComposer` path above stays the only route for every
+  // session.
+  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
+  // UV-NATIVE-002 review r4: this call site previously supplied no factory
+  // of its own at all -- `options.nativeVoiceDuplexSessionFactory` stayed
+  // `undefined` in every real invocation, so the native route had no way
+  // to ever actually create a session even if an operator set
+  // `VOICE_NATIVE_ROUTE_ENABLED=true`. `composeNativeVoiceDuplexSessionFactory`
+  // is this entry point's own explicit, testable composition seam instead
+  // -- still `undefined` in every real invocation today (no
+  // `nativeVoiceTransportFactory` is ever passed to `main()` outside a
+  // test), preserving the exact same unconfigured/unverified default.
+  const nativeVoiceDuplexSessionFactory =
+    options.nativeVoiceDuplexSessionFactory ??
+    composeNativeVoiceDuplexSessionFactory(
+      options.nativeVoiceTransportFactory
+        ? { transportFactory: options.nativeVoiceTransportFactory }
+        : {},
+    );
+  const recordingConfirmationLedger =
+    options.recordingConfirmationLedger ??
+    (voiceApiClient
+      ? ({
+          resolve: (credential, binding, ref) =>
+            voiceApiClient.readPbxRecordingConfirmation(
+              credential,
+              binding,
+              ref,
+            ),
+        } satisfies RecordingConfirmationLedger)
+      : undefined);
+  const renderBookingWav = options.nativeBookingWavRenderer;
+  const completeBooking =
+    pbxGateway &&
+    voiceApiClient &&
+    recordingContinuation &&
+    recordingConfirmationLedger &&
+    renderBookingWav
+      ? createPbxBookingCompleter(
+          pbxGateway.controller,
+          voiceApiClient,
+          recordingContinuation,
+          recordingConfirmationLedger,
+        )
+      : undefined;
+  const bookingReadbackPlayer =
+    options.nativeVoiceReadbackPlayer ??
+    (pbxGateway && voiceApiClient && completeBooking && renderBookingWav
+      ? createPbxBookingReadbackPlayer(
+          pbxGateway,
+          voiceApiClient,
+          completeBooking,
+          createNativeBookingReceiptRenderer(voiceApiClient, renderBookingWav),
+        )
+      : undefined);
+  const beginNativeDialogue =
+    sessionBindingResolver && voiceApiClient && options.nativeDialogueProvider
+      ? createNativeDialogueInputStarter(
+          sessionBindingResolver,
+          new VoiceCallTurnCoordinator(
+            options.nativeDialogueProvider,
+            undefined,
+            undefined,
+            true,
+            voiceApiClient,
+          ),
+        )
+      : undefined;
+  const fallbackOutput = options.nativeVoiceOutputAuthority;
+  const statusAuthority =
+    voiceApiClient && renderBookingWav && beginNativeDialogue
+      ? createNativeBookingStatusAuthority(voiceApiClient, renderBookingWav)
+      : undefined;
+  const readbackAuthority =
+    voiceApiClient &&
+    renderBookingWav &&
+    bookingReadbackPlayer &&
+    beginNativeDialogue
+      ? createNativeBookingReadbackAuthority(voiceApiClient, renderBookingWav)
+      : undefined;
+  const eligibilityAuthority =
+    voiceApiClient && renderBookingWav && beginNativeDialogue
+      ? createNativeBookingEligibilityAuthority(
+          voiceApiClient,
+          renderBookingWav,
+        )
+      : undefined;
+  const renderPassengerNarration =
+    voiceApiClient && renderBookingWav && beginNativeDialogue
+      ? createNativePassengerNarrationRenderer(voiceApiClient, renderBookingWav)
+      : undefined;
+  const nativeOutput: NativeVoiceOutputAuthority | undefined = fallbackOutput
+    ? async (request, signal) => {
+        if (
+          request.proposals.some(
+            ({ proposal }) => proposal.name === "prepare_booking_readback",
+          )
+        ) {
+          if (
+            !pbxGateway?.controller.bookingPlaybackContext(request.sessionId)
+              ?.disclosureReady
+          )
+            return undefined;
+          return readbackAuthority?.(request, signal);
+        }
+        if (
+          request.proposals.some(
+            ({ proposal }) => proposal.name === "check_booking_eligibility",
+          )
+        ) {
+          return eligibilityAuthority?.(request, signal);
+        }
+        if (
+          request.proposals.some(
+            ({ proposal }) => proposal.name === "get_bound_booking_status",
+          )
+        ) {
+          return statusAuthority?.(request, signal);
+        }
+        return fallbackOutput(request, signal);
+      }
+    : undefined;
+  const nativeVoiceBridge = pbxGateway
+    ? attachNativeVoiceCallBridge(pbxGateway, {
+        decision:
+          nativeVoiceRouteDecision.enabled && !nativeOutput
+            ? {
+                enabled: false,
+                reason:
+                  "Native output requires the application's authoritative audio renderer.",
+              }
+            : nativeVoiceRouteDecision,
+        ...(nativeOutput ? { outputAuthority: nativeOutput } : {}),
+        ...(bookingReadbackPlayer
+          ? { playReadback: bookingReadbackPlayer }
+          : {}),
+        ...(beginNativeDialogue
+          ? { beginDialogueInput: beginNativeDialogue }
+          : {}),
+        ...(renderPassengerNarration ? { renderPassengerNarration } : {}),
+        ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
+        ...(nativeVoiceDuplexSessionFactory
+          ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
+          : {}),
+      })
+    : undefined;
+  const callbackDirectory = process.env.VOICE_PBX_CALLBACK_NOTICE_DIR?.trim();
+  const closeHandoffWorker = pbxGateway && voiceApiClient
+    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient,
+        callbackDirectory ? createPbxCallbackPort(voiceApiClient, callbackDirectory) : undefined)
+    : undefined;
+
   const server = new MediaWorkerServer({
+    pbxStatus: pbxGateway
+      ? () => {
+          const status = pbxGateway.status;
+          return {
+            ...status,
+            pendingCarrierWork:
+              status.pendingCarrierWork ||
+              (pbxRecordingSource?.hasPendingPersistence ?? false),
+          };
+        }
+      : undefined,
+    drainPbx: pbxGateway
+      ? async (timeoutMs) => {
+          try {
+            return await pbxGateway.drain(
+              timeoutMs,
+              () => pbxRecordingSource?.hasPendingPersistence ?? false,
+            );
+          } finally {
+            try {
+              closeHandoffWorker?.();
+            } finally {
+              try {
+                nativeVoiceBridge?.close();
+              } finally {
+                pbxGateway.stop();
+              }
+            }
+          }
+        }
+      : undefined,
     sessionComposer,
     sessionBindingResolver,
     recordingContinuation,
-    callAuthorityVerifier: options.callAuthorityVerifier,
+    recordingCheckpointPublisher: voiceApiClient,
+    recordingConfirmationLedger,
+    callAuthorityVerifier,
     voiceRuntimeProductionCapable: composition.productionCapable,
     voiceRuntimeNotCapableReason: composition.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
@@ -171,10 +509,23 @@ async function main(
         "(see ./dialogue/dialogue-provider-composition.ts).",
     );
   }
-  if (!options.callAuthorityVerifier)
+  if (!callAuthorityVerifier)
     console.warn(
       "[voice-media-worker] No call-authority verifier is configured; admission and finalization remain unavailable until the external call/line authority is supplied.",
     );
+  if (!pbxGateway)
+    console.warn(
+      "[voice-media-worker] No PBX/ARI gateway is configured; this worker will never receive ARI events or ExternalMedia connections until VOICE_PBX_ARI_HTTP_BASE_URL/VOICE_PBX_ARI_WS_BASE_URL/VOICE_PBX_ARI_USERNAME/VOICE_PBX_ARI_PASSWORD/VOICE_PBX_STASIS_APP_NAME/VOICE_PBX_CARRIER_ENDPOINT_NAME/VOICE_PBX_NEGOTIATED_FORMAT and VOICE_API_BASE_URL are all configured.",
+    );
+  if (!nativeVoiceRouteDecision.enabled) {
+    console.warn(
+      `[voice-media-worker] Native audio route disabled: ${nativeVoiceRouteDecision.reason}`,
+    );
+  } else if (!nativeVoiceDuplexSessionFactory) {
+    console.warn(
+      "[voice-media-worker] VOICE_NATIVE_ROUTE_ENABLED is 'true' but no native voice duplex-session factory is configured; the native audio route stays off until a verified provider account and real transport are wired (UV-EXEC-027/028).",
+    );
+  }
   console.warn(
     "[voice-media-worker] Bound dialogue turns use the first-party API for durable snapshots, ordered control events, location, qualification and immutable readback. " +
       "Provider/model/issuer/recording-fork/storage resources remain explicit configured or SIM boundaries; no playback completion or WebSocket close constitutes consent or recorder closure.",
@@ -203,6 +554,7 @@ async function main(
   process.on("SIGINT", () => void handleShutdown("SIGINT"));
 
   const port = await server.start();
+  pbxGateway?.start();
   console.log(
     `[voice-media-worker] Started on port ${port} (version: 0.1.0, env: ${process.env.NODE_ENV ?? "development"})`,
   );

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { redirectSystemPath } from "../../app/+native-intent";
 import {
@@ -57,5 +57,33 @@ describe("native driver approval deep link", () => {
   it("keeps unrelated links and routes intact", () => {
     const link = "drts-driver://trip?taskId=task-1";
     expect(redirectSystemPath({ path: link, initial: false })).toBe(link);
+  });
+});
+
+describe("review web activation", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["", "/review-driver"])("consumes the fragment once at the activation URL under %s", (basePath) => {
+    vi.stubEnv("EXPO_PUBLIC_REVIEW_DEMO", "true");
+    vi.stubEnv("EXPO_PUBLIC_REVIEW_BASE_PATH", basePath);
+    const pathname = basePath + path;
+    const location = { pathname, search: "", hash: "#token=" + token };
+    const replaceState = vi.fn(() => { location.hash = ""; });
+    vi.stubGlobal("window", { location, history: { state: null, replaceState } });
+
+    expect(takeDriverActivationToken()).toBe(token);
+    expect(replaceState).toHaveBeenCalledWith(null, "", pathname);
+    expect(takeDriverActivationToken()).toBeNull();
+  });
+
+  it("does not redeem fragments outside the review web build", () => {
+    vi.stubEnv("EXPO_PUBLIC_REVIEW_DEMO", "false");
+    vi.stubGlobal("window", {
+      location: { pathname: path, search: "", hash: "#token=" + token },
+    });
+    expect(takeDriverActivationToken()).toBeNull();
   });
 });

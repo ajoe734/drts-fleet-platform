@@ -52,6 +52,11 @@ export interface ReadbackPlan {
   templateVersion: "zh-TW-booking-v1";
   expectedDigit: "1";
   expiresAt: string;
+  /** Older stored plans predate the version bound at canonical preparation. */
+  sessionVersion?: number;
+  mediaEpoch?: number;
+  controlSequence?: number;
+  preparedAt?: string;
 }
 export class VoiceConfirmationError extends ApiRequestError {
   constructor(message: string) {
@@ -296,6 +301,10 @@ export class VoiceConfirmationService {
         confirmationId: randomUUID(),
         readbackPlaybackId: randomUUID(),
         snapshotHash: s.draft.snapshotHash,
+        sessionVersion: s.session.sessionVersion + 1,
+        mediaEpoch: f.controlCutoff.mediaEpoch,
+        controlSequence: f.controlCutoff.controlSequence,
+        preparedAt: new Date().toISOString(),
         expiresAt: new Date(
           Math.min(
             Date.now() + 120_000,
@@ -333,6 +342,96 @@ export class VoiceConfirmationService {
       await this.state(s, "readback_playing");
       return plan;
     });
+  }
+
+  async acceptRegisteredPbxCheckpoint(
+    credential: string,
+    voiceSessionId: string,
+    input: { confirmationId: string; checkpointId: string },
+  ): Promise<{ confirmationId: string; checkpointId: string }> {
+    const { confirmationId, checkpointId } = input;
+    requireGate(
+      this.access && credential.trim(),
+      "Confirmation adapter unavailable",
+    );
+    const authority = await this.access.authorize(credential, voiceSessionId);
+    const readFence = async () => {
+      const session = await this.repository.findSessionById(voiceSessionId);
+      const confirmation =
+        await this.repository.findConfirmationById(confirmationId);
+      requireGate(
+        session &&
+          confirmation?.voiceSessionId === voiceSessionId &&
+          session.leaseEpoch === authority.leaseEpoch &&
+          session.resourceScopeId === authority.resourceScopeId &&
+          session.providerAccountId === authority.providerAccountId &&
+          confirmation.leaseEpoch === session.leaseEpoch,
+        "Confirmation authority is stale",
+      );
+      const fence: ConfirmationFence = {
+        voiceSessionId,
+        intentId: confirmation.intentId,
+        sessionVersion: session.sessionVersion,
+        draftVersion: confirmation.draftVersion,
+        inputEpoch: session.inputEpoch,
+        leaseEpoch: session.leaseEpoch,
+        controlCutoff: {
+          mediaEpoch: confirmation.mediaEpoch,
+          controlSequence: session.lastAppliedControlSequence,
+        },
+      };
+      return { fence, session, confirmation };
+    };
+    const requireAccepted = async (
+      current: Awaited<ReturnType<typeof readFence>>,
+    ) => {
+      const checkpoint = await this.evidence.requireCheckpoint(
+        credential,
+        current.session.callId,
+        checkpointId,
+      );
+      await this.locked(current.fence, authority, async (locked) => {
+        const confirmed = locked.confirmation;
+        requireGate(
+          confirmed?.state === "accepted" &&
+            confirmed.confirmationId === confirmationId &&
+            checkpoint.checkpointId === checkpointId &&
+            confirmed.recordingCheckpointId === checkpoint.checkpointId &&
+            confirmed.inputEpoch === current.fence.inputEpoch &&
+            confirmed.mediaEpoch === current.fence.controlCutoff.mediaEpoch &&
+            confirmed.controlSequence ===
+              current.fence.controlCutoff.controlSequence &&
+            object(confirmed.evidence).checkpointManifestHash ===
+              checkpoint.manifestHash &&
+            Date.parse(confirmed.expiresAt) > Date.now(),
+          "Accepted checkpoint is no longer current",
+        );
+        await this.cutoff(locked, current.fence);
+      });
+    };
+    const current = await readFence();
+    if (current.confirmation.state === "accepted") {
+      await requireAccepted(current);
+    } else {
+      try {
+        await this.accept(credential, {
+          ...current.fence,
+          confirmationId,
+          checkpointId,
+        });
+      } catch (error) {
+        // A lost acknowledgement or concurrent request is recoverable only
+        // by reading the same accepted confirmation and immutable checkpoint.
+        const observed = await readFence();
+        if (
+          observed.confirmation.state !== "accepted" ||
+          observed.confirmation.recordingCheckpointId !== checkpointId
+        )
+          throw error;
+        await requireAccepted(observed);
+      }
+    }
+    return { confirmationId, checkpointId };
   }
 
   /** Download/checksum/ledger verification occurs outside the database lock;

@@ -62,6 +62,19 @@ export const voiceToolProposalSchema = z.discriminatedUnion("name", [
       args: z.object({}).strict(),
     })
     .strict(),
+  /**
+   * UV-RAG-002: read-only passenger service-policy lookup. `args` carries
+   * only `query` -- `.strict()` rejects any model-supplied tenantId/lineId/
+   * orderId or other scope/identity field outright; the trusted scope is
+   * always derived server-side from the already-verified call session
+   * (see `VoiceDomainToolPorts`'s own doc), never from tool arguments.
+   */
+  z
+    .object({
+      name: z.literal("search_service_knowledge"),
+      args: z.object({ query: text }).strict(),
+    })
+    .strict(),
   z
     .object({
       name: z.literal("request_handoff"),
@@ -132,6 +145,66 @@ export type VoiceDialogueOutput = z.infer<typeof voiceDialogueOutputSchema>;
 export type VoiceToolProposal = z.infer<typeof voiceToolProposalSchema>;
 
 const label = z.string().min(1).max(500);
+export const voicePbxRecordedDisclosureSchema = z
+  .object({
+    captureId: z.string().uuid(),
+    carrierLegId: z.string().uuid(),
+    carrierChannelId: label,
+    asteriskId: label,
+    markerId: z.string().uuid(),
+    consentSourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+    audioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    disclosureTextVersion: label,
+    mediaEpoch: z.number().int().nonnegative(),
+    controlSequence: z.number().int().nonnegative().max(2_147_483_646),
+    sessionVersion: z.number().int().nonnegative().max(2_147_483_646),
+    captureStartedAt: z.string().regex(voiceDatetimeUtcRegex),
+    playbackCompletedAt: z.string().regex(voiceDatetimeUtcRegex),
+    startMs: z.number().int().nonnegative(),
+    endMs: z.number().int().positive().max(900_000),
+  })
+  .strict();
+
+export type VoicePbxRecordedDisclosure = z.infer<
+  typeof voicePbxRecordedDisclosureSchema
+>;
+
+export const voicePbxBookingReadbackEvidenceSchema = z
+  .object({
+    confirmationId: z.string().uuid(),
+    readbackPlaybackId: z.string().uuid(),
+    snapshotHash: z.string().regex(/^[a-f0-9]{64}$/),
+    readbackScriptHash: z.string().regex(/^[a-f0-9]{64}$/),
+    audioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    mediaEpoch: z.number().int().nonnegative(),
+    controlSequence: z.number().int().nonnegative().max(2_147_483_645),
+    sessionVersion: z.number().int().nonnegative().max(2_147_483_645),
+    inputEpoch: z.number().int().nonnegative(),
+    captureId: z.string().uuid(),
+    carrierLegId: z.string().uuid(),
+    carrierChannelId: label,
+    asteriskId: label,
+    markerId: z.string().uuid(),
+    captureStartedAt: z.string().regex(voiceDatetimeUtcRegex),
+    playbackCompletedAt: z.string().regex(voiceDatetimeUtcRegex),
+    readbackStartMs: z.number().int().nonnegative(),
+    readbackEndMs: z.number().int().positive(),
+    recordedThroughMs: z.number().int().positive().max(900_000),
+    answer: z
+      .object({
+        sourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+        occurredAt: z.string().regex(voiceDatetimeUtcRegex),
+        durationMs: z.number().int().positive(),
+        digit: z.literal("1"),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type VoicePbxBookingReadbackEvidence = z.infer<
+  typeof voicePbxBookingReadbackEvidenceSchema
+>;
+
 export const voiceToolResultSchemas = {
   resolve_location: z
     .object({
@@ -168,6 +241,10 @@ export const voiceToolResultSchemas = {
           templateVersion: z.literal("zh-TW-booking-v1"),
           expectedDigit: z.literal("1"),
           expiresAt: z.string().regex(voiceDatetimeUtcRegex),
+          sessionVersion: z.number().int().nonnegative().optional(),
+          mediaEpoch: z.number().int().nonnegative().optional(),
+          controlSequence: z.number().int().nonnegative().optional(),
+          preparedAt: z.string().regex(voiceDatetimeUtcRegex).optional(),
         })
         .strict()
         .optional(),
@@ -179,6 +256,35 @@ export const voiceToolResultSchemas = {
     .object({ orderId: label, status: label })
     .strict()
     .nullable(),
+  /**
+   * SD docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md §5
+   * ("新設計示意"). `evidence` never carries a source URI, approver identity
+   * or internal management field -- only the bounded id/version/hash/
+   * effective-date/fact tuple a passenger-facing answer may cite.
+   * `correlationId` lets the audit trail (query/source versions/decision)
+   * be matched back to this exact response without exposing anything new.
+   */
+  search_service_knowledge: z
+    .object({
+      status: z.enum(["grounded", "no_answer", "conflict", "out_of_scope"]),
+      evidence: z
+        .array(
+          z
+            .object({
+              documentId: label,
+              version: z.number().int().nonnegative(),
+              sourceHash: label,
+              effectiveFrom: z.string().regex(voiceDatetimeUtcRegex),
+              effectiveTo: z.string().regex(voiceDatetimeUtcRegex).nullable(),
+              facts: z.array(z.string().min(1).max(2000)).min(1).max(5),
+            })
+            .strict(),
+        )
+        .max(5),
+      reason: z.string().min(1).max(200).optional(),
+      correlationId: z.string().min(1).max(200),
+    })
+    .strict(),
   request_handoff: z
     .object({
       status: z.enum(["queued", "connected", "unavailable"]),

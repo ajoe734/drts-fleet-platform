@@ -1,3 +1,4 @@
+import { applyFixtureBookingTime } from "../helpers/booking-time";
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -309,7 +310,7 @@ async function prepared(f: ReturnType<typeof fixture>) {
   const result = await mount(f);
   await selectAddress(result.r, "origin");
   await selectAddress(result.r, "destination");
-  await enter(result.r, "booking-time", FUTURE);
+  await applyFixtureBookingTime(result.r, FUTURE);
   return result;
 }
 async function confirm(f: ReturnType<typeof fixture>) {
@@ -320,6 +321,82 @@ async function confirm(f: ReturnType<typeof fixture>) {
 }
 
 describe("Native booking actual SDK and rendered reservation actions", () => {
+  it("uses the date and time picker, preserves the draft on back, and quotes the confirmed date", async () => {
+    const f = fixture();
+    const { r } = await mount(f);
+    await selectAddress(r, "origin");
+    await selectAddress(r, "destination");
+    const previous = text(r, "booking-time-value");
+
+    await press(r, "booking-time");
+    await press(r, "booking-time-hour-00");
+    await press(r, "booking-time-minute-00");
+    expect(button(r, "booking-time-confirm").disabled).toBe(true);
+    expect(exists(r, "booking-time-error")).toBe(true);
+    await press(r, "booking-time-day-1");
+    expect(button(r, "booking-time-confirm").disabled).toBe(false);
+    await press(r, "booking-time-back");
+    expect(text(r, "booking-time-value")).toBe(previous);
+    expect(text(r, "booking-origin-selected")).toBe("Captured pickup");
+
+    const base = new Date(f.clock.value);
+    const nextMonth = new Date(
+      base.getFullYear(),
+      base.getMonth() + 1,
+      7,
+      13,
+      25,
+    );
+    const localTime = toLocalDateTime(nextMonth.toISOString());
+    await press(r, "booking-time");
+    await press(r, "booking-time-other-date");
+    await press(r, "booking-time-month-next");
+    await press(r, `booking-time-date-${localTime.slice(0, 10)}`);
+    await press(r, "booking-time-hour-13");
+    await press(r, "booking-time-minute-25");
+    await press(r, "booking-time-confirm");
+    expect(text(r, "booking-time-value")).toBe(localTime.replace("T", " "));
+    expect(text(r, "booking-destination-selected")).toBe("Captured dropoff");
+    await press(r, "booking-quote");
+    const request = JSON.parse(calls(f, "quotes")[0]?.options.body ?? "{}");
+    expect(request.scheduledAt).toBe(nextMonth.toISOString());
+  });
+
+  it("checks the clock again before accepting a time that became too early", async () => {
+    const f = fixture();
+    const { r } = await mount(f);
+    const previous = text(r, "booking-time-value");
+    await press(r, "booking-time");
+    expect(button(r, "booking-time-confirm").disabled).toBe(false);
+    f.clock.value += 10 * 60_000;
+    await press(r, "booking-time-confirm");
+    expect(button(r, "booking-time-confirm").disabled).toBe(true);
+    expect(exists(r, "booking-time-error")).toBe(true);
+    expect(calls(f, "quotes")).toHaveLength(0);
+    await press(r, "booking-time-back");
+    expect(text(r, "booking-time-value")).toBe(previous);
+  });
+
+  it("accepts a manually selected time exactly at the API lead and quotes it unchanged", async () => {
+    const f = fixture();
+    f.clock.value = new Date(2026, 9, 14, 16).getTime();
+    const { r } = await mount(f);
+    await selectAddress(r, "origin");
+    await selectAddress(r, "destination");
+    expect(text(r, "booking-lead-policy")).toContain("2026-10-14 16:30");
+    expect(text(r, "booking-time-value")).toBe("2026-10-14 16:35");
+
+    await press(r, "booking-time");
+    await press(r, "booking-time-minute-25");
+    expect(button(r, "booking-time-confirm").disabled).toBe(true);
+    await press(r, "booking-time-minute-30");
+    expect(button(r, "booking-time-confirm").disabled).toBe(false);
+    await press(r, "booking-time-confirm");
+    await press(r, "booking-quote");
+    const request = JSON.parse(calls(f, "quotes")[0]?.options.body ?? "{}");
+    expect(request.scheduledAt).toBe(new Date(2026, 9, 14, 16, 30).toISOString());
+  });
+
   it("loads actual account/fares/settings/cards with a loading state and no invented endpoint", async () => {
     const gate = deferred<FetchResponse>();
     const f = fixture(async (path) =>
@@ -327,6 +404,7 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     );
     const { r } = await mount(f);
     expect(exists(r, "booking-loading")).toBe(true);
+    expect(exists(r, "booking-reload")).toBe(false);
     await act(async () => {
       gate.resolve(
         ok({ min_lead_time_minutes: 30, require_sms_verification: false }),
@@ -337,6 +415,34 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     expect(new Set(f.calls.map((c) => c.path))).toEqual(
       new Set(["me", "fares", "settings", "payment-methods"]),
     );
+  });
+  it("offers retry after a stalled startup read and ignores the old result", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = deferred<FetchResponse>();
+      let attempts = 0;
+      const f = fixture(async (path) =>
+        path === "settings" && ++attempts === 1 ? gate.promise : undefined,
+      );
+      const { r } = await mount(f);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(exists(r, "booking-loading")).toBe(false);
+      expect(text(r, "booking-error")).toBe("暫時無法載入預約資料，請重試。");
+      await press(r, "booking-reload");
+      expect(exists(r, "booking-origin-query")).toBe(true);
+      const leadPolicy = text(r, "booking-lead-policy");
+      expect(attempts).toBe(2);
+      await act(async () => {
+        gate.resolve(
+          ok({ min_lead_time_minutes: 120, require_sms_verification: true }),
+        );
+      });
+      expect(text(r, "booking-lead-policy")).toBe(leadPolicy);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("requires real settings and retries the actual load when configuration is unavailable", async () => {
     let attempts = 0;
@@ -454,7 +560,7 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
       JSON.parse(calls(f, "geo/reverse")[0]?.options.body ?? "{}"),
     ).toEqual({ location: { lat: 0, lng: 121 }, surface: "passenger_entry" });
     await selectAddress(r, "destination");
-    await enter(r, "booking-time", FUTURE);
+    await applyFixtureBookingTime(r, FUTURE);
     await press(r, "booking-quote");
     expect(
       JSON.parse(calls(f, "quotes")[0]?.options.body ?? "{}").originLat,
@@ -496,7 +602,7 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     async (localTime) => {
       const f = fixture();
       const { r } = await prepared(f);
-      await enter(r, "booking-time", localTime);
+      await applyFixtureBookingTime(r, localTime);
       await press(r, "booking-quote");
       expect(calls(f, "quotes")).toHaveLength(0);
       expect(text(r, "booking-error")).toContain("有效預約時間");
@@ -603,7 +709,7 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     const { r } = await confirm(f);
     await press(r, "booking-modify");
     expect(exists(r, "booking-e19b")).toBe(false);
-    await enter(r, "booking-time", "2099-10-11T13:00");
+    await applyFixtureBookingTime(r, "2099-10-11T13:00");
     await press(r, "booking-quote");
     expect(button(r, "booking-submit").disabled).toBe(true);
     expect(text(r, "booking-confirm-time")).toContain("13:00");
@@ -649,7 +755,7 @@ describe("Native booking actual SDK and rendered reservation actions", () => {
     expect(exists(r, "booking-recovery")).toBe(true);
     expect(button(r, "booking-quote").disabled).toBe(true);
     f.clock.value += 600000;
-    await enter(r, "booking-time", "2099-10-11T14:00");
+    await applyFixtureBookingTime(r, "2099-10-11T14:00");
     await press(r, "booking-retry-create");
     expect(calls(f, "rides")).toHaveLength(2);
     expect(calls(f, "rides")[1]?.options).toEqual(
@@ -783,7 +889,7 @@ describe("the time the app proposes stays bookable until the passenger picks one
     return r;
   }
   const field = (r: Rendered) =>
-    r.root.findByProps({ testID: "booking-time" }).props.value as string;
+    text(r, "booking-time-value").replace(" ", "T");
   const fieldMs = (r: Rendered) => new Date(field(r)).getTime();
   const elapse = (f: ReturnType<typeof fixture>, ms: number) =>
     act(async () => {
@@ -859,26 +965,26 @@ describe("the time the app proposes stays bookable until the passenger picks one
     expect(exists(r, "booking-e19b")).toBe(false);
     expect(exists(r, "booking-recovery")).toBe(false);
   });
-  it("a time the passenger typed is never moved, and is still refused once too short", async () => {
+  it("keeps the selected time and rejects it if the lead time elapses", async () => {
     const f = liveFixture();
     const r = await start(f);
-    const typed = toLocalDateTime(
+    const selected = toLocalDateTime(
       new Date(f.clock.value + 3 * MINUTE).toISOString(),
     );
-    await enter(r, "booking-time", typed);
+    await applyFixtureBookingTime(r, selected);
     await elapse(f, 10 * MINUTE);
-    expect(field(r)).toBe(typed);
+    expect(field(r)).toBe(selected);
     await press(r, "booking-quote");
     expect(text(r, "booking-error")).toBe(SHORT_LEAD);
-    expect(field(r)).toBe(typed);
+    expect(field(r)).toBe(selected);
     expect(calls(f, "quotes")).toHaveLength(0);
   });
-  it("a server too-soon refusal of a typed time keeps it and says so", async () => {
+  it("keeps the selected time when the server refuses it as too soon", async () => {
     const f = liveFixture(async (path) =>
       path === "rides" ? fault("TOO_SOON_TO_BOOK", 400) : undefined,
     );
     const r = await start(f);
-    await enter(r, "booking-time", FUTURE);
+    await applyFixtureBookingTime(r, FUTURE);
     await press(r, "booking-quote");
     await press(r, "booking-confirm-checkbox");
     await press(r, "booking-submit");

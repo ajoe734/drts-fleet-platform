@@ -152,18 +152,6 @@ export class DriverProfileService implements OnModuleInit {
     if (profile) this.profiles.set(driverId, this.clone(profile));
   }
 
-  resolveProvisionableDriverId(
-    registrationCode?: string | null,
-  ): string | null {
-    const candidate = registrationCode?.trim();
-    if (!candidate) {
-      return null;
-    }
-
-    const driverId = DEMO_DRIVER_ALIASES[candidate] ?? candidate;
-    return this.profileExists(driverId) ? driverId : null;
-  }
-
   async createProfile(
     actorId: string | null | undefined,
     command: CreateDriverProfileCommand,

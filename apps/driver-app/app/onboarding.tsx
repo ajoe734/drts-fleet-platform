@@ -73,10 +73,7 @@ type ActivationStep = {
 
 const ACTIVATION_STEPS: ReadonlyArray<ActivationStep> = driverActivationSteps;
 
-const REVIEW_LEGACY_REGISTRATION =
-  process.env.EXPO_PUBLIC_REVIEW_BASE_PATH === "/review-driver";
-// Empty unless a test build sets one, so each phone is not registered under
-// the same made-up name.
+// Test builds may supply a device label. Real registration starts empty.
 const DEFAULT_TEST_DEVICE_LABEL =
   process.env.EXPO_PUBLIC_DRIVER_TEST_DEVICE_LABEL ?? "";
 // Shown while signed out when the session ended before an SOS reached the
@@ -492,9 +489,6 @@ export default function OnboardingScreen() {
   const [identityOk, setIdentityOk] = useState<boolean | null>(null);
   const [registrationCode, setRegistrationCode] = useState("");
   const [registrationContact, setRegistrationContact] = useState("");
-  const [legacyRegistration, setLegacyRegistration] = useState(
-    REVIEW_LEGACY_REGISTRATION,
-  );
   const [deviceLabel, setDeviceLabel] = useState(DEFAULT_TEST_DEVICE_LABEL);
   const [provisioningError, setProvisioningError] = useState<string | null>(
     null,
@@ -1024,32 +1018,21 @@ export default function OnboardingScreen() {
 
   const handleRegister = async () => {
     const normalizedCode = registrationCode.trim();
-    if (!normalizedCode) {
-      setProvisioningError("請輸入裝置註冊碼。");
+    const normalizedContact = registrationContact.replace(/[\s()-]/g, "");
+    if (!/^[0-9]{6}$/.test(normalizedCode)) {
+      setProvisioningError("請輸入六位數註冊碼。");
       return;
     }
-
-    const normalizedContact = registrationContact.replace(/[\s()-]/g, "");
-    if (!legacyRegistration) {
-      if (!/^[0-9]{6}$/.test(normalizedCode)) {
-        setProvisioningError("請輸入六位數註冊碼。");
-        return;
-      }
-      if (!/^(?:09|\+8869)[0-9]{8}$/.test(normalizedContact)) {
-        setProvisioningError("請輸入車隊建檔時登記的手機號碼。");
-        return;
-      }
+    if (!/^(?:09|\+8869)[0-9]{8}$/.test(normalizedContact)) {
+      setProvisioningError("請輸入在車隊登記的手機號碼。");
+      return;
     }
 
     setSubmitting(true);
     setProvisioningError(null);
 
     try {
-      await registerDriverDevice(
-        normalizedCode,
-        deviceLabel,
-        legacyRegistration ? undefined : normalizedContact,
-      );
+      await registerDriverDevice(normalizedCode, normalizedContact, deviceLabel);
       setRegistrationCode("");
       setRegistrationContact("");
       setFlagsOk(null);
@@ -1296,33 +1279,28 @@ export default function OnboardingScreen() {
           {provisioningError ? (
             <ErrorBanner message={provisioningError} />
           ) : null}
-          {legacyRegistration ? null : (
-            <FormField
-              accessibilityLabel="登記手機號碼"
-              autoComplete="tel"
-              editable={!submitting}
-              keyboardType="phone-pad"
-              label="登記手機號碼"
-              onChangeText={setRegistrationContact}
-              placeholder="0912 345 678"
-              value={registrationContact}
-            />
-          )}
+          <FormField
+            accessibilityLabel="登記手機號碼"
+            autoComplete="tel"
+            editable={!submitting}
+            helpText="請輸入車隊建檔時登記的手機號碼。"
+            keyboardType="phone-pad"
+            label="登記手機號碼"
+            onChangeText={setRegistrationContact}
+            placeholder="0912 345 678"
+            value={registrationContact}
+          />
           <FormField
             accessibilityLabel="裝置註冊碼"
             autoComplete="one-time-code"
             autoCapitalize="none"
             autoCorrect={false}
             editable={!submitting}
-            keyboardType={legacyRegistration ? "default" : "number-pad"}
-            label={legacyRegistration ? "舊版註冊碼" : "六位數註冊碼"}
-            maxLength={legacyRegistration ? undefined : 6}
-            onChangeText={(value) =>
-              setRegistrationCode(
-                legacyRegistration ? value : value.replace(/[^0-9]/g, ""),
-              )
-            }
-            placeholder={legacyRegistration ? "請輸入註冊碼" : "000000"}
+            keyboardType="number-pad"
+            label="六位數註冊碼"
+            maxLength={6}
+            onChangeText={(value) => setRegistrationCode(value.replace(/[^0-9]/g, ""))}
+            placeholder="請輸入六位數註冊碼"
             secureTextEntry
             style={styles.monoInput}
             value={registrationCode}
@@ -1355,21 +1333,6 @@ export default function OnboardingScreen() {
                   : "註冊此裝置"
             }
           />
-          {REVIEW_LEGACY_REGISTRATION ? null : (
-            <Pressable
-              accessibilityRole="button"
-              disabled={submitting}
-              onPress={() => {
-                setLegacyRegistration((current) => !current);
-                setRegistrationCode("");
-                setProvisioningError(null);
-              }}
-            >
-              <Text style={styles.registrationModeLabel}>
-                {legacyRegistration ? "使用六位數註冊碼" : "使用舊版註冊碼"}
-              </Text>
-            </Pressable>
-          )}
         </View>
 
         {isRevoked ? null : (
@@ -1882,11 +1845,6 @@ const styles = StyleSheet.create({
     padding: tokens.spacing[16],
     gap: tokens.spacing[12],
     ...tokens.shadows.sm,
-  },
-  registrationModeLabel: {
-    ...tokens.type.label,
-    color: tokens.colors.primary,
-    textAlign: "center",
   },
   monoInput: {
     fontVariant: ["tabular-nums"],

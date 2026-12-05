@@ -32,6 +32,7 @@ export default function passengerAppConfig(): ExpoConfig {
     scheme: "drtspassenger",
     orientation: "portrait",
     userInterfaceStyle: "light",
+    icon: "./assets/icon.png",
     plugins: [
       "expo-router",
       "expo-secure-store",
@@ -52,6 +53,10 @@ export default function passengerAppConfig(): ExpoConfig {
     },
     android: {
       package: "com.cctechsupport.drts.passenger",
+      adaptiveIcon: {
+        foregroundImage: "./assets/adaptive-icon.png",
+        backgroundColor: "#0D9488",
+      },
       ...(androidGoogleServicesFile
         ? { googleServicesFile: androidGoogleServicesFile }
         : {}),

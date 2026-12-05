@@ -238,7 +238,7 @@ async function signIn(driverId: string) {
       issuedAt: new Date().toISOString(),
     }),
   );
-  await registerDriverDevice("REG-CODE-0001");
+  await registerDriverDevice("012345", "0912345678");
   expect(fetchMock).toHaveBeenLastCalledWith(
     `${API_URL}/api/auth/driver/device/register`,
     expect.objectContaining({ method: "POST" }),
@@ -596,6 +596,36 @@ describe("settings: 登出並撤銷裝置", () => {
 });
 
 describe("sign-in screen", () => {
+  it("submits a six-digit code with the registered phone from the only registration form", async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ error: { code: "DRIVER_REGISTRATION_INVALID" } }, { status: 403 }),
+    );
+    await mount(React.createElement(OnboardingScreen));
+    const field = (label: string) =>
+      renderer.root
+        .findAllByType("TextInput" as never)
+        .find(({ props }: { props: { accessibilityLabel?: string } }) => props.accessibilityLabel === label)!;
+    const submit = () =>
+      renderer.root
+        .findAllByType("TouchableOpacity" as never)
+        .find(({ props }: { props: { accessibilityLabel?: string } }) => props.accessibilityLabel === "註冊此裝置")!
+        .props.onPress();
+    expect(screenText()).not.toContain("使用舊版註冊碼");
+
+    await act(async () => field("裝置註冊碼").props.onChangeText("012345"));
+    await act(async () => submit());
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screenText()).toContain("請輸入在車隊登記的手機號碼");
+
+    await act(async () => field("登記手機號碼").props.onChangeText("0912 345 678"));
+    await act(async () => submit());
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      registrationCode: "012345",
+      registrationContact: "0912345678",
+    });
+  });
+
   it("shows a danger notice when the session ended before the SOS was sent", async () => {
     await loseSessionWithSos();
 
