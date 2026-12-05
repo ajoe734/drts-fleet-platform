@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "pinned_at": "2026-09-06T00:00:00Z",
   "route_profile_version": "route-profile-20260906-v1",
-  "tool_data_version": "tools-schema-20260906-v2",
+  "tool_data_version": "tools-schema-20261204-v3",
   "codecs": {
     "telephony_g711u": {
       "mime": "audio/pcmu",
@@ -81,55 +81,76 @@
     }
   },
   "tools_catalog": {
-    "version": "tools-schema-20260906-v2",
+    "version": "tools-schema-20261204-v3",
+    "note": "tools below mirror DRTS_REALTIME_TOOLS in apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts byte-for-byte (see tests/unit/voice-native-sip-gcp/uv-native-004.test.ts pin test); this is the wire-level function-calling catalog openai_realtime and gemini_live actually execute, not the twm_llm_twm modular pipeline's own business-tool vocabulary.",
     "tools": [
       {
-        "name": "lookup_address",
-        "description": "Geocoding and landmark resolution within supported service areas",
+        "type": "function",
+        "name": "resolve_location",
+        "description": "Geocode and normalize an address or landmark within supported service areas.",
         "parameters": {
-          "raw_query": "string",
-          "city_hint": "string?",
-          "district_hint": "string?"
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Raw address or landmark spoken by the caller."
+            }
+          },
+          "required": ["query"],
+          "additionalProperties": false
         }
       },
       {
-        "name": "validate_service_eligibility",
-        "description": "Validates service product availability, passenger count, and special requirements",
+        "type": "function",
+        "name": "check_booking_eligibility",
+        "description": "Check booking qualification and product availability for collected details.",
         "parameters": {
-          "service_product": "string",
-          "passenger_count": "number",
-          "pickup_area_id": "string",
-          "special_needs": "array?"
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
         }
       },
       {
-        "name": "create_booking_receipt",
-        "description": "Atomic booking creation and dispatch initiation guarded by confirmation proof",
+        "type": "function",
+        "name": "prepare_booking_readback",
+        "description": "Prepare deterministic readback script and snapshot hash before asking confirmation.",
         "parameters": {
-          "session_id": "string",
-          "confirmation_token": "string",
-          "pickup": "object",
-          "dropoff": "object",
-          "passenger_phone": "string",
-          "service_product": "string"
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
         }
       },
       {
-        "name": "handoff_to_human",
-        "description": "Transfers call to human agent with context summary",
+        "type": "function",
+        "name": "get_bound_booking_status",
+        "description": "Query current status of an already bound booking order for this caller.",
         "parameters": {
-          "reason": "string",
-          "collected_draft": "object?",
-          "failed_field": "string?"
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
         }
       },
       {
-        "name": "create_callback_request",
-        "description": "Registers callback request after explicit customer consent",
+        "type": "function",
+        "name": "request_handoff",
+        "description": "Transfer call to human operator queue upon failure or customer request.",
         "parameters": {
-          "target_phone": "string",
-          "preferred_window": "string",
-          "intent_summary": "string"
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string",
+              "enum": [
+                "customer_requested",
+                "location_unresolved",
+                "service_unsupported",
+                "urgent_safety",
+                "provider_unavailable",
+                "speech_not_understood"
+              ]
+            }
+          },
+          "required": ["reason"],
+          "additionalProperties": false
         }
       }
     ]

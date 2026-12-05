@@ -194,6 +194,12 @@ describe.skipIf(!hostedPaymentEnabled)(
     }
 
     async function commitVoiceOrder(p: ReturnType<typeof makePeer>) {
+      // UV-PBX-004-BOOKING-COMMAND-STOP: VoiceBookingCommandService.acceptNew
+      // now reads the shared `voice.admissionStopped` flag before writing a
+      // new command. The full migration this harness applies seeds it
+      // stopped; opt in explicitly against this case's own disposable
+      // database only -- every product/cloud environment stays stopped.
+      await h.allowVoiceCommandMutations();
       const f = await seedVoiceDispatchWorkFixture(h.pool!);
       const commands = new VoiceBookingCommandService(
         p.voice,
@@ -256,6 +262,8 @@ describe.skipIf(!hostedPaymentEnabled)(
     }
 
     async function pendingVoiceOrder(p: ReturnType<typeof makePeer>) {
+      // UV-PBX-004-BOOKING-COMMAND-STOP: see commitVoiceOrder above.
+      await h.allowVoiceCommandMutations();
       const f = await seedVoiceDispatchWorkFixture(h.pool!);
       const commands = new VoiceBookingCommandService(
         p.voice,

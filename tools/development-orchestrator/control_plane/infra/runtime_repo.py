@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any
 
-from common import config_path, load_json, parse_iso_utc, utc_now, write_json_if_changed
+from common import _json_text, config_path, load_json, parse_iso_utc, utc_now, write_json_if_changed
 from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
@@ -38,6 +40,7 @@ def default_state() -> dict[str, Any]:
         "provider_pause_schema": 3,
         "deadlock_recovery": {},
         "failure_streaks": {},
+        "progress_streaks": {},
         "chair_reassignment_guards": {},
         "governance_escalations": {},
         "dispatch_pauses": [],
@@ -116,6 +119,8 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(state.get("deadlock_recovery"), dict):
         state["deadlock_recovery"] = {}
     state.setdefault("failure_streaks", {})
+    if not isinstance(state.get("progress_streaks"), dict):
+        state["progress_streaks"] = {}
     state.setdefault("chair_reassignment_guards", {})
     state.setdefault("dispatch_pauses", [])
     state.setdefault("disk_guard", {})
@@ -306,7 +311,7 @@ def _slim_worker_for_digest(worker: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def state_digest_path(config: dict[str, Any]):
+def state_digest_path(config: dict[str, Any]) -> Path:
     return config_path(config, "state_file").parent / "state-digest.json"
 
 
@@ -341,8 +346,36 @@ def build_state_digest(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> None:
-    write_json_if_changed(state_digest_path(config), build_state_digest(state))
+def _existing_digest_matches(path: Path, digest: dict[str, Any]) -> bool:
+    """Return True when ``path`` already holds the same substantive digest.
+
+    ``generated_at`` records when the digest was last written rather than a
+    state field, so an unchanged payload keeps its on-disk timestamp and skips
+    rewriting across second boundaries. Missing, unreadable, corrupt,
+    non-dict, legacy-schema, invalid-timestamp, or non-canonical files return
+    False so they are rebuilt cleanly with a fresh timestamp.
+    """
+    try:
+        existing_text = path.read_text(encoding="utf-8")
+        existing = json.loads(existing_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(existing, dict):
+        return False
+    existing_generated_at = existing.get("generated_at")
+    if not isinstance(existing_generated_at, str) or parse_iso_utc(existing_generated_at) is None:
+        return False
+    candidate_with_existing_stamp = dict(digest)
+    candidate_with_existing_stamp["generated_at"] = existing_generated_at
+    return existing_text == _json_text(candidate_with_existing_stamp)
+
+
+def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> bool:
+    path = state_digest_path(config)
+    digest = build_state_digest(state)
+    if _existing_digest_matches(path, digest):
+        return False
+    return write_json_if_changed(path, digest)
 
 
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:

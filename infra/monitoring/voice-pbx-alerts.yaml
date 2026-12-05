@@ -1,0 +1,27 @@
+groups:
+  - name: voice_pbx_gateway_alerts
+    rules:
+      - alert: VoicePbxAriDisconnected
+        expr: |
+          (drts_voice_pbx_ari_connected{job="voice-pbx-gateway"} == 0)
+            and on (job, instance)
+          (drts_voice_pbx_draining{job="voice-pbx-gateway"} == 0)
+        for: 1m
+        labels:
+          severity: high
+          owner_team: sre
+          route_channel: voice-oncall
+        annotations:
+          summary: "Voice PBX Gateway is reachable but its ARI event stream is offline"
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#alerts-and-drain"
+
+      - alert: VoicePbxGatewayUnreachable
+        expr: up{job="voice-pbx-gateway"} == 0
+        for: 1m
+        labels:
+          severity: high
+          owner_team: sre
+          route_channel: voice-oncall
+        annotations:
+          summary: "Voice PBX Gateway metrics scrape is failing"
+          runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#alerts-and-drain"

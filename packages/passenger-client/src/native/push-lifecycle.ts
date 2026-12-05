@@ -168,6 +168,7 @@ export class NativePassengerPushLifecycle {
       resolveRideRef?(reference: string): Promise<string | null>;
       onOwnedRide(ride: PassengerRideAuthorityView): void;
       onResult?(result: NativePassengerPushResult): void;
+      onNotificationError?(error: unknown): void;
       onError(error: unknown): void;
     },
   ) {}
@@ -200,7 +201,9 @@ export class NativePassengerPushLifecycle {
         this.options.permission.subscribe(refresh),
         this.options.fcm.onTokenChanged(refresh),
         this.options.clicks.subscribe((data) => {
-          void this.openNotification(data).catch(this.options.onError);
+          void this.openNotification(data).catch(
+            this.options.onNotificationError ?? this.options.onError,
+          );
         }),
       ];
     }

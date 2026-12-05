@@ -54,6 +54,7 @@ import {
   acceptForwardedDriverOffer,
   formatDriverError,
   getDriverClient,
+  getDriverId,
   getDriverIdentityIssue,
   getPendingDriverTaskCompletion,
   initializeDriverIdentity,
@@ -109,6 +110,7 @@ import {
   driverTripActionSuccessLabels,
 } from "@/lib/strings";
 import { usePendingCompletionReplay } from "@/lib/use-pending-completion-replay";
+import { buildDriverTripNavigationModel } from "@/lib/driver-navigation";
 
 function ActionButton({
   label,
@@ -405,6 +407,10 @@ function getPartnerFulfillmentRows(
         row(copy.groupSize, count(details?.groupSize)),
         row(copy.meetingPoint, text(details?.meetingPoint)),
         row(copy.itineraryLink, text(details?.itineraryLink)),
+        row(copy.guideName, text(order.onsiteContact?.name)),
+        row(copy.guidePhone, text(order.onsiteContact?.phone)),
+        row(copy.plannedStops, text((details?.viaStops ?? []).join(" → "))),
+        row(copy.signage, text(details?.signage)),
         row(
           copy.rosterPassengers,
           text((details?.rosterPassengers ?? []).join("、")),
@@ -437,6 +443,55 @@ function getPartnerFulfillmentRows(
     default:
       return null;
   }
+}
+
+// Ordinary phone fulfillment uses the selected task's canonical requirements.
+// Never substitute the passenger profile for a missing selected contact.
+function getPhoneFulfillmentRows(
+  order: OwnedOrderRecord | null,
+  task: DriverTaskRecord | null,
+): { label: string; value: string }[] | null {
+  if (!order || order.orderSource !== "phone") return null;
+  const requirements =
+    task?.orderId === order.orderId
+      ? (task.bookingRequirements ?? order.bookingRequirements)
+      : order.bookingRequirements;
+  const copy = driverStrings.trip.fulfillment;
+  const text = (value: string | null | undefined) =>
+    typeof value === "string" && value.trim() ? value.trim() : copy.notProvided;
+  const count = (value: number | null | undefined) =>
+    value == null ? copy.notProvided : String(value);
+  const role = requirements?.driverContactRole;
+  const contact =
+    role === "booker"
+      ? requirements?.bookerContact
+      : role === "passenger"
+        ? requirements?.passengerContact
+        : undefined;
+  return [
+    {
+      label: copy.contactRole,
+      value:
+        role === "booker"
+          ? copy.bookerContact
+          : role === "passenger"
+            ? copy.passengerContact
+            : copy.notProvided,
+    },
+    { label: copy.contactName, value: text(contact?.name) },
+    { label: copy.contactPhone, value: text(contact?.phone) },
+    { label: copy.passengerCount, value: count(requirements?.passengerCount) },
+    { label: copy.luggageCount, value: count(requirements?.luggageCount) },
+    {
+      label: copy.luggageSize,
+      value:
+        requirements?.luggageSize === "standard"
+          ? copy.standardLuggage
+          : requirements?.luggageSize === "oversized"
+            ? copy.oversizedLuggage
+            : copy.notProvided,
+    },
+  ];
 }
 
 function formatPickupStopTime(order: OwnedOrderRecord | null): string {
@@ -896,6 +951,48 @@ function getTripAuthorityBannerProps(
   }
 }
 
+function isTemporaryTripRefreshError(error: unknown): boolean {
+  if (error instanceof ApiClientError) {
+    return error.statusCode === 429 || error.statusCode >= 500;
+  }
+  return (
+    error instanceof TypeError ||
+    (error instanceof Error &&
+      ["AbortError", "TimeoutError"].includes(error.name))
+  );
+}
+
+function hasTripRouteVersion(
+  record: Pick<DriverTaskRecord, "routeRevision" | "routeHistory"> | null,
+): boolean {
+  return (
+    record?.routeRevision !== undefined || record?.routeHistory !== undefined
+  );
+}
+
+function acceptsOwnedTripRoutePair(
+  task: DriverTaskRecord,
+  order: OwnedOrderRecord,
+  previousRevision?: number,
+): boolean {
+  if (!hasTripRouteVersion(task) && !hasTripRouteVersion(order)) {
+    return previousRevision === undefined;
+  }
+
+  const revision = task.routeRevision;
+  return (
+    revision !== undefined &&
+    Number.isSafeInteger(revision) &&
+    revision >= (previousRevision ?? 1) &&
+    order.orderId === task.orderId &&
+    order.routeRevision === revision &&
+    task.routeHistory?.length === revision &&
+    order.routeHistory?.length === revision &&
+    !buildDriverTripNavigationModel({ task, order }).waypointProgress
+      .unavailable
+  );
+}
+
 export default function TripScreen() {
   const { taskId } = useLocalSearchParams<{ taskId?: string | string[] }>();
   const selectedTaskId = Array.isArray(taskId) ? taskId[0] : taskId;
@@ -911,7 +1008,14 @@ export default function TripScreen() {
   const taskDetailRef = useRef(taskDetail);
   taskDetailRef.current = taskDetail;
   const tripMountedRef = useRef(true);
+  const tripLoadGenerationRef = useRef(0);
+  const tripLoadPendingRef = useRef(false);
+  const tripRefreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
   const [orderDetail, setOrderDetail] = useState<OwnedOrderRecord | null>(null);
+  const orderDetailRef = useRef(orderDetail);
+  orderDetailRef.current = orderDetail;
   const [actualFareState, setActualFareState] = useState<{
     taskId: string | null;
     draft: ActualFareDraft;
@@ -924,7 +1028,15 @@ export default function TripScreen() {
   const [expenseAttachmentRef, setExpenseAttachmentRef] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [submittingAction, setSubmittingAction] = useState<string | null>(null);
+  const [submittingAction, setSubmittingActionState] = useState<string | null>(
+    null,
+  );
+  const submittingActionRef = useRef(submittingAction);
+  function setSubmittingAction(action: string | null) {
+    submittingActionRef.current = action;
+    setSubmittingActionState(action);
+  }
+  const waypointActionInFlightRef = useRef<string | null>(null);
   const [ownedRejectionOpen, setOwnedRejectionOpen] = useState(false);
   const [ownedRejectionError, setOwnedRejectionError] = useState<string | null>(
     null,
@@ -963,9 +1075,14 @@ export default function TripScreen() {
 
   const completionOrder =
     orderDetail?.orderId === taskDetail?.orderId ? orderDetail : null;
+  const waypointProgress = buildDriverTripNavigationModel({
+    task: taskDetail,
+    order: completionOrder,
+  }).waypointProgress;
   const fulfillmentRows = isForwardedTask(taskDetail)
     ? null
-    : getPartnerFulfillmentRows(completionOrder);
+    : (getPhoneFulfillmentRows(completionOrder, taskDetail) ??
+      getPartnerFulfillmentRows(completionOrder));
   const actualFareDraft =
     actualFareState.taskId === taskDetail?.taskId
       ? actualFareState.draft
@@ -1035,10 +1152,24 @@ export default function TripScreen() {
     baseTripExperienceState,
     forwardedActionResult,
   );
-  const primaryTripAction = getPrimaryTripAction(
+  const basePrimaryTripAction = getPrimaryTripAction(
     taskDetail,
     tripExperienceState,
   );
+  const nextWaypointVisit = waypointProgress.next;
+  const primaryTripAction =
+    basePrimaryTripAction?.action === "complete" && nextWaypointVisit
+      ? {
+          action: nextWaypointVisit.action,
+          label:
+            (nextWaypointVisit.action === "arrived"
+              ? driverStrings.trip.waypointVisits.arrive
+              : driverStrings.trip.waypointVisits.depart) +
+            nextWaypointVisit.stop.label,
+          title: driverStrings.trip.waypointVisits.title,
+          helperText: driverStrings.trip.waypointVisits.hint,
+        }
+      : basePrimaryTripAction;
   const tripStatusPresentation = getTripStatusPresentation(
     tripExperienceState,
     taskDetail,
@@ -1195,6 +1326,9 @@ export default function TripScreen() {
     dispatchSemantics: orderDetail?.dispatchSemantics ?? null,
   });
   const footerNotice =
+    (waypointProgress.unavailable && isTripInProgress
+      ? driverStrings.trip.waypointVisits.unavailable
+      : null) ??
     actualFareError ??
     (completionSubmitBlocker === "proof_requirements_unavailable"
       ? "完單前需先載入訂單佐證需求，請重新整理後再送出。"
@@ -1223,7 +1357,8 @@ export default function TripScreen() {
                           : tripStatusPresentation.detail);
   const completeActionDisabled =
     primaryTripAction?.action === "complete"
-      ? Boolean(actualFareError) ||
+      ? (waypointProgress.required && !waypointProgress.complete) ||
+        Boolean(actualFareError) ||
         shouldDisableCompleteTripAction({
           submittingAction,
           proofRequirementsUnavailable,
@@ -1319,6 +1454,13 @@ export default function TripScreen() {
     },
   ];
 
+  function clearTripRefreshTimer() {
+    if (tripRefreshTimerRef.current) {
+      clearInterval(tripRefreshTimerRef.current);
+      tripRefreshTimerRef.current = null;
+    }
+  }
+
   function clearDurationTicker() {
     if (durationIntervalRef.current) {
       clearInterval(durationIntervalRef.current);
@@ -1389,11 +1531,17 @@ export default function TripScreen() {
     tripMountedRef.current = true;
     return () => {
       tripMountedRef.current = false;
+      tripLoadGenerationRef.current += 1;
+      tripLoadPendingRef.current = false;
+      clearTripRefreshTimer();
     };
   }, []);
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
+      tripLoadGenerationRef.current += 1;
+      tripLoadPendingRef.current = false;
+      clearTripRefreshTimer();
       setTaskDetail(null);
       setTaskViewDetail(null);
       setOrderDetail(null);
@@ -1402,29 +1550,45 @@ export default function TripScreen() {
     return () => unregister();
   }, []);
 
-  async function loadTrip(showSpinner: boolean) {
-    const isCurrentSelection = () =>
+  async function loadTrip(showSpinner: boolean, background = false) {
+    if (
+      !tripMountedRef.current ||
+      selectedTaskIdRef.current !== selectedTaskId ||
+      (background &&
+        (tripLoadPendingRef.current ||
+          submittingActionRef.current !== null ||
+          waypointActionInFlightRef.current ||
+          ownedRejectionInFlight.current))
+    )
+      return;
+    const generation = ++tripLoadGenerationRef.current;
+    const driverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentRequest = () =>
+      tripMountedRef.current &&
+      tripLoadGenerationRef.current === generation &&
       selectedTaskIdRef.current === selectedTaskId;
-    if (!isCurrentSelection()) return;
+    const isCurrentSelection = () =>
+      isCurrentRequest() &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === driverId &&
+      (!background ||
+        (submittingActionRef.current === null &&
+          !waypointActionInFlightRef.current &&
+          !ownedRejectionInFlight.current));
     if (!isDriverIdentityProvisioned()) {
+      tripLoadPendingRef.current = false;
       setTaskDetail(null);
       setTaskViewDetail(null);
       setOrderDetail(null);
       setPlatformPresenceSummary(null);
-      if (showSpinner) {
-        setLoading(false);
-      }
+      if (showSpinner) setLoading(false);
       return;
     }
-
-    if (showSpinner) {
-      setLoading(true);
-    }
-
+    tripLoadPendingRef.current = true;
+    if (showSpinner) setLoading(true);
     const client = getDriverClient();
-
     try {
-      setError(null);
+      if (!background) setError(null);
       const tasks = await client.listDriverTasks();
       if (!isCurrentSelection()) return;
       const firstTask = selectedTaskId
@@ -1433,12 +1597,6 @@ export default function TripScreen() {
       if (selectedTaskId && !firstTask) {
         throw new Error("找不到所選任務，請返回任務清單重新整理。");
       }
-      setTaskDetail(firstTask);
-      setOrderDetail((current) =>
-        current?.orderId === firstTask?.orderId ? current : null,
-      );
-      setForwardedActionResult(null);
-
       const [pendingCompletion, unifiedTasks, presenceSummary] =
         await Promise.all([
           getPendingDriverTaskCompletion(),
@@ -1449,31 +1607,86 @@ export default function TripScreen() {
                 .catch(() => null)
             : Promise.resolve(null),
         ]);
-
       if (!isCurrentSelection()) return;
-      setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
-      setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
-      setPlatformPresenceSummary(presenceSummary);
-      setTaskViewDetail(
-        unifiedTasks?.find((task) => task.taskId === firstTask?.taskId) ?? null,
-      );
-
+      const commitTask = () => {
+        setTaskDetail(firstTask);
+        setForwardedActionResult(null);
+        setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
+        setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
+        setPlatformPresenceSummary(presenceSummary);
+        setTaskViewDetail(
+          unifiedTasks?.find((task) => task.taskId === firstTask?.taskId) ??
+            null,
+        );
+      };
       if (!firstTask?.orderId) {
+        commitTask();
         setOrderDetail(null);
+        setError(null);
         return;
       }
-
+      const forwarded = isForwardedTask(firstTask);
+      const previousTask = taskDetailRef.current;
+      const previousOrder = orderDetailRef.current;
+      const hasPreviousPair =
+        previousTask?.taskId === firstTask.taskId &&
+        previousTask.orderId === firstTask.orderId &&
+        previousOrder?.orderId === firstTask.orderId;
+      const previousRevision = hasPreviousPair
+        ? previousTask.routeRevision
+        : undefined;
+      const clearTripPair = () => {
+        setTaskDetail(null);
+        setTaskViewDetail(null);
+        setPlatformPresenceSummary(null);
+        setOrderDetail(null);
+      };
+      const waitForTripPair = () => {
+        if (!hasPreviousPair) clearTripPair();
+        setError("行程資料暫時無法更新，請稍後重新整理。");
+      };
       try {
-        const order = isForwardedTask(firstTask)
+        const order = forwarded
           ? await client.getOrder(firstTask.orderId)
           : await client.getDriverTaskOrder(firstTask.taskId);
         if (!isCurrentSelection()) return;
+        if (
+          !forwarded &&
+          !acceptsOwnedTripRoutePair(firstTask, order, previousRevision)
+        ) {
+          waitForTripPair();
+          return;
+        }
+        commitTask();
         setOrderDetail(order);
+        setError(null);
       } catch (orderError) {
         if (!isCurrentSelection()) return;
         const temporaryFailure =
           orderError instanceof ApiClientError &&
           (orderError.statusCode === 429 || orderError.statusCode >= 500);
+        if (background) {
+          if (!isTemporaryTripRefreshError(orderError)) clearTripPair();
+          setError(
+            isTemporaryTripRefreshError(orderError)
+              ? "行程資料暫時無法更新，請稍後重新整理。"
+              : getErrorMessage(orderError),
+          );
+          return;
+        }
+        if (
+          !forwarded &&
+          (hasTripRouteVersion(firstTask) || previousRevision !== undefined)
+        ) {
+          if (isTemporaryTripRefreshError(orderError)) {
+            waitForTripPair();
+          } else {
+            clearTripPair();
+            setError(getErrorMessage(orderError));
+          }
+          return;
+        }
+        commitTask();
         setOrderDetail((current) =>
           temporaryFailure && current?.orderId === firstTask.orderId
             ? current
@@ -1486,12 +1699,17 @@ export default function TripScreen() {
     } catch (loadError) {
       if (!isCurrentSelection()) return;
       setError(getErrorMessage(loadError));
-      setTaskDetail(null);
-      setTaskViewDetail(null);
-      setPlatformPresenceSummary(null);
-      setOrderDetail(null);
+      if (!background || !isTemporaryTripRefreshError(loadError)) {
+        setTaskDetail(null);
+        setTaskViewDetail(null);
+        setPlatformPresenceSummary(null);
+        setOrderDetail(null);
+      }
     } finally {
-      if (isCurrentSelection()) setLoading(false);
+      if (isCurrentRequest()) {
+        tripLoadPendingRef.current = false;
+        setLoading(false);
+      }
     }
   }
 
@@ -1505,12 +1723,28 @@ export default function TripScreen() {
   }, [identityReady, isProvisioned, selectedTaskId]);
 
   useEffect(() => {
+    if (!identityReady || !isProvisioned || submittingAction !== null) return;
+    const timer = setInterval(() => {
+      if (waypointActionInFlightRef.current || ownedRejectionInFlight.current)
+        return;
+      void loadTrip(false, true);
+    }, 15_000);
+    tripRefreshTimerRef.current = timer;
+    return () => {
+      clearInterval(timer);
+      if (tripRefreshTimerRef.current === timer)
+        tripRefreshTimerRef.current = null;
+    };
+  }, [identityReady, isProvisioned, selectedTaskId, submittingAction]);
+
+  useEffect(() => {
     return subscribeTrackingDiagnostic(setTrackingDiagnostic);
   }, []);
 
   useEffect(() => {
     resetCompletionDraft();
     setForwardedActionResult(null);
+    setSubmittingAction(null);
   }, [taskDetail?.taskId]);
 
   useEffect(() => {
@@ -1778,7 +2012,33 @@ export default function TripScreen() {
   }
 
   async function handleAction(action: TripPrimaryActionKey) {
-    if (!taskDetail?.taskId) {
+    if (
+      !taskDetail?.taskId ||
+      submittingAction !== null ||
+      waypointActionInFlightRef.current === taskDetail.taskId
+    ) {
+      return;
+    }
+
+    const waypointVisit =
+      !isForwardedTrip &&
+      taskDetail.status === "on_trip" &&
+      (action === "arrived" || action === "depart")
+        ? nextWaypointVisit
+        : null;
+    if (
+      (action === "complete" &&
+        waypointProgress.required &&
+        !waypointProgress.complete) ||
+      (!isForwardedTrip &&
+        taskDetail.status === "on_trip" &&
+        (action === "arrived" || action === "depart") &&
+        (!waypointVisit || waypointVisit.action !== action))
+    ) {
+      Alert.alert(
+        driverStrings.trip.waypointVisits.title,
+        driverStrings.trip.waypointVisits.completionBlocked,
+      );
       return;
     }
 
@@ -1790,7 +2050,10 @@ export default function TripScreen() {
       selectedTaskIdRef.current === selectedTaskId &&
       taskDetailRef.current?.taskId === actionTaskId;
 
+    if (!isCurrentTask()) return;
+
     try {
+      waypointActionInFlightRef.current = actionTaskId;
       setSubmittingAction(action);
 
       switch (action) {
@@ -1798,10 +2061,20 @@ export default function TripScreen() {
           await client.acceptTask(taskDetail.taskId, { acceptedAt: now });
           break;
         case "depart":
-          await client.departTask(taskDetail.taskId, { departedAt: now });
+          await client.departTask(taskDetail.taskId, {
+            departedAt: now,
+            ...(waypointVisit
+              ? { waypointSequence: waypointVisit.sequence }
+              : {}),
+          });
           break;
         case "arrived":
-          await client.arrivedPickupTask(taskDetail.taskId, { arrivedAt: now });
+          await client.arrivedPickupTask(taskDetail.taskId, {
+            arrivedAt: now,
+            ...(waypointVisit
+              ? { waypointSequence: waypointVisit.sequence }
+              : {}),
+          });
           break;
         case "start":
           await client.startTask(taskDetail.taskId, { startedAt: now });
@@ -1878,7 +2151,7 @@ export default function TripScreen() {
 
       Alert.alert(
         "成功",
-        `已完成操作：${formatTripActionSuccessLabel(action)}`,
+        `已完成操作：${waypointVisit ? primaryTripAction?.label : formatTripActionSuccessLabel(action)}`,
       );
       await loadTrip(false);
     } catch (actionError) {
@@ -1891,7 +2164,7 @@ export default function TripScreen() {
 
       if (!isCurrentTask()) return;
 
-      if (shouldReloadTripAfterFailedAction(action)) {
+      if (waypointVisit || shouldReloadTripAfterFailedAction(action)) {
         try {
           await loadTrip(false);
         } catch (reloadError) {
@@ -1905,7 +2178,9 @@ export default function TripScreen() {
       if (!isCurrentTask()) return;
       Alert.alert("錯誤", actionErrorMessage);
     } finally {
-      setSubmittingAction(null);
+      if (waypointActionInFlightRef.current === actionTaskId)
+        waypointActionInFlightRef.current = null;
+      if (isCurrentTask()) setSubmittingAction(null);
     }
   }
 

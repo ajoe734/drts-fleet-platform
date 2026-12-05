@@ -193,14 +193,26 @@ export async function arrivedCancellationJourney(
           return trackingFreshness;
         })
         .toBe("fresh");
-      const view = await authority(pax, orderId);
+      // Ops and Passenger read through different projections. Wait for the
+      // actual Passenger snapshot and its badge within the existing UI budget.
+      const freshnessBadge = pax.getByText(/^位置更新於 \d+ 秒前$/);
+      let view: Awaited<ReturnType<typeof authority>> | undefined;
+      await expect
+        .poll(
+          async () => {
+            view = await authority(pax, orderId);
+            return {
+              freshness: view.tracking.locationFreshness,
+              badgeVisible: await freshnessBadge.isVisible(),
+            };
+          },
+          { timeout: 15_000 },
+        )
+        .toEqual({ freshness: "fresh", badgeVisible: true });
+      if (!view) throw new Error("Passenger tracking readback is missing");
       expect(view.tracking.driverId).toBe(assigned.driverId);
       expect(view.tracking.assignmentId).toBe(view.assignment.assignmentId);
-      expect(view.tracking.locationFreshness).toBe("fresh");
       expect(view.tracking.location).toBeTruthy();
-      await expect(pax.getByText(/^位置更新於 \d+ 秒前$/)).toBeVisible({
-        timeout: 15_000,
-      });
       expect(view.order.status).toBe("arrived_pickup");
       expect(view.actions.canCancel).toBe(true);
       await expect(pax.getByText("司機已抵達", { exact: true })).toBeVisible();

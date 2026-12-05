@@ -19,6 +19,7 @@ import {
   type ConfirmationFence,
 } from "./voice-confirmation.service";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+import { VoicePolicyService } from "./voice-policy.service";
 
 export const VOICE_COMMAND_ACCESS = Symbol("VOICE_COMMAND_ACCESS");
 export interface VoiceCommandAuthority {
@@ -73,7 +74,14 @@ export const commandGate: (
 ) => asserts ok = (ok, code, message) => {
   if (!ok) throw new VoiceBookingRejection(code, message);
 };
-export function voiceCommandPayloadHash(request: CommitVoiceBooking) {
+export function voiceCommandPayloadHash(
+  request:
+    | CommitVoiceBooking
+    | Pick<
+        CommitVoiceBooking,
+        "confirmationId" | "draftVersion" | "snapshotHash"
+      >,
+) {
   // Lease/session versions are transport fences, not business identity. A
   // retry may use a new reader capability without changing the original key.
   return voiceSnapshotHash({
@@ -130,6 +138,10 @@ export class VoiceBookingCommandService {
     @Optional()
     @Inject(VOICE_COMMAND_ACCESS)
     readonly access?: VoiceCommandAccess,
+    // Normal Nest composition injects the shared process/line policy. Legacy
+    // direct constructors still enforce the mandatory transactional global
+    // stop flag, since the flag itself lives in the database, not here.
+    private readonly policy: VoicePolicyService = new VoicePolicyService(),
   ) {}
 
   private requireAccess() {
@@ -249,6 +261,13 @@ export class VoiceBookingCommandService {
         tx,
       );
       if (receipt) return this.replay(receipt, request);
+      // UV-PBX-004-BOOKING-COMMAND-STOP: the global stop flag only fences new
+      // admissions; an already-admitted AI session still reaches this point.
+      // Reject before any write, but never block a replay of an already
+      // accepted receipt above.
+      await this.policy.assertCommandMutationAllowed(tx, {
+        brandId: authority.brandId,
+      });
       const s = locked.session;
       commandGate(
         s.controlOwner === "ai" &&

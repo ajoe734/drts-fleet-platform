@@ -363,21 +363,121 @@ class GitHubBusCommandTests(unittest.TestCase):
             ["repos/ajoe734/pantheon/pulls/4/reviews?per_page=100", "repos/ajoe734/pantheon/pulls/5/reviews?per_page=100"],
         )
 
-    def test_poll_issue_comments_asks_github_only_for_comments_since_the_previous_sync(self) -> None:
-        """16 open tasks' issue threads were re-read in full every sync, ~2s each, inside the tick."""
-        status = {"tasks": [{"id": "BLOCKED-001", "status": "blocked"}]}
-        bus_state = {
-            "processed_comment_ids": [],
-            "last_sync_at": "2026-09-22T05:30:00Z",
-            "tasks": {"BLOCKED-001": {"ops_issue": {"number": 8}}},
+    def test_incremental_issue_comments_route_all_pages_to_tracked_open_tasks(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {
+            "tasks": [
+                {"id": "LIVE-1", "status": "blocked"},
+                {"id": "DONE-1", "status": "done"},
+                {"id": "LIVE-2", "status": "acceptance"},
+            ]
         }
-        with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
-            github_bus.poll_issue_comments(self.config, bus_state, status, "ajoe734/pantheon")
+        bus_state = {
+            "processed_comment_ids": ["issue:14"],
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {
+                task: {"ops_issue": {"number": number}}
+                for task, number in [("LIVE-1", 8), ("DONE-1", 9), ("LIVE-2", 10)]
+            },
+        }
 
+        def comment(comment_id, issue, login="authorized", body="/status", source_repo=repo):
+            return {
+                "id": comment_id,
+                "issue_url": f"https://api.github.com/repos/{source_repo}/issues/{issue}",
+                "user": {"login": login},
+                "body": body,
+            }
+
+        comments = [
+            [
+                comment(11, 10),
+                comment(12, 7),
+                comment(13, 9),
+                comment(14, 8),
+                comment(15, 8, login="other"),
+            ],
+            [
+                comment(16, 8, body=f"{github_bus.COMMENT_MARKER} /status"),
+                comment(17, 8, source_repo="someone/else"),
+                comment(18, 8, source_repo=repo.upper()),
+                comment(19, 8),
+            ],
+        ]
+        config = {"github_bus": {"reviewers": {"Claude": ["authorized"]}}}
+        with (
+            mock.patch.object(github_bus, "gh_json", return_value=comments) as gh_json,
+            mock.patch.object(github_bus, "process_issue_command") as process,
+            mock.patch.object(github_bus, "utc_now", return_value="2026-09-22T05:32:00Z"),
+        ):
+            self.assertTrue(github_bus.poll_issue_comments(config, bus_state, status, repo))
+
+        gh_json.assert_called_once_with([
+            "api", "--paginate", "--slurp",
+            "repos/ajoe734/pantheon/issues/comments?per_page=100&since=2026-09-22T05:20:00Z",
+        ])
         self.assertEqual(
-            [call.args[0][1] for call in gh_json.call_args_list],
-            ["repos/ajoe734/pantheon/issues/8/comments?per_page=100&since=2026-09-22T05:20:00Z"],
+            [
+                (call.args[4], call.args[5]["id"], call.args[7], call.kwargs["processed_key"])
+                for call in process.call_args_list
+            ],
+            [
+                (8, "LIVE-1", "authorized", "issue:18"),
+                (8, "LIVE-1", "authorized", "issue:19"),
+                (10, "LIVE-2", "authorized", "issue:11"),
+            ],
         )
+        self.assertEqual(
+            set(bus_state["processed_comment_ids"]),
+            {"issue:11", "issue:14", "issue:15", "issue:16", "issue:18", "issue:19"},
+        )
+        self.assertEqual(bus_state["last_issue_comments_sync_at"], "2026-09-22T05:32:00Z")
+
+    def test_failed_issue_comment_fetch_keeps_the_last_comment_watermark(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {"tasks": [{"id": "LIVE-1", "status": "blocked"}]}
+        bus_state = {
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {"LIVE-1": {"ops_issue": {"number": 8}}},
+        }
+        with mock.patch.object(
+            github_bus, "gh_json", side_effect=github_bus.GitHubBusOffline("read timed out")
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.poll_issue_comments(self.config, bus_state, status, repo)
+
+        bus_state["last_sync_at"] = "2026-09-22T06:00:00Z"
+        self.assertEqual(github_bus.comment_poll_since(bus_state), "2026-09-22T05:20:00Z")
+
+    def test_issue_comment_reply_failure_does_not_reapply_the_board_command(self) -> None:
+        repo = "ajoe734/pantheon"
+        status = {"tasks": [{"id": "LIVE-1", "status": "blocked"}]}
+        bus_state = {
+            "last_sync_at": "2026-09-22T05:30:00Z",
+            "tasks": {"LIVE-1": {"ops_issue": {"number": 8}}},
+        }
+        comments = [[
+            {
+                "id": 10,
+                "issue_url": f"https://api.github.com/repos/{repo}/issues/8",
+                "user": {"login": "authorized"},
+                "body": "/resume LIVE-1",
+            },
+        ]]
+        config = {"github_bus": {"reviewers": {"Claude": ["authorized"]}}}
+        with (
+            mock.patch.object(github_bus, "gh_json", return_value=comments),
+            mock.patch.object(github_bus, "apply_bus_command", return_value=(True, "resumed")) as apply,
+            mock.patch.object(github_bus, "post_issue_comment",
+                              side_effect=github_bus.GitHubBusOffline("reply timed out")) as reply,
+        ):
+            with self.assertRaises(github_bus.GitHubBusOffline):
+                github_bus.poll_issue_comments(config, bus_state, status, repo)
+            self.assertFalse(github_bus.poll_issue_comments(config, bus_state, status, repo))
+
+        apply.assert_called_once()
+        reply.assert_called_once()
+        self.assertEqual(bus_state["processed_comment_ids"], ["issue:10"])
 
     def test_the_first_sync_reads_every_comment(self) -> None:
         status = {"tasks": [{"id": "BLOCKED-001", "status": "blocked"}]}
@@ -798,6 +898,50 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertFalse(changed)
         run_ai_status.assert_not_called()
 
+    def test_historic_merge_only_writes_new_ci_or_reviewed_merge_evidence(self) -> None:
+        sha = "a" * 40
+        merge_sha = "b" * 40
+        task = {
+            "id": "LIN-001",
+            "status": "review",
+            "candidate_sha": sha,
+            "candidate_branch": "feature/lin-001",
+            "ci_sha": sha,
+            "ci_status": "success",
+            "pr_url": "https://github.com/ajoe734/pantheon/pull/12",
+            "ci_run_url": "https://github.com/ajoe734/pantheon/actions/runs/99",
+        }
+        observation = {
+            "url": task["pr_url"],
+            "state": "MERGED",
+            "headRefName": task["candidate_branch"],
+            "headRefOid": sha,
+            "mergeCommit": {"oid": merge_sha},
+        }
+        with (
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+            mock.patch.object(github_bus, "run_ai_status") as write,
+        ):
+            bus_state = {"tasks": {}}
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [task]}, "ajoe734/pantheon"
+            ))
+            write.assert_not_called()
+
+            waiting_for_ci = {**task, "ci_status": "running"}
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [waiting_for_ci]}, "ajoe734/pantheon"
+            ))
+            self.assertEqual(write.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "success")
+            write.reset_mock()
+
+            approved = {**task, "status": "integrating", "reviewed_sha": sha}
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, {"tasks": [approved]}, "ajoe734/pantheon"
+            ))
+            write.assert_called_once()
+            self.assertEqual(write.call_args.kwargs["extra_env"]["MERGE_SHA"], merge_sha)
+
     def test_candidate_pr_prefers_handoff_bound_pr_over_stale_cache(self) -> None:
         task = {
             "id": "LIN-001",
@@ -1120,6 +1264,41 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["statusCheckRollup"] = [self.check(2, "Change scope")]
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
 
+    def test_same_pr_workflow_without_checks_keeps_ci_running(self):
+        observation = self.observation()
+        observation.update(
+            number=1916,
+            statusCheckRollup=[self.check(1, "Remote acceptance")],
+            workflowRuns=[
+                self.run_record(1),
+                self.run_record(2, workflow_id=8, status="pending", conclusion=None),
+            ],
+        )
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+        observation["workflowRuns"][1].update(status="completed", conclusion="success")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+        observation["workflowRuns"][1].update(conclusion="failure")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_unseen_run_for_another_pr_branch_head_or_event_is_ignored(self):
+        for updates in (
+            {"pull_requests": [{"number": 1917}]},
+            {"head_branch": "claude/other"},
+            {"head_sha": "b" * 40},
+            {"event": "workflow_dispatch"},
+        ):
+            with self.subTest(updates=updates):
+                observation = self.observation()
+                observation.update(
+                    number=1916,
+                    statusCheckRollup=[self.check(1, "Remote acceptance")],
+                    workflowRuns=[
+                        self.run_record(1),
+                        self.run_record(2, workflow_id=8, status="pending", conclusion=None, **updates),
+                    ],
+                )
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+
     def test_latest_workflow_failure_is_not_masked(self):
         observation = self.observation()
         observation["workflowRuns"][1] = self.run_record(2, conclusion="failure")
@@ -1210,12 +1389,161 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["workflowRuns"].append(self.run_record(2))
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
 
+    def exact_head_suite(self, suite_id):
+        return {"id": suite_id, "head_sha": self.HEAD, "head_branch": self.BRANCH,
+                "app": {"slug": "github-actions"}}
+
+    def test_empty_sha_filtered_list_recovers_observed_runs_with_exact_suite_coverage(self):
+        observation = self.observation()
+        observation.pop("workflowRuns")
+        observation["statusCheckRollup"] = [self.check(1, "Smoke acceptance"),
+                                         self.check(2, "Integration")]
+        runs = [self.run_record(1, check_suite_id=101), self.run_record(2, check_suite_id=102)]
+        suites = [{"total_count": 2, "check_suites": [self.exact_head_suite(101),
+                                                    self.exact_head_suite(102)]}]
+        responses = [observation, [{"workflow_runs": []}], *runs, suites]
+        with mock.patch.object(github_bus, "gh_json", side_effect=responses) as gh:
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertEqual(result["workflowRuns"], runs)
+        self.assertEqual(github_bus.candidate_ci_status(result)[0], "success")
+        self.assertEqual(gh.call_args.args[0], ["api", f"repos/example/repo/commits/{self.HEAD}/check-suites?per_page=100", "--paginate", "--slurp"])
+
+    def test_unreported_new_actions_suite_from_exact_head_keeps_ci_pending(self):
+        observation = self.observation()
+        observation.pop("workflowRuns")
+        observation["statusCheckRollup"] = [self.check(1, "Smoke acceptance")]
+        run = self.run_record(1, check_suite_id=101)
+        suites = [{"total_count": 2, "check_suites": [self.exact_head_suite(101),
+                                                    self.exact_head_suite(102)]}]
+        with mock.patch.object(github_bus, "gh_json", side_effect=[
+            observation, [{"workflow_runs": []}], run, suites,
+        ]):
+            result = github_bus.candidate_pr_observation("example/repo", 1916)
+        self.assertTrue(result["workflowRunLookupFailed"])
+        self.assertEqual(github_bus.candidate_ci_status(result)[0], "running")
+
     def test_metadata_lookup_failure_stays_pending(self):
         observation = self.observation()
         observation.pop("workflowRuns")
         with mock.patch.object(github_bus, "gh_json", side_effect=[observation, github_bus.GitHubBusError("unavailable")]):
             result = github_bus.candidate_pr_observation("example/repo", 1916)
         self.assertEqual(github_bus.candidate_ci_status(result)[0], "running")
+
+    def _pr3600_snapshot(self, *, job_conclusion="CANCELLED", workflow_runs=None):
+        head = "b6b768e21bca264776f21d88a2395bf265561d37"
+        branch = "gemini/uv-rag-003-native-narration-wiring"
+        run_id = 47367816892
+        default_run = {
+            "id": run_id,
+            "workflow_id": 259608992,
+            "head_sha": head,
+            "head_branch": branch,
+            "event": "pull_request",
+            "created_at": "2026-12-04T15:42:39Z",
+            "status": "queued",
+            "conclusion": None,
+            "html_url": f"https://github.com/ajoe734/drts-fleet-platform/actions/runs/{run_id}",
+            "pull_requests": [{"number": 3600}],
+        }
+        return {
+            "state": "OPEN",
+            "mergeStateStatus": "BLOCKED",
+            "number": 3600,
+            "headRefOid": head,
+            "headRefName": branch,
+            "statusCheckRollup": [
+                {
+                    "name": "Change scope",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": job_conclusion,
+                    "detailsUrl": f"https://github.com/ajoe734/drts-fleet-platform/actions/runs/{run_id}/job/145162301123",
+                    "startedAt": "2026-12-04T15:42:40Z",
+                }
+            ],
+            "workflowRuns": [default_run] if workflow_runs is None else workflow_runs,
+        }
+
+    def test_cancelled_job_before_workflow_completion_or_replacement_stays_running(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(workflow_status=status):
+                observation = self._pr3600_snapshot()
+                observation["workflowRuns"][0]["status"] = status
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_terminal_cancelled_workflow_without_replacement_fails(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0].update(status="completed", conclusion="cancelled")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        # Publishing a final workflow conclusion ends the grace window even if status lags.
+        observation["workflowRuns"][0].update(status="queued", conclusion="cancelled")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        # A completed workflow with success metadata must not mask a cancelled job.
+        observation["workflowRuns"][0].update(status="completed", conclusion="success")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_exact_later_queued_workflow_supersedes_cancelled_run_for_same_pr_and_head(self):
+        observation = self._pr3600_snapshot()
+        old_run = dict(observation["workflowRuns"][0], status="completed", conclusion="cancelled")
+        replacement = dict(
+            old_run,
+            id=47367827162,
+            created_at="2026-12-04T15:42:42Z",
+            status="queued",
+            conclusion=None,
+            html_url="https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367827162",
+        )
+        observation["workflowRuns"] = [old_run, replacement]
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_genuine_check_failure_from_unfinished_workflow_fails_immediately(self):
+        for conclusion in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"):
+            for status in ("queued", "in_progress"):
+                with self.subTest(conclusion=conclusion, workflow_status=status):
+                    observation = self._pr3600_snapshot(job_conclusion=conclusion)
+                    observation["workflowRuns"][0]["status"] = status
+                    self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_cancelled_job_requires_its_own_matched_workflow_to_be_inflight(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0].update(status="completed", conclusion="cancelled")
+        other_workflow_inflight = dict(
+            observation["workflowRuns"][0],
+            id=47367827999,
+            workflow_id=259608999,
+            created_at="2026-12-04T15:42:42Z",
+            status="in_progress",
+            conclusion=None,
+            html_url="https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367827999",
+        )
+        observation["workflowRuns"].append(other_workflow_inflight)
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_non_actions_cancelled_check_and_mixed_genuine_failure_still_fail(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0]["status"] = "in_progress"
+        observation["statusCheckRollup"].append({
+            "name": "external",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "detailsUrl": "https://ci.example.invalid/check/9",
+        })
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        mixed = self._pr3600_snapshot()
+        mixed["workflowRuns"][0]["status"] = "in_progress"
+        failing_url = "https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367816892/job/145162301999"
+        mixed["statusCheckRollup"].append({
+            "name": "Unit tests",
+            "workflowName": "CI",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": failing_url,
+            "startedAt": "2026-12-04T15:42:41Z",
+        })
+        self.assertEqual(github_bus.candidate_ci_status(mixed), ("failure", failing_url))
 
 if __name__ == "__main__":
     unittest.main()

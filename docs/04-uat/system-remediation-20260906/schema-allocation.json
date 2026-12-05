@@ -227,6 +227,20 @@
       "amended_at": "2026-11-23",
       "scope": "Append driver_onboarding_allocations V0140-V0142; preserve all previous allocations, amendments and task ownership entries.",
       "reason": "Registers the three driver-onboarding migrations already present at checkpoint ed025019e1f6e44797949a0644d402a0d537c76e. The ledger previously ended at V0139, causing both existing highest-migration guards to reject 142 > 139. The guard collectors include the new group; all existing assertions remain unchanged."
+    },
+    {
+      "amended_by_task_id": "UV-RAG-001-MIGRATION-REGISTRY-20261201",
+      "amended_at": "2026-12-01",
+      "scope": "Append only V0145 to passenger_app_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards.",
+      "detail_ref": ".local/voice-native-sip-gcp-20261130/recovery-20261201/UV-RAG-001-MIGRATION-REGISTRY-20261201/verification.md",
+      "reason": "Registers V0145__passenger_knowledge_corpus.sql for UV-RAG-001 at pinned PR #3509 candidate 47787523f04e6466bf21c5c617c6a621079e60f4. Fresh origin/dev d6a1638e2a56f8ab8c60631863a91eb19add0692 ends at V0144. All fetched/local ref histories and existing worktree registries were checked: no competing V0145 reservation or differently named V0145 migration was found. This helper repairs the parent's omitted registry write scope only; it does not change the original UV-RAG-001 contract, approve its implementation, or satisfy its pending review, CI or runtime acceptance. The parent must incorporate the merged reservation and rerun both unchanged guards before handing off its updated exact SHA."
+    },
+    {
+      "amended_by_task_id": "UV-PBX-004-ADMISSION-KILL-SWITCH",
+      "amended_at": "2026-12-04",
+      "scope": "Append only V0146__voice_pbx_admission_stop.sql to voice_callback_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards untouched.",
+      "detail_ref": ".local/uv-pbx-004-admission-kill-switch-20261204/supervisor-v0146-scope.json",
+      "reason": "Registers V0146__voice_pbx_admission_stop.sql atomically in PR #3581 on top of reviewed candidate e3e18948535a8a1b6e5b1d2bd9962bcdf18c7e13 (base origin/dev 508f7f9d70e29b69e2dd2d92ea9e038c657c55a3, where dev ends at V0145 and the supervisor audit of all 174 open dev-based PR heads confirmed V0146 is used exclusively by PR #3581). Appended to existing voice_callback_allocations rather than voice_application_allocations because push-channel-sd-20261006.test.ts pins voice_application_allocations length to 3, whereas voice_callback_allocations is already included in all three unchanged guard suites for version uniqueness, exact on-disk filename match, and maximum reserved version."
     }
   ],
   "voice_application_allocations": [
@@ -321,6 +335,23 @@
         "Existing rows retain null create-receipt fields; no missing historical command or consent evidence is fabricated."
       ],
       "description": "Recover a committed callback create result after a lost response or closed call while retaining the original task and terminal state."
+    },
+    {
+      "task_id": "UV-PBX-004-ADMISSION-KILL-SWITCH",
+      "version": "V0146",
+      "migration_filename": "V0146__voice_pbx_admission_stop.sql",
+      "domain": "voice_pbx_admission_stop",
+      "target_schema": "admin",
+      "primary_tables": [],
+      "modifies_existing_tables": ["admin.feature_flags"],
+      "referenced_tables": ["admin.feature_flags"],
+      "table_invariants": [
+        "Seeds the global admin.feature_flags row (flag_key = 'voice.admissionStopped', enabled = true, tenant_id IS NULL) via INSERT ... ON CONFLICT (flag_key) WHERE tenant_id IS NULL DO NOTHING, matching the existing V0031 partial unique index.",
+        "Starts stopped (enabled = true) and never overwrites an operator's persisted choice on migration retry; authorized operators toggle the global flag via the existing /admin/flags FeatureFlagsService flow.",
+        "VoicePolicyService.assertPbxAdmissionAllowed reads this global row with FOR SHARE inside the admission transaction and fails closed on missing row or read error; existing admitted calls and authorized durable receipts are unaffected."
+      ],
+      "description": "Seeds the shared fail-closed global PBX admission kill-switch flag (voice.admissionStopped) in admin.feature_flags without adding new tables or altering existing columns.",
+      "downstream_tasks": []
     }
   ],
   "additional_allocations": [
@@ -746,9 +777,7 @@
       "migration_filename": "V0143__first_party_passenger_notification_delivery.sql",
       "domain": "passenger_first_party_notification_delivery",
       "target_schema": "mobility",
-      "primary_tables": [
-        "mobility.phase1_first_party_notification_sequences"
-      ],
+      "primary_tables": ["mobility.phase1_first_party_notification_sequences"],
       "modifies_existing_tables": [
         "mobility.phase1_first_party_notification_delivery_contexts"
       ],
@@ -774,6 +803,28 @@
       "description": "Adds a non-unique (order_id, status) index to the existing V0011 driver task table so rating search, detail and readback resolve an order's completed task without scanning every task row.",
       "table_invariants": [
         "CREATE INDEX IF NOT EXISTS only; no column, constraint or row of ops.phase1_driver_tasks changes."
+      ]
+    },
+    {
+      "task_id": "UV-RAG-001",
+      "version": "V0145",
+      "migration_filename": "V0145__passenger_knowledge_corpus.sql",
+      "domain": "passenger_knowledge_corpus",
+      "target_schema": "passenger_knowledge",
+      "primary_tables": [
+        "passenger_knowledge.document_version",
+        "passenger_knowledge.document_audit",
+        "passenger_knowledge.chunk"
+      ],
+      "primary_views": ["passenger_knowledge.document_version_status"],
+      "referenced_tables": ["ops.service_area_boundaries"],
+      "referenced_functions": ["voice._make_append_only"],
+      "required_extensions": ["pg_trgm"],
+      "description": "Independent Passenger voice corpus reserved against UV-RAG-001 candidate 47787523f04e6466bf21c5c617c6a621079e60f4; no reuse of operational voice tables or the platform-admin file knowledge base.",
+      "table_invariants": [
+        "document_version has PRIMARY KEY (document_id, version), required tenant/language and source/content hashes, passenger-only visibility, and effective_to IS NULL OR effective_to > effective_from; nullable service_area_id references ops.service_area_boundaries(service_area_id).",
+        "document_audit records submitted/approved/rejected/retired transitions with a composite document-version foreign key, bigserial sequence and occurred_at DEFAULT clock_timestamp(). document_version_status selects the latest sequence DESC per document/version, mapping approved to approved, retired to retired, and other actions to draft; a version without audit has no status row.",
+        "chunk references its document/version, has UNIQUE (document_id, version, ordinal), immutable body/aliases/content_hash and a pg_trgm GIN body index. All three tables invoke the existing voice._make_append_only function; no new cross-schema table or function is created."
       ]
     }
   ],

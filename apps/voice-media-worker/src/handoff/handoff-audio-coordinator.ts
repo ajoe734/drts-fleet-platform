@@ -59,6 +59,7 @@ export class HandoffAudioCoordinator {
   private coordinatorAccess: VoiceMediaAccess | null = null;
   private humanAccess: VoiceMediaAccess | null = null;
   private holdAudioPlaying = false;
+  private bridgeAttempt: symbol | null = null;
 
   constructor(
     private readonly fence: VoiceMediaOutputFence,
@@ -118,7 +119,8 @@ export class HandoffAudioCoordinator {
     }
 
     this.isolationState = "isolated";
-    this.coordinatorAccess = access;
+    this.bridgeAttempt = null;
+    this.coordinatorAccess = Object.freeze(access);
     return {
       success: true,
       status: "isolated",
@@ -152,13 +154,8 @@ export class HandoffAudioCoordinator {
   }
 
   /**
-   * Bridge to human agent:
-   * 1. Clears hold audio buffer so human agent and customer don't hear remaining hold music.
-   * 2. Sets bridge state to pending.
-   * 3. Executes CTI bridge action. If bridge action is pending, rejected, or throws:
-   *    retains "pending", does NOT claim bridged!
-   * 4. Only when bridge is verified (accepted: true, connected !== false):
-   *    transfers fence to "human" and issues human access.
+   * Transfer local audio ownership after the bridge confirms the human leg.
+   * A concurrent call or retired coordinator cannot invoke bridgeAction.
    */
   async bridgeToHuman(
     coordinatorAccess: VoiceMediaAccess,
@@ -166,69 +163,51 @@ export class HandoffAudioCoordinator {
     bridgeAction: () => Promise<BridgeCallResult>,
   ): Promise<HandoffBridgeResult> {
     if (this.isolationState !== "isolated") {
-      return {
-        success: false,
-        status: "pending",
-        humanAccess: null,
-        error: "audio_not_isolated",
-      };
+      return pendingBridge("audio_not_isolated");
+    }
+    if (!this.hasCoordinatorAccess(coordinatorAccess)) {
+      return pendingBridge("coordinator_access_denied");
+    }
+    if (this.bridgeAttempt) {
+      return pendingBridge("bridge_in_progress");
     }
 
-    // Step 1: Set pending bridge state
+    const attempt = Symbol();
+    this.bridgeAttempt = attempt;
     this.bridgeState = "pending";
-
-    // Step 2: Perform CTI bridge
-    let result: BridgeCallResult;
     try {
-      result = await bridgeAction();
-    } catch (err) {
-      // Bridge call failed or timed out: retain pending rather than claiming bridged
-      this.bridgeState = "pending";
-      return {
-        success: false,
-        status: "pending",
-        humanAccess: null,
-        error: err instanceof Error ? err.message : "bridge_action_failed",
-      };
-    }
+      const result = await bridgeAction();
+      if (this.bridgeAttempt !== attempt || !this.hasCoordinatorAccess(coordinatorAccess)) {
+        return pendingBridge("bridge_attempt_retired");
+      }
+      if (result.accepted !== true || result.connected !== true) {
+        return pendingBridge("bridge_unconfirmed");
+      }
+      const transferred = this.fence.transfer(coordinatorAccess, "human", agentPrincipalId);
+      this.holdAudioPlaying = false;
+      if (!transferred) {
+        return pendingBridge("human_fence_transfer_failed");
+      }
 
-    if (!result.accepted || result.connected === false) {
-      // Bridge is unconfirmed or rejected: preserve pending
-      this.bridgeState = "pending";
-      return {
-        success: false,
-        status: "pending",
-        humanAccess: null,
-        error: "bridge_unconfirmed",
-      };
+      const humanAccess = this.fence.issueAccess(agentPrincipalId);
+      this.bridgeState = "bridged";
+      this.humanAccess = humanAccess;
+      return { success: true, status: "bridged", humanAccess, error: null };
+    } catch (error) {
+      return pendingBridge(error instanceof Error ? error.message : "bridge_action_failed");
+    } finally {
+      if (this.bridgeAttempt === attempt) this.bridgeAttempt = null;
     }
+  }
 
-    // Step 3: Transfer fence to human agent (transfer clears hold audio buffer internally)
-    const transferred = this.fence.transfer(
-      coordinatorAccess,
-      "human",
-      agentPrincipalId,
-    );
-    this.holdAudioPlaying = false;
-    if (!transferred) {
-      this.bridgeState = "pending";
-      return {
-        success: false,
-        status: "pending",
-        humanAccess: null,
-        error: "human_fence_transfer_failed",
-      };
-    }
-
-    const humanAccess = this.fence.issueAccess(agentPrincipalId);
-    this.bridgeState = "bridged";
-    this.humanAccess = humanAccess;
-    return {
-      success: true,
-      status: "bridged",
-      humanAccess,
-      error: null,
-    };
+  private hasCoordinatorAccess(access: VoiceMediaAccess): boolean {
+    // Two calls under one resource scope can have equal epoch values.
+    // Only the local token retained during this call's isolation may bridge.
+    if (access !== this.coordinatorAccess) return false;
+    const current = this.fence.issueAccess(this.coordinatorPrincipalId);
+    return current?.owner === "handoff" && access.owner === current.owner &&
+      access.scopeId === current.scopeId && access.principalId === current.principalId &&
+      access.outputEpoch === current.outputEpoch && access.generation === current.generation;
   }
 
   /**
@@ -238,6 +217,7 @@ export class HandoffAudioCoordinator {
     callerStillConnected: boolean,
     reason: VoiceHangupReason,
   ): HandoffDropResult {
+    this.bridgeAttempt = null;
     if (!callerStillConnected) {
       this.fence.localClear();
       this.isolationState = "failed";
@@ -257,4 +237,8 @@ export class HandoffAudioCoordinator {
       reason,
     };
   }
+}
+
+function pendingBridge(error: string): HandoffBridgeResult {
+  return { success: false, status: "pending", humanAccess: null, error };
 }

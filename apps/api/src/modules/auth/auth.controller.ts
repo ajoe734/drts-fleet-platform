@@ -24,6 +24,7 @@ import type {
   IamSessionRevokeCommand,
   IdentityContext,
   IssueDriverDeviceInvitationCommand,
+  RevokeDriverDeviceInvitationCommand,
   PartnerBootstrapSession,
   RefreshDriverDeviceSessionCommand,
   RegisterDriverDeviceCommand,
@@ -82,6 +83,7 @@ import {
   isOrdinaryLoginMfaRequired,
 } from "../../config/auth-startup-config";
 import { extractIapJwtAssertion } from "@drts/control-plane-auth";
+import { resolveIapExpectedAudience } from "../../common/auth/iap-expected-audience";
 import { DatabaseService } from "../../common/db/database.service";
 import {
   PasswordHashingService,
@@ -2689,10 +2691,7 @@ export class AuthController {
     }
 
     if (rawAssertion && this.iapSubjectAdapter) {
-      const expectedAudience =
-        process.env.IAP_EXPECTED_AUDIENCE ||
-        process.env.IAP_AUDIENCE ||
-        process.env.JWT_AUDIENCE;
+      const expectedAudience = resolveIapExpectedAudience(process.env);
       const expectedIssuer = process.env.IAP_EXPECTED_ISSUER;
       const jwtSecretOrPublicKey =
         process.env.IAP_JWT_SECRET_OR_PUBLIC_KEY || process.env.IAP_JWT_SECRET;
@@ -2951,11 +2950,14 @@ export class AuthController {
     @CurrentIdentity() identity?: BootstrapRequestIdentity,
   ) {
     const driverId = identity?.driverProvisioningDriverId;
+    const unsupportedOption = Object.keys(command).some(
+      (key) => key !== "driverId" && key !== "expiresInHours",
+    );
     if (
       driverId &&
       (command.driverId !== driverId ||
-        command.registrationCode !== undefined ||
-        command.expiresInHours !== undefined)
+        command.expiresInHours !== undefined ||
+        unsupportedOption)
     ) {
       throw new ApiRequestError(
         403,
@@ -2963,10 +2965,17 @@ export class AuthController {
         "Driver provisioning grant does not allow this invitation.",
       );
     }
+    if (unsupportedOption) {
+      throw new ApiRequestError(
+        400,
+        "DRIVER_INVITATION_OPTION_INVALID",
+        "Only driverId and expiresInHours may be supplied.",
+      );
+    }
     const result = await this.requireIdempotencyService().execute({
       scope: identity?.driverProvisioningDriverId
-        ? `auth:driver_invite:issue:${identity.principalId}:${identity.driverProvisioningDriverId}`
-        : "auth:driver_invite:issue",
+        ? `auth:driver_invite:activation:issue:${identity.principalId}:${identity.driverProvisioningDriverId}`
+        : "auth:driver_invite:activation:issue",
       idempotencyKey,
       required: false,
       requestPath: "auth/driver/device/invite",
@@ -2981,15 +2990,15 @@ export class AuthController {
   @RequireRealms("system", "platform", "ops")
   @RequireScopes("driver:provision")
   async revokeDriverDeviceInvitation(
-    @Body() command: { registrationCode: string },
+    @Body() command: RevokeDriverDeviceInvitationCommand,
     @Headers("x-idempotency-key") idempotencyKey: string | undefined,
     @Headers("x-request-id") requestId?: string,
     @CurrentIdentity() identity?: BootstrapRequestIdentity,
   ) {
     const result = await this.requireIdempotencyService().execute({
       scope: identity?.driverProvisioningDriverId
-        ? `auth:driver_invite:revoke:${identity.principalId}:${identity.driverProvisioningDriverId}`
-        : "auth:driver_invite:revoke",
+        ? `auth:driver_invite:activation:revoke:${identity.principalId}:${identity.driverProvisioningDriverId}`
+        : "auth:driver_invite:activation:revoke",
       idempotencyKey,
       required: false,
       requestPath: "auth/driver/device/invite/revoke",
