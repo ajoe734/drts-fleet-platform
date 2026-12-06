@@ -4,6 +4,7 @@ import {
   deactivateMember,
   getSession,
   getSessionExpectRejected,
+  mintAdminSession,
   passwordLogin,
   passwordLoginExpectDenied,
   verifyInvitationNotPendingReadback,
@@ -30,6 +31,7 @@ import {
   isDriverAffiliationCurrentlyActive,
   maskLines,
   normalizeApiResponse,
+  parseAdminTokenAck,
   parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
@@ -373,6 +375,57 @@ describe("parseSessionResponse", () => {
     expect(() =>
       parseSessionResponse({ data: { active: false, identity: { principalId: "p", realm: "partner", actorType: "partner_user" } } }),
     ).toThrow(/contract shape/);
+  });
+
+  it("extracts sessionId from identity when present, for binding back to the issuance ack", () => {
+    const result = parseSessionResponse({
+      data: {
+        active: true,
+        identity: {
+          principalId: "prin_1",
+          realm: "platform",
+          actorType: "platform_admin",
+          sessionId: "sess_1",
+        },
+      },
+    });
+    expect(result.sessionId).toBe("sess_1");
+  });
+
+  it("omits sessionId when the identity does not carry one", () => {
+    const result = parseSessionResponse({
+      data: {
+        active: true,
+        identity: { principalId: "prin_1", realm: "partner", actorType: "partner_user" },
+      },
+    });
+    expect(result.sessionId).toBeUndefined();
+  });
+});
+
+describe("parseAdminTokenAck", () => {
+  it("reads the real top-level ack shape -- no data envelope, no realm/actorType (HTTP 2304557b `issueToken`)", () => {
+    expect(
+      parseAdminTokenAck({
+        token: "admin-token-1",
+        expiresIn: "8h",
+        sessionId: "sess_admin_1",
+        principalId: "prin_admin_1",
+      }),
+    ).toEqual({ token: "admin-token-1", sessionId: "sess_admin_1", principalId: "prin_admin_1" });
+  });
+
+  it("still tolerates a data envelope, in case the ack shape ever changes", () => {
+    expect(
+      parseAdminTokenAck({ data: { token: "admin-token-2", sessionId: "sess_admin_2" } }),
+    ).toEqual({ token: "admin-token-2", sessionId: "sess_admin_2" });
+  });
+
+  it("rejects a missing or empty token either way", () => {
+    expect(() => parseAdminTokenAck({ sessionId: "sess_1" })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck({ token: "" })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck({ data: {} })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck(null)).toThrow(/did not return a token/);
   });
 });
 
@@ -1245,6 +1298,122 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
       "GET /api/auth/session",
     ]);
     expect(requests[1]?.headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
+  });
+
+  describe("mintAdminSession", () => {
+    it("old red: the prior parser (requiring a {data:{token,realm,actorType}} envelope) rejects the real ack -- reproducing hosted run ci-integ 47579837958's primaryFailure", () => {
+      // FLEET-HOSTED-ADMIN-TOKEN-ACK-SHAPE-20261205: the real wire shape
+      // issueToken() returns for /control-plane-proxy/auth/token (see
+      // apps/api/src/modules/auth/auth.controller.ts).
+      const realAck = {
+        token: "admin-token-live",
+        expiresIn: "8h",
+        sessionId: "sess_admin_live",
+        principalId: "prin_admin_live",
+      };
+      const oldParse = (body: unknown) => {
+        const data = (body as { data?: Record<string, unknown> })?.data as
+          | { token?: string; realm?: string; actorType?: string }
+          | undefined;
+        if (!data) throw new Error("Admin token exchange returned no data envelope");
+        return data;
+      };
+      expect(() => oldParse(realAck)).toThrow(/no data envelope/);
+    });
+
+    it("new green: reads the real top-level ack and verifies platform_admin authority by session readback", async () => {
+      const requests: Array<{ url: string; method: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          const method = init?.method ?? "GET";
+          requests.push({ url, method });
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, {
+              token: synthAdminToken,
+              expires_in: "8h",
+              session_id: "sess_admin_1",
+              principal_id: "prin_admin_1",
+            });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: {
+                  principal_id: "prin_admin_1",
+                  realm: "platform",
+                  actor_type: "platform_admin",
+                  session_id: "sess_admin_1",
+                },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+
+      const token = await mintAdminSession(synthConfig);
+      expect(token).toBe(synthAdminToken);
+      expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+        "POST /control-plane-proxy/auth/token",
+        "GET /api/auth/session",
+      ]);
+    });
+
+    it("fails closed when the session readback is not platform_admin, even with a well-formed ack", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, { token: synthAdminToken, session_id: "sess_admin_1" });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: { principal_id: "prin_1", realm: "ops", actor_type: "ops_user" },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+      await expect(mintAdminSession(synthConfig)).rejects.toThrow(
+        /did not return a verified platform_admin session/,
+      );
+    });
+
+    it("fails closed when the readback session's sessionId does not match the ack's own sessionId", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, { token: synthAdminToken, session_id: "sess_admin_1" });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: {
+                  principal_id: "prin_1",
+                  realm: "platform",
+                  actor_type: "platform_admin",
+                  session_id: "sess_admin_DIFFERENT",
+                },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+      await expect(mintAdminSession(synthConfig)).rejects.toThrow(
+        /did not return a verified platform_admin session/,
+      );
+    });
   });
 
   it("getSessionExpectRejected accepts exact 1b9f3364 401 JWT_INVALID and rejects 429, 500, 503, wrong 401/403, missing fields, drifted SHA, and non-JSON", async () => {
