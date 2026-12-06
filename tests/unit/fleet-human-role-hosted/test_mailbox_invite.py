@@ -161,6 +161,76 @@ class ObserveSearchQuotingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^message_not_found_before_deadline$"):
                 mailbox_invite.observe(client, "unit+invite@example.invalid", 0, 10)
 
+    def test_a_stale_invitation_with_a_different_expiry_is_skipped_for_the_matching_one(self):
+        """Regression for the shared mailbox returning the oldest unconsumed
+        invitation left by an earlier run: without expiry filtering this
+        would incorrectly return the first (stale) UID."""
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\All) "/" "[Gmail]/All Mail"'])
+        client.select.return_value = ("OK", [])
+        client.uid.side_effect = [
+            ("OK", [b"10 20"]),
+            ("OK", [(b"data", mime(expires="2026-01-01T00:00:00.000Z"))]),
+            ("OK", [(b"data", mime(expires="2027-01-01T00:00:00.000Z"))]),
+        ]
+        result = mailbox_invite.observe(
+            client, "unit+invite@example.invalid", 0, 10,
+            expected_expires_at="2027-01-01T00:00:00.000Z",
+        )
+        self.assertEqual(result["uid"], 20)
+        self.assertEqual(
+            [call.args[1] for call in client.uid.call_args_list[1:]],
+            [b"10", b"20"],
+        )
+
+    def test_a_mailbox_holding_only_stale_mails_times_out_instead_of_accepting_one(self):
+        import itertools
+
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\All) "/" "[Gmail]/All Mail"'])
+        client.select.return_value = ("OK", [])
+        client.uid.side_effect = itertools.cycle(
+            [("OK", [b"10"]), ("OK", [(b"data", mime(expires="2026-01-01T00:00:00.000Z"))])]
+        )
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            clock["t"] += 5
+            return clock["t"]
+
+        with patch.object(mailbox_invite.time, "monotonic", side_effect=fake_monotonic), \
+             patch.object(mailbox_invite.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "^message_not_found_before_deadline$"):
+                mailbox_invite.observe(
+                    client, "unit+invite@example.invalid", 0, 10,
+                    expected_expires_at="2027-01-01T00:00:00.000Z",
+                )
+
+
+class DiscoverBaselineUidTest(unittest.TestCase):
+    def test_returns_the_highest_uid_currently_in_the_mailbox(self):
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\All) "/" "[Gmail]/All Mail"'])
+        client.select.return_value = ("OK", [])
+        client.uid.return_value = ("OK", [b"5 12 7"])
+        self.assertEqual(mailbox_invite.discover_baseline_uid(client), 12)
+        self.assertEqual(client.uid.call_args.args, ("search", None, "ALL"))
+
+    def test_returns_zero_for_an_empty_mailbox(self):
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\All) "/" "[Gmail]/All Mail"'])
+        client.select.return_value = ("OK", [])
+        client.uid.return_value = ("OK", [b""])
+        self.assertEqual(mailbox_invite.discover_baseline_uid(client), 0)
+
+    def test_fails_closed_when_the_server_rejects_the_command(self):
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\All) "/" "[Gmail]/All Mail"'])
+        client.select.return_value = ("OK", [])
+        client.uid.return_value = ("NO", [b"[BAD] could not parse command"])
+        with self.assertRaisesRegex(ValueError, "^imap_search_failed$"):
+            mailbox_invite.discover_baseline_uid(client)
+
 
 class DeriveInviteRecipientTest(unittest.TestCase):
     def test_derives_the_same_plus_invite_alias_convention_as_sr_live_mail_001(self):
