@@ -128,6 +128,16 @@ def discover_all_mailbox(client):
     return candidates.pop()
 
 
+def quote_search_string(value):
+    """imaplib does not quote SEARCH string arguments itself (it only joins
+    them with spaces), so an unquoted value containing spaces - like the
+    fixed multi-word SUBJECT below - is parsed by the server as several
+    unrelated SEARCH keys and rejected as imap_search_failed. A CR, LF or
+    NUL byte cannot appear inside an IMAP quoted string at all."""
+    require(not re.search(r"[\r\n\x00]", value), "Invalid IMAP search argument")
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 def observe(client, recipient, min_uid, timeout):
     mailbox = discover_all_mailbox(client)
     with observation_stage("imap_select_failed"):
@@ -138,7 +148,8 @@ def observe(client, recipient, min_uid, timeout):
     while time.monotonic() < deadline:
         with observation_stage("imap_search_failed"):
             status, result = client.uid(
-                "search", None, "HEADER", "TO", recipient, "SUBJECT", SUBJECT,
+                "search", None, "HEADER", "TO", quote_search_string(recipient),
+                "SUBJECT", quote_search_string(SUBJECT),
             )
             require(status == "OK", "IMAP lookup failed")
             uids = sorted(

@@ -84,6 +84,7 @@ import {
   isDriverAffiliationCurrentlyActive,
   maskLines,
   normalizeApiResponse,
+  parseAdminTokenAck,
   parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
@@ -198,7 +199,7 @@ export async function call(
   return { status: response.status, body };
 }
 
-async function mintAdminSession(config: Config) {
+export async function mintAdminSession(config: Config): Promise<string> {
   const result = await call(
     config,
     config.adminOrigin,
@@ -207,25 +208,22 @@ async function mintAdminSession(config: Config) {
     "/control-plane-proxy/auth/token",
     { method: "POST", body: {} },
   );
-  const data = (result.body as { data?: Record<string, unknown> })?.data as {
-    token?: string;
-    sessionId?: string;
-    principalId?: string;
-    realm?: string;
-    actorType?: string;
-  } | undefined;
-  if (!data) throw new Error("Admin token exchange returned no data envelope");
   if (!isAcceptedPostMutationStatus(result.status))
     throw new Error(`Admin token exchange returned HTTP ${result.status}`);
+  // The ack itself carries no realm/actorType to trust (see parseAdminTokenAck
+  // in protocol.ts); authority is proved below by a session readback instead.
+  const ack = parseAdminTokenAck(result.body);
+  mask(ack.token);
+  const session = await getSession(config, ack.token);
   if (
-    typeof data.token !== "string" ||
-    !data.token ||
-    data.realm !== "platform" ||
-    data.actorType !== "platform_admin"
+    session.status !== 200 ||
+    !session.identity ||
+    session.identity.realm !== "platform" ||
+    session.identity.actorType !== "platform_admin" ||
+    (ack.sessionId !== undefined && session.identity.sessionId !== ack.sessionId)
   )
     throw new Error("Admin token exchange did not return a verified platform_admin session");
-  mask(data.token);
-  return data.token;
+  return ack.token;
 }
 
 async function issueStepUp(
