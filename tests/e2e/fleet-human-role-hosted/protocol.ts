@@ -242,6 +242,7 @@ export interface SessionIdentityShape {
   actorType: string;
   partnerId?: string;
   partnerEntrySlug?: string;
+  sessionId?: string;
 }
 
 export function parseSessionResponse(body: unknown): SessionIdentityShape {
@@ -266,6 +267,47 @@ export function parseSessionResponse(body: unknown): SessionIdentityShape {
       : {}),
     ...(typeof identity.partnerEntrySlug === "string"
       ? { partnerEntrySlug: identity.partnerEntrySlug }
+      : {}),
+    ...(typeof identity.sessionId === "string" && identity.sessionId
+      ? { sessionId: identity.sessionId }
+      : {}),
+  };
+}
+
+export interface AdminTokenAck {
+  token: string;
+  sessionId?: string;
+  principalId?: string;
+}
+
+/**
+ * The Admin BFF's `/control-plane-proxy/auth/token` ack keeps its
+ * established top-level shape `{token, sessionId, principalId}` -- no
+ * `data` envelope and no `realm`/`actorType` (see
+ * tests/e2e/operational-document-upload.ts's adminMutation/request helper
+ * and owned-referral-business-journey/owned-business.spec.ts around its
+ * `control-plane-proxy/auth/token` call, both green on shared dev).
+ * Tolerate a `data` envelope too, in case that ever changes, but never
+ * require one; authority itself is proved separately, by a session
+ * readback (parseSessionResponse), not by trusting any field on this ack.
+ */
+export function parseAdminTokenAck(body: unknown): AdminTokenAck {
+  const envelope = body as { data?: unknown } | null;
+  const ack = (
+    envelope && typeof envelope === "object" && "data" in envelope && envelope.data
+      ? envelope.data
+      : envelope
+  ) as { token?: unknown; sessionId?: unknown; principalId?: unknown } | null;
+  if (!ack || typeof ack.token !== "string" || !ack.token) {
+    throw new Error("Admin token exchange did not return a token");
+  }
+  return {
+    token: ack.token,
+    ...(typeof ack.sessionId === "string" && ack.sessionId
+      ? { sessionId: ack.sessionId }
+      : {}),
+    ...(typeof ack.principalId === "string" && ack.principalId
+      ? { principalId: ack.principalId }
       : {}),
   };
 }
