@@ -5,8 +5,9 @@ import {
 import { createMailTransportFromEnv } from "../notification-delivery/smtp-mail.transport";
 import {
   createSmsPortFromEnv,
+  type MitakeSmsAdapter,
   type TwilioSmsAdapter,
-} from "../passenger-app/otp/twilio-sms.adapter";
+} from "../passenger-app/otp/sms.port";
 import { isSyntheticReviewMobile } from "../passenger-app/review-demo/review-demo.config";
 import type { DriverOnboardingChannel } from "./driver-onboarding-outbox.repository";
 
@@ -73,7 +74,10 @@ function acknowledgementUnknown(): SendOutcome {
 export class PlatformDriverOnboardingTransport implements DriverOnboardingTransport {
   constructor(
     private readonly mail: MailTransport | null,
-    private readonly sms: Pick<TwilioSmsAdapter, "sendDriverOnboarding">,
+    private readonly sms: Pick<
+      TwilioSmsAdapter | MitakeSmsAdapter,
+      "sendDriverOnboarding"
+    >,
     private readonly fromEmail: string,
     private readonly skipSyntheticSms = false,
   ) {}

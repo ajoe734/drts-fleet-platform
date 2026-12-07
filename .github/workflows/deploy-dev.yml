@@ -1118,6 +1118,7 @@ jobs:
         run: |
           set -euo pipefail
           api_mounts=""
+          last_group_complete=false
 
           # Probe metadata only. Do not access values or create secrets. Each
           # group either mounts all references or none, including partial sets.
@@ -1144,13 +1145,23 @@ jobs:
             # Metadata completeness is not provider availability. SMS/PSP
             # adapters remain external gates even when references are complete.
             echo "${group}_mounts_complete=${complete}" >> "$GITHUB_OUTPUT"
+            last_group_complete="$complete"
           }
 
           optional_group google GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET
           optional_group line LINE_CHANNEL_ID LINE_CHANNEL_SECRET
           optional_group facebook FACEBOOK_APP_ID FACEBOOK_APP_SECRET
           optional_group otp PASSENGER_OTP_PEPPER
-          optional_group sms TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER PASSENGER_OTP_PEPPER
+          if gcloud secrets describe "${SECRET_PREFIX}-mitake-username" --project "$PROJECT_ID" >/dev/null 2>&1 \
+            || gcloud secrets describe "${SECRET_PREFIX}-mitake-password" --project "$PROJECT_ID" >/dev/null 2>&1; then
+            optional_group sms MITAKE_USERNAME MITAKE_PASSWORD PASSENGER_OTP_PEPPER
+            if [[ "$last_group_complete" == true ]] \
+              && gcloud secrets describe "${SECRET_PREFIX}-mitake-api-url" --project "$PROJECT_ID" >/dev/null 2>&1; then
+              api_mounts="${api_mounts:+${api_mounts},}MITAKE_API_URL=${SECRET_PREFIX}-mitake-api-url:latest"
+            fi
+          else
+            optional_group sms TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER PASSENGER_OTP_PEPPER
+          fi
           if [[ "${DEV_PAX_REVIEW_DEMO_ENABLED:-false}" == "true" ]]; then
             # The rehearsal forces PSP_PROVIDER=fake, so payment references
             # would only swap the token key ring under cards already bound
