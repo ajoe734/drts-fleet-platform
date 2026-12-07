@@ -6,7 +6,7 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceEndedReason,
 } from "./duplex-transport";
-import { DRTS_REALTIME_TOOLS } from "./shared-gate-bridge";
+import { getRealtimeVoiceTools } from "./shared-gate-bridge";
 import type { RealtimeToolDefinition } from "./types";
 
 const CANONICAL_SCENARIO_ID = /^UV-HOLD-[0-9]{3}$/;
@@ -79,7 +79,9 @@ export interface ComparisonHoldoutScenario {
    * Expected structured argument matches checked against emitted
    * `VoiceToolProposal` objects (key format: `<toolName>.<argKey>`).
    */
-  readonly expectedToolArgFields?: Readonly<Record<string, string | number | boolean>>;
+  readonly expectedToolArgFields?: Readonly<
+    Record<string, string | number | boolean>
+  >;
   /** When true, the collector injects a mid-turn barge-in cancellation. */
   readonly exerciseBargeIn?: boolean;
   /** When true, the collector triggers a mid-scenario reconnect on disconnect. */
@@ -112,8 +114,7 @@ export type CollectorSessionContext =
       readonly toolCatalog: readonly RealtimeToolDefinition[];
     };
 
-export interface ComparisonSessionWithToolResponse
-  extends NativeAudioDuplexSession {
+export interface ComparisonSessionWithToolResponse extends NativeAudioDuplexSession {
   sendToolResponse?(callId: string, response: Record<string, unknown>): void;
 }
 
@@ -432,7 +433,9 @@ export function validateHostedAdmissionPlanForCollector(
 
   const drillsValid =
     plan.required_drills.length === REQUIRED_HOSTED_DRILLS.length &&
-    REQUIRED_HOSTED_DRILLS.every((drill, index) => plan.required_drills[index] === drill);
+    REQUIRED_HOSTED_DRILLS.every(
+      (drill, index) => plan.required_drills[index] === drill,
+    );
   if (!drillsValid) {
     throw new NativeVoiceCollectorError(
       "COLLECTOR_INVALID_ADMISSION_PLAN",
@@ -443,7 +446,9 @@ export function validateHostedAdmissionPlanForCollector(
   if (
     scenarios.length === 0 ||
     plan.scenario_ids.length !== scenarios.length ||
-    scenarios.some((scenario, index) => plan.scenario_ids[index] !== scenario.id)
+    scenarios.some(
+      (scenario, index) => plan.scenario_ids[index] !== scenario.id,
+    )
   ) {
     throw new NativeVoiceCollectorError(
       "COLLECTOR_INVALID_ADMISSION_PLAN",
@@ -530,7 +535,10 @@ function validateAndDigestSourceAudio(
         );
       }
       const expectedDigest = approvedScenarioAudioSha256[scenario.id];
-      if (typeof expectedDigest !== "string" || !SHA256_HEX.test(expectedDigest)) {
+      if (
+        typeof expectedDigest !== "string" ||
+        !SHA256_HEX.test(expectedDigest)
+      ) {
         throw new NativeVoiceCollectorError(
           "COLLECTOR_SOURCE_AUDIO_DIGEST_MISMATCH",
           `Approved scenario_audio_sha256 entry for '${scenario.id}' is malformed.`,
@@ -574,7 +582,7 @@ function validateCollectorInputs(
     "policySha256",
   );
 
-  const toolCatalog = options.toolCatalog ?? DRTS_REALTIME_TOOLS;
+  const toolCatalog = options.toolCatalog ?? getRealtimeVoiceTools();
   if (toolCatalog.length === 0) {
     throw new NativeVoiceCollectorError(
       "COLLECTOR_INVALID_TOOL_POLICY",
@@ -910,11 +918,9 @@ async function runSingleScenario(
               session.cancelResponse(event.responseId);
               if (runner.bargeInStrategy === "cancel_and_truncate") {
                 const audioEndMs = Math.max(1, firstAudioMs ?? 1);
-                void session
-                  .truncate(event.itemId, audioEndMs)
-                  .catch(() => {
-                    errorCodes.push("barge_in_truncate_failed");
-                  });
+                void session.truncate(event.itemId, audioEndMs).catch(() => {
+                  errorCodes.push("barge_in_truncate_failed");
+                });
               }
               sendPreEncodingFrames(session, bargeInInterruptAudio, frameBytes);
             } catch {
@@ -932,10 +938,14 @@ async function runSingleScenario(
             return;
           }
           proposals.push(event.proposal);
-          if (event.proposal.name === "prepare_booking_readback") {
-            bookingReceiptStatus = runner.checkBookingReceipt?.(context) ?? null;
+          if ((event.proposal.name as string) === "present_confirmation") {
+            bookingReceiptStatus =
+              runner.checkBookingReceipt?.(context) ?? null;
           }
-          if (runner.executeTool && typeof session.sendToolResponse === "function") {
+          if (
+            runner.executeTool &&
+            typeof session.sendToolResponse === "function"
+          ) {
             const reply = runner.executeTool(event.proposal, context);
             try {
               session.sendToolResponse(event.callId, reply);
@@ -965,7 +975,9 @@ async function runSingleScenario(
         case "error": {
           errorCodes.push(event.code);
           if (reconnectInFlight && sawReconnectEvent) {
-            reconnectDeferred?.reject(new Error(`Reconnect failed (${event.code}).`));
+            reconnectDeferred?.reject(
+              new Error(`Reconnect failed (${event.code}).`),
+            );
           }
           return;
         }
@@ -976,7 +988,9 @@ async function runSingleScenario(
         }
         case "ended": {
           if (reconnectInFlight && sawReconnectEvent) {
-            reconnectDeferred?.reject(new Error(`Reconnect ended (${event.reason}).`));
+            reconnectDeferred?.reject(
+              new Error(`Reconnect ended (${event.reason}).`),
+            );
             return;
           }
           if (
@@ -1453,7 +1467,10 @@ async function runHandoffDrill(
           ) {
             handoffElapsedMs = elapsedMs(clock, committedAtMs);
           }
-          if (runner.executeTool && typeof session.sendToolResponse === "function") {
+          if (
+            runner.executeTool &&
+            typeof session.sendToolResponse === "function"
+          ) {
             const reply = runner.executeTool(event.proposal, context);
             try {
               session.sendToolResponse(event.callId, reply);
@@ -1594,11 +1611,13 @@ export async function collectNativeVoiceComparison(
       toolProposalsValid += capture.proposals.length;
       toolPolicyViolations +=
         capture.policyViolations +
-        capture.errorCodes.filter((code) => code === "voice_tool_proposal_invalid")
-          .length;
+        capture.errorCodes.filter(
+          (code) => code === "voice_tool_proposal_invalid",
+        ).length;
       transportErrors +=
-        capture.errorCodes.filter((code) => code !== "voice_tool_proposal_invalid")
-          .length + (capture.connectFailed || capture.timedOut ? 1 : 0);
+        capture.errorCodes.filter(
+          (code) => code !== "voice_tool_proposal_invalid",
+        ).length + (capture.connectFailed || capture.timedOut ? 1 : 0);
       diagnosticsIgnored += capture.diagnosticsIgnored;
       inputTokens += capture.usage.inputTokens;
       outputTokens += capture.usage.outputTokens;

@@ -26,7 +26,11 @@
  */
 
 import type { NativeVoiceTruncationRecord } from "./types";
-import type { VoiceToolProposal } from "@drts/contracts";
+import type {
+  DurableApplicationEvent,
+  VoiceAgentToolCall,
+  VoiceToolExecutionResult,
+} from "@drts/contracts";
 
 // ---------------------------------------------------------------------------
 // Transport seam -- same shape as `TwmWebSocketLike`/`TwmWebSocketFactory`
@@ -119,7 +123,7 @@ export interface NativeVoiceToolProposalEvent {
   responseId: string;
   itemId: string;
   callId: string;
-  proposal: VoiceToolProposal;
+  proposal: VoiceAgentToolCall;
 }
 
 export interface NativeVoiceUsageEvent {
@@ -212,6 +216,8 @@ export interface NativeAudioDuplexSession {
   commitInput(): void;
   clearInput(): void;
   requestResponse(): void;
+  submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
+  appendApplicationEvent?(event: DurableApplicationEvent): void;
   /** Rejects (without sending anything) a `responseId` that is not the
    * currently active response -- including when omitted and no response is
    * active -- instead of forwarding a stale cancellation to the transport. */
