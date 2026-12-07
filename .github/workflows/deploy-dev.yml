@@ -68,6 +68,7 @@ env:
   DEV_MAP_PROVIDER_ALLOWED_ORIGINS: ${{ vars.DEV_MAP_PROVIDER_ALLOWED_ORIGINS }}
   # Explicit shared rehearsal selection. No public access or role policy change.
   DEV_PAX_REVIEW_DEMO_ENABLED: ${{ vars.DEV_PAX_REVIEW_DEMO_ENABLED }}
+  DEV_REQUIRE_SMS_VERIFICATION: ${{ vars.DEV_REQUIRE_SMS_VERIFICATION }}
   # Hostname of the Cloud IAP public front door provisioned by
   # operations/deployment/passenger-bureau-entry/setup-passenger-public-entry.sh
   # (see domain-mappings-dev.yml). Empty until that workflow has been run for
@@ -1117,6 +1118,7 @@ jobs:
         run: |
           set -euo pipefail
           api_mounts=""
+          last_group_complete=false
 
           # Probe metadata only. Do not access values or create secrets. Each
           # group either mounts all references or none, including partial sets.
@@ -1143,13 +1145,23 @@ jobs:
             # Metadata completeness is not provider availability. SMS/PSP
             # adapters remain external gates even when references are complete.
             echo "${group}_mounts_complete=${complete}" >> "$GITHUB_OUTPUT"
+            last_group_complete="$complete"
           }
 
           optional_group google GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET
           optional_group line LINE_CHANNEL_ID LINE_CHANNEL_SECRET
           optional_group facebook FACEBOOK_APP_ID FACEBOOK_APP_SECRET
           optional_group otp PASSENGER_OTP_PEPPER
-          optional_group sms TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER PASSENGER_OTP_PEPPER
+          if gcloud secrets describe "${SECRET_PREFIX}-mitake-username" --project "$PROJECT_ID" >/dev/null 2>&1 \
+            || gcloud secrets describe "${SECRET_PREFIX}-mitake-password" --project "$PROJECT_ID" >/dev/null 2>&1; then
+            optional_group sms MITAKE_USERNAME MITAKE_PASSWORD PASSENGER_OTP_PEPPER
+            if [[ "$last_group_complete" == true ]] \
+              && gcloud secrets describe "${SECRET_PREFIX}-mitake-api-url" --project "$PROJECT_ID" >/dev/null 2>&1; then
+              api_mounts="${api_mounts:+${api_mounts},}MITAKE_API_URL=${SECRET_PREFIX}-mitake-api-url:latest"
+            fi
+          else
+            optional_group sms TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER PASSENGER_OTP_PEPPER
+          fi
           if [[ "${DEV_PAX_REVIEW_DEMO_ENABLED:-false}" == "true" ]]; then
             # The rehearsal forces PSP_PROVIDER=fake, so payment references
             # would only swap the token key ring under cards already bound
@@ -1330,7 +1342,17 @@ jobs:
             env_vars="${env_vars}@PASSWORD_PEPPER_CURRENT_VERSION=${DEV_PASSWORD_PEPPER_CURRENT_VERSION:-v1}"
           fi
           env_vars="${env_vars}@PASSWORD_LOGIN_ENABLED=${password_login_enabled_effective}"
-          env_vars="${env_vars}@OAUTH_REDIRECT_ALLOWLIST=${oauth_redirect_allowlist}@REQUIRE_SMS_VERIFICATION=false"
+          require_sms_verification_raw="${DEV_REQUIRE_SMS_VERIFICATION:-false}"
+          require_sms_verification_normalized="$(printf '%s' "$require_sms_verification_raw" | tr '[:upper:]' '[:lower:]')"
+          case "$require_sms_verification_normalized" in
+            true) require_sms_verification_effective="true" ;;
+            false|"") require_sms_verification_effective="false" ;;
+            *)
+              echo "::error::Invalid DEV_REQUIRE_SMS_VERIFICATION value: ${require_sms_verification_raw}. Use true or false."
+              exit 1
+              ;;
+          esac
+          env_vars="${env_vars}@OAUTH_REDIRECT_ALLOWLIST=${oauth_redirect_allowlist}@REQUIRE_SMS_VERIFICATION=${require_sms_verification_effective}"
           env_vars="${env_vars}@PAX_REVIEW_DEMO_ENABLED=${DEV_PAX_REVIEW_DEMO_ENABLED:-false}"
           # Dev-only test-driver buttons on the referral embed demo (bureau inspection).
           env_vars="${env_vars}@REFERRAL_DEMO_TRIP_ENABLED=true"

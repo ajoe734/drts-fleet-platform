@@ -1,30 +1,26 @@
-import type { SmsPort } from "./sms.port";
+import { MitakeSmsAdapter, mitakeSmsConfigFromEnv } from "./mitake-sms.adapter";
+import {
+  defaultSmsHttpTransport,
+  E164_PHONE_PATTERN,
+  formatTaiwanOtpBody,
+  maskTaiwanPhone,
+  type SmsDeliveryStatus,
+  type SmsFailureCategory,
+  type SmsPort,
+  type SmsSendResult,
+  type TwilioHttpResponse,
+  type TwilioHttpTransport,
+} from "./sms-common";
 
-export type SmsFailureCategory =
-  | "temporary_failure"
-  | "invalid_number"
-  | "credential_error";
-
-export type SmsDeliveryStatus =
-  | "accepted"
-  | "queued"
-  | "sending"
-  | "sent"
-  | "delivered"
-  | "undelivered"
-  | "failed"
-  | "canceled";
-
-export interface SmsSendResult {
-  status: "sent" | "not_configured" | "failed";
-  provider?: "twilio";
-  messageSid?: string;
-  deliveryStatus?: SmsDeliveryStatus;
-  failureCategory?: SmsFailureCategory;
-  providerErrorCode?: number;
-  httpStatus?: number;
-  maskedTarget?: string;
-}
+export {
+  formatTaiwanOtpBody,
+  maskTaiwanPhone,
+  type SmsDeliveryStatus,
+  type SmsFailureCategory,
+  type SmsSendResult,
+  type TwilioHttpResponse,
+  type TwilioHttpTransport,
+};
 
 export interface TwilioDeliveryReport {
   provider: "twilio";
@@ -47,29 +43,11 @@ export interface TwilioSmsConfig {
   statusCallbackUrl?: string;
 }
 
-export interface TwilioHttpResponse {
-  status: number;
-  text(): Promise<string>;
-}
-
-export type TwilioHttpTransport = (
-  url: string,
-  init: {
-    method: "POST";
-    headers: Record<string, string>;
-    body: string;
-    signal: AbortSignal;
-  },
-) => Promise<TwilioHttpResponse>;
-
 const ACCOUNT_SID_PATTERN = /^AC[0-9a-fA-F]{32}$/;
 const API_KEY_SID_PATTERN = /^SK[0-9a-fA-F]{32}$/;
 const API_KEY_SECRET_PATTERN = /^[A-Za-z0-9]{20,64}$/;
-const E164_PHONE_PATTERN = /^\+[1-9][0-9]{6,14}$/;
-const TAIWAN_MOBILE_E164_PATTERN = /^\+886(9[0-9]{2})[0-9]{3}([0-9]{3})$/;
 const ALPHANUMERIC_SENDER_PATTERN = /^(?=.*[A-Za-z])[A-Za-z0-9 ]{1,11}$/;
 const MESSAGE_SID_PATTERN = /^SM[0-9a-fA-F]{32}$/;
-const OTP_CODE_PATTERN = /^[0-9]{6}$/;
 
 const INVALID_NUMBER_ERROR_CODES = new Set([
   21211, // Invalid 'To' Phone Number
@@ -121,39 +99,6 @@ export function isValidTwilioSender(from: string): boolean {
     E164_PHONE_PATTERN.test(trimmed) ||
     ALPHANUMERIC_SENDER_PATTERN.test(trimmed)
   );
-}
-
-export function maskTaiwanPhone(phone: string): string {
-  const trimmed = phone.trim();
-  const twMatch = TAIWAN_MOBILE_E164_PATTERN.exec(trimmed);
-  if (twMatch) {
-    return `+886 ${twMatch[1]}-***-${twMatch[2]}`;
-  }
-  if (E164_PHONE_PATTERN.test(trimmed) && trimmed.length >= 8) {
-    const prefix = trimmed.slice(0, 4);
-    const suffix = trimmed.slice(-3);
-    return `${prefix}-***-${suffix}`;
-  }
-  return "***";
-}
-
-export function formatTaiwanOtpBody(
-  code: string,
-  expiresAt: string,
-  nowMs: number = Date.now(),
-): string {
-  if (!OTP_CODE_PATTERN.test(code)) {
-    throw new Error("invalid_otp_code_format");
-  }
-  const expiresAtMs = Date.parse(expiresAt);
-  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-    throw new Error("expired_or_invalid_otp_window");
-  }
-  const minutes = Math.min(
-    60,
-    Math.max(1, Math.ceil((expiresAtMs - nowMs) / 60_000)),
-  );
-  return `[智行叫車] 您的驗證碼是 ${code}，${minutes} 分鐘內有效。請勿提供給他人。`;
 }
 
 export function classifyTwilioError(
@@ -321,14 +266,6 @@ export function twilioSmsConfigFromEnv(
   });
 }
 
-const defaultTransport: TwilioHttpTransport = async (url, init) => {
-  const response = await fetch(url, init);
-  return {
-    status: response.status,
-    text: () => response.text(),
-  };
-};
-
 export class TwilioSmsAdapter implements SmsPort {
   private readonly config: TwilioSmsConfig | null;
   private readonly transport: TwilioHttpTransport;
@@ -336,7 +273,7 @@ export class TwilioSmsAdapter implements SmsPort {
 
   constructor(
     config: TwilioSmsConfig | null,
-    transport: TwilioHttpTransport = defaultTransport,
+    transport: TwilioHttpTransport = defaultSmsHttpTransport,
     now: () => number = () => Date.now(),
   ) {
     this.config =
@@ -521,8 +458,14 @@ export class TwilioSmsAdapter implements SmsPort {
 
 export function createSmsPortFromEnv(
   env: NodeJS.ProcessEnv = process.env,
-  transport: TwilioHttpTransport = defaultTransport,
+  transport: TwilioHttpTransport = defaultSmsHttpTransport,
   now: () => number = () => Date.now(),
-): TwilioSmsAdapter {
+): TwilioSmsAdapter | MitakeSmsAdapter {
+  const hasMitakeEnv = Boolean(
+    env.MITAKE_USERNAME?.trim() || env.MITAKE_PASSWORD?.trim(),
+  );
+  if (hasMitakeEnv) {
+    return new MitakeSmsAdapter(mitakeSmsConfigFromEnv(env), transport, now);
+  }
   return new TwilioSmsAdapter(twilioSmsConfigFromEnv(env), transport, now);
 }
