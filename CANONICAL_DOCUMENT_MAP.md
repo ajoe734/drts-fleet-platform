@@ -56,6 +56,21 @@ Dedicated system design supplement introduced for operational closeout:
 
 - `docs/02-architecture/phase1-operational-system-design-blueprint-20260429.md`
 
+### Continuous LLM Voice Customer Service Direction — 2026-12-07
+
+- [User-confirmed direction and scoped supersession](docs/01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)
+- [Complete target design and reading order](docs/02-architecture/target-voice-customer-service-architecture.md)
+- [Code-backed inventory and selective refactoring](docs/03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)
+- [Acceptance design and evidence boundaries](docs/04-uat/target-voice-customer-service-acceptance.md)
+
+The explicit user direction supersedes conflicting earlier voice scope and routing:
+continuous native LLM tool use, broad customer service, semantic/autonomous human
+handoff, mixed language, conversational geography, target-first design and selective
+reuse with one production path. Detailed contracts in this packet are implementation
+designs for review; their presence does not mean runtime implementation or deployment.
+Old voice design/test records retain their historical scope, not authority to restore
+a classifier, numeric menu or permanent compatibility engine.
+
 ### Accepted Unattended Voice Booking Execution Supplement
 
 - [Execution authority and scoped decisions](docs/01-decisions/SD-DP-20260906-013-unattended-voice-execution.md)
