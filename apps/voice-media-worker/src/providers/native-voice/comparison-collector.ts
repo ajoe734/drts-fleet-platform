@@ -145,13 +145,13 @@ export interface ComparisonCandidateRunner {
     context: CollectorSessionContext,
   ) => Record<string, unknown>;
   /**
-   * Independent backend confirmation for a `prepare_booking_readback`
+   * Independent backend confirmation for a `present_confirmation`
    * proposal, mirroring the production split between the dialogue model's
    * readback request and the PBX/backend's own durable receipt (see
    * `native-booking-output.ts`'s `createNativeBookingReceiptRenderer`,
    * keyed off a signed `PbxBookingReceipt`, which is read out-of-band from
    * the tool call itself). Called once per scenario when the candidate
-   * proposes `prepare_booking_readback`. Omitting this hook, or returning
+   * proposes `present_confirmation`. Omitting this hook, or returning
    * anything other than `"succeeded"`, means the scenario is never
    * classified `"booked"` even if the dialogue turn otherwise completed
    * cleanly -- a prepared readback is not a confirmed booking.
@@ -717,7 +717,7 @@ function classifyScenarioCapture(
   } else if (
     capture.terminalStatus === "completed" &&
     capture.audioChunks > 0 &&
-    proposedNames.has("prepare_booking_readback") &&
+    proposedNames.has("present_confirmation") &&
     capture.bookingReceiptStatus === "succeeded"
   ) {
     outcome = "booked";

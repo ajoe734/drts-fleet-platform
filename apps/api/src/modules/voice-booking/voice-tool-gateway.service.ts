@@ -180,6 +180,10 @@ export class VoiceToolGatewayService {
     const spec = VOICE_AGENT_TOOL_REGISTRY[toolCall.name];
     if (spec.executionMode === "handoff") {
       assertVoiceCapabilityScope(claims, "handoff_request");
+    } else if (toolCall.name === "search_service_knowledge") {
+      assertVoiceCapabilityScope(claims, "knowledge_search");
+    } else if (toolCall.name === "resolve_location") {
+      assertVoiceCapabilityScope(claims, "address_resolve");
     } else if (
       toolCall.name === "list_bookings" ||
       toolCall.name === "get_booking" ||

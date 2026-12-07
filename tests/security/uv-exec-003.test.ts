@@ -170,7 +170,8 @@ function makeReceiptRecord(
 type FakeableRepositoryMethods = Pick<
   VoiceBookingRepository,
   | "findSessionById"
-  | "findActiveCreateIntent"
+  | "listSessionIntents"
+  | "listActiveIdentityGrants"
   | "findResourceScopeById"
   | "findReceiptByActionKey"
   | "findEnabledLineBindings"
@@ -183,7 +184,8 @@ function fakeRepository(
 ): VoiceBookingRepository {
   const base: FakeableRepositoryMethods = {
     findSessionById: vi.fn(async () => null),
-    findActiveCreateIntent: vi.fn(async () => null),
+    listSessionIntents: vi.fn(async () => []),
+    listActiveIdentityGrants: vi.fn(async () => []),
     findResourceScopeById: vi.fn(async () => null),
     findReceiptByActionKey: vi.fn(async () => null),
     findEnabledLineBindings: vi.fn(async () => []),
@@ -208,16 +210,13 @@ describe("UV-EXEC-003: VoiceCapabilityService two-stage identity exchange", () =
     setTestSigningKey();
     const service = new VoiceCapabilityService();
     expect(() =>
-      service.issue(
-        systemIdentity({ actorType: "ops_user", realm: "ops" }),
-        {
-          voiceSessionId: VOICE_SESSION_ID,
-          resourceScopeId: RESOURCE_SCOPE_ID,
-          routeProfileVersion: 1,
-          leaseEpoch: 1,
-          scopes: ["session_execute"],
-        },
-      ),
+      service.issue(systemIdentity({ actorType: "ops_user", realm: "ops" }), {
+        voiceSessionId: VOICE_SESSION_ID,
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        scopes: ["session_execute"],
+      }),
     ).toThrow(ApiRequestError);
   });
 
@@ -492,7 +491,9 @@ describe("UV-EXEC-003: VoiceCapabilityGuard live scope/epoch re-check", () => {
     );
     expect(request.bookingActor?.principalId).toBe("workload-voice-gateway");
     expect(request.bookingActor?.principalId).not.toBe("forged-human-agent");
-    expect((request.bookingActor as unknown as Record<string, unknown>).agentId).toBeUndefined();
+    expect(
+      (request.bookingActor as unknown as Record<string, unknown>).agentId,
+    ).toBeUndefined();
   });
 });
 
@@ -525,7 +526,11 @@ describe("UV-EXEC-003: VoiceLineScopeService line-scope + brand/product resoluti
       enabled: true,
       version: 1,
     };
-    const bindingB: VoiceLineBindingRecord = { ...bindingA, lineBindingId: "line-b", brandId: "brand-b" };
+    const bindingB: VoiceLineBindingRecord = {
+      ...bindingA,
+      lineBindingId: "line-b",
+      brandId: "brand-b",
+    };
     const repository = fakeRepository({
       findEnabledLineBindings: vi.fn(async () => [bindingA, bindingB]),
     });
@@ -633,7 +638,10 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
   it("returns null (not an error) when the session has not bound an order yet", async () => {
     const repository = fakeRepository({
       findSessionById: vi.fn(async () => makeSessionRecord()),
-      findActiveCreateIntent: vi.fn(async () => makeIntentRecord({ boundOrderId: null })),
+      findResourceScopeById: vi.fn(async () => makeResourceScopeRecord()),
+      listSessionIntents: vi.fn(async () => [
+        makeIntentRecord({ boundOrderId: null }),
+      ]),
     });
     const service = new VoiceBookingAuthorizationService(repository);
 
@@ -645,9 +653,9 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
   it("fails closed when the intent claims a bound order with no matching succeeded receipt", async () => {
     const repository = fakeRepository({
       findSessionById: vi.fn(async () => makeSessionRecord()),
-      findActiveCreateIntent: vi.fn(async () =>
+      listSessionIntents: vi.fn(async () => [
         makeIntentRecord({ boundOrderId: "order-1" }),
-      ),
+      ]),
       findResourceScopeById: vi.fn(async () => makeResourceScopeRecord()),
       findReceiptByActionKey: vi.fn(async () => null),
     });
@@ -662,9 +670,9 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
   it("fails closed when the receipt's orderId disagrees with the intent's cached bound_order_id (simulated tamper/drift)", async () => {
     const repository = fakeRepository({
       findSessionById: vi.fn(async () => makeSessionRecord()),
-      findActiveCreateIntent: vi.fn(async () =>
+      listSessionIntents: vi.fn(async () => [
         makeIntentRecord({ boundOrderId: "order-1" }),
-      ),
+      ]),
       findResourceScopeById: vi.fn(async () => makeResourceScopeRecord()),
       findReceiptByActionKey: vi.fn(async () =>
         makeReceiptRecord({ orderId: "order-DIFFERENT" }),
@@ -679,19 +687,26 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
   });
 
   it("resolves the bound orderId only from the succeeded command receipt, never from a call-session linkedOrderId column", async () => {
-    const findReceiptByActionKey = vi.fn(async (
-      brandId: string,
-      callId: string,
-      intentId: string,
-      action: string,
-    ) =>
-      makeReceiptRecord({ orderId: "order-1", brandId, callId, intentId, action }),
+    const findReceiptByActionKey = vi.fn(
+      async (
+        brandId: string,
+        callId: string,
+        intentId: string,
+        action: string,
+      ) =>
+        makeReceiptRecord({
+          orderId: "order-1",
+          brandId,
+          callId,
+          intentId,
+          action,
+        }),
     );
     const repository = fakeRepository({
       findSessionById: vi.fn(async () => makeSessionRecord()),
-      findActiveCreateIntent: vi.fn(async () =>
+      listSessionIntents: vi.fn(async () => [
         makeIntentRecord({ boundOrderId: "order-1" }),
-      ),
+      ]),
       findResourceScopeById: vi.fn(async () => makeResourceScopeRecord()),
       findReceiptByActionKey,
     });
@@ -699,7 +714,9 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
     // at all -- resolveBoundOrderId cannot reach for one even if it wanted
     // to, since VoiceBookingRepository never exposes crm.phase1_call_sessions
     // data to this authorization path.
-    expect((repository as unknown as Record<string, unknown>).findByLinkedOrderId).toBeUndefined();
+    expect(
+      (repository as unknown as Record<string, unknown>).findByLinkedOrderId,
+    ).toBeUndefined();
 
     const service = new VoiceBookingAuthorizationService(repository);
     const orderId = await service.resolveBoundOrderId(
@@ -738,9 +755,9 @@ describe("UV-EXEC-003: VoiceBookingAuthorizationService order attribution + quer
   it("getBoundBookingStatus returns only the caller's own session-bound order, with no orderId/callId parameter to redirect it elsewhere", async () => {
     const repository = fakeRepository({
       findSessionById: vi.fn(async () => makeSessionRecord()),
-      findActiveCreateIntent: vi.fn(async () =>
+      listSessionIntents: vi.fn(async () => [
         makeIntentRecord({ boundOrderId: "order-1" }),
-      ),
+      ]),
       findResourceScopeById: vi.fn(async () => makeResourceScopeRecord()),
       findReceiptByActionKey: vi.fn(async () => makeReceiptRecord()),
     });

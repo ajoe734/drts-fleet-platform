@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   voiceDialogueOutputSchema,
+  type TrustedExecutionContext,
+  type VoiceAgentToolCall,
   type VoiceDialogueOutput,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import {
   runVoiceDialogue,
@@ -34,7 +37,20 @@ describe("UV-EXEC-012 controlled turn entry", () => {
         {
           mode: "live",
           profileVersion: "v1",
-          propose: async () => output({ slots: [slot()] }),
+          propose: async () =>
+            output({
+              slots: [slot()],
+              tools: [
+                {
+                  name: "resolve_location",
+                  args: {
+                    mode: "search",
+                    field: "pickup",
+                    description: "台北車站",
+                  },
+                },
+              ],
+            }),
         },
         true,
       );
@@ -117,7 +133,23 @@ describe("UV-EXEC-012 controlled turn entry", () => {
   it("bounds stalled tool delivery and allows recovery without returning late playback", async () => {
     vi.useFakeTimers();
     const engine = new VoiceDialogueEngine(
-      { mode: "live", profileVersion: "v1", propose: async () => output() },
+      {
+        mode: "live",
+        profileVersion: "v1",
+        propose: async () =>
+          output({
+            tools: [
+              {
+                name: "resolve_location",
+                args: {
+                  mode: "search",
+                  field: "pickup",
+                  description: "台北車站",
+                },
+              },
+            ],
+          }),
+      },
       true,
     );
     const state = new VoiceDialogueState();
@@ -164,7 +196,20 @@ describe("UV-EXEC-012 controlled turn entry", () => {
       {
         mode: "live",
         profileVersion: "v1",
-        propose: async () => output({ text: "已派車，車資100元" }),
+        propose: async () =>
+          output({
+            text: "已派車，車資100元",
+            tools: [
+              {
+                name: "resolve_location",
+                args: {
+                  mode: "search",
+                  field: "pickup",
+                  description: "台北車站",
+                },
+              },
+            ],
+          }),
       },
       true,
     );
@@ -216,7 +261,14 @@ describe("UV-EXEC-012 controlled turn entry", () => {
     const propose = vi.fn(async () =>
       output({
         tools: [
-          { name: "request_handoff", args: { reason: "location_unresolved" } },
+          {
+            name: "request_handoff",
+            args: {
+              initiated_by: "assistant_judgment",
+              reason_summary: "location_unresolved",
+              customer_goal: "resolve_pickup",
+            },
+          },
         ],
       }),
     );
@@ -399,20 +451,43 @@ describe("UV-EXEC-012 repair and handoff", () => {
     expect(state.handoffSummary().addresses).toHaveLength(3);
     expect(state.handoffSummary().addresses[0]?.rawText).toBe("台北一二三號");
   });
+  it.each(["human", "emergency"] as const)(
+    "stops collection when %s requests explicit handoff or terminal handoff",
+    (intent) => {
+      const state = new VoiceDialogueState();
+      state.apply(
+        output({
+          intent,
+          terminal: "handoff",
+          tools: [
+            {
+              name: "request_handoff",
+              args: {
+                initiated_by: "customer_request",
+                reason_summary: intent,
+                customer_goal: "human_assistance",
+              },
+            },
+          ],
+        }),
+        "t1",
+      );
+      state.apply(output({ slots: [slot()] }), "t2");
+      expect(state.handoff).not.toBeNull();
+      expect(state.slots).toEqual({});
+    },
+  );
   it.each([
-    "human",
     "complaint",
     "lost_property",
-    "emergency",
     "cancel",
     "amend",
     "reservation",
-  ] as const)("stops collection for %s", (intent) => {
+  ] as const)("keeps AI self-service collection active for %s", (intent) => {
     const state = new VoiceDialogueState();
     state.apply(output({ intent, slots: [slot()] }), "t1");
-    state.apply(output({ slots: [slot()] }), "t2");
-    expect(state.handoff).not.toBeNull();
-    expect(state.slots).toEqual({});
+    expect(state.handoff).toBeNull();
+    expect(state.slots.pickup).toBeDefined();
   });
   it("reads phone, door and Taipei date/time in digit groups", () => {
     expect(voiceNumericReadback("phone", "0912345678")).toBe(
@@ -427,134 +502,189 @@ describe("UV-EXEC-012 repair and handoff", () => {
 
 function gateway() {
   const claims = {
-    voiceSessionId: "s",
-    resourceScopeId: "r",
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: Math.floor(Date.now() / 1000) + 120,
+    servicePrincipalId: "principal-012",
+    voiceSessionId: "11111111-1111-4111-8111-111111111111",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
     leaseEpoch: 1,
     routeProfileVersion: 1,
     scopes: [
-      "session_execute",
-      "address_resolve",
-      "handoff_request",
-      "order_read_bound",
+      "session_execute" as const,
+      "address_resolve" as const,
+      "handoff_request" as const,
+      "order_read_bound" as const,
     ],
   };
-  const session = {
-    resourceScopeId: "r",
+  const session: Record<string, unknown> = {
+    voiceSessionId: claims.voiceSessionId,
+    callId: "call-012",
+    lineBindingId: "line-012",
+    resourceScopeId: claims.resourceScopeId,
     leaseEpoch: 1,
     routeProfileVersion: 1,
     inputEpoch: 1,
     controlOwner: "ai",
     dialogState: "collecting",
+    conversationMode: "active",
   };
-  const scope = { status: "active" };
+  const scope = {
+    resourceScopeId: claims.resourceScopeId,
+    brandId: "brand-012",
+    status: "active",
+    runtimeMapping: {},
+  };
   const authenticate = vi.fn(async () => claims);
-  const execute = vi.fn(async (_proposal: unknown, _context: unknown) => {
-    void _proposal;
-    void _context;
-    return { candidates: [] } as unknown;
-  });
+  const executeToolCall = vi.fn(
+    async (
+      toolCall: VoiceAgentToolCall,
+      _context: unknown,
+    ): Promise<VoiceToolExecutionResult> => {
+      void _context;
+      return {
+        tool: toolCall.name,
+        outcome: "ok",
+        data: { candidates: [] },
+        correlation_ref: "exec-012",
+      };
+    },
+  );
   const service = new VoiceToolGatewayService(
     { authenticate } as unknown as VoiceCapabilityGuard,
     {
-      findSessionById: async () => session,
-      findResourceScopeById: async () => scope,
+      findSessionById: async () => ({ ...session }),
+      findResourceScopeById: async () => ({ ...scope }),
     } as unknown as VoiceBookingRepository,
     {
-      getBoundBookingStatus: async () => ({ orderId: "owned" }),
+      listAuthorizedOrderIds: async () => ["owned"],
     } as unknown as VoiceBookingAuthorizationService,
-    { execute },
+    { executeToolCall },
     {
       headers: {},
-      inputEpoch: 1,
       deadline: Date.now() + 1000,
       signal: new AbortController().signal,
     },
   );
-  return { service, session, scope, claims, execute, authenticate };
+  const trustedContext: TrustedExecutionContext = {
+    voiceSessionId: claims.voiceSessionId,
+    resourceScopeId: claims.resourceScopeId,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 1,
+    providerConnectionGeneration: 1,
+    providerResponseId: "resp-012",
+    providerCallId: "call-012",
+    executionRef: "exec-012",
+    sourceUtteranceRefs: ["utt-012"],
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+  };
+  const makeRequest = (toolCall: VoiceAgentToolCall) => ({
+    toolCall,
+    trustedContext,
+  });
+  return {
+    service,
+    session,
+    scope,
+    claims,
+    executeToolCall,
+    authenticate,
+    makeRequest,
+  };
 }
-const resolve = output({
-  tools: [{ name: "resolve_location", args: { query: "台北" } }],
-});
+const resolveCall: VoiceAgentToolCall = {
+  name: "resolve_location",
+  args: { mode: "search", field: "pickup", description: "台北" },
+};
 describe("UV-EXEC-012 tool authorization", () => {
   it("rejects revoked resources even when authentication used a verifier without a repository", async () => {
     const g = gateway();
     g.scope.status = "revoked";
-    await expect(g.service.execute(resolve)).rejects.toThrow("scope_revoked");
-    expect(g.execute).not.toHaveBeenCalled();
+    await expect(
+      g.service.executeToolCall(g.makeRequest(resolveCall)),
+    ).rejects.toThrow("voice_scope_denied");
+    expect(g.executeToolCall).not.toHaveBeenCalled();
   });
-  it("prioritizes explicit handoff over earlier booking tools", async () => {
+  it("blocks mutations with HANDOFF_WAIT_ACTIVE while permitting reads/handoff control in handoff_wait mode", async () => {
     const g = gateway();
-    g.execute.mockResolvedValue({ status: "unavailable", handoffId: null });
-    await g.service.execute(
-      output({
-        tools: [
-          resolve.tools[0]!,
-          { name: "request_handoff", args: { reason: "location_unresolved" } },
-        ],
+    g.session.conversationMode = "handoff_wait";
+    g.session.dialogState = "handoff_wait";
+    const blocked = await g.service.executeToolCall(
+      g.makeRequest({
+        name: "prepare_refund",
+        args: { booking_ref: "owned", reason: "refund" },
       }),
     );
-    expect(g.execute).toHaveBeenCalledOnce();
-    expect(g.execute.mock.calls[0]?.[0]).toEqual({
-      name: "request_handoff",
-      args: { reason: "location_unresolved" },
-    });
-  });
-  it("shares a three-call budget across loop retries", async () => {
-    const g = gateway();
-    for (let i = 0; i < 3; i++) await g.service.execute(resolve);
-    await expect(g.service.execute(resolve)).rejects.toThrow("budget");
-    expect(g.execute).toHaveBeenCalledTimes(3);
+    expect(blocked.outcome).toBe("rejected");
+    expect(blocked.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+    expect(g.executeToolCall).not.toHaveBeenCalled();
+
+    const allowed = await g.service.executeToolCall(
+      g.makeRequest({
+        name: "get_handoff_status",
+        args: { handoff_ref: "handoff-1" },
+      }),
+    );
+    expect(allowed.outcome).toBe("ok");
+    expect(g.executeToolCall).toHaveBeenCalledOnce();
   });
   it.each([
     "leaseEpoch",
-    "inputEpoch",
+    "routeProfileVersion",
     "resourceScopeId",
     "controlOwner",
   ] as const)("rejects stale or foreign %s", async (field) => {
     const g = gateway();
     Object.assign(g.session, {
-      [field]: field.endsWith("Epoch") ? 2 : "other",
+      [field]:
+        field === "leaseEpoch" || field === "routeProfileVersion" ? 2 : "other",
     });
-    await expect(g.service.execute(resolve)).rejects.toThrow("stale");
-    expect(g.execute).not.toHaveBeenCalled();
+    await expect(
+      g.service.executeToolCall(g.makeRequest(resolveCall)),
+    ).rejects.toThrow("voice_session_not_owner");
+    expect(g.executeToolCall).not.toHaveBeenCalled();
   });
   it("rejects missing authorization before domain calls", async () => {
     const g = gateway();
     g.claims.scopes = [];
-    await expect(g.service.execute(resolve)).rejects.toThrow();
-    expect(g.execute).not.toHaveBeenCalled();
-  });
-  it("replaces booking proposals with emergency handoff and closes the turn", async () => {
-    const g = gateway();
-    g.execute.mockResolvedValue({ status: "queued", handoffId: "h" });
-    await g.service.execute({ ...resolve, intent: "emergency" });
-    expect(g.execute.mock.calls[0]?.[0]).toEqual({
-      name: "request_handoff",
-      args: { reason: "urgent_safety" },
-    });
-    await expect(g.service.execute(resolve)).rejects.toThrow("closed");
-  });
-  it("rejects unvalidated tool output and cross-order status", async () => {
-    const g = gateway();
-    g.execute.mockResolvedValue({ candidates: [], price: 10 });
-    await expect(g.service.execute(resolve)).rejects.toThrow();
-    const other = gateway();
-    other.execute.mockResolvedValue({ orderId: "foreign", status: "accepted" });
     await expect(
-      other.service.execute(
-        output({ tools: [{ name: "get_bound_booking_status", args: {} }] }),
-      ),
-    ).rejects.toThrow("order_mismatch");
+      g.service.executeToolCall(g.makeRequest(resolveCall)),
+    ).rejects.toThrow();
+    expect(g.executeToolCall).not.toHaveBeenCalled();
   });
-  it("times out ignored signals without allowing a subsequent tool", async () => {
+  it("rejects tool calls with OWNER_CHANGED once connecting/human mode starts", async () => {
+    const g = gateway();
+    g.session.conversationMode = "connecting";
+    g.session.dialogState = "connecting";
+    const result = await g.service.executeToolCall(g.makeRequest(resolveCall));
+    expect(result.outcome).toBe("rejected");
+    expect(result.error_code).toBe("OWNER_CHANGED");
+    expect(g.executeToolCall).not.toHaveBeenCalled();
+  });
+  it("rejects unvalidated tool output schemas before returning to the caller", async () => {
+    const g = gateway();
+    g.executeToolCall.mockResolvedValue({
+      tool: "resolve_location",
+      outcome: "ok",
+      data: { candidates: [] },
+      correlation_ref: "exec-012",
+      unexpected_extra: 123,
+    } as unknown as VoiceToolExecutionResult);
+    await expect(
+      g.service.executeToolCall(g.makeRequest(resolveCall)),
+    ).rejects.toThrow();
+  });
+  it("times out ignored signals and aborts cleanly", async () => {
     vi.useFakeTimers();
     const g = gateway();
-    g.execute.mockImplementation(() => new Promise(() => {}));
-    const result = expect(g.service.execute(resolve)).rejects.toThrow(
-      "aborted",
-    );
+    g.executeToolCall.mockImplementation(() => new Promise(() => {}));
+    const result = expect(
+      g.service.executeToolCall(g.makeRequest(resolveCall)),
+    ).rejects.toThrow("voice_aborted");
     await vi.advanceTimersByTimeAsync(1000);
     await result;
-    await expect(g.service.execute(resolve)).rejects.toThrow("closed");
   });
 });

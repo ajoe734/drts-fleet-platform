@@ -994,8 +994,8 @@ export function buildProviderToolCatalog(options?: {
 
 export const trustedExecutionContextSchema = z
   .object({
-    voiceSessionId: z.string().uuid(),
-    resourceScopeId: z.string().uuid(),
+    voiceSessionId: opaqueRef,
+    resourceScopeId: opaqueRef,
     routeProfileVersion: z.number().int().nonnegative(),
     principalGrantRef: opaqueRef.optional(),
     controlOwner: z.enum(["ai", "coordinator", "human"]),

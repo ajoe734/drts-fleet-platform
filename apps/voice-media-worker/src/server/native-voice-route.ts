@@ -692,7 +692,12 @@ export class NativeVoiceCallRoute {
         }
         return;
       case "audio_output": {
-        if (this.suppressProviderAudioForReadback) return;
+        if (
+          this.suppressProviderAudioForReadback ||
+          this.options.outputAuthority
+        ) {
+          return;
+        }
         // Late/stale audio for a response this route already cancelled (or
         // never saw start) must never reach the fence as if it were the
         // current playback.
