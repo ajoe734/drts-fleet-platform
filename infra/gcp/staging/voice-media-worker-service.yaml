@@ -35,6 +35,8 @@ spec:
           env:
             - name: NODE_ENV
               value: production
+            - name: DRTS_ENV
+              value: staging
             - name: VOICE_MEDIA_PORT
               value: "3002"
             - name: VOICE_MEDIA_MAX_CONCURRENT_SESSIONS
@@ -43,18 +45,27 @@ spec:
               value: "3600"
             - name: VOICE_MEDIA_DRAIN_TIMEOUT_SECONDS
               value: "30"
-            - name: CONTROL_PLANE_API_ORIGIN
-              value: CONTROL_PLANE_API_ORIGIN_PLACEHOLDER
-            - name: TWM_ASR_API_KEY
+            - name: VOICE_API_BASE_URL
+              value: VOICE_API_BASE_URL_PLACEHOLDER
+            # Native route & live transport stay fail-closed until UV-LIVE-001/002 authorization
+            - name: VOICE_NATIVE_PROVIDER
+              value: "openai_realtime"
+            - name: VOICE_NATIVE_ROUTE_ENABLED
+              value: "false"
+            - name: VOICE_NATIVE_LIVE_TRANSPORT_ENABLED
+              value: "false"
+            - name: VOICE_NATIVE_ACCOUNT_CAPABILITY_VERIFIED
+              value: "false"
+            - name: VOICE_MEDIA_INTERNAL_KEY
               valueFrom:
                 secretKeyRef:
                   key: latest
-                  name: drts-staging-twm-asr-api-key
-            - name: TWM_TTS_API_KEY
+                  name: drts-staging-voice-media-internal-key
+            - name: VOICE_NATIVE_REALTIME_API_KEY
               valueFrom:
                 secretKeyRef:
                   key: latest
-                  name: drts-staging-twm-tts-api-key
+                  name: drts-staging-voice-native-realtime-api-key
           startupProbe:
             httpGet:
               path: /health

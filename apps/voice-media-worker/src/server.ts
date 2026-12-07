@@ -5,6 +5,7 @@ import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
 import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
 import {
+  composeHostedNativeVoiceAccessFromEnv,
   composeVoiceDialogueProvider,
   composeNativeVoiceDuplexSessionFactory,
 } from "./dialogue/dialogue-provider-composition";
@@ -365,10 +366,15 @@ async function main(
   // session.
   const nativeVoiceRouteDecision = composeNativeVoiceRoute();
   const hostedAccessAbortController = new AbortController();
-  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
-    process.env,
-    hostedAccessAbortController.signal,
-  );
+  const hostedAccess = options.nativeVoiceTransportFactory
+    ? undefined
+    : createRuntimeHostedNativeVoiceAccess(
+        process.env,
+        hostedAccessAbortController.signal,
+      ) ??
+      composeHostedNativeVoiceAccessFromEnv(process.env, {
+        signal: hostedAccessAbortController.signal,
+      });
   const nativeVoiceDuplexSessionFactory =
     options.nativeVoiceDuplexSessionFactory ??
     composeNativeVoiceDuplexSessionFactory({

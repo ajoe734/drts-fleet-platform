@@ -17,6 +17,11 @@ import {
   type PassengerKnowledgeApprovalStatus,
   type PassengerKnowledgeAuditAction,
   type PassengerKnowledgeCandidate,
+  type PassengerKnowledgeChunk,
+  type PassengerKnowledgeDocumentAudit,
+  type PassengerKnowledgeDocumentDetail,
+  type PassengerKnowledgeDocumentSummary,
+  type PassengerKnowledgeDocumentVersion,
   type PassengerKnowledgeScopeContext,
 } from "./passenger-knowledge.types";
 
@@ -64,37 +69,53 @@ type CandidateRow = {
  * response/evidence boundary.
  */
 function toIsoString(value: string | Date): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
 }
 
 function toIsoStringOrNull(value: string | Date | null): string | null {
   return value === null ? null : toIsoString(value);
 }
 
+function mapDocumentVersionRow(
+  row: Omit<
+    CandidateRow,
+    | "chunk_id"
+    | "ordinal"
+    | "heading"
+    | "body"
+    | "aliases"
+    | "chunk_content_hash"
+  >,
+): PassengerKnowledgeDocumentVersion {
+  return {
+    documentId: row.document_id,
+    version: row.version,
+    sourceUri: row.source_uri,
+    sourceHash: row.source_hash,
+    contentHash: row.content_hash,
+    tenantId: row.tenant_id,
+    lineId: row.line_id,
+    serviceAreaId: row.service_area_id,
+    productCode: row.product_code,
+    language: row.language,
+    visibility: PASSENGER_KNOWLEDGE_VISIBILITY,
+    title: row.title,
+    effectiveFrom: toIsoString(row.effective_from),
+    effectiveTo: toIsoStringOrNull(row.effective_to),
+    approvalStatus: row.approval_status,
+    approvedBy: row.approved_by,
+    approvedAt: toIsoStringOrNull(row.approved_at),
+    lastReviewedAt: toIsoStringOrNull(row.last_reviewed_at),
+    createdAt: toIsoString(row.created_at),
+    createdBy: row.created_by,
+  };
+}
+
 function mapCandidateRow(row: CandidateRow): PassengerKnowledgeCandidate {
   return {
-    document: {
-      documentId: row.document_id,
-      version: row.version,
-      sourceUri: row.source_uri,
-      sourceHash: row.source_hash,
-      contentHash: row.content_hash,
-      tenantId: row.tenant_id,
-      lineId: row.line_id,
-      serviceAreaId: row.service_area_id,
-      productCode: row.product_code,
-      language: row.language,
-      visibility: PASSENGER_KNOWLEDGE_VISIBILITY,
-      title: row.title,
-      effectiveFrom: toIsoString(row.effective_from),
-      effectiveTo: toIsoStringOrNull(row.effective_to),
-      approvalStatus: row.approval_status,
-      approvedBy: row.approved_by,
-      approvedAt: toIsoStringOrNull(row.approved_at),
-      lastReviewedAt: toIsoStringOrNull(row.last_reviewed_at),
-      createdAt: toIsoString(row.created_at),
-      createdBy: row.created_by,
-    },
+    document: mapDocumentVersionRow(row),
     chunk: {
       chunkId: row.chunk_id,
       documentId: row.document_id,
@@ -278,7 +299,9 @@ export class PassengerKnowledgeRepository {
       return [];
     }
     if (!Number.isSafeInteger(limit) || limit < 2) {
-      throw new Error("findApprovedCandidates: limit must be an integer of at least two");
+      throw new Error(
+        "findApprovedCandidates: limit must be an integer of at least two",
+      );
     }
     const bigrams = lexicalQueryBigrams(query);
     // Matches `searchCandidatesLexical`'s own denominator exactly: that
@@ -287,7 +310,9 @@ export class PassengerKnowledgeRepository {
     // `lexicalQueryBigrams` returns.
     const distinctBigramCount = new Set(bigrams).size;
 
-    const result = await (executor ?? this.requireDatabase()).query<CandidateRow>(
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<CandidateRow>(
       `WITH scope_matches AS (
          SELECT
            dv.document_id,
@@ -441,7 +466,9 @@ export class PassengerKnowledgeRepository {
     scope: PassengerKnowledgeScopeContext,
     executor?: PassengerKnowledgeQueryExecutor,
   ): Promise<boolean> {
-    const result = await (executor ?? this.requireDatabase()).query<{ candidate_exists: boolean }>(
+    const result = await (executor ?? this.requireDatabase()).query<{
+      candidate_exists: boolean;
+    }>(
       `SELECT EXISTS (
          SELECT 1
          FROM passenger_knowledge.document_version dv
@@ -582,7 +609,14 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "approved", "draft", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "approved",
+      "draft",
+      actor,
+      reason,
+    );
   }
 
   async rejectDocumentVersion(
@@ -591,7 +625,14 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "rejected", "draft", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "rejected",
+      "draft",
+      actor,
+      reason,
+    );
   }
 
   async retireDocumentVersion(
@@ -600,6 +641,266 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "retired", "approved", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "retired",
+      "approved",
+      actor,
+      reason,
+    );
+  }
+
+  async listDocumentVersions(
+    filter: {
+      tenantId?: string;
+      language?: string;
+      approvalStatus?: PassengerKnowledgeApprovalStatus;
+      limit?: number;
+    } = {},
+    executor?: PassengerKnowledgeQueryExecutor,
+  ): Promise<PassengerKnowledgeDocumentSummary[]> {
+    const dbExecutor =
+      executor ?? (this.isEnabled() ? this.requireDatabase() : null);
+    if (!dbExecutor) {
+      throw new ApiRequestError(
+        503,
+        "VOICE_KNOWLEDGE_DB_UNAVAILABLE",
+        "Passenger knowledge database is unavailable.",
+      );
+    }
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.tenantId?.trim()) {
+      params.push(filter.tenantId.trim());
+      conditions.push(`dv.tenant_id = $${params.length}`);
+    }
+    if (filter.language?.trim()) {
+      params.push(filter.language.trim());
+      conditions.push(`dv.language = $${params.length}`);
+    }
+    if (filter.approvalStatus) {
+      params.push(filter.approvalStatus);
+      conditions.push(`dvs.approval_status = $${params.length}`);
+    }
+
+    const rawLimit = filter.limit ?? 50;
+    const boundedLimit = Math.min(
+      Math.max(Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 50, 1),
+      200,
+    );
+    params.push(boundedLimit);
+    const limitParam = `$${params.length}`;
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    type SummaryRow = Omit<
+      CandidateRow,
+      | "chunk_id"
+      | "ordinal"
+      | "heading"
+      | "body"
+      | "aliases"
+      | "chunk_content_hash"
+    > & {
+      last_action: PassengerKnowledgeAuditAction;
+      last_reason: string | null;
+      chunk_count: number | string;
+    };
+
+    const result = await dbExecutor.query<SummaryRow>(
+      `SELECT
+         dv.document_id,
+         dv.version,
+         dv.source_uri,
+         dv.source_hash,
+         dv.content_hash,
+         dv.tenant_id,
+         dv.line_id,
+         dv.service_area_id,
+         dv.product_code,
+         dv.language,
+         dv.visibility,
+         dv.title,
+         dv.effective_from,
+         dv.effective_to,
+         dv.created_at,
+         dv.created_by,
+         dvs.approval_status,
+         dvs.last_action,
+         dvs.last_reason,
+         approval.actor AS approved_by,
+         approval.occurred_at AS approved_at,
+         dvs.status_changed_at AS last_reviewed_at,
+         (
+           SELECT count(*)::int
+           FROM passenger_knowledge.chunk c
+           WHERE c.document_id = dv.document_id AND c.version = dv.version
+         ) AS chunk_count
+       FROM passenger_knowledge.document_version dv
+       JOIN passenger_knowledge.document_version_status dvs
+         ON dvs.document_id = dv.document_id AND dvs.version = dv.version
+       LEFT JOIN LATERAL (
+         SELECT actor, occurred_at
+         FROM passenger_knowledge.document_audit da
+         WHERE da.document_id = dv.document_id
+           AND da.version = dv.version
+           AND da.action = 'approved'
+         ORDER BY da.sequence DESC
+         LIMIT 1
+       ) approval ON true
+       ${whereClause}
+       ORDER BY dv.created_at DESC, dv.version DESC
+       LIMIT ${limitParam}`,
+      params,
+    );
+
+    return result.rows.map((row) => ({
+      document: mapDocumentVersionRow(row),
+      lastAction: row.last_action,
+      lastReason: row.last_reason,
+      chunkCount: Number(row.chunk_count ?? 0),
+    }));
+  }
+
+  async getDocumentVersionDetail(
+    documentId: string,
+    version: number,
+    executor?: PassengerKnowledgeQueryExecutor,
+  ): Promise<PassengerKnowledgeDocumentDetail | null> {
+    const dbExecutor =
+      executor ?? (this.isEnabled() ? this.requireDatabase() : null);
+    if (!dbExecutor) {
+      throw new ApiRequestError(
+        503,
+        "VOICE_KNOWLEDGE_DB_UNAVAILABLE",
+        "Passenger knowledge database is unavailable.",
+      );
+    }
+
+    type HeaderRow = Omit<
+      CandidateRow,
+      | "chunk_id"
+      | "ordinal"
+      | "heading"
+      | "body"
+      | "aliases"
+      | "chunk_content_hash"
+    > & {
+      last_action: PassengerKnowledgeAuditAction;
+      last_reason: string | null;
+    };
+
+    const headerResult = await dbExecutor.query<HeaderRow>(
+      `SELECT
+         dv.document_id,
+         dv.version,
+         dv.source_uri,
+         dv.source_hash,
+         dv.content_hash,
+         dv.tenant_id,
+         dv.line_id,
+         dv.service_area_id,
+         dv.product_code,
+         dv.language,
+         dv.visibility,
+         dv.title,
+         dv.effective_from,
+         dv.effective_to,
+         dv.created_at,
+         dv.created_by,
+         dvs.approval_status,
+         dvs.last_action,
+         dvs.last_reason,
+         approval.actor AS approved_by,
+         approval.occurred_at AS approved_at,
+         dvs.status_changed_at AS last_reviewed_at
+       FROM passenger_knowledge.document_version dv
+       JOIN passenger_knowledge.document_version_status dvs
+         ON dvs.document_id = dv.document_id AND dvs.version = dv.version
+       LEFT JOIN LATERAL (
+         SELECT actor, occurred_at
+         FROM passenger_knowledge.document_audit da
+         WHERE da.document_id = dv.document_id
+           AND da.version = dv.version
+           AND da.action = 'approved'
+         ORDER BY da.sequence DESC
+         LIMIT 1
+       ) approval ON true
+       WHERE dv.document_id = $1 AND dv.version = $2
+       LIMIT 1`,
+      [documentId, version],
+    );
+
+    const header = headerResult.rows[0];
+    if (!header) {
+      return null;
+    }
+
+    const chunkResult = await dbExecutor.query<{
+      chunk_id: string;
+      document_id: string;
+      version: number;
+      ordinal: number;
+      heading: string | null;
+      body: string;
+      aliases: string[] | null;
+      content_hash: string;
+    }>(
+      `SELECT chunk_id, document_id, version, ordinal, heading, body, aliases, content_hash
+       FROM passenger_knowledge.chunk
+       WHERE document_id = $1 AND version = $2
+       ORDER BY ordinal ASC`,
+      [documentId, version],
+    );
+
+    const auditResult = await dbExecutor.query<{
+      audit_id: string;
+      document_id: string;
+      version: number;
+      action: PassengerKnowledgeAuditAction;
+      actor: string;
+      reason: string | null;
+      occurred_at: string | Date;
+    }>(
+      `SELECT audit_id, document_id, version, action, actor, reason, occurred_at
+       FROM passenger_knowledge.document_audit
+       WHERE document_id = $1 AND version = $2
+       ORDER BY sequence ASC`,
+      [documentId, version],
+    );
+
+    const chunks: PassengerKnowledgeChunk[] = chunkResult.rows.map((row) => ({
+      chunkId: row.chunk_id,
+      documentId: row.document_id,
+      version: row.version,
+      ordinal: row.ordinal,
+      heading: row.heading,
+      body: row.body,
+      aliases: row.aliases ?? [],
+      contentHash: row.content_hash,
+    }));
+
+    const auditTrail: PassengerKnowledgeDocumentAudit[] = auditResult.rows.map(
+      (row) => ({
+        auditId: row.audit_id,
+        documentId: row.document_id,
+        version: row.version,
+        action: row.action,
+        actor: row.actor,
+        reason: row.reason,
+        occurredAt: toIsoString(row.occurred_at),
+      }),
+    );
+
+    return {
+      document: mapDocumentVersionRow(header),
+      lastAction: header.last_action,
+      lastReason: header.last_reason,
+      chunks,
+      auditTrail,
+    };
   }
 }

@@ -1,0 +1,285 @@
+name: Deploy Voice Media Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Immutable release tag or 40-char commit SHA to build and verify"
+        required: true
+        type: string
+      target_env:
+        description: "Target GCP environment when push_image or deploy_cloud_run is enabled"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - staging
+      push_image:
+        description: "Build and push digest-pinned image to Artifact Registry"
+        required: false
+        default: false
+        type: boolean
+      deploy_cloud_run:
+        description: "Deploy the digest-pinned image to Cloud Run (--no-allow-unauthenticated)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-voice-media-worker-${{ inputs.target_env }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-build-image:
+    name: Verify worker & validate Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      candidate_sha: ${{ steps.pin.outputs.candidate_sha }}
+      short_sha: ${{ steps.pin.outputs.short_sha }}
+    steps:
+      - name: Reject unpinned branch refs when deploying
+        if: ${{ inputs.deploy_cloud_run }}
+        run: |
+          if [[ ! "${{ inputs.ref }}" =~ ^([0-9a-f]{40}|release/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+|prod/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+)$ ]]; then
+            echo "::error::deploy_cloud_run requires an immutable release/prod tag or 40-char commit SHA."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Record pinned SHA
+        id: pin
+        run: |
+          echo "candidate_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @drts/contracts and typecheck voice-media-worker
+        run: |
+          pnpm --filter @drts/contracts build
+          pnpm --filter @drts/voice-media-worker typecheck
+
+      - name: Run voice-native-sip-gcp and completion unit suites
+        run: |
+          pnpm exec vitest run \
+            tests/unit/voice-native-sip-gcp/ \
+            tests/unit/voice-architecture-completion-20261207/worker-native-transport-composition.test.ts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate voice-media-worker Docker image build (no push)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/voice-media-worker/Dockerfile
+          push: false
+          load: false
+
+  publish-image:
+    name: Push digest-pinned worker image
+    needs: verify-and-build-image
+    if: ${{ inputs.push_image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image_ref: ${{ steps.push.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-and-build-image.outputs.candidate_sha }}
+
+      - name: Resolve target GCP configuration
+        id: target
+        env:
+          TARGET_ENV: ${{ inputs.target_env }}
+          DEV_PROJECT: ${{ vars.DEV_GCP_PROJECT_ID }}
+          DEV_REGION: ${{ vars.DEV_GCP_REGION }}
+          DEV_AR_PROJECT: ${{ vars.DEV_ARTIFACT_PROJECT_ID }}
+          DEV_AR_REGION: ${{ vars.DEV_ARTIFACT_REGION }}
+          DEV_AR_REPO: ${{ vars.DEV_ARTIFACT_REPOSITORY }}
+          DEV_WIF_PROVIDER: ${{ secrets.DEV_WIF_PROVIDER }}
+          DEV_WIF_SA: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          STAGING_PROJECT: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          STAGING_REGION: ${{ vars.STAGING_GCP_REGION }}
+          STAGING_AR_PROJECT: ${{ vars.STAGING_ARTIFACT_PROJECT_ID }}
+          STAGING_AR_REGION: ${{ vars.STAGING_ARTIFACT_REGION }}
+          STAGING_AR_REPO: ${{ vars.STAGING_ARTIFACT_REPOSITORY }}
+          STAGING_WIF_PROVIDER: ${{ secrets.STAGING_WIF_PROVIDER }}
+          STAGING_WIF_SA: ${{ secrets.STAGING_WIF_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_ENV" == "staging" ]]; then
+            project_id="$STAGING_PROJECT"
+            region="${STAGING_REGION:-us-central1}"
+            ar_project="${STAGING_AR_PROJECT:-$STAGING_PROJECT}"
+            ar_region="${STAGING_AR_REGION:-$region}"
+            ar_repo="${STAGING_AR_REPO:-drts}"
+            wif_provider="$STAGING_WIF_PROVIDER"
+            wif_sa="$STAGING_WIF_SA"
+          else
+            project_id="$DEV_PROJECT"
+            region="${DEV_REGION:-us-central1}"
+            ar_project="${DEV_AR_PROJECT:-$DEV_PROJECT}"
+            ar_region="${DEV_AR_REGION:-$region}"
+            ar_repo="${DEV_AR_REPO:-drts}"
+            wif_provider="$DEV_WIF_PROVIDER"
+            wif_sa="$DEV_WIF_SA"
+          fi
+          if [[ -z "$project_id" || -z "$wif_provider" || -z "$wif_sa" ]]; then
+            echo "::error::Missing GCP project or WIF credentials for target_env=$TARGET_ENV"
+            exit 1
+          fi
+          echo "project_id=${project_id}" >> "$GITHUB_OUTPUT"
+          echo "region=${region}" >> "$GITHUB_OUTPUT"
+          echo "registry=${ar_region}-docker.pkg.dev/${ar_project}/${ar_repo}" >> "$GITHUB_OUTPUT"
+          echo "wif_provider=${wif_provider}" >> "$GITHUB_OUTPUT"
+          echo "wif_sa=${wif_sa}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ steps.target.outputs.wif_provider }}
+          service_account: ${{ steps.target.outputs.wif_sa }}
+          project_id: ${{ steps.target.outputs.project_id }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ steps.target.outputs.project_id }}
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          host="$(echo "${{ steps.target.outputs.registry }}" | cut -d/ -f1)"
+          gcloud auth configure-docker "$host" --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push voice-media-worker image
+        id: build_push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/voice-media-worker/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.target.outputs.registry }}/voice-media-worker:${{ needs.verify-and-build-image.outputs.short_sha }}
+
+      - name: Pin immutable image digest
+        id: push
+        run: |
+          echo "image_ref=${{ steps.target.outputs.registry }}/voice-media-worker@${{ steps.build_push.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  deploy-cloud-run:
+    name: Deploy voice-media-worker to Cloud Run
+    needs: [verify-and-build-image, publish-image]
+    if: ${{ inputs.push_image && inputs.deploy_cloud_run }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target_env }}
+    timeout-minutes: 15
+    steps:
+      - name: Resolve Cloud Run deployment parameters
+        id: deploy_cfg
+        env:
+          TARGET_ENV: ${{ inputs.target_env }}
+          DEV_PROJECT: ${{ vars.DEV_GCP_PROJECT_ID }}
+          DEV_REGION: ${{ vars.DEV_GCP_REGION }}
+          DEV_RUNTIME_SA: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
+          DEV_API_SERVICE: ${{ vars.DEV_GCP_API_SERVICE }}
+          DEV_WIF_PROVIDER: ${{ secrets.DEV_WIF_PROVIDER }}
+          DEV_WIF_SA: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          STAGING_PROJECT: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          STAGING_REGION: ${{ vars.STAGING_GCP_REGION }}
+          STAGING_RUNTIME_SA: ${{ vars.STAGING_GCP_RUNTIME_SERVICE_ACCOUNT }}
+          STAGING_API_SERVICE: ${{ vars.STAGING_GCP_API_SERVICE }}
+          STAGING_WIF_PROVIDER: ${{ secrets.STAGING_WIF_PROVIDER }}
+          STAGING_WIF_SA: ${{ secrets.STAGING_WIF_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_ENV" == "staging" ]]; then
+            project_id="$STAGING_PROJECT"
+            region="${STAGING_REGION:-us-central1}"
+            runtime_sa="$STAGING_RUNTIME_SA"
+            api_service="${STAGING_API_SERVICE:-drts-staging-api}"
+            service_name="drts-staging-voice-media-worker"
+            wif_provider="$STAGING_WIF_PROVIDER"
+            wif_sa="$STAGING_WIF_SA"
+          else
+            project_id="$DEV_PROJECT"
+            region="${DEV_REGION:-us-central1}"
+            runtime_sa="$DEV_RUNTIME_SA"
+            api_service="${DEV_API_SERVICE:-drts-dev-api}"
+            service_name="drts-dev-voice-media-worker"
+            wif_provider="$DEV_WIF_PROVIDER"
+            wif_sa="$DEV_WIF_SA"
+          fi
+          if [[ -z "$project_id" || -z "$runtime_sa" || -z "$wif_provider" || -z "$wif_sa" ]]; then
+            echo "::error::Missing Cloud Run runtime configuration for target_env=$TARGET_ENV"
+            exit 1
+          fi
+          echo "project_id=${project_id}" >> "$GITHUB_OUTPUT"
+          echo "region=${region}" >> "$GITHUB_OUTPUT"
+          echo "runtime_sa=${runtime_sa}" >> "$GITHUB_OUTPUT"
+          echo "api_service=${api_service}" >> "$GITHUB_OUTPUT"
+          echo "service_name=${service_name}" >> "$GITHUB_OUTPUT"
+          echo "wif_provider=${wif_provider}" >> "$GITHUB_OUTPUT"
+          echo "wif_sa=${wif_sa}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ steps.deploy_cfg.outputs.wif_provider }}
+          service_account: ${{ steps.deploy_cfg.outputs.wif_sa }}
+          project_id: ${{ steps.deploy_cfg.outputs.project_id }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ steps.deploy_cfg.outputs.project_id }}
+
+      - name: Deploy digest-pinned Cloud Run service (fail-closed defaults)
+        run: |
+          set -euo pipefail
+          api_url="$(gcloud run services describe "${{ steps.deploy_cfg.outputs.api_service }}" \
+            --project "${{ steps.deploy_cfg.outputs.project_id }}" \
+            --region "${{ steps.deploy_cfg.outputs.region }}" \
+            --format 'value(status.url)')"
+          if [[ -z "$api_url" ]]; then
+            echo "::error::API service URL could not be resolved"
+            exit 1
+          fi
+          gcloud run deploy "${{ steps.deploy_cfg.outputs.service_name }}" \
+            --project "${{ steps.deploy_cfg.outputs.project_id }}" \
+            --region "${{ steps.deploy_cfg.outputs.region }}" \
+            --image "${{ needs.publish-image.outputs.image_ref }}" \
+            --service-account "${{ steps.deploy_cfg.outputs.runtime_sa }}" \
+            --no-allow-unauthenticated \
+            --port 3002 \
+            --timeout 3600 \
+            --session-affinity \
+            --no-cpu-throttling \
+            --min-instances 1 \
+            --max-instances 5 \
+            --set-env-vars "DRTS_ENV=${{ inputs.target_env }},VOICE_MEDIA_PORT=3002,VOICE_API_BASE_URL=${api_url},VOICE_NATIVE_ROUTE_ENABLED=false,VOICE_NATIVE_LIVE_TRANSPORT_ENABLED=false,VOICE_NATIVE_ACCOUNT_CAPABILITY_VERIFIED=false"

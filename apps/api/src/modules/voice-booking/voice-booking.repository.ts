@@ -311,6 +311,18 @@ export type VoiceResourceScopeRecord = {
   version: number;
 };
 
+export type VoiceRouteProfileSummaryRecord = {
+  profileId: string;
+  version: number;
+  models: Record<string, unknown>;
+  languages: unknown;
+  retryPolicy: Record<string, unknown>;
+  capabilities: Record<string, unknown>;
+  recordingPolicy: Record<string, unknown>;
+  humanFallback: Record<string, unknown>;
+  createdAt: string;
+};
+
 export type VoiceRecordingCheckpointRecord = {
   checkpointId: string;
   callId: string;
@@ -2342,6 +2354,117 @@ export class VoiceBookingRepository {
       [providerAccountId, dnis],
     );
     return result.rows.map(mapLineBindingRow);
+  }
+
+  async listLineBindings(
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceLineBindingRecord[]> {
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<VoiceLineBindingRow>(
+      `SELECT * FROM voice.line_binding ORDER BY updated_at DESC, dnis ASC`,
+    );
+    return result.rows.map(mapLineBindingRow);
+  }
+
+  async upsertLineBinding(
+    input: {
+      providerAccountId: string;
+      dnis: string;
+      brandId: string;
+      operatingProfileId: string;
+      queueId?: string | null;
+      enabled?: boolean;
+    },
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceLineBindingRecord> {
+    const enabled = input.enabled ?? true;
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<VoiceLineBindingRow>(
+      `INSERT INTO voice.line_binding (
+         provider_account_id, dnis, brand_id, operating_profile_id, queue_id, enabled, version
+       ) VALUES ($1, $2, $3, $4, $5, $6, 1)
+       ON CONFLICT (provider_account_id, dnis) WHERE enabled
+       DO UPDATE SET
+         brand_id = EXCLUDED.brand_id,
+         operating_profile_id = EXCLUDED.operating_profile_id,
+         queue_id = EXCLUDED.queue_id,
+         enabled = EXCLUDED.enabled,
+         version = voice.line_binding.version + 1,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        input.providerAccountId,
+        input.dnis,
+        input.brandId,
+        input.operatingProfileId,
+        input.queueId ?? null,
+        enabled,
+      ],
+    );
+    return mapLineBindingRow(result.rows[0]!);
+  }
+
+  async setLineBindingEnabled(
+    lineBindingId: string,
+    enabled: boolean,
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceLineBindingRecord | null> {
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<VoiceLineBindingRow>(
+      `UPDATE voice.line_binding
+       SET enabled = $2, version = version + 1, updated_at = NOW()
+       WHERE line_binding_id = $1
+       RETURNING *`,
+      [lineBindingId, enabled],
+    );
+    const row = result.rows[0];
+    return row ? mapLineBindingRow(row) : null;
+  }
+
+  async listResourceScopes(
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceResourceScopeRecord[]> {
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<VoiceResourceScopeRow>(
+      `SELECT * FROM voice.resource_scope ORDER BY created_at DESC`,
+    );
+    return result.rows.map(mapResourceScopeRow);
+  }
+
+  async listRouteProfiles(
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceRouteProfileSummaryRecord[]> {
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<QueryResultRow>(
+      `SELECT profile_id, version, models, languages, retry_policy, capabilities, recording_policy, human_fallback, created_at
+       FROM voice.route_profile
+       ORDER BY created_at DESC, version DESC`,
+    );
+    return result.rows.map((row) => ({
+      profileId: String(row.profile_id),
+      version: Number(row.version),
+      models: (row.models ?? {}) as Record<string, unknown>,
+      languages: row.languages,
+      retryPolicy: (row.retry_policy ?? {}) as Record<string, unknown>,
+      capabilities: (row.capabilities ?? {}) as Record<string, unknown>,
+      recordingPolicy: (row.recording_policy ?? {}) as Record<string, unknown>,
+      humanFallback: (row.human_fallback ?? {}) as Record<string, unknown>,
+      createdAt: new Date(
+        row.created_at as string | number | Date,
+      ).toISOString(),
+    }));
+  }
+
+  async query<T extends QueryResultRow>(
+    text: string,
+    values?: readonly unknown[],
+  ): Promise<QueryResult<T>> {
+    return this.requireDatabase().query<T>(text, values);
   }
 
   async findRecordingCheckpointById(

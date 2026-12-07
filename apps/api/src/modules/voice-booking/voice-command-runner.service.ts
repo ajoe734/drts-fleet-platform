@@ -16,6 +16,8 @@ import {
   VOICE_BOOKING_RESULT_DELIVERY,
   type VoiceBookingResultDelivery,
 } from "./voice-booking-result-delivery";
+import { maskTaiwanPhone } from "../passenger-app/otp/sms-common";
+import { VoiceContactService } from "./voice-contact.service";
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { prepareVoiceOrder } from "../owned-mobility/voice-order-preparation";
 import {
@@ -114,6 +116,9 @@ export class VoiceCommandRunnerService
     @Optional()
     @Inject(VOICE_BOOKING_RESULT_DELIVERY)
     readonly bookingResultDelivery?: VoiceBookingResultDelivery | null,
+    @Optional()
+    @Inject(forwardRef(() => VoiceContactService))
+    readonly contactService?: VoiceContactService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -1236,6 +1241,21 @@ export class VoiceCommandRunnerService
     } else if (receipt.status === "succeeded") {
       throw new Error("Committed booking order unavailable for notification");
     }
+    let recipientPhone: string | null = null;
+    if (this.contactService) {
+      try {
+        const contacts = await this.contactService.getEffectiveContactsDurable(
+          work.voiceSessionId,
+        );
+        recipientPhone =
+          contacts?.bookerContact.phone?.trim() ||
+          contacts?.passengerContact.phone?.trim() ||
+          contacts?.assertedCallerPhone?.trim() ||
+          null;
+      } catch {
+        recipientPhone = null;
+      }
+    }
     const delivery = await this.bookingResultDelivery.deliver({
       idempotencyKey: work.dedupeKey,
       commandId: receipt.commandId,
@@ -1245,7 +1265,11 @@ export class VoiceCommandRunnerService
       orderId: receipt.orderId,
       bookingStatus: receipt.status as "succeeded" | "rejected",
       errorCode: receipt.errorCode,
+      ...(recipientPhone ? { recipientPhone } : {}),
     });
+    const maskedRecipient = recipientPhone
+      ? maskTaiwanPhone(recipientPhone)
+      : null;
     const audit = await this.auditNotificationService.recordAuditLogAsync({
       auditId: generateDeterministicUuid(
         "voice_booking_result_notification",
@@ -1267,6 +1291,7 @@ export class VoiceCommandRunnerService
         provider: this.bookingResultDelivery.provider,
         providerMessageId: delivery.providerMessageId,
         simulated: delivery.status === "simulated",
+        ...(maskedRecipient ? { maskedRecipient } : {}),
       },
     });
     return {

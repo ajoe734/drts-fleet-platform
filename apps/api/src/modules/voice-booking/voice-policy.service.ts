@@ -11,6 +11,60 @@ export const DEFAULT_VOICE_POLICY_VERSION = "uv-policy-20260906-v1";
 /** Managed by the existing platform /admin/flags route; tenant overrides cannot
  * reopen a globally stopped admission path. Missing state is not permission. */
 export const VOICE_ADMISSION_STOP_FLAG = "voice.admissionStopped";
+export const VOICE_SCOPED_KILL_SWITCH_PREFIX = "voice.killSwitch.";
+
+const KILL_SWITCH_SCOPE_ID_PATTERN = /^[A-Za-z0-9_.:+-]{1,100}$/;
+
+export interface DurableKillSwitchRecord {
+  flagKey: string;
+  scope: KillSwitchScope;
+  scopeId: string;
+  active: boolean;
+  description: string;
+  updatedAt: string;
+}
+
+export function voiceKillSwitchFlagKey(
+  scope: KillSwitchScope,
+  scopeId?: string,
+): string {
+  if (scope === "global") {
+    return VOICE_ADMISSION_STOP_FLAG;
+  }
+  const normalizedId = scopeId?.trim() ?? "";
+  if (!KILL_SWITCH_SCOPE_ID_PATTERN.test(normalizedId)) {
+    throw new ApiRequestError(
+      400,
+      "VOICE_KILL_SWITCH_INVALID_SCOPE",
+      `Invalid kill switch scopeId for scope '${scope}'.`,
+      { scope, scopeId },
+    );
+  }
+  return `${VOICE_SCOPED_KILL_SWITCH_PREFIX}${scope}.${normalizedId}`;
+}
+
+export function parseVoiceKillSwitchFlagKey(
+  flagKey: string,
+): { scope: KillSwitchScope; scopeId: string } | null {
+  if (flagKey === VOICE_ADMISSION_STOP_FLAG) {
+    return { scope: "global", scopeId: "all" };
+  }
+  if (!flagKey.startsWith(VOICE_SCOPED_KILL_SWITCH_PREFIX)) {
+    return null;
+  }
+  const remainder = flagKey.slice(VOICE_SCOPED_KILL_SWITCH_PREFIX.length);
+  const dotIdx = remainder.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const scope = remainder.slice(0, dotIdx);
+  const scopeId = remainder.slice(dotIdx + 1);
+  if (
+    (scope === "brand" || scope === "line" || scope === "language") &&
+    KILL_SWITCH_SCOPE_ID_PATTERN.test(scopeId)
+  ) {
+    return { scope, scopeId };
+  }
+  return null;
+}
 
 export interface DisclosurePolicy {
   policyVersion: string;
@@ -703,6 +757,192 @@ export class VoicePolicyService {
     }
 
     return { active: false };
+  }
+
+  async setKillSwitchDurable(
+    tx: VoiceQueryExecutor,
+    params: {
+      scope: KillSwitchScope;
+      scopeId?: string | undefined;
+      active: boolean;
+      reason: string;
+      actorId: string;
+    },
+  ): Promise<DurableKillSwitchRecord> {
+    const reason = params.reason.trim();
+    if (!reason) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "A non-empty reason is required to update a voice kill switch.",
+      );
+    }
+    const flagKey = voiceKillSwitchFlagKey(params.scope, params.scopeId);
+    const parsed = parseVoiceKillSwitchFlagKey(flagKey)!;
+    const description = `[${params.actorId}] ${reason}`;
+
+    const result = await tx.query<{
+      flag_key: string;
+      enabled: boolean;
+      description: string;
+      updated_at: string | Date;
+    }>(
+      `INSERT INTO admin.feature_flags (flag_key, enabled, description, tenant_id, updated_at)
+       VALUES ($1, $2, $3, NULL, NOW())
+       ON CONFLICT (flag_key) WHERE tenant_id IS NULL
+       DO UPDATE SET
+         enabled = EXCLUDED.enabled,
+         description = EXCLUDED.description,
+         updated_at = NOW()
+       RETURNING flag_key, enabled, description, updated_at`,
+      [flagKey, params.active, description],
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      throw new ApiRequestError(
+        500,
+        "VOICE_KILL_SWITCH_PERSIST_FAILED",
+        "Failed to persist voice kill switch state.",
+      );
+    }
+
+    if (parsed.scope !== "global") {
+      if (row.enabled) {
+        this.activateKillSwitch({
+          scope: parsed.scope,
+          scopeId: parsed.scopeId,
+          reason,
+          activatedBy: params.actorId,
+        });
+      } else {
+        this.deactivateKillSwitch(parsed.scope, parsed.scopeId);
+      }
+    }
+
+    return {
+      flagKey: row.flag_key,
+      scope: parsed.scope,
+      scopeId: parsed.scopeId,
+      active: Boolean(row.enabled),
+      description: row.description,
+      updatedAt: new Date(row.updated_at).toISOString(),
+    };
+  }
+
+  async listKillSwitchesDurable(
+    tx: VoiceQueryExecutor,
+  ): Promise<DurableKillSwitchRecord[]> {
+    const result = await tx.query<{
+      flag_key: string;
+      enabled: boolean;
+      description: string;
+      updated_at: string | Date;
+    }>(
+      `SELECT flag_key, enabled, description, updated_at
+       FROM admin.feature_flags
+       WHERE tenant_id IS NULL
+         AND (flag_key = $1 OR flag_key LIKE $2)
+       ORDER BY flag_key ASC`,
+      [VOICE_ADMISSION_STOP_FLAG, `${VOICE_SCOPED_KILL_SWITCH_PREFIX}%`],
+    );
+
+    const records: DurableKillSwitchRecord[] = [];
+    for (const row of result.rows) {
+      const parsed = parseVoiceKillSwitchFlagKey(row.flag_key);
+      if (!parsed) continue;
+      records.push({
+        flagKey: row.flag_key,
+        scope: parsed.scope,
+        scopeId: parsed.scopeId,
+        active: Boolean(row.enabled),
+        description: row.description,
+        updatedAt: new Date(row.updated_at).toISOString(),
+      });
+    }
+    return records;
+  }
+
+  async syncScopedKillSwitchesDurable(
+    tx: VoiceQueryExecutor,
+  ): Promise<DurableKillSwitchRecord[]> {
+    const records = await this.listKillSwitchesDurable(tx);
+    for (const key of Array.from(this.killSwitches.keys())) {
+      if (!key.startsWith("global:")) {
+        this.killSwitches.delete(key);
+      }
+    }
+    for (const record of records) {
+      if (record.scope !== "global" && record.active) {
+        this.killSwitches.set(`${record.scope}:${record.scopeId}`, {
+          scope: record.scope,
+          scopeId: record.scopeId,
+          active: true,
+          reason: record.description,
+          activatedAt: record.updatedAt,
+          activatedBy: "durable-sync",
+          fallbackRoute: "backup_human_queue",
+        });
+      }
+    }
+    return records;
+  }
+
+  async assertScopedKillSwitchesAllowed(
+    tx: VoiceQueryExecutor,
+    input: {
+      brandId?: string | undefined;
+      lineId?: string | undefined;
+      dnis?: string | undefined;
+      language?: string | undefined;
+    },
+  ): Promise<void> {
+    if (this.isKillSwitchActive(input).active) {
+      throw new ApiRequestError(
+        503,
+        "VOICE_PBX_ADMISSION_STOPPED",
+        "New voice admission is stopped by scoped kill switch.",
+      );
+    }
+
+    const keys = [
+      input.brandId ? voiceKillSwitchFlagKey("brand", input.brandId) : null,
+      input.lineId ? voiceKillSwitchFlagKey("line", input.lineId) : null,
+      input.dnis ? voiceKillSwitchFlagKey("line", input.dnis) : null,
+      input.language
+        ? voiceKillSwitchFlagKey("language", input.language)
+        : null,
+    ].filter((value): value is string => value !== null);
+
+    if (keys.length === 0) return;
+
+    let rows: Array<{ flag_key: string; enabled: boolean }>;
+    try {
+      const result = await tx.query<{ flag_key: string; enabled: boolean }>(
+        `SELECT flag_key, enabled
+         FROM admin.feature_flags
+         WHERE tenant_id IS NULL
+           AND flag_key = ANY($1::text[])
+           FOR SHARE`,
+        [keys],
+      );
+      rows = result.rows;
+    } catch {
+      throw new ApiRequestError(
+        503,
+        "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+        "Voice scoped kill switch state is unavailable.",
+      );
+    }
+
+    const activeRow = rows.find((row) => row.enabled === true);
+    if (activeRow) {
+      throw new ApiRequestError(
+        503,
+        "VOICE_PBX_ADMISSION_STOPPED",
+        `Voice scope '${activeRow.flag_key}' is stopped by kill switch.`,
+      );
+    }
   }
 
   /**

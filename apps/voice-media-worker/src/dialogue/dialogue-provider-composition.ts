@@ -145,6 +145,115 @@ const NATIVE_VOICE_DUPLEX_PROFILE: NativeVoiceProfile = {
 
 const NATIVE_VOICE_REALTIME_URL = `wss://api.openai.com/v1/realtime?model=${DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId}`;
 
+const LIVE_AUTH_REF_PATTERN = /^AUTH-UV-LIVE-[A-Za-z0-9_-]{3,80}$/;
+const DEFAULT_HOSTED_TRANSPORT_TTL_MS = 60 * 60 * 1000;
+const MIN_HOSTED_TRANSPORT_TTL_MS = 60 * 1000;
+const MAX_HOSTED_TRANSPORT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function isTruthyFlag(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() === "true";
+}
+
+function sameHostedTarget(
+  a: HostedNativeVoiceTarget,
+  b: HostedNativeVoiceTarget,
+): boolean {
+  if (a.provider !== b.provider || a.modelId !== b.modelId) return false;
+  if (a.provider === "openai" && b.provider === "openai") return true;
+  if (a.provider === "gemini_vertex" && b.provider === "gemini_vertex") {
+    return (
+      a.project === b.project &&
+      a.location === b.location &&
+      a.apiVersion === b.apiVersion
+    );
+  }
+  return false;
+}
+
+/**
+ * Fail-closed live native voice access composition for `server.ts` (`main()`).
+ * Returns `undefined` unless ALL explicit operational & external gates pass:
+ *  1. `VOICE_NATIVE_ROUTE_ENABLED=true`
+ *  2. `VOICE_NATIVE_LIVE_TRANSPORT_ENABLED=true`
+ *  3. `VOICE_NATIVE_ACCOUNT_CAPABILITY_VERIFIED=true`
+ *  4. `VOICE_NATIVE_LIVE_AUTH_REF=AUTH-UV-LIVE-...`
+ *  5. Credentials for the selected `VOICE_NATIVE_PROVIDER` (`openai_realtime` | `gemini_live`)
+ */
+export function composeHostedNativeVoiceAccessFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    signal?: AbortSignal;
+    nowMs?: number;
+    ttlMs?: number;
+  } = {},
+): HostedNativeVoiceAccess | undefined {
+  if (
+    !isTruthyFlag(env.VOICE_NATIVE_ROUTE_ENABLED) ||
+    !isTruthyFlag(env.VOICE_NATIVE_LIVE_TRANSPORT_ENABLED) ||
+    !isTruthyFlag(env.VOICE_NATIVE_ACCOUNT_CAPABILITY_VERIFIED)
+  ) {
+    return undefined;
+  }
+
+  const authRef = env.VOICE_NATIVE_LIVE_AUTH_REF?.trim() ?? "";
+  if (!LIVE_AUTH_REF_PATTERN.test(authRef)) {
+    return undefined;
+  }
+
+  const provider =
+    env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase() === "gemini_live"
+      ? "gemini_live"
+      : "openai_realtime";
+
+  let expectedTarget: HostedNativeVoiceTarget;
+  if (provider === "gemini_live") {
+    const token = env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim();
+    const project = env.VOICE_NATIVE_GEMINI_PROJECT?.trim();
+    const location = env.VOICE_NATIVE_GEMINI_LOCATION?.trim() || "us-central1";
+    const modelId =
+      env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() || "gemini-live-2.5-flash";
+    if (!token || !project) return undefined;
+    expectedTarget = {
+      provider: "gemini_vertex",
+      modelId,
+      project,
+      location,
+      apiVersion: "v1beta1",
+    };
+  } else {
+    const token =
+      env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+    if (!token) return undefined;
+    expectedTarget = {
+      provider: "openai",
+      modelId: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
+    };
+  }
+
+  try {
+    hostedNativeVoiceEndpoint(expectedTarget);
+  } catch {
+    return undefined;
+  }
+
+  const requestedTtl =
+    options.ttlMs ?? Number(env.VOICE_NATIVE_TRANSPORT_TTL_MS);
+  const ttlMs = Number.isFinite(requestedTtl)
+    ? Math.min(
+        Math.max(Math.trunc(requestedTtl), MIN_HOSTED_TRANSPORT_TTL_MS),
+        MAX_HOSTED_TRANSPORT_TTL_MS,
+      )
+    : DEFAULT_HOSTED_TRANSPORT_TTL_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  const signal = options.signal ?? new AbortController().signal;
+
+  return {
+    expiresAt: nowMs + ttlMs,
+    signal,
+    allowsTarget: (candidate) => sameHostedTarget(candidate, expectedTarget),
+  };
+}
+
 export interface NativeVoiceDuplexSessionFactoryConfig {
   env?: NodeJS.ProcessEnv;
   transportFactory?: NativeVoiceTransportFactory;

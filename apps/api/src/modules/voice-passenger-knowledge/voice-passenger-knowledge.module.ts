@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 
 import { DatabaseModule } from "../../common/db";
 
+import { PassengerKnowledgeAdminController } from "./passenger-knowledge-admin.controller";
 import { PassengerKnowledgeRepository } from "./passenger-knowledge.repository";
 import { PassengerKnowledgeRetrievalService } from "./passenger-knowledge-retrieval.service";
 
@@ -13,6 +14,7 @@ import { PassengerKnowledgeRetrievalService } from "./passenger-knowledge-retrie
  */
 @Module({
   imports: [DatabaseModule],
+  controllers: [PassengerKnowledgeAdminController],
   providers: [PassengerKnowledgeRepository, PassengerKnowledgeRetrievalService],
   exports: [PassengerKnowledgeRepository, PassengerKnowledgeRetrievalService],
 })
