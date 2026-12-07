@@ -4,6 +4,7 @@
 - 文件性質：目標驗收設計；本文件新增的案例初始狀態全部為 `not_run`，不是現行功能已通過的宣告。
 - 適用設計：[目標架構](../02-architecture/target-voice-customer-service-architecture.md)、[對話與工具契約](../02-architecture/target-voice-dialogue-and-tool-contracts.md)、[混合語言與對話式地理定位](../02-architecture/target-voice-multilingual-and-conversational-geo.md)。
 - 現況對照：[原有架構盤點與選擇性重構](../03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)。盤點中找到程式、單元測試或舊任務完成紀錄，均不會自動把本表案例改為通過。
+- 任務責任：[Agent 平行任務規格 §8](../03-runbooks/target-voice-customer-service-execution-tasks.md#8-驗收責任同一候選與外部資源)及[task manifest](../03-runbooks/target-voice-customer-service-task-manifest.json)的 `acceptance_case_owners` 為86個案例各指定一位完整驗收責任者；component owner 的 VA 追溯不等於完整案例已通過。
 
 ## 1. 驗收要回答的問題
 
@@ -19,6 +20,7 @@
 4. 同一個「好」只對當前、已完整呈現的 proposal 有效；模型不能自己提供已驗證身分、已確認旗標或播放證據。
 5. 單元測試、真實資料庫整合、實際 provider、PSTN 電話與營運試點是不同證據層級，不互相冒用。
 6. 完整目標服務的必需案例不得以 `pending`、未接 provider 或尚無場景資料為由從通過率分母移除。有限範圍試點須明列未開放能力及仍未完成的完整服務案例。
+7. 平行驗收綁定同一凍結候選 F 及其 profile/config/資料版本；分配獨立電話、席位和資料，避免各組互相污染。產品修正後重新凍結候選並列必要重驗，不能拼接不同版本的通過證據。
 
 ## 2. 需求到驗收的對照
 

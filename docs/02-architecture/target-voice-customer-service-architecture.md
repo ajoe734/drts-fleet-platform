@@ -23,6 +23,7 @@
 | [混合語言與對話式地理定位](target-voice-multilingual-and-conversational-geo.md) | 國台語、語音能力驗證、模糊地址、候選、入口及可服務上車點 |
 | [驗收設計](../04-uat/target-voice-customer-service-acceptance.md) | 情境、測試層級、證據、發布條件；所有新能力先標未驗證 |
 | [盤點與選擇性重構](../03-runbooks/voice-architecture-inventory-and-selective-refactoring.md) | 固定版本的程式事實、重用／重構／替換／移除／待確認、工作依賴與切換 |
+| [Agent 平行任務規格](../03-runbooks/target-voice-customer-service-execution-tasks.md)與[任務 JSON](../03-runbooks/target-voice-customer-service-task-manifest.json) | 33 個任務、既有 supervisor 登錄方式、硬依賴、檔案單一 writer、整合及完整驗收責任 |
 
 工具 schema 不在每份文件另抄一套；其他文件引用工具契約。任務完成與上線狀態須以該次提交、CI、部署及真實通話證據分別判斷，文件中的目標能力不能直接改寫為完成。
 
@@ -190,7 +191,9 @@ LLM 可在任何工作中使用知識工具，無需先由 intent router 分流�
 | 5 | 人工承接與工作台 | 排隊、撤回、接管、真實媒體接通、回撥與未完成命令交接可驗收 |
 | 6 | 清理、資料遷移、協調切換、電話驗收 | 單一正式主線、舊碼與 alias 已移除、完整必需情境有證據 |
 
-2–5 的內部工程可按相依並行，不能把部分里程碑叫做完整產品。未測的語言、未接的金流或未驗的真話機都要留在驗收矩陣，不因難測而從分母消失。
+2–5 的內部工程依[33 項任務規格](../03-runbooks/target-voice-customer-service-execution-tasks.md)及其 JSON 的 `depends_on` 即時放行，不將整個工作包當成串行障礙。契約完成後有10條可獨立進行的工程線；共享檔由單一 writer 負責，正式 API／worker／UI 接線由同一 COMPOSE 任務協調。現有排程器未提供的兩層依賴或每任務整合分支不在本次另造。
+
+不能把部分里程碑叫做完整產品。未測的語言、未接的金流或未驗的真話機都要留在驗收矩陣，不因難測而從分母消失。葉子驗收負責自身正式元件，完整86案例由下游具名任務收證，避免「葉子等整合、整合又等葉子」的循環。
 
 量測至少包含：可由 AI 完成工作的完成率、無必要轉人率、錯誤提交、重複命令、未知結果收斂、同通多工作成功率、地點／上車點正確率、混語理解、台語輸出、插話恢復、真實接通率，以及首個有用回覆／工具／轉人延遲。各項門檻及實際結果按[驗收文件](../04-uat/target-voice-customer-service-acceptance.md)記錄，不填沒有量測過的達成率。
 
