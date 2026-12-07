@@ -29,7 +29,14 @@
  *   find the candidate mail and then binding it to this run's own just-
  *   issued invitation by its exact expiresAt (requireMatchingInvitationExpiry)
  *   so a stale, already-expired mail left over from an earlier aborted run
- *   is never silently accepted as this run's own.
+ *   is never silently accepted as this run's own. Because the mailbox is
+ *   shared across runs, the first persona's poll would otherwise return
+ *   the oldest unconsumed mail in the mailbox (possibly left over from an
+ *   earlier aborted run), not this run's own newest invitation; this
+ *   script therefore resolves a baseline UID (resolveBaselineUid) before
+ *   issuing any invitation, and the mailbox helper also skips (rather
+ *   than fails on) any candidate whose expiry does not match, so it keeps
+ *   walking forward instead of refusing and failing the run.
  * - `manageFleetHumanRole` (PUT .../human-roles) only works for a principal
  *   already linked through the Google-OIDC partner callback
  *   (`partner_user_identity_links`); invite+accept-with-password staff have
@@ -593,11 +600,33 @@ function resolveRecipientEmail(): string {
   return parsed.recipient;
 }
 
-/** Polls for the mail IMAP UID order already identifies, then binds it to
- * `expectedExpiresAt` (this run's own just-issued invitation) before ever
- * returning its token -- a stale mail left over from an earlier aborted
- * run would carry a different, already-past expiresAt and is rejected
- * here instead of silently accepted (see requireMatchingInvitationExpiry). */
+/** Reads the shared mailbox's current highest UID before this run issues
+ * its own first invitation, so `min_uid` already excludes any invitation
+ * mail an earlier (e.g. aborted) run left unconsumed -- otherwise the
+ * first persona's poll would return that oldest leftover mail instead of
+ * this run's own. */
+function resolveBaselineUid(): number {
+  const result = spawnSync(
+    "python3",
+    [mailboxHelperPath],
+    { input: JSON.stringify({ mode: "baseline" }), encoding: "utf-8", timeout: 30_000 },
+  );
+  if (result.status !== 0 || !result.stdout.trim())
+    throw new Error(`Resolving the invite mailbox baseline failed: ${result.stdout.trim() || result.stderr.trim()}`);
+  const parsed = JSON.parse(result.stdout.trim()) as { baseline_uid?: number };
+  if (typeof parsed.baseline_uid !== "number" || parsed.baseline_uid < 0)
+    throw new Error("Resolving the invite mailbox baseline returned an invalid shape");
+  return parsed.baseline_uid;
+}
+
+/** Polls for the mail IMAP UID order already identifies, skipping any
+ * candidate whose parsed expiry does not match `expectedExpiresAt` (this
+ * run's own just-issued invitation) instead of accepting it -- the
+ * baseline UID above should already exclude mail left over from an
+ * earlier aborted run, but this is a second line of defense against
+ * exactly that. `requireMatchingInvitationExpiry` re-checks the same
+ * binding here as well, so a mismatch can never slip through even if the
+ * helper's own skip logic has a defect. */
 function pollInvitationMailbox(
   minUid: number,
   expectedExpiresAt: string,
@@ -606,7 +635,7 @@ function pollInvitationMailbox(
     "python3",
     [mailboxHelperPath],
     {
-      input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90 }),
+      input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90, expected_expires_at: expectedExpiresAt }),
       encoding: "utf-8",
       timeout: 120_000,
     },
@@ -972,7 +1001,7 @@ async function main(): Promise<void> {
       return handle;
     }
 
-    let minUid = 0;
+    let minUid = resolveBaselineUid();
     async function inviteAcceptLogin(
       targetFleetPartnerId: string,
       entrySlug: string,
