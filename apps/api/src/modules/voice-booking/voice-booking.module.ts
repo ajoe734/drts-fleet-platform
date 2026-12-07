@@ -54,7 +54,7 @@ import { VoiceHandoffService } from "./voice-handoff.service";
 import { VoiceSessionService } from "./voice-session.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { CallcenterAssistModule } from "../callcenter-assist/callcenter-assist.module";
-import { VoiceOperationPolicyService } from "./voice-operation-policy.service";
+import { ComplaintModule } from "../complaint/complaint.module";
 import { VoiceContactService } from "./voice-contact.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoicePolicyService } from "./voice-policy.service";
@@ -86,11 +86,10 @@ import {
     forwardRef(() => OwnedMobilityModule),
     AuditNotificationModule,
     CallcenterAssistModule,
+    ComplaintModule,
     // UV-RAG-002: makes `PassengerKnowledgeRetrievalService` available for
     // `@Optional()` constructor injection into `VoiceBookingController`,
-    // which builds `VoiceDomainToolPorts` by hand for the
-    // `search_service_knowledge` tool (see that controller's
-    // `requestHandoff`).
+    // which builds `VoiceDomainToolPorts` by hand for the 19-tool gateway.
     VoicePassengerKnowledgeModule,
   ],
   controllers: [VoiceBookingController, VoiceCallbackController],
@@ -243,7 +242,6 @@ import {
     VoiceSessionRepository,
     VoiceSessionService,
     VoiceHandoffService,
-    VoiceOperationPolicyService,
     VoiceContactService,
     VoiceCallbackService,
     VoicePolicyService,
@@ -265,7 +263,6 @@ import {
     VoiceSessionService,
     CallcenterAssistModule,
     VoiceHandoffService,
-    VoiceOperationPolicyService,
     VoiceContactService,
     VoiceCallbackService,
     VoicePolicyService,
