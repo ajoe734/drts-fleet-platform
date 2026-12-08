@@ -71,6 +71,24 @@ export interface CallcenterAssistDraft {
   draftVersion: number;
   extractor: AssistExtractor;
   submittedOrderId: string | null;
+  submittedOrderIds?: string[];
+  submittedCaseIds?: string[];
+  linkedOrderIds?: string[];
+  linkedCaseNos?: string[];
+  conversationMode?:
+    | "assistant"
+    | "handoff_wait"
+    | "connecting"
+    | "connected"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  authoritativeReceipts?: Array<{
+    operationRef: string;
+    taskRef?: string;
+    effect: string;
+    status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
+    resourceRef: string | null;
+  }>;
   submittedAt: string | null;
   createdAt: string;
   updatedAt: string;

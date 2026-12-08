@@ -4985,6 +4985,7 @@ export interface QuoteCallEtaCommand {
 
 export interface LinkCallOrderCommand {
   orderId: string;
+  allowAdditionalOrder?: boolean;
 }
 
 export interface CreateCallbackTaskCommand {
