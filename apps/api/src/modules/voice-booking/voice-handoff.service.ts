@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Injectable, Logger, Optional } from "@nestjs/common";
+import type { VoiceHandoffPublicStatus } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import type { AssistFieldMap } from "../callcenter-assist/assist-fields";
@@ -256,6 +257,18 @@ function matchesActivePbxSession(
   );
 }
 
+function isWaitingOrPendingHandoffSession(
+  session: VoiceSessionRecord,
+): boolean {
+  const isLegacyPending =
+    (session.controlOwner === "handoff" ||
+      session.controlOwner === "coordinator") &&
+    session.dialogState === "handoff_pending";
+  const isActiveWait =
+    session.controlOwner === "ai" && session.dialogState === "handoff_wait";
+  return isLegacyPending || isActiveWait;
+}
+
 export const PBX_DIAL_FAILURES = [
   "busy",
   "no_answer",
@@ -315,6 +328,58 @@ function handoffSummaryFields(summary: unknown): Record<string, unknown> {
   return summary && typeof summary === "object" && !Array.isArray(summary)
     ? (summary as Record<string, unknown>)
     : {};
+}
+
+export function resolvePublicHandoffStatus(
+  item: Pick<HandoffQueueItem, "status" | "handoffStatus" | "mediaAckAt">,
+): VoiceHandoffPublicStatus {
+  const mediaAcked = Boolean(item.mediaAckAt);
+  const effectiveRaw =
+    item.handoffStatus &&
+    !(item.handoffStatus === "queued" && item.status !== "queued")
+      ? item.handoffStatus
+      : item.status;
+
+  switch (effectiveRaw) {
+    case "requested":
+      return "requested";
+    case "queued":
+    case "unanswered":
+      return "queued";
+    case "assigned":
+    case "ringing":
+      return "ringing";
+    case "bridging":
+    case "connecting":
+      return "connecting";
+    case "connected":
+    case "completed":
+      return mediaAcked ? "connected" : "connecting";
+    case "cancelled":
+      return "cancelled";
+    case "unavailable":
+    case "failed":
+      return "unavailable";
+    case "caller_dropped":
+    case "agent_dropped":
+    case "recovering":
+      return "recovering";
+    default:
+      return "queued";
+  }
+}
+
+function isPublicHandoffCancellable(
+  status: VoiceHandoffPublicStatus,
+  session: Pick<VoiceSessionRecord, "controlOwner"> | null | undefined,
+): boolean {
+  if (
+    session?.controlOwner === "coordinator" ||
+    session?.controlOwner === "human"
+  ) {
+    return false;
+  }
+  return status === "requested" || status === "queued" || status === "ringing";
 }
 
 type PbxCallbackBinding = VerifyPbxHandoffOwnerCommand & {
@@ -778,7 +843,7 @@ export class VoiceHandoffService {
   }): Promise<{
     handoffRef: string;
     handoffVersion: number;
-    status: "queued" | "ringing" | "connecting" | "connected" | "unavailable";
+    status: VoiceHandoffPublicStatus;
     conversationMode: string;
     canCancel: boolean;
     session: VoiceSessionRecord;
@@ -807,27 +872,13 @@ export class VoiceHandoffService {
       session.voiceSessionId,
     );
     if (existing) {
-      const currentStatus =
-        (existing.handoffStatus as
-          | "queued"
-          | "ringing"
-          | "connecting"
-          | "connected"
-          | "unavailable"
-          | undefined) ??
-        (existing.status === "bridging" || existing.status === "connecting"
-          ? "connecting"
-          : existing.status === "connected"
-            ? "connected"
-            : existing.status === "assigned" || existing.status === "ringing"
-              ? "ringing"
-              : "queued");
+      const currentStatus = resolvePublicHandoffStatus(existing);
       return {
         handoffRef: existing.handoffId,
         handoffVersion: Math.max(1, session.sessionVersion),
         status: currentStatus,
         conversationMode: session.conversationMode ?? "handoff_wait",
-        canCancel: currentStatus === "queued" || currentStatus === "ringing",
+        canCancel: isPublicHandoffCancellable(currentStatus, session),
         session,
         queueItem: existing,
       };
@@ -989,19 +1040,6 @@ export class VoiceHandoffService {
         };
       }
       if (
-        command.expectedLeaseEpoch !== undefined &&
-        session.leaseEpoch !== command.expectedLeaseEpoch
-      ) {
-        return {
-          result: {
-            ok: false as const,
-            errorCode: "OWNER_CHANGED" as const,
-            message: "Lease epoch changed before cancel.",
-          },
-          next: null,
-        };
-      }
-      if (
         lockedItem.status === "bridging" ||
         lockedItem.status === "connecting" ||
         lockedItem.status === "connected" ||
@@ -1015,6 +1053,19 @@ export class VoiceHandoffService {
             ok: false as const,
             errorCode: "TOO_LATE_CONNECTING" as const,
             message: "Human agent takeover is already connecting or connected.",
+          },
+          next: null,
+        };
+      }
+      if (
+        command.expectedLeaseEpoch !== undefined &&
+        session.leaseEpoch !== command.expectedLeaseEpoch
+      ) {
+        return {
+          result: {
+            ok: false as const,
+            errorCode: "OWNER_CHANGED" as const,
+            message: "Lease epoch changed before cancel.",
           },
           next: null,
         };
@@ -1095,6 +1146,8 @@ export class VoiceHandoffService {
     session: VoiceSessionRecord;
     handoff: HandoffQueueItem;
     reboundLeaseEpoch: number;
+    expectedBridgeAttempt: number;
+    expectedSessionVersion: number;
   }> {
     return this.handoffQueueService.mutateItemWith(
       command.handoffRef,
@@ -1155,19 +1208,40 @@ export class VoiceHandoffService {
             "Concurrent session change aborted takeover.",
           );
         }
+        const nextBridgeAttempts =
+          item.status === "bridging" && item.bridgeAttempts > 0
+            ? item.bridgeAttempts
+            : Math.max(1, item.bridgeAttempts + 1);
+        const reboundSummary = { ...handoffSummaryFields(item.summary) };
+        for (const proofField of ["pbxDialPlan", "pbxDialOrigin"] as const) {
+          const existingProof = pbxAttemptProof(reboundSummary, proofField);
+          if (existingProof?.bridgeAttempt === nextBridgeAttempts) {
+            reboundSummary[proofField] = {
+              ...existingProof,
+              agentId: command.agentId,
+              leaseEpoch: reboundLeaseEpoch,
+              sessionVersion: updatedSession.sessionVersion,
+            };
+          }
+        }
         const nextItem: HandoffQueueItem = {
           ...item,
           assignedAgentId: command.agentId,
           status: "bridging",
           handoffStatus: "connecting",
           reboundLeaseEpoch,
-          bridgeAttempts: Math.max(1, item.bridgeAttempts + 1),
+          bridgeAttempts: nextBridgeAttempts,
+          ...(Object.keys(reboundSummary).length > 0
+            ? { summary: reboundSummary }
+            : {}),
         };
         return {
           result: {
             session: updatedSession,
             handoff: nextItem,
             reboundLeaseEpoch,
+            expectedBridgeAttempt: nextBridgeAttempts,
+            expectedSessionVersion: updatedSession.sessionVersion,
           },
           next: nextItem,
         };
@@ -1245,7 +1319,7 @@ export class VoiceHandoffService {
     handoffRef: string,
   ): Promise<{
     handoffRef: string;
-    status: string;
+    status: VoiceHandoffPublicStatus;
     conversationMode: string;
     canCancel: boolean;
     mediaAcked: boolean;
@@ -1255,13 +1329,14 @@ export class VoiceHandoffService {
     if (!item || item.voiceSessionId !== voiceSessionId) return null;
     const session =
       await this.sessionRepository.findSessionById(voiceSessionId);
-    const status = item.handoffStatus ?? item.status;
+    const mediaAcked = Boolean(item.mediaAckAt);
+    const status = resolvePublicHandoffStatus(item);
     return {
       handoffRef: item.handoffId,
       status,
       conversationMode: session?.conversationMode ?? "handoff_wait",
-      canCancel: status === "queued" || status === "ringing",
-      mediaAcked: Boolean(item.mediaAckAt) || status === "connected",
+      canCancel: isPublicHandoffCancellable(status, session),
+      mediaAcked,
       assignedAgentId: item.assignedAgentId,
     };
   }
@@ -1471,9 +1546,7 @@ export class VoiceHandoffService {
           item.status !== "bridging" ||
           item.assignedAgentId !== command.agentId ||
           item.bridgeAttempts !== command.expectedBridgeAttempt ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
-          session.dialogState !== "handoff_pending" ||
+          !isWaitingOrPendingHandoffSession(session) ||
           session.sessionVersion < command.expectedSessionVersion ||
           command.proof.carrierChannelId !== command.carrierChannelId
         ) {
@@ -1852,9 +1925,7 @@ export class VoiceHandoffService {
         }
         if (
           item.status !== "bridging" ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
-          session.dialogState !== "handoff_pending"
+          !isWaitingOrPendingHandoffSession(session)
         )
           return null;
         const stages = [
@@ -1901,9 +1972,7 @@ export class VoiceHandoffService {
         );
         if (
           !matchesActivePbxSession(session, item, command) ||
-          (session.controlOwner !== "handoff" &&
-            session.controlOwner !== "coordinator") ||
-          session.dialogState !== "handoff_pending" ||
+          !isWaitingOrPendingHandoffSession(session) ||
           !item.assignedAgentId
         ) {
           throw new ApiRequestError(
@@ -2024,9 +2093,7 @@ export class VoiceHandoffService {
           !matchesActivePbxSession(session, item, command) ||
           item.assignedAgentId !== command.agentId ||
           item.bridgeAttempts !== command.expectedBridgeAttempt ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
-          session.dialogState !== "handoff_pending"
+          !isWaitingOrPendingHandoffSession(session)
         ) {
           throw new ApiRequestError(
             409,
@@ -2119,9 +2186,7 @@ export class VoiceHandoffService {
     );
     if (
       !matchesActivePbxSession(session, item, binding) ||
-      (session.controlOwner !== "handoff" &&
-        session.controlOwner !== "coordinator") ||
-      session.dialogState !== "handoff_pending" ||
+      !isWaitingOrPendingHandoffSession(session) ||
       item.status !== "unanswered" ||
       (item.lastError !== "pbx_dial:busy" &&
         item.lastError !== "pbx_dial:no_answer") ||
