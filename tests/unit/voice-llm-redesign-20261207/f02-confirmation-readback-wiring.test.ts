@@ -4,6 +4,7 @@ import type {
   TrustedExecutionContext,
   VoiceAgentToolCall,
   VoiceCapabilityTokenClaims,
+  VoiceCapabilityTokenEnvelope,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
@@ -32,6 +33,31 @@ import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_SESSION_ID = "99999999-9999-4999-8999-999999999999";
 const SCOPE_ID = "22222222-2222-4222-8222-222222222222";
+
+function makeCapabilityEnvelope(
+  token: string,
+  voiceSessionId: string = SESSION_ID,
+  leaseEpoch = 1,
+): VoiceCapabilityTokenEnvelope {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    token,
+    tokenType: "Bearer",
+    expiresIn: 300,
+    claims: {
+      iss: "drts_voice_capability_issuer",
+      aud: "voice-tool-gateway",
+      exp: nowSec + 300,
+      iat: nowSec,
+      servicePrincipalId: "voice-worker-principal",
+      voiceSessionId,
+      resourceScopeId: SCOPE_ID,
+      routeProfileVersion: 1,
+      leaseEpoch,
+      scopes: ["session_execute"],
+    },
+  };
+}
 
 function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   const dataBytes = sampleCount * 2;
@@ -76,7 +102,6 @@ function createFakeDuplexSession() {
   const requestResponse = vi.fn();
 
   const session: NativeAudioDuplexSession = {
-    provider: "openai_realtime",
     candidateId: "cand-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,
@@ -89,7 +114,8 @@ function createFakeDuplexSession() {
     truncate: vi.fn(async () => ({
       itemId: "item-1",
       audioEndMs: 0,
-      disposition: "unsupported",
+      truncatedAt: "2026-12-08T09:00:00.000Z",
+      reason: "caller_barge_in" as const,
     })),
     cancelResponse: vi.fn(),
     requestResponse,
@@ -404,11 +430,9 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       getSession: vi.fn(async () => ({
         session: stack.getSessionState(),
       })) as unknown as VoiceApiClient["getSession"],
-      issueCapability: vi.fn(async () => ({
-        token: "tok-session-1",
-        expiresAt: "2030-01-01T00:00:00.000Z",
-        scopes: ["session_execute"],
-      })),
+      issueCapability: vi.fn(async () =>
+        makeCapabilityEnvelope("tok-session-1"),
+      ),
       markConfirmationReadbackCompleted: vi.fn(
         async (sid, token, confId, cmd) => {
           const envelope = (await stack.controller.markConfirmationReadbackCompleted(
@@ -427,67 +451,69 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
           return envelope.data;
         },
       ),
-      executeToolCall: vi.fn(async (_sid, _token, req) => {
-        capturedTrustedContexts.push(req.trustedContext);
-        const call = req.toolCall as VoiceAgentToolCall;
-        if (call.name === "present_confirmation") {
-          const res = await stack.confirmationService.presentProposalConfirmation({
-            voiceSessionId: SESSION_ID,
-            proposalRef: call.args.proposal_ref,
-            trustedContext: req.trustedContext,
-          });
-          if (!res.ok) {
+      executeToolCall: vi.fn(
+        async (_sid, _token, req): Promise<VoiceToolExecutionResult> => {
+          capturedTrustedContexts.push(req.trustedContext);
+          const call = req.toolCall as VoiceAgentToolCall;
+          if (call.name === "present_confirmation") {
+            const res =
+              await stack.confirmationService.presentProposalConfirmation({
+                voiceSessionId: SESSION_ID,
+                proposalRef: call.args.proposal_ref,
+                trustedContext: req.trustedContext,
+              });
+            if (!res.ok) {
+              return {
+                tool: "present_confirmation",
+                outcome: "rejected",
+                error_code: res.errorCode,
+                error_message: res.message,
+                data: {},
+                correlation_ref: req.trustedContext.executionRef,
+              };
+            }
             return {
               tool: "present_confirmation",
-              outcome: "rejected",
-              error_code: res.errorCode,
-              error_message: res.message,
-              data: {},
+              outcome: "ok",
+              data: {
+                proposal_ref: call.args.proposal_ref,
+                confirmation_id: res.confirmationId,
+                readback_playback_id: res.readbackPlaybackId,
+                authoritative_readback: res.proposal.authoritativeReadback,
+                confirmation_state: "readback_playing",
+              },
               correlation_ref: req.trustedContext.executionRef,
             };
           }
-          return {
-            tool: "present_confirmation",
-            outcome: "ok",
-            data: {
-              proposal_ref: call.args.proposal_ref,
-              confirmation_id: res.confirmationId,
-              readback_playback_id: res.readbackPlaybackId,
-              authoritative_readback: res.proposal.authoritativeReadback,
-              confirmation_state: "readback_playing",
-            },
-            correlation_ref: req.trustedContext.executionRef,
-          };
-        }
-        if (call.name === "respond_confirmation") {
-          const res = await stack.confirmationService.respondToProposalConfirmation(
-            {
-              voiceSessionId: SESSION_ID,
-              proposalRef: call.args.proposal_ref,
-              decision: call.args.decision,
-              trustedContext: req.trustedContext,
-              onConfirmed: async () => ({ committed: true }),
-            },
-          );
-          if (!res.ok) {
+          if (call.name === "respond_to_confirmation") {
+            const res =
+              await stack.confirmationService.respondToProposalConfirmation({
+                voiceSessionId: SESSION_ID,
+                proposalRef: call.args.proposal_ref,
+                decision: call.args.decision,
+                trustedContext: req.trustedContext,
+                onConfirmed: async () => ({ committed: true }),
+              });
+            if (!res.ok) {
+              return {
+                tool: "respond_to_confirmation",
+                outcome: "rejected",
+                error_code: res.errorCode,
+                error_message: res.message,
+                data: {},
+                correlation_ref: req.trustedContext.executionRef,
+              };
+            }
             return {
-              tool: "respond_confirmation",
-              outcome: "rejected",
-              error_code: res.errorCode,
-              error_message: res.message,
-              data: {},
+              tool: "respond_to_confirmation",
+              outcome: "ok",
+              data: { status: res.status, confirmation_id: res.confirmationId },
               correlation_ref: req.trustedContext.executionRef,
             };
           }
-          return {
-            tool: "respond_confirmation",
-            outcome: "ok",
-            data: { status: res.status, confirmation_id: res.confirmationId },
-            correlation_ref: req.trustedContext.executionRef,
-          };
-        }
-        throw new Error(`Unexpected tool ${call.name}`);
-      }),
+          throw new Error(`Unexpected tool ${call.name}`);
+        },
+      ),
     };
 
     const executeToolCall = createNativeToolCallExecutor(apiClient);
@@ -540,6 +566,7 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_1",
+      itemId: "item_tool_1",
       callId: "call_present_1",
       proposal: {
         name: "present_confirmation",
@@ -567,9 +594,10 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_2",
+      itemId: "item_tool_2",
       callId: "call_respond_empty",
       proposal: {
-        name: "respond_confirmation",
+        name: "respond_to_confirmation",
         args: { proposal_ref: "prop_f02_1", decision: "confirm" },
       },
     });
@@ -579,13 +607,13 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     });
     expect(capturedTrustedContexts[1]?.sourceUtteranceRefs).toEqual([]);
     expect(duplex.submittedResults[1]?.result).toMatchObject({
-      tool: "respond_confirmation",
+      tool: "respond_to_confirmation",
       outcome: "rejected",
       error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
     });
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
-    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records local utterance ref + provider item ref -> respond_confirmation succeeds!
+    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records local utterance ref + provider item ref -> respond_to_confirmation succeeds!
     route.handleInboundAudio(makeSpeechMuLawFrame());
     duplex.emit({
       kind: "input_speech_started",
@@ -594,9 +622,10 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_3",
+      itemId: "item_tool_3",
       callId: "call_respond_ok",
       proposal: {
-        name: "respond_confirmation",
+        name: "respond_to_confirmation",
         args: { proposal_ref: "prop_f02_1", decision: "confirm" },
       },
     });
@@ -609,7 +638,7 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     expect(finalRefs[0]).toMatch(/^utt_11111111-/);
     expect(finalRefs).toContain("item:item_caller_yes_1");
     expect(duplex.submittedResults[2]?.result).toMatchObject({
-      tool: "respond_confirmation",
+      tool: "respond_to_confirmation",
       outcome: "ok",
       data: { status: "accepted" },
     });
@@ -640,51 +669,56 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       getSession: vi.fn(async () => ({
         session: stack.getSessionState(),
       })) as unknown as VoiceApiClient["getSession"],
-      issueCapability: vi.fn(async () => ({
-        token: "tok-session-1",
-        expiresAt: "2030-01-01T00:00:00.000Z",
-        scopes: ["session_execute"],
-      })),
+      issueCapability: vi.fn(async () =>
+        makeCapabilityEnvelope("tok-session-1"),
+      ),
       markConfirmationReadbackCompleted: markSpy,
-      executeToolCall: vi.fn(async (_sid, _token, req) => {
-        const call = req.toolCall as VoiceAgentToolCall;
-        if (call.name === "present_confirmation") {
-          const res = await stack.confirmationService.presentProposalConfirmation({
-            voiceSessionId: SESSION_ID,
-            proposalRef: call.args.proposal_ref,
-            trustedContext: req.trustedContext,
-          });
-          if (!res.ok) {
-            throw new Error(res.errorCode);
+      executeToolCall: vi.fn(
+        async (_sid, _token, req): Promise<VoiceToolExecutionResult> => {
+          const call = req.toolCall as VoiceAgentToolCall;
+          if (call.name === "present_confirmation") {
+            const res =
+              await stack.confirmationService.presentProposalConfirmation({
+                voiceSessionId: SESSION_ID,
+                proposalRef: call.args.proposal_ref,
+                trustedContext: req.trustedContext,
+              });
+            if (!res.ok) {
+              throw new Error(res.errorCode);
+            }
+            return {
+              tool: "present_confirmation",
+              outcome: "ok",
+              data: {
+                proposal_ref: call.args.proposal_ref,
+                confirmation_id: res.confirmationId,
+                readback_playback_id: res.readbackPlaybackId,
+                authoritative_readback: res.proposal.authoritativeReadback,
+                confirmation_state: "readback_playing",
+              },
+              correlation_ref: req.trustedContext.executionRef,
+            };
           }
-          return {
-            tool: "present_confirmation",
-            outcome: "ok",
-            data: {
-              proposal_ref: call.args.proposal_ref,
-              confirmation_id: res.confirmationId,
-              readback_playback_id: res.readbackPlaybackId,
-              authoritative_readback: res.proposal.authoritativeReadback,
-              confirmation_state: "readback_playing",
-            },
-            correlation_ref: req.trustedContext.executionRef,
-          };
-        }
-        const res = await stack.confirmationService.respondToProposalConfirmation({
-          voiceSessionId: SESSION_ID,
-          proposalRef: call.args.proposal_ref,
-          decision: "confirm",
-          trustedContext: req.trustedContext,
-        });
-        return {
-          tool: "respond_confirmation",
-          outcome: res.ok ? "ok" : "rejected",
-          error_code: res.ok ? undefined : res.errorCode,
-          error_message: res.ok ? undefined : res.message,
-          data: {},
-          correlation_ref: req.trustedContext.executionRef,
-        };
-      }),
+          if (call.name === "respond_to_confirmation") {
+            const res =
+              await stack.confirmationService.respondToProposalConfirmation({
+                voiceSessionId: SESSION_ID,
+                proposalRef: call.args.proposal_ref,
+                decision: call.args.decision,
+                trustedContext: req.trustedContext,
+              });
+            return {
+              tool: "respond_to_confirmation",
+              outcome: res.ok ? "ok" : "rejected",
+              error_code: res.ok ? undefined : res.errorCode,
+              error_message: res.ok ? undefined : res.message,
+              data: {},
+              correlation_ref: req.trustedContext.executionRef,
+            };
+          }
+          throw new Error(`Unexpected tool ${call.name}`);
+        },
+      ),
     };
 
     const executeToolCall = createNativeToolCallExecutor(apiClient);
@@ -714,6 +748,7 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_1",
+      itemId: "item_tool_bargein_1",
       callId: "call_present_bargein",
       proposal: {
         name: "present_confirmation",
@@ -744,9 +779,10 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_2",
+      itemId: "item_tool_bargein_2",
       callId: "call_respond_after_bargein",
       proposal: {
-        name: "respond_confirmation",
+        name: "respond_to_confirmation",
         args: { proposal_ref: "prop_f02_1", decision: "confirm" },
       },
     });
@@ -755,7 +791,7 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       expect(duplex.submittedResults).toHaveLength(2);
     });
     expect(duplex.submittedResults[1]?.result).toMatchObject({
-      tool: "respond_confirmation",
+      tool: "respond_to_confirmation",
       outcome: "rejected",
       error_code: "CONFIRMATION_NOT_ARMED",
     });
