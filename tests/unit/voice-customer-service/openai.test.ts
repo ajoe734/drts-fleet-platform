@@ -173,6 +173,7 @@ const SAMPLE_RESULT = {
   tool: "resolve_location" as const,
   outcome: "ok" as const,
   data: {},
+  correlation_ref: "corr_sample_1",
 };
 
 describe("VCS-OPENAI-001: OpenAI Realtime VoiceAgentDuplexSession port", () => {
