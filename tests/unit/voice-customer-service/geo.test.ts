@@ -483,4 +483,353 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       "curbside_stopping_prohibited",
     ]);
   });
+
+  it("gates relation=at_entrance, entrance_description mismatches, and bare POI centers while accepting verified entrances (VA-G04, VA-G05)", async () => {
+    const bareHospitalPoi: GeocodeCandidate = {
+      candidateId: "cand-bare-poi",
+      providerCandidateId: "prov-bare-poi",
+      placeId: "place-bare-poi",
+      provider: "google",
+      displayName: "台大醫院",
+      address: "台北市中正區中山南路7號",
+      district: "中正區",
+      location: { lat: 25.0414, lng: 121.5194 },
+      confidence: "exact",
+      metadata: {
+        types: ["hospital", "point_of_interest"],
+        verifiedFeatures: ["中山南路側"],
+      },
+    };
+    const bareStreetWithoutEntrance: GeocodeCandidate = {
+      candidateId: "cand-street-no-ent",
+      providerCandidateId: "prov-street-no-ent",
+      placeId: "place-street-no-ent",
+      provider: "google",
+      displayName: "仁愛路便當店",
+      address: "台北市中正區仁愛路一段20號",
+      district: "中正區",
+      location: { lat: 25.0391, lng: 121.5212 },
+      confidence: "exact",
+      metadata: {
+        verifiedFeatures: ["路口招牌"],
+      },
+    };
+    const verifiedEntrance: GeocodeCandidate = {
+      candidateId: "cand-verified-entrance",
+      providerCandidateId: "prov-verified-entrance",
+      placeId: "place-verified-entrance",
+      provider: "google",
+      displayName: "台大醫院東址急診門口",
+      address: "台北市中正區中山南路7號急診門口",
+      district: "中正區",
+      location: { lat: 25.0416, lng: 121.5198 },
+      confidence: "exact",
+      metadata: {
+        entranceId: "ntuh-east-er",
+        types: ["hospital"],
+        verifiedFeatures: ["急診門口"],
+        pickupPointOptions: [
+          {
+            pickup_point_ref: "pp_ntuh_er",
+            entrance_id: "ntuh-east-er",
+            label: "急診門口",
+          },
+        ],
+      },
+    };
+
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    const locService = new VoiceLocationService(
+      makeGeoServiceStub([
+        bareHospitalPoi,
+        bareStreetWithoutEntrance,
+        verifiedEntrance,
+      ]),
+    );
+    const port = createVoiceConversationalGeoPort({
+      locationService: locService,
+      store: repo,
+      resolveProductPolicy: () => ({ productKind: "ordinary_taxi" }),
+    });
+    const ctx = makeCtx("vs-at-entrance");
+
+    const searchRes = await port.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-ent",
+        field: "pickup",
+        description: "我在台大醫院門口",
+        clues: {
+          landmark: "台大醫院",
+          relation: "at_entrance",
+        },
+      },
+      ctx,
+    );
+    const locTaskRef = String(searchRes.data.location_task_ref);
+    const candidates = searchRes.data.candidates as Array<
+      Record<string, unknown>
+    >;
+    const bareHospitalRef = String(
+      candidates.find((c) => c.label === "台大醫院")!.candidate_ref,
+    );
+    const bareStreetRef = String(
+      candidates.find((c) => c.label === "仁愛路便當店")!.candidate_ref,
+    );
+    const entRef = String(
+      candidates.find((c) => c.label === "台大醫院東址急診門口")!.candidate_ref,
+    );
+
+    // Unverified hospital POI with relation=at_entrance must NOT bypass operational gate
+    const unverifiedHospital = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: bareHospitalRef,
+      },
+      ctx,
+    );
+    expect(unverifiedHospital.outcome).toBe("needs_input");
+    expect(unverifiedHospital.data.resolution_state).toBe("resolved");
+    expect(unverifiedHospital.data.operational_status).toBe("needs_input");
+    expect(unverifiedHospital.data.unresolved_constraints).toContain(
+      "relative_position_at_entrance_unverified",
+    );
+    expect(unverifiedHospital.data.unresolved_constraints).toContain(
+      "entrance_selection_required",
+    );
+
+    // Non-hospital candidate without verified entrance also fails relation=at_entrance gate
+    const unverifiedStreet = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 2,
+        candidate_ref: bareStreetRef,
+      },
+      ctx,
+    );
+    expect(unverifiedStreet.outcome).toBe("needs_input");
+    expect(unverifiedStreet.data.resolution_state).toBe("resolved");
+    expect(unverifiedStreet.data.operational_status).toBe("needs_input");
+    expect(unverifiedStreet.data.unresolved_constraints).toEqual([
+      "relative_position_at_entrance_unverified",
+    ]);
+
+    // Verified provider entrance satisfies relation=at_entrance
+    const verifiedSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 3,
+        candidate_ref: entRef,
+        pickup_point_ref: "pp_ntuh_er",
+      },
+      ctx,
+    );
+    expect(verifiedSelect.outcome).toBe("ok");
+    expect(verifiedSelect.data.resolution_state).toBe("operationally_validated");
+    expect(verifiedSelect.data.operational_status).toBe("eligible");
+    expect(verifiedSelect.data.unresolved_constraints).toEqual([]);
+
+    // Mismatched entrance_description is still gated even when candidate has another entranceId
+    const mismatchRefine = await port.resolveLocation(
+      {
+        mode: "refine",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 4,
+        description: "不是急診，我在後門",
+        clue_updates: [
+          { op: "set", field: "entrance_description", value: "後門" },
+        ],
+      },
+      ctx,
+    );
+    const refinedEntRef = String(
+      (mismatchRefine.data.candidates as Array<Record<string, unknown>>).find(
+        (c) => c.label === "台大醫院東址急診門口",
+      )!.candidate_ref,
+    );
+    const mismatchSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 5,
+        candidate_ref: refinedEntRef,
+        pickup_point_ref: "pp_ntuh_er",
+      },
+      ctx,
+    );
+    expect(mismatchSelect.outcome).toBe("needs_input");
+    expect(mismatchSelect.data.unresolved_constraints).toContain(
+      "entrance_description_unverified",
+    );
+
+    // Bare restaurant POI without relation clue is NOT treated as an eligible pickup point (VA-G04)
+    const bareRestaurantPoi: GeocodeCandidate = {
+      candidateId: "cand-bare-rest",
+      providerCandidateId: "prov-bare-rest",
+      placeId: "place-bare-rest",
+      provider: "google",
+      displayName: "老王餐館",
+      address: "台北市大安區敦化南路一段100號",
+      district: "大安區",
+      location: { lat: 25.0411, lng: 121.5488 },
+      confidence: "exact",
+      metadata: {
+        types: ["restaurant", "point_of_interest"],
+      },
+    };
+    const poiPort = createVoiceConversationalGeoPort({
+      locationService: new VoiceLocationService(
+        makeGeoServiceStub([bareRestaurantPoi]),
+      ),
+      store: repo,
+      resolveProductPolicy: () => ({ productKind: "ordinary_taxi" }),
+    });
+    const poiSearch = await poiPort.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-poi",
+        field: "pickup",
+        description: "老王餐館",
+      },
+      ctx,
+    );
+    const poiCandRef = String(
+      (poiSearch.data.candidates as Array<Record<string, unknown>>)[0]!
+        .candidate_ref,
+    );
+    const poiSelect = await poiPort.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: String(poiSearch.data.location_task_ref),
+        expected_resolution_version: 1,
+        candidate_ref: poiCandRef,
+      },
+      ctx,
+    );
+    expect(poiSelect.outcome).toBe("needs_input");
+    expect(poiSelect.data.resolution_state).toBe("resolved");
+    expect(poiSelect.data.operational_status).toBe("needs_input");
+    expect(poiSelect.data.unresolved_constraints).toEqual([
+      "poi_pickup_point_unverified",
+    ]);
+  });
+
+  it("rejects fabricated clue/candidate refs in refine, fails closed on degraded search, and detects stable placeId conflicts on select (VA-G03, VA-G08)", async () => {
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    let overrideResolvePlaceId: string | null = null;
+    const baseGeo = makeGeoServiceStub([candidateB]);
+    const customGeo = {
+      ...baseGeo,
+      resolve: async (req: Parameters<GeoService["resolve"]>[0]) => {
+        const res = await baseGeo.resolve(req);
+        return overrideResolvePlaceId
+          ? {
+              ...res,
+              address: { ...res.address, placeId: overrideResolvePlaceId },
+            }
+          : res;
+      },
+    } as unknown as GeoService;
+    const port = createVoiceConversationalGeoPort({
+      locationService: new VoiceLocationService(customGeo),
+      store: repo,
+    });
+    const ctx = makeCtx("vs-refs-identity");
+
+    const searchRes = await port.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-ref-check",
+        field: "pickup",
+        description: "台大醫院",
+        clues: { locality: "中正區" },
+      },
+      ctx,
+    );
+    const locTaskRef = String(searchRes.data.location_task_ref);
+    const candRef = String(
+      (searchRes.data.candidates as Array<Record<string, unknown>>)[0]!
+        .candidate_ref,
+    );
+
+    // Unknown clue_ref on remove is rejected
+    const badClue = await port.resolveLocation(
+      {
+        mode: "refine",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        description: "移除不存在的線索",
+        clue_updates: [{ op: "remove", clue_ref: "clue_fabricated_1" }],
+      },
+      ctx,
+    );
+    expect(badClue.outcome).toBe("rejected");
+    expect(badClue.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+    // Unknown candidate_ref in reject_candidate_refs is rejected
+    const badReject = await port.resolveLocation(
+      {
+        mode: "refine",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        description: "排除不存在候選",
+        clue_updates: [{ op: "set", field: "landmark", value: "台大醫院" }],
+        reject_candidate_refs: ["cand_fabricated_99"],
+      },
+      ctx,
+    );
+    expect(badReject.outcome).toBe("rejected");
+    expect(badReject.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+    // Stable placeId mismatch on re-resolution returns needs_input (VA-G08)
+    overrideResolvePlaceId = "place-completely-different";
+    const changedId = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: candRef,
+      },
+      ctx,
+    );
+    expect(changedId.outcome).toBe("needs_input");
+    expect(changedId.data.unresolved_constraints).toEqual([
+      "candidate_identity_changed",
+    ]);
+
+    // Degraded search response fails closed even if health() reports healthy
+    const degradedSearchGeo = {
+      ...baseGeo,
+      search: async () => ({
+        degraded: true,
+        candidates: [candidateB],
+      }),
+    } as unknown as GeoService;
+    const degradedSearchPort = createVoiceConversationalGeoPort({
+      locationService: new VoiceLocationService(degradedSearchGeo),
+      store: repo,
+    });
+    const degradedRes = await degradedSearchPort.resolveLocation(
+      {
+        mode: "search",
+        field: "pickup",
+        description: "台大醫院",
+      },
+      ctx,
+    );
+    expect(degradedRes.outcome).toBe("unavailable");
+  });
 });
