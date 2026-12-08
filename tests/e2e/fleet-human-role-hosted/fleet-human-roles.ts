@@ -15,10 +15,18 @@
  *   This is the same mechanism tests/e2e/operational-document-upload.ts
  *   already uses in deploy-dev.yml's operational acceptance job.
  * - Every call to a Cloud Run service's own origin also needs that
- *   service's Cloud Run invoker id_token in `Authorization`; the
- *   *application* bearer (admin or persona session) travels in
- *   `x-drts-authorization` instead, exactly like
- *   `operationalRoleRequestHeaders()` in operational-document-upload.ts.
+ *   service's Cloud Run invoker id_token, sent in `X-Serverless-Authorization`
+ *   (Cloud Run's own alternate IAM-invoker header; see `call()` below) so it
+ *   never collides with the *application* bearer (admin or persona session),
+ *   which travels in `x-drts-authorization` instead -- or is simply absent
+ *   on the few routes (accept-with-password, password-login) that take no
+ *   app token at all. This is the same separation
+ *   `operationalRoleRequestHeaders()` in operational-document-upload.ts and
+ *   every `apps/*\/app/control-plane-proxy/[...path]/route.ts` BFF already
+ *   use; putting the invoker token in plain `authorization` instead would
+ *   make `BootstrapAuthGuard.populateOpenRouteIdentity`'s `authorization`
+ *   fallback (`extractBearerToken`) verify it as an app JWT and reject it
+ *   with 401 JWT_INVALID on any open route with no app token.
  * - Fleet staff invitations are real email (FleetInvitationDeliveryService),
  *   sent through the same NotificationDeliveryService/SMTP transport and
  *   recipient allowlist as the existing SR-LIVE-MAIL-001 tenant harness, so
@@ -164,9 +172,21 @@ export async function call(
     fleetPartnerIdHeader?: string;
   } = {},
 ): Promise<{ status: number; body: unknown }> {
+  // The Cloud Run invoker id_token must never travel in `authorization`:
+  // BootstrapAuthGuard.populateOpenRouteIdentity falls back to `authorization`
+  // when `x-drts-authorization` is absent (see extractBearerToken in
+  // apps/api/src/common/auth/bootstrap-auth.guard.ts), so on an OpenRoute
+  // call with no appToken (accept-with-password, password-login) a Google
+  // id_token placed there gets verified as an app JWT and rejected with 401
+  // JWT_INVALID before the controller ever runs. `X-Serverless-Authorization`
+  // is Cloud Run's own alternate IAM-invoker header -- already the
+  // convention this repo's BFF proxies use for exactly this reason (see
+  // apps/*/app/control-plane-proxy/[...path]/route.ts) -- so it carries the
+  // invoker proof while leaving `authorization`/`x-drts-authorization` free
+  // for the application-level credential.
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    authorization: `Bearer ${invokerToken}`,
+    "x-serverless-authorization": `Bearer ${invokerToken}`,
   };
   if (init.appToken) headers["x-drts-authorization"] = `Bearer ${init.appToken}`;
   if (init.stepUpReference)
