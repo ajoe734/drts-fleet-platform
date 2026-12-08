@@ -81,8 +81,8 @@ export class ReviewDemoController {
   @OpenRoute()
   async requestOtp(
     @Body() body: unknown,
-    @CurrentIdentity() identity: RequestIdentity | null,
     @Req() request: OtpHttpRequest,
+    @CurrentIdentity() identity: RequestIdentity | null = null,
   ) {
     this.enabled();
     const fields = body as { target?: unknown; purpose?: unknown } | null;

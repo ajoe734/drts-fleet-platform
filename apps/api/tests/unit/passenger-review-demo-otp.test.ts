@@ -56,8 +56,8 @@ describe("ReviewDemoController POST otp", () => {
 
     const response = await sut.requestOtp(
       { target: "0900000012" },
-      null,
       REQUEST,
+      null,
     );
 
     expect(otpRequest).toHaveBeenCalledWith(
@@ -87,8 +87,8 @@ describe("ReviewDemoController POST otp", () => {
 
     await sut.requestOtp(
       { target: "0900000034", purpose: "verify_contact_phone" },
-      identity,
       REQUEST,
+      identity,
     );
 
     expect(otpRequest).toHaveBeenCalledWith(
@@ -109,8 +109,8 @@ describe("ReviewDemoController POST otp", () => {
     await expect(
       sut.requestOtp(
         { target: "0900000012", purpose: "link" },
-        null,
         REQUEST,
+        null,
       ),
     ).rejects.toBeInstanceOf(ApiRequestError);
     expect(otpRequest).not.toHaveBeenCalled();
@@ -123,8 +123,8 @@ describe("ReviewDemoController POST otp", () => {
     await expect(
       sut.requestOtp(
         { target: "0912345678", purpose: "verify_contact_phone" },
-        null,
         REQUEST,
+        null,
       ),
     ).rejects.toBeInstanceOf(ApiRequestError);
     expect(otpRequest).not.toHaveBeenCalled();
@@ -137,8 +137,8 @@ describe("ReviewDemoController POST otp", () => {
     await expect(
       sut.requestOtp(
         { target: "0900000012", purpose: "login", extra: "x" },
-        null,
         REQUEST,
+        null,
       ),
     ).rejects.toBeInstanceOf(ApiRequestError);
     expect(otpRequest).not.toHaveBeenCalled();

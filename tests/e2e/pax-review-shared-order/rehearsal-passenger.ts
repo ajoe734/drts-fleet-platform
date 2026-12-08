@@ -49,6 +49,29 @@ export function needsContactPhoneVerification(
   );
 }
 
+/** The real OTP service holds a 60s resend cooldown per target phone,
+ * regardless of purpose (`passenger-otp.service.ts`'s `resendAfter`), so the
+ * login OTP just used to sign in this phone in still blocks a same-phone
+ * verify_contact_phone OTP for a few seconds after. Poll past that cooldown
+ * rather than changing the real rate limit. */
+async function requestContactPhoneOtp(page: Page, phone: string) {
+  const deadline = Date.now() + 65_000;
+  for (;;) {
+    const requested = await page.request.post(
+      `${PAX}/api/passenger-app/review-demo/otp`,
+      {
+        data: { target: phone, purpose: "verify_contact_phone" },
+        headers: { "Content-Type": "application/json", Origin: PAX },
+      },
+    );
+    if (requested.status() === 200) return requested;
+    if (requested.status() !== 429 || Date.now() >= deadline) {
+      expect(requested.status(), "Rehearsal contact-phone OTP").toBe(200);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+  }
+}
+
 /**
  * Verifies the signed-in rehearsal passenger's contact phone through the real
  * verify_contact_phone OTP path (review-demo's /otp for the simulated SMS,
@@ -62,14 +85,7 @@ export async function verifyRehearsalContactPhone(page: Page, phone: string) {
   expect(me.status(), "Rehearsal contact-phone readiness").toBe(200);
   const { account } = camel(await me.json()).data;
   if (!needsContactPhoneVerification(account, target)) return;
-  const requested = await page.request.post(
-    `${PAX}/api/passenger-app/review-demo/otp`,
-    {
-      data: { target: phone, purpose: "verify_contact_phone" },
-      headers: { "Content-Type": "application/json", Origin: PAX },
-    },
-  );
-  expect(requested.status(), "Rehearsal contact-phone OTP").toBe(200);
+  const requested = await requestContactPhoneOtp(page, phone);
   const { challenge, code } = camel(await requested.json()).data;
   const verified = await directOtpVerify(page, {
     target,
