@@ -19,11 +19,12 @@ import {
   RealtimeSharedGateBridge,
 } from "./shared-gate-bridge";
 import type {
-  NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
   NativeVoiceEndedReason,
+  NativeVoiceInputUtteranceRef,
   NativeVoiceTransportFactory,
   NativeVoiceTransportLike,
+  VoiceAgentDuplexSession,
 } from "./duplex-transport";
 import type { VoiceMediaOutputFence } from "../../media/output-fence";
 import type { VoiceConfirmationController } from "../../dialogue/confirmation/confirmation-controller";
@@ -41,6 +42,19 @@ import type { VoiceConfirmationController } from "../../dialogue/confirmation/co
  * reused unchanged from `./shared-gate-bridge.ts` (UV-EXEC-026) rather than
  * duplicated here; those event shapes (function call, response.done, error,
  * transcription, cancel, truncate) did not change between protocols.
+ *
+ * VCS-OPENAI-001 (VOICE-LLM-REDESIGN-20261207, depends on VCS-CONTRACT-001):
+ * implements the frozen `VoiceAgentDuplexSession` port (`./duplex-transport.ts`)
+ * on top of the above -- `submitToolResult` now delivers a given `call_id`'s
+ * result at most once and rejects one proposed under an earlier
+ * `connectGeneration` (a reconnect's fresh server-side session never saw
+ * that call, so forwarding its result would desynchronize the wire);
+ * `appendApplicationEvent` now queues rather than throws when no transport
+ * is currently established, since a durable application event/receipt is a
+ * session-level fact, not scoped to any one connection attempt, and must
+ * survive a transport gap instead of being dropped. `getLatestUtteranceRefs`
+ * surfaces the causal speech-boundary tracking already decoupled from
+ * `supportsInputTranscript` below.
  *
  * Only a `NativeVoiceTransportFactory` is accepted -- never a concrete
  * transport constructed in this module. Every test in
@@ -74,6 +88,17 @@ export class NativeVoiceSessionError extends Error {
 export interface OpenAiRealtimeDuplexSessionOptions {
   fence?: VoiceMediaOutputFence;
   confirmationController?: VoiceConfirmationController;
+  /** Owned by the telephony/PBX leg (VCS-PBX-001 scope); this session has no
+   * independent knowledge of call-leg identity and only threads this value
+   * through unchanged into `getLatestUtteranceRefs()`. */
+  callerLegId?: string;
+  /** Snapshot accessor for the shared output-fence's current playback
+   * sequence, read at each caller speech boundary for
+   * `NativeVoiceInputUtteranceRef.startedAfterPlaybackSeq`. Defaults to a
+   * constant `0` because no caller of this session wires a real sequence
+   * source yet; a verified wiring is for whichever task first correlates
+   * this session with a live `VoiceMediaOutputFence` sequence counter. */
+  getPlaybackSequence?: () => number;
 }
 
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
@@ -101,6 +126,15 @@ export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
  * one with a coincidentally reused id, which is an acceptable trade-off for
  * a bounded-memory guard against protocol replay, not a security boundary. */
 const MAX_TRACKED_EVENT_IDS = 1000;
+
+/** Same bounded-memory trade-off as `MAX_TRACKED_EVENT_IDS`, applied to the
+ * record of proposed-but-not-yet-settled tool calls `submitToolResult`
+ * checks against. */
+const MAX_TRACKED_TOOL_CALLS = 500;
+
+/** Bounds `utteranceRefs` so `getLatestUtteranceRefs()` reflects only recent
+ * causal history for a long-lived call, not its entire lifetime. */
+const MAX_TRACKED_UTTERANCE_REFS = 50;
 
 function base64ToBytes(value: string): Uint8Array {
   return new Uint8Array(Buffer.from(value, "base64"));
@@ -138,7 +172,7 @@ function toClientWritableSessionConfig(
   return writable;
 }
 
-export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
+export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   readonly candidateId = "openai_realtime" as const;
 
   private readonly bridge: RealtimeSharedGateBridge;
@@ -147,6 +181,28 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
   >();
   private readonly seenEventIds: string[] = [];
   private readonly seenEventIdSet = new Set<string>();
+  private readonly callerLegId: string;
+  private readonly getPlaybackSequence: () => number;
+  /** Queued application events a transport gap (not yet connected, or
+   * between reconnects) prevented from being sent immediately -- flushed as
+   * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
+   * acceptance: "晚到收據保留"). */
+  private readonly pendingApplicationEvents: DurableApplicationEvent[] = [];
+  /** Every call id this session has proposed via `tool_proposal`, keyed to
+   * the `connectGeneration` active when it was proposed. `submitToolResult`
+   * uses this to deliver each call id's result at most once and to reject
+   * one proposed under an earlier (now-superseded) connection generation
+   * (VCS-OPENAI-001 acceptance: "結果僅回一次、舊 generation 拒絕"). */
+  private readonly pendingToolCalls = new Map<
+    string,
+    { generation: number; submitted: boolean }
+  >();
+  private readonly utteranceRefs: NativeVoiceInputUtteranceRef[] = [];
+  /** `input_item_id` -> playback-sequence snapshot taken at
+   * `input_audio_buffer.speech_started`, consumed at the matching
+   * `speech_stopped` to finalize a `NativeVoiceInputUtteranceRef`. */
+  private readonly pendingUtteranceStarts = new Map<string, number>();
+  private inputSequenceCounter = 0;
 
   /** The established (open, promoted) transport -- `undefined` until a
    * `NativeVoiceTransportFactory`-created transport has actually fired
@@ -197,6 +253,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       options.fence,
       options.confirmationController,
     );
+    this.callerLegId = options.callerLegId ?? "";
+    this.getPlaybackSequence = options.getPlaybackSequence ?? (() => 0);
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
@@ -453,6 +511,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
           type: "session.update",
           session: this.sessionConfig,
         });
+        this.flushPendingApplicationEvents();
       });
 
       transport.addEventListener("error", (event) => {
@@ -478,8 +537,12 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
           // whatever connect() builds next -- the replacement transport has
           // its own fresh server session with no response of its own yet
           // (R10, review-ccca10ed/round6-987f79ad.md). `knownResponseIds`
-          // (the replay fence) is intentionally left intact.
+          // (the replay fence) is intentionally left intact. A fresh
+          // connection also gets a fresh `item_id` namespace from the
+          // provider, so an unfinished speech-boundary pairing from this
+          // transport can never be finalized against the next one's items.
           this.activeResponseId = null;
+          this.pendingUtteranceStarts.clear();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
@@ -522,6 +585,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     // an established-transport error must not let its response survive
     // into the next connect()'s fresh session either.
     this.activeResponseId = null;
+    this.pendingUtteranceStarts.clear();
     try {
       transport.close(1000, "transport_error");
     } catch {
@@ -569,8 +633,43 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
+  /** Delivers `result` for `callId` at most once, and only while `callId`
+   * was proposed (via `tool_proposal`) under the connection generation that
+   * is still current -- a call id this session never proposed, or one
+   * proposed before a `reconnect()` since superseded it, is rejected
+   * without sending anything, because the server-side session that call id
+   * belonged to no longer exists (R10-style reasoning: a reconnect's fresh
+   * session has no way to accept a `function_call_output` for a call it
+   * never issued). Both rejection paths and the already-submitted path emit
+   * `stale_response_ignored` -- the frozen `NativeVoiceDiagnosticEvent` code
+   * union (`./duplex-transport.ts`) has no dedicated code for tool-result
+   * outcomes, and "an event this session chose not to act on" (that type's
+   * own doc comment) describes all three exactly. */
   submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
     this.assertNotTerminated();
+    const record = this.pendingToolCalls.get(callId);
+    if (!record || record.generation !== this.connectGeneration) {
+      this.emit({
+        kind: "diagnostic",
+        code: "stale_response_ignored",
+        detail: {
+          reason: record ? "stale_connection_generation" : "unknown_call_id",
+          callId,
+          proposedGeneration: record?.generation,
+          currentGeneration: this.connectGeneration,
+        },
+      });
+      return;
+    }
+    if (record.submitted) {
+      this.emit({
+        kind: "diagnostic",
+        code: "stale_response_ignored",
+        detail: { reason: "duplicate_tool_result", callId },
+      });
+      return;
+    }
+    record.submitted = true;
     this.sendClientEvent({
       type: "conversation.item.create",
       item: {
@@ -581,8 +680,24 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
+  /** Unlike `submitToolResult`, never generation-fenced: a durable
+   * application event (an operation receipt, etc.) is a session-level fact
+   * that must still reach the conversation after a reconnect, not a
+   * call-scoped wire exchange the new server-side session never saw. When
+   * no transport is currently established this queues `event` instead of
+   * throwing, so a receipt that becomes ready during a transport gap is
+   * retained and flushed on the next transport rather than lost
+   * (VCS-OPENAI-001 acceptance: "晚到收據保留"). */
   appendApplicationEvent(event: DurableApplicationEvent): void {
     this.assertNotTerminated();
+    if (!this.transport) {
+      this.pendingApplicationEvents.push(event);
+      return;
+    }
+    this.sendApplicationEventNow(event);
+  }
+
+  private sendApplicationEventNow(event: DurableApplicationEvent): void {
     this.sendClientEvent({
       type: "conversation.item.create",
       item: {
@@ -596,6 +711,21 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         ],
       },
     });
+  }
+
+  private flushPendingApplicationEvents(): void {
+    while (this.pendingApplicationEvents.length > 0) {
+      const event = this.pendingApplicationEvents.shift();
+      if (event) this.sendApplicationEventNow(event);
+    }
+  }
+
+  getConnectionGeneration(): number {
+    return this.connectGeneration;
+  }
+
+  getLatestUtteranceRefs(): readonly NativeVoiceInputUtteranceRef[] {
+    return this.utteranceRefs;
   }
 
   cancelResponse(responseId?: string): void {
@@ -696,6 +826,42 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       if (oldest !== undefined) this.seenEventIdSet.delete(oldest);
     }
     return true;
+  }
+
+  private trackPendingToolCall(callId: string): void {
+    this.pendingToolCalls.set(callId, {
+      generation: this.connectGeneration,
+      submitted: false,
+    });
+    if (this.pendingToolCalls.size > MAX_TRACKED_TOOL_CALLS) {
+      const oldest = this.pendingToolCalls.keys().next().value;
+      if (oldest !== undefined) this.pendingToolCalls.delete(oldest);
+    }
+  }
+
+  private recordUtteranceRef(itemId: string): void {
+    const startedAfterPlaybackSeq =
+      this.pendingUtteranceStarts.get(itemId) ?? 0;
+    this.pendingUtteranceStarts.delete(itemId);
+    const ref: NativeVoiceInputUtteranceRef = {
+      utteranceRef: `utt_${this.connectGeneration}_${itemId}`,
+      inputItemId: itemId,
+      callerLegId: this.callerLegId,
+      inputSequence: ++this.inputSequenceCounter,
+      startedAfterPlaybackSeq,
+      // This provider's GA server-side VAD (`turn_detection`) is opaque to
+      // this session -- it has no independent echo-classification signal
+      // of its own and must never assert a filtering guarantee it cannot
+      // verify (the same "unknown_pending_live" posture `types.ts`'s
+      // `NativeVoiceUnknownsRecord` takes elsewhere in this module, rather
+      // than fabricating confidence).
+      echoFiltered: false,
+      capturedAt: new Date().toISOString(),
+    };
+    this.utteranceRefs.push(ref);
+    if (this.utteranceRefs.length > MAX_TRACKED_UTTERANCE_REFS) {
+      this.utteranceRefs.shift();
+    }
   }
 
   private handleRawMessage(data: unknown): void {
@@ -809,6 +975,7 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         if (!this.checkActiveResponse(event)) return;
         try {
           const proposal = parseRealtimeFunctionCall(event);
+          this.trackPendingToolCall(event.call_id);
           this.emit({
             kind: "tool_proposal",
             responseId: event.response_id,
@@ -887,16 +1054,18 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       case "input_audio_buffer.speech_started":
+        // Always track/emit causal speech-boundary events even when input
+        // transcripts are disabled so utterance correlation and barge-in
+        // never depend on ASR text.
+        this.pendingUtteranceStarts.set(
+          event.item_id,
+          this.getPlaybackSequence(),
+        );
+        this.emit({ kind: "input_speech_started", itemId: event.item_id });
+        return;
       case "input_audio_buffer.speech_stopped":
-        // Always emit causal speech-boundary events even when input transcripts
-        // are disabled so utterance correlation and barge-in never depend on ASR text.
-        this.emit({
-          kind:
-            event.type === "input_audio_buffer.speech_started"
-              ? "input_speech_started"
-              : "input_speech_stopped",
-          itemId: event.item_id,
-        });
+        this.recordUtteranceRef(event.item_id);
+        this.emit({ kind: "input_speech_stopped", itemId: event.item_id });
         return;
       default:
         return;
