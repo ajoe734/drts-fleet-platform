@@ -3,10 +3,20 @@ import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
   bookingRequirementsSchema,
   type BookingQualification,
+  type PreparedProposal,
   type TrustedExecutionContext,
   type VoiceConfirmationDecision,
+  type VoiceConfirmationSlot,
+  type VoiceOperationReceiptView,
   type VoiceToolErrorCode,
+  type VoiceToolExecutionResult,
+  type VoiceUtteranceEvidence,
 } from "@drts/contracts";
+import type {
+  VoiceConfirmationEffectHandler,
+  VoiceConfirmationPort,
+  VoiceVerifiedExecutionContext,
+} from "./voice-customer-service-ports";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
   VoiceBookingRepository,
@@ -1211,4 +1221,538 @@ export class VoiceConfirmationService {
       };
     });
   }
+}
+
+export function assertValidConfirmationUtteranceEvidence(
+  slot: VoiceConfirmationSlot,
+  evidence: VoiceUtteranceEvidence | null | undefined,
+  expectedPurpose: string,
+  nowMs = Date.now(),
+): void {
+  if (
+    !Number.isFinite(Date.parse(slot.expiresAt)) ||
+    Date.parse(slot.expiresAt) <= nowMs
+  ) {
+    throw new ApiRequestError(
+      409,
+      "PROPOSAL_EXPIRED",
+      "Confirmation slot or proposal has expired.",
+    );
+  }
+  if (slot.purpose !== expectedPurpose) {
+    throw new ApiRequestError(
+      403,
+      "VOICE_PURPOSE_MISMATCH",
+      `Confirmation purpose '${slot.purpose}' cannot authorize '${expectedPurpose}'.`,
+    );
+  }
+  if (slot.state !== "armed" || slot.armedAfterPlaybackSeq === null) {
+    throw new ApiRequestError(
+      409,
+      "CONFIRMATION_NOT_ARMED",
+      `Confirmation slot is in '${slot.state}' state, not armed.`,
+    );
+  }
+  if (!evidence || evidence.voiceSessionId !== slot.voiceSessionId) {
+    throw new ApiRequestError(
+      409,
+      "CONFIRMATION_SOURCE_AMBIGUOUS",
+      "Valid caller utterance evidence is missing for this session.",
+    );
+  }
+  if (evidence.echoFiltered !== true) {
+    throw new ApiRequestError(
+      409,
+      "CONFIRMATION_SOURCE_AMBIGUOUS",
+      "Unfiltered or background/echo audio cannot arm or consume confirmation.",
+    );
+  }
+  if (evidence.startedAfterPlaybackSeq < slot.armedAfterPlaybackSeq) {
+    throw new ApiRequestError(
+      409,
+      "CONFIRMATION_NOT_ARMED",
+      "Caller utterance started before authoritative readback completed.",
+    );
+  }
+}
+
+export interface StoredConfirmationProposal {
+  readonly voiceSessionId: string;
+  readonly proposal: PreparedProposal;
+  status: "prepared" | "awaiting_confirmation" | "consumed" | "invalidated" | "expired";
+  readonly expiresAt: string;
+}
+
+export interface VoiceConfirmationSlotStore {
+  getSessionLeaseEpoch(voiceSessionId: string): number | null;
+  getProposal(
+    voiceSessionId: string,
+    proposalRef: string,
+  ): Promise<StoredConfirmationProposal | null>;
+  markProposalStatus(
+    voiceSessionId: string,
+    proposalRef: string,
+    status: StoredConfirmationProposal["status"],
+  ): Promise<void>;
+  getActiveSlot(voiceSessionId: string): Promise<VoiceConfirmationSlot | null>;
+  getSlotByProposal(
+    voiceSessionId: string,
+    proposalRef: string,
+  ): Promise<VoiceConfirmationSlot | null>;
+  saveSlot(slot: VoiceConfirmationSlot): Promise<void>;
+  getUtteranceEvidence(
+    voiceSessionId: string,
+    evidenceRef: string,
+  ): Promise<VoiceUtteranceEvidence | null>;
+  getReceiptByOperation(
+    operationRef: string,
+  ): Promise<VoiceOperationReceiptView | null>;
+  saveReceipt(receipt: VoiceOperationReceiptView): Promise<void>;
+}
+
+export class InMemoryVoiceConfirmationSlotStore
+  implements VoiceConfirmationSlotStore
+{
+  readonly sessionLeases = new Map<string, number>();
+  readonly proposals = new Map<string, StoredConfirmationProposal>();
+  readonly slotsBySession = new Map<string, VoiceConfirmationSlot>();
+  readonly slotsByProposal = new Map<string, VoiceConfirmationSlot>();
+  readonly evidences = new Map<string, VoiceUtteranceEvidence>();
+  readonly receipts = new Map<string, VoiceOperationReceiptView>();
+
+  seedSession(voiceSessionId: string, leaseEpoch = 1): void {
+    this.sessionLeases.set(voiceSessionId, leaseEpoch);
+  }
+
+  seedProposal(
+    voiceSessionId: string,
+    proposal: PreparedProposal,
+    expiresAt: string,
+  ): void {
+    this.proposals.set(`${voiceSessionId}:${proposal.proposalRef}`, {
+      voiceSessionId,
+      proposal,
+      status: "prepared",
+      expiresAt,
+    });
+  }
+
+  seedUtteranceEvidence(evidence: VoiceUtteranceEvidence): void {
+    this.evidences.set(
+      `${evidence.voiceSessionId}:${evidence.evidenceRef}`,
+      evidence,
+    );
+  }
+
+  getSessionLeaseEpoch(voiceSessionId: string): number | null {
+    return this.sessionLeases.get(voiceSessionId) ?? null;
+  }
+
+  async getProposal(
+    voiceSessionId: string,
+    proposalRef: string,
+  ): Promise<StoredConfirmationProposal | null> {
+    return this.proposals.get(`${voiceSessionId}:${proposalRef}`) ?? null;
+  }
+
+  async markProposalStatus(
+    voiceSessionId: string,
+    proposalRef: string,
+    status: StoredConfirmationProposal["status"],
+  ): Promise<void> {
+    const entry = this.proposals.get(`${voiceSessionId}:${proposalRef}`);
+    if (entry) {
+      entry.status = status;
+    }
+  }
+
+  async getActiveSlot(
+    voiceSessionId: string,
+  ): Promise<VoiceConfirmationSlot | null> {
+    const slot = this.slotsBySession.get(voiceSessionId);
+    if (!slot) return null;
+    if (slot.state === "readback_playing" || slot.state === "armed" || slot.state === "prepared") {
+      return { ...slot };
+    }
+    return null;
+  }
+
+  async getSlotByProposal(
+    voiceSessionId: string,
+    proposalRef: string,
+  ): Promise<VoiceConfirmationSlot | null> {
+    const slot = this.slotsByProposal.get(`${voiceSessionId}:${proposalRef}`);
+    return slot ? { ...slot } : null;
+  }
+
+  async saveSlot(slot: VoiceConfirmationSlot): Promise<void> {
+    const copy = { ...slot };
+    this.slotsBySession.set(slot.voiceSessionId, copy);
+    this.slotsByProposal.set(
+      `${slot.voiceSessionId}:${slot.proposalRef}`,
+      copy,
+    );
+  }
+
+  async getUtteranceEvidence(
+    voiceSessionId: string,
+    evidenceRef: string,
+  ): Promise<VoiceUtteranceEvidence | null> {
+    return this.evidences.get(`${voiceSessionId}:${evidenceRef}`) ?? null;
+  }
+
+  async getReceiptByOperation(
+    operationRef: string,
+  ): Promise<VoiceOperationReceiptView | null> {
+    return this.receipts.get(operationRef) ?? null;
+  }
+
+  async saveReceipt(receipt: VoiceOperationReceiptView): Promise<void> {
+    this.receipts.set(receipt.operationRef, receipt);
+  }
+}
+
+export function createVoiceConfirmationPort(options: {
+  readonly store: VoiceConfirmationSlotStore;
+  readonly now?: () => number;
+}): VoiceConfirmationPort {
+  const nowFn = options.now ?? (() => Date.now());
+  const { store } = options;
+
+  const mapErrorResult = (
+    tool: "present_confirmation" | "respond_to_confirmation",
+    err: unknown,
+    correlationRef: string,
+  ): VoiceToolExecutionResult => {
+    if (err instanceof ApiRequestError) {
+      const code = (
+        err.code === "PROPOSAL_EXPIRED" ||
+        err.code === "CONFIRMATION_NOT_ARMED" ||
+        err.code === "CONFIRMATION_SOURCE_AMBIGUOUS" ||
+        err.code === "RESOURCE_NOT_ACCESSIBLE" ||
+        err.code === "OWNER_CHANGED"
+          ? err.code
+          : "CONFIRMATION_NOT_ARMED"
+      ) as VoiceToolErrorCode;
+      return {
+        tool,
+        outcome: "rejected",
+        error_code: code,
+        error_message: err.message,
+        data: {},
+        correlation_ref: correlationRef,
+      };
+    }
+    throw err;
+  };
+
+  return {
+    async presentConfirmation(args, ctx): Promise<VoiceToolExecutionResult> {
+      const voiceSessionId = ctx.trusted.voiceSessionId;
+      const corr = `conf_${ctx.trusted.executionRef}`;
+      const liveLease = store.getSessionLeaseEpoch(voiceSessionId);
+      if (liveLease === null || liveLease !== ctx.trusted.leaseEpoch) {
+        return {
+          tool: "present_confirmation",
+          outcome: "rejected",
+          error_code: "OWNER_CHANGED",
+          error_message: "Session owner or lease epoch changed.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      const storedProposal = await store.getProposal(
+        voiceSessionId,
+        args.proposal_ref,
+      );
+      if (!storedProposal) {
+        return {
+          tool: "present_confirmation",
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          error_message: "Proposal not found for this voice session.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+      if (
+        ctx.conversationMode === "handoff_wait" &&
+        storedProposal.proposal.effect !== "schedule_callback"
+      ) {
+        return {
+          tool: "present_confirmation",
+          outcome: "rejected",
+          error_code: "HANDOFF_WAIT_ACTIVE",
+          error_message:
+            "Only callback confirmation is permitted while waiting for human handoff.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+      if (
+        storedProposal.status === "invalidated" ||
+        storedProposal.status === "expired" ||
+        storedProposal.status === "consumed" ||
+        !Number.isFinite(Date.parse(storedProposal.expiresAt)) ||
+        Date.parse(storedProposal.expiresAt) <= nowFn()
+      ) {
+        await store.markProposalStatus(
+          voiceSessionId,
+          args.proposal_ref,
+          "expired",
+        );
+        return {
+          tool: "present_confirmation",
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+          error_message: "Proposal expired or already finalized.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      const previousSlot = await store.getActiveSlot(voiceSessionId);
+      if (previousSlot && previousSlot.proposalRef !== args.proposal_ref) {
+        await store.saveSlot({ ...previousSlot, state: "invalidated" });
+      }
+
+      const slot: VoiceConfirmationSlot = {
+        slotId: `slot_${randomUUID().slice(0, 12)}`,
+        voiceSessionId,
+        operationRef: storedProposal.proposal.operationRef,
+        proposalRef: storedProposal.proposal.proposalRef,
+        proposalVersion: storedProposal.proposal.proposalVersion,
+        effect: storedProposal.proposal.effect,
+        purpose: storedProposal.proposal.effect,
+        readbackPlaybackId: `pb_${randomUUID().slice(0, 12)}`,
+        playbackGeneration: ctx.trusted.providerConnectionGeneration,
+        leaseEpoch: ctx.trusted.leaseEpoch,
+        armedAfterPlaybackSeq: null,
+        state: "readback_playing",
+        expiresAt: storedProposal.expiresAt,
+      };
+      await store.saveSlot(slot);
+      await store.markProposalStatus(
+        voiceSessionId,
+        args.proposal_ref,
+        "awaiting_confirmation",
+      );
+
+      return {
+        tool: "present_confirmation",
+        outcome: "ok",
+        data: {
+          slot,
+          slot_id: slot.slotId,
+          readback_playback_id: slot.readbackPlaybackId,
+          authoritative_readback: storedProposal.proposal.authoritativeReadback,
+        },
+        correlation_ref: corr,
+      };
+    },
+
+    async markPlaybackCompleted(input): Promise<VoiceConfirmationSlot> {
+      const slot = await store.getSlotByProposal(
+        input.voiceSessionId,
+        input.proposalRef,
+      );
+      if (
+        !slot ||
+        slot.state !== "readback_playing" ||
+        slot.readbackPlaybackId !== input.readbackPlaybackId ||
+        slot.playbackGeneration !== input.playbackGeneration
+      ) {
+        throw new ApiRequestError(
+          409,
+          "CONFIRMATION_NOT_ARMED",
+          "Readback playback does not match the active readback slot.",
+        );
+      }
+      const armed: VoiceConfirmationSlot = {
+        ...slot,
+        state: "armed",
+        armedAfterPlaybackSeq: input.armedAfterPlaybackSeq,
+      };
+      await store.saveSlot(armed);
+      return armed;
+    },
+
+    async respondToConfirmation(
+      args,
+      ctx: VoiceVerifiedExecutionContext,
+      effectHandler: VoiceConfirmationEffectHandler,
+    ): Promise<VoiceToolExecutionResult> {
+      const voiceSessionId = ctx.trusted.voiceSessionId;
+      const corr = `conf_${ctx.trusted.executionRef}`;
+      const liveLease = store.getSessionLeaseEpoch(voiceSessionId);
+      if (liveLease === null || liveLease !== ctx.trusted.leaseEpoch) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "OWNER_CHANGED",
+          error_message: "Session owner or lease epoch changed.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      const storedProposal = await store.getProposal(
+        voiceSessionId,
+        args.proposal_ref,
+      );
+      if (!storedProposal) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          error_message: "Proposal not found for this voice session.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      if (
+        ctx.conversationMode === "handoff_wait" &&
+        storedProposal.proposal.effect !== "schedule_callback"
+      ) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "HANDOFF_WAIT_ACTIVE",
+          error_message:
+            "Waiting for human handoff; cancel handoff before executing non-callback effects.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      const existingSlot = await store.getSlotByProposal(
+        voiceSessionId,
+        args.proposal_ref,
+      );
+      if (!existingSlot) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "CONFIRMATION_NOT_ARMED",
+          error_message: "No confirmation slot exists for this proposal.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      if (args.decision === "confirm" && existingSlot.state === "consumed") {
+        const cachedReceipt = await store.getReceiptByOperation(
+          existingSlot.operationRef,
+        );
+        if (cachedReceipt) {
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: {
+              status: "accepted",
+              idempotent_replay: true,
+              receipt: cachedReceipt,
+            },
+            correlation_ref: corr,
+          };
+        }
+      }
+
+      const activeSlot = await store.getActiveSlot(voiceSessionId);
+      if (!activeSlot || activeSlot.slotId !== existingSlot.slotId) {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "CONFIRMATION_NOT_ARMED",
+          error_message: "Proposal does not hold the single active confirmation slot.",
+          data: {},
+          correlation_ref: corr,
+        };
+      }
+
+      if (args.decision === "unclear") {
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "needs_confirmation",
+          data: {
+            status: "unclear",
+            slot_id: activeSlot.slotId,
+            state: activeSlot.state,
+          },
+          correlation_ref: corr,
+        };
+      }
+
+      if (args.decision === "reject" || args.decision === "correct") {
+        await store.saveSlot({ ...activeSlot, state: "invalidated" });
+        await store.markProposalStatus(
+          voiceSessionId,
+          args.proposal_ref,
+          args.decision === "correct" ? "invalidated" : "prepared",
+        );
+        return {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {
+            status: args.decision === "correct" ? "corrected" : "rejected",
+            slot_id: activeSlot.slotId,
+          },
+          correlation_ref: corr,
+        };
+      }
+
+      const evidenceRef =
+        ctx.trusted.confirmationEvidenceRef ??
+        ctx.trusted.sourceUtteranceRefs[
+          ctx.trusted.sourceUtteranceRefs.length - 1
+        ];
+      const evidence = evidenceRef
+        ? await store.getUtteranceEvidence(voiceSessionId, evidenceRef)
+        : null;
+
+      try {
+        assertValidConfirmationUtteranceEvidence(
+          activeSlot,
+          evidence,
+          effectHandler.effect,
+          nowFn(),
+        );
+      } catch (err) {
+        return mapErrorResult("respond_to_confirmation", err, corr);
+      }
+
+      const consumedSlot: VoiceConfirmationSlot = {
+        ...activeSlot,
+        state: "consumed",
+      };
+      await store.saveSlot(consumedSlot);
+      await store.markProposalStatus(
+        voiceSessionId,
+        args.proposal_ref,
+        "consumed",
+      );
+
+      const receipt = await effectHandler.executeConfirmedEffect({
+        voiceSessionId,
+        proposal: storedProposal.proposal,
+        slot: consumedSlot,
+        evidence: evidence!,
+        grant: ctx.grant,
+      });
+      await store.saveReceipt(receipt);
+
+      return {
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          status: "accepted",
+          confirmation_id: consumedSlot.slotId,
+          receipt,
+        },
+        correlation_ref: corr,
+      };
+    },
+  };
 }
