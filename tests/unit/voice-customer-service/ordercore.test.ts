@@ -1,0 +1,571 @@
+import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import type {
+  BookingQualification,
+  BookingRequirements,
+  OwnedOrderRecord,
+} from "@drts/contracts";
+
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
+import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
+import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
+import { prepareVoiceOrder } from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
+
+/**
+ * VCS-ORDERCORE-001 -- exercises the real OwnedMobility prepare/commit seam
+ * (`createVoiceOrder`, `commitVoiceOrderMutation`, `cancelOwnedOrder`) that
+ * BOOK/CHANGE/QUERY reuse for voice-originated ordinary taxi orders, per
+ * docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-ordercore-001.
+ * Qualification, repository CAS and cancellation logic are the real classes;
+ * only the Postgres wire protocol is faked (mirrors the pattern used in
+ * tests/unit/owned-mobility.test.ts).
+ */
+
+const SCOPE_ID = "22222222-2222-4222-8222-222222222222";
+
+function makeServiceArea(): BookingQualification["serviceArea"] {
+  return {
+    decision: "serviceable",
+    serviceProductType: "taxi_realtime",
+    evaluatedAt: new Date().toISOString(),
+    stops: [
+      {
+        kind: "pickup",
+        location: { lat: 25.0478, lng: 121.5191 },
+        serviceAreaCodes: ["taipei-metro"],
+        policyCodes: [],
+        geometryVersionRefs: ["v1"],
+        decision: "serviceable",
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      {
+        kind: "dropoff",
+        location: { lat: 25.0375, lng: 121.5637 },
+        serviceAreaCodes: ["taipei-metro"],
+        policyCodes: [],
+        geometryVersionRefs: ["v1"],
+        decision: "serviceable",
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+    ],
+    serviceAreaCodes: ["taipei-metro"],
+    geometryVersionRefs: ["v1"],
+    reasonCodes: [],
+    reasonMessages: [],
+  } as BookingQualification["serviceArea"];
+}
+
+function makeBookingRequirements(): BookingRequirements {
+  return {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    bookerContact: { name: "Voice Caller", phone: "0912345678" },
+    passengerContact: { name: "Voice Caller", phone: "0912345678" },
+    driverContactRole: "passenger",
+    policyVersion: "scope-v1",
+    validationReference: "prop_init",
+  };
+}
+
+function makeQualification(
+  overrides: Partial<BookingQualification> = {},
+): BookingQualification {
+  return {
+    resourceScopeId: SCOPE_ID,
+    scopeVersion: 1,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_realtime",
+    requestedAt: new Date().toISOString(),
+    timeZone: "Asia/Taipei",
+    timingMode: "on_demand",
+    pickup: {
+      address: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
+    } as BookingQualification["pickup"],
+    dropoff: {
+      address: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+    } as BookingQualification["dropoff"],
+    serviceArea: makeServiceArea(),
+    validatedAt: new Date().toISOString(),
+    validUntil: new Date(Date.now() + 180_000).toISOString(),
+    ...overrides,
+  };
+}
+
+function makeOrderForQualification(
+  overrides: Partial<OwnedOrderRecord> = {},
+): OwnedOrderRecord {
+  const now = new Date().toISOString();
+  return {
+    orderId: overrides.orderId ?? `voice-${Math.random().toString(36).slice(2)}`,
+    orderNo: "VOICE-TEST",
+    orderDomain: "owned",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    dispatchSemantics: "realtime",
+    businessDispatchSubtype: null,
+    runtimeProfileCode: null,
+    serviceProductCode: null,
+    timingMode: undefined,
+    tenantId: null,
+    partnerId: null,
+    partnerProgramId: null,
+    partnerEntrySlug: null,
+    eligibilityVerificationId: null,
+    issuerAuthorizationRef: null,
+    passengerDisclosure: null,
+    status: "ready_for_dispatch",
+    aggregateVersion: 1,
+    pickup: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
+    dropoff: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+    passenger: { name: "Voice Caller", phone: "0912345678" },
+    bookingId: null,
+    bookingType: null,
+    etaSnapshot: null,
+    callId: "call_ordercore_1",
+    recordingId: null,
+    reservationWindowStart: null,
+    reservationWindowEnd: null,
+    recurrenceRule: null,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    bookedBy: null,
+    onsiteContact: null,
+    costCenter: null,
+    vehiclePreference: null,
+    benefitReference: null,
+    direction: null,
+    flightNo: null,
+    terminal: null,
+    luggageCount: 0,
+    notes: null,
+    fixedPrice: false,
+    quotedFare: null,
+    quotedFareSource: null,
+    quotedFareRuleVersion: null,
+    manualFareOverride: null,
+    exceptionHold: null,
+    proofRequirements: {
+      minPhotoCount: 0,
+      signoffRequired: false,
+      expenseProofRequired: false,
+    },
+    approvalState: "not_required",
+    approvalRequestIds: [],
+    complianceFlags: [],
+    cancelledAt: null,
+    cancelReason: null,
+    reservationHoldStatus: "none",
+    reservationHoldId: null,
+    reservationHoldExpiresAt: null,
+    dispatchAttemptCount: 0,
+    lastDispatchFailureReason: null,
+    noSupplyEscalation: null,
+    dispatchTimeout: null,
+    createdAt: now,
+    updatedAt: now,
+    bookingRequirements: makeBookingRequirements(),
+    ...overrides,
+  } as OwnedOrderRecord;
+}
+
+/** Minimal Postgres stand-in for ops.phase1_owned_orders, covering exactly
+ * the statements issued by insertVoiceOrder/findOrderForUpdate/updateOrderWithCas. */
+function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
+  type Row = { aggregateVersion: number; record: OwnedOrderRecord };
+  let committed = new Map<string, Row>(
+    seed.map((o) => [
+      o.orderId,
+      { aggregateVersion: o.aggregateVersion ?? 1, record: structuredClone(o) },
+    ]),
+  );
+  let txState: Map<string, Row> | null = null;
+
+  function activeState() {
+    return txState ?? committed;
+  }
+
+  function execute(sql: string, params: unknown[] = []) {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized === "BEGIN") {
+      txState = new Map(
+        [...committed].map(([k, v]) => [
+          k,
+          { aggregateVersion: v.aggregateVersion, record: structuredClone(v.record) },
+        ]),
+      );
+      return { rows: [] };
+    }
+    if (normalized === "COMMIT") {
+      if (txState) committed = txState;
+      txState = null;
+      return { rows: [] };
+    }
+    if (normalized === "ROLLBACK") {
+      txState = null;
+      return { rows: [] };
+    }
+    if (normalized.startsWith("SET LOCAL")) return { rows: [] };
+    if (normalized.startsWith("INSERT INTO ops.phase1_owned_orders")) {
+      const orderId = params[0] as string;
+      const recordJson = params[14] as string;
+      const state = activeState();
+      if (state.has(orderId)) return { rows: [] }; // ON CONFLICT ... DO NOTHING
+      state.set(orderId, {
+        aggregateVersion: 1,
+        record: JSON.parse(recordJson) as OwnedOrderRecord,
+      });
+      return { rows: [{ aggregate_version: 1 }] };
+    }
+    if (normalized.startsWith("SELECT record, aggregate_version")) {
+      const orderId = params[0] as string;
+      const row = activeState().get(orderId);
+      if (!row) return { rows: [] };
+      return {
+        rows: [
+          {
+            record: structuredClone(row.record),
+            aggregate_version: row.aggregateVersion,
+          },
+        ],
+      };
+    }
+    if (normalized.startsWith("UPDATE ops.phase1_owned_orders SET")) {
+      const orderId = params[0] as string;
+      const recordJson = params[13] as string;
+      const expectedVersion = params[14] as number;
+      const state = activeState();
+      const row = state.get(orderId);
+      if (!row || row.aggregateVersion !== expectedVersion) return { rows: [] };
+      const nextVersion = expectedVersion + 1;
+      state.set(orderId, {
+        aggregateVersion: nextVersion,
+        record: JSON.parse(recordJson) as OwnedOrderRecord,
+      });
+      return { rows: [{ aggregate_version: nextVersion }] };
+    }
+    throw new Error(`createFakeOwnedOrdersDb: unhandled SQL: ${normalized}`);
+  }
+
+  const db = {
+    isEnabled: () => true,
+    query: async (sql: string, params?: unknown[]) => execute(sql, params ?? []),
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => execute(sql, params ?? []),
+      release: () => undefined,
+    }),
+  };
+
+  return {
+    db,
+    /** Simulates the stored aggregate_version having already moved past
+     * what the in-flight transaction's FOR UPDATE read, so its CAS write's
+     * WHERE clause no longer matches -- mutates whichever map the
+     * transaction is currently reading/writing through. */
+    bumpVersionDirectly(orderId: string) {
+      const state = activeState();
+      const row = state.get(orderId);
+      if (!row) throw new Error(`No committed row for ${orderId}`);
+      state.set(orderId, {
+        aggregateVersion: row.aggregateVersion + 1,
+        record: row.record,
+      });
+    },
+    getCommitted(orderId: string) {
+      return committed.get(orderId) ?? null;
+    },
+  };
+}
+
+function createRealOwnedMobilityService(repository?: OwnedMobilityRepository) {
+  const auditService = new AuditNotificationService();
+  const callcenterService = new CallcenterService(auditService);
+  const regulatoryRegistryService = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter() as never),
+    auditService,
+    new DriverProfileService(auditService),
+  );
+  return new OwnedMobilityService(
+    regulatoryRegistryService,
+    auditService,
+    callcenterService,
+    new OwnedMobilityTaskEventsService(new EventEmitter() as never),
+    new OpsDispatchEventsService(new EventEmitter() as never),
+    repository,
+    undefined,
+  );
+}
+
+describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantics from the snapshot", () => {
+  it("builds a realtime order for an on_demand qualification snapshot", () => {
+    const prepared = prepareVoiceOrder({
+      commandId: "cmd_1",
+      callId: "call_1",
+      intentId: "intent_1",
+      resourceScopeId: SCOPE_ID,
+      confirmationId: "conf_1",
+      recordingId: "rec_1",
+      checkpointId: "chk_1",
+      actorId: "actor_1",
+      snapshotHash: "hash_1",
+      snapshot: {
+        bookingQualification: makeQualification({ timingMode: "on_demand" }),
+        bookingRequirements: makeBookingRequirements(),
+      },
+    });
+    expect(prepared.dispatchSemantics).toBe("realtime");
+    expect(prepared.timingMode).toBe("on_demand");
+    expect(prepared.runtimeProfileCode).toBe("ordinary_taxi");
+  });
+
+  it("builds a reservation order for a scheduled qualification snapshot instead of throwing VOICE_PRODUCT_HANDOFF_REQUIRED", () => {
+    // Before the fix this hardcoded dispatchSemantics: "realtime" regardless
+    // of the snapshot, so every scheduled booking failed
+    // applyVoiceBookingQualification's isScheduledReservation branch.
+    const prepared = prepareVoiceOrder({
+      commandId: "cmd_2",
+      callId: "call_2",
+      intentId: "intent_2",
+      resourceScopeId: SCOPE_ID,
+      confirmationId: "conf_2",
+      recordingId: "rec_2",
+      checkpointId: "chk_2",
+      actorId: "actor_2",
+      snapshotHash: "hash_2",
+      snapshot: {
+        bookingQualification: makeQualification({
+          timingMode: "scheduled",
+          serviceProductCode: "taxi_reservation",
+          requestedAt: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+        bookingRequirements: makeBookingRequirements(),
+      },
+    });
+    expect(prepared.dispatchSemantics).toBe("reservation");
+    expect(prepared.timingMode).toBe("scheduled");
+    expect(prepared.serviceProductCode).toBe("taxi_reservation");
+  });
+});
+
+describe("VCS-ORDERCORE-001: applyVoiceBookingQualification product/mode boundary", () => {
+  it("rejects a cross-product handoff from reservation to realtime taxi", () => {
+    expect(() =>
+      applyVoiceBookingQualification(
+        makeOrderForQualification({
+          dispatchSemantics: "reservation",
+          serviceProductCode: "taxi_reservation",
+          timingMode: "scheduled",
+        }),
+        {
+          bookingQualification: makeQualification({ timingMode: "on_demand" }),
+          bookingRequirements: makeBookingRequirements(),
+        },
+      ),
+    ).toThrow(ApiRequestError);
+  });
+
+  it("rejects dumping an ordinary taxi order into the multi-taxi runtime profile", () => {
+    expect(() =>
+      applyVoiceBookingQualification(
+        makeOrderForQualification({ runtimeProfileCode: "multi_taxi_direct" }),
+        {
+          bookingQualification: makeQualification(),
+          bookingRequirements: makeBookingRequirements(),
+        },
+      ),
+    ).toThrow(ApiRequestError);
+  });
+});
+
+describe("VCS-ORDERCORE-001: OwnedMobilityService.createVoiceOrder real persistence path", () => {
+  it("creates a realtime order through the real repository CAS insert", async () => {
+    const fakeDb = createFakeOwnedOrdersDb();
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+    const order = makeOrderForQualification({
+      orderId: "ord_realtime_1",
+      bookingQualification: makeQualification({ timingMode: "on_demand" }),
+    });
+
+    const created = await service.createVoiceOrder(order, "test_create_realtime");
+
+    expect(created.aggregateVersion).toBe(1);
+    expect(created.runtimeProfileCode).toBe("ordinary_taxi");
+    expect(created.serviceProductCode).toBe("taxi_realtime");
+    expect(fakeDb.getCommitted("ord_realtime_1")?.aggregateVersion).toBe(1);
+  });
+
+  it("creates a scheduled reservation order through the same real path", async () => {
+    const fakeDb = createFakeOwnedOrdersDb();
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+    const order = makeOrderForQualification({
+      orderId: "ord_reservation_1",
+      dispatchSemantics: "reservation",
+      bookingQualification: makeQualification({
+        timingMode: "scheduled",
+        serviceProductCode: "taxi_reservation",
+        requestedAt: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+
+    const created = await service.createVoiceOrder(order, "test_create_scheduled");
+
+    expect(created.serviceProductCode).toBe("taxi_reservation");
+    expect(created.timingMode).toBe("scheduled");
+  });
+
+  it("rejects a second create for the same order_id as a duplicate voice link, not a silent overwrite", async () => {
+    const fakeDb = createFakeOwnedOrdersDb();
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+    const order = makeOrderForQualification({ orderId: "ord_dup_1" });
+    await service.createVoiceOrder(order, "test_create_first");
+
+    await expect(
+      service.createVoiceOrder(
+        makeOrderForQualification({ orderId: "ord_dup_1" }),
+        "test_create_duplicate",
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_ORDER_DUPLICATE_LINK" });
+  });
+
+  it("fails closed without a durable repository instead of writing to memory only", async () => {
+    const service = createRealOwnedMobilityService(undefined);
+    await expect(
+      service.createVoiceOrder(
+        makeOrderForQualification({ orderId: "ord_no_db" }),
+        "test_create_no_db",
+      ),
+    ).rejects.toMatchObject({ code: "OWNED_MOBILITY_DB_REQUIRED" });
+  });
+});
+
+describe("VCS-ORDERCORE-001: OwnedMobilityService.commitVoiceOrderMutation version race", () => {
+  it("applies a mutation and increments aggregateVersion through the real CAS update", async () => {
+    const seed = makeOrderForQualification({ orderId: "ord_commit_1" });
+    const fakeDb = createFakeOwnedOrdersDb([seed]);
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+
+    const result = await service.commitVoiceOrderMutation(
+      "ord_commit_1",
+      "test_commit",
+      (current, currentVersion) => {
+        expect(currentVersion).toBe(1);
+        return {
+          order: { ...current, notes: "updated by change tool" },
+          result: "ok",
+        };
+      },
+    );
+
+    expect(result).toBe("ok");
+    expect(fakeDb.getCommitted("ord_commit_1")?.aggregateVersion).toBe(2);
+    expect(fakeDb.getCommitted("ord_commit_1")?.record.notes).toBe(
+      "updated by change tool",
+    );
+  });
+
+  it("rejects the commit as VOICE_ORDER_VERSION_CONFLICT when another writer committed first", async () => {
+    const seed = makeOrderForQualification({ orderId: "ord_commit_2" });
+    const fakeDb = createFakeOwnedOrdersDb([seed]);
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+
+    await expect(
+      service.commitVoiceOrderMutation(
+        "ord_commit_2",
+        "test_commit_race",
+        (current) => {
+          // A concurrent writer commits a newer version while this
+          // transaction still holds its own (now stale) read.
+          fakeDb.bumpVersionDirectly("ord_commit_2");
+          return { order: { ...current, notes: "lost the race" }, result: null };
+        },
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_ORDER_VERSION_CONFLICT" });
+
+    // The loser's write must not have landed.
+    expect(fakeDb.getCommitted("ord_commit_2")?.record.notes).not.toBe(
+      "lost the race",
+    );
+  });
+
+  it("surfaces a missing order as OWNED_ORDER_NOT_FOUND instead of fabricating one", async () => {
+    const fakeDb = createFakeOwnedOrdersDb();
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+
+    await expect(
+      service.commitVoiceOrderMutation("ord_missing", "test_commit_missing", (c) => ({
+        order: c,
+        result: null,
+      })),
+    ).rejects.toMatchObject({ code: "OWNED_ORDER_NOT_FOUND" });
+  });
+});
+
+describe("VCS-ORDERCORE-001: cancelOwnedOrder reuse keeps existing tenant/passenger/multi-taxi guards, no bypass", () => {
+  it("cancels an existing voice ordinary-taxi order via the same real cancellation path, without systemBypassCancelableCheck", async () => {
+    const service = createRealOwnedMobilityService(undefined);
+    const order = makeOrderForQualification({
+      orderId: "ord_cancel_1",
+      status: "ready_for_dispatch",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    const cancelled = await service.cancelOwnedOrder("ord_cancel_1", {
+      reason: "passenger requested",
+    });
+
+    expect((cancelled as OwnedOrderRecord).status).toBe("cancelled");
+    expect((cancelled as OwnedOrderRecord).cancelReason).toBe(
+      "passenger requested",
+    );
+  });
+
+  it("still rejects cancelling an already-completed order (no implicit bypass of the cancelable check)", async () => {
+    const service = createRealOwnedMobilityService(undefined);
+    const order = makeOrderForQualification({
+      orderId: "ord_cancel_2",
+      status: "completed",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    await expect(
+      service.cancelOwnedOrder("ord_cancel_2", { reason: "too late" }),
+    ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+  });
+
+  it("rejects the account_passenger multi-taxi cancellation policy for a plain ordinary-taxi voice order", async () => {
+    // Guards against shoving an ordinary taxi order through the multi-taxi
+    // short-lead cancellation policy just because a caller asked nicely.
+    const service = createRealOwnedMobilityService(undefined);
+    const order = makeOrderForQualification({
+      orderId: "ord_cancel_3",
+      status: "ready_for_dispatch",
+      runtimeProfileCode: "ordinary_taxi",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    await expect(
+      service.cancelOwnedOrder(
+        "ord_cancel_3",
+        { reason: "account passenger cancel" },
+        undefined,
+        { cancellationPolicy: "account_passenger" },
+      ),
+    ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+  });
+});
