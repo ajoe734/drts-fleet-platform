@@ -1,5 +1,4 @@
 import { MediaWorkerServer } from "./server/media-worker-server";
-import { type VoiceCapabilityScope } from "@drts/contracts";
 import { isStrictVoiceMediaEnvironment } from "./server/environment";
 import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
@@ -23,9 +22,12 @@ import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import {
-  buildTrustedExecutionContext,
-  scopeForVoiceTool,
-} from "./server/voice-api-client";
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+  createRuntimeConfirmationWavRenderer,
+  type NativeConfirmationReadbackAudioPlayer,
+} from "./server/native-confirmation-wiring";
 import {
   createNativeBookingEligibilityAuthority,
   createNativeBookingReadbackAuthority,
@@ -169,6 +171,7 @@ async function main(
     nativeVoiceOutputAuthority?: NativeVoiceOutputAuthority;
     nativeVoiceReadbackPlayer?: NativeVoiceReadbackPlayer;
     nativeBookingWavRenderer?: NativeBookingWavRenderer;
+    nativeConfirmationReadbackAudioPlayer?: NativeConfirmationReadbackAudioPlayer;
     nativeDialogueProvider?: () => VoiceDialogueProvider;
     /** Builds this call's own native (speech-to-speech) duplex session
      * for `attachNativeVoiceCallBridge` below. Absent in every real
@@ -484,48 +487,29 @@ async function main(
       }
     : undefined;
   const executeNativeToolCall = voiceApiClient
-    ? async (
-        sessionId: string,
-        toolCall: import("./providers/native-voice/duplex-transport").NativeVoiceToolProposalEvent["proposal"],
-        callId: string,
-        signal: AbortSignal,
-      ) => {
-        const { session } = await voiceApiClient.getSession(sessionId, signal);
-        const scopes: VoiceCapabilityScope[] = [
-          "session_execute",
-          scopeForVoiceTool(toolCall.name),
-        ];
-        const capability = await voiceApiClient.issueCapability(
-          {
-            voiceSessionId: sessionId,
-            resourceScopeId: session.resourceScopeId,
-            routeProfileVersion: session.routeProfileVersion,
-            leaseEpoch: session.leaseEpoch,
-            scopes,
-          },
-          signal,
-        );
-        return voiceApiClient.executeToolCall(
-          sessionId,
-          capability.token,
-          {
-            toolCall,
-            trustedContext: buildTrustedExecutionContext({
-              voiceSessionId: session.voiceSessionId,
-              resourceScopeId: session.resourceScopeId,
-              routeProfileVersion: session.routeProfileVersion,
-              leaseEpoch: session.leaseEpoch,
-              sessionVersion: session.sessionVersion,
-              inputEpoch: session.inputEpoch ?? 0,
-              lastProcessedInputSequence:
-                session.lastAppliedControlSequence ?? 0,
-              providerCallId: callId,
-            }),
-          },
-          signal,
-        );
-      }
+    ? createNativeToolCallExecutor(voiceApiClient)
     : undefined;
+  const effectiveConfirmationWavRenderer =
+    renderBookingWav ??
+    createRuntimeConfirmationWavRenderer(
+      composition.providerFactory,
+      composition.productionCapable,
+    );
+  const confirmationReadbackAudioPlayer =
+    options.nativeConfirmationReadbackAudioPlayer ??
+    (pbxGateway && effectiveConfirmationWavRenderer
+      ? createPbxConfirmationReadbackAudioPlayer(
+          pbxGateway,
+          effectiveConfirmationWavRenderer,
+        )
+      : undefined);
+  const playNativeConfirmationReadback =
+    voiceApiClient && confirmationReadbackAudioPlayer
+      ? createNativeConfirmationReadbackPlayer({
+          voiceApiClient,
+          playAudio: confirmationReadbackAudioPlayer,
+        })
+      : undefined;
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
@@ -538,6 +522,9 @@ async function main(
           : {}),
         ...(executeNativeToolCall
           ? { executeToolCall: executeNativeToolCall }
+          : {}),
+        ...(playNativeConfirmationReadback
+          ? { playConfirmationReadback: playNativeConfirmationReadback }
           : {}),
         ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
@@ -556,6 +543,15 @@ async function main(
             : undefined,
         )
       : undefined;
+
+  const runtimeReadiness = computeVoiceRuntimeReadiness({
+    legacyCompositionCapable: composition.productionCapable,
+    legacyNotCapableReason: composition.notCapableReason,
+    nativeRouteEnabled: nativeVoiceRouteDecision.enabled,
+    hasNativeDuplexSessionFactory: Boolean(nativeVoiceDuplexSessionFactory),
+    hasPbxGateway: Boolean(pbxGateway),
+    hasVoiceApiClient: Boolean(voiceApiClient),
+  });
 
   const server = new MediaWorkerServer({
     pbxStatus: pbxGateway
@@ -595,8 +591,8 @@ async function main(
     recordingCheckpointPublisher: voiceApiClient,
     recordingConfirmationLedger,
     callAuthorityVerifier,
-    voiceRuntimeProductionCapable: composition.productionCapable,
-    voiceRuntimeNotCapableReason: composition.notCapableReason,
+    voiceRuntimeProductionCapable: runtimeReadiness.productionCapable,
+    voiceRuntimeNotCapableReason: runtimeReadiness.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
     // durable journal metadata and immutable S3 readback. The legacy adapter
     // preserves the original unconfigured-source denial when no upstream
@@ -613,9 +609,14 @@ async function main(
         "/drain, /sessions, /recording/finalize and the WebSocket upgrade will refuse every request until it is configured.",
     );
   }
-  console.warn(
-    `[voice-media-worker] ${composition.notCapableReason} /ready will report not-ready in a staging/production environment.`,
-  );
+  if (
+    !runtimeReadiness.productionCapable &&
+    runtimeReadiness.notCapableReason
+  ) {
+    console.warn(
+      `[voice-media-worker] ${runtimeReadiness.notCapableReason} /ready will report not-ready in a staging/production environment.`,
+    );
+  }
   if (isStrictVoiceMediaEnvironment()) {
     console.warn(
       `[voice-media-worker] ${dialogueComposition.notCapableReason} Every attach() will fail closed in this staging/production environment.`,
@@ -681,6 +682,33 @@ async function main(
 
 if (require.main === module) {
   void main();
+}
+
+export function computeVoiceRuntimeReadiness(input: {
+  legacyCompositionCapable: boolean;
+  legacyNotCapableReason: string;
+  nativeRouteEnabled: boolean;
+  hasNativeDuplexSessionFactory: boolean;
+  hasPbxGateway: boolean;
+  hasVoiceApiClient: boolean;
+}): {
+  productionCapable: boolean;
+  notCapableReason: string | undefined;
+} {
+  const nativeVoiceProductionCapable = Boolean(
+    input.nativeRouteEnabled &&
+    input.hasNativeDuplexSessionFactory &&
+    input.hasPbxGateway &&
+    input.hasVoiceApiClient,
+  );
+  const productionCapable =
+    input.legacyCompositionCapable || nativeVoiceProductionCapable;
+  const notCapableReason = productionCapable
+    ? undefined
+    : input.nativeRouteEnabled
+      ? "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
+      : input.legacyNotCapableReason;
+  return { productionCapable, notCapableReason };
 }
 
 export { main };
