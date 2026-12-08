@@ -202,51 +202,7 @@ export function AiAssistPanel({
               }}
             >
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                {locale === "zh"
-                  ? "系統權威執行紀錄 (Receipts)"
-                  : "Authoritative System Receipts"}
-              </div>
-              <div style={{ display: "grid", gap: 4 }}>
-                {draft.authoritativeReceipts.map((r) => (
-                  <div
-                    key={r.operationRef}
-                    style={{
-                      fontSize: 12,
-                      display: "flex",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <CanvasPill
-                      theme={theme}
-                      tone={r.status === "succeeded" ? "success" : "warn"}
-                    >
-                      {r.effect}: {r.status}
-                    </CanvasPill>
-                    <span style={{ color: theme.textMuted }}>
-                      {r.resourceRef ?? r.operationRef}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        {draft.authoritativeReceipts &&
-          draft.authoritativeReceipts.length > 0 && (
-            <div
-              data-callcenter-authoritative-receipts
-              style={{
-                marginBottom: 10,
-                padding: "8px 10px",
-                borderRadius: 6,
-                border: `1px solid ${theme.borderStrong}`,
-                background: theme.surfaceLo,
-              }}
-            >
-              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                {locale === "zh"
-                  ? "系統權威執行紀錄 (Receipts)"
-                  : "Authoritative System Receipts"}
+                {copy.authoritativeReceiptsTitle}
               </div>
               <div style={{ display: "grid", gap: 4 }}>
                 {draft.authoritativeReceipts.map((r) => (

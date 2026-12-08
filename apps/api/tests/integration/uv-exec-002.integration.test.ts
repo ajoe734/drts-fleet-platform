@@ -316,26 +316,32 @@ describe("UV-EXEC-002 voice-booking runtime schema", () => {
     }
   });
 
-  it("enforces one order per call and a unique voice_intent_id on the real runtime table (SD §7.2/§7.5)", async () => {
+  it("allows multiple orders per call across distinct intents while enforcing unique voice_intent_id on the real runtime table (V0147 / SD §7.2/§7.5)", async () => {
     expect(DATABASE_URL).toBeTruthy();
     const database = new DatabaseService();
     databases.push(database);
     const fixture = await seedSessionChain(database);
     fixtures.push(fixture);
 
-    await expect(
-      database.query(
-        `INSERT INTO ops.phase1_owned_orders (
-           order_id, order_no, status, order_source, service_bucket,
-           dispatch_semantics, created_at, updated_at, record
-         ) VALUES ($1, $2, 'ready_for_dispatch', 'voice_agent', 'owned', 'immediate', now(), now(), $3::jsonb)`,
-        [
-          `order-dup-${randomUUID()}`,
-          `ON-DUP-${randomUUID()}`,
-          JSON.stringify({ callId: fixture.callId }),
-        ],
-      ),
-    ).rejects.toThrow(/uq_phase1_owned_orders_call_id/);
+    const secondOrderId = `order-multi-${randomUUID()}`;
+    await database.query(
+      `INSERT INTO ops.phase1_owned_orders (
+         order_id, order_no, status, order_source, service_bucket,
+         dispatch_semantics, created_at, updated_at, record
+       ) VALUES ($1, $2, 'ready_for_dispatch', 'voice_agent', 'owned', 'immediate', now(), now(), $3::jsonb)`,
+      [
+        secondOrderId,
+        `ON-MULTI-${randomUUID()}`,
+        JSON.stringify({
+          callId: fixture.callId,
+          voiceIntentId: `intent-second-${randomUUID()}`,
+        }),
+      ],
+    );
+    await database.query(
+      `DELETE FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      [secondOrderId],
+    );
 
     await expect(
       database.query(
@@ -352,31 +358,36 @@ describe("UV-EXEC-002 voice-booking runtime schema", () => {
     ).rejects.toThrow(/uq_phase1_owned_orders_voice_intent/);
   });
 
-  it("keeps the call-session side of the link unique too (crm.phase1_call_sessions.linked_order_id)", async () => {
+  it("enforces unique (voice_session_id, resource_type, resource_ref) in voice.call_resource_link instead of single linked_order_id", async () => {
     expect(DATABASE_URL).toBeTruthy();
     const database = new DatabaseService();
     databases.push(database);
     const fixture = await seedSessionChain(database);
     fixtures.push(fixture);
 
-    const otherCallId = `call-uvexec002-other-${randomUUID()}`;
     await database.query(
-      `INSERT INTO crm.phase1_call_sessions (call_id, status, started_at, updated_at, record)
-       VALUES ($1, 'active', now(), now(), $2::jsonb)`,
-      [otherCallId, JSON.stringify({ callId: otherCallId })],
+      `INSERT INTO voice.call_resource_link (voice_session_id, call_id, intent_id, resource_type, resource_ref)
+       VALUES ($1, $2, $3, 'order', $4)`,
+      [
+        fixture.voiceSessionId,
+        fixture.callId,
+        fixture.intentId,
+        fixture.orderId,
+      ],
     );
 
     await expect(
       database.query(
-        `UPDATE crm.phase1_call_sessions SET record = record || $2::jsonb WHERE call_id = $1`,
-        [otherCallId, JSON.stringify({ linkedOrderId: fixture.orderId })],
+        `INSERT INTO voice.call_resource_link (voice_session_id, call_id, intent_id, resource_type, resource_ref)
+         VALUES ($1, $2, $3, 'order', $4)`,
+        [
+          fixture.voiceSessionId,
+          fixture.callId,
+          fixture.intentId,
+          fixture.orderId,
+        ],
       ),
-    ).rejects.toThrow(/uq_phase1_call_sessions_linked_order/);
-
-    await database.query(
-      `DELETE FROM crm.phase1_call_sessions WHERE call_id = $1`,
-      [otherCallId],
-    );
+    ).rejects.toThrow(/uq_voice_call_resource_link_unique/);
   });
 
   it("reconciles a durable command receipt by action key after a lost response (SD §7.2)", async () => {
@@ -409,10 +420,8 @@ describe("UV-EXEC-002 voice-booking runtime schema", () => {
     const bySession = await repository.findSessionByCallId(fixture.callId);
     expect(bySession?.voiceSessionId).toBe(fixture.voiceSessionId);
 
-    const intent = await repository.findActiveCreateIntent(
-      fixture.voiceSessionId,
-    );
-    expect(intent?.intentId).toBe(fixture.intentId);
+    const intents = await repository.listSessionIntents(fixture.voiceSessionId);
+    expect(intents.some((i) => i.intentId === fixture.intentId)).toBe(true);
   });
 
   it("rejects same action-key resubmission with a conflicting payload hash (SD §7.2 unique action key)", async () => {

@@ -442,7 +442,7 @@ export default function VoiceCallbacksPage() {
                     ? task.linkedOrderIds.join(", ")
                     : task.linkedOrderId || "—"}
                 </dd>
-                <dt>Cases / Handoff</dt>
+                <dt>{copy.casesAndHandoff}</dt>
                 <dd>
                   {[
                     task.linkedCaseIds?.length

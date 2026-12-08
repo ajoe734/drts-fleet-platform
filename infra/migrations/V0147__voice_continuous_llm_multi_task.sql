@@ -17,9 +17,14 @@
 -- 1. Relax single-order-per-call cardinality, keep per-action dedup
 -- ---------------------------------------------------------------------------
 DROP INDEX IF EXISTS ops.ops_orders_call_id_unique;
-CREATE INDEX IF NOT EXISTS idx_ops_orders_call_id
-  ON ops.orders (call_id)
-  WHERE call_id IS NOT NULL;
+DO $$
+BEGIN
+  IF to_regclass('ops.orders') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_ops_orders_call_id
+      ON ops.orders (call_id)
+      WHERE call_id IS NOT NULL;
+  END IF;
+END $$;
 
 DROP INDEX IF EXISTS ops.uq_phase1_owned_orders_call_id;
 CREATE INDEX IF NOT EXISTS idx_phase1_owned_orders_call_id
@@ -385,25 +390,30 @@ DO $$
 DECLARE
   c record;
 BEGIN
-  FOR c IN
-    SELECT conname
-    FROM pg_constraint
-    WHERE conrelid = 'voice.handoff'::regclass
-      AND contype = 'c'
-      AND pg_get_constraintdef(oid) LIKE '%queue_status%'
-  LOOP
-    EXECUTE format('ALTER TABLE voice.handoff DROP CONSTRAINT %I', c.conname);
-  END LOOP;
-END $$;
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'voice' AND table_name = 'handoff' AND column_name = 'queue_status'
+  ) THEN
+    FOR c IN
+      SELECT conname
+      FROM pg_constraint
+      WHERE conrelid = 'voice.handoff'::regclass
+        AND contype = 'c'
+        AND pg_get_constraintdef(oid) LIKE '%queue_status%'
+    LOOP
+      EXECUTE format('ALTER TABLE voice.handoff DROP CONSTRAINT %I', c.conname);
+    END LOOP;
 
-ALTER TABLE voice.handoff
-  ADD CONSTRAINT ck_voice_handoff_queue_status CHECK (
-    queue_status IN (
-      'queued', 'ringing', 'assigned', 'bridging', 'connecting', 'connected',
-      'unanswered', 'caller_dropped', 'agent_dropped', 'cancelled',
-      'unavailable', 'recovering', 'failed', 'completed'
-    )
-  );
+    ALTER TABLE voice.handoff
+      ADD CONSTRAINT ck_voice_handoff_queue_status CHECK (
+        queue_status IN (
+          'queued', 'ringing', 'assigned', 'bridging', 'connecting', 'connected',
+          'unanswered', 'caller_dropped', 'agent_dropped', 'cancelled',
+          'unavailable', 'recovering', 'failed', 'completed'
+        )
+      );
+  END IF;
+END $$;
 
 ALTER TABLE voice.handoff
   ADD COLUMN IF NOT EXISTS handoff_status varchar(30) NOT NULL DEFAULT 'queued',
@@ -413,15 +423,23 @@ ALTER TABLE voice.handoff
   ADD COLUMN IF NOT EXISTS cancelled_at timestamptz,
   ADD COLUMN IF NOT EXISTS replaced_by_callback_id uuid REFERENCES voice.callback_task (task_id);
 
-UPDATE voice.handoff
-SET handoff_status = CASE queue_status
-  WHEN 'queued' THEN 'queued'
-  WHEN 'assigned' THEN 'ringing'
-  WHEN 'bridging' THEN 'connecting'
-  WHEN 'connected' THEN 'connected'
-  WHEN 'cancelled' THEN 'cancelled'
-  WHEN 'failed' THEN 'unavailable'
-  WHEN 'completed' THEN 'connected'
-  ELSE 'queued'
-END
-WHERE handoff_status = 'queued' AND queue_status <> 'queued';
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'voice' AND table_name = 'handoff' AND column_name = 'queue_status'
+  ) THEN
+    UPDATE voice.handoff
+    SET handoff_status = CASE queue_status
+      WHEN 'queued' THEN 'queued'
+      WHEN 'assigned' THEN 'ringing'
+      WHEN 'bridging' THEN 'connecting'
+      WHEN 'connected' THEN 'connected'
+      WHEN 'cancelled' THEN 'cancelled'
+      WHEN 'failed' THEN 'unavailable'
+      WHEN 'completed' THEN 'connected'
+      ELSE 'queued'
+    END
+    WHERE handoff_status = 'queued' AND queue_status <> 'queued';
+  END IF;
+END $$;
