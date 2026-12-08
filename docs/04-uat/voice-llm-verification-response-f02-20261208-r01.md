@@ -56,7 +56,7 @@
 ## F02 / F01 — 回覆輪次 R02 補充修正
 
 - 回覆日期與時間（Asia/Taipei）：2026-12-08 22:50
-- 針對 R02 報告具體段落：[`docs/04-uat/voice-llm-redesign-progress-reverification-20261208-r02.md` §3.1 F01/F02](voice-llm-redesign-progress-reverification-20261208-r02.md#31-f01f03正式原生語音入口與自然確認)（strict `/ready` 引用舊 `composition.productionCapable`、標準 `main()` 缺 `renderBookingWav`、以及 player 僅等到 `sendAudio` 完成就標記 arming 而未經 `capturePlaybackFence`／`awaitPlaybackBoundary`）。
+- 針對 R02 報告具體段落：[PR #3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675)（R02 §3.1 F01/F02）（strict `/ready` 引用舊 `composition.productionCapable`、標準 `main()` 缺 `renderBookingWav`、以及 player 僅等到 `sendAudio` 完成就標記 arming 而未經 `capturePlaybackFence`／`awaitPlaybackBoundary`）。
 - 修正內容：
   1. **實際播放完成邊界（`apps/voice-media-worker/src/server/native-confirmation-wiring.ts`）**：`createPbxConfirmationReadbackAudioPlayer` 於發送 μ-law 音框前呼叫 `pbxGateway.capturePlaybackFence(sessionId)`，全部音框送出後呼叫 `await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal)` 並檢查 `isRecordingNoticeCurrent(sessionId, fence)`；若 PBX 播放尚未完成、遭插話 flush 或拋錯，回傳 `false` 且不呼叫 `markConfirmationReadbackCompleted`。
   2. **標準啟動確認回讀 renderer（`apps/voice-media-worker/src/server/native-confirmation-wiring.ts`、`apps/voice-media-worker/src/server.ts`）**：新增 `createRuntimeConfirmationWavRenderer(composition.providerFactory, composition.productionCapable)` 並接入 `main()`，當 runtime 具備 production-capable TTS adapter 時可合成確認回讀 WAV；未設定時維持 fail-closed（不製造假音訊）。
