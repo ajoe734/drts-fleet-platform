@@ -39,8 +39,8 @@
 | F07：handoff_wait、reservation 與 lease 不一致；靜態核對 | VCS-HANDOFF-001、VCS-PBX-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
 | F08：回撥持久化、時段與排隊取代；靜態核對 | VCS-CALLBACK-001、VCS-AUTH-001、VCS-HANDOFF-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
 | F09：改單漏欄位、取消費用／版本未重驗；靜態核對 | VCS-CHANGE-001、VCS-ORDERCORE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F10：案件補件 ownership 與持久完成時點；靜態核對 | VCS-CASE-001、VCS-AUTH-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F11：退款 grant／policy 提交時未重驗；靜態核對 | VCS-REFUND-001、VCS-AUTH-001、VCS-CASE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
+| F10：案件補件 ownership 與持久完成時點；靜態核對 | VCS-CASE-001、VCS-AUTH-001 | [F10 R01（Antigravity）](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md#f10--回覆輪次-r01)；VCS-CASE-001 範圍複核：`isCaseAuthorizedForSession`／`captureAudit` 持久時點改用真實 `ComplaintService`+`ComplaintRepository`（僅 DB client/pool 為替身）動態驗證於 `tests/unit/voice-customer-service/case.test.ts`，5/5 通過 | `e61dbb35eaf18c95a00401f3f2a40e7f0712b996`（PR #3657，已併入 `dev`）；VCS-CASE-001 複核候選見本任務 handoff 完整 SHA | 尚未複驗 |
+| F11：退款 grant／policy 提交時未重驗；靜態核對 | VCS-REFUND-001、VCS-AUTH-001、VCS-CASE-001 | [F11 R01（Antigravity）](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md#f11--回覆輪次-r01)；VCS-CASE-001 範圍複核（僅案件子項）：`submit_refund_review` 經 `ComplaintService.createComplaintCase({captureAudit:true})` 建案，回傳 `status: "review_submitted"`，未宣稱退款完成；grant／policy 重驗屬 `VCS-REFUND-001` 寫入範圍，未複核 | `e61dbb35eaf18c95a00401f3f2a40e7f0712b996`（PR #3657）；REFUND 專屬子項待 `VCS-REFUND-001` owner 回覆 | 尚未複驗 |
 | F12：多單 UI 的 API reader／writer 未收斂；靜態核對 | VCS-UI-001、VCS-STATE-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
 | F13：相對位置與可上車條件未閉合；靜態核對 | VCS-GEO-001、VCS-LANGGEOQA-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
 | F14：國台語理解／輸出缺分層實測證據；尚未證實 | VCS-LANGUAGE-001、VCS-EVAL-001、VCS-LANGGEOQA-001 | 尚未提交 | 尚未提交 | 尚未複驗 |

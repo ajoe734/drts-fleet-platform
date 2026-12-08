@@ -4355,6 +4355,24 @@ export class OwnedMobilityService
             { orderId: order.orderId },
           );
         }
+        // insertVoiceOrder's `ON CONFLICT (order_id) DO NOTHING` returns no
+        // row -- not a real version mismatch -- when `order_id` itself
+        // already exists, surfacing as OwnedOrderVersionConflictError with
+        // expectedVersion 0. That is the same "another writer already
+        // handled this exact intent/call" case the docstring above promises
+        // VOICE_ORDER_DUPLICATE_LINK for; a retried create must not surface
+        // as an unmapped 500.
+        if (
+          error instanceof OwnedOrderVersionConflictError &&
+          error.expectedVersion === 0
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "VOICE_ORDER_DUPLICATE_LINK",
+            error.message,
+            { orderId: order.orderId },
+          );
+        }
         throw error;
       });
     const committed: OwnedOrderRecord = { ...order, aggregateVersion };
