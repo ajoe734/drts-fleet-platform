@@ -167,6 +167,10 @@ async function purgeFixture(database: DatabaseService, fixture: Fixture) {
     `DELETE FROM voice.command_receipt WHERE intent_id = $1`,
     [fixture.intentId],
   );
+  await database.query(
+    `DELETE FROM voice.call_resource_link WHERE voice_session_id = $1`,
+    [fixture.voiceSessionId],
+  );
   await database.query(`DELETE FROM voice.intent WHERE voice_session_id = $1`, [
     fixture.voiceSessionId,
   ]);
@@ -334,7 +338,7 @@ describe("UV-EXEC-002 voice-booking runtime schema", () => {
         `ON-MULTI-${randomUUID()}`,
         JSON.stringify({
           callId: fixture.callId,
-          voiceIntentId: `intent-second-${randomUUID()}`,
+          voiceIntentId: randomUUID(),
         }),
       ],
     );
