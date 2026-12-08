@@ -1064,6 +1064,35 @@ export class VoiceApiClient {
     );
   }
 
+  async markConfirmationReadbackCompleted(
+    sessionId: string,
+    capabilityToken: string,
+    confirmationId: string,
+    command: {
+      playbackSequence: number;
+      playbackGeneration: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    armed: boolean;
+    confirmationId: string;
+    playbackSequence: number;
+    playbackGeneration: number;
+  }> {
+    return this.request<{
+      armed: boolean;
+      confirmationId: string;
+      playbackSequence: number;
+      playbackGeneration: number;
+    }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/confirmations/${encodeURIComponent(confirmationId)}/readback-completed`,
+      capabilityToken,
+      command,
+      signal,
+    );
+  }
+
   async verifyPbxHandoffOwner(
     sessionId: string,
     handoffId: string,

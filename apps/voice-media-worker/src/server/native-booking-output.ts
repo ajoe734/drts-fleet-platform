@@ -90,6 +90,13 @@ function toCarrierFrames(
   return frames;
 }
 
+export function wavToMuLawCarrierFrames(
+  wav: Uint8Array,
+  maxAudioMs = MAX_NATIVE_READBACK_AUDIO_MS,
+): readonly Uint8Array[] | undefined {
+  return toCarrierFrames(wav, maxAudioMs);
+}
+
 export function createNativeBookingStatusAuthority(
   client: BookingOutputClient,
   renderWav: NativeBookingWavRenderer,

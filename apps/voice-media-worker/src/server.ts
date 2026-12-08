@@ -1,5 +1,4 @@
 import { MediaWorkerServer } from "./server/media-worker-server";
-import { type VoiceCapabilityScope } from "@drts/contracts";
 import { isStrictVoiceMediaEnvironment } from "./server/environment";
 import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
@@ -23,9 +22,11 @@ import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import {
-  buildTrustedExecutionContext,
-  scopeForVoiceTool,
-} from "./server/voice-api-client";
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+  type NativeConfirmationReadbackAudioPlayer,
+} from "./server/native-confirmation-wiring";
 import {
   createNativeBookingEligibilityAuthority,
   createNativeBookingReadbackAuthority,
@@ -102,6 +103,7 @@ async function main(
     nativeVoiceOutputAuthority?: NativeVoiceOutputAuthority;
     nativeVoiceReadbackPlayer?: NativeVoiceReadbackPlayer;
     nativeBookingWavRenderer?: NativeBookingWavRenderer;
+    nativeConfirmationReadbackAudioPlayer?: NativeConfirmationReadbackAudioPlayer;
     nativeDialogueProvider?: () => VoiceDialogueProvider;
     /** Builds this call's own native (speech-to-speech) duplex session
      * for `attachNativeVoiceCallBridge` below. Absent in every real
@@ -415,48 +417,20 @@ async function main(
       }
     : undefined;
   const executeNativeToolCall = voiceApiClient
-    ? async (
-        sessionId: string,
-        toolCall: import("./providers/native-voice/duplex-transport").NativeVoiceToolProposalEvent["proposal"],
-        callId: string,
-        signal: AbortSignal,
-      ) => {
-        const { session } = await voiceApiClient.getSession(sessionId, signal);
-        const scopes: VoiceCapabilityScope[] = [
-          "session_execute",
-          scopeForVoiceTool(toolCall.name),
-        ];
-        const capability = await voiceApiClient.issueCapability(
-          {
-            voiceSessionId: sessionId,
-            resourceScopeId: session.resourceScopeId,
-            routeProfileVersion: session.routeProfileVersion,
-            leaseEpoch: session.leaseEpoch,
-            scopes,
-          },
-          signal,
-        );
-        return voiceApiClient.executeToolCall(
-          sessionId,
-          capability.token,
-          {
-            toolCall,
-            trustedContext: buildTrustedExecutionContext({
-              voiceSessionId: session.voiceSessionId,
-              resourceScopeId: session.resourceScopeId,
-              routeProfileVersion: session.routeProfileVersion,
-              leaseEpoch: session.leaseEpoch,
-              sessionVersion: session.sessionVersion,
-              inputEpoch: session.inputEpoch ?? 0,
-              lastProcessedInputSequence:
-                session.lastAppliedControlSequence ?? 0,
-              providerCallId: callId,
-            }),
-          },
-          signal,
-        );
-      }
+    ? createNativeToolCallExecutor(voiceApiClient)
     : undefined;
+  const confirmationReadbackAudioPlayer =
+    options.nativeConfirmationReadbackAudioPlayer ??
+    (pbxGateway && renderBookingWav
+      ? createPbxConfirmationReadbackAudioPlayer(pbxGateway, renderBookingWav)
+      : undefined);
+  const playNativeConfirmationReadback =
+    voiceApiClient && confirmationReadbackAudioPlayer
+      ? createNativeConfirmationReadbackPlayer({
+          voiceApiClient,
+          playAudio: confirmationReadbackAudioPlayer,
+        })
+      : undefined;
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
@@ -469,6 +443,9 @@ async function main(
           : {}),
         ...(executeNativeToolCall
           ? { executeToolCall: executeNativeToolCall }
+          : {}),
+        ...(playNativeConfirmationReadback
+          ? { playConfirmationReadback: playNativeConfirmationReadback }
           : {}),
         ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory

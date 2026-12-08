@@ -74,6 +74,17 @@ export interface NativePbxAudioPort {
   flush(sessionId: string): void;
 }
 
+export interface NativeVoiceToolCallMeta {
+  readonly sourceUtteranceRefs: readonly string[];
+  readonly playbackGeneration: number;
+  readonly playbackSequence: number;
+}
+
+export interface NativeConfirmationReadbackMeta {
+  readonly playbackGeneration: number;
+  readonly playbackSequence: number;
+}
+
 export interface NativeVoiceCallRouteOptions {
   sessionId: string;
   scopeId: string;
@@ -103,10 +114,12 @@ export interface NativeVoiceCallRouteOptions {
     toolCall: NativeVoiceToolProposalEvent["proposal"],
     callId: string,
     signal: AbortSignal,
+    meta?: NativeVoiceToolCallMeta,
   ) => Promise<VoiceToolExecutionResult>;
   playConfirmationReadback?: (
     result: VoiceToolExecutionResult,
     signal: AbortSignal,
+    meta?: NativeConfirmationReadbackMeta,
   ) => Promise<boolean>;
 }
 
@@ -227,6 +240,10 @@ export class NativeVoiceCallRoute {
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
   private responseTriggerPending = false;
+  private callerUtteranceSeq = 0;
+  private readbackPlaybackSeq = 0;
+  private readonly recentCallerUtteranceRefs: string[] = [];
+  private activeReadbackCancel: AbortController | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
    * `input_speech_started` event has not yet arrived over the network. Each
    * entry consumes one delayed `input_speech_started` so an older utterance's
@@ -345,6 +362,9 @@ export class NativeVoiceCallRoute {
         this.inSpeech = true;
         this.handleBargeIn();
         this.startNativeInput(silenceGapMs, frameSeq);
+        this.recordCallerUtteranceRef(
+          `utt_${this.options.sessionId}_${++this.callerUtteranceSeq}`,
+        );
       } else {
         this.silentSinceSpeechMs = 0;
       }
@@ -415,6 +435,8 @@ export class NativeVoiceCallRoute {
    * safe with nothing active (both steps become no-ops).
    */
   private handleBargeIn(): void {
+    this.activeReadbackCancel?.abort();
+    this.activeReadbackCancel = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
     const itemId = this.activeItemId;
     const responseId = this.activeResponseId;
@@ -654,6 +676,9 @@ export class NativeVoiceCallRoute {
         this.flushPendingInboundAudio();
         return;
       case "input_speech_started":
+        if (event.itemId.trim()) {
+          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
+        }
         this.beginProviderInputItem(event.itemId);
         return;
       case "input_speech_stopped":
@@ -661,6 +686,9 @@ export class NativeVoiceCallRoute {
           this.nativeInput.stopped = true;
         return;
       case "input_transcript":
+        if (event.itemId.trim() && event.transcript.trim()) {
+          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
+        }
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":
@@ -811,6 +839,22 @@ export class NativeVoiceCallRoute {
     }
   }
 
+  private recordCallerUtteranceRef(ref: string): void {
+    const trimmed = ref.trim();
+    if (!trimmed) return;
+    const existingIndex = this.recentCallerUtteranceRefs.indexOf(trimmed);
+    if (existingIndex !== -1) {
+      this.recentCallerUtteranceRefs.splice(existingIndex, 1);
+    }
+    this.recentCallerUtteranceRefs.push(trimmed);
+    if (this.recentCallerUtteranceRefs.length > 8) {
+      this.recentCallerUtteranceRefs.splice(
+        0,
+        this.recentCallerUtteranceRefs.length - 8,
+      );
+    }
+  }
+
   /**
    * Per-session Tool Execution & Response Scheduler:
    * - Concurrent execution allowed for read-only tools once any prior mutation settles;
@@ -832,9 +876,14 @@ export class NativeVoiceCallRoute {
 
     const runOne = async () => {
       const signal = AbortSignal.timeout(10_000);
+      const toolMeta: NativeVoiceToolCallMeta = {
+        sourceUtteranceRefs: [...this.recentCallerUtteranceRefs],
+        playbackGeneration: this.fence.getGeneration(),
+        playbackSequence: this.readbackPlaybackSeq,
+      };
       let result: VoiceToolExecutionResult;
       try {
-        result = await executeFn(event.proposal, event.callId, signal);
+        result = await executeFn(event.proposal, event.callId, signal, toolMeta);
       } catch (err) {
         result = {
           tool: event.proposal.name,
@@ -859,15 +908,35 @@ export class NativeVoiceCallRoute {
       ) {
         this.suppressProviderAudioForReadback = true;
         this.fence.localClear();
+        const readbackSequence = ++this.readbackPlaybackSeq;
+        const readbackGeneration = this.fence.getGeneration();
+        const readbackCancel = new AbortController();
+        this.activeReadbackCancel = readbackCancel;
+        const readbackSignal = AbortSignal.any([signal, readbackCancel.signal]);
+        const readbackMeta: NativeConfirmationReadbackMeta = {
+          playbackGeneration: readbackGeneration,
+          playbackSequence: readbackSequence,
+        };
         let completed = false;
         try {
           completed = await this.options.playConfirmationReadback(
             result,
-            signal,
+            readbackSignal,
+            readbackMeta,
           );
+          if (
+            readbackCancel.signal.aborted ||
+            this.fence.getGeneration() !== readbackGeneration ||
+            this.closed
+          ) {
+            completed = false;
+          }
         } catch {
           completed = false;
         } finally {
+          if (this.activeReadbackCancel === readbackCancel) {
+            this.activeReadbackCancel = undefined;
+          }
           this.suppressProviderAudioForReadback = false;
         }
         try {
@@ -1097,6 +1166,8 @@ export class NativeVoiceCallRoute {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.activeReadbackCancel?.abort();
+    this.activeReadbackCancel = undefined;
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
     this.inSpeech = false;
@@ -1221,11 +1292,13 @@ export interface NativeVoiceCallBridgeOptions {
     toolCall: NativeVoiceToolProposalEvent["proposal"],
     callId: string,
     signal: AbortSignal,
+    meta?: NativeVoiceToolCallMeta,
   ) => Promise<VoiceToolExecutionResult>;
   playConfirmationReadback?: (
     sessionId: string,
     result: VoiceToolExecutionResult,
     signal: AbortSignal,
+    meta?: NativeConfirmationReadbackMeta,
   ) => Promise<boolean>;
   /** Authorizes creation of the native route after the opening consent turn. */
   beforeAttach?: (sessionId: string) => Promise<void | "blocked"> | undefined;
@@ -1427,7 +1500,15 @@ export function attachNativeVoiceCallBridge(
               toolCall: NativeVoiceToolProposalEvent["proposal"],
               callId: string,
               signal: AbortSignal,
-            ) => options.executeToolCall!(sessionId, toolCall, callId, signal),
+              meta?: NativeVoiceToolCallMeta,
+            ) =>
+              options.executeToolCall!(
+                sessionId,
+                toolCall,
+                callId,
+                signal,
+                meta,
+              ),
           }
         : {}),
       ...(options.playConfirmationReadback
@@ -1435,7 +1516,14 @@ export function attachNativeVoiceCallBridge(
             playConfirmationReadback: (
               result: VoiceToolExecutionResult,
               signal: AbortSignal,
-            ) => options.playConfirmationReadback!(sessionId, result, signal),
+              meta?: NativeConfirmationReadbackMeta,
+            ) =>
+              options.playConfirmationReadback!(
+                sessionId,
+                result,
+                signal,
+                meta,
+              ),
           }
         : {}),
       outputSampleRateHz: options.outputSampleRateHz ?? 8_000,
