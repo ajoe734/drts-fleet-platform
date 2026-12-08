@@ -3741,9 +3741,22 @@ def chair_review_needs_immediate_attention(
     # the chair last looked is new information. Pending approvals previously had
     # no watermark at all, which made their bypass permanent while one sat in
     # the queue.
+    chair_state = state.get("chair_review") or {}
+    briefed = chair_state.get("last_briefed_approval_ids")
+    briefed_ids = {str(value) for value in briefed} if isinstance(briefed, list) else None
+    chair_failing = int(chair_state.get("failure_streak") or 0) > 0
     for item in pending_approval_items(approval_state or {}):
         created_at = parse_runtime_timestamp(str(item.get("created_at") or ""))
         if watermark is None or created_at is None or created_at > watermark:
+            return True
+        # Older than the watermark but never listed to the chair (it was past
+        # the briefing limit). Unseen, so urgent -- unless the chair is failing,
+        # where the ordinary failure cooldown must keep governing retries.
+        if (
+            briefed_ids is not None
+            and not chair_failing
+            and str(item.get("approval_id") or "") not in briefed_ids
+        ):
             return True
     for pause in (
         *actionable_dispatch_pause_records(state, status, limit=1),
@@ -6818,6 +6831,32 @@ def synthesize_reassignment_followup_task_actions(
     return synthesized
 
 
+# The briefing lists at most this many pending approvals. approval_triage is
+# held to exactly the approvals it was shown (see chair_briefed_approval_ids);
+# the rest wait for the next round.
+CHAIR_BRIEFED_APPROVAL_LIMIT = 6
+
+
+def chair_briefed_approval_ids(approval_state: dict[str, Any]) -> list[str]:
+    """The approval ids a chair briefing built from approval_state lists.
+
+    Validation used to demand every approval pending when the packet came back,
+    while the briefing listed only the first six pending at dispatch. With seven
+    pending, or one more arriving during a 2-3 minute review, no chair output
+    could pass: on 2026-12-08 Claude2 and Claude each produced a correct packet
+    for the approvals they were shown and both were thrown away, and a six-hour
+    failure cooldown left seven approvals unanswered.
+    """
+    return [
+        approval_id
+        for approval_id in (
+            str(item.get("approval_id") or "").strip()
+            for item in pending_approval_items(approval_state)[:CHAIR_BRIEFED_APPROVAL_LIMIT]
+        )
+        if approval_id
+    ]
+
+
 def _chair_review_summary_lines(
     config: dict[str, Any],
     approval_state: dict[str, Any],
@@ -6826,7 +6865,7 @@ def _chair_review_summary_lines(
     status: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str]]:
     approval_lines: list[str] = []
-    for item in pending_approval_items(approval_state)[:6]:
+    for item in pending_approval_items(approval_state)[:CHAIR_BRIEFED_APPROVAL_LIMIT]:
         tool_input = item.get("tool_input") if isinstance(item.get("tool_input"), dict) else {}
         description = tool_input.get("description") or item.get("suggested_rule") or ""
         description_text = f" description={brief_reason_text(description, max_length=120)}" if description else ""
@@ -7032,7 +7071,7 @@ def build_chair_review_message(
         "- 若 Chair review reason 是 `reassignment_triage`，且 `blocked_by` / `recommended_focus` 已明確指出某個 dependency-ready blocked task 的 unblock route，請直接輸出對應 `task_actions` (`create_unblock_task` 或 `resume_parent_task`)，不要只留在 `recommended_focus`。\n"
         "- 若 Chair review reason 是 `blocked_task_triage`，對摘要中的 actionable blocked task 採取 `create_unblock_task` 或 `resume_parent_task`；`wait_for_parent_resolution` 只供追蹤剩餘阻塞，不能把舊證據當成新修復。\n"
         "- `provider_actions` 目前只允許 `pause` / `clear_pause`，只針對 exact lane 生效；暫停原因必須具體；不要重複 pause 已在 Provider lane pauses 列出的 lane，除非你要改變其狀態。\n"
-        "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；每一個 pending approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。\n"
+        "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；上方 Pending approvals 列出的每一個 approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。未列出的 approval（超過列表上限或派發後才出現）由下一輪 `approval_triage` 處理。\n"
         "- `approval_actions` 必須使用 `decision` 欄位，不要用 `action`；格式是 `{\"approval_id\":\"...\",\"decision\":\"allow|deny\",\"reason\":\"...\"}`。\n"
         "- `approval_triage` 只處理 approval；不要輸出 `provider_actions`。Provider 狀態放在 recommended_focus，等 `provider_health_triage` 再改 lane。\n"
         "- `recommended_focus` 只保留監看、待外部條件、或目前無法由 machine truth 直接執行的事項；已經能執行的 follow-up 一律寫進 action arrays。\n"
@@ -7203,6 +7242,14 @@ def choose_chair_reviewer(
     candidates: list[tuple[str, str]] = []
     primary_work_candidates: list[tuple[str, str]] = []
     active_recovery_candidates: list[tuple[str, str]] = []
+    # A lane whose last chair review failed goes behind every other option,
+    # busy lanes included, and is used only when nothing else can take the
+    # review. An idle lane that fails fast is the one that always looks free:
+    # Pi failed 89 chair reviews in a row from 2026-12-05 while Claude and
+    # Claude2, busy with primary work, were never considered.
+    failed_lanes = chair_failed_lanes(state)
+    demoted_candidates: list[tuple[str, str]] = []
+    demoted_fallback_candidates: list[tuple[str, str]] = []
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         configured_display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         display_name = task_agent_display_name(config, status, agent_id)
@@ -7227,7 +7274,10 @@ def choose_chair_reviewer(
             lane_capacity = max_tasks_per_agent_for_lane(settings, normalized)
             lane_load = active_agent_counts.get(normalized, 0) + pending_agent_counts.get(normalized, 0)
             if lane_load < lane_capacity:
-                active_recovery_candidates.append((normalized, display_name))
+                if normalized in failed_lanes:
+                    demoted_fallback_candidates.append((normalized, display_name))
+                else:
+                    active_recovery_candidates.append((normalized, display_name))
             continue
         if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
             continue
@@ -7235,11 +7285,21 @@ def choose_chair_reviewer(
             continue
         if agent_has_dispatchable_primary_work(config, status, display_name, task_map):
             if allow_primary_work_fallback:
-                primary_work_candidates.append((normalized, display_name))
+                if normalized in failed_lanes:
+                    demoted_fallback_candidates.append((normalized, display_name))
+                else:
+                    primary_work_candidates.append((normalized, display_name))
+            continue
+        if normalized in failed_lanes:
+            demoted_candidates.append((normalized, display_name))
             continue
         candidates.append((normalized, display_name))
     if not candidates and allow_primary_work_fallback:
         candidates = primary_work_candidates or active_recovery_candidates
+    if not candidates:
+        # Last resort, so a lane that has recovered still gets the chance to
+        # clear its record by succeeding.
+        candidates = demoted_candidates or demoted_fallback_candidates
     if not candidates:
         return None
     rotation_index = int(state.setdefault("chair_review", {}).get("rotation_index", 0) or 0)
@@ -7373,6 +7433,10 @@ def queue_chair_review(
             status, approval_state, state
         )
         chair_state["last_operational_review_at"] = utc_now()
+    briefed_approval_ids = chair_briefed_approval_ids(approval_state)
+    # Part of the watermark: a pending approval this briefing did not list has
+    # not been looked at yet, however old it is.
+    chair_state["last_briefed_approval_ids"] = briefed_approval_ids
     chair_state["active_review"] = {
         "agent_id": agent_id,
         "agent": display_name,
@@ -7382,6 +7446,7 @@ def queue_chair_review(
         "markdown_path": str(markdown_path),
         "json_path": str(json_path),
         "target_files": list(queue_payload["target_files"]),
+        "briefed_approval_ids": briefed_approval_ids,
     }
     write_activity_log(
         config,
@@ -7430,6 +7495,7 @@ def validate_chair_review_context(
     approval_state: dict[str, Any],
     config: dict[str, Any] | None = None,
     status: dict[str, Any] | None = None,
+    briefed_approval_ids: Iterable[str] | None = None,
 ) -> str | None:
     if reason == "approval_triage":
         if payload.get("provider_actions"):
@@ -7439,6 +7505,12 @@ def validate_chair_review_context(
             for item in pending_approval_items(approval_state)
             if str(item.get("approval_id") or "").strip()
         ]
+        if briefed_approval_ids is not None:
+            # Only what the chair was shown and is still pending. Approvals that
+            # arrived after dispatch, or past the briefing limit, belong to the
+            # next round; demanding them here rejected every packet under load.
+            briefed = {str(approval_id).strip() for approval_id in briefed_approval_ids}
+            pending_ids = [approval_id for approval_id in pending_ids if approval_id in briefed]
         if pending_ids:
             action_ids = {
                 str(action.get("approval_id") or "").strip()
@@ -8942,6 +9014,45 @@ def _chair_review_active_worker(
     return None
 
 
+def record_chair_lane_failure(chair_state: dict[str, Any], agent_id: str, event_type: str) -> None:
+    """Remember which lane a failed chair review ran on.
+
+    failure_streak counts failures of the chair as a whole, so it can only slow
+    retries down; it cannot steer them. choose_chair_reviewer reads this record
+    to stop handing the next review to the lane that just failed one.
+    """
+    normalized = normalize_agent_id(agent_id) or agent_id.strip()
+    if not normalized:
+        return
+    failures = chair_state.get("lane_failures")
+    if not isinstance(failures, dict):
+        failures = chair_state["lane_failures"] = {}
+    previous = failures.get(normalized) if isinstance(failures.get(normalized), dict) else {}
+    failures[normalized] = {
+        "count": int(previous.get("count") or 0) + 1,
+        "last_failed_at": utc_now(),
+        "last_failure": event_type,
+    }
+
+
+def clear_chair_lane_failure(chair_state: dict[str, Any], agent_id: str) -> None:
+    failures = chair_state.get("lane_failures")
+    if not isinstance(failures, dict):
+        return
+    failures.pop(normalize_agent_id(agent_id) or agent_id.strip(), None)
+
+
+def chair_failed_lanes(state: dict[str, Any]) -> set[str]:
+    failures = (state.get("chair_review") or {}).get("lane_failures")
+    if not isinstance(failures, dict):
+        return set()
+    return {
+        str(lane)
+        for lane, record in failures.items()
+        if isinstance(record, dict) and int(record.get("count") or 0) > 0
+    }
+
+
 def refresh_chair_review_state(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -8988,6 +9099,7 @@ def refresh_chair_review_state(
         streak = int(chair_state.get("failure_streak") or 0) + 1
         chair_state["failure_streak"] = streak
         chair_state["active_review"] = None
+        record_chair_lane_failure(chair_state, str(active.get("agent_id") or ""), event_type)
         # A failed review still consumed a cadence slot, and the watermark set at
         # dispatch already records that the chair looked. Setting the ordinary
         # cooldown here rather than clearing it is what governs retries: the
@@ -9057,6 +9169,9 @@ def refresh_chair_review_state(
                 approval_state=safe_load_approval_state(config),
                 config=config,
                 status=load_status(config),
+                # Absent on reviews queued before this field existed; those keep
+                # the old all-pending rule rather than guessing what was shown.
+                briefed_approval_ids=active.get("briefed_approval_ids"),
             )
         missing_outputs = missing_declared_outputs(active.get("target_files") or [markdown_path, json_path])
         if missing_outputs:
@@ -9109,6 +9224,7 @@ def refresh_chair_review_state(
         chair_state["last_reason"] = active.get("reason")
         chair_state["last_decision"] = payload
         chair_state["failure_streak"] = 0
+        clear_chair_lane_failure(chair_state, str(active.get("agent_id") or ""))
         # Approvals bypass the cooldown as fresh signals, so a successful one must
         # neither extend nor clear it: extending let back-to-back approvals starve
         # an already-due blocked_task_triage, and clearing would drop a live failure backoff.
