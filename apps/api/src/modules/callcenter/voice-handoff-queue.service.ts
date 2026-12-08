@@ -69,6 +69,7 @@ export class VoiceHandoffQueueService {
       priority: input.priority ?? "normal",
       reason: input.reason,
       status: "queued",
+      handoffStatus: "queued",
       assignedAgentId: null,
       targetKind: input.targetKind ?? "human_queue",
       target: input.target ?? "ops-default-queue",
@@ -560,6 +561,18 @@ export class VoiceHandoffQueueService {
       item.status = "completed";
       return item;
     });
+  }
+
+  /** Generic atomic read-modify-write helper for coordinator takeover / cancel / media ack. */
+  async mutateItemWith<T>(
+    handoffId: string,
+    change: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<{ result: T; next: HandoffQueueItem | null }>,
+    executor?: QueueExecutor,
+  ): Promise<T> {
+    return this.updateWithResult(handoffId, change, executor);
   }
 
   private async updateWithResult<T>(

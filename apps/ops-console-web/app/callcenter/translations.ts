@@ -11,6 +11,7 @@ export const aiAssistCopy = {
     subtitleAssist:
       "AI 正在聽這通電話並即時填單，請核對後送出；錯的欄位直接修改。",
     sourceHandoff: "AI 語音轉接",
+    authoritativeReceiptsTitle: "系統權威執行紀錄 (Receipts)",
     sourceAssist: "AI 旁聽中",
     extractorLlm: "AI 模型",
     extractorRules: "規則擷取",
@@ -76,6 +77,7 @@ export const aiAssistCopy = {
     subtitleAssist:
       "The AI is listening to this call and filling the booking. Check it, fix what is wrong, then submit.",
     sourceHandoff: "AI voice handoff",
+    authoritativeReceiptsTitle: "Authoritative System Receipts",
     sourceAssist: "AI listening",
     extractorLlm: "AI model",
     extractorRules: "Rule extraction",

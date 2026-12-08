@@ -17,7 +17,11 @@ export interface VoiceCallMetricRecord {
   brandId: string;
   language: string; // "zh-TW", "nan", "hak", etc.
   product: string; // e.g. "ordinary_taxi"
-  noiseCondition?: "clean" | "moderate_noise" | "heavy_street_noise" | undefined;
+  noiseCondition?:
+    | "clean"
+    | "moderate_noise"
+    | "heavy_street_noise"
+    | undefined;
   bookingRole?: "self" | "proxy" | undefined;
   routeProfileVersion: number;
   policyVersion: string;
@@ -31,7 +35,12 @@ export interface VoiceCallMetricRecord {
 
   // Dialog & Intent
   intentDiscernible: boolean;
-  expressedIntent?: "new_booking" | "query" | "other" | "unsupported" | undefined;
+  expressedIntent?:
+    | "new_booking"
+    | "query"
+    | "other"
+    | "unsupported"
+    | undefined;
   isSupportedBusinessNeed: boolean;
   unrecognizedIntent?: boolean | undefined;
   noAudioDetected?: boolean | undefined;
@@ -252,7 +261,13 @@ export interface CallbackRecordForSla {
   dueAt: string;
   scheduledAt?: string | null | undefined;
   completedAt?: string | null | undefined;
-  status: "pending" | "claimed" | "in_progress" | "completed" | "cancelled" | "unreachable";
+  status:
+    | "pending"
+    | "claimed"
+    | "in_progress"
+    | "completed"
+    | "cancelled"
+    | "unreachable";
   timeToFirstContactSeconds?: number | undefined;
 }
 
@@ -420,8 +435,7 @@ export class VoiceBookingMetricsService {
     // 分母: 已表達支持範圍新叫車意圖的通話
     // 意圖確立後的掛斷、工具失敗、轉接均留在分母；乘客拒絕確認另分組
     const expressedBookingIntentCalls = callsEnteredAi.filter(
-      (r) =>
-        r.expressedIntent === "new_booking" && r.isSupportedBusinessNeed,
+      (r) => r.expressedIntent === "new_booking" && r.isSupportedBusinessNeed,
     );
     const validBookingIntakes = expressedBookingIntentCalls.filter((r) => {
       if (r.bookingIntakeCompleted !== true) return false;
@@ -551,7 +565,8 @@ export class VoiceBookingMetricsService {
     const allIngressHumanCalls = realCalls.filter(
       (r) =>
         r.requiredHumanIntervention === true ||
-        (Boolean(r.humanInterventionSource) && r.humanInterventionSource !== "none"),
+        (Boolean(r.humanInterventionSource) &&
+          r.humanInterventionSource !== "none"),
     );
     const preAiTriage = allIngressHumanCalls.filter(
       (r) => r.humanInterventionSource === "pre_ai_triage",
@@ -617,7 +632,8 @@ export class VoiceBookingMetricsService {
     // 13. Metric 10: 每筆成功派車成本
     // 需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差
     let costPerSuccessfulDispatchValue: number | null = null;
-    let dispatchCostStatus: "settled" | "pending_observation_window" = "settled";
+    let dispatchCostStatus: "settled" | "pending_observation_window" =
+      "settled";
     let pendingReason: string | undefined = undefined;
 
     if (!filter.observationWindowClosed) {
@@ -633,7 +649,8 @@ export class VoiceBookingMetricsService {
     } else {
       dispatchCostStatus = "settled";
       costPerSuccessfulDispatchValue = null;
-      pendingReason = "Zero successful dispatches in finalized observation window.";
+      pendingReason =
+        "Zero successful dispatches in finalized observation window.";
     }
 
     return {
@@ -1209,7 +1226,9 @@ export class VoiceBookingMetricsService {
           totalCallCost: 0,
           requiredHumanIntervention: true,
           humanInterventionSource:
-            adm.outcome === "overflow" ? "capacity_overflow" : "provider_failure",
+            adm.outcome === "overflow"
+              ? "capacity_overflow"
+              : "provider_failure",
         });
         continue;
       }
@@ -1253,14 +1272,29 @@ export class VoiceBookingMetricsService {
         (sum, u) => sum + (u.actualCost ?? u.estimatedCost ?? 0),
         0,
       );
-      const hasUnverified = usages.some((u) => u.estimatedCost === 0 && u.actualCost === null);
+      const hasUnverified = usages.some(
+        (u) => u.estimatedCost === 0 && u.actualCost === null,
+      );
 
-      const createIntent =
-        typeof this.repository.findActiveCreateIntent === "function"
-          ? await this.repository.findActiveCreateIntent(session.voiceSessionId)
-          : null;
       let confirmation: VoiceConfirmationRecord | null = null;
+      let createIntent = null;
+      if (typeof this.repository.listSessionIntents === "function") {
+        const intents = await this.repository.listSessionIntents(
+          session.voiceSessionId,
+        );
+        createIntent =
+          intents.find((i) => i.action === "create_owned_order") ??
+          intents[0] ??
+          null;
+      }
       if (
+        typeof (this.repository as any).findActiveSessionConfirmation ===
+        "function"
+      ) {
+        confirmation = await (
+          this.repository as any
+        ).findActiveSessionConfirmation(session.voiceSessionId);
+      } else if (
         createIntent &&
         typeof (this.repository as any).findActiveConfirmation === "function"
       ) {
@@ -1272,7 +1306,9 @@ export class VoiceBookingMetricsService {
       }
       const handoff =
         typeof this.repository.findActiveHandoffForSession === "function"
-          ? await this.repository.findActiveHandoffForSession(session.voiceSessionId)
+          ? await this.repository.findActiveHandoffForSession(
+              session.voiceSessionId,
+            )
           : null;
 
       const isConfirmed =
@@ -1287,13 +1323,16 @@ export class VoiceBookingMetricsService {
 
       let playbackAckReceived = false;
       if (typeof (this.repository as any).listSessionEvents === "function") {
-        const events = await (this.repository as any).listSessionEvents(session.voiceSessionId);
+        const events = await (this.repository as any).listSessionEvents(
+          session.voiceSessionId,
+        );
         playbackAckReceived =
           Array.isArray(events) &&
           events.some(
             (e: any) =>
               e.eventType === "playback_terminal" &&
-              (e.payload?.playbackStatus === "ack" || e.payload?.status === "ack"),
+              (e.payload?.playbackStatus === "ack" ||
+                e.payload?.status === "ack"),
           );
       }
 
@@ -1312,11 +1351,14 @@ export class VoiceBookingMetricsService {
           : "new_booking";
 
       let driverAccepted = false;
-      let dispatchFailureReason: VoiceCallMetricRecord["dispatchFailureReason"] = undefined;
+      let dispatchFailureReason: VoiceCallMetricRecord["dispatchFailureReason"] =
+        undefined;
       if (isCommitted) {
         const reservations =
           typeof this.repository.findActiveReservationsForOrder === "function"
-            ? await this.repository.findActiveReservationsForOrder(session.callId)
+            ? await this.repository.findActiveReservationsForOrder(
+                session.callId,
+              )
             : [];
         if (reservations.length > 0) {
           driverAccepted = true;
@@ -1357,7 +1399,9 @@ export class VoiceBookingMetricsService {
         driverAccepted,
         dispatchFailureReason,
         handoffRequired: Boolean(handoff),
-        handoffOccurred: session.dialogState === "human_controlled" || session.controlOwner === "human",
+        handoffOccurred:
+          session.dialogState === "human_controlled" ||
+          session.controlOwner === "human",
         handoffSucceeded: session.outcome === "human_handoff",
         totalCallCost: Number(callCost.toFixed(6)),
         hasUnverifiedCostItems: hasUnverified,

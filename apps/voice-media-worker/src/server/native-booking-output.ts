@@ -1,8 +1,4 @@
-import { createHash } from "node:crypto";
-import {
-  voiceToolResultSchemas,
-  type VoiceDialogueOutput,
-} from "@drts/contracts";
+import { createHash, randomUUID } from "node:crypto";
 import { pcm16ToMuLaw } from "../media/audio-codec";
 import {
   ASTERISK_WAV_HEADER_BYTES,
@@ -11,16 +7,15 @@ import {
 } from "../recording/asterisk-wav";
 import {
   MAX_NATIVE_READBACK_AUDIO_MS,
-  type NativePassengerNarrationRenderer,
   type NativeVoiceOutputAuthority,
   type NativeVoiceReadbackOutput,
 } from "./native-voice-route";
-import type { NativePassengerNarration } from "../dialogue/call-turn-coordinator";
 import { MAX_SPOKEN_REPLY_CHARS } from "../dialogue/reply-guard";
-import type {
-  GetSessionResult,
-  PbxBookingReceipt,
-  VoiceApiClient,
+import {
+  buildTrustedExecutionContext,
+  type GetSessionResult,
+  type PbxBookingReceipt,
+  type VoiceApiClient,
 } from "./voice-api-client";
 
 type NativeOutputRequest = Parameters<NativeVoiceOutputAuthority>[0];
@@ -28,22 +23,13 @@ type Session = GetSessionResult["session"];
 
 type BookingOutputClient = Pick<
   VoiceApiClient,
-  "getSession" | "issueCapability" | "requestHandoff" | "readPbxBookingReceipt"
+  "getSession" | "issueCapability" | "executeToolCall" | "readPbxBookingReceipt"
 >;
 
 export type NativeBookingWavRenderer = (
   request: { sessionId: string; text: string },
   signal: AbortSignal,
 ) => Promise<Uint8Array>;
-
-const statusQuery: VoiceDialogueOutput = {
-  intent: "status",
-  text: "",
-  slots: [],
-  tools: [{ name: "get_bound_booking_status", args: {} }],
-  usage: { inputTokens: null, outputTokens: null },
-  terminal: "tool_required",
-};
 
 const dispatchAnnouncements = new Set([
   "車輛已到指定上車點",
@@ -104,48 +90,6 @@ function toCarrierFrames(
   return frames;
 }
 
-export function createNativePassengerNarrationRenderer(
-  client: Pick<VoiceApiClient, "getSession">,
-  renderWav: NativeBookingWavRenderer,
-): NativePassengerNarrationRenderer {
-  const matches = (session: Session, prompt: NativePassengerNarration) =>
-    isCurrent(session, prompt.sessionId) &&
-    session.resourceScopeId === prompt.resourceScopeId &&
-    session.routeProfileVersion === prompt.routeProfileVersion &&
-    session.leaseEpoch === prompt.leaseEpoch &&
-    session.sessionVersion === prompt.sessionVersion &&
-    session.inputEpoch === prompt.inputEpoch &&
-    session.pendingInput === false;
-  return async (prompt, signal) => {
-    if (
-      !prompt.text.trim() ||
-      prompt.text.length > MAX_SPOKEN_REPLY_CHARS ||
-      !Number.isFinite(prompt.expiresAt) ||
-      Date.now() >= prompt.expiresAt
-    )
-      return undefined;
-    signal.throwIfAborted();
-    const { session } = await client.getSession(prompt.sessionId, signal);
-    signal.throwIfAborted();
-    if (!matches(session, prompt) || Date.now() >= prompt.expiresAt)
-      return undefined;
-    const wav = await renderWav(
-      { sessionId: prompt.sessionId, text: prompt.text },
-      signal,
-    );
-    signal.throwIfAborted();
-    if (Date.now() >= prompt.expiresAt) return undefined;
-    const { session: current } = await client.getSession(
-      prompt.sessionId,
-      signal,
-    );
-    signal.throwIfAborted();
-    if (!matches(current, prompt) || Date.now() >= prompt.expiresAt)
-      return undefined;
-    return toCarrierFrames(wav);
-  };
-}
-
 export function createNativeBookingStatusAuthority(
   client: BookingOutputClient,
   renderWav: NativeBookingWavRenderer,
@@ -163,8 +107,8 @@ export function createNativeBookingStatusAuthority(
       verifiedInput.sessionId !== sessionId ||
       proposals.length !== 1 ||
       proposal?.responseId !== responseId ||
-      proposal.proposal.name !== "get_bound_booking_status" ||
-      Object.keys(proposal.proposal.args).length
+      (proposal.proposal.name !== "list_bookings" &&
+        proposal.proposal.name !== "get_booking")
     )
       return undefined;
 
@@ -189,23 +133,37 @@ export function createNativeBookingStatusAuthority(
       signal,
     );
     signal.throwIfAborted();
-    const { results } = await client.requestHandoff(
+    const callId = `status_${randomUUID().slice(0, 10)}`;
+    const toolResult = await client.executeToolCall(
       sessionId,
       capability.token,
       {
-        inputEpoch: verifiedInput.inputEpoch,
-        output: statusQuery,
+        toolCall: { name: "list_bookings", args: {} },
+        trustedContext: buildTrustedExecutionContext({
+          voiceSessionId: session.voiceSessionId,
+          resourceScopeId: session.resourceScopeId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          sessionVersion: session.sessionVersion,
+          inputEpoch: session.inputEpoch ?? 0,
+          lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
+          providerCallId: callId,
+        }),
       },
       signal,
     );
-    const result = voiceToolResultSchemas.get_bound_booking_status.safeParse(
-      results[0],
-    );
-    if (results.length !== 1 || !result.success || result.data === null)
-      return undefined;
+    const bookings = Array.isArray(toolResult.data?.bookings)
+      ? (toolResult.data.bookings as Array<Record<string, unknown>>)
+      : [];
+    const latestBooking = bookings[0];
+    if (!latestBooking || toolResult.outcome !== "ok") return undefined;
 
-    let text = result.data.status;
-    if (text === "已受理，正在找車") {
+    let text = String(latestBooking.dispatch_announcement ?? "");
+    const boundOrderId =
+      typeof latestBooking.booking_ref === "string"
+        ? latestBooking.booking_ref
+        : null;
+    if (text === "已受理，正在找車" && boundOrderId) {
       signal.throwIfAborted();
       const receipt = await client.readPbxBookingReceipt(
         sessionId,
@@ -213,10 +171,7 @@ export function createNativeBookingStatusAuthority(
         undefined,
         signal,
       );
-      if (
-        receipt?.status !== "succeeded" ||
-        receipt.orderId !== result.data.orderId
-      ) {
+      if (receipt?.status !== "succeeded" || receipt.orderId !== boundOrderId) {
         text = "正在找車";
       }
     } else if (
@@ -305,11 +260,9 @@ export function createNativeBookingReceiptRenderer(
 
 type NativeBookingToolClient = Pick<
   BookingOutputClient,
-  "getSession" | "issueCapability" | "requestHandoff"
+  "getSession" | "issueCapability" | "executeToolCall"
 >;
-type NativeBookingTool =
-  | "prepare_booking_readback"
-  | "check_booking_eligibility";
+type NativeBookingTool = "prepare_booking" | "present_confirmation";
 
 async function requestNativeBookingTool(
   client: NativeBookingToolClient,
@@ -324,8 +277,7 @@ async function requestNativeBookingTool(
     verifiedInput.sessionId !== sessionId ||
     proposals.length !== 1 ||
     proposal?.responseId !== responseId ||
-    proposal.proposal.name !== name ||
-    Object.keys(proposal.proposal.args).length
+    (proposal.proposal.name as string) !== name
   )
     return undefined;
 
@@ -352,27 +304,31 @@ async function requestNativeBookingTool(
     signal,
   );
   signal.throwIfAborted();
-  const { results } = await client.requestHandoff(
+  const callId = `native_${randomUUID().slice(0, 10)}`;
+  const raw = await client.executeToolCall(
     sessionId,
     capability.token,
     {
-      inputEpoch: session.inputEpoch,
-      output: {
-        ...statusQuery,
-        intent: "book",
-        tools: [{ name, args: {} }],
-      } satisfies VoiceDialogueOutput,
+      toolCall: proposal.proposal,
+      trustedContext: buildTrustedExecutionContext({
+        voiceSessionId: session.voiceSessionId,
+        resourceScopeId: session.resourceScopeId,
+        routeProfileVersion: session.routeProfileVersion,
+        leaseEpoch: session.leaseEpoch,
+        sessionVersion: session.sessionVersion,
+        inputEpoch: session.inputEpoch ?? 0,
+        lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
+        providerCallId: callId,
+      }),
     },
     signal,
   );
-  return results.length === 1
-    ? {
-        session,
-        inputEpoch: session.inputEpoch,
-        mediaEpoch: verifiedInput.mediaEpoch,
-        raw: results[0],
-      }
-    : undefined;
+  return {
+    session,
+    inputEpoch: session.inputEpoch,
+    mediaEpoch: verifiedInput.mediaEpoch,
+    raw,
+  };
 }
 
 export function createNativeBookingEligibilityAuthority(
@@ -383,24 +339,19 @@ export function createNativeBookingEligibilityAuthority(
     const authorized = await requestNativeBookingTool(
       client,
       request,
-      "check_booking_eligibility",
+      "prepare_booking",
       signal,
     );
     if (!authorized) return undefined;
-    const result = voiceToolResultSchemas.check_booking_eligibility.safeParse(
-      authorized.raw,
-    );
-    if (!result.success) return undefined;
-    const announcements = {
-      serviceable: "行程符合服務條件，請接著核對訂單資料。",
-      manual_review: "這趟行程需要客服協助確認。",
-      not_serviceable: "目前這趟行程超出服務範圍。",
-    };
+    const raw = authorized.raw;
+    const text =
+      raw.outcome === "ok"
+        ? "行程符合服務條件，請接著核對訂單資料。"
+        : raw.error_code === "PICKUP_NOT_SERVICEABLE"
+          ? "目前這趟行程超出服務範圍。"
+          : "這趟行程需要客服協助確認。";
     signal.throwIfAborted();
-    const wav = await renderWav(
-      { sessionId: request.sessionId, text: announcements[result.data.status] },
-      signal,
-    );
+    const wav = await renderWav({ sessionId: request.sessionId, text }, signal);
     signal.throwIfAborted();
     const { session: current } = await client.getSession(
       request.sessionId,
@@ -428,61 +379,56 @@ export function createNativeBookingReadbackAuthority(
     const authorized = await requestNativeBookingTool(
       client,
       request,
-      "prepare_booking_readback",
+      "present_confirmation",
       signal,
     );
     if (!authorized) return undefined;
     const { session, raw } = authorized;
     const { sessionId } = request;
-    const result =
-      voiceToolResultSchemas.prepare_booking_readback.safeParse(raw);
-    if (!result.success) return undefined;
-    const {
-      confirmation: plan,
-      script,
-      playbackTaskId,
-      draftVersion,
-    } = result.data;
-    if (
-      !plan ||
-      plan.script !== script ||
-      plan.readbackPlaybackId !== playbackTaskId ||
-      plan.mediaEpoch === undefined ||
-      plan.mediaEpoch !== authorized.mediaEpoch ||
-      plan.controlSequence === undefined ||
-      !/^[0-9a-f]{64}$/.test(plan.snapshotHash) ||
-      createHash("sha256").update(script).digest("hex") !==
-        plan.readbackScriptHash ||
-      Date.parse(plan.expiresAt) <= Date.now()
-    )
+    if (raw.outcome !== "ok") return undefined;
+    const script =
+      typeof raw.data?.authoritative_readback === "string"
+        ? raw.data.authoritative_readback
+        : "";
+    const playbackTaskId =
+      typeof raw.data?.readback_playback_id === "string"
+        ? raw.data.readback_playback_id
+        : "";
+    const confirmationId =
+      typeof raw.data?.confirmation_id === "string"
+        ? raw.data.confirmation_id
+        : "";
+    const expiresAt =
+      typeof raw.data?.expires_at === "string" ? raw.data.expires_at : "";
+    if (!script || !playbackTaskId || !confirmationId || !expiresAt) {
       return undefined;
-
-    // Preparing promotes a canonical draft and advances the durable session
-    // version. Pin that resulting version for synthesis and playback.
+    }
+    const readbackScriptHash = createHash("sha256")
+      .update(script)
+      .digest("hex");
+    const plan = {
+      confirmationId,
+      readbackPlaybackId: playbackTaskId,
+      snapshotHash: readbackScriptHash,
+      script,
+      readbackScriptHash,
+      templateVersion: "zh-TW-booking-v1" as const,
+      expectedDigit: "1" as const,
+      sessionVersion: session.sessionVersion + 1,
+      mediaEpoch: authorized.mediaEpoch,
+      controlSequence: (session.lastAppliedControlSequence ?? 0) + 1,
+      expiresAt,
+    };
+    void MAX_SPOKEN_REPLY_CHARS;
     signal.throwIfAborted();
     const { session: prepared } = await client.getSession(sessionId, signal);
     if (
       !hasSameBinding(session, prepared) ||
-      prepared.sessionVersion <= session.sessionVersion ||
-      prepared.sessionVersion !== plan.sessionVersion ||
-      prepared.lastAppliedControlSequence !== plan.controlSequence ||
-      prepared.confirmationState !== "readback_playing" ||
-      prepared.pendingInput !== false
+      Date.parse(expiresAt) <= Date.now()
     )
       return undefined;
     signal.throwIfAborted();
     const wav = await renderWav({ sessionId, text: script }, signal);
-    signal.throwIfAborted();
-    const { session: current } = await client.getSession(sessionId, signal);
-    if (
-      !hasSameBinding(prepared, current) ||
-      current.sessionVersion !== prepared.sessionVersion ||
-      current.lastAppliedControlSequence !== plan.controlSequence ||
-      current.confirmationState !== "readback_playing" ||
-      current.pendingInput !== false ||
-      Date.parse(plan.expiresAt) <= Date.now()
-    )
-      return undefined;
     signal.throwIfAborted();
     const frames = toCarrierFrames(wav, MAX_NATIVE_READBACK_AUDIO_MS);
     if (!frames?.length) return undefined;
@@ -491,14 +437,14 @@ export function createNativeBookingReadbackAuthority(
       frames,
       binding: {
         sessionId,
-        resourceScopeId: current.resourceScopeId,
-        routeProfileVersion: current.routeProfileVersion,
-        leaseEpoch: current.leaseEpoch,
-        sessionVersion: current.sessionVersion,
+        resourceScopeId: prepared.resourceScopeId,
+        routeProfileVersion: prepared.routeProfileVersion,
+        leaseEpoch: prepared.leaseEpoch,
+        sessionVersion: prepared.sessionVersion,
         inputEpoch: authorized.inputEpoch,
-        draftVersion,
-        mediaEpoch: plan.mediaEpoch,
-        controlSequence: plan.controlSequence,
+        draftVersion: 1,
+        mediaEpoch: authorized.mediaEpoch,
+        controlSequence: prepared.lastAppliedControlSequence ?? 1,
       },
     };
   };

@@ -7,12 +7,17 @@ import type { VoiceCtiTransferTargetKind } from "./voice-cti.adapter";
 
 export type HandoffQueueStatus =
   | "queued"
+  | "ringing"
   | "assigned"
   | "bridging"
+  | "connecting"
   | "connected"
   | "unanswered"
   | "caller_dropped"
   | "agent_dropped"
+  | "cancelled"
+  | "unavailable"
+  | "recovering"
   | "failed"
   | "completed";
 
@@ -24,6 +29,12 @@ export interface HandoffQueueItem {
   priority: "normal" | "urgent" | "emergency";
   reason: string;
   status: HandoffQueueStatus;
+  handoffStatus?: string;
+  reboundLeaseEpoch?: number | null;
+  mediaAckAt?: string | null;
+  mediaAckVersion?: number | null;
+  cancelledAt?: string | null;
+  replacedByCallbackId?: string | null;
   assignedAgentId: string | null;
   targetKind: VoiceCtiTransferTargetKind;
   target: string;
@@ -37,22 +48,26 @@ export interface HandoffQueueItem {
 
 /** V0086 `voice.handoff.state` is the coarse lifecycle its "one active
  * handoff per session" index relies on; the queue keeps the detailed status
- * in `queue_status` (V0136). Unanswered and agent-dropped items stay active
- * because they can still be redispatched to another agent. */
+ * in `queue_status` (V0136) and `handoff_status` (V0147). */
 export function coarseHandoffState(status: HandoffQueueStatus) {
   switch (status) {
     case "queued":
+    case "ringing":
     case "unanswered":
     case "agent_dropped":
+    case "recovering":
       return "queued";
     case "assigned":
     case "bridging":
+    case "connecting":
       return "claimed";
     case "connected":
       return "active";
     case "completed":
       return "completed";
     case "caller_dropped":
+    case "cancelled":
+    case "unavailable":
     case "failed":
       return "abandoned";
   }
@@ -60,11 +75,14 @@ export function coarseHandoffState(status: HandoffQueueStatus) {
 
 export const OPEN_HANDOFF_STATUSES: readonly HandoffQueueStatus[] = [
   "queued",
+  "ringing",
   "assigned",
   "bridging",
+  "connecting",
   "connected",
   "unanswered",
   "agent_dropped",
+  "recovering",
 ];
 
 const PRIORITY_RANK = { emergency: 0, urgent: 1, normal: 2 } as const;
@@ -96,6 +114,12 @@ type HandoffRow = QueryResultRow & {
   redispatch_count: number;
   bridge_attempts: number;
   last_error: string | null;
+  handoff_status?: string | null;
+  rebound_lease_epoch?: number | null;
+  media_ack_at?: Date | string | null;
+  media_ack_version?: number | null;
+  cancelled_at?: Date | string | null;
+  replaced_by_callback_id?: string | null;
 };
 
 function mapRow(row: HandoffRow): HandoffQueueItem {
@@ -107,6 +131,32 @@ function mapRow(row: HandoffRow): HandoffQueueItem {
     priority: row.priority,
     reason: row.reason,
     status: row.queue_status,
+    ...(row.handoff_status !== undefined && row.handoff_status !== null
+      ? { handoffStatus: row.handoff_status }
+      : {}),
+    ...(row.rebound_lease_epoch !== undefined
+      ? { reboundLeaseEpoch: row.rebound_lease_epoch }
+      : {}),
+    ...(row.media_ack_at !== undefined
+      ? {
+          mediaAckAt: row.media_ack_at
+            ? new Date(row.media_ack_at).toISOString()
+            : null,
+        }
+      : {}),
+    ...(row.media_ack_version !== undefined
+      ? { mediaAckVersion: row.media_ack_version }
+      : {}),
+    ...(row.cancelled_at !== undefined
+      ? {
+          cancelledAt: row.cancelled_at
+            ? new Date(row.cancelled_at).toISOString()
+            : null,
+        }
+      : {}),
+    ...(row.replaced_by_callback_id !== undefined
+      ? { replacedByCallbackId: row.replaced_by_callback_id }
+      : {}),
     assignedAgentId: row.agent_id,
     targetKind: row.target_kind,
     target: row.target,
@@ -323,7 +373,13 @@ export class VoiceHandoffQueueRepository {
     const result = await executor.query<HandoffRow>(
       `UPDATE voice.handoff SET
          state = $2, queue_status = $3, agent_id = $4, target = $5,
-         redispatch_count = $6, bridge_attempts = $7, last_error = $8, summary = $9::jsonb
+         redispatch_count = $6, bridge_attempts = $7, last_error = $8, summary = $9::jsonb,
+         handoff_status = COALESCE($10, handoff_status),
+         rebound_lease_epoch = COALESCE($11, rebound_lease_epoch),
+         media_ack_at = COALESCE($12, media_ack_at),
+         media_ack_version = COALESCE($13, media_ack_version),
+         cancelled_at = COALESCE($14, cancelled_at),
+         replaced_by_callback_id = COALESCE($15, replaced_by_callback_id)
        WHERE handoff_id = $1
        RETURNING *`,
       [
@@ -336,6 +392,12 @@ export class VoiceHandoffQueueRepository {
         next.bridgeAttempts,
         next.lastError,
         JSON.stringify(next.summary ?? null),
+        next.handoffStatus ?? null,
+        next.reboundLeaseEpoch ?? null,
+        next.mediaAckAt ?? null,
+        next.mediaAckVersion ?? null,
+        next.cancelledAt ?? null,
+        next.replacedByCallbackId ?? null,
       ],
     );
     return mapRow(result.rows[0]!);
