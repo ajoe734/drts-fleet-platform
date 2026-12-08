@@ -126,7 +126,9 @@ const PURGE_RECEIPT_SCAN_PAGE_LIMIT = 200;
  */
 const MAX_PURGE_RECEIPT_SCAN_PAGES = 50;
 
-const DIALOG_STATE_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
+export const DIALOG_STATE_TRANSITIONS: Readonly<
+  Record<string, readonly string[]>
+> = {
   admitted: [
     "greeting",
     "collecting",
@@ -137,6 +139,7 @@ const DIALOG_STATE_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
   greeting: [
     "collecting",
     "resolving",
+    "reporting",
     "handoff_wait",
     "handoff_pending",
     "closed",
@@ -210,6 +213,9 @@ const DIALOG_STATE_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
   ],
   handoff_pending: [
     "collecting",
+    "resolving",
+    "confirming",
+    "reporting",
     "connecting",
     "human_controlled",
     "callback_pending",
