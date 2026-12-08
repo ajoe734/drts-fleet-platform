@@ -1,5 +1,8 @@
 import { Injectable } from "@nestjs/common";
-import type { VoiceCapabilityTokenClaims } from "@drts/contracts";
+import type {
+  VoiceCapabilityTokenClaims,
+  VoiceIdentityGrant,
+} from "@drts/contracts";
 
 import { assertVoiceCapabilityScope } from "../../common/auth";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -189,5 +192,70 @@ export class VoiceBookingAuthorizationService {
       claims.resourceScopeId,
     );
     return orderId ? { orderId } : null;
+  }
+
+  /**
+   * Fails closed unless `orderId` is either:
+   * (1) legitimately owned by this voice session via succeeded receipt / link, OR
+   * (2) covered by an active, unexpired, unrevoked `VoiceIdentityGrant` with
+   *     `"booking_access"` scope (never `callback_contact` alone, never ANI alone,
+   *     never trusting model `verified: true` or `linked_order_id`).
+   */
+  async assertAuthorizedOrderAccess(
+    voiceSessionId: string,
+    resourceScopeId: string,
+    orderId: string,
+    grant?: VoiceIdentityGrant | null,
+    nowMs = Date.now(),
+  ): Promise<{ orderId: string; grantedBy: "session" | "identity_grant" }> {
+    const ownedOrderIds = await this.listAuthorizedOrderIds(
+      voiceSessionId,
+      resourceScopeId,
+    );
+    if (ownedOrderIds.includes(orderId)) {
+      return { orderId, grantedBy: "session" };
+    }
+    if (grant && grant.voiceSessionId === voiceSessionId) {
+      if (grant.revokedAt !== null) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_GRANT_REVOKED",
+          "Identity grant has been revoked.",
+        );
+      }
+      if (
+        !Number.isFinite(Date.parse(grant.expiresAt)) ||
+        Date.parse(grant.expiresAt) <= nowMs
+      ) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_GRANT_EXPIRED",
+          "Identity grant has expired.",
+        );
+      }
+      if (!grant.allowedScopes.includes("booking_access")) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_SCOPE_DENIED",
+          "Identity grant does not authorize booking access.",
+        );
+      }
+      if (
+        grant.boundBookingRefs.length > 0 &&
+        !grant.boundBookingRefs.includes(orderId)
+      ) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_RESOURCE_NOT_ACCESSIBLE",
+          "Requested order is outside the authorized booking grant.",
+        );
+      }
+      return { orderId, grantedBy: "identity_grant" };
+    }
+    throw new ApiRequestError(
+      403,
+      "VOICE_RESOURCE_NOT_ACCESSIBLE",
+      "Caller is not authorized to access this order.",
+    );
   }
 }
