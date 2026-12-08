@@ -358,11 +358,15 @@ async function main(
   // events onto a per-session `NativeVoiceCallRoute` (see
   // ./server/native-voice-route.ts's own doc). `options.
   // nativeVoiceDuplexSessionFactory` is `undefined` in every real
-  // invocation of `main()` today, so `attachNativeVoiceCallBridge` always
-  // returns its no-op bridge here regardless of
-  // `nativeVoiceRouteDecision.enabled` -- the existing ASR/TTS
-  // `VoiceSessionComposer` path above stays the only route for every
-  // session.
+  // invocation of `main()` today, but (VOICE-LLM-REDESIGN-20261207 F01)
+  // `composeNativeVoiceDuplexSessionFactory` below falls back to the
+  // `hostedAccess` it builds from `createRuntimeHostedNativeVoiceAccess`, so
+  // `attachNativeVoiceCallBridge` only returns its no-op bridge when neither
+  // an injected factory nor a configured hosted provider account
+  // (`VOICE_NATIVE_ROUTE_ENABLED`/`VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED`
+  // plus the matching provider key) is present -- the existing ASR/TTS
+  // `VoiceSessionComposer` path above is the fallback route whenever that
+  // native composition is unavailable, not unconditionally.
   const nativeVoiceRouteDecision = composeNativeVoiceRoute();
   const hostedAccessAbortController = new AbortController();
   const hostedAccess = createRuntimeHostedNativeVoiceAccess(
