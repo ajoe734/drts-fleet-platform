@@ -1,0 +1,43 @@
+{
+  "subject": "apps/voice-media-worker/src/server/native-voice-route.ts",
+  "sha": "f9ce8667831d729ad844510eee87c0a773b56713",
+  "source_sha256": "f46fa9b2a3299492c5f4b5ac3f42984e23be0cfc4b18dea0269df3fd7c4bd68b",
+  "runtime": "v24.22.3",
+  "evidence_kind": "production_class_probe_with_mocked_io",
+  "interpretation": "Diagnostic completed; MR and RMR deadlocks are observed failures, not acceptance passes",
+  "scenarios": [
+    {
+      "sequence": "RRM",
+      "started": [
+        "R0",
+        "R1",
+        "M2"
+      ],
+      "submitted": [
+        "R0",
+        "R1",
+        "M2"
+      ],
+      "responses": 1,
+      "pending": 0
+    },
+    {
+      "sequence": "MR",
+      "started": [],
+      "submitted": [],
+      "responses": 0,
+      "pending": 2
+    },
+    {
+      "sequence": "RMR",
+      "started": [
+        "R0"
+      ],
+      "submitted": [
+        "R0"
+      ],
+      "responses": 0,
+      "pending": 2
+    }
+  ]
+}

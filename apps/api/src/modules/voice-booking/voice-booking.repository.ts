@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  type DurableApplicationEvent,
+  type PreparedProposal,
+  type VoiceOperationReceiptView,
+  type VoiceProposalEffect,
   voiceRecordingContinuationEventSchema,
   type VoiceRecordingContinuationEvent,
 } from "@drts/contracts";
@@ -8,6 +12,7 @@ import { Injectable, Logger, Optional } from "@nestjs/common";
 import type { PoolClient, QueryResult, QueryResultRow } from "pg";
 
 import { DatabaseService } from "../../common/db";
+import type { VoiceStatePersistencePort } from "./voice-customer-service-ports";
 
 /**
  * Read-side records for the voice-booking runtime schema added in
@@ -1564,6 +1569,7 @@ export class VoiceBookingRepository {
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,'prepared',$21
        )
+       ON CONFLICT (proposal_ref) DO NOTHING
        RETURNING *`,
       [
         input.proposalRef,
@@ -1589,7 +1595,12 @@ export class VoiceBookingRepository {
         input.expiresAt,
       ],
     );
-    return mapProposalRow(res.rows[0]!);
+    if (res.rows[0]) return mapProposalRow(res.rows[0]);
+    const existing = await this.findProposalByRef(input.proposalRef, db);
+    if (!existing) {
+      throw new Error(`Proposal conflict readback failed: ${input.proposalRef}`);
+    }
+    return existing;
   }
 
   async findProposalByRef(
@@ -1606,19 +1617,117 @@ export class VoiceBookingRepository {
     return res.rows[0] ? mapProposalRow(res.rows[0]) : null;
   }
 
+  async findActiveProposal(
+    voiceSessionId: string,
+    proposalRef: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceProposalRecord | null> {
+    if (!this.isEnabled()) return null;
+    const res = await (
+      executor ?? this.requireDatabase()
+    ).query<QueryResultRow>(
+      `SELECT * FROM voice.proposal
+       WHERE voice_session_id = $1
+         AND proposal_ref = $2
+         AND status IN ('prepared', 'presenting', 'awaiting_confirmation', 'confirmed')
+         AND expires_at > now()
+       LIMIT 1`,
+      [voiceSessionId, proposalRef],
+    );
+    return res.rows[0] ? mapProposalRow(res.rows[0]) : null;
+  }
+
   async invalidateProposalsForTask(
     voiceSessionId: string,
     taskRef: string,
     executor?: VoiceQueryExecutor,
   ): Promise<void> {
-    if (!this.isEnabled()) return;
-    await (executor ?? this.requireDatabase()).query(
+    await this.invalidateProposalsForTaskCount(
+      voiceSessionId,
+      taskRef,
+      executor,
+    );
+  }
+
+  async invalidateProposalsForTaskCount(
+    voiceSessionId: string,
+    taskRef: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<number> {
+    if (!this.isEnabled()) return 0;
+    const res = await (executor ?? this.requireDatabase()).query<{
+      proposal_id: string;
+    }>(
       `UPDATE voice.proposal
        SET status = 'invalidated', updated_at = now()
        WHERE voice_session_id = $1 AND task_ref = $2
-         AND status IN ('prepared', 'presenting', 'awaiting_confirmation')`,
+         AND status IN ('prepared', 'presenting', 'awaiting_confirmation')
+       RETURNING proposal_id`,
       [voiceSessionId, taskRef],
     );
+    return res.rows.length;
+  }
+
+  async findOperationReceiptByExecutionRef(
+    voiceSessionId: string,
+    executionRef: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceOperationReceiptView | null> {
+    if (!this.isEnabled()) return null;
+    const res = await (
+      executor ?? this.requireDatabase()
+    ).query<QueryResultRow>(
+      `SELECT i.intent_id, i.task_ref, i.operation_ref, i.action, i.effect,
+              i.target_resource_type, i.target_resource_ref, i.bound_order_id,
+              i.status AS intent_status, i.updated_at AS intent_updated_at,
+              r.command_id, r.brand_id, r.call_id, r.status AS receipt_status,
+              r.order_id, r.result_version, r.error_code, r.updated_at AS receipt_updated_at
+       FROM voice.intent AS i
+       LEFT JOIN voice.command_receipt AS r
+         ON r.intent_id = i.intent_id
+       WHERE i.voice_session_id = $1 AND i.operation_ref = $2
+       ORDER BY r.updated_at DESC NULLS LAST
+       LIMIT 1`,
+      [voiceSessionId, executionRef],
+    );
+    return res.rows[0] ? mapOperationReceiptRow(res.rows[0]) : null;
+  }
+
+  async findOperationReceiptByActionKey(
+    actionKey: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceOperationReceiptView | null> {
+    if (!this.isEnabled()) return null;
+    const parts = actionKey.split(":");
+    const res =
+      parts.length === 4
+        ? await (executor ?? this.requireDatabase()).query<QueryResultRow>(
+            `SELECT i.intent_id, i.task_ref, i.operation_ref, i.action, i.effect,
+                    i.target_resource_type, i.target_resource_ref, i.bound_order_id,
+                    i.status AS intent_status, i.updated_at AS intent_updated_at,
+                    r.command_id, r.brand_id, r.call_id, r.status AS receipt_status,
+                    r.order_id, r.result_version, r.error_code, r.updated_at AS receipt_updated_at
+             FROM voice.command_receipt AS r
+             JOIN voice.intent AS i ON i.intent_id = r.intent_id
+             WHERE r.brand_id = $1 AND r.call_id = $2
+               AND r.intent_id::text = $3 AND r.action = $4
+             LIMIT 1`,
+            [parts[0], parts[1], parts[2], parts[3]],
+          )
+        : await (executor ?? this.requireDatabase()).query<QueryResultRow>(
+            `SELECT i.intent_id, i.task_ref, i.operation_ref, i.action, i.effect,
+                    i.target_resource_type, i.target_resource_ref, i.bound_order_id,
+                    i.status AS intent_status, i.updated_at AS intent_updated_at,
+                    r.command_id, r.brand_id, r.call_id, r.status AS receipt_status,
+                    r.order_id, r.result_version, r.error_code, r.updated_at AS receipt_updated_at
+             FROM voice.intent AS i
+             LEFT JOIN voice.command_receipt AS r ON r.intent_id = i.intent_id
+             WHERE r.command_id::text = $1 OR i.operation_ref = $1
+             ORDER BY r.updated_at DESC NULLS LAST
+             LIMIT 1`,
+            [actionKey],
+          );
+    return res.rows[0] ? mapOperationReceiptRow(res.rows[0]) : null;
   }
 
   async updateProposalStatus(
@@ -1792,7 +1901,9 @@ export class VoiceBookingRepository {
              operational_status = $12,
              expires_at = $13,
              updated_at = now()
-         WHERE location_task_ref = $1 AND resolution_version = $2
+         WHERE location_task_ref = $1
+           AND resolution_version = $2
+           AND voice_session_id = $14
          RETURNING *`,
         [
           input.locationTaskRef,
@@ -1810,6 +1921,7 @@ export class VoiceBookingRepository {
           input.pickupPlan ? JSON.stringify(input.pickupPlan) : null,
           input.operationalStatus,
           input.expiresAt,
+          input.voiceSessionId,
         ],
       );
       return updated.rows[0] ? mapLocationTaskRow(updated.rows[0]) : null;
@@ -1875,38 +1987,59 @@ export class VoiceBookingRepository {
     },
     executor?: VoiceQueryExecutor,
   ): Promise<VoiceApplicationEventRecord> {
-    const db = executor ?? this.requireDatabase();
-    const res = await db.query<QueryResultRow>(
-      `INSERT INTO voice.application_event (
-         event_ref, voice_session_id, event_sequence, task_ref, operation_ref,
-         handoff_ref, resource_version, causation_ref, event_type,
-         public_projection, occurred_at
-       )
-       SELECT
-         $1, $2, COALESCE(MAX(event_sequence), 0) + 1, $3, $4, $5, $6, $7, $8, $9::jsonb, $10
-       FROM voice.application_event
-       WHERE voice_session_id = $2
-       ON CONFLICT (event_ref) DO NOTHING
-       RETURNING *`,
-      [
-        input.eventRef,
-        input.voiceSessionId,
-        input.taskRef ?? null,
-        input.operationRef ?? null,
-        input.handoffRef ?? null,
-        input.resourceVersion ?? null,
-        input.causationRef ?? null,
-        input.eventType,
-        JSON.stringify(input.publicProjection),
-        input.occurredAt,
-      ],
-    );
-    if (res.rows[0]) return mapApplicationEventRow(res.rows[0]);
-    const existing = await db.query<QueryResultRow>(
-      `SELECT * FROM voice.application_event WHERE event_ref = $1 LIMIT 1`,
-      [input.eventRef],
-    );
-    return mapApplicationEventRow(existing.rows[0]!);
+    const run = async (
+      exec: VoiceQueryExecutor,
+    ): Promise<VoiceApplicationEventRecord> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await exec.query(
+          `SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE`,
+          [input.voiceSessionId],
+        );
+        try {
+          const res = await exec.query<QueryResultRow>(
+            `INSERT INTO voice.application_event (
+               event_ref, voice_session_id, event_sequence, task_ref, operation_ref,
+               handoff_ref, resource_version, causation_ref, event_type,
+               public_projection, occurred_at
+             )
+             SELECT
+               $1, $2, COALESCE(MAX(event_sequence), 0) + 1, $3, $4, $5, $6, $7, $8, $9::jsonb, $10
+             FROM voice.application_event
+             WHERE voice_session_id = $2
+             ON CONFLICT (event_ref) DO NOTHING
+             RETURNING *`,
+            [
+              input.eventRef,
+              input.voiceSessionId,
+              input.taskRef ?? null,
+              input.operationRef ?? null,
+              input.handoffRef ?? null,
+              input.resourceVersion ?? null,
+              input.causationRef ?? null,
+              input.eventType,
+              JSON.stringify(input.publicProjection),
+              input.occurredAt,
+            ],
+          );
+          if (res.rows[0]) return mapApplicationEventRow(res.rows[0]);
+          const existing = await exec.query<QueryResultRow>(
+            `SELECT * FROM voice.application_event WHERE event_ref = $1 LIMIT 1`,
+            [input.eventRef],
+          );
+          if (existing.rows[0]) return mapApplicationEventRow(existing.rows[0]);
+        } catch (err) {
+          const code = (err as { code?: string } | null)?.code;
+          if (code === "23505" && attempt < 2) continue;
+          throw err;
+        }
+      }
+      throw new Error(
+        `Failed to append application event after retries: ${input.eventRef}`,
+      );
+    };
+    return executor
+      ? run(executor)
+      : this.withTransaction((tx) => run(tx));
   }
 
   async listApplicationEvents(
@@ -2971,5 +3104,291 @@ function mapApplicationEventRow(
       row.occurred_at as string | number | Date,
     ).toISOString(),
     createdAt: new Date(row.created_at as string | number | Date).toISOString(),
+  };
+}
+
+const PORT_TASK_KIND_MAP: Readonly<
+  Record<
+    "booking" | "booking_change" | "booking_cancel" | "customer_case" | "refund" | "callback" | "inquiry",
+    { action: string; effect: VoiceProposalEffect }
+  >
+> = {
+  booking: { action: "create_owned_order", effect: "create_booking" },
+  booking_change: { action: "change_booking", effect: "change_booking" },
+  booking_cancel: { action: "cancel_booking", effect: "cancel_booking" },
+  customer_case: { action: "create_customer_case", effect: "create_customer_case" },
+  refund: { action: "execute_policy_refund", effect: "execute_policy_refund" },
+  callback: { action: "schedule_callback", effect: "schedule_callback" },
+  inquiry: { action: "service_inquiry", effect: "create_customer_case" },
+};
+
+const PORT_RESOURCE_TYPE_MAP: Readonly<
+  Record<
+    "booking" | "case" | "refund" | "callback" | "handoff",
+    VoiceCallResourceLinkRecord["resourceType"]
+  >
+> = {
+  booking: "order",
+  case: "customer_case",
+  refund: "refund",
+  callback: "callback",
+  handoff: "operation",
+};
+
+function mapOperationReceiptRow(
+  row: QueryResultRow,
+): VoiceOperationReceiptView | null {
+  const receiptStatus = row.receipt_status
+    ? String(row.receipt_status)
+    : null;
+  const intentStatus = row.intent_status ? String(row.intent_status) : "drafting";
+  if (!receiptStatus && (intentStatus === "drafting" || intentStatus === "qualified")) {
+    return null;
+  }
+  const state: VoiceOperationReceiptView["state"] =
+    receiptStatus === "succeeded"
+      ? "succeeded"
+      : receiptStatus === "rejected"
+        ? "rejected"
+        : receiptStatus === "pending"
+          ? "pending"
+          : intentStatus === "committed"
+            ? "succeeded"
+            : intentStatus === "failed"
+              ? "failed"
+              : intentStatus === "abandoned"
+                ? "rejected"
+                : "accepted";
+  const operationRef = String(row.operation_ref ?? `op_${row.intent_id}`);
+  const taskRef = String(row.task_ref ?? `task_${row.intent_id}`);
+  const actionKey =
+    row.brand_id && row.call_id && row.action
+      ? `${String(row.brand_id)}:${String(row.call_id)}:${String(row.intent_id)}:${String(row.action)}`
+      : operationRef;
+  const rawEffect = String(row.effect ?? "create_booking");
+  const effect: VoiceProposalEffect =
+    rawEffect === "change_booking" ||
+    rawEffect === "cancel_booking" ||
+    rawEffect === "create_customer_case" ||
+    rawEffect === "append_customer_case" ||
+    rawEffect === "execute_policy_refund" ||
+    rawEffect === "submit_refund_review" ||
+    rawEffect === "schedule_callback"
+      ? rawEffect
+      : "create_booking";
+  const resourceRef = row.order_id
+    ? String(row.order_id)
+    : row.target_resource_ref
+      ? String(row.target_resource_ref)
+      : row.bound_order_id
+        ? String(row.bound_order_id)
+        : null;
+  const resourceType = row.target_resource_type
+    ? String(row.target_resource_type)
+    : resourceRef
+      ? "order"
+      : null;
+  const updatedAt = new Date(
+    (row.receipt_updated_at ?? row.intent_updated_at ?? Date.now()) as
+      | string
+      | number
+      | Date,
+  ).toISOString();
+  return {
+    operationRef,
+    taskRef,
+    actionKey,
+    effect,
+    state,
+    receiptVersion:
+      row.result_version !== null && row.result_version !== undefined
+        ? Math.max(1, Number(row.result_version))
+        : 1,
+    resourceType,
+    resourceRef,
+    ...(row.error_code ? { rejectionCode: String(row.error_code) } : {}),
+    updatedAt,
+  };
+}
+
+function toPreparedProposal(record: VoiceProposalRecord): PreparedProposal {
+  const effect: VoiceProposalEffect =
+    record.effect === "change_booking" ||
+    record.effect === "cancel_booking" ||
+    record.effect === "create_customer_case" ||
+    record.effect === "append_customer_case" ||
+    record.effect === "execute_policy_refund" ||
+    record.effect === "submit_refund_review" ||
+    record.effect === "schedule_callback"
+      ? record.effect
+      : "create_booking";
+  return {
+    proposalRef: record.proposalRef,
+    proposalVersion: record.proposalVersion,
+    taskRef: record.taskRef,
+    operationRef: record.operationRef,
+    effect,
+    resourceRefs: record.resourceRefs,
+    payloadHash: record.payloadHash,
+    resourceVersions: record.resourceVersions,
+    policyVersion: record.policyVersion,
+    ...(record.identityGrantRef
+      ? { identityGrantRef: record.identityGrantRef }
+      : {}),
+    locationEvidenceRefs: record.locationEvidenceRefs,
+    ...(record.amountMinor !== null &&
+    record.amountMinor !== undefined &&
+    record.currency &&
+    record.amountBasis
+      ? {
+          amount: {
+            amountMinor: record.amountMinor,
+            currency: record.currency,
+            basis: record.amountBasis,
+          },
+        }
+      : {}),
+    authoritativeReadback: record.authoritativeReadback,
+    readbackVersion: record.readbackVersion,
+    confirmationPurpose: record.confirmationPurpose,
+    expiresAt: record.expiresAt,
+  };
+}
+
+/**
+ * Exposes frozen `VoiceStatePersistencePort` primitives backed by
+ * `VoiceBookingRepository` for downstream W2/W3 services (`VCS-STATE-001`).
+ */
+export function createVoiceStatePersistencePort(
+  repository: VoiceBookingRepository,
+): VoiceStatePersistencePort {
+  return {
+    async getOrCreateSessionTask(input) {
+      const existing = await repository.findIntentByOperationRef(
+        input.voiceSessionId,
+        input.executionRef,
+      );
+      if (existing) {
+        return {
+          taskRef: existing.taskRef ?? input.taskRef ?? `task_${existing.intentId}`,
+          created: false,
+        };
+      }
+      const mapped = PORT_TASK_KIND_MAP[input.kind];
+      const taskRef = input.taskRef ?? `task_${randomUUID()}`;
+      const record = await repository.createOrGetTaskIntent({
+        voiceSessionId: input.voiceSessionId,
+        taskRef,
+        operationRef: input.executionRef,
+        action: mapped.action,
+        effect: mapped.effect,
+      });
+      return {
+        taskRef: record.taskRef ?? taskRef,
+        created: true,
+      };
+    },
+
+    findOperationByExecutionRef(voiceSessionId, executionRef) {
+      return repository.findOperationReceiptByExecutionRef(
+        voiceSessionId,
+        executionRef,
+      );
+    },
+
+    findOperationByActionKey(actionKey) {
+      return repository.findOperationReceiptByActionKey(actionKey);
+    },
+
+    async recordProposal({ voiceSessionId, proposal, payloadJson }) {
+      const parsedPayload = JSON.parse(payloadJson) as Record<string, unknown>;
+      const intent =
+        (await repository.findIntentByOperationRef(
+          voiceSessionId,
+          proposal.operationRef,
+        )) ??
+        (await repository.createOrGetTaskIntent({
+          voiceSessionId,
+          taskRef: proposal.taskRef,
+          operationRef: proposal.operationRef,
+          action: proposal.effect,
+          effect: proposal.effect,
+        }));
+      const saved = await repository.createProposal({
+        proposalRef: proposal.proposalRef,
+        voiceSessionId,
+        intentId: intent.intentId,
+        taskRef: proposal.taskRef,
+        operationRef: proposal.operationRef,
+        proposalVersion: proposal.proposalVersion,
+        effect: proposal.effect,
+        resourceRefs: proposal.resourceRefs,
+        payload: parsedPayload,
+        payloadHash: proposal.payloadHash,
+        resourceVersions: proposal.resourceVersions,
+        policyVersion: proposal.policyVersion,
+        identityGrantRef: proposal.identityGrantRef ?? null,
+        locationEvidenceRefs: proposal.locationEvidenceRefs,
+        amountMinor: proposal.amount?.amountMinor ?? null,
+        currency: proposal.amount?.currency ?? null,
+        amountBasis: proposal.amount?.basis ?? null,
+        authoritativeReadback: proposal.authoritativeReadback,
+        readbackVersion: proposal.readbackVersion,
+        confirmationPurpose: proposal.confirmationPurpose,
+        expiresAt: proposal.expiresAt,
+      });
+      return toPreparedProposal(saved);
+    },
+
+    async getActiveProposal(voiceSessionId, proposalRef) {
+      const record = await repository.findActiveProposal(
+        voiceSessionId,
+        proposalRef,
+      );
+      return record ? toPreparedProposal(record) : null;
+    },
+
+    invalidateProposalsForTask(voiceSessionId, taskRef) {
+      return repository.invalidateProposalsForTaskCount(
+        voiceSessionId,
+        taskRef,
+      );
+    },
+
+    async linkCallResource(input) {
+      await repository.upsertCallResourceLink({
+        voiceSessionId: input.voiceSessionId,
+        callId: input.callId,
+        resourceType: PORT_RESOURCE_TYPE_MAP[input.resourceKind],
+        resourceRef: input.resourceRef,
+        ownershipSource: `task:${input.taskRef}:action:${input.actionKey}`,
+      });
+    },
+
+    async listCallResourceRefs(voiceSessionId, resourceKind) {
+      const mappedType = resourceKind
+        ? PORT_RESOURCE_TYPE_MAP[resourceKind]
+        : undefined;
+      const rows = await repository.listCallResourceLinks(
+        voiceSessionId,
+        mappedType,
+      );
+      return rows.map((row) => row.resourceRef);
+    },
+
+    async appendApplicationEvent(event: DurableApplicationEvent) {
+      await repository.appendApplicationEvent({
+        eventRef: event.event_ref,
+        voiceSessionId: event.session_ref,
+        taskRef: event.task_ref ?? null,
+        operationRef: event.operation_ref ?? null,
+        handoffRef: event.handoff_ref ?? null,
+        resourceVersion: event.resource_version ?? null,
+        causationRef: event.causation_ref ?? null,
+        eventType: event.event_type,
+        publicProjection: event.public_projection,
+        occurredAt: event.occurred_at,
+      });
+    },
   };
 }
