@@ -54,6 +54,14 @@ export interface AssistTranscriptLine {
   text: string;
 }
 
+export interface AuthoritativeReceiptView {
+  operationRef: string;
+  taskRef?: string;
+  effect: string;
+  status: string;
+  resourceRef: string | null;
+}
+
 export interface AssistDraftView {
   callId: string;
   source: "voice_handoff" | "agent_assist";
@@ -63,6 +71,16 @@ export interface AssistDraftView {
   draftVersion: number;
   extractor: "voice_dialogue" | "rules" | "llm";
   submittedOrderId: string | null;
+  submittedOrderIds?: string[];
+  submittedCaseIds?: string[];
+  conversationMode?:
+    | "assistant"
+    | "handoff_wait"
+    | "connecting"
+    | "connected"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  authoritativeReceipts?: AuthoritativeReceiptView[];
 }
 
 export interface HandoffQueueItemView {
@@ -71,6 +89,8 @@ export interface HandoffQueueItemView {
   priority: "normal" | "urgent" | "emergency";
   reason: string;
   status: string;
+  conversationMode?: string;
+  mediaAcked?: boolean;
   assignedAgentId: string | null;
   enqueuedAt: string;
 }

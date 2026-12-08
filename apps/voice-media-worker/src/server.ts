@@ -1,4 +1,5 @@
 import { MediaWorkerServer } from "./server/media-worker-server";
+import { type VoiceCapabilityScope } from "@drts/contracts";
 import { isStrictVoiceMediaEnvironment } from "./server/environment";
 import { composeVoiceMediaProviders } from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
@@ -22,18 +23,24 @@ import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import {
+  buildTrustedExecutionContext,
+  scopeForVoiceTool,
+} from "./server/voice-api-client";
+import {
   createNativeBookingEligibilityAuthority,
   createNativeBookingReadbackAuthority,
   createNativeBookingReceiptRenderer,
   createNativeBookingStatusAuthority,
-  createNativePassengerNarrationRenderer,
   type NativeBookingWavRenderer,
 } from "./server/native-booking-output";
 import { createNativeDialogueInputStarter } from "./server/native-dialogue-input";
 import type { VoiceDialogueProvider } from "./dialogue/voice-dialogue-provider";
 import { createPbxBookingReadbackPlayer } from "./server/pbx-booking-readback";
 import { createPbxBookingCompleter } from "./server/pbx-booking-completion";
-import { attachPbxRecordingConsent, createPbxCallbackPort } from "./server/pbx-recording-consent";
+import {
+  attachPbxRecordingConsent,
+  createPbxCallbackPort,
+} from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
 import {
   attachNativeVoiceCallBridge,
@@ -374,15 +381,11 @@ async function main(
           renderBookingWav,
         )
       : undefined;
-  const renderPassengerNarration =
-    voiceApiClient && renderBookingWav && beginNativeDialogue
-      ? createNativePassengerNarrationRenderer(voiceApiClient, renderBookingWav)
-      : undefined;
   const nativeOutput: NativeVoiceOutputAuthority | undefined = fallbackOutput
     ? async (request, signal) => {
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "prepare_booking_readback",
+            ({ proposal }) => proposal.name === "present_confirmation",
           )
         ) {
           if (
@@ -394,14 +397,16 @@ async function main(
         }
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "check_booking_eligibility",
+            ({ proposal }) => proposal.name === "prepare_booking",
           )
         ) {
           return eligibilityAuthority?.(request, signal);
         }
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "get_bound_booking_status",
+            ({ proposal }) =>
+              proposal.name === "list_bookings" ||
+              proposal.name === "get_booking",
           )
         ) {
           return statusAuthority?.(request, signal);
@@ -409,16 +414,52 @@ async function main(
         return fallbackOutput(request, signal);
       }
     : undefined;
+  const executeNativeToolCall = voiceApiClient
+    ? async (
+        sessionId: string,
+        toolCall: import("./providers/native-voice/duplex-transport").NativeVoiceToolProposalEvent["proposal"],
+        callId: string,
+        signal: AbortSignal,
+      ) => {
+        const { session } = await voiceApiClient.getSession(sessionId, signal);
+        const scopes: VoiceCapabilityScope[] = [
+          "session_execute",
+          scopeForVoiceTool(toolCall.name),
+        ];
+        const capability = await voiceApiClient.issueCapability(
+          {
+            voiceSessionId: sessionId,
+            resourceScopeId: session.resourceScopeId,
+            routeProfileVersion: session.routeProfileVersion,
+            leaseEpoch: session.leaseEpoch,
+            scopes,
+          },
+          signal,
+        );
+        return voiceApiClient.executeToolCall(
+          sessionId,
+          capability.token,
+          {
+            toolCall,
+            trustedContext: buildTrustedExecutionContext({
+              voiceSessionId: session.voiceSessionId,
+              resourceScopeId: session.resourceScopeId,
+              routeProfileVersion: session.routeProfileVersion,
+              leaseEpoch: session.leaseEpoch,
+              sessionVersion: session.sessionVersion,
+              inputEpoch: session.inputEpoch ?? 0,
+              lastProcessedInputSequence:
+                session.lastAppliedControlSequence ?? 0,
+              providerCallId: callId,
+            }),
+          },
+          signal,
+        );
+      }
+    : undefined;
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
-        decision:
-          nativeVoiceRouteDecision.enabled && !nativeOutput
-            ? {
-                enabled: false,
-                reason:
-                  "Native output requires the application's authoritative audio renderer.",
-              }
-            : nativeVoiceRouteDecision,
+        decision: nativeVoiceRouteDecision,
         ...(nativeOutput ? { outputAuthority: nativeOutput } : {}),
         ...(bookingReadbackPlayer
           ? { playReadback: bookingReadbackPlayer }
@@ -426,7 +467,9 @@ async function main(
         ...(beginNativeDialogue
           ? { beginDialogueInput: beginNativeDialogue }
           : {}),
-        ...(renderPassengerNarration ? { renderPassengerNarration } : {}),
+        ...(executeNativeToolCall
+          ? { executeToolCall: executeNativeToolCall }
+          : {}),
         ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
           ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
@@ -434,10 +477,16 @@ async function main(
       })
     : undefined;
   const callbackDirectory = process.env.VOICE_PBX_CALLBACK_NOTICE_DIR?.trim();
-  const closeHandoffWorker = pbxGateway && voiceApiClient
-    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient,
-        callbackDirectory ? createPbxCallbackPort(voiceApiClient, callbackDirectory) : undefined)
-    : undefined;
+  const closeHandoffWorker =
+    pbxGateway && voiceApiClient
+      ? attachPbxHandoffWorker(
+          pbxGateway,
+          voiceApiClient,
+          callbackDirectory
+            ? createPbxCallbackPort(voiceApiClient, callbackDirectory)
+            : undefined,
+        )
+      : undefined;
 
   const server = new MediaWorkerServer({
     pbxStatus: pbxGateway

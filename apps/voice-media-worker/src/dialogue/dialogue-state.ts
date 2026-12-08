@@ -105,41 +105,31 @@ export class VoiceDialogueState {
 
   apply(output: VoiceDialogueOutput, turnId: string): void {
     if (this.handoff) return;
-    const reasons: Record<string, string> = {
-      human: "customer_requested",
-      complaint: "customer_requested",
-      lost_property: "customer_requested",
-      emergency: "urgent_safety",
-      cancel: "service_unsupported",
-      amend: "service_unsupported",
-      reservation: "service_unsupported",
-    };
-    const reason = reasons[output.intent];
     const requestedHandoff = output.tools.find(
       (tool) => tool.name === "request_handoff",
     );
-    if (reason || requestedHandoff || output.terminal === "handoff") {
+    if (requestedHandoff || output.terminal === "handoff") {
       this.handoff = {
-        reason: reason ?? requestedHandoff?.args.reason ?? "customer_requested",
-        intent: output.intent,
+        reason:
+          requestedHandoff?.name === "request_handoff"
+            ? requestedHandoff.args.reason_summary
+            : "customer_requested",
+        intent: output.intent ?? "unknown",
       };
-      this.confirmationId = null;
       return;
     }
+    const slots = output.slots ?? [];
     if (
-      output.intent === "unknown" &&
-      output.slots.length === 0 &&
+      (!output.intent || output.intent === "unknown") &&
+      slots.length === 0 &&
       output.tools.length === 0
     ) {
+      // Track unclear turns as telemetry only; never force a hard 2-turn handoff cliff.
       this.unclearTurns++;
-      if (this.unclearTurns >= MAX_UNCLEAR_TURNS) {
-        this.handoff = { reason: "speech_not_understood", intent: "unknown" };
-        this.confirmationId = null;
-      }
       return;
     }
     this.unclearTurns = 0;
-    for (const slot of output.slots) {
+    for (const slot of slots) {
       const old = this.slots[slot.field];
       if (old?.candidate === slot.candidate && old.rawText === slot.rawText)
         continue;
@@ -191,7 +181,9 @@ export class VoiceDialogueState {
     return {
       draftVersion: this.draftVersion,
       confirmationId: this.confirmationId,
-      slots: structuredClone(this.slots) as VoiceDialogueSnapshotContent["slots"],
+      slots: structuredClone(
+        this.slots,
+      ) as VoiceDialogueSnapshotContent["slots"],
       slotHistory: structuredClone(
         this.slotHistory,
       ) as VoiceDialogueSnapshotContent["slotHistory"],
@@ -221,15 +213,20 @@ export class VoiceDialogueState {
       delete this.slots[field];
     }
     for (const [field, evidence] of Object.entries(content.slots)) {
-      (this.slots as Record<string, unknown>)[field] = structuredClone(evidence);
+      (this.slots as Record<string, unknown>)[field] =
+        structuredClone(evidence);
     }
     this.slotHistory.length = 0;
-    this.slotHistory.push(...(structuredClone(content.slotHistory) as typeof this.slotHistory));
+    this.slotHistory.push(
+      ...(structuredClone(content.slotHistory) as typeof this.slotHistory),
+    );
     this.addressRepairs.pickup = content.addressRepairs.pickup;
     this.addressRepairs.dropoff = content.addressRepairs.dropoff;
     this.addressHistory.length = 0;
     this.addressHistory.push(
-      ...(structuredClone(content.addressHistory) as typeof this.addressHistory),
+      ...(structuredClone(
+        content.addressHistory,
+      ) as typeof this.addressHistory),
     );
     this.handoff = content.handoff ? { ...content.handoff } : null;
     this.unclearTurns = content.unclearTurns ?? 0;

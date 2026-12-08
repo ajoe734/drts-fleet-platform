@@ -368,7 +368,7 @@ describe("UV-EXEC-014 deterministic readback", () => {
     expect(rendered.script).toContain("中山路1 2 3號");
     expect(rendered.script).toContain("0 9 8 7 6 5 4 3 2 1");
     expect(rendered.script).toContain("司機將聯絡乘車聯絡人");
-    expect(rendered.script).toContain("按 1");
+    expect(rendered.script).toContain("請直接說好或確認");
     const before = voiceSnapshotHash(s);
     s.bookingRequirements.luggageCount++;
     expect(voiceSnapshotHash(s)).not.toBe(before);
@@ -490,7 +490,17 @@ describe("UV-EXEC-014 speech/DTMF durable confirmation", () => {
       await expect(h.accept()).rejects.toThrow();
     },
   );
-  it.each(["好", "對", "對，但是去別的地方", "確認叫車嗎？", "", "不要叫車"])(
+  it.each(["好", "對"])(
+    "accepts natural affirmative speech %s when readback completed and turn is clean",
+    async (text) => {
+      const h = await harness();
+      Object.assign(h.answer.payload as object, { text });
+      const receipt = await h.accept();
+      expect(receipt.confirmationMethod).toBe("speech");
+      expect(h.confirmation().state).toBe("accepted");
+    },
+  );
+  it.each(["對，但是去別的地方", "確認叫車嗎？", "", "不要叫車"])(
     "does not accept ambiguous/negative text %s",
     async (text) => {
       const h = await harness();

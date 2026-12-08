@@ -55,6 +55,9 @@ export type SessionControlPatch = {
   pendingInput?: boolean;
   lastResolvedInputEpoch?: number;
   lastAppliedControlSequence?: number;
+  conversationMode?: string;
+  activeConfirmationId?: string | null;
+  replyLanguagePreference?: string | null;
 };
 
 type VoiceSessionRow = QueryResultRow & {
@@ -81,6 +84,9 @@ type VoiceSessionRow = QueryResultRow & {
   last_applied_control_sequence: number;
   dialogue_snapshot_fence_version: number;
   dialogue_snapshot_history_unavailable_floor: number;
+  conversation_mode?: string;
+  active_confirmation_id?: string | null;
+  reply_language_preference?: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 };
@@ -114,6 +120,15 @@ function mapSessionRow(row: VoiceSessionRow): VoiceSessionRecord {
     dialogueSnapshotFenceVersion: row.dialogue_snapshot_fence_version,
     dialogueSnapshotHistoryUnavailableFloor:
       row.dialogue_snapshot_history_unavailable_floor,
+    ...(row.conversation_mode !== undefined
+      ? { conversationMode: row.conversation_mode }
+      : {}),
+    ...(row.active_confirmation_id !== undefined
+      ? { activeConfirmationId: row.active_confirmation_id }
+      : {}),
+    ...(row.reply_language_preference !== undefined
+      ? { replyLanguagePreference: row.reply_language_preference }
+      : {}),
     createdAt: new Date(row.created_at).toISOString(),
     updatedAt: new Date(row.updated_at).toISOString(),
   };
@@ -802,6 +817,9 @@ export class VoiceSessionRepository {
           pending_input = COALESCE($12, pending_input),
           last_resolved_input_epoch = COALESCE($13, last_resolved_input_epoch),
           last_applied_control_sequence = COALESCE($14, last_applied_control_sequence),
+          conversation_mode = COALESCE($15, conversation_mode),
+          active_confirmation_id = CASE WHEN $16::boolean THEN $17::uuid ELSE active_confirmation_id END,
+          reply_language_preference = COALESCE($18, reply_language_preference),
           session_version = session_version + 1
         WHERE voice_session_id = $1 AND session_version = $2
         RETURNING *
@@ -811,11 +829,7 @@ export class VoiceSessionRepository {
         expectedSessionVersion,
         patch.dialogState ?? null,
         patch.mediaState ?? null,
-        patch.controlOwner
-          ? patch.controlOwner === "coordinator"
-            ? "handoff"
-            : patch.controlOwner
-          : null,
+        patch.controlOwner ?? null,
         patch.leaseEpoch ?? null,
         patch.commitStatus ?? null,
         patch.recordingState ?? null,
@@ -825,6 +839,10 @@ export class VoiceSessionRepository {
         patch.pendingInput ?? null,
         patch.lastResolvedInputEpoch ?? null,
         patch.lastAppliedControlSequence ?? null,
+        patch.conversationMode ?? null,
+        patch.activeConfirmationId !== undefined,
+        patch.activeConfirmationId ?? null,
+        patch.replyLanguagePreference ?? null,
       ],
     );
     const row = result.rows[0];

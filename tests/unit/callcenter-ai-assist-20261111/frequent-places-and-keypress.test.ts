@@ -204,27 +204,48 @@ describe("AI address resolution with the caller's frequent pickups", () => {
       })),
     };
     const hints: FrequentPickupPlace[] = aggregateFrequentPlaces([
-      { pickup: pickup(25.05, 121.52), createdAt: "2026-11-01T00:00:00Z" },
+      {
+        pickup: pickup(25.05, 121.52, { address: "中山路二段" }),
+        createdAt: "2026-11-01T00:00:00Z",
+      },
     ]);
     const pickupHints = vi.fn(async () => hints);
+    const tasks = new Map<string, Record<string, unknown>>();
     const ports = new VoiceDomainToolPorts(
-      { execute: vi.fn() } as never,
+      { executeHandoffTool: vi.fn() } as never,
       geo as never,
       undefined,
-      undefined,
+      {
+        repository: {
+          findLocationTaskByRef: async (ref: string) => tasks.get(ref) ?? null,
+          upsertLocationTask: async (row: Record<string, unknown>) => {
+            const next = { ...row, resolutionVersion: 1 };
+            tasks.set(String(row.locationTaskRef), next);
+            return next;
+          },
+          invalidateProposalsForTask: async () => 0,
+        } as never,
+      } as never,
       pickupHints,
     );
-    const result = (await ports.execute(
-      { name: "resolve_location", args: { query: "中山路" } },
+    const result = await ports.executeToolCall(
+      {
+        name: "resolve_location",
+        args: { mode: "search", field: "pickup", description: "中山路" },
+      },
       {
         claims: { voiceSessionId: "vs-1" } as never,
-        inputEpoch: 1,
-        boundOrderId: null,
+        trustedContext: { executionRef: "exec-fp-1" } as never,
+        authorizedOrderIds: [],
         signal: new AbortController().signal,
       },
-    )) as { candidates: Array<{ placeId: string; label: string }> };
+    );
+    const candidates = result.data.candidates as Array<{ label: string }>;
     expect(pickupHints).toHaveBeenCalledWith("vs-1");
-    expect(result.candidates.map((c) => c.placeId)).toEqual(["home", "far"]);
+    expect(candidates.map((c) => c.label)).toEqual([
+      "中山路二段",
+      "中山路一段",
+    ]);
   });
 
   it("still resolves when the hint lookup fails", async () => {
@@ -241,25 +262,39 @@ describe("AI address resolution with the caller's frequent pickups", () => {
         ],
       })),
     };
+    const tasks = new Map<string, Record<string, unknown>>();
     const ports = new VoiceDomainToolPorts(
-      { execute: vi.fn() } as never,
+      { executeHandoffTool: vi.fn() } as never,
       geo as never,
       undefined,
-      undefined,
+      {
+        repository: {
+          findLocationTaskByRef: async (ref: string) => tasks.get(ref) ?? null,
+          upsertLocationTask: async (row: Record<string, unknown>) => {
+            const next = { ...row, resolutionVersion: 1 };
+            tasks.set(String(row.locationTaskRef), next);
+            return next;
+          },
+          invalidateProposalsForTask: async () => 0,
+        } as never,
+      } as never,
       async () => {
         throw new Error("no db");
       },
     );
-    const result = (await ports.execute(
-      { name: "resolve_location", args: { query: "台北車站" } },
+    const result = await ports.executeToolCall(
+      {
+        name: "resolve_location",
+        args: { mode: "search", field: "pickup", description: "台北車站" },
+      },
       {
         claims: { voiceSessionId: "vs-1" } as never,
-        inputEpoch: 1,
-        boundOrderId: null,
+        trustedContext: { executionRef: "exec-fp-2" } as never,
+        authorizedOrderIds: [],
         signal: new AbortController().signal,
       },
-    )) as { candidates: unknown[] };
-    expect(result.candidates).toHaveLength(1);
+    );
+    expect(result.data.candidates as unknown[]).toHaveLength(1);
   });
 });
 

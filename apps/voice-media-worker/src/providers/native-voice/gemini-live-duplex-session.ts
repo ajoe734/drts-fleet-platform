@@ -1,6 +1,9 @@
 import {
-  voiceToolProposalSchema,
-  VOICE_SPOKEN_REPLY_RULES,
+  buildProviderToolCatalog,
+  voiceAgentToolCallSchema,
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  type DurableApplicationEvent,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
@@ -11,7 +14,6 @@ import type {
   NativeVoiceTransportFactory,
   NativeVoiceTransportLike,
 } from "./duplex-transport";
-import { DRTS_REALTIME_TOOLS } from "./shared-gate-bridge";
 import type { NativeVoiceTruncationRecord } from "./types";
 
 const INPUT_MIME = "audio/pcm;rate=16000";
@@ -202,6 +204,29 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
+  submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
+    this.sendToolResponse(callId, result as unknown as JsonObject);
+  }
+
+  appendApplicationEvent(event: DurableApplicationEvent): void {
+    if (!this.connection?.sessionReady) return;
+    this.send({
+      clientContent: {
+        turns: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+              },
+            ],
+          },
+        ],
+        turnComplete: false,
+      },
+    });
+  }
+
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
@@ -216,7 +241,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.connection !== connection || connection.setupSent) return;
     connection.setupSent = true;
     try {
-      const functionDeclarations = DRTS_REALTIME_TOOLS.map(
+      const functionDeclarations = buildProviderToolCatalog().map(
         ({ name, description, parameters }) => ({
           name,
           description,
@@ -236,7 +261,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
               },
             },
             systemInstruction: {
-              parts: [{ text: VOICE_SPOKEN_REPLY_RULES.join("\n") }],
+              parts: [{ text: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n") }],
             },
             tools: [{ functionDeclarations }],
           },
@@ -321,7 +346,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
       const id = call?.id;
-      const result = voiceToolProposalSchema.safeParse({
+      const result = voiceAgentToolCallSchema.safeParse({
         name: call?.name,
         args: call?.args ?? {},
       });
