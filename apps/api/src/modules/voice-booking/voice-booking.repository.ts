@@ -12,7 +12,18 @@ import { Injectable, Logger, Optional } from "@nestjs/common";
 import type { PoolClient, QueryResult, QueryResultRow } from "pg";
 
 import { DatabaseService } from "../../common/db";
+import { ApiRequestError } from "../../common/api-envelope";
 import type { VoiceStatePersistencePort } from "./voice-customer-service-ports";
+
+const VALID_V0147_PROPOSAL_STATUSES = new Set([
+  "prepared",
+  "presenting",
+  "awaiting_confirmation",
+  "confirmed",
+  "invalidated",
+  "expired",
+  "consumed",
+]);
 
 /**
  * Read-side records for the voice-booking runtime schema added in
@@ -1735,6 +1746,13 @@ export class VoiceBookingRepository {
     status: string,
     executor?: VoiceQueryExecutor,
   ): Promise<void> {
+    if (!VALID_V0147_PROPOSAL_STATUSES.has(status)) {
+      throw new ApiRequestError(
+        400,
+        "INVALID_PROPOSAL_STATUS",
+        `Unsupported voice.proposal status '${status}'; allowed values are ${[...VALID_V0147_PROPOSAL_STATUSES].join(", ")}.`,
+      );
+    }
     if (!this.isEnabled()) return;
     await (executor ?? this.requireDatabase()).query(
       `UPDATE voice.proposal SET status = $2, updated_at = now() WHERE proposal_id = $1`,

@@ -254,11 +254,12 @@ export class PaymentRefundService {
     reason: string;
     policyAutoMaxMinor: number;
   }): Promise<{ success: true; refundId: string; amountMinor: number }> {
-    const id = paymentMethodId(input.orderId);
     const trimmedReason = input.reason.trim();
+    const trimmedGrant = input.grantRef.trim();
     if (
       !trimmedReason ||
-      !input.grantRef.trim() ||
+      !trimmedGrant ||
+      trimmedGrant.startsWith("call-bound:") ||
       input.policyAutoMaxMinor <= 0
     ) {
       throw new ApiRequestError(
@@ -267,6 +268,7 @@ export class PaymentRefundService {
         "Scoped voice refund policy requirements were not satisfied.",
       );
     }
+    const id = paymentMethodId(input.orderId);
     return this.repository.withRefundOrder(id, async (session) => {
       const charge = await session.load();
       if (!charge) {
