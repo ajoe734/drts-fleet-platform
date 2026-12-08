@@ -17,7 +17,9 @@
 // order is NOT a second live command replay -- it is a structural clone of
 // that first, already-constraint-satisfying `ops.phase1_owned_orders` row
 // (via `jsonb_populate_record`, so this file never needs to hardcode that
-// table's column list) with only `order_id`/`voice_intent_id` overridden,
+// table's real column list) with `order_id`/`order_no`/`voice_intent_id`
+// overridden (the latter via the JSON `record` field those columns are
+// `GENERATED ALWAYS ... STORED` from -- see `addSecondBoundOrder` below),
 // plus a matching `voice.intent`/`voice.command_receipt` pair. The logic
 // under test here -- the fence, the repository reads, and
 // CallcenterService's linking guard -- is the real production code; only
@@ -303,21 +305,49 @@ describe.skipIf(!connectionString)(
     }) {
       const secondIntentId = randomUUID();
       const secondOrderId = randomUUID();
+      const secondOrderNo = `clone-${secondOrderId}`;
+
+      // ops.phase1_owned_orders carries several `GENERATED ALWAYS ... STORED`
+      // columns derived from `record` (call_id, voice_intent_id,
+      // booking_actor_type, customer_confirmation_id, recording_evidence_ref,
+      // aggregate_version -- see V0088/V0089), and Postgres rejects an
+      // explicit INSERT value for any of them, even the value it would
+      // itself derive. `SELECT *` pulls those columns into the target list
+      // too, so build it from `information_schema` instead -- only the real
+      // columns `OwnedMobilityRepository.insertVoiceOrder` itself writes --
+      // and override `voiceIntentId`/`orderId`/`orderNo` inside `record`
+      // (camelCase, matching the GENERATED expression's JSON path) rather
+      // than the generated snake_case columns, which the override must flow
+      // through to take effect at all.
+      const { rows: columnRows } = await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'ops' AND table_name = 'phase1_owned_orders'
+           AND is_generated = 'NEVER'
+         ORDER BY ordinal_position`,
+      );
+      const columnList = columnRows
+        .map((r) => `"${r.column_name}"`)
+        .join(", ");
 
       await pool.query(
-        `INSERT INTO ops.phase1_owned_orders
-         SELECT * FROM jsonb_populate_record(
+        `INSERT INTO ops.phase1_owned_orders (${columnList})
+         SELECT ${columnList} FROM jsonb_populate_record(
            null::ops.phase1_owned_orders,
            (
              SELECT to_jsonb(o) || jsonb_build_object(
                'order_id', $2::text,
-               'voice_intent_id', $3::text
+               'order_no', $4::text,
+               'record', o.record || jsonb_build_object(
+                 'orderId', $2::text,
+                 'orderNo', $4::text,
+                 'voiceIntentId', $3::text
+               )
              )
              FROM ops.phase1_owned_orders o
              WHERE o.order_id = $1
            )
          )`,
-        [session.firstOrderId, secondOrderId, secondIntentId],
+        [session.firstOrderId, secondOrderId, secondIntentId, secondOrderNo],
       );
       await pool.query(
         "INSERT INTO voice.intent (intent_id,voice_session_id,current_draft_version,action,bound_order_id,status) VALUES ($1,$2,1,'create_owned_order',$3,'succeeded')",
