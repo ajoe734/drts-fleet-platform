@@ -290,6 +290,51 @@ class VoiceLlmRedesignMaterializerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Local source blob differs"):
                 dispatcher.verify_source(self.root, manifest_path, SOURCE)
 
+    def test_verify_source_checks_design_source_merged_sha_ancestor(self):
+        for rel in (dispatcher.SCRIPT_REF, dispatcher.MANIFEST_REF, dispatcher.EXECUTION_REF, dispatcher.PREVIOUS_DISPATCHER):
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        manifest_path = self.root / dispatcher.MANIFEST_REF
+        checked_cat_files: list[str] = []
+        checked_ancestors: list[str] = []
+
+        def fake_git_ok(_repo, command, *args):
+            if command == "cat-file":
+                checked_cat_files.append(args[-1])
+                if args[-1].startswith(dispatcher.DESIGN_SOURCE_SHA):
+                    raise AssertionError("Pre-squash DESIGN_SOURCE_SHA should not be checked in git ancestry")
+                return ""
+            if command == "ls-remote":
+                return f"{OTHER_SHA}\trefs/heads/dev"
+            if command == "rev-parse" and args[-1] == "refs/remotes/origin/dev":
+                return OTHER_SHA
+            if command == "merge-base":
+                checked_ancestors.append(args[1])
+                return ""
+            return "same-blob"
+
+        with patch.object(dispatcher, "git", side_effect=fake_git_ok):
+            dispatcher.verify_source(self.root, manifest_path, SOURCE)
+
+        self.assertEqual(
+            checked_cat_files,
+            [f"{SOURCE}^{{commit}}", f"{dispatcher.DESIGN_SOURCE_MERGED_SHA}^{{commit}}"],
+        )
+        self.assertEqual(checked_ancestors, [SOURCE, dispatcher.DESIGN_SOURCE_MERGED_SHA])
+
+        def fake_git_missing_ancestor(_repo, command, *args):
+            if command == "merge-base" and args[1] == dispatcher.DESIGN_SOURCE_MERGED_SHA:
+                raise ValueError("not an ancestor")
+            return fake_git_ok(_repo, command, *args)
+
+        with patch.object(dispatcher, "git", side_effect=fake_git_missing_ancestor):
+            with self.assertRaisesRegex(
+                ValueError,
+                f"Design source merged commit {dispatcher.DESIGN_SOURCE_MERGED_SHA} \\(PR #{dispatcher.DESIGN_SOURCE_PR}\\) is not an ancestor",
+            ):
+                dispatcher.verify_source(self.root, manifest_path, SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()

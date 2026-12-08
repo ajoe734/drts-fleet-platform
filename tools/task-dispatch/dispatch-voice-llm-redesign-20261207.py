@@ -25,6 +25,7 @@ WAVE_ID = "VOICE-LLM-REDESIGN-20261207"
 BOOTSTRAP_TASK_ID = "VCS-REGISTER-001"
 DESIGN_SOURCE_PR = 3623
 DESIGN_SOURCE_SHA = "64a9a9c255e5bbb62f642638f5275581ad2cbc48"
+DESIGN_SOURCE_MERGED_SHA = "4d9d98c68b2c35ae2487e30187b1e14ce87b4f30"
 FORBIDDEN_RUNTIME_FIELDS = frozenset({"begin_after", "merge_after", "per_task_integration_branch"})
 CANONICAL_BOARD_FILES = frozenset({
     "ai-status.json",
@@ -272,7 +273,7 @@ def verify_source(repo: Path, manifest_path: Path, source: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("--source-ref must be the full merged commit SHA")
     git(repo, "cat-file", "-e", f"{source}^{{commit}}")
-    git(repo, "cat-file", "-e", f"{DESIGN_SOURCE_SHA}^{{commit}}")
+    git(repo, "cat-file", "-e", f"{DESIGN_SOURCE_MERGED_SHA}^{{commit}}")
 
     remote_lines = git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").splitlines()
     advertised = remote_lines[0].split()[0] if len(remote_lines) == 1 else ""
@@ -284,9 +285,11 @@ def verify_source(repo: Path, manifest_path: Path, source: str) -> None:
     except ValueError as exc:
         raise ValueError(f"Task source {source} has not merged into origin/dev") from exc
     try:
-        git(repo, "merge-base", "--is-ancestor", DESIGN_SOURCE_SHA, tracked)
+        git(repo, "merge-base", "--is-ancestor", DESIGN_SOURCE_MERGED_SHA, tracked)
     except ValueError as exc:
-        raise ValueError(f"Design source {DESIGN_SOURCE_SHA} is not an ancestor of origin/dev") from exc
+        raise ValueError(
+            f"Design source merged commit {DESIGN_SOURCE_MERGED_SHA} (PR #{DESIGN_SOURCE_PR}) is not an ancestor of origin/dev"
+        ) from exc
 
     if manifest_path != (repo / MANIFEST_REF).resolve():
         raise ValueError(f"Registration requires the canonical manifest at {MANIFEST_REF}")
