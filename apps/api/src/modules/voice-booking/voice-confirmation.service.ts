@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
   bookingRequirementsSchema,
+  voiceToolErrorCodeSchema,
   type BookingQualification,
   type PreparedProposal,
   type TrustedExecutionContext,
@@ -15,6 +16,7 @@ import {
 import type {
   VoiceConfirmationEffectHandler,
   VoiceConfirmationPort,
+  VoiceStatePersistencePort,
   VoiceVerifiedExecutionContext,
 } from "./voice-customer-service-ports";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -1030,6 +1032,8 @@ export class VoiceConfirmationService {
         confirmationId: string;
         proposal: VoiceProposalRecord;
         executionResult?: T;
+        idempotentReplay?: boolean;
+        recoveredReceipt?: VoiceOperationReceiptView;
       }
     | { ok: false; errorCode: VoiceToolErrorCode; message: string }
   > {
@@ -1074,6 +1078,44 @@ export class VoiceConfirmationService {
           errorCode: "HANDOFF_WAIT_ACTIVE",
           message:
             "Waiting for human handoff; cancel handoff before executing non-callback actions.",
+        };
+      }
+      if (
+        input.decision === "confirm" &&
+        (proposal.status === "consumed" || proposal.status === "executed")
+      ) {
+        const recoveredReceipt =
+          await this.repository.findOperationReceiptByExecutionRef(
+            input.voiceSessionId,
+            proposal.operationRef,
+            tx,
+          );
+        if (recoveredReceipt && input.onConfirmed) {
+          const priorConfirmation = await tx.query<{
+            confirmation_id: string;
+          }>(
+            `SELECT confirmation_id
+             FROM voice.confirmation
+             WHERE voice_session_id = $1 AND proposal_id = $2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [input.voiceSessionId, proposal.proposalId],
+          );
+          return {
+            ok: true,
+            status: "accepted",
+            confirmationId:
+              priorConfirmation.rows[0]?.confirmation_id ?? proposal.proposalId,
+            proposal,
+            idempotentReplay: true,
+            recoveredReceipt,
+          };
+        }
+        return {
+          ok: false,
+          errorCode: "OPERATION_PENDING",
+          message:
+            "Proposal was already consumed; reconcile operation status via get_operation_status.",
         };
       }
       if (Date.parse(proposal.expiresAt) <= Date.now()) {
@@ -1279,7 +1321,12 @@ export function assertValidConfirmationUtteranceEvidence(
 export interface StoredConfirmationProposal {
   readonly voiceSessionId: string;
   readonly proposal: PreparedProposal;
-  status: "prepared" | "awaiting_confirmation" | "consumed" | "invalidated" | "expired";
+  status:
+    | "prepared"
+    | "awaiting_confirmation"
+    | "consumed"
+    | "invalidated"
+    | "expired";
   readonly expiresAt: string;
 }
 
@@ -1308,11 +1355,12 @@ export interface VoiceConfirmationSlotStore {
     operationRef: string,
   ): Promise<VoiceOperationReceiptView | null>;
   saveReceipt(receipt: VoiceOperationReceiptView): Promise<void>;
+  withTransaction?<T>(
+    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
+  ): Promise<T>;
 }
 
-export class InMemoryVoiceConfirmationSlotStore
-  implements VoiceConfirmationSlotStore
-{
+export class InMemoryVoiceConfirmationSlotStore implements VoiceConfirmationSlotStore {
   readonly sessionLeases = new Map<string, number>();
   readonly proposals = new Map<string, StoredConfirmationProposal>();
   readonly slotsBySession = new Map<string, VoiceConfirmationSlot>();
@@ -1371,7 +1419,11 @@ export class InMemoryVoiceConfirmationSlotStore
   ): Promise<VoiceConfirmationSlot | null> {
     const slot = this.slotsBySession.get(voiceSessionId);
     if (!slot) return null;
-    if (slot.state === "readback_playing" || slot.state === "armed" || slot.state === "prepared") {
+    if (
+      slot.state === "readback_playing" ||
+      slot.state === "armed" ||
+      slot.state === "prepared"
+    ) {
       return { ...slot };
     }
     return null;
@@ -1410,14 +1462,136 @@ export class InMemoryVoiceConfirmationSlotStore
   async saveReceipt(receipt: VoiceOperationReceiptView): Promise<void> {
     this.receipts.set(receipt.operationRef, receipt);
   }
+
+  async withTransaction<T>(
+    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
+  ): Promise<T> {
+    const proposalsSnapshot = new Map<string, StoredConfirmationProposal>();
+    for (const [key, value] of this.proposals.entries()) {
+      proposalsSnapshot.set(key, { ...value });
+    }
+    const slotsBySessionSnapshot = new Map<string, VoiceConfirmationSlot>();
+    for (const [key, value] of this.slotsBySession.entries()) {
+      slotsBySessionSnapshot.set(key, { ...value });
+    }
+    const slotsByProposalSnapshot = new Map<string, VoiceConfirmationSlot>();
+    for (const [key, value] of this.slotsByProposal.entries()) {
+      slotsByProposalSnapshot.set(key, { ...value });
+    }
+    const receiptsSnapshot = new Map<string, VoiceOperationReceiptView>();
+    for (const [key, value] of this.receipts.entries()) {
+      receiptsSnapshot.set(key, { ...value });
+    }
+
+    try {
+      return await work(this);
+    } catch (err) {
+      this.proposals.clear();
+      for (const [key, value] of proposalsSnapshot.entries()) {
+        this.proposals.set(key, value);
+      }
+      this.slotsBySession.clear();
+      for (const [key, value] of slotsBySessionSnapshot.entries()) {
+        this.slotsBySession.set(key, value);
+      }
+      this.slotsByProposal.clear();
+      for (const [key, value] of slotsByProposalSnapshot.entries()) {
+        this.slotsByProposal.set(key, value);
+      }
+      this.receipts.clear();
+      for (const [key, value] of receiptsSnapshot.entries()) {
+        this.receipts.set(key, value);
+      }
+      throw err;
+    }
+  }
 }
 
 export function createVoiceConfirmationPort(options: {
   readonly store: VoiceConfirmationSlotStore;
+  readonly statePersistence?: Pick<
+    VoiceStatePersistencePort,
+    "findOperationByExecutionRef" | "findOperationByActionKey"
+  >;
   readonly now?: () => number;
 }): VoiceConfirmationPort {
   const nowFn = options.now ?? (() => Date.now());
-  const { store } = options;
+  const { store, statePersistence } = options;
+
+  const runInStoreTransaction = <T>(
+    targetStore: VoiceConfirmationSlotStore,
+    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
+  ): Promise<T> =>
+    targetStore.withTransaction
+      ? targetStore.withTransaction(work)
+      : work(targetStore);
+
+  const findExistingReceipt = async (
+    targetStore: VoiceConfirmationSlotStore,
+    voiceSessionId: string,
+    operationRef: string,
+    executionRef?: string,
+  ): Promise<VoiceOperationReceiptView | null> => {
+    const local = await targetStore.getReceiptByOperation(operationRef);
+    if (local) return local;
+    if (!statePersistence) return null;
+
+    const byOpRef = await statePersistence.findOperationByExecutionRef(
+      voiceSessionId,
+      operationRef,
+    );
+    if (byOpRef && byOpRef.operationRef === operationRef) {
+      return byOpRef;
+    }
+
+    if (executionRef && executionRef !== operationRef) {
+      const byExecRef = await statePersistence.findOperationByExecutionRef(
+        voiceSessionId,
+        executionRef,
+      );
+      if (byExecRef && byExecRef.operationRef === operationRef) {
+        return byExecRef;
+      }
+    }
+
+    const byActionKey =
+      await statePersistence.findOperationByActionKey(operationRef);
+    if (byActionKey && byActionKey.operationRef === operationRef) {
+      return byActionKey;
+    }
+
+    return null;
+  };
+
+  const reconcileConsumedReceipt = async (
+    targetStore: VoiceConfirmationSlotStore,
+    voiceSessionId: string,
+    proposalRef: string,
+    slot: VoiceConfirmationSlot,
+    receipt: VoiceOperationReceiptView,
+  ): Promise<VoiceConfirmationSlot> => {
+    const consumedSlot: VoiceConfirmationSlot = {
+      ...slot,
+      state: "consumed",
+    };
+    await runInStoreTransaction(targetStore, async (txStore) => {
+      await txStore.saveReceipt(receipt);
+      await txStore.saveSlot(consumedSlot);
+      await txStore.markProposalStatus(voiceSessionId, proposalRef, "consumed");
+    });
+    return consumedSlot;
+  };
+
+  const extractApiErrorMessage = (err: ApiRequestError): string => {
+    const response = err.getResponse();
+    if (response && typeof response === "object" && "error" in response) {
+      const inner = (response as { error?: { message?: unknown } }).error;
+      if (typeof inner?.message === "string" && inner.message.trim()) {
+        return inner.message;
+      }
+    }
+    return err.message;
+  };
 
   const mapErrorResult = (
     tool: "present_confirmation" | "respond_to_confirmation",
@@ -1425,20 +1599,15 @@ export function createVoiceConfirmationPort(options: {
     correlationRef: string,
   ): VoiceToolExecutionResult => {
     if (err instanceof ApiRequestError) {
-      const code = (
-        err.code === "PROPOSAL_EXPIRED" ||
-        err.code === "CONFIRMATION_NOT_ARMED" ||
-        err.code === "CONFIRMATION_SOURCE_AMBIGUOUS" ||
-        err.code === "RESOURCE_NOT_ACCESSIBLE" ||
-        err.code === "OWNER_CHANGED"
-          ? err.code
-          : "CONFIRMATION_NOT_ARMED"
-      ) as VoiceToolErrorCode;
+      const parsedCode = voiceToolErrorCodeSchema.safeParse(err.code);
+      const code: VoiceToolErrorCode = parsedCode.success
+        ? parsedCode.data
+        : "CONFIRMATION_NOT_ARMED";
       return {
         tool,
         outcome: "rejected",
         error_code: code,
-        error_message: err.message,
+        error_message: extractApiErrorMessage(err),
         data: {},
         correlation_ref: correlationRef,
       };
@@ -1497,11 +1666,17 @@ export function createVoiceConfirmationPort(options: {
         !Number.isFinite(Date.parse(storedProposal.expiresAt)) ||
         Date.parse(storedProposal.expiresAt) <= nowFn()
       ) {
-        await store.markProposalStatus(
-          voiceSessionId,
-          args.proposal_ref,
-          "expired",
-        );
+        if (
+          storedProposal.status !== "consumed" &&
+          storedProposal.status !== "invalidated" &&
+          storedProposal.status !== "expired"
+        ) {
+          await store.markProposalStatus(
+            voiceSessionId,
+            args.proposal_ref,
+            "expired",
+          );
+        }
         return {
           tool: "present_confirmation",
           outcome: "rejected",
@@ -1524,7 +1699,9 @@ export function createVoiceConfirmationPort(options: {
         proposalRef: storedProposal.proposal.proposalRef,
         proposalVersion: storedProposal.proposal.proposalVersion,
         effect: storedProposal.proposal.effect,
-        purpose: storedProposal.proposal.effect,
+        purpose:
+          storedProposal.proposal.confirmationPurpose ||
+          storedProposal.proposal.effect,
         readbackPlaybackId: `pb_${randomUUID().slice(0, 12)}`,
         playbackGeneration: ctx.trusted.providerConnectionGeneration,
         leaseEpoch: ctx.trusted.leaseEpoch,
@@ -1642,18 +1819,59 @@ export function createVoiceConfirmationPort(options: {
         };
       }
 
-      if (args.decision === "confirm" && existingSlot.state === "consumed") {
-        const cachedReceipt = await store.getReceiptByOperation(
+      if (args.decision === "confirm") {
+        const cachedReceipt = await findExistingReceipt(
+          store,
+          voiceSessionId,
           existingSlot.operationRef,
+          ctx.trusted.executionRef,
         );
         if (cachedReceipt) {
+          const settledSlot =
+            existingSlot.state === "consumed"
+              ? existingSlot
+              : await reconcileConsumedReceipt(
+                  store,
+                  voiceSessionId,
+                  args.proposal_ref,
+                  existingSlot,
+                  cachedReceipt,
+                );
+          if (existingSlot.state === "consumed") {
+            const localReceipt = await store.getReceiptByOperation(
+              existingSlot.operationRef,
+            );
+            if (!localReceipt) {
+              await store.saveReceipt(cachedReceipt);
+            }
+          }
           return {
             tool: "respond_to_confirmation",
             outcome: "ok",
             data: {
               status: "accepted",
               idempotent_replay: true,
+              confirmation_id: settledSlot.slotId,
               receipt: cachedReceipt,
+            },
+            correlation_ref: corr,
+          };
+        }
+        if (existingSlot.state === "consumed") {
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "pending",
+            error_code: "OPERATION_PENDING",
+            error_message:
+              "Confirmation was consumed without a persisted receipt; reconcile operation status via get_operation_status.",
+            retryable: true,
+            suggested_next_actions: ["get_operation_status"],
+            data: {
+              status: "unknown",
+              recovery_required: true,
+              operation_ref: existingSlot.operationRef,
+              proposal_ref: existingSlot.proposalRef,
+              confirmation_id: existingSlot.slotId,
             },
             correlation_ref: corr,
           };
@@ -1666,7 +1884,8 @@ export function createVoiceConfirmationPort(options: {
           tool: "respond_to_confirmation",
           outcome: "rejected",
           error_code: "CONFIRMATION_NOT_ARMED",
-          error_message: "Proposal does not hold the single active confirmation slot.",
+          error_message:
+            "Proposal does not hold the single active confirmation slot.",
           data: {},
           correlation_ref: corr,
         };
@@ -1686,12 +1905,42 @@ export function createVoiceConfirmationPort(options: {
       }
 
       if (args.decision === "reject" || args.decision === "correct") {
-        await store.saveSlot({ ...activeSlot, state: "invalidated" });
-        await store.markProposalStatus(
+        const alreadyAcceptedReceipt = await findExistingReceipt(
+          store,
           voiceSessionId,
-          args.proposal_ref,
-          args.decision === "correct" ? "invalidated" : "prepared",
+          activeSlot.operationRef,
+          ctx.trusted.executionRef,
         );
+        if (alreadyAcceptedReceipt) {
+          await reconcileConsumedReceipt(
+            store,
+            voiceSessionId,
+            args.proposal_ref,
+            activeSlot,
+            alreadyAcceptedReceipt,
+          ).catch(() => undefined);
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "rejected",
+            error_code: "CONFIRMATION_NOT_ARMED",
+            error_message:
+              "Operation was already accepted; check its status via get_operation_status rather than rolling back.",
+            suggested_next_actions: ["get_operation_status"],
+            data: {
+              status: "already_accepted",
+              receipt: alreadyAcceptedReceipt,
+            },
+            correlation_ref: corr,
+          };
+        }
+        await runInStoreTransaction(store, async (txStore) => {
+          await txStore.saveSlot({ ...activeSlot, state: "invalidated" });
+          await txStore.markProposalStatus(
+            voiceSessionId,
+            args.proposal_ref,
+            args.decision === "correct" ? "invalidated" : "prepared",
+          );
+        });
         return {
           tool: "respond_to_confirmation",
           outcome: "ok",
@@ -1727,27 +1976,76 @@ export function createVoiceConfirmationPort(options: {
         ...activeSlot,
         state: "consumed",
       };
-      await store.saveSlot(consumedSlot);
-      await store.markProposalStatus(
-        voiceSessionId,
-        args.proposal_ref,
-        "consumed",
-      );
+      let receipt: VoiceOperationReceiptView;
+      let recoveredAfterError = false;
+      try {
+        receipt = await runInStoreTransaction(store, async (txStore) => {
+          const existingInTx = await findExistingReceipt(
+            txStore,
+            voiceSessionId,
+            activeSlot.operationRef,
+            ctx.trusted.executionRef,
+          );
+          if (existingInTx) {
+            await txStore.saveReceipt(existingInTx);
+            await txStore.saveSlot(consumedSlot);
+            await txStore.markProposalStatus(
+              voiceSessionId,
+              args.proposal_ref,
+              "consumed",
+            );
+            return existingInTx;
+          }
 
-      const receipt = await effectHandler.executeConfirmedEffect({
-        voiceSessionId,
-        proposal: storedProposal.proposal,
-        slot: consumedSlot,
-        evidence: evidence!,
-        grant: ctx.grant,
-      });
-      await store.saveReceipt(receipt);
+          const executedReceipt = await effectHandler.executeConfirmedEffect({
+            voiceSessionId,
+            proposal: storedProposal.proposal,
+            slot: consumedSlot,
+            evidence: evidence!,
+            grant: ctx.grant,
+          });
+          // Persist receipt before marking slot/proposal consumed so neither
+          // transactional rollback nor partial non-transactional failures can
+          // leave a dead consumed-with-no-receipt state.
+          await txStore.saveReceipt(executedReceipt);
+          await txStore.saveSlot(consumedSlot);
+          await txStore.markProposalStatus(
+            voiceSessionId,
+            args.proposal_ref,
+            "consumed",
+          );
+          return executedReceipt;
+        });
+      } catch (err) {
+        const recovered = await findExistingReceipt(
+          store,
+          voiceSessionId,
+          activeSlot.operationRef,
+          ctx.trusted.executionRef,
+        );
+        if (recovered) {
+          await reconcileConsumedReceipt(
+            store,
+            voiceSessionId,
+            args.proposal_ref,
+            activeSlot,
+            recovered,
+          ).catch(() => undefined);
+          receipt = recovered;
+          recoveredAfterError = true;
+        } else if (err instanceof ApiRequestError) {
+          return mapErrorResult("respond_to_confirmation", err, corr);
+        } else {
+          throw err;
+        }
+      }
 
       return {
         tool: "respond_to_confirmation",
         outcome: "ok",
         data: {
           status: "accepted",
+          ...(recoveredAfterError ? { recovered: true } : {}),
           confirmation_id: consumedSlot.slotId,
           receipt,
         },
