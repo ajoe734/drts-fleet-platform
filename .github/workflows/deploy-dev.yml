@@ -2585,10 +2585,12 @@ jobs:
             local phase="$1" status="$2" code
             [[ "$status" =~ ^[0-9]{3}$ ]] || status="unavailable"
             code="$(jq -r '.error.code // .code // empty' "$body_file" 2>/dev/null)" || code=""
-            case "$code" in
-              WORKLOAD_ROUTE_SCOPE_DENIED|REFERRAL_HANDOFF_REPLAYED|REFERRAL_HANDOFF_HOST_MISMATCH) ;;
-              *) code="unavailable" ;;
-            esac
+            # Only print the code when it is shaped like a fixed API error
+            # constant (e.g. WORKLOAD_AUDIENCE_MISMATCH); this is diagnostics,
+            # not a decision -- every pass/fail assertion above is unchanged.
+            # Anything else (arbitrary text, bodies, tokens) stays masked
+            # because Actions logs on this repo are public.
+            [[ "$code" =~ ^[A-Z][A-Z0-9_]{2,63}$ ]] || code="unavailable"
             echo "::error::Referral embed handoff ${phase} returned HTTP ${status}; phase=${phase}; code=${code}; validation failed." >&2
             exit 1
           }
