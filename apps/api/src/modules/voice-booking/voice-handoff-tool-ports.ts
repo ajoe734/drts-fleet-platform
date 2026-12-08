@@ -96,7 +96,7 @@ export class VoiceHandoffToolPorts {
         outcome: "ok",
         data: {
           handoff_ref: status.handoffRef,
-          status: status.status,
+          status: toPublicHandoffStatus(status.status, status.mediaAcked),
           conversation_mode: status.conversationMode,
           can_cancel: status.canCancel,
           media_acked: status.mediaAcked,
@@ -135,17 +135,23 @@ export class VoiceHandoffToolPorts {
   }
 }
 
-function toPublicHandoffStatus(
+export function toPublicHandoffStatus(
   rawStatus: string,
   mediaAcked: boolean,
 ): VoiceHandoffPublicStatus {
-  if (rawStatus === "connected") {
+  if (rawStatus === "connected" || rawStatus === "completed") {
     return mediaAcked ? "connected" : "connecting";
   }
   if (rawStatus === "bridging") {
     return "connecting";
   }
-  if (rawStatus === "caller_dropped") {
+  if (rawStatus === "assigned") {
+    return "ringing";
+  }
+  if (rawStatus === "failed") {
+    return "unavailable";
+  }
+  if (rawStatus === "caller_dropped" || rawStatus === "agent_dropped") {
     return "recovering";
   }
   if (
@@ -276,7 +282,7 @@ export function createVoiceHandoffCoordinationPort(
         data: {
           handoff_ref: cancelled.handoffRef,
           status: cancelled.status,
-          conversation_mode: cancelled.session.conversationMode ?? "assistant",
+          conversation_mode: cancelled.session.conversationMode ?? "active",
         },
         correlation_ref: ctx.trusted.executionRef,
       };

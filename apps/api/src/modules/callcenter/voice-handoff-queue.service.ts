@@ -8,6 +8,7 @@ import {
 } from "./voice-cti.adapter";
 import {
   compareHandoffQueueItems,
+  deriveHandoffStatus,
   type HandoffQueueItem,
   type HandoffQueueStatus,
   OPEN_HANDOFF_STATUSES,
@@ -182,6 +183,7 @@ export class VoiceHandoffQueueService {
       }
       item.assignedAgentId = agentId;
       item.status = "assigned";
+      item.handoffStatus = "ringing";
       return item;
     });
   }
@@ -231,7 +233,12 @@ export class VoiceHandoffQueueService {
           item.status === "bridging" || item.status === "connected"
             ? item.status
             : "assigned";
-        return { ...item, assignedAgentId: input.operatorId, status };
+        return {
+          ...item,
+          assignedAgentId: input.operatorId,
+          status,
+          handoffStatus: deriveHandoffStatus(status),
+        };
       },
       executor,
     );
@@ -616,7 +623,15 @@ export class VoiceHandoffQueueService {
         );
       }
       const next = await change({ ...current }, executor);
-      if (next) next.updatedAt = new Date().toISOString();
+      if (next) {
+        if (
+          next.status !== current.status &&
+          next.handoffStatus === current.handoffStatus
+        ) {
+          next.handoffStatus = deriveHandoffStatus(next.status);
+        }
+        next.updatedAt = new Date().toISOString();
+      }
       return next;
     };
     if (this.durable) {

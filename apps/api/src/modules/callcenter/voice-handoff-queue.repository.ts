@@ -73,6 +73,42 @@ export function coarseHandoffState(status: HandoffQueueStatus) {
   }
 }
 
+/** Canonical mapping from detailed `queue_status` to `handoff_status` (V0147 / handoffPublicStatusSchema). */
+export function deriveHandoffStatus(
+  status: HandoffQueueStatus,
+):
+  | "queued"
+  | "ringing"
+  | "connecting"
+  | "connected"
+  | "cancelled"
+  | "unavailable"
+  | "recovering" {
+  switch (status) {
+    case "assigned":
+    case "ringing":
+      return "ringing";
+    case "bridging":
+    case "connecting":
+      return "connecting";
+    case "connected":
+    case "completed":
+      return "connected";
+    case "cancelled":
+      return "cancelled";
+    case "unavailable":
+    case "failed":
+      return "unavailable";
+    case "caller_dropped":
+    case "agent_dropped":
+    case "recovering":
+      return "recovering";
+    case "queued":
+    case "unanswered":
+      return "queued";
+  }
+}
+
 export const OPEN_HANDOFF_STATUSES: readonly HandoffQueueStatus[] = [
   "queued",
   "ringing",
