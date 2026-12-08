@@ -1277,9 +1277,16 @@ export class VoiceBookingMetricsService {
       );
 
       let confirmation: VoiceConfirmationRecord | null = null;
+      let intents: Array<{
+        intentId: string;
+        action: string;
+        effect?: string | null;
+        currentDraftVersion: number;
+        boundOrderId: string | null;
+      }> = [];
       let createIntent = null;
       if (typeof this.repository.listSessionIntents === "function") {
-        const intents = await this.repository.listSessionIntents(
+        intents = await this.repository.listSessionIntents(
           session.voiceSessionId,
         );
         createIntent =
@@ -1287,6 +1294,13 @@ export class VoiceBookingMetricsService {
           intents[0] ??
           null;
       }
+      const linkedOrderRefs =
+        typeof (this.repository as any).listCallResourceLinks === "function"
+          ? await (this.repository as any).listCallResourceLinks(
+              session.voiceSessionId,
+              "order",
+            )
+          : [];
       if (
         typeof (this.repository as any).findActiveSessionConfirmation ===
         "function"
@@ -1319,7 +1333,9 @@ export class VoiceBookingMetricsService {
 
       const isCommitted =
         session.commitStatus === "committed" ||
-        session.commitStatus === "succeeded";
+        session.commitStatus === "succeeded" ||
+        intents.some((i) => Boolean(i.boundOrderId)) ||
+        (Array.isArray(linkedOrderRefs) && linkedOrderRefs.length > 0);
 
       let playbackAckReceived = false;
       if (typeof (this.repository as any).listSessionEvents === "function") {
@@ -1344,11 +1360,7 @@ export class VoiceBookingMetricsService {
         isConfirmed &&
         isCommitted;
 
-      const expressedIntent = createIntent
-        ? "new_booking"
-        : session.outcome === "auto_query_completed"
-          ? "query"
-          : "new_booking";
+      const expressedIntent = deriveExpressedIntent(intents, session.outcome);
 
       let driverAccepted = false;
       let dispatchFailureReason: VoiceCallMetricRecord["dispatchFailureReason"] =
@@ -1381,7 +1393,7 @@ export class VoiceBookingMetricsService {
         provider: filter.provider ?? (session.routeProfileId || "twm"),
         admissionOutcome: "admitted",
         enteredAi: true,
-        intentDiscernible: Boolean(createIntent || session.outcome),
+        intentDiscernible: Boolean(intents.length > 0 || session.outcome),
         expressedIntent,
         isSupportedBusinessNeed: true,
         bookingIntakeCompleted: isConfirmed && isCommitted && playbackAck,
@@ -1480,4 +1492,28 @@ export class VoiceBookingMetricsService {
       }
     }
   }
+}
+
+export function deriveExpressedIntent(
+  intents: ReadonlyArray<{ action: string; effect?: string | null }>,
+  outcome: string | null | undefined,
+): NonNullable<VoiceCallMetricRecord["expressedIntent"]> {
+  if (
+    intents.some(
+      (item) =>
+        item.action === "create_owned_order" || item.effect === "create_booking",
+    )
+  ) {
+    return "new_booking";
+  }
+  if (
+    outcome === "auto_query_completed" ||
+    intents.some((item) => item.action === "service_inquiry")
+  ) {
+    return "query";
+  }
+  if (intents.length > 0) {
+    return "other";
+  }
+  return "new_booking";
 }
