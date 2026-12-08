@@ -17,14 +17,16 @@ import type {
 } from "./voice-booking.repository";
 
 export function isTaiwanLandlinePhone(phone: string): boolean {
-  const digits = phone.replace(/[\s()-]/g, "");
-  const normalized = digits.startsWith("+886")
-    ? `0${digits.slice(4)}`
-    : digits;
+  const normalized = normalizePhoneForMatch(phone);
   if (!/^0[0-9]{7,9}$/.test(normalized)) {
     return false;
   }
   return !normalized.startsWith("09") && !normalized.startsWith("0800");
+}
+
+function normalizePhoneForMatch(phone: string): string {
+  const digits = phone.replace(/[\s()-]/g, "");
+  return digits.startsWith("+886") ? `0${digits.slice(4)}` : digits;
 }
 
 export function maskPhoneNumber(phone: string): string {
@@ -77,6 +79,7 @@ interface PendingChallengeRecord {
   readonly contactRef: string;
   readonly principalId: string;
   readonly actorKind: VoiceIdentityGrant["actorKind"];
+  readonly resolvedFromSessionContact: boolean;
   readonly boundBookingRefs: readonly string[];
   readonly maskedDestination: string;
   readonly expiresAt: string;
@@ -136,7 +139,9 @@ function mapGrantRecordToContract(
     verifiedMethod: method,
     issuedAt: new Date(record.createdAt).toISOString(),
     expiresAt: new Date(record.expiresAt).toISOString(),
-    revokedAt: record.revokedAt ? new Date(record.revokedAt).toISOString() : null,
+    revokedAt: record.revokedAt
+      ? new Date(record.revokedAt).toISOString()
+      : null,
   };
 }
 
@@ -154,9 +159,8 @@ export function createVoiceIdentityToolPort(
     voiceSessionId: string,
   ): Promise<VoiceIdentityGrant[]> => {
     if (options.repository?.isEnabled()) {
-      const rows = await options.repository.listActiveIdentityGrants(
-        voiceSessionId,
-      );
+      const rows =
+        await options.repository.listActiveIdentityGrants(voiceSessionId);
       return rows.map(mapGrantRecordToContract);
     }
     return [...(memoryGrants.get(voiceSessionId) ?? [])];
@@ -181,7 +185,10 @@ export function createVoiceIdentityToolPort(
         "Voice identity grant has been revoked.",
       );
     }
-    if (!Number.isFinite(Date.parse(grant.expiresAt)) || Date.parse(grant.expiresAt) <= nowFn()) {
+    if (
+      !Number.isFinite(Date.parse(grant.expiresAt)) ||
+      Date.parse(grant.expiresAt) <= nowFn()
+    ) {
       throw new ApiRequestError(
         403,
         "VOICE_GRANT_EXPIRED",
@@ -189,32 +196,35 @@ export function createVoiceIdentityToolPort(
       );
     }
     if (!grant.allowedScopes.includes(purpose)) {
+      const isCallbackOnly =
+        purpose !== "callback_contact" &&
+        grant.allowedScopes.length === 1 &&
+        grant.allowedScopes[0] === "callback_contact";
       throw new ApiRequestError(
         403,
         "VOICE_SCOPE_DENIED",
-        `Identity grant does not authorize '${purpose}'.`,
+        isCallbackOnly
+          ? "Callback-only identity grant cannot access bookings, cases, or refunds."
+          : `Identity grant does not authorize '${purpose}'.`,
       );
     }
-    if (
-      purpose !== "callback_contact" &&
-      grant.allowedScopes.length === 1 &&
-      grant.allowedScopes[0] === "callback_contact"
-    ) {
-      throw new ApiRequestError(
-        403,
-        "VOICE_SCOPE_DENIED",
-        "Callback-only identity grant cannot access bookings, cases, or refunds.",
-      );
-    }
-    if (
-      resourceRef &&
-      grant.boundBookingRefs.length > 0 &&
-      !grant.boundBookingRefs.includes(resourceRef)
-    ) {
+    if (purpose !== "callback_contact") {
+      if (
+        grant.boundBookingRefs.length === 0 ||
+        (resourceRef !== undefined &&
+          !grant.boundBookingRefs.includes(resourceRef))
+      ) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_RESOURCE_NOT_ACCESSIBLE",
+          "Identity grant does not cover the requested resource.",
+        );
+      }
+    } else if (resourceRef !== undefined) {
       throw new ApiRequestError(
         403,
         "VOICE_RESOURCE_NOT_ACCESSIBLE",
-        "Identity grant does not cover the requested resource.",
+        "Callback-only identity grant cannot authorize booking resources.",
       );
     }
     return grant;
@@ -232,11 +242,12 @@ export function createVoiceIdentityToolPort(
       const correlationRef = `id_${randomUUID().slice(0, 12)}`;
       const contacts = await options.listSessionContacts(voiceSessionId);
 
-      let resolvedContact: VoiceIdentityContactBinding | undefined;
+      let resolvedContact: VoiceIdentityContactBinding;
+      let resolvedFromSessionContact = false;
       if (args.target.kind === "contact_ref") {
         const contactRef = args.target.contact_ref;
-        resolvedContact = contacts.find((c) => c.contactRef === contactRef);
-        if (!resolvedContact) {
+        const foundContact = contacts.find((c) => c.contactRef === contactRef);
+        if (!foundContact) {
           return {
             tool: "begin_identity_verification",
             outcome: "rejected",
@@ -247,10 +258,51 @@ export function createVoiceIdentityToolPort(
             correlation_ref: correlationRef,
           };
         }
+        resolvedContact = foundContact;
+        if (
+          !Number.isFinite(Date.parse(resolvedContact.expiresAt)) ||
+          Date.parse(resolvedContact.expiresAt) <= nowFn()
+        ) {
+          return {
+            tool: "begin_identity_verification",
+            outcome: "rejected",
+            error_code: "GRANT_EXPIRED",
+            error_message:
+              "Referenced contact candidate has expired and cannot be verified.",
+            data: {},
+            correlation_ref: correlationRef,
+          };
+        }
+        if (
+          resolvedContact.callbackOnly &&
+          args.purpose !== "callback_contact"
+        ) {
+          return {
+            tool: "begin_identity_verification",
+            outcome: "rejected",
+            error_code: "RESOURCE_NOT_ACCESSIBLE",
+            error_message:
+              "Callback-only contact candidate cannot authorize booking, case, or refund access.",
+            data: { callback_only: true },
+            correlation_ref: correlationRef,
+          };
+        }
+        resolvedFromSessionContact = true;
       } else {
         const claimedPhone = args.target.phone;
-        resolvedContact =
-          contacts.find((c) => c.phone === claimedPhone) ?? {
+        const normalizedClaimed = normalizePhoneForMatch(claimedPhone);
+        const matchedContact = contacts.find(
+          (c) =>
+            normalizePhoneForMatch(c.phone) === normalizedClaimed &&
+            (args.purpose === "callback_contact" || !c.callbackOnly) &&
+            Number.isFinite(Date.parse(c.expiresAt)) &&
+            Date.parse(c.expiresAt) > nowFn(),
+        );
+        if (matchedContact) {
+          resolvedContact = matchedContact;
+          resolvedFromSessionContact = true;
+        } else {
+          resolvedContact = {
             contactRef: `claimed_${randomUUID().slice(0, 10)}`,
             phone: claimedPhone,
             source: "claimed_verified",
@@ -264,6 +316,7 @@ export function createVoiceIdentityToolPort(
             identityVerified: false,
             expiresAt: new Date(nowFn() + grantTtlMs).toISOString(),
           };
+        }
       }
 
       if (
@@ -303,6 +356,7 @@ export function createVoiceIdentityToolPort(
         contactRef: resolvedContact.contactRef,
         principalId: resolvedContact.principalId,
         actorKind: resolvedContact.actorKind,
+        resolvedFromSessionContact,
         boundBookingRefs:
           args.purpose === "callback_contact"
             ? []
@@ -392,7 +446,9 @@ export function createVoiceIdentityToolPort(
           tool: "complete_identity_verification",
           outcome: "rejected",
           error_code:
-            verified.reason === "expired" ? "GRANT_EXPIRED" : "IDENTITY_REQUIRED",
+            verified.reason === "expired"
+              ? "GRANT_EXPIRED"
+              : "IDENTITY_REQUIRED",
           error_message: "Verification code was not accepted.",
           data: {
             remaining_attempts: Math.max(0, maxAttempts - challenge.attempts),
@@ -403,6 +459,24 @@ export function createVoiceIdentityToolPort(
       }
 
       challenge.consumedAt = new Date(nowFn()).toISOString();
+      if (
+        challenge.purpose !== "callback_contact" &&
+        (!challenge.resolvedFromSessionContact ||
+          challenge.boundBookingRefs.length === 0)
+      ) {
+        return {
+          tool: "complete_identity_verification",
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          error_message:
+            "Verified contact is not bound to any accessible booking, case, or refund in this session.",
+          data: {
+            contact_verified: true,
+            grant_issued: false,
+          },
+          correlation_ref: correlationRef,
+        };
+      }
       const issuedAt = new Date(nowFn()).toISOString();
       const grantExpiresAt = new Date(nowFn() + grantTtlMs).toISOString();
       const grantRef = `grant_${randomUUID().slice(0, 12)}`;

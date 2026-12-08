@@ -71,7 +71,13 @@ function makeAuthRepositoryStub(
     resourceScopeId: "scope-taxi-1",
   };
   const intents: Partial<VoiceIntentRecord>[] = ownedOrderId
-    ? [{ intentId: "int-1", action: "create_owned_order", boundOrderId: ownedOrderId }]
+    ? [
+        {
+          intentId: "int-1",
+          action: "create_owned_order",
+          boundOrderId: ownedOrderId,
+        },
+      ]
     : [];
   const receipt: Partial<VoiceCommandReceiptRecord> | null = ownedOrderId
     ? { status: "succeeded", orderId: ownedOrderId }
@@ -140,9 +146,9 @@ describe("VCS-AUTH-001 voice identity, proxy grant, landline SMS guard & callbac
     );
     expect(ok.outcome).toBe("ok");
     const grant = ok.data.grant as VoiceIdentityGrant;
-    expect(port.assertGrantScope(grant, "booking_access", "ORD-ALICE-1")).toEqual(
-      grant,
-    );
+    expect(
+      port.assertGrantScope(grant, "booking_access", "ORD-ALICE-1"),
+    ).toEqual(grant);
     expect(() =>
       port.assertGrantScope(grant, "booking_access", "ORD-BOB-99"),
     ).toThrowError(ApiRequestError);
@@ -206,7 +212,8 @@ describe("VCS-AUTH-001 voice identity, proxy grant, landline SMS guard & callbac
       passengerPhone: "0988777666",
       consentRef: "consent-1",
     });
-    const uiCandidates = contactSvc.listCallbackContactCandidates("vs-landline");
+    const uiCandidates =
+      contactSvc.listCallbackContactCandidates("vs-landline");
     expect(uiCandidates.find((c) => c.source === "caller_ani")).toMatchObject({
       callbackOnly: true,
       identityVerified: false,
@@ -294,5 +301,264 @@ describe("VCS-AUTH-001 voice identity, proxy grant, landline SMS guard & callbac
         null,
       ),
     ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+
+    // Attempting to verify a callback-only contact_ref for non-callback scope must be rejected.
+    const escalateAni = await port.beginVerification(
+      {
+        purpose: "booking_access",
+        method: "callback_otp",
+        target: { kind: "contact_ref", contact_ref: "ani_vs-landline" },
+      },
+      ctx,
+    );
+    expect(escalateAni.outcome).toBe("rejected");
+    expect(escalateAni.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+  });
+
+  it("denies cross-principal escalation via unmatched claimed_contact or empty boundBookingRefs (VA-S01, VA-S02, VA-S05)", async () => {
+    const now = Date.parse("2026-12-08T05:00:00.000Z");
+    const contacts: VoiceIdentityContactBinding[] = [
+      {
+        contactRef: "c_alice_1",
+        phone: "0912345678",
+        source: "verified_account",
+        principalId: "pax-alice",
+        actorKind: "passenger",
+        boundBookingRefs: ["ORD-ALICE-1"],
+        callbackOnly: false,
+        identityVerified: false,
+        expiresAt: "2026-12-08T06:00:00.000Z",
+      },
+      {
+        contactRef: "c_expired_1",
+        phone: "0912000111",
+        source: "verified_account",
+        principalId: "pax-expired",
+        actorKind: "passenger",
+        boundBookingRefs: ["ORD-EXPIRED-1"],
+        callbackOnly: false,
+        identityVerified: false,
+        expiresAt: "2026-12-08T04:59:59.000Z",
+      },
+    ];
+    const port = createVoiceIdentityToolPort({
+      challengeDriver: makeMemoryDriver("778899"),
+      listSessionContacts: () => contacts,
+      now: () => now,
+      grantTtlMs: 300_000,
+    });
+    const ctx = makeCtx("vs-claimed");
+    const authSvc = new VoiceBookingAuthorizationService(
+      makeAuthRepositoryStub("vs-claimed", null),
+    );
+
+    // 1. Unmatched claimed_contact phone must NEVER mint booking/case/refund access grants.
+    for (const purpose of [
+      "booking_access",
+      "case_access",
+      "refund_access",
+    ] as const) {
+      const beginUnmatched = await port.beginVerification(
+        {
+          purpose,
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0999888777" },
+        },
+        ctx,
+      );
+      expect(beginUnmatched.outcome).toBe("ok");
+      const completeUnmatched = await port.completeVerification(
+        {
+          challenge_ref: String(beginUnmatched.data.challenge_ref),
+          code: "778899",
+        },
+        ctx,
+      );
+      expect(completeUnmatched.outcome).toBe("rejected");
+      expect(completeUnmatched.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      expect(completeUnmatched.data.grant_issued).toBe(false);
+      expect(await port.resolveActiveGrant("vs-claimed")).toBeNull();
+    }
+
+    // 2. Defense-in-depth: an empty boundBookingRefs non-callback grant fails closed (deny-all).
+    const emptyBoundGrant: VoiceIdentityGrant = {
+      grantRef: "grant_empty_refs",
+      voiceSessionId: "vs-claimed",
+      principalId: "claimed:0999***777",
+      actorKind: "authorized_proxy",
+      allowedScopes: ["booking_access", "case_access", "refund_access"],
+      boundBookingRefs: [],
+      verifiedMethod: "sms_otp",
+      issuedAt: "2026-12-08T05:00:00.000Z",
+      expiresAt: "2026-12-08T05:05:00.000Z",
+      revokedAt: null,
+    };
+    expect(() =>
+      port.assertGrantScope(emptyBoundGrant, "booking_access", "ORD-ALICE-1"),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" }),
+    );
+    expect(() =>
+      port.assertGrantScope(emptyBoundGrant, "booking_access"),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" }),
+    );
+    expect(() =>
+      port.assertGrantScope(emptyBoundGrant, "case_access", "CASE-ALICE-1"),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" }),
+    );
+    expect(() =>
+      port.assertGrantScope(emptyBoundGrant, "refund_access", "ORD-ALICE-1"),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" }),
+    );
+    await expect(
+      authSvc.assertAuthorizedOrderAccess(
+        "vs-claimed",
+        "scope-taxi-1",
+        "ORD-ALICE-1",
+        emptyBoundGrant,
+        now,
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+
+    // 3. Unmatched claimed_contact for callback_contact succeeds strictly as callback-only.
+    const cbLandlineSms = await port.beginVerification(
+      {
+        purpose: "callback_contact",
+        method: "sms_otp",
+        target: { kind: "claimed_contact", phone: "0223456789" },
+      },
+      ctx,
+    );
+    expect(cbLandlineSms.outcome).toBe("rejected");
+    expect(cbLandlineSms.error_code).toBe("CAPABILITY_UNAVAILABLE");
+
+    const cbClaimedBegin = await port.beginVerification(
+      {
+        purpose: "callback_contact",
+        method: "voice_otp",
+        target: { kind: "claimed_contact", phone: "0223456789" },
+      },
+      ctx,
+    );
+    expect(cbClaimedBegin.outcome).toBe("ok");
+    const cbClaimedComplete = await port.completeVerification(
+      {
+        challenge_ref: String(cbClaimedBegin.data.challenge_ref),
+        code: "778899",
+      },
+      ctx,
+    );
+    expect(cbClaimedComplete.outcome).toBe("ok");
+    expect(cbClaimedComplete.data.callback_only).toBe(true);
+    const cbClaimedGrant = cbClaimedComplete.data.grant as VoiceIdentityGrant;
+    expect(port.assertGrantScope(cbClaimedGrant, "callback_contact")).toEqual(
+      cbClaimedGrant,
+    );
+    expect(() =>
+      port.assertGrantScope(cbClaimedGrant, "callback_contact", "ORD-ALICE-1"),
+    ).toThrowError(
+      expect.objectContaining({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" }),
+    );
+    expect(() =>
+      port.assertGrantScope(cbClaimedGrant, "booking_access", "ORD-ALICE-1"),
+    ).toThrowError(
+      expect.objectContaining({
+        code: "VOICE_SCOPE_DENIED",
+        response: expect.objectContaining({
+          error: expect.objectContaining({
+            code: "VOICE_SCOPE_DENIED",
+            message:
+              "Callback-only identity grant cannot access bookings, cases, or refunds.",
+          }),
+        }),
+      }),
+    );
+
+    // 4. Matched claimed_contact (E.164 +886 normalized) mints strictly scoped grant.
+    const matchedBegin = await port.beginVerification(
+      {
+        purpose: "booking_access",
+        method: "sms_otp",
+        target: { kind: "claimed_contact", phone: "+886912345678" },
+      },
+      ctx,
+    );
+    expect(matchedBegin.outcome).toBe("ok");
+    const matchedComplete = await port.completeVerification(
+      {
+        challenge_ref: String(matchedBegin.data.challenge_ref),
+        code: "778899",
+      },
+      ctx,
+    );
+    expect(matchedComplete.outcome).toBe("ok");
+    const matchedGrant = matchedComplete.data.grant as VoiceIdentityGrant;
+    expect(matchedGrant.boundBookingRefs).toEqual(["ORD-ALICE-1"]);
+    await expect(
+      authSvc.assertAuthorizedOrderAccess(
+        "vs-claimed",
+        "scope-taxi-1",
+        "ORD-ALICE-1",
+        matchedGrant,
+        now,
+      ),
+    ).resolves.toEqual({
+      orderId: "ORD-ALICE-1",
+      grantedBy: "identity_grant",
+    });
+    await expect(
+      authSvc.assertAuthorizedOrderAccess(
+        "vs-claimed",
+        "scope-taxi-1",
+        "ORD-BOB-99",
+        matchedGrant,
+        now,
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+
+    // 5. Revoked grant, cross-session grant, and expired contact_ref all fail closed.
+    const revokedGrant: VoiceIdentityGrant = {
+      ...matchedGrant,
+      revokedAt: "2026-12-08T05:01:00.000Z",
+    };
+    expect(() =>
+      port.assertGrantScope(revokedGrant, "booking_access", "ORD-ALICE-1"),
+    ).toThrowError(expect.objectContaining({ code: "VOICE_GRANT_REVOKED" }));
+    await expect(
+      authSvc.assertAuthorizedOrderAccess(
+        "vs-claimed",
+        "scope-taxi-1",
+        "ORD-ALICE-1",
+        revokedGrant,
+        now,
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_GRANT_REVOKED" });
+
+    const otherSessionAuthSvc = new VoiceBookingAuthorizationService(
+      makeAuthRepositoryStub("vs-other", null),
+    );
+    await expect(
+      otherSessionAuthSvc.assertAuthorizedOrderAccess(
+        "vs-other",
+        "scope-taxi-1",
+        "ORD-ALICE-1",
+        matchedGrant,
+        now,
+      ),
+    ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+
+    const expiredContact = await port.beginVerification(
+      {
+        purpose: "booking_access",
+        method: "sms_otp",
+        target: { kind: "contact_ref", contact_ref: "c_expired_1" },
+      },
+      ctx,
+    );
+    expect(expiredContact.outcome).toBe("rejected");
+    expect(expiredContact.error_code).toBe("GRANT_EXPIRED");
   });
 });

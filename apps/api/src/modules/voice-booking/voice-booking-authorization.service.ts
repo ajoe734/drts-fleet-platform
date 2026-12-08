@@ -240,10 +240,7 @@ export class VoiceBookingAuthorizationService {
           "Identity grant does not authorize booking access.",
         );
       }
-      if (
-        grant.boundBookingRefs.length > 0 &&
-        !grant.boundBookingRefs.includes(orderId)
-      ) {
+      if (!grant.boundBookingRefs.includes(orderId)) {
         throw new ApiRequestError(
           403,
           "VOICE_RESOURCE_NOT_ACCESSIBLE",
