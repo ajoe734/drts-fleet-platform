@@ -9014,6 +9014,62 @@ def _chair_review_active_worker(
     return None
 
 
+CHAIR_OWN_APPROVAL_NOTE = (
+    "Denied automatically: a chair review cannot wait on its own approval. Only a chair "
+    "resolves the approval queue and one chair review runs at a time, so the request would "
+    "never be answered. Continue without this command; use read-only tools (Read, Grep, "
+    "Glob) or a single plain read command instead."
+)
+
+
+def deny_chair_own_approvals(config: dict[str, Any], state: dict[str, Any], queue_event_id: str) -> int:
+    """Deny every pending approval raised by the active chair run.
+
+    Only a chair resolves the approval queue, and only one chair review runs at
+    a time, so a chair that asks for approval waits on itself. On 2026-12-08 an
+    approval_triage chair asked to run an `ls` / `git status` probe inside a
+    worker worktree, sat in waiting_approval, and 24 approvals from ten workers
+    queued behind it. Nothing could release it: approvals bound to a worker never
+    go stale, and approval_triage is not preempted by newer approvals.
+
+    Deny rather than allow. A request reaches the queue only after the permission
+    broker could not certify it as a safe read, and allowing it here would be the
+    chair approving its own command -- with a routine-allow scope wide enough to
+    include deletes inside the workspace. Denied, the chair learns why and
+    carries on with the read-only tools that never need approval.
+    """
+    if not queue_event_id:
+        return 0
+    run_ids = {
+        str(worker.get("run_id") or key)
+        for key, worker in (state.get("workers") or {}).items()
+        if isinstance(worker, dict) and str(worker.get("queue_event_id") or "") == queue_event_id
+    }
+    if not run_ids:
+        return 0
+    denied = 0
+    for item in pending_approval_items(safe_load_approval_state(config)):
+        approval_id = str(item.get("approval_id") or "").strip()
+        if not approval_id or str(item.get("worker_run_id") or "") not in run_ids:
+            continue
+        try:
+            resolve_approval(config, approval_id, decision="deny", note=CHAIR_OWN_APPROVAL_NOTE, remember=False)
+        except KeyError:
+            continue
+        denied += 1
+        write_activity_log(
+            config,
+            {
+                "type": "chair_own_approval_denied",
+                "message": CHAIR_OWN_APPROVAL_NOTE,
+                "approval_id": approval_id,
+                "worker_run_id": item.get("worker_run_id"),
+                "queue_event_id": queue_event_id,
+            },
+        )
+    return denied
+
+
 def record_chair_lane_failure(chair_state: dict[str, Any], agent_id: str, event_type: str) -> None:
     """Remember which lane a failed chair review ran on.
 
@@ -9071,6 +9127,9 @@ def refresh_chair_review_state(
     json_path = Path(str(active.get("json_path") or ""))
     now = utc_now()
 
+    # First, before anything reads the queue: the chair's own requests are not
+    # work waiting for a chair, and must not preempt the review that raised them.
+    deny_chair_own_approvals(config, state, queue_event_id)
     current_pending_approvals = pending_approval_items(safe_load_approval_state(config))
     if str(active.get("reason") or "") != "approval_triage" and current_pending_approvals:
         message = "Chair review preempted because pending approvals require immediate approval_triage."

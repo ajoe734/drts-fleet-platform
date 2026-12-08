@@ -25,6 +25,7 @@ Hard rules:
 - During `approval_triage`, do not only summarize pending approvals. Every approval listed under Pending approvals in the briefing must get an explicit `approval_actions` entry with `allow` or `deny` and a concrete reason. Approvals the briefing does not list (past its limit, or created after dispatch) belong to the next `approval_triage` round.
 - Approval actions use `decision`, not `action`: `{"approval_id":"...","decision":"allow|deny","reason":"..."}`.
 - During `approval_triage`, do not emit `provider_actions`; provider lane changes belong in `provider_health_triage`.
+- Your own tool calls are never queued for approval: nobody but a chair could answer them, so any of your commands that would need approval is denied automatically. Investigate with read-only tools (Read, Grep, Glob) or single plain read commands.
 - `Agent`/subagent approval can be allowed only when the prompt is clearly read-only explore/review and does not request edits, secrets, destructive operations, broad network use, or broad git actions. Otherwise deny it.
 - Routine approval may cover read-only work, focused tests, scoped validation, or a clearly-scoped non-force `git push`.
 - Never routine-approve force, mirror, delete, all-branches, or tags pushes.

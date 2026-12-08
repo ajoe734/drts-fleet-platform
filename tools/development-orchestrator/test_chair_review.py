@@ -7102,3 +7102,72 @@ class BriefedApprovalTriageTests(ApprovalTriageHarness):
         self.assertIn("apr-a", supervisor.validate_chair_review_context(
             self.actions_for([]), reason="approval_triage", approval_state=approval_state,
             briefed_approval_ids=["apr-a"]))
+
+
+class ChairOwnApprovalTests(ApprovalTriageHarness):
+    """A chair that asks for approval waits on itself: only a chair resolves the
+    queue and one chair review runs at a time. On 2026-12-08 an approval_triage
+    chair's own `ls`/`git status` probe held 24 approvals behind it."""
+
+    def chair_run(self, status: str = "waiting_approval") -> str:
+        active = self.state["chair_review"]["active_review"]
+        self.state["workers"]["chair-run"] = {
+            "run_id": "chair-run", "agent_id": "claude", "provider": "claude", "task_id": None,
+            "queue_event_id": active["queue_event_id"], "status": status, "pid": None,
+        }
+        return "chair-run"
+
+    def own_request(self, run_id: str, command: str) -> str:
+        approval_id = f"apr-own-{len(self.pending)}"
+        self.pending.append({
+            "approval_id": approval_id, "status": "pending", "created_at": self.iso(self.clock[0]),
+            "worker_run_id": run_id, "task_id": None, "tool_name": "Bash",
+            "tool_input": {"command": command}, "risk_class": "needs_review",
+        })
+        return approval_id
+
+    def test_approval_triage_chair_is_not_left_waiting_on_its_own_request(self) -> None:
+        self.dispatch_approval()
+        worker_request = self.pending[0]["approval_id"]
+        run_id = self.chair_run()
+        self.advance(50)
+        probe = self.own_request(
+            run_id,
+            "cd .artifacts/worktrees/auto/claude-vcs-eval-001 2>/dev/null && "
+            "{ ls -la .scratch 2>&1 | head -20; git status --short | head -30; } || echo missing",
+        )
+        with mock.patch.object(supervisor, "resolve_approval", side_effect=self.resolve) as resolve:
+            supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[1], probe)
+        self.assertEqual(resolve.call_args.kwargs["decision"], "deny")
+        self.assertIn("cannot wait on its own approval", resolve.call_args.kwargs["note"])
+        # The worker's request is the chair's to decide and stays queued for it.
+        self.assertEqual([item["approval_id"] for item in self.pending], [worker_request])
+        self.assertEqual(self.active_reason(), "approval_triage")
+        rows = [json.loads(line) for line in (self.root / "activity-log.jsonl").read_text().splitlines() if line]
+        self.assertEqual([row["approval_id"] for row in rows if row["type"] == "chair_own_approval_denied"], [probe])
+
+    def test_own_request_does_not_preempt_a_non_approval_review(self) -> None:
+        active = {
+            "agent_id": "claude", "agent": "Claude", "reason": "blocked_task_triage",
+            "requested_at": self.iso(self.clock[0]), "queue_event_id": "evt-blocked",
+            "markdown_path": str(self.root / "chair-reviews" / "b.md"),
+            "json_path": str(self.root / "chair-reviews" / "b.json"),
+        }
+        self.state["chair_review"]["active_review"] = active
+        self.state["queue"]["events"]["evt-blocked"] = {"status": "started"}
+        run_id = self.chair_run()
+        self.own_request(run_id, "git -C .artifacts/worktrees/auto/x log --oneline -5 | cat")
+
+        supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+        self.assertEqual(self.pending, [])
+        self.assertEqual(self.active_reason(), "blocked_task_triage")
+
+        # A worker's approval still preempts it, exactly as before.
+        self.add_approval()
+        with mock.patch.object(supervisor, "terminate_worker_pid", return_value=True):
+            supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+        self.assertIsNone(self.state["chair_review"]["active_review"])
+
