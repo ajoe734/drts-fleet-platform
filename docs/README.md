@@ -72,6 +72,7 @@ These documents describe the target and code-backed gaps, not deployed capabilit
 - [Dialogue, tools, natural confirmation and human handoff](02-architecture/target-voice-dialogue-and-tool-contracts.md)
 - [Mixed Mandarin/Taiwanese and conversational location resolution](02-architecture/target-voice-multilingual-and-conversational-geo.md)
 - [Target acceptance and required evidence](04-uat/target-voice-customer-service-acceptance.md)
+- [Merged implementation completeness audit, CI evidence and remaining gaps — 2026-12-08](04-uat/voice-llm-redesign-completion-audit-20261208.md)
 - [Existing architecture inventory and selective refactoring](03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)
 - [33 agent tasks, dependency graph, file ownership and parallel execution](03-runbooks/target-voice-customer-service-execution-tasks.md)
 - [Machine-readable task definitions and complete ownership mappings](03-runbooks/target-voice-customer-service-task-manifest.json)
