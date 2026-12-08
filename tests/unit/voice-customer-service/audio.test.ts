@@ -219,9 +219,9 @@ describe("VCS-AUDIO-001: readback player event sequence covers C04 vs C05", () =
       },
     });
     const getSession = vi.fn().mockResolvedValue({ session: currentSession });
-    const onCarrierAnswer = vi.fn(
-      async (_readback: CarrierReadback, _signal: AbortSignal) => undefined,
-    );
+    const onCarrierAnswer = vi.fn<
+      (readback: CarrierReadback, signal: AbortSignal) => Promise<void>
+    >(async () => undefined);
     const play = createPbxBookingReadbackPlayer(
       gateway,
       { getSession },
