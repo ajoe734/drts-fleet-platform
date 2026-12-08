@@ -54,6 +54,73 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
 } from "./providers/native-voice/duplex-transport";
+import { DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE } from "./providers/native-voice/openai-realtime-duplex-session";
+import type {
+  HostedNativeVoiceAccess,
+  HostedNativeVoiceTarget,
+} from "./providers/native-voice/hosted-native-websocket";
+
+const DEFAULT_HOSTED_NATIVE_ACCESS_TTL_MS = 3_600_000;
+
+/**
+ * Opt-in runtime hosted WebSocket access for real Realtime Voice LLM testing
+ * (D2/D3). Remains `undefined` unless BOTH `VOICE_NATIVE_ROUTE_ENABLED=true`
+ * and `VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED=true` are configured.
+ */
+export function createRuntimeHostedNativeVoiceAccess(
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  ttlMs: number = DEFAULT_HOSTED_NATIVE_ACCESS_TTL_MS,
+): HostedNativeVoiceAccess | undefined {
+  if (
+    env.VOICE_NATIVE_ROUTE_ENABLED?.trim().toLowerCase() !== "true" ||
+    env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED?.trim().toLowerCase() !== "true"
+  ) {
+    return undefined;
+  }
+
+  const provider =
+    env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase() === "gemini_live"
+      ? "gemini_live"
+      : "openai_realtime";
+
+  if (provider === "gemini_live") {
+    const token = env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim();
+    const project = env.VOICE_NATIVE_GEMINI_PROJECT?.trim();
+    const location = env.VOICE_NATIVE_GEMINI_LOCATION?.trim() || "us-central1";
+    const modelId =
+      env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() || "gemini-live-2.5-flash";
+    if (!token || !project) {
+      return undefined;
+    }
+    return {
+      get expiresAt() {
+        return Date.now() + ttlMs;
+      },
+      signal,
+      allowsTarget: (target: HostedNativeVoiceTarget) =>
+        target.provider === "gemini_vertex" &&
+        target.project === project &&
+        target.location === location &&
+        target.modelId === modelId,
+    };
+  }
+
+  const openAiKey =
+    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+  if (!openAiKey) {
+    return undefined;
+  }
+  return {
+    get expiresAt() {
+      return Date.now() + ttlMs;
+    },
+    signal,
+    allowsTarget: (target: HostedNativeVoiceTarget) =>
+      target.provider === "openai" &&
+      target.modelId === DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
+  };
+}
 
 /** The same canonical resolver consumed by main and socket-free composition. */
 export function createVoiceSessionBindingResolver(
@@ -297,22 +364,20 @@ async function main(
   // `VoiceSessionComposer` path above stays the only route for every
   // session.
   const nativeVoiceRouteDecision = composeNativeVoiceRoute();
-  // UV-NATIVE-002 review r4: this call site previously supplied no factory
-  // of its own at all -- `options.nativeVoiceDuplexSessionFactory` stayed
-  // `undefined` in every real invocation, so the native route had no way
-  // to ever actually create a session even if an operator set
-  // `VOICE_NATIVE_ROUTE_ENABLED=true`. `composeNativeVoiceDuplexSessionFactory`
-  // is this entry point's own explicit, testable composition seam instead
-  // -- still `undefined` in every real invocation today (no
-  // `nativeVoiceTransportFactory` is ever passed to `main()` outside a
-  // test), preserving the exact same unconfigured/unverified default.
+  const hostedAccessAbortController = new AbortController();
+  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
+    process.env,
+    hostedAccessAbortController.signal,
+  );
   const nativeVoiceDuplexSessionFactory =
     options.nativeVoiceDuplexSessionFactory ??
-    composeNativeVoiceDuplexSessionFactory(
-      options.nativeVoiceTransportFactory
+    composeNativeVoiceDuplexSessionFactory({
+      ...(options.nativeVoiceTransportFactory
         ? { transportFactory: options.nativeVoiceTransportFactory }
-        : {},
-    );
+        : hostedAccess
+          ? { hostedAccess }
+          : {}),
+    });
   const recordingConfirmationLedger =
     options.recordingConfirmationLedger ??
     (voiceApiClient
@@ -584,6 +649,7 @@ async function main(
   const handleShutdown = async (signal: string) => {
     if (draining) return;
     draining = true;
+    hostedAccessAbortController.abort();
     console.log(
       `[voice-media-worker] Received ${signal}, starting graceful drain...`,
     );
