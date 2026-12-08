@@ -92,7 +92,8 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
 function makeOrderWithoutBookingRequirements(
   overrides: Partial<OwnedOrderRecord> = {},
 ): OwnedOrderRecord {
-  const { bookingRequirements, ...order } = makeOrder(overrides);
+  const { bookingRequirements: _bookingRequirements, ...order } = makeOrder(overrides);
+  void _bookingRequirements;
   return order as OwnedOrderRecord;
 }
 
