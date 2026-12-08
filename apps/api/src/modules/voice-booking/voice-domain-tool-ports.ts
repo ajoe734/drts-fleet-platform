@@ -78,15 +78,62 @@ function hashPayload(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+function unwrapComplaintCaseResult(result: unknown): { caseNo: string } {
+  if (
+    result &&
+    typeof result === "object" &&
+    "data" in result &&
+    (result as { data?: unknown }).data &&
+    typeof (result as { data: { caseNo?: unknown } }).data.caseNo === "string"
+  ) {
+    return (result as { data: { caseNo: string } }).data;
+  }
+  return result as { caseNo: string };
+}
+
+function parseCallbackWindowSchedule(rawWindow: unknown): {
+  scheduledAt: string | null;
+  dueAt: string | null;
+} {
+  if (typeof rawWindow !== "string") {
+    return { scheduledAt: null, dueAt: null };
+  }
+  const trimmed = rawWindow.trim();
+  if (!trimmed) {
+    return { scheduledAt: null, dueAt: null };
+  }
+  const rangeParts = trimmed.split(/\s*(?:\.\.|\/|to|~|至)\s*/i);
+  if (rangeParts.length === 2) {
+    const startMs = Date.parse(rangeParts[0]!);
+    const endMs = Date.parse(rangeParts[1]!);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      return {
+        scheduledAt: new Date(startMs).toISOString(),
+        dueAt: new Date(endMs).toISOString(),
+      };
+    }
+  }
+  const singleMs = Date.parse(trimmed);
+  if (Number.isFinite(singleMs)) {
+    return {
+      scheduledAt: new Date(singleMs).toISOString(),
+      dueAt: new Date(singleMs + 30 * 60_000).toISOString(),
+    };
+  }
+  return { scheduledAt: null, dueAt: null };
+}
+
 function isOrderCancelableWindow(order: OwnedOrderRecord): {
   cancelable: boolean;
-  feeMinor: number;
+  feeMinor: number | null;
+  feeKnown: boolean;
   policyNote: string;
 } {
   if (order.status === "cancelled" || order.status === "completed") {
     return {
       cancelable: false,
       feeMinor: 0,
+      feeKnown: true,
       policyNote: `訂單狀態為 ${order.status}，無法再次取消。`,
     };
   }
@@ -96,23 +143,31 @@ function isOrderCancelableWindow(order: OwnedOrderRecord): {
       return {
         cancelable: false,
         feeMinor: 0,
+        feeKnown: true,
         policyNote: `已超過可免費取消截止時間（${order.cancelableUntil}），須由客服協調。`,
       };
     }
   }
-  const policyFee =
-    typeof (order as unknown as Record<string, unknown>)
-      .cancellationFeeMinor === "number"
-      ? ((order as unknown as Record<string, unknown>)
-          .cancellationFeeMinor as number)
-      : 0;
+  const rawFee = (order as unknown as Record<string, unknown>)
+    .cancellationFeeMinor;
+  if (typeof rawFee === "number" && Number.isFinite(rawFee)) {
+    const feeMinor = Math.max(0, Math.trunc(rawFee));
+    return {
+      cancelable: true,
+      feeMinor,
+      feeKnown: true,
+      policyNote:
+        feeMinor > 0
+          ? `依該產品取消條款，取消費用為 ${feeMinor} 元。`
+          : "依目前訂單階段與產品政策，本次取消免收手續費。",
+    };
+  }
   return {
     cancelable: true,
-    feeMinor: Math.max(0, Math.trunc(policyFee)),
+    feeMinor: null,
+    feeKnown: false,
     policyNote:
-      policyFee > 0
-        ? `依該產品取消條款，取消費用為 ${policyFee} 元。`
-        : "依目前訂單階段與產品政策，本次取消免收手續費。",
+      "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
   };
 }
 
@@ -701,9 +756,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const taskRef = args.task_ref ?? `task_${randomUUID().slice(0, 12)}`;
-    const operationRef = `op_book_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task",
+        context.claims.voiceSessionId,
+        "prepare_booking",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_book",
+      context.claims.voiceSessionId,
+      "prepare_booking",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_booking",
+      corr,
+    );
     const timingLabel =
       args.timing.mode === "scheduled"
         ? `預約時間 ${args.timing.pickup_at} (${args.timing.time_zone})`
@@ -826,9 +898,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const taskRef = args.task_ref ?? `task_chg_${randomUUID().slice(0, 10)}`;
-    const operationRef = `op_chg_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task_chg",
+        context.claims.voiceSessionId,
+        "prepare_booking_change",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_chg",
+      context.claims.voiceSessionId,
+      "prepare_booking_change",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_booking_change",
+      corr,
+    );
     const diffDescriptions: string[] = [];
     if (args.changes.timing) {
       diffDescriptions.push(
@@ -840,6 +929,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (args.changes.passenger_count !== undefined) {
       diffDescriptions.push(`乘客人數改為 ${args.changes.passenger_count} 位`);
     }
+    if (args.changes.luggage_count !== undefined) {
+      diffDescriptions.push(`行李數改為 ${args.changes.luggage_count} 件`);
+    }
+    if (args.changes.luggage_size !== undefined) {
+      diffDescriptions.push(`行李尺寸改為 ${args.changes.luggage_size}`);
+    }
     if (args.changes.required_capabilities !== undefined) {
       diffDescriptions.push(
         `特殊需求改為 ${args.changes.required_capabilities.join("、") || "無"}`,
@@ -847,6 +942,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
     if (args.changes.pickup_location_ref) {
       diffDescriptions.push("更新上車地點");
+    }
+    if (args.changes.pickup_point_ref) {
+      diffDescriptions.push(`更新上車點 ${args.changes.pickup_point_ref}`);
     }
     if (args.changes.dropoff_location_ref) {
       diffDescriptions.push("更新下車地點");
@@ -961,14 +1059,32 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const taskRef = args.task_ref ?? `task_cancel_${randomUUID().slice(0, 10)}`;
-    const operationRef = `op_cancel_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task_cancel",
+        context.claims.voiceSessionId,
+        "prepare_booking_cancellation",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_cancel",
+      context.claims.voiceSessionId,
+      "prepare_booking_cancellation",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_booking_cancellation",
+      corr,
+    );
     const authoritativeReadback = `請確認是否取消訂單 ${args.booking_ref}：${evaluation.policyNote}`;
     const payload = {
       bookingRef: args.booking_ref,
       reason: args.reason ?? "passenger_requested",
       feeMinor: evaluation.feeMinor,
+      feeKnown: evaluation.feeKnown,
       expectedAggregateVersion: order.aggregateVersion ?? 1,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
@@ -1000,7 +1116,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       locationEvidenceRefs: [],
       amountMinor: evaluation.feeMinor,
       currency: "TWD",
-      amountBasis: "fixed",
+      amountBasis: evaluation.feeKnown ? "fixed" : "estimate",
       authoritativeReadback,
       readbackVersion: "v1",
       confirmationPurpose: "cancel_booking",
@@ -1016,6 +1132,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         effect: "cancel_booking",
         booking_ref: args.booking_ref,
         fee_minor: evaluation.feeMinor,
+        fee_known: evaluation.feeKnown,
         currency: "TWD",
         policy_note: evaluation.policyNote,
         authoritative_readback: authoritativeReadback,
@@ -1053,11 +1170,46 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    if (args.mode === "append") {
+      if (
+        !args.case_ref ||
+        !(await this.isCaseAuthorizedForSession(
+          repo,
+          context.claims.voiceSessionId,
+          args.case_ref,
+          context.authorizedOrderIds,
+        ))
+      ) {
+        return this.rejected(
+          "prepare_customer_case",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "Customer case is not accessible under this session.",
+          corr,
+        );
+      }
+    }
     const effect: VoiceProposalEffect =
       args.mode === "append" ? "append_customer_case" : "create_customer_case";
-    const taskRef = args.task_ref ?? `task_case_${randomUUID().slice(0, 10)}`;
-    const operationRef = `op_case_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task_case",
+        context.claims.voiceSessionId,
+        "prepare_customer_case",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_case",
+      context.claims.voiceSessionId,
+      "prepare_customer_case",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_customer_case",
+      corr,
+    );
     const categoryLabel =
       args.category === "lost_property"
         ? "遺失物協尋"
@@ -1231,24 +1383,52 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    const grants = await repo.listActiveIdentityGrants(
+      context.claims.voiceSessionId,
+      "refund_access",
+    );
+    const activeGrant = grants.find((g) =>
+      this.isRefundGrantAuthorizedForOrder(g, args.booking_ref),
+    );
+    if (!activeGrant) {
+      return this.rejected(
+        "prepare_refund",
+        "IDENTITY_REQUIRED",
+        "An active refund_access identity grant covering this booking is required.",
+        corr,
+      );
+    }
+
     const effect: VoiceProposalEffect =
       eligibility.eligibility === "eligible_auto"
         ? "execute_policy_refund"
         : "submit_refund_review";
-    const taskRef = args.task_ref ?? `task_refund_${randomUUID().slice(0, 10)}`;
-    const operationRef = `op_refund_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task_refund",
+        context.claims.voiceSessionId,
+        "prepare_refund",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_refund",
+      context.claims.voiceSessionId,
+      "prepare_refund",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_refund",
+      corr,
+    );
     const authoritativeReadback =
       effect === "execute_policy_refund"
         ? `此筆訂單符合自動退款條件，金額 ${eligibility.refundableAmountMinor} 元將退回原付款方式，請問確認執行嗎？`
         : `此筆退款申請需要提交人工審核（${eligibility.reason}），確認後我會為您送出審核申請。`;
 
-    const grants = await repo.listActiveIdentityGrants(
-      context.claims.voiceSessionId,
-      "refund_access",
-    );
-    const activeGrantRef =
-      grants[0]?.grantRef ?? `call-bound:${context.claims.voiceSessionId}`;
+    const activeGrantRef = activeGrant.grantRef;
     const payload = {
       bookingRef: args.booking_ref,
       reason: args.reason,
@@ -1334,9 +1514,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    const taskRef = args.task_ref ?? `task_cb_${randomUUID().slice(0, 10)}`;
-    const operationRef = `op_cb_${randomUUID().slice(0, 12)}`;
-    const proposalRef = `prop_${randomUUID().slice(0, 12)}`;
+    const taskRef =
+      args.task_ref ??
+      this.deterministicRef(
+        "task_cb",
+        context.claims.voiceSessionId,
+        "prepare_callback",
+        corr,
+      );
+    const operationRef = this.deterministicRef(
+      "op_cb",
+      context.claims.voiceSessionId,
+      "prepare_callback",
+      corr,
+    );
+    const proposalRef = this.deterministicRef(
+      "prop",
+      context.claims.voiceSessionId,
+      "prepare_callback",
+      corr,
+    );
     const replaceNote = args.replace_handoff_ref
       ? "並取消目前專員排隊等候"
       : "";
@@ -1449,11 +1646,34 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const session = await repo.findSessionById(context.claims.voiceSessionId);
+    const brandId =
+      context.verifiedCallScope?.resourceScope.brandId ?? "default";
+    const callId = session?.callId ?? context.claims.voiceSessionId;
+
+    let onConfirmedInvoked = false;
+    let onConfirmedResult:
+      | Awaited<
+          ReturnType<VoiceDomainToolPorts["executeConfirmedProposalEffect"]>
+        >
+      | undefined;
+
     const res = await this.booking.confirmation.respondToProposalConfirmation({
       voiceSessionId: context.claims.voiceSessionId,
       proposalRef: args.proposal_ref,
       decision: args.decision,
       trustedContext: context.trustedContext,
+      onConfirmed: async (_tx, proposal, confirmationId) => {
+        onConfirmedInvoked = true;
+        onConfirmedResult = await this.executeConfirmedProposalEffect(
+          proposal,
+          confirmationId,
+          context,
+          brandId,
+          callId,
+        );
+        return onConfirmedResult;
+      },
     });
     if (!res.ok) {
       return this.rejected(
@@ -1475,20 +1695,43 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const session = await repo.findSessionById(context.claims.voiceSessionId);
-    const brandId =
-      context.verifiedCallScope?.resourceScope.brandId ?? "default";
-    const callId = session?.callId ?? context.claims.voiceSessionId;
     const p = res.proposal;
-    const executed = await this.executeConfirmedProposalEffect(
-      p,
-      res.confirmationId,
-      context,
-      brandId,
-      callId,
-    );
+    const executed =
+      onConfirmedInvoked && onConfirmedResult
+        ? onConfirmedResult
+        : await this.executeConfirmedProposalEffect(
+            p,
+            res.confirmationId,
+            context,
+            brandId,
+            callId,
+          );
     if (!executed.ok) {
-      await repo.updateProposalStatus(p.proposalId, "failed");
+      await repo
+        .bindIntentResource({
+          intentId: p.intentId,
+          status: "failed",
+        })
+        .catch(() => undefined);
+      await repo
+        .appendApplicationEvent({
+          eventRef: `evt_${randomUUID().slice(0, 12)}`,
+          voiceSessionId: context.claims.voiceSessionId,
+          taskRef: p.taskRef,
+          operationRef: p.operationRef,
+          resourceVersion: "1",
+          causationRef: corr,
+          eventType: `${p.effect}_failed`,
+          publicProjection: {
+            effect: p.effect,
+            operation_ref: p.operationRef,
+            error_code: executed.errorCode,
+            receipt_status: "failed",
+            ...(executed.data ?? {}),
+          },
+          occurredAt: new Date().toISOString(),
+        })
+        .catch(() => undefined);
       return this.rejected(
         "respond_to_confirmation",
         executed.errorCode,
@@ -1497,7 +1740,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         executed.data,
       );
     }
-    await repo.updateProposalStatus(p.proposalId, "executed");
     await repo.appendApplicationEvent({
       eventRef: `evt_${randomUUID().slice(0, 12)}`,
       voiceSessionId: context.claims.voiceSessionId,
@@ -1542,6 +1784,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "OwnedMobilityService unavailable.",
         };
       }
+      if (!assertedCallerPhone) {
+        return {
+          ok: false,
+          errorCode: "IDENTITY_REQUIRED",
+          message: "Verified or asserted caller phone number is required to create a booking.",
+        };
+      }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
       const pickupLoc =
@@ -1551,7 +1800,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const timing = payload.timing as
         | { mode: "on_demand" }
         | { mode: "scheduled"; pickup_at: string; time_zone: string };
-      const dialPhone = assertedCallerPhone ?? "+886900000000";
+      const dialPhone = assertedCallerPhone;
+      const isScheduled = timing.mode === "scheduled";
+      const nowIso = new Date().toISOString();
       const requirements: BookingRequirements = {
         passengerCount: Number(payload.passengerCount ?? 1),
         luggageCount: Number(payload.luggageCount ?? 0),
@@ -1567,32 +1818,114 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         policyVersion: proposal.policyVersion,
         validationReference: proposal.proposalRef,
       };
+      const requestedAtIso = isScheduled
+        ? new Date(timing.pickup_at).toISOString()
+        : nowIso;
+      const serviceProductCode = isScheduled
+        ? "taxi_reservation"
+        : "taxi_realtime";
+      const draftAreas = (
+        this.booking?.drafts as unknown as
+          | {
+              areas?: {
+                evaluate?: (cmd: {
+                  serviceProductType: BookingQualification["serviceProductCode"];
+                  pickup: BookingQualification["pickup"]["address"];
+                  dropoff: BookingQualification["dropoff"]["address"];
+                  requestedAt: string;
+                }) => BookingQualification["serviceArea"];
+              };
+            }
+          | undefined
+      )?.areas;
+      const evaluatedServiceArea: BookingQualification["serviceArea"] =
+        typeof draftAreas?.evaluate === "function"
+          ? draftAreas.evaluate({
+              serviceProductType: serviceProductCode,
+              pickup: pickupLoc.address,
+              dropoff: dropoffLoc.address,
+              requestedAt: requestedAtIso,
+            })
+          : ({
+              decision:
+                typeof pickupLoc.address?.lat === "number" &&
+                typeof pickupLoc.address?.lng === "number" &&
+                typeof dropoffLoc.address?.lat === "number" &&
+                typeof dropoffLoc.address?.lng === "number"
+                  ? "serviceable"
+                  : "coordinate_less_attempt",
+              serviceProductType: serviceProductCode,
+              evaluatedAt: nowIso,
+              stops: [
+                {
+                  kind: "pickup",
+                  location: {
+                    lat: Number(pickupLoc.address?.lat ?? 0),
+                    lng: Number(pickupLoc.address?.lng ?? 0),
+                  },
+                  serviceAreaCodes: ["taipei-metro"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["runtime-scope-default"],
+                  decision:
+                    typeof pickupLoc.address?.lat === "number" &&
+                    typeof pickupLoc.address?.lng === "number"
+                      ? "serviceable"
+                      : "coordinate_less_attempt",
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+                {
+                  kind: "dropoff",
+                  location: {
+                    lat: Number(dropoffLoc.address?.lat ?? 0),
+                    lng: Number(dropoffLoc.address?.lng ?? 0),
+                  },
+                  serviceAreaCodes: ["taipei-metro"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["runtime-scope-default"],
+                  decision:
+                    typeof dropoffLoc.address?.lat === "number" &&
+                    typeof dropoffLoc.address?.lng === "number"
+                      ? "serviceable"
+                      : "coordinate_less_attempt",
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+              ],
+              serviceAreaCodes: ["taipei-metro"],
+              geometryVersionRefs: ["runtime-scope-default"],
+              reasonCodes: [],
+              reasonMessages: [],
+            } as BookingQualification["serviceArea"]);
       const qualification: BookingQualification = {
         resourceScopeId: context.claims.resourceScopeId,
         scopeVersion: 1,
         runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode:
-          timing.mode === "scheduled" ? "taxi_reservation" : "taxi_realtime",
-        requestedAt:
-          timing.mode === "scheduled"
-            ? new Date(timing.pickup_at).toISOString()
-            : new Date().toISOString(),
+        serviceProductCode,
+        requestedAt: requestedAtIso,
         timeZone: "Asia/Taipei",
         timingMode: timing.mode,
         pickup: pickupLoc,
         dropoff: dropoffLoc,
-        serviceArea: {
-          serviceable: true,
-          pickupZoneId: "taipei-metro",
-          dropoffZoneId: "taipei-metro",
-          reasonCode: "within_service_area",
-        } as unknown as BookingQualification["serviceArea"],
-        validatedAt: new Date().toISOString(),
+        serviceArea: evaluatedServiceArea,
+        validatedAt: nowIso,
         validUntil: proposal.expiresAt,
       };
       const created = await this.domain.ownedMobility.createVoiceOrder(
         {
           orderId,
+          orderNo: `VOICE-${orderId}`,
+          orderDomain: "owned",
+          orderSource: "phone",
+          serviceBucket: "standard_taxi",
+          dispatchSemantics: isScheduled ? "reservation" : "realtime",
+          businessDispatchSubtype: null,
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: qualification.serviceProductCode,
+          timingMode: timing.mode,
+          reservationWindowStart: null,
+          reservationWindowEnd: null,
+          operatingAuthorizationId: null,
           brandId,
           callId,
           voiceIntentId: proposal.intentId,
@@ -1602,10 +1935,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             voiceSessionId: sid,
             principalId: context.claims.servicePrincipalId,
           },
+          pickup: pickupLoc.address,
+          dropoff: dropoffLoc.address,
+          passenger: requirements.passengerContact,
+          luggageCount: requirements.luggageCount,
           bookingQualification: qualification,
           bookingRequirements: requirements,
           status: "created",
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
         } as unknown as OwnedOrderRecord,
         "voice-domain-tool-ports:create_booking",
       );
@@ -1677,37 +2015,89 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               "Order changed concurrently before confirmation commit.",
             );
           }
-          const nextRequirements =
-            typeof changes.passenger_count === "number" &&
-            current.bookingRequirements
+          const hasRequirementChanges =
+            typeof changes.passenger_count === "number" ||
+            typeof changes.luggage_count === "number" ||
+            changes.luggage_size === "standard" ||
+            changes.luggage_size === "oversized" ||
+            Array.isArray(changes.required_capabilities);
+          const nextLuggageSize: "standard" | "oversized" | undefined =
+            changes.luggage_size === "standard" ||
+            changes.luggage_size === "oversized"
+              ? changes.luggage_size
+              : undefined;
+          const nextRequirements: BookingRequirements | undefined =
+            hasRequirementChanges && current.bookingRequirements
               ? {
                   ...current.bookingRequirements,
-                  passengerCount: changes.passenger_count,
+                  ...(typeof changes.passenger_count === "number"
+                    ? { passengerCount: changes.passenger_count }
+                    : {}),
+                  ...(typeof changes.luggage_count === "number"
+                    ? { luggageCount: changes.luggage_count }
+                    : {}),
+                  ...(nextLuggageSize !== undefined
+                    ? { luggageSize: nextLuggageSize }
+                    : {}),
+                  ...(Array.isArray(changes.required_capabilities)
+                    ? {
+                        requiredCapabilities:
+                          changes.required_capabilities as BookingRequirements["requiredCapabilities"],
+                      }
+                    : {}),
                 }
               : current.bookingRequirements;
+          const resolvedPickupAddress = updatedPickup
+            ? ((updatedPickup.address as OwnedOrderRecord["pickup"] | undefined) ??
+              (updatedPickup as unknown as OwnedOrderRecord["pickup"]))
+            : current.pickup;
+          const nextPickup =
+            typeof changes.pickup_point_ref === "string"
+              ? {
+                  ...resolvedPickupAddress,
+                  addressId: changes.pickup_point_ref,
+                }
+              : updatedPickup
+                ? resolvedPickupAddress
+                : undefined;
+          const resolvedDropoffAddress = updatedDropoff
+            ? ((updatedDropoff.address as OwnedOrderRecord["dropoff"] | undefined) ??
+              (updatedDropoff as unknown as OwnedOrderRecord["dropoff"]))
+            : undefined;
+          const changedTiming =
+            changes.timing && typeof changes.timing === "object"
+              ? (changes.timing as { mode?: string; pickup_at?: string })
+              : null;
           const nextOrder: OwnedOrderRecord = {
             ...current,
             ...(nextRequirements
               ? { bookingRequirements: nextRequirements }
               : {}),
-            ...(updatedPickup
+            ...(typeof changes.luggage_count === "number"
+              ? { luggageCount: changes.luggage_count }
+              : {}),
+            ...(nextPickup ? { pickup: nextPickup } : {}),
+            ...(resolvedDropoffAddress
+              ? { dropoff: resolvedDropoffAddress }
+              : {}),
+            ...(changedTiming?.mode === "scheduled" ||
+            changedTiming?.mode === "on_demand"
               ? {
-                  pickup:
-                    updatedPickup as unknown as OwnedOrderRecord["pickup"],
+                  timingMode: changedTiming.mode,
+                  dispatchSemantics:
+                    changedTiming.mode === "scheduled"
+                      ? "reservation"
+                      : "realtime",
+                  serviceProductCode:
+                    changedTiming.mode === "scheduled"
+                      ? "taxi_reservation"
+                      : "taxi_realtime",
                 }
               : {}),
-            ...(updatedDropoff
-              ? {
-                  dropoff:
-                    updatedDropoff as unknown as OwnedOrderRecord["dropoff"],
-                }
-              : {}),
-            ...(changes.timing &&
-            typeof changes.timing === "object" &&
-            (changes.timing as { pickup_at?: string }).pickup_at
+            ...(changedTiming?.pickup_at
               ? {
                   requestedAt: new Date(
-                    String((changes.timing as { pickup_at: string }).pickup_at),
+                    String(changedTiming.pickup_at),
                   ).toISOString(),
                 }
               : {}),
@@ -1743,6 +2133,67 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const bookingRef = String(proposal.payload.bookingRef);
       const reason = String(proposal.payload.reason ?? "passenger_requested");
+      const mobilityRead = this.domain.ownedMobility as unknown as {
+        getOrderForRead?: (
+          id: string,
+        ) => Promise<OwnedOrderRecord | null> | OwnedOrderRecord | null;
+        getOrder?: (
+          id: string,
+        ) => Promise<OwnedOrderRecord | null> | OwnedOrderRecord | null;
+      };
+      const currentOrder =
+        typeof mobilityRead.getOrderForRead === "function"
+          ? await Promise.resolve(mobilityRead.getOrderForRead(bookingRef)).catch(
+              () => null,
+            )
+          : typeof mobilityRead.getOrder === "function"
+            ? await Promise.resolve(mobilityRead.getOrder(bookingRef)).catch(
+                () => null,
+              )
+            : null;
+      if (currentOrder) {
+        const expectedVersion =
+          typeof proposal.payload.expectedAggregateVersion === "number"
+            ? proposal.payload.expectedAggregateVersion
+            : null;
+        if (
+          expectedVersion !== null &&
+          (currentOrder.aggregateVersion ?? 1) !== expectedVersion
+        ) {
+          return {
+            ok: false,
+            errorCode: "ORDER_VERSION_CHANGED",
+            message:
+              "Order version changed after cancellation preview; please re-confirm.",
+          };
+        }
+        const reEvaluated = isOrderCancelableWindow(currentOrder);
+        if (!reEvaluated.cancelable) {
+          return {
+            ok: false,
+            errorCode: "ORDER_VERSION_CHANGED",
+            message: reEvaluated.policyNote,
+          };
+        }
+        const expectedFeeKnown = Boolean(
+          proposal.payload.feeKnown ?? typeof proposal.amountMinor === "number",
+        );
+        const expectedFeeMinor =
+          proposal.payload.feeMinor !== undefined
+            ? (proposal.payload.feeMinor as number | null)
+            : (proposal.amountMinor ?? null);
+        if (
+          reEvaluated.feeKnown !== expectedFeeKnown ||
+          reEvaluated.feeMinor !== expectedFeeMinor
+        ) {
+          return {
+            ok: false,
+            errorCode: "ORDER_VERSION_CHANGED",
+            message:
+              "Cancellation fee or policy changed after preview; please re-confirm.",
+          };
+        }
+      }
       const cancelled = await this.domain.ownedMobility.cancelOwnedOrder(
         bookingRef,
         { reason },
@@ -1754,7 +2205,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           booking_ref: bookingRef,
           operation_ref: proposal.operationRef,
           status: (cancelled as { status?: string })?.status ?? "cancelled",
-          fee_minor: proposal.amountMinor ?? 0,
+          fee_minor: proposal.amountMinor ?? null,
+          fee_known: Boolean(
+            proposal.payload.feeKnown ??
+              typeof proposal.amountMinor === "number",
+          ),
           receipt_status: "succeeded",
         },
       };
@@ -1775,13 +2230,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         proposal.effect === "append_customer_case" &&
         proposal.payload.caseRef
       ) {
-        const updatedCase = await Promise.resolve(
+        const targetCaseRef = String(proposal.payload.caseRef);
+        const authorizedCase = await this.isCaseAuthorizedForSession(
+          repo,
+          sid,
+          targetCaseRef,
+          context.authorizedOrderIds,
+        );
+        if (!authorizedCase) {
+          return {
+            ok: false,
+            errorCode: "RESOURCE_NOT_ACCESSIBLE",
+            message: "Customer case is not accessible under this session.",
+          };
+        }
+        const updatedCaseRaw = await Promise.resolve(
           this.domain.complaints.addComplaintCaseNote(
-            String(proposal.payload.caseRef),
+            targetCaseRef,
             { note: String(proposal.payload.description) },
             proposal.operationRef,
+            { captureAudit: true },
           ),
         );
+        const updatedCase = unwrapComplaintCaseResult(updatedCaseRaw);
         await repo.bindIntentResource({
           intentId: proposal.intentId,
           targetResourceRef: updatedCase.caseNo,
@@ -1812,7 +2283,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const categoryKey = String(
         proposal.payload.category ?? "general_inquiry",
       ) as "complaint" | "lost_property" | "general_inquiry";
-      const created = await Promise.resolve(
+      const createdRaw = await Promise.resolve(
         this.domain.complaints.createComplaintCase(
           {
             caseSource: "phone",
@@ -1825,8 +2296,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             description: String(proposal.payload.description),
           },
           proposal.operationRef,
+          { captureAudit: true },
         ),
       );
+      const created = unwrapComplaintCaseResult(createdRaw);
       await repo.bindIntentResource({
         intentId: proposal.intentId,
         targetResourceRef: created.caseNo,
@@ -1858,13 +2331,54 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "PaymentRefundService unavailable.",
         };
       }
+      const bookingRef = String(proposal.payload.bookingRef);
+      const expectedGrantRef = String(proposal.payload.grantRef ?? "");
+      const activeGrants = await repo.listActiveIdentityGrants(
+        sid,
+        "refund_access",
+      );
+      const currentGrant = activeGrants.find(
+        (g) =>
+          g.grantRef === expectedGrantRef &&
+          this.isRefundGrantAuthorizedForOrder(g, bookingRef),
+      );
+      if (!currentGrant) {
+        return {
+          ok: false,
+          errorCode: "IDENTITY_REQUIRED",
+          message:
+            "Refund identity grant is missing, revoked, expired, or not authorized for this booking.",
+        };
+      }
+      const runtimeMapping =
+        context.verifiedCallScope?.resourceScope.runtimeMapping;
+      const authoritativePolicyMax =
+        typeof runtimeMapping?.voiceAutoRefundMaxMinor === "number"
+          ? runtimeMapping.voiceAutoRefundMaxMinor
+          : Number(proposal.payload.policyAutoMaxMinor ?? 0);
+      const requestedRefundMinor = Number(
+        proposal.payload.refundableAmountMinor ??
+          proposal.amountMinor ??
+          0,
+      );
+      if (
+        authoritativePolicyMax <= 0 ||
+        requestedRefundMinor > authoritativePolicyMax
+      ) {
+        return {
+          ok: false,
+          errorCode: "REFUND_NOT_ELIGIBLE",
+          message:
+            "Refund exceeds authoritative auto-refund policy maximum at commit time.",
+        };
+      }
       const refunded = await this.domain.paymentRefund.executeVoicePolicyRefund(
         {
           voiceSessionId: sid,
-          grantRef: String(proposal.payload.grantRef ?? ""),
-          orderId: String(proposal.payload.bookingRef),
+          grantRef: currentGrant.grantRef,
+          orderId: bookingRef,
           reason: String(proposal.payload.reason),
-          policyAutoMaxMinor: Number(proposal.payload.policyAutoMaxMinor ?? 0),
+          policyAutoMaxMinor: authoritativePolicyMax,
         },
       );
       await repo.bindIntentResource({
@@ -1899,7 +2413,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "ComplaintService unavailable for refund review.",
         };
       }
-      const reviewCase = await Promise.resolve(
+      const reviewCaseRaw = await Promise.resolve(
         this.domain.complaints.createComplaintCase(
           {
             caseSource: "phone",
@@ -1910,8 +2424,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             description: `退款審核申請：${String(proposal.payload.reason)}`,
           },
           proposal.operationRef,
+          { captureAudit: true },
         ),
       );
+      const reviewCase = unwrapComplaintCaseResult(reviewCaseRaw);
       await repo.bindIntentResource({
         intentId: proposal.intentId,
         targetResourceRef: reviewCase.caseNo,
@@ -1937,23 +2453,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     // schedule_callback
-    const replaceHandoffRef = proposal.payload.replaceHandoffRef
-      ? String(proposal.payload.replaceHandoffRef)
-      : null;
-    if (replaceHandoffRef && this.domain?.handoffService) {
-      const cancelled = await this.domain.handoffService.cancelHandoff({
-        voiceSessionId: sid,
-        handoffRef: replaceHandoffRef,
-        expectedLeaseEpoch: context.claims.leaseEpoch,
-      });
-      if (!cancelled.ok) {
-        return {
-          ok: false,
-          errorCode: cancelled.errorCode,
-          message: cancelled.message,
-        };
-      }
-    }
     if (!this.domain?.callbacks) {
       return {
         ok: false,
@@ -1979,16 +2478,66 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         message: "Dialable verified callback phone number is unavailable.",
       };
     }
-    const createdCallback = await this.domain.callbacks.createCallback({
-      voiceSessionId: sid,
-      resourceScopeId: context.claims.resourceScopeId,
-      brandId,
-      callId,
-      contactPhone: dialablePhone,
-      consentRef: confirmationId,
-      reason: String(proposal.payload.pendingGoal ?? "voice_callback"),
-      actionSuffix: proposal.operationRef,
-    });
+    const replaceHandoffRef = proposal.payload.replaceHandoffRef
+      ? String(proposal.payload.replaceHandoffRef)
+      : null;
+    if (replaceHandoffRef && this.domain?.handoffService) {
+      const cancelled = await this.domain.handoffService.cancelHandoff({
+        voiceSessionId: sid,
+        handoffRef: replaceHandoffRef,
+        expectedLeaseEpoch: context.claims.leaseEpoch,
+      });
+      if (!cancelled.ok) {
+        return {
+          ok: false,
+          errorCode: cancelled.errorCode,
+          message: cancelled.message,
+        };
+      }
+    }
+    const parsedSchedule = parseCallbackWindowSchedule(
+      proposal.payload.callbackWindow,
+    );
+    const callbacksAny = this.domain.callbacks as unknown as {
+      isDbBacked?: () => boolean;
+      databaseService?: { isEnabled?: () => boolean };
+      createCallbackDurable?: VoiceCallbackService["createCallbackDurable"];
+      createCallback?: VoiceCallbackService["createCallback"];
+    };
+    const canUseDurable =
+      typeof callbacksAny.createCallbackDurable === "function" &&
+      (callbacksAny.isDbBacked?.() === true ||
+        callbacksAny.databaseService?.isEnabled?.() === true ||
+        typeof callbacksAny.createCallback !== "function");
+    const callbackReason = proposal.payload.callbackWindow
+      ? `${String(proposal.payload.pendingGoal ?? "voice_callback")} (${String(proposal.payload.callbackWindow)})`
+      : String(proposal.payload.pendingGoal ?? "voice_callback");
+    const createdCallback = canUseDurable
+      ? await callbacksAny.createCallbackDurable!({
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          actionKey: `${sid}:create_callback:${proposal.operationRef}`,
+          consentRef: confirmationId,
+          consentSnapshotHash: hashPayload(proposal.payload),
+          contactPhoneEncrypted: dialablePhone,
+          reason: callbackReason,
+          scheduledAt: parsedSchedule.scheduledAt,
+          dueAt: parsedSchedule.dueAt,
+        })
+      : await this.domain.callbacks.createCallback({
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          brandId,
+          callId,
+          contactPhone: dialablePhone,
+          consentRef: confirmationId,
+          reason: callbackReason,
+          actionSuffix: proposal.operationRef,
+          ...(parsedSchedule.scheduledAt
+            ? { scheduledAt: parsedSchedule.scheduledAt }
+            : {}),
+          ...(parsedSchedule.dueAt ? { dueAt: parsedSchedule.dueAt } : {}),
+        });
     await repo.bindIntentResource({
       intentId: proposal.intentId,
       targetResourceRef: createdCallback.task.taskId,
@@ -2061,6 +2610,77 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       },
       corr,
     );
+  }
+
+  private deterministicRef(
+    prefix: string,
+    voiceSessionId: string,
+    toolName: string,
+    executionRef: string | undefined,
+  ): string {
+    const trimmed = executionRef?.trim();
+    if (!trimmed) {
+      return `${prefix}_${randomUUID().slice(0, 12)}`;
+    }
+    const digest = createHash("sha256")
+      .update(`${voiceSessionId}:${toolName}:${trimmed}`)
+      .digest("hex")
+      .slice(0, 12);
+    return `${prefix}_${digest}`;
+  }
+
+  private async isCaseAuthorizedForSession(
+    repo: VoiceBookingRepository,
+    voiceSessionId: string,
+    caseRef: string,
+    authorizedOrderIds: readonly string[],
+  ): Promise<boolean> {
+    const [links, grants] = await Promise.all([
+      repo.listCallResourceLinks(voiceSessionId, "customer_case"),
+      repo.listActiveIdentityGrants(voiceSessionId, "case_access"),
+    ]);
+    if (
+      links.some((l) => l.resourceRef === caseRef) ||
+      grants.some(
+        (g) =>
+          (!g.revokedAt &&
+            (!g.expiresAt || Date.parse(g.expiresAt) > Date.now())) &&
+          Array.isArray(g.allowedResourceRefs) &&
+          g.allowedResourceRefs.includes(caseRef),
+      )
+    ) {
+      return true;
+    }
+    if (this.domain?.complaints) {
+      const existingCase = await Promise.resolve(
+        this.domain.complaints.getComplaintCaseForOps(caseRef),
+      ).catch(() => null);
+      if (
+        existingCase?.relatedOrderId &&
+        authorizedOrderIds.includes(existingCase.relatedOrderId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isRefundGrantAuthorizedForOrder(
+    grant: {
+      revokedAt?: string | null;
+      expiresAt?: string;
+      allowedResourceRefs?: string[];
+    },
+    bookingRef: string,
+  ): boolean {
+    if (grant.revokedAt) return false;
+    if (grant.expiresAt && Date.parse(grant.expiresAt) <= Date.now()) {
+      return false;
+    }
+    if (Array.isArray(grant.allowedResourceRefs)) {
+      return grant.allowedResourceRefs.includes(bookingRef);
+    }
+    return true;
   }
 
   private async findLocationByLocationRef(
