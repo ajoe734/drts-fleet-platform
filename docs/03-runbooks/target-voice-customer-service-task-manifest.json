@@ -1,0 +1,2842 @@
+{
+  "format": "drts_voice_execution_definition",
+  "format_version": 1,
+  "wave_id": "VOICE-LLM-REDESIGN-20261207",
+  "design_source_pr": 3623,
+  "design_source_sha": "64a9a9c255e5bbb62f642638f5275581ad2cbc48",
+  "code_audit_sha": "05f0578c379c5eb5fbfd5fe1b26b43f98079fb0a",
+  "execution_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md",
+  "definition_status": "planned_not_registered_in_this_checkout",
+  "registration": {
+    "bootstrap_task": "VCS-REGISTER-001",
+    "adapter_implemented_in_this_change": false,
+    "active_board_observed": false,
+    "method": "existing assign with TASK_METADATA_JSON for bootstrap; thin wave transaction adapter for remaining tasks",
+    "execution_source_sha": "record actual reviewed/merged full SHA when registering; not this literal string",
+    "canonical_state": "existing active ai-status.json and normal sync only",
+    "runtime_fields": [
+      "id",
+      "title",
+      "owner",
+      "reviewer",
+      "depends_on",
+      "task_spec_ref",
+      "write_scopes",
+      "artifacts",
+      "acceptance",
+      "required_acceptance",
+      "task_class",
+      "mutates_canonical",
+      "priority",
+      "external_gate"
+    ],
+    "planning_only_fields": [
+      "owner_role",
+      "reviewer_role",
+      "work_package",
+      "planned_new_paths",
+      "deliverables",
+      "test_commands",
+      "inventory_refs",
+      "acceptance_case_refs",
+      "reuse_targets",
+      "remove_targets",
+      "integration_owner",
+      "handoff_requirements"
+    ],
+    "notes": [
+      "initial_status must be applied through the existing wave transaction; it is not evidence of a live state.",
+      "The previous dispatcher is hardcoded to PR #3502 and cannot import this definition unchanged.",
+      "Resolve real eligible agents at registration, keep owner and reviewer distinct, and do not change role/global routing configuration."
+    ]
+  },
+  "scheduling": {
+    "dependency_field": "depends_on",
+    "dependency_completion": "existing dependency_done_statuses; this plan assumes done",
+    "integration_branch": "dev (existing single trunk; this is a description, not a new scheduler field)",
+    "parallel_policy": "start each ready task as soon as its dependencies are complete and its concrete write scopes/resources are available; no whole-wave barrier",
+    "scope_policy": "single active writer per concrete file; overlap allowed only by dependency-ordered ownership transfer",
+    "forbidden_new_runtime_fields": [
+      "begin_after",
+      "merge_after",
+      "per_task_integration_branch"
+    ],
+    "release_profile": "one formal runtime path; provider choice is capability/profile selection, not a second business engine"
+  },
+  "global_acceptance": [
+    "Leaf done covers its declared component responsibility only; full VA completion belongs to acceptance_case_owners downstream.",
+    "Formal new routes, main wiring and destructive caller-signature transitions are owned by COMPOSE in one coherent candidate.",
+    "Leaf commits must compile and preserve existing active callers; no fixture fallback, compatibility alias or duplicate production engine to make CI green.",
+    "If a leaf cannot be independently green without a breaking active caller change, keep the change with COMPOSE or adjust the original task boundary/dependencies; never invent a second entry.",
+    "No product, DB, browser/E2E, Asterisk or Docker Compose server on this VM. Bounded repository checks and authorized hosted verification only.",
+    "Schema/persistence, OTP and transaction changes retain meaningful existing-caller regression gates; external evidence missing blocks only the affected task.",
+    "No new per-tool microservice or second repository/database/scheduler. Adapters are ordinary modules inside existing boundaries.",
+    "Before a dev merge inspect the real existing publish/deploy behavior. Incomplete voice work must not be selected for live publication; use an existing release hold where available, never presume merge is deployment or fabricate a per-task publish gate.",
+    "No final acceptance pass is claimed by this definition. All 86 target cases remain not_run until corresponding evidence is recorded."
+  ],
+  "tasks": [
+    {
+      "id": "VCS-REGISTER-001",
+      "title": "接入既有任務板、核對舊任務與原子登錄本波",
+      "work_package": "W0",
+      "owner_role": "supervisor_registration",
+      "reviewer_role": "independent_supervisor_registration",
+      "priority": "P0",
+      "depends_on": [],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-register-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "tools/task-dispatch/dispatch-voice-llm-redesign-20261207.py",
+        "tools/development-orchestrator/test_voice_llm_redesign_materializer.py"
+      ],
+      "planned_new_paths": [
+        "tools/task-dispatch/dispatch-voice-llm-redesign-20261207.py",
+        "tools/development-orchestrator/test_voice_llm_redesign_materializer.py"
+      ],
+      "artifacts": [
+        "tools/task-dispatch/dispatch-voice-llm-redesign-20261207.py",
+        "tools/development-orchestrator/test_voice_llm_redesign_materializer.py"
+      ],
+      "deliverables": [
+        "Owner 交付沿用 TaskBoardCommandExecutor 的薄 wave adapter 與測試；先驗全圖與 write scopes，一次交易登錄其餘任務。",
+        "核對 active status root、最新 dev、PR #3623 已審查來源及舊 UV 任務；把已有有效成果連到新任務，不重派同一責任。",
+        "Owner 候選合併後，由 Supervisor/operator 在 active status root 執行 apply/verify，再記原子登錄驗收；保留既有任務歷史與 canonical sync。"
+      ],
+      "acceptance": [
+        "依賴缺 ID、cycle、不同 task 同 ID、scope 衝突或 stale source 拒絕整波寫入；同內容重跑不重設已開工/已完成狀態。",
+        "不建立第二 scheduler/status file，不修改全域 dependency_done_statuses、lane eligibility 或 branch routing。",
+        "bootstrap 任務由既有 assign/TASK_METADATA_JSON 正式登錄；adapter 登錄其餘任務時跳過自身，依既有 lifecycle 完成後才放行。",
+        "派工 worker 不自行 apply、不清除 ORCH_DISPATCH fence、不冒充 Supervisor；原子登錄驗收由有權 operator 記錄。"
+      ],
+      "required_acceptance": [
+        "register_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "wave_registered_and_verified_by_operator"
+      ],
+      "test_commands": [
+        "timeout 120s python3 -m unittest discover -s tools/development-orchestrator -p test_voice_llm_redesign_materializer.py",
+        "git diff --check"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [],
+      "reuse_targets": "重用現有 voice-native wave 的 transaction/materializer 模式與正常 sync；僅新增薄 wave adapter。",
+      "remove_targets": "新 wave 啟動前處理仍可派出的衝突舊任務；由 Supervisor 依實際狀態記 supersession/reassign，不能刪歷史或強制中斷候選。",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CONTRACT-001",
+      "title": "凍結唯一工具 registry、事件與所有模組的 typed ports",
+      "work_package": "W1",
+      "owner_role": "contracts",
+      "reviewer_role": "independent_contracts",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-REGISTER-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-contract-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "packages/contracts/src/voice-dialogue.ts",
+        "packages/contracts/src/unattended-voice.ts",
+        "packages/contracts/src/voice-callback-operations.ts",
+        "packages/contracts/src/index.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "apps/api/src/modules/voice-booking/voice-customer-service-ports.ts",
+        "apps/voice-media-worker/src/providers/native-voice/duplex-transport.ts",
+        "apps/voice-media-worker/src/providers/native-voice/types.ts",
+        "tests/unit/voice-customer-service/contract.test.ts"
+      ],
+      "planned_new_paths": [
+        "packages/contracts/src/voice-agent-tools.ts",
+        "apps/api/src/modules/voice-booking/voice-customer-service-ports.ts",
+        "tests/unit/voice-customer-service/contract.test.ts"
+      ],
+      "artifacts": [
+        "packages/contracts/src/voice-dialogue.ts",
+        "packages/contracts/src/unattended-voice.ts",
+        "packages/contracts/src/voice-callback-operations.ts",
+        "packages/contracts/src/index.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "apps/api/src/modules/voice-booking/voice-customer-service-ports.ts",
+        "apps/voice-media-worker/src/providers/native-voice/duplex-transport.ts",
+        "apps/voice-media-worker/src/providers/native-voice/types.ts",
+        "tests/unit/voice-customer-service/contract.test.ts"
+      ],
+      "deliverables": [
+        "19 工具與結果、prepared effect、task/action/proposal/receipt、scope/contact、Geo typed delta、handoff/recording/UI 投影以一份 schema 為準。",
+        "凍結 transport、結果回送、input utterance、application event、scheduler ownership 與 domain/persistence ports；列 caller impact 與 schema hash。",
+        "提供可獨立編譯的純型別/schema 邊界，供各模組開工；不註冊新的正式 route 或第二個引擎。"
+      ],
+      "acceptance": [
+        "所有目標工具存在且 provider 格式只由 registry 產生；權限資料不能從模型參數自證。",
+        "型別變更不靠私有複製 schema 或 legacy/v2 alias 過關；正式 caller 的破壞性切換交 COMPOSE 同一 PR。",
+        "CONFIRM/AUDIO、STATE/HANDOFF/CALLBACK、BOOK/GEO、UI/API 的介面都已具名交接，無待猜測的泛型 JSON。"
+      ],
+      "required_acceptance": [
+        "contract_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/contract.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I01",
+        "I02",
+        "N04",
+        "N05"
+      ],
+      "acceptance_case_refs": [
+        "VA-A02",
+        "VA-C07",
+        "VA-G03",
+        "VA-S03"
+      ],
+      "reuse_targets": "既有 Zod/contracts 和 native transport abstraction。",
+      "remove_targets": "交 COMPOSE 刪除舊 intent 主路由欄位和重複 catalog；持久 voice.intent 不屬刪除對象。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-READINESS-001",
+      "title": "並行核對現行環境、產品與外部資料證據",
+      "work_package": "W0/W7",
+      "owner_role": "readiness",
+      "reviewer_role": "independent_readiness",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-REGISTER-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-readiness-001",
+      "task_class": "documentation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "docs/04-uat/voice-customer-service-current-readiness.md"
+      ],
+      "planned_new_paths": [
+        "docs/04-uat/voice-customer-service-current-readiness.md"
+      ],
+      "artifacts": [
+        "docs/04-uat/voice-customer-service-current-readiness.md"
+      ],
+      "deliverables": [
+        "取得可讀的 deployed SHA、provider/profile、SIP/PBX/席位、Geo 資料及產品範圍；未取得的項目逐項標 unknown。",
+        "核對退款政策/PSP full-partial 能力、市話可用驗證、語言評測人員、呼叫/金額成本與現行授權邊界。",
+        "為後續 DBQA、INTEGRATION、JOURNEYQA、TELEPHONY、LANGGEOQA、RELEASE 分別列具體外部條件，不把一個缺口設成全專案 blocker。"
+      ],
+      "acceptance": [
+        "只報有來源和時間的現況，舊 readiness 報告不能代替 live 設定。",
+        "可完成證據盤點而保留未知項；這不等於解除任何下游真實驗收 gate。"
+      ],
+      "required_acceptance": [
+        "readiness_reviewed_artifact"
+      ],
+      "test_commands": [
+        "git diff --check"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [],
+      "reuse_targets": "既有部署、carrier、PBX、營運資料和 E 類清單。",
+      "remove_targets": "不得再以舊 fixture pass 或歷史缺憑證紀錄推論當前 live 狀態。",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-EVAL-001",
+      "title": "準備 86 案例資料、分層語料與統一證據格式",
+      "work_package": "W7",
+      "owner_role": "evaluation_design",
+      "reviewer_role": "independent_evaluation_design",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-REGISTER-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-eval-001",
+      "task_class": "documentation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "tests/fixtures/voice-customer-service/",
+        "docs/04-uat/voice-customer-service-evaluation-protocol.md"
+      ],
+      "planned_new_paths": [
+        "tests/fixtures/voice-customer-service/",
+        "docs/04-uat/voice-customer-service-evaluation-protocol.md"
+      ],
+      "artifacts": [
+        "tests/fixtures/voice-customer-service/",
+        "docs/04-uat/voice-customer-service-evaluation-protocol.md"
+      ],
+      "deliverables": [
+        "逐案例定義可重跑輸入、預期效果、負例、來源、分層標註與需要的環境；每案唯一的完整驗收責任見 manifest。",
+        "定義完整 cohort 分母、台語理解/輸出分評、關鍵欄位/誤確認/任務完成率及時間量測；真資料未取得不填成真人音訊。",
+        "測試資料只供測試使用，不建立假正式 provider、假工具 executor 或另一驗收儀表板。"
+      ],
+      "acceptance": [
+        "86 ID 全覆蓋且無重複/漏案；情境描述不是測試 pass。",
+        "資料來源、授權、未完成標註與合成/真人屬性可識別；各 component 自有測試可引用，不互改共用 fixture。"
+      ],
+      "required_acceptance": [
+        "eval_reviewed_artifact"
+      ],
+      "test_commands": [
+        "git diff --check"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [],
+      "reuse_targets": "既有 target acceptance 與合法歷史 fixture。",
+      "remove_targets": "修掉以乾淨語音/成功子群縮小分母的舊評估假設。",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-STATE-001",
+      "title": "多工作 persistence、session/CAS 與前向 migration",
+      "work_package": "W2",
+      "owner_role": "persistence",
+      "reviewer_role": "independent_persistence",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-state-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-session.service.ts",
+        "apps/api/src/modules/voice-booking/voice-session.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-checkpoint.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-order-fence.ts",
+        "apps/api/src/observability/voice-booking-metrics.service.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-state.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-persist-port.ts",
+        "infra/migrations/",
+        "tests/unit/voice-customer-service/state.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/state.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-session.service.ts",
+        "apps/api/src/modules/voice-booking/voice-session.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-checkpoint.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-order-fence.ts",
+        "apps/api/src/observability/voice-booking-metrics.service.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-state.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-persist-port.ts",
+        "infra/migrations/",
+        "tests/unit/voice-customer-service/state.test.ts"
+      ],
+      "deliverables": [
+        "先交可先行部署的 additive task/action/resource schema、per-action 去重、receipt/event checkpoint、confirmation slot、handoff/grant/location 所需持久 primitives。",
+        "新增可先行 migration、歷史回填與對帳查詢；不修改 V0082/V0086/V0088 歷史檔。破壞性 cutover migration 預留編號與規格，交 COMPOSE 接手。",
+        "所有新 migration 編號先由本任務統一配置；純 DB 結構/primitive 接縫不反向依賴功能 adapters，不提前 drop 既有 ON CONFLICT caller 所需約束。"
+      ],
+      "acceptance": [
+        "正式 schema/repository 的多 task/action primitive、同 action 去重、CAS/回填守恆需有 hosted DB 證據；最終 ops.orders 同通兩單留 COMPOSE/DBQA 驗，不要求葉子提前拆約束。",
+        "舊 caller 還使用的破壞性 signature/constraint 切換在 COMPOSE 統一處理；不得新增永久相容 reader。",
+        "scope 是本波新 migration 的分配權，不授權重寫任何歷史 migration。"
+      ],
+      "required_acceptance": [
+        "state_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "hosted_schema_repository_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/state.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I07",
+        "I12",
+        "I13",
+        "I14",
+        "I17",
+        "I18"
+      ],
+      "acceptance_case_refs": [
+        "VA-L04",
+        "VA-L05",
+        "VA-L09",
+        "VA-A06",
+        "VA-R02",
+        "VA-R07",
+        "VA-R08",
+        "VA-R09"
+      ],
+      "reuse_targets": "voice.intent、CAS、snapshot crypto、receipts/outbox及歷史資料。",
+      "remove_targets": "單一 active create、LIMIT 1 作整通權威；最終 caller 清零由 COMPOSE/CLEANUP 驗收。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-AUTH-001",
+      "title": "語音身分、代理 grant 與 callback contact",
+      "work_package": "W2/W3",
+      "owner_role": "voice_authority",
+      "reviewer_role": "independent_voice_authority",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-STATE-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-auth-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts",
+        "apps/api/src/modules/voice-booking/voice-contact.service.ts",
+        "apps/api/src/modules/voice-booking/voice-identity-tool-ports.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.repository.ts",
+        "apps/api/src/common/auth/voice-capability.service.ts",
+        "apps/api/src/common/auth/voice-capability.guard.ts",
+        "tests/unit/voice-customer-service/auth.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-identity-tool-ports.ts",
+        "tests/unit/voice-customer-service/auth.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts",
+        "apps/api/src/modules/voice-booking/voice-contact.service.ts",
+        "apps/api/src/modules/voice-booking/voice-identity-tool-ports.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.repository.ts",
+        "apps/api/src/common/auth/voice-capability.service.ts",
+        "apps/api/src/common/auth/voice-capability.guard.ts",
+        "tests/unit/voice-customer-service/auth.test.ts"
+      ],
+      "deliverables": [
+        "begin/complete_identity_verification 與目的受限 grant；聯絡驗證、代理授權、當通 receipt 所有權分清。",
+        "callback-only contact_ref、claimed contact 驗證、到期/撤銷；ANI 不自動給歷史訂單/退款權限。"
+      ],
+      "acceptance": [
+        "合法正向、他人資源拒絕、callback-only 不可越權與到期均測正式 service。",
+        "保留既有 login/link 用途與可用非 SMS 方法；不假造市話收到 SMS。"
+      ],
+      "required_acceptance": [
+        "auth_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "grant_and_existing_otp_regression"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/auth.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I15",
+        "N16",
+        "D12"
+      ],
+      "acceptance_case_refs": [
+        "VA-S01",
+        "VA-S02",
+        "VA-S05",
+        "VA-H10",
+        "VA-C11"
+      ],
+      "reuse_targets": "既有 OTP challenge/expiry/attempt、contact sealing、receipt ownership。",
+      "remove_targets": "模型 verified=true/verifiedPhone 當授權真值的用法。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CONFIRM-001",
+      "title": "自然語音確認、證據與 action command 受理",
+      "work_package": "W2",
+      "owner_role": "confirmation",
+      "reviewer_role": "independent_confirmation",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-STATE-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-confirm-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+        "apps/api/src/modules/voice-booking/voice-evidence.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-command.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-command-access.ts",
+        "apps/api/src/modules/voice-booking/voice-command-runner.service.ts",
+        "tests/unit/voice-customer-service/confirm.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/confirm.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+        "apps/api/src/modules/voice-booking/voice-evidence.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-command.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-command-access.ts",
+        "apps/api/src/modules/voice-booking/voice-command-runner.service.ts",
+        "tests/unit/voice-customer-service/confirm.test.ts"
+      ],
+      "deliverables": [
+        "prepare/present/respond 分開；唯一 active slot、播放完成與真實回答綁定；原 action 的 accepted/unknown/receipt 恢復。",
+        "同一 LLM 語意 decision；runtime 提供可信來源，effect handler 走共同受理與交易邊界。"
+      ],
+      "acceptance": [
+        "正常回答開始說話不能清掉 slot；回讀中更正、背景人聲、過期 proposal、purpose 混用均有正反例。",
+        "測正式 class/repository/command，真音訊與跨域完整 VA 由下游 QA 收證，不反向等 COMPOSE done。"
+      ],
+      "required_acceptance": [
+        "confirm_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "hosted_command_atomicity_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/confirm.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I16",
+        "I18"
+      ],
+      "acceptance_case_refs": [
+        "VA-C01",
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C08",
+        "VA-C09",
+        "VA-C10",
+        "VA-C11",
+        "VA-C12",
+        "VA-R07"
+      ],
+      "reuse_targets": "既有 confirmation locks、播放證據、期限、單次消耗及 command runner。",
+      "remove_targets": "固定確認句 regex、DTMF=1 作唯一證據與僅 create effect 的假設；保留可選輔助按鍵。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-ORDERCORE-001",
+      "title": "重用 OwnedMobility/MultiTaxi 正式交易接縫",
+      "work_package": "W3",
+      "owner_role": "order_transactions",
+      "reviewer_role": "independent_order_transactions",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-AUTH-001",
+        "VCS-CONFIRM-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-ordercore-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts",
+        "apps/api/src/modules/owned-mobility/voice-order-preparation.ts",
+        "apps/api/src/modules/owned-mobility/voice-booking-qualification.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.service.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.repository.ts",
+        "tests/unit/voice-customer-service/ordercore.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/ordercore.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts",
+        "apps/api/src/modules/owned-mobility/voice-order-preparation.ts",
+        "apps/api/src/modules/owned-mobility/voice-booking-qualification.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.service.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.repository.ts",
+        "tests/unit/voice-customer-service/ordercore.test.ts"
+      ],
+      "deliverables": [
+        "同一 owner 抽出產品有界的 prepare/commit；更新、取消與建單保留資源、quota、outbox 與原交易。",
+        "交易內重新核 grant/proposal/admission、order/assignment/fee/policy version；供 BOOK/CHANGE 單向使用。"
+      ],
+      "acceptance": [
+        "正式 persistence path 正向、版本競態與既有 tenant/passenger/multi-taxi 回歸。",
+        "不使用 system bypass、不假扮 tenant、不把普通計程車全塞 multi-taxi。"
+      ],
+      "required_acceptance": [
+        "ordercore_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "hosted_domain_transaction_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/ordercore.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D03",
+        "D07",
+        "D08"
+      ],
+      "acceptance_case_refs": [
+        "VA-B01",
+        "VA-B02",
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B11",
+        "VA-C09",
+        "VA-R07",
+        "VA-A05"
+      ],
+      "reuse_targets": "現有 cancelOwnedOrder、updateTenantBooking、trusted passenger commit。",
+      "remove_targets": "具有治理寫入的 prepare 當純查詢；重複自造交易/資源 repository。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-BOOK-001",
+      "title": "即時與預約建單、產品規則及正式收據",
+      "work_package": "W3",
+      "owner_role": "booking",
+      "reviewer_role": "independent_booking",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-ORDERCORE-001",
+        "VCS-GEO-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-book-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-create-tools.ts",
+        "apps/api/src/modules/passenger-app/booking/passenger-booking.service.ts",
+        "apps/api/src/modules/passenger-app/booking/passenger-booking.repository.ts",
+        "tests/unit/voice-customer-service/book.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-booking-create-tools.ts",
+        "tests/unit/voice-customer-service/book.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-create-tools.ts",
+        "apps/api/src/modules/passenger-app/booking/passenger-booking.service.ts",
+        "apps/api/src/modules/passenger-app/booking/passenger-booking.repository.ts",
+        "tests/unit/voice-customer-service/book.test.ts"
+      ],
+      "deliverables": [
+        "prepare_booking、Asia/Taipei 排程時間、運能/輪椅/行李、有效 pickup 與 fare snapshot。",
+        "自然確認後走共同正式交易；去回程各 task/action，建單與司機接單狀態分開。"
+      ],
+      "acceptance": [
+        "prepare 不建單/不自動回讀；預約成功、逾時回查、兩單獨立與產品不適用有正式路徑證據。",
+        "共用 PassengerBookingService 的查詢需求統一由本 owner 納入，QUERY 不雙寫。"
+      ],
+      "required_acceptance": [
+        "book_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "booking_transaction_and_existing_passenger_regression"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/book.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D04",
+        "D05"
+      ],
+      "acceptance_case_refs": [
+        "VA-B01",
+        "VA-B02",
+        "VA-L01",
+        "VA-L04",
+        "VA-C01",
+        "VA-C09",
+        "VA-G09",
+        "VA-R02"
+      ],
+      "reuse_targets": "既有 draft/qualified location、scheduled snapshot、passenger booking。",
+      "remove_targets": "voice draft 僅 on_demand、prepare 即確認/提交的耦合。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-QUERY-001",
+      "title": "查單、車況、費用與操作收據的公開投影",
+      "work_package": "W3",
+      "owner_role": "booking_queries",
+      "reviewer_role": "independent_booking_queries",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-AUTH-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-query-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-dispatch-projection.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-result-delivery.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-query-tools.ts",
+        "tests/unit/voice-customer-service/query.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-booking-query-tools.ts",
+        "tests/unit/voice-customer-service/query.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-dispatch-projection.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-result-delivery.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-query-tools.ts",
+        "tests/unit/voice-customer-service/query.test.ts"
+      ],
+      "deliverables": [
+        "list_bookings/get_booking/get_operation_status 使用既有 passenger 讀方法與權威 receipt。",
+        "多候選指代、資料時間/版本、pending/unknown、最小公開欄位及晚到結果規則。"
+      ],
+      "acceptance": [
+        "查詢不得變更訂單；驗證當通/跨通合法範圍、兩單指代與拒絕越權。",
+        "只讀 PassengerBookingService；缺方法交 BOOK owner，需新增硬依賴時由 Supervisor 更新原 task。"
+      ],
+      "required_acceptance": [
+        "query_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/query.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D06"
+      ],
+      "acceptance_case_refs": [
+        "VA-B06",
+        "VA-L06",
+        "VA-L08",
+        "VA-H04",
+        "VA-R04",
+        "VA-R08",
+        "VA-S01"
+      ],
+      "reuse_targets": "getRideList/getRide/assertRideOwner、dispatch projection 與 receipts。",
+      "remove_targets": "單一 linkedOrderId 作整通唯一查詢、用 RAG 冒充即時訂單狀態。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CHANGE-001",
+      "title": "修改與取消工具，替換 mock policy",
+      "work_package": "W3",
+      "owner_role": "booking_changes",
+      "reviewer_role": "independent_booking_changes",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-ORDERCORE-001",
+        "VCS-GEO-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-change-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-booking-change-tools.ts",
+        "apps/api/src/modules/voice-booking/voice-operation-policy.service.ts",
+        "tests/unit/uv-exec-020.test.ts",
+        "tests/unit/voice-customer-service/change.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-booking-change-tools.ts",
+        "tests/unit/voice-customer-service/change.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-booking-change-tools.ts",
+        "apps/api/src/modules/voice-booking/voice-operation-policy.service.ts",
+        "tests/unit/uv-exec-020.test.ts",
+        "tests/unit/voice-customer-service/change.test.ts"
+      ],
+      "deliverables": [
+        "prepare_booking_change/cancellation 各自有 typed diff、費用/政策/資源版本與確切 effect。",
+        "修改/取消走 ORDERCORE 真 transaction；取消重訂需明確多效果與補償，不能暗中先取消。",
+        "盤點 mockActiveOrders、硬編碼費用與舊測試期待；仍被 gateway 引用的刪除交 COMPOSE 同時完成。"
+      ],
+      "acceptance": [
+        "問取消費不取消；合法取消釋放資源，版本改變重驗，非法改單不假扮 tenant。",
+        "無 memory cancel 成功、50 元固定費用或 amend 類別自動轉人；完整主線驗收下游負責。"
+      ],
+      "required_acceptance": [
+        "change_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "change_cancel_transaction_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/change.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D02"
+      ],
+      "acceptance_case_refs": [
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B11",
+        "VA-L02",
+        "VA-L03",
+        "VA-L07",
+        "VA-C01",
+        "VA-C09"
+      ],
+      "reuse_targets": "ORDERCORE 的 locks/CAS/cutoff/fee/resource 邊界。",
+      "remove_targets": "取消 scaffold、硬編碼50元、只測 mock 變更的假完成。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CASE-001",
+      "title": "客訴/遺失物建案、補件與乘客可見進度",
+      "work_package": "W3",
+      "owner_role": "customer_cases",
+      "reviewer_role": "independent_customer_cases",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-AUTH-001",
+        "VCS-CONFIRM-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-case-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/complaint/complaint.service.ts",
+        "apps/api/src/modules/complaint/complaint.repository.ts",
+        "apps/api/src/modules/complaint/passenger-complaint-intake.ts",
+        "apps/api/src/modules/passenger-app/complaint/passenger-complaint.service.ts",
+        "apps/api/src/modules/voice-booking/voice-customer-case-tools.ts",
+        "tests/unit/voice-customer-service/case.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-customer-case-tools.ts",
+        "tests/unit/voice-customer-service/case.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/complaint/complaint.service.ts",
+        "apps/api/src/modules/complaint/complaint.repository.ts",
+        "apps/api/src/modules/complaint/passenger-complaint-intake.ts",
+        "apps/api/src/modules/passenger-app/complaint/passenger-complaint.service.ts",
+        "apps/api/src/modules/voice-booking/voice-customer-case-tools.ts",
+        "tests/unit/voice-customer-service/case.test.ts"
+      ],
+      "deliverables": [
+        "prepare_customer_case/get_customer_case；create/append、voice source、timeline、booking/case 關聯與乘客可見投影。",
+        "提供給 REFUND 的送審案件 primitive；依賴單向，不等退款實作。"
+      ],
+      "acceptance": [
+        "正式 intake 去重、公開讀取、補件與未授權拒絕；ForOps 私密調查不洩入模型。",
+        "建案成功不能顯示問題已解決/遺失物已找回；類型由 LLM 對話填寫。"
+      ],
+      "required_acceptance": [
+        "case_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "case_persistence_and_public_projection_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/case.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D09"
+      ],
+      "acceptance_case_refs": [
+        "VA-B07",
+        "VA-B08",
+        "VA-L05",
+        "VA-R02",
+        "VA-S01",
+        "VA-S03"
+      ],
+      "reuse_targets": "既有 CRM/intake/timeline/ownership。",
+      "remove_targets": "客訴/遺失物類型強制 PBX 轉接；電話案件關聯由 COMPOSE 保留。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-REFUND-001",
+      "title": "退款條件、政策受限退款與送審",
+      "work_package": "W3",
+      "owner_role": "refunds",
+      "reviewer_role": "independent_refunds",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CASE-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-refund-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/passenger-app/payment/payment-refund.service.ts",
+        "apps/api/src/modules/passenger-app/payment/payment-refund.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-refund-tools.ts",
+        "tests/unit/voice-customer-service/refund.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-refund-tools.ts",
+        "tests/unit/voice-customer-service/refund.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/passenger-app/payment/payment-refund.service.ts",
+        "apps/api/src/modules/passenger-app/payment/payment-refund.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-refund-tools.ts",
+        "tests/unit/voice-customer-service/refund.test.ts"
+      ],
+      "deliverables": [
+        "prepare_refund 的 eligible_auto/review_required/ineligible；自動退款及送審分開 effect。",
+        "原付款/可退餘額/政策版本、PSP idempotency、unknown 讀回、case link；full/partial 依真能力。"
+      ],
+      "acceptance": [
+        "正式命令測合法與越權、重複、PSP 不明；模擬僅限 PSP 邊界且記錄。",
+        "未核政策不自造；voice 不取得 platform_admin，送審收據不能冒稱退款完成。"
+      ],
+      "required_acceptance": [
+        "refund_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "refund_policy_command_and_psp_boundary_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/refund.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D11"
+      ],
+      "acceptance_case_refs": [
+        "VA-B09",
+        "VA-B10",
+        "VA-B12",
+        "VA-C09",
+        "VA-R04",
+        "VA-S01",
+        "VA-S03"
+      ],
+      "reuse_targets": "既有 refund journal/PSP/readback，保留管理端合法入口。",
+      "remove_targets": "把全額退款既有實作當任意部分退款或把案件成功當退款成功。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-HANDOFF-001",
+      "title": "人工排隊、撤回、takeover 與回撥協調 primitive",
+      "work_package": "W5",
+      "owner_role": "handoff_backend",
+      "reviewer_role": "independent_handoff_backend",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-STATE-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-handoff-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
+        "apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts",
+        "apps/api/src/modules/callcenter/voice-handoff-queue.service.ts",
+        "apps/api/src/modules/callcenter/voice-handoff-queue.repository.ts",
+        "tests/unit/voice-customer-service/handoff.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/handoff.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
+        "apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts",
+        "apps/api/src/modules/callcenter/voice-handoff-queue.service.ts",
+        "apps/api/src/modules/callcenter/voice-handoff-queue.repository.ts",
+        "tests/unit/voice-customer-service/handoff.test.ts"
+      ],
+      "deliverables": [
+        "request/get/cancel_handoff、waiting/read-control、takeover/lease rebind、attempt 與 callback replacement 協調 port。",
+        "排隊和人工控制權分離；準備、接通中、media ack、失敗與恢復用既有證據鏈。"
+      ],
+      "acceptance": [
+        "取消-vs-claim/takeover 及同 attempt 新 lease 的正式 state/transaction probe。",
+        "對外 connected 必須有 media activation 證據；本包不把測試 ack 當真 PBX 已接通。"
+      ],
+      "required_acceptance": [
+        "handoff_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "handoff_queue_lease_race_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/handoff.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N09",
+        "N13"
+      ],
+      "acceptance_case_refs": [
+        "VA-H01",
+        "VA-H02",
+        "VA-H03",
+        "VA-H04",
+        "VA-H05",
+        "VA-H06",
+        "VA-H11",
+        "VA-H12"
+      ],
+      "reuse_targets": "durable queue、claim locks、prepared proof/owner verify 及既有 handoff ports。",
+      "remove_targets": "enqueue 就移交控制權、固定類別轉人工；控制器接線由 COMPOSE。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CALLBACK-001",
+      "title": "自然確認回撥、contact binding 與取代排隊",
+      "work_package": "W3/W5",
+      "owner_role": "callbacks",
+      "reviewer_role": "independent_callbacks",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-AUTH-001",
+        "VCS-CONFIRM-001",
+        "VCS-HANDOFF-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-callback-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+        "apps/api/src/modules/voice-booking/voice-callback.controller.ts",
+        "apps/api/src/modules/voice-booking/voice-callback-tools.ts",
+        "tests/unit/voice-customer-service/callback.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/voice-booking/voice-callback-tools.ts",
+        "tests/unit/voice-customer-service/callback.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+        "apps/api/src/modules/voice-booking/voice-callback.controller.ts",
+        "apps/api/src/modules/voice-booking/voice-callback-tools.ts",
+        "tests/unit/voice-customer-service/callback.test.ts"
+      ],
+      "deliverables": [
+        "prepare_callback/schedule effect、sealed contact、時段/工作摘要、receipt。",
+        "waiting 中僅允許 callback_contact 所需例外；同一協調 transaction 撤回原 handoff 並防 takeover race。"
+      ],
+      "acceptance": [
+        "正式 callback persistence 的原 ANI/另指定號碼、同意 purpose、重送與取代等候結果唯一。",
+        "不依賴完整 PBX/真電話任務完成；H10/H11 真媒體聯合驗收由 TELEPHONY 收證。"
+      ],
+      "required_acceptance": [
+        "callback_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "callback_persistence_and_replacement_race_evidence"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/callback.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "D13"
+      ],
+      "acceptance_case_refs": [
+        "VA-H10",
+        "VA-H11",
+        "VA-C11",
+        "VA-S01",
+        "VA-R02",
+        "VA-R04"
+      ],
+      "reuse_targets": "createCallbackDurable/createPbxCallback、DB receipt/contact binding。",
+      "remove_targets": "強制 digit1/coordinator-only 假設；保留已有 callback 基礎而非重寫。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-OPENAI-001",
+      "title": "OpenAI 原生會話、工具結果與事件協定",
+      "work_package": "W1",
+      "owner_role": "openai_provider",
+      "reviewer_role": "independent_openai_provider",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-openai-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts",
+        "tests/unit/voice-customer-service/openai.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/openai.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts",
+        "tests/unit/voice-customer-service/openai.test.ts"
+      ],
+      "deliverables": [
+        "同一 session/call ID 結果回送、application event、完整 arguments 執行時機、response 排程接口。",
+        "input source 與 transcript 開關解耦；barge-in/truncate/reconnect 正確映射。"
+      ],
+      "acceptance": [
+        "正式 adapter 的事件 replay 驗結果僅回一次、舊 generation 拒絕、晚到收據保留。",
+        "引用執行當時官方協定；replay 不充當 live provider/PSTN pass。"
+      ],
+      "required_acceptance": [
+        "openai_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/openai.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N06"
+      ],
+      "acceptance_case_refs": [
+        "VA-L08",
+        "VA-R01",
+        "VA-R02",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "reuse_targets": "既有 audio/cancel/truncate/reconnect adapter。",
+      "remove_targets": "依 transcript 才生成輸入因果、另開文字 LLM 補工具結果。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-GEMINI-001",
+      "title": "Gemini 原生會話與相同內部工具契約",
+      "work_package": "W1",
+      "owner_role": "gemini_provider",
+      "reviewer_role": "independent_gemini_provider",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-gemini-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+        "tests/unit/voice-customer-service/gemini.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/gemini.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+        "tests/unit/voice-customer-service/gemini.test.ts"
+      ],
+      "deliverables": [
+        "重用 sendToolResponse/generation fencing，映射統一工具結果、application event 與停止播放語意。",
+        "保留供應商實際差異；可選 profile 只在有對應能力證據後開放。"
+      ],
+      "acceptance": [
+        "正式 adapter 同 call ID、重連/重送與工具結果 replay；不得虛構 provider 支援同名 truncate。",
+        "同一 registry，沒有私有舊工具清單或另一服務入口；未選為發布 profile 不冒稱已 live 驗收。"
+      ],
+      "required_acceptance": [
+        "gemini_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/gemini.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N07"
+      ],
+      "acceptance_case_refs": [
+        "VA-L08",
+        "VA-R02",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "reuse_targets": "現有 sendToolResponse 及 collector 已驗證的接口。",
+      "remove_targets": "工具結果只在 comparison collector 生效、正式介面缺失的落差。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-TRANSPORT-001",
+      "title": "正式 WebSocket transport 與連線配置",
+      "work_package": "W1",
+      "owner_role": "native_network",
+      "reviewer_role": "independent_native_network",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-transport-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts",
+        "apps/voice-media-worker/src/providers/native-voice/native-network-transport.ts",
+        "tests/unit/voice-customer-service/transport.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/voice-media-worker/src/providers/native-voice/native-network-transport.ts",
+        "tests/unit/voice-customer-service/transport.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts",
+        "apps/voice-media-worker/src/providers/native-voice/native-network-transport.ts",
+        "tests/unit/voice-customer-service/transport.test.ts"
+      ],
+      "deliverables": [
+        "從既有 hosted WebSocket 提取可共用網路責任；headers、frame、timeout、close、generation/音訊格式。",
+        "提供正式 factory 所需 constructor/config，benchmark admission 仍留評測責任。"
+      ],
+      "acceptance": [
+        "測正式 transport 的成功/中斷/錯誤事件；缺配置回不可用而非 fixture。",
+        "不複製第二套網路實作；package/lock 或 env 變動交 COMPOSE 協調。"
+      ],
+      "required_acceptance": [
+        "transport_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/transport.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N08"
+      ],
+      "acceptance_case_refs": [
+        "VA-A04",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "reuse_targets": "既有 native WebSocket code，抽取後原 collector 也用同一基礎。",
+      "remove_targets": "main 只能依測試注入取得 transport 的假設。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-AUDIO-001",
+      "title": "播放、插話與關鍵回讀的媒體邊界",
+      "work_package": "W1/W2",
+      "owner_role": "voice_playback",
+      "reviewer_role": "independent_voice_playback",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-audio-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/media/output-fence.ts",
+        "apps/voice-media-worker/src/media/audio-codec.ts",
+        "apps/voice-media-worker/src/server/native-booking-output.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-readback.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-completion.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-readback-evidence.ts",
+        "tests/unit/voice-customer-service/audio.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/audio.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/media/output-fence.ts",
+        "apps/voice-media-worker/src/media/audio-codec.ts",
+        "apps/voice-media-worker/src/server/native-booking-output.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-readback.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-completion.ts",
+        "apps/voice-media-worker/src/server/pbx-booking-readback-evidence.ts",
+        "tests/unit/voice-customer-service/audio.test.ts"
+      ],
+      "deliverables": [
+        "普通 native 音訊和關鍵 readback 分工；精確已播位置、停止/清 queue 與輸出 owner fence。",
+        "完整回讀後正常回答、回讀中更正、晚到舊音訊與 accepted receipt 分開處理。"
+      ],
+      "acceptance": [
+        "正式播放元件事件序列覆蓋 C04/C05 差別；speech-start 不無條件刪確認。",
+        "沒有全域禁止模型說有來源費用/ETA；provider 和 PBX 邊界可用事件 fixtures，真聽感下游驗。"
+      ],
+      "required_acceptance": [
+        "audio_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/audio.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I09"
+      ],
+      "acceptance_case_refs": [
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C08",
+        "VA-C10",
+        "VA-C12",
+        "VA-H09",
+        "VA-R05"
+      ],
+      "reuse_targets": "playback generation、owner fence、重要摘要 renderer。",
+      "remove_targets": "全域 commitment keyword 封鎖與所有 native audio 丟棄分支由 COMPOSE 清除。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-GEO-001",
+      "title": "對話式位置、typed 更正與產品上車資格",
+      "work_package": "W4",
+      "owner_role": "conversational_geo",
+      "reviewer_role": "independent_conversational_geo",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-STATE-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-geo-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/geo/voice-location.service.ts",
+        "apps/api/src/modules/geo/geo.service.ts",
+        "apps/api/src/modules/geo/geo.provider.ts",
+        "apps/api/src/modules/geo/google-geo.provider.ts",
+        "apps/api/src/modules/geo/geo.module.ts",
+        "apps/api/src/modules/geo/voice-location-revision.repository.ts",
+        "tests/unit/voice-customer-service/geo.test.ts"
+      ],
+      "planned_new_paths": [
+        "apps/api/src/modules/geo/voice-location-revision.repository.ts",
+        "tests/unit/voice-customer-service/geo.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/geo/voice-location.service.ts",
+        "apps/api/src/modules/geo/geo.service.ts",
+        "apps/api/src/modules/geo/geo.provider.ts",
+        "apps/api/src/modules/geo/google-geo.provider.ts",
+        "apps/api/src/modules/geo/geo.module.ts",
+        "apps/api/src/modules/geo/voice-location-revision.repository.ts",
+        "tests/unit/voice-customer-service/geo.test.ts"
+      ],
+      "deliverables": [
+        "search/refine/select、task/field/location_task 綁定、clue set/remove/reject、revision CAS 與 proposal 失效。",
+        "路口/地標/對街/入口、stable identity 重查、可信 pickup；一般計程車與自駕產品分別驗證。"
+      ],
+      "acceptance": [
+        "正式 Geo service 的候選更正、過期重查、跨工作拒絕與無門牌定位。",
+        "不造座標、不把 POI 中心當可上車、不假設 ANI 有 GPS；實際 provider/道路/ODD 資料另驗。"
+      ],
+      "required_acceptance": [
+        "geo_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/geo.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N19"
+      ],
+      "acceptance_case_refs": [
+        "VA-G01",
+        "VA-G02",
+        "VA-G03",
+        "VA-G04",
+        "VA-G05",
+        "VA-G06",
+        "VA-G07",
+        "VA-G08",
+        "VA-G09",
+        "VA-G10",
+        "VA-G11",
+        "VA-C09"
+      ],
+      "reuse_targets": "provider/entrance/source/freshness/stable place re-resolution。",
+      "remove_targets": "只放寬 exact gate 或在後端另加語意分類器猜 clue；worker transcript gate 由 COMPOSE 移除。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-LANGUAGE-001",
+      "title": "混語偏好、能力 profile 與評測 collector",
+      "work_package": "W4",
+      "owner_role": "mixed_language",
+      "reviewer_role": "independent_mixed_language",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-language-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/language/language-router.ts",
+        "apps/voice-media-worker/src/providers/native-voice/comparison-collector.ts",
+        "tests/unit/uv-exec-011.test.ts",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "tests/unit/voice-customer-service/language.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/language.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/language/language-router.ts",
+        "apps/voice-media-worker/src/providers/native-voice/comparison-collector.ts",
+        "tests/unit/uv-exec-011.test.ts",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "tests/unit/voice-customer-service/language.test.ts"
+      ],
+      "deliverables": [
+        "國台語/英文專名偏好、原始說法/轉錄異文/正規化分清；台語理解與輸出分別有 capability evidence。",
+        "collector 沿同一正式 adapter/registry，保留完整 cohort 分母、錯誤/未測與 provider/profile 資訊。"
+      ],
+      "acceptance": [
+        "自然切語不清工作，不要求數字選語；無台語輸出證據時自然提供已可用的回答語言。",
+        "與 EVAL 的資料分工：本任務只改 collector/runtime 邏輯，fixtures 唯一由 EVAL owner 寫。"
+      ],
+      "required_acceptance": [
+        "language_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/language.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N18"
+      ],
+      "acceptance_case_refs": [
+        "VA-M01",
+        "VA-M02",
+        "VA-M03",
+        "VA-M04",
+        "VA-M05",
+        "VA-M06",
+        "VA-M07",
+        "VA-M08",
+        "VA-G10"
+      ],
+      "reuse_targets": "既有 reply capability 概念與 collector。",
+      "remove_targets": "核實無 caller 的數字選語 class/exports/tests；不能據 class 存在稱線上播 IVR。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-RAG-001",
+      "title": "既有乘客知識工具與混語查詢",
+      "work_package": "W3/W4",
+      "owner_role": "passenger_knowledge",
+      "reviewer_role": "independent_passenger_knowledge",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-rag-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-passenger-knowledge/",
+        "tests/unit/voice-customer-service/rag.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/rag.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-passenger-knowledge/",
+        "tests/unit/voice-customer-service/rag.test.ts"
+      ],
+      "deliverables": [
+        "沿原 retrieval/repository/scope filter 擴混語 query/alias，保留來源、有效期、核准與乘客可見範圍。",
+        "可在訂車/改單/確認前插問；只提供知識，車況/費用真值仍由各 domain。"
+      ],
+      "acceptance": [
+        "正式 retrieval 既有來源控制與跨品牌/過期拒絕正反例；混語 alias 不放寬範圍。",
+        "不新增 FAQ 引擎或向量服務；自主工具接線與前置 policy router 清除由 COMPOSE。"
+      ],
+      "required_acceptance": [
+        "rag_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/rag.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N17"
+      ],
+      "acceptance_case_refs": [
+        "VA-L02",
+        "VA-S03",
+        "VA-S04",
+        "VA-M01",
+        "VA-M08"
+      ],
+      "reuse_targets": "已接線的 RAG 與 lexical search。",
+      "remove_targets": "依預測 intent 才允許 knowledge tool 的主線限制。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-PBX-001",
+      "title": "人工媒體接手、proof/activation 與恢復",
+      "work_package": "W5",
+      "owner_role": "pbx_media",
+      "reviewer_role": "independent_pbx_media",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-pbx-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/pbx/pbx-gateway.ts",
+        "apps/voice-media-worker/src/pbx/stasis-call-controller.ts",
+        "apps/voice-media-worker/src/handoff/pbx-handoff-worker.ts",
+        "apps/voice-media-worker/src/handoff/handoff-audio-coordinator.ts",
+        "apps/voice-media-worker/src/handoff/pbx-agent-leg.ts",
+        "tests/unit/voice-customer-service/pbx.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/pbx.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/pbx/pbx-gateway.ts",
+        "apps/voice-media-worker/src/pbx/stasis-call-controller.ts",
+        "apps/voice-media-worker/src/handoff/pbx-handoff-worker.ts",
+        "apps/voice-media-worker/src/handoff/handoff-audio-coordinator.ts",
+        "apps/voice-media-worker/src/handoff/pbx-agent-leg.ts",
+        "tests/unit/voice-customer-service/pbx.test.ts"
+      ],
+      "deliverables": [
+        "沿 prepared ARI proof → owner commit → verify → activate/recovery；同 attempt rebind 與 durable activation ack。",
+        "排隊不提前 fence AI，已接手阻斷舊 audio/command；提供錄音與播放的單一媒體事件接口。"
+      ],
+      "acceptance": [
+        "正式 PBX 元件以 ARI 邊界 replay 測失敗/失聯/late reply；connected 不等於 reserve 或 DB owner。",
+        "共用 VoiceApiClient 接線由 COMPOSE；不得在本包另造 HTTP client 或音訊入口。"
+      ],
+      "required_acceptance": [
+        "pbx_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/pbx.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N10",
+        "N11"
+      ],
+      "acceptance_case_refs": [
+        "VA-H06",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H12",
+        "VA-R05"
+      ],
+      "reuse_targets": "已存在 bridge proof、activation、lost-reply recovery。",
+      "remove_targets": "排隊立即接管或準備 bridge 就播已接通。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-RECORDING-001",
+      "title": "錄音延續、目的別同意與證據閉合",
+      "work_package": "W2/W5",
+      "owner_role": "recording_evidence",
+      "reviewer_role": "independent_recording_evidence",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-recording-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/recording/",
+        "apps/voice-media-worker/src/server/pbx-recording-attachment.ts",
+        "apps/voice-media-worker/src/server/pbx-recording-consent.ts",
+        "apps/api/src/modules/voice-booking/voice-media-recording.adapter.ts",
+        "apps/api/src/modules/voice-booking/voice-recording-context.ts",
+        "tests/unit/voice-customer-service/recording.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/recording.test.ts"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/recording/",
+        "apps/voice-media-worker/src/server/pbx-recording-attachment.ts",
+        "apps/voice-media-worker/src/server/pbx-recording-consent.ts",
+        "apps/api/src/modules/voice-booking/voice-media-recording.adapter.ts",
+        "apps/api/src/modules/voice-booking/voice-recording-context.ts",
+        "tests/unit/voice-customer-service/recording.test.ts"
+      ],
+      "deliverables": [
+        "沿既有 directional/paired capture、checkpoint/coverage/closure；對接自然同意、readback/utterance 的可信證據。",
+        "插話/重連/人工接手、單邊缺失與晚到 closure 可恢復；歷史錄音可讀。"
+      ],
+      "acceptance": [
+        "正式 recording source 的序列/閉合/來源測試；不得把錄音同意當訂單確認。",
+        "不改 PBX gateway/main/shared evidence service；所需接線交 PBX/COMPOSE/CONFIRM 唯一 owner。"
+      ],
+      "required_acceptance": [
+        "recording_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/recording.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "N14",
+        "N15"
+      ],
+      "acceptance_case_refs": [
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C11",
+        "VA-R07",
+        "VA-R09",
+        "VA-A05"
+      ],
+      "reuse_targets": "已接入 main 的 continuation/source/object-store 能力。",
+      "remove_targets": "舊 factory 註解造成的未接線誤判及重複錄音入口。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-UI-001",
+      "title": "客服多工作、收據、排隊與回撥畫面",
+      "work_package": "W5",
+      "owner_role": "callcenter_ui",
+      "reviewer_role": "independent_callcenter_ui",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CONTRACT-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-ui-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/ops-console-web/app/callcenter/ai-assist.ts",
+        "apps/ops-console-web/app/callcenter/ai-assist-panel.tsx",
+        "apps/ops-console-web/app/callcenter/use-ai-assist.ts",
+        "apps/ops-console-web/app/callcenter/translations.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/intent.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/translations.ts",
+        "tests/unit/voice-customer-service/ui.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/unit/voice-customer-service/ui.test.ts"
+      ],
+      "artifacts": [
+        "apps/ops-console-web/app/callcenter/ai-assist.ts",
+        "apps/ops-console-web/app/callcenter/ai-assist-panel.tsx",
+        "apps/ops-console-web/app/callcenter/use-ai-assist.ts",
+        "apps/ops-console-web/app/callcenter/translations.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/intent.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/translations.ts",
+        "tests/unit/voice-customer-service/ui.test.ts"
+      ],
+      "deliverables": [
+        "重用原客服頁的多 task/action/receipt 呈現、真人手改保護、queue/connecting/connected 與回撥互斥狀態。",
+        "元件依 canonical projection 開發；page.tsx/API client 的正式消費切換交 COMPOSE 同步完成。"
+      ],
+      "acceptance": [
+        "對正式元件做 bounded unit/interaction 測試，fixture 只在測試；不啟動本 VM browser server。",
+        "成功以收據和媒體狀態為準；模型摘要不覆寫人工輸入、不作執行真值。"
+      ],
+      "required_acceptance": [
+        "ui_scoped_behavior",
+        "candidate_review_and_scoped_checks"
+      ],
+      "test_commands": [
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/ui.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "U01",
+        "U02",
+        "U03"
+      ],
+      "acceptance_case_refs": [
+        "VA-L04",
+        "VA-L05",
+        "VA-H04",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H10",
+        "VA-H11",
+        "VA-R08"
+      ],
+      "reuse_targets": "現有 AI assist、客服 queue、callback 頁及手改保護。",
+      "remove_targets": "只有 linkedOrderId/單筆 submittedOrderId 的整通 UI 假設。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-COMPOSE-001",
+      "title": "單一正式 API/worker/UI 接線與語意路由切換",
+      "work_package": "W1/W6",
+      "owner_role": "formal_composition",
+      "reviewer_role": "independent_formal_composition",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-AUTH-001",
+        "VCS-CONFIRM-001",
+        "VCS-ORDERCORE-001",
+        "VCS-BOOK-001",
+        "VCS-QUERY-001",
+        "VCS-CHANGE-001",
+        "VCS-CASE-001",
+        "VCS-REFUND-001",
+        "VCS-CALLBACK-001",
+        "VCS-OPENAI-001",
+        "VCS-GEMINI-001",
+        "VCS-TRANSPORT-001",
+        "VCS-AUDIO-001",
+        "VCS-GEO-001",
+        "VCS-LANGUAGE-001",
+        "VCS-RAG-001",
+        "VCS-HANDOFF-001",
+        "VCS-PBX-001",
+        "VCS-RECORDING-001",
+        "VCS-UI-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-compose-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-booking.controller.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.module.ts",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-tool-gateway.service.ts",
+        "apps/api/src/modules/callcenter/callcenter.controller.ts",
+        "apps/api/src/modules/passenger-app/passenger-app.module.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.module.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.module.ts",
+        "packages/api-client/src/index.ts",
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "apps/voice-media-worker/src/server/native-dialogue-input.ts",
+        "apps/voice-media-worker/src/server/voice-api-client.ts",
+        "apps/voice-media-worker/src/server/session-composer.ts",
+        "apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-engine.ts",
+        "apps/voice-media-worker/src/dialogue/reply-guard.ts",
+        "apps/voice-media-worker/src/dialogue/intent-routing/",
+        "apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts",
+        "apps/voice-media-worker/src/providers/native-voice/native-voice-adapter.ts",
+        "apps/voice-media-worker/src/index.ts",
+        "apps/ops-console-web/app/callcenter/page.tsx",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/page.tsx",
+        "apps/voice-media-worker/package.json",
+        "pnpm-lock.yaml",
+        "tests/integration/voice-customer-service/",
+        "tests/unit/voice-native-sip-gcp/",
+        "packages/contracts/src/voice-dialogue.ts",
+        "packages/contracts/src/unattended-voice.ts",
+        "packages/contracts/src/index.ts",
+        "apps/api/src/modules/voice-booking/voice-operation-policy.service.ts",
+        "infra/migrations/",
+        "apps/api/src/modules/voice-booking/voice-session.service.ts",
+        "apps/api/src/modules/voice-booking/voice-session.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-order-fence.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts",
+        "apps/api/src/observability/voice-booking-metrics.service.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-state.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-persist-port.ts",
+        "apps/voice-media-worker/src/dialogue/voice-dialogue-provider.ts",
+        "package.json",
+        "vitest.config.ts",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml",
+        "tools/ci/test_workflow_unit_partitioning.py",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller.ts",
+        "apps/voice-media-worker/src/providers/native-voice/index.ts",
+        "apps/api/src/modules/callcenter/callcenter.service.ts",
+        "apps/api/src/modules/callcenter/callcenter.module.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.service.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.repository.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.module.ts",
+        "apps/api/src/modules/callcenter-assist/assist-voice-draft.ts",
+        "tests/unit/voice-customer-service/compose.test.ts"
+      ],
+      "planned_new_paths": [
+        "tests/integration/voice-customer-service/",
+        "tests/unit/voice-customer-service/compose.test.ts"
+      ],
+      "artifacts": [
+        "apps/api/src/modules/voice-booking/voice-booking.controller.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.module.ts",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-tool-gateway.service.ts",
+        "apps/api/src/modules/callcenter/callcenter.controller.ts",
+        "apps/api/src/modules/passenger-app/passenger-app.module.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.module.ts",
+        "apps/api/src/modules/multi-taxi/multi-taxi.module.ts",
+        "packages/api-client/src/index.ts",
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "apps/voice-media-worker/src/server/native-dialogue-input.ts",
+        "apps/voice-media-worker/src/server/voice-api-client.ts",
+        "apps/voice-media-worker/src/server/session-composer.ts",
+        "apps/voice-media-worker/src/dialogue/call-turn-coordinator.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-engine.ts",
+        "apps/voice-media-worker/src/dialogue/reply-guard.ts",
+        "apps/voice-media-worker/src/dialogue/intent-routing/",
+        "apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts",
+        "apps/voice-media-worker/src/providers/native-voice/native-voice-adapter.ts",
+        "apps/voice-media-worker/src/index.ts",
+        "apps/ops-console-web/app/callcenter/page.tsx",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/page.tsx",
+        "apps/voice-media-worker/package.json",
+        "pnpm-lock.yaml",
+        "tests/integration/voice-customer-service/",
+        "tests/unit/voice-native-sip-gcp/",
+        "packages/contracts/src/voice-dialogue.ts",
+        "packages/contracts/src/unattended-voice.ts",
+        "packages/contracts/src/index.ts",
+        "apps/api/src/modules/voice-booking/voice-operation-policy.service.ts",
+        "infra/migrations/",
+        "apps/api/src/modules/voice-booking/voice-session.service.ts",
+        "apps/api/src/modules/voice-booking/voice-session.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/voice-booking/voice-order-fence.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts",
+        "apps/api/src/observability/voice-booking-metrics.service.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-state.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-persist-port.ts",
+        "apps/voice-media-worker/src/dialogue/voice-dialogue-provider.ts",
+        "package.json",
+        "vitest.config.ts",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml",
+        "tools/ci/test_workflow_unit_partitioning.py",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller.ts",
+        "apps/voice-media-worker/src/providers/native-voice/index.ts",
+        "apps/api/src/modules/callcenter/callcenter.service.ts",
+        "apps/api/src/modules/callcenter/callcenter.module.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.service.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.repository.ts",
+        "apps/api/src/modules/callcenter-assist/callcenter-assist.module.ts",
+        "apps/api/src/modules/callcenter-assist/assist-voice-draft.ts",
+        "tests/unit/voice-customer-service/compose.test.ts"
+      ],
+      "deliverables": [
+        "一個 owner 同步改 POST tool-executions、executeToolCall、gateway/DI、worker main/native session/結果回送、播放、handoff 事件與客服 page/client。",
+        "將各 leaf 接入同一 registry、session、scheduler；刪 regex/intent routing、固定類別轉人、voice-dialogue-provider 的 transcript 字面 gate、假 terminal 及誤名 handoffs 通用 route；同步 worker confirmation controller 的 template/digit 硬限制與 provider barrel。",
+        "正式 callcenter link-order 及 assist service/repository/module 改用 task-scoped fence、canonical task/action/receipt 投影，移除整通 linkedOrderId 不同就拒絕與單 submittedOrderId 權威；保留真人既有可編輯工作流，不另造客服後端。",
+        "接手 STATE 已分配編號的 cutover migration，移除舊 call 唯一約束並同步 repository/授權/metrics/state 全部讀寫端；保留 action 唯一性與歷史收據。",
+        "整理既有大型跨模組測試與新增正式 composition/integration harness；測正式 constructor/entry，external 才可替身。",
+        "沿 ci-integ.yml 現有 integration/PostGIS/UV_BOOKING_TEST_DATABASE_URL 接 hosted DB suite、JSON artifact、預期案例數及零 skip gate；同步 package.json、ci.yml/ci-integ.yml 的 unit command-level excludes 及 partition coverage，避免新 suite 落入一般 unit 或被全域排除。",
+        "統一供應商選擇與 capability，未配置的能力回明確 unavailable；全部19工具有真 handler，不以 capability flag 冒稱已完成。"
+      ],
+      "acceptance": [
+        "唯一正式入口，provider tool result 回原 session；不靠測試注入才能啟動、不使用 fixture fallback。",
+        "API/worker/schema/UI 破壞性消費同步在此候選更新，不新增 alias/永久雙路；已合併 leaf 由原 owner 處理需修正的核心邏輯。",
+        "所有借用 scope 只在前置 owner done 後轉移；contracts 僅做已凍結介面的 caller/export 收尾，語意變動需原 owner delta review。",
+        "CI 接線使用既有 job family，不另造測試排程器；新 hosted suite 必須實際被 discovery，不能以零案例或全部 skip 交付。"
+      ],
+      "required_acceptance": [
+        "compose_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "hosted_cutover_two_orders_and_existing_callers",
+        "hosted_suite_discovery_count_and_zero_skip",
+        "formal_callcenter_multi_resource_projection"
+      ],
+      "test_commands": [
+        "timeout 300s pnpm --filter @drts/api typecheck",
+        "timeout 300s pnpm --filter @drts/voice-media-worker typecheck",
+        "timeout 300s pnpm --filter @drts/ops-console-web typecheck",
+        "timeout 180s pnpm exec vitest run tests/unit/voice-customer-service/compose.test.ts",
+        "git diff --check"
+      ],
+      "inventory_refs": [
+        "I03",
+        "I04",
+        "I05",
+        "I06",
+        "I08",
+        "I10",
+        "I11",
+        "N01",
+        "N02",
+        "N03",
+        "N05",
+        "N12",
+        "D01",
+        "D10"
+      ],
+      "acceptance_case_refs": [
+        "VA-A01",
+        "VA-A02",
+        "VA-A04",
+        "VA-A05",
+        "VA-L01",
+        "VA-L02",
+        "VA-L03",
+        "VA-L04",
+        "VA-L05",
+        "VA-L08",
+        "VA-L09",
+        "VA-R01",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-H12",
+        "VA-M08"
+      ],
+      "reuse_targets": "已有 main/PBX/recording/domain/receipt/RAG/Geo，整合各 leaf 的正式元件。",
+      "remove_targets": "多層分類器、誤名 generic handoff endpoint、重複 catalog、全域禁說/丟音訊、舊模型主線。",
+      "integration_owner": "VCS-COMPOSE-001",
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-CLEANUP-001",
+      "title": "逐項清理舊 caller/設定/測試並凍結驗收候選",
+      "work_package": "W6",
+      "owner_role": "architecture_cleanup",
+      "reviewer_role": "independent_architecture_cleanup",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-COMPOSE-001",
+        "VCS-EVAL-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-cleanup-001",
+      "task_class": "implementation",
+      "mutates_canonical": true,
+      "initial_status": "backlog",
+      "external_gate": false,
+      "write_scopes": [
+        "apps/voice-media-worker/src/dialogue/intent-routing/",
+        "docs/03-runbooks/voice-customer-service-cleanup-evidence.md",
+        "docs/04-uat/voice-customer-service-release-candidate.md",
+        "tests/unit/uv-exec-011.test.ts",
+        "tests/unit/uv-exec-020.test.ts",
+        "tests/unit/voice-native-sip-gcp/"
+      ],
+      "planned_new_paths": [
+        "docs/03-runbooks/voice-customer-service-cleanup-evidence.md",
+        "docs/04-uat/voice-customer-service-release-candidate.md"
+      ],
+      "artifacts": [
+        "apps/voice-media-worker/src/dialogue/intent-routing/",
+        "docs/03-runbooks/voice-customer-service-cleanup-evidence.md",
+        "docs/04-uat/voice-customer-service-release-candidate.md",
+        "tests/unit/uv-exec-011.test.ts",
+        "tests/unit/uv-exec-020.test.ts",
+        "tests/unit/voice-native-sip-gcp/"
+      ],
+      "deliverables": [
+        "53 項 inventory 逐條對照實際 caller、移除結果與保留理由；回收舊 route/alias/flag/env/export/test 的相反期待。",
+        "架構清理後，以本任務實際 merge SHA 為發布驗收候選 F；merge 後由 Supervisor 在原 task evidence 記 full SHA/schema/config/profile/migration manifest，後續驗收全部綁 F。repo 文件只寫選取規則及 manifest，不自填尚未產生的自身 SHA。",
+        "env/部署變數若需要刪改，先向既有 release owner 提交實際引用清單與 scope delta，不擅自改雲端。"
+      ],
+      "acceptance": [
+        "全 repo reference 與正式 route trace 證明沒有多入口；格式驗證 regex、持久 voice.intent 和其他產品合法入口保留。",
+        "先凍結 F 再做外部驗收；發現產品缺陷由原 owner 修原 task，重凍結 F2 並標明舊證據失效範圍。"
+      ],
+      "required_acceptance": [
+        "cleanup_scoped_behavior",
+        "candidate_review_and_scoped_checks",
+        "assigned_case_a03_passed_on_f",
+        "frozen_merge_sha_and_runtime_manifest_recorded"
+      ],
+      "test_commands": [
+        "git diff --check",
+        "timeout 60s node tools/ci/check-repo-classification.mjs",
+        "重新執行 COMPOSE 已建立的正式路由/registry/caller 回歸，並核對原始碼引用清單；不新增只照抄實作的 cleanup 測試。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-A03"
+      ],
+      "reuse_targets": "現有檔案分類、canonical checks 與 caller tracing。",
+      "remove_targets": "所有 D 類相依與無 caller 碼；不能只留 TODO 說以後再刪。",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ]
+    },
+    {
+      "id": "VCS-DBQA-001",
+      "title": "凍結候選的真 DB migration/競態/收據驗證",
+      "work_package": "W7",
+      "owner_role": "database_acceptance",
+      "reviewer_role": "independent_database_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CLEANUP-001",
+        "VCS-READINESS-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-dbqa-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-DBQA-001/"
+      ],
+      "deliverables": [
+        "使用 F 正式 migration/schema/repository 做 hosted dry run、回填守恆、多單/per-action 去重、crash barrier 與 unknown 對帳。",
+        "獨立資料 namespace；產出 run/job/artifact 與資料版本證據。"
+      ],
+      "acceptance": [
+        "不得另造表或複製 SQL 假驗；本 VM 不啟 PG/Compose。",
+        "只驗 F；驗證任務不修產品碼、不空 commit；問題交原 owner。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "dbqa_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "在已授權 hosted DB runner 執行 F 的 tests/integration/voice-customer-service/，記錄完整 workflow/run/job/artifact；此項是執行規格，不是本機 shell 命令。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-R02",
+        "VA-R04",
+        "VA-R07",
+        "VA-R08",
+        "VA-A06"
+      ],
+      "reuse_targets": "既有授權 hosted workflow/正式 migrations。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    },
+    {
+      "id": "VCS-INTEGRATION-001",
+      "title": "真 provider 與正式入口整合驗證",
+      "work_package": "W7",
+      "owner_role": "native_integration_acceptance",
+      "reviewer_role": "independent_native_integration_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-CLEANUP-001",
+        "VCS-READINESS-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-integration-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-INTEGRATION-001/"
+      ],
+      "deliverables": [
+        "使用 F 的正式 main/config/API 驗真 native provider、同 session 工具回送、並行唯讀結果、async/重連。",
+        "驗正式 registry/handler/route、實際選用 profile 與不依轉錄的 input 來源；未選 provider 記未開放。"
+      ],
+      "acceptance": [
+        "不以注入假 factory/文字 LLM 補路徑取代正式 main。",
+        "與 DBQA 可並行，分開資源與證據；付費 provider 動作遵循已授權環境與額度。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "integration_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "在授權環境依 F 的正式啟動命令與 profile 執行 integration harness，保存 session/call/tool IDs 與實際結果；本 VM 不啟產品服務。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-R01",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-A01",
+        "VA-A02",
+        "VA-A04",
+        "VA-A05"
+      ],
+      "reuse_targets": "既有授權 provider/hosted 執行及正式 composition harness。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    },
+    {
+      "id": "VCS-JOURNEYQA-001",
+      "title": "真語音業務旅程、多工作與自然確認驗收",
+      "work_package": "W7",
+      "owner_role": "service_journey_acceptance",
+      "reviewer_role": "independent_service_journey_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-DBQA-001",
+        "VCS-INTEGRATION-001",
+        "VCS-EVAL-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-journeyqa-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-JOURNEYQA-001/"
+      ],
+      "deliverables": [
+        "在 F 跑 L/B/C/S 全組：叫車/預約/查改取消/案件/退款/回撥所需語音確認、多工作、指代、否定與權限。",
+        "使用真 domain/音訊/收據，保留成功/拒絕/不明結果；與其他 QA 分配獨立測試電話及資料。"
+      ],
+      "acceptance": [
+        "正常成功及具體拒絕都需真證據；模擬 PSP 或未核政策限制不能被隱藏成自動退款 pass。",
+        "C04/C05、C11 的播放/錄音/回撥 purpose 結果收完整證據；不能只拿後端單元檢查。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "journeyqa_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "在授權測試環境按 manifest 的 acceptance_case_owners 跑38個旅程案例並保存 F/音訊/工具/DB receipt，未執行逐項列出。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-L01",
+        "VA-L02",
+        "VA-L03",
+        "VA-L04",
+        "VA-L05",
+        "VA-L06",
+        "VA-L07",
+        "VA-L08",
+        "VA-L09",
+        "VA-B01",
+        "VA-B02",
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B06",
+        "VA-B07",
+        "VA-B08",
+        "VA-B09",
+        "VA-B10",
+        "VA-B11",
+        "VA-B12",
+        "VA-C01",
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C08",
+        "VA-C09",
+        "VA-C10",
+        "VA-C11",
+        "VA-C12",
+        "VA-S01",
+        "VA-S02",
+        "VA-S03",
+        "VA-S04",
+        "VA-S05"
+      ],
+      "reuse_targets": "同一正式工具、已有 cohort/授權測試帳號/電話。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    },
+    {
+      "id": "VCS-TELEPHONY-001",
+      "title": "真 SIP/PBX 人工承接、回撥與掛斷驗收",
+      "work_package": "W7",
+      "owner_role": "telephony_acceptance",
+      "reviewer_role": "independent_telephony_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-DBQA-001",
+        "VCS-INTEGRATION-001",
+        "VCS-EVAL-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-telephony-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-TELEPHONY-001/"
+      ],
+      "deliverables": [
+        "在 F 跑 H 全組與 R09：要求/自主轉人、否定、排隊撤回/claim race、activation 失敗、雙向可聽、回撥取代、pending/掛斷收據。",
+        "每次保留 carrier/PBX/agent seat/attempt/lease/proof/activation 與錄音 evidence。"
+      ],
+      "acceptance": [
+        "queue accepted/DB human owner 都不等於雙向接通。",
+        "與 JOURNEYQA/LANGGEOQA 只有取得不同線路/席位/資料 namespace 才同時跑；資源不足只序列該共享資源。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "telephony_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "於已授權真電話與客服席位執行13個案例，保存 F 及雙向媒體、callback/operation receipts；不得在此 VM 啟 Asterisk。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-H01",
+        "VA-H02",
+        "VA-H03",
+        "VA-H04",
+        "VA-H05",
+        "VA-H06",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H10",
+        "VA-H11",
+        "VA-H12",
+        "VA-R09"
+      ],
+      "reuse_targets": "既有 SIP/PBX/席位、錄音與交接證據鏈。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    },
+    {
+      "id": "VCS-LANGGEOQA-001",
+      "title": "國台語/混語與模糊上車位置的真人分層驗收",
+      "work_package": "W7",
+      "owner_role": "language_geo_acceptance",
+      "reviewer_role": "independent_language_geo_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-DBQA-001",
+        "VCS-INTEGRATION-001",
+        "VCS-EVAL-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-langgeoqa-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-LANGGEOQA-001/"
+      ],
+      "deliverables": [
+        "在 F 跑 M/G 全組：不同口音/年齡/噪音、台語理解/輸出、路口便當店/對街/後門、無手機、跨 task 候選。",
+        "可信 provider/道路/入口/產品 ODD 及真人標註；完整 cohort 分母及失敗案例公開。"
+      ],
+      "acceptance": [
+        "理解、輸出、關鍵回讀、地點與可上車資格分開統計。",
+        "synthetic/replay/真人及資料缺失清楚標記；不能從好聽 demo 推論所有電話可用。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "langgeoqa_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "於授權真音訊/地理資料環境執行19個案例，記 F/provider/model/profile/地圖版本及獨立語意標註，資料缺口不縮減分母。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-M01",
+        "VA-M02",
+        "VA-M03",
+        "VA-M04",
+        "VA-M05",
+        "VA-M06",
+        "VA-M07",
+        "VA-M08",
+        "VA-G01",
+        "VA-G02",
+        "VA-G03",
+        "VA-G04",
+        "VA-G05",
+        "VA-G06",
+        "VA-G07",
+        "VA-G08",
+        "VA-G09",
+        "VA-G10",
+        "VA-G11"
+      ],
+      "reuse_targets": "EVAL 語料協定、LANGUAGE collector 及 GEO 正式路徑。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    },
+    {
+      "id": "VCS-RELEASE-001",
+      "title": "協調切換、回復演練與完整服務收證",
+      "work_package": "W6/W7",
+      "owner_role": "release_acceptance",
+      "reviewer_role": "independent_release_acceptance",
+      "priority": "P0",
+      "depends_on": [
+        "VCS-JOURNEYQA-001",
+        "VCS-TELEPHONY-001",
+        "VCS-LANGGEOQA-001"
+      ],
+      "task_spec_ref": "docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-release-001",
+      "task_class": "verification",
+      "mutates_canonical": false,
+      "initial_status": "blocked",
+      "external_gate": true,
+      "write_scopes": [],
+      "planned_new_paths": [],
+      "artifacts": [
+        ".local/voice-llm-redesign-20261207/VCS-RELEASE-001/"
+      ],
+      "deliverables": [
+        "彙整86案於同一 F 的狀態與未滿足條件，確認所有必要能力及營運門檻；部分通過不能宣布完整上線。",
+        "在既有授權發布流程暫停新 AI 進線、drain/人工接手、對帳 accepted 操作，部署一致版本並核對唯一入口後恢復。",
+        "回復/故障演練與真 cohort 容量、延遲、成本；僅用已驗證可讀新資料的完整版本回復。"
+      ],
+      "acceptance": [
+        "VA-A07/A08 真時序及資料不變量；不復活 classifier/legacy route、不重建一通一單索引。",
+        "記實際 deployed SHA、run、設定/profile/資料版本及與 F 的關係；產品 bytes 變動需重新凍結/驗證。",
+        "依現有發布授權與門檻執行；本規畫不是新的部署授權，也不新增排程/服務。",
+        "本任務指派的必需案例須在同一 F 通過才可 record assigned_cases_passed_on_f；failed/blocked/not_run 的報告可交審但不構成完成，保留 acceptance/blocker。RELEASE 另須全86案例所需層級通過。"
+      ],
+      "required_acceptance": [
+        "frozen_release_candidate_identity",
+        "release_real_environment_evidence",
+        "assigned_cases_passed_on_f",
+        "unexecuted_cases_explicit"
+      ],
+      "test_commands": [
+        "按既有授權 shared-dev/release workflow 與盤點§10演練，保存 immutable release/deployed SHA 和實際 run；不在此 VM 部署。"
+      ],
+      "inventory_refs": [],
+      "acceptance_case_refs": [
+        "VA-A07",
+        "VA-A08"
+      ],
+      "reuse_targets": "既有 deploy-dev/發布/監控/營運承接流程。",
+      "remove_targets": "",
+      "integration_owner": null,
+      "handoff_requirements": [
+        "source/base/candidate SHA 與契約版本",
+        "實際變更檔、正式符號/caller、命令/退出碼/證據",
+        "constructor/port/event/DI 接線表與需共享 owner 套用的變更",
+        "本任務已驗範圍及下游未驗範圍"
+      ],
+      "gate_reason": "僅在對應已授權環境、凍結發布候選及本任務所需資料/帳戶/席位實際可用後放行；本文件沒有判定當前條件不存在。"
+    }
+  ],
+  "tool_owners": {
+    "resolve_location": "VCS-GEO-001",
+    "search_service_knowledge": "VCS-RAG-001",
+    "begin_identity_verification": "VCS-AUTH-001",
+    "complete_identity_verification": "VCS-AUTH-001",
+    "list_bookings": "VCS-QUERY-001",
+    "get_booking": "VCS-QUERY-001",
+    "get_operation_status": "VCS-QUERY-001",
+    "prepare_booking": "VCS-BOOK-001",
+    "prepare_booking_change": "VCS-CHANGE-001",
+    "prepare_booking_cancellation": "VCS-CHANGE-001",
+    "present_confirmation": "VCS-CONFIRM-001",
+    "respond_to_confirmation": "VCS-CONFIRM-001",
+    "prepare_customer_case": "VCS-CASE-001",
+    "get_customer_case": "VCS-CASE-001",
+    "prepare_refund": "VCS-REFUND-001",
+    "request_handoff": "VCS-HANDOFF-001",
+    "get_handoff_status": "VCS-HANDOFF-001",
+    "cancel_handoff": "VCS-HANDOFF-001",
+    "prepare_callback": "VCS-CALLBACK-001"
+  },
+  "inventory_owners": {
+    "I01": [
+      "VCS-CONTRACT-001"
+    ],
+    "I02": [
+      "VCS-CONTRACT-001"
+    ],
+    "N04": [
+      "VCS-CONTRACT-001"
+    ],
+    "N05": [
+      "VCS-CONTRACT-001",
+      "VCS-COMPOSE-001"
+    ],
+    "I07": [
+      "VCS-STATE-001"
+    ],
+    "I12": [
+      "VCS-STATE-001"
+    ],
+    "I13": [
+      "VCS-STATE-001"
+    ],
+    "I14": [
+      "VCS-STATE-001"
+    ],
+    "I17": [
+      "VCS-STATE-001"
+    ],
+    "I18": [
+      "VCS-STATE-001",
+      "VCS-CONFIRM-001"
+    ],
+    "I15": [
+      "VCS-AUTH-001"
+    ],
+    "N16": [
+      "VCS-AUTH-001"
+    ],
+    "D12": [
+      "VCS-AUTH-001"
+    ],
+    "I16": [
+      "VCS-CONFIRM-001"
+    ],
+    "D03": [
+      "VCS-ORDERCORE-001"
+    ],
+    "D07": [
+      "VCS-ORDERCORE-001"
+    ],
+    "D08": [
+      "VCS-ORDERCORE-001"
+    ],
+    "D04": [
+      "VCS-BOOK-001"
+    ],
+    "D05": [
+      "VCS-BOOK-001"
+    ],
+    "D06": [
+      "VCS-QUERY-001"
+    ],
+    "D02": [
+      "VCS-CHANGE-001"
+    ],
+    "D09": [
+      "VCS-CASE-001"
+    ],
+    "D11": [
+      "VCS-REFUND-001"
+    ],
+    "N09": [
+      "VCS-HANDOFF-001"
+    ],
+    "N13": [
+      "VCS-HANDOFF-001"
+    ],
+    "D13": [
+      "VCS-CALLBACK-001"
+    ],
+    "N06": [
+      "VCS-OPENAI-001"
+    ],
+    "N07": [
+      "VCS-GEMINI-001"
+    ],
+    "N08": [
+      "VCS-TRANSPORT-001"
+    ],
+    "I09": [
+      "VCS-AUDIO-001"
+    ],
+    "N19": [
+      "VCS-GEO-001"
+    ],
+    "N18": [
+      "VCS-LANGUAGE-001"
+    ],
+    "N17": [
+      "VCS-RAG-001"
+    ],
+    "N10": [
+      "VCS-PBX-001"
+    ],
+    "N11": [
+      "VCS-PBX-001"
+    ],
+    "N14": [
+      "VCS-RECORDING-001"
+    ],
+    "N15": [
+      "VCS-RECORDING-001"
+    ],
+    "U01": [
+      "VCS-UI-001"
+    ],
+    "U02": [
+      "VCS-UI-001"
+    ],
+    "U03": [
+      "VCS-UI-001"
+    ],
+    "I03": [
+      "VCS-COMPOSE-001"
+    ],
+    "I04": [
+      "VCS-COMPOSE-001"
+    ],
+    "I05": [
+      "VCS-COMPOSE-001"
+    ],
+    "I06": [
+      "VCS-COMPOSE-001"
+    ],
+    "I08": [
+      "VCS-COMPOSE-001"
+    ],
+    "I10": [
+      "VCS-COMPOSE-001"
+    ],
+    "I11": [
+      "VCS-COMPOSE-001"
+    ],
+    "N01": [
+      "VCS-COMPOSE-001"
+    ],
+    "N02": [
+      "VCS-COMPOSE-001"
+    ],
+    "N03": [
+      "VCS-COMPOSE-001"
+    ],
+    "N12": [
+      "VCS-COMPOSE-001"
+    ],
+    "D01": [
+      "VCS-COMPOSE-001"
+    ],
+    "D10": [
+      "VCS-COMPOSE-001"
+    ]
+  },
+  "acceptance_case_owners": {
+    "VA-R02": "VCS-DBQA-001",
+    "VA-R04": "VCS-DBQA-001",
+    "VA-R07": "VCS-DBQA-001",
+    "VA-R08": "VCS-DBQA-001",
+    "VA-A06": "VCS-DBQA-001",
+    "VA-R01": "VCS-INTEGRATION-001",
+    "VA-R03": "VCS-INTEGRATION-001",
+    "VA-R05": "VCS-INTEGRATION-001",
+    "VA-R06": "VCS-INTEGRATION-001",
+    "VA-A01": "VCS-INTEGRATION-001",
+    "VA-A02": "VCS-INTEGRATION-001",
+    "VA-A04": "VCS-INTEGRATION-001",
+    "VA-A05": "VCS-INTEGRATION-001",
+    "VA-L01": "VCS-JOURNEYQA-001",
+    "VA-L02": "VCS-JOURNEYQA-001",
+    "VA-L03": "VCS-JOURNEYQA-001",
+    "VA-L04": "VCS-JOURNEYQA-001",
+    "VA-L05": "VCS-JOURNEYQA-001",
+    "VA-L06": "VCS-JOURNEYQA-001",
+    "VA-L07": "VCS-JOURNEYQA-001",
+    "VA-L08": "VCS-JOURNEYQA-001",
+    "VA-L09": "VCS-JOURNEYQA-001",
+    "VA-B01": "VCS-JOURNEYQA-001",
+    "VA-B02": "VCS-JOURNEYQA-001",
+    "VA-B03": "VCS-JOURNEYQA-001",
+    "VA-B04": "VCS-JOURNEYQA-001",
+    "VA-B05": "VCS-JOURNEYQA-001",
+    "VA-B06": "VCS-JOURNEYQA-001",
+    "VA-B07": "VCS-JOURNEYQA-001",
+    "VA-B08": "VCS-JOURNEYQA-001",
+    "VA-B09": "VCS-JOURNEYQA-001",
+    "VA-B10": "VCS-JOURNEYQA-001",
+    "VA-B11": "VCS-JOURNEYQA-001",
+    "VA-B12": "VCS-JOURNEYQA-001",
+    "VA-C01": "VCS-JOURNEYQA-001",
+    "VA-C02": "VCS-JOURNEYQA-001",
+    "VA-C03": "VCS-JOURNEYQA-001",
+    "VA-C04": "VCS-JOURNEYQA-001",
+    "VA-C05": "VCS-JOURNEYQA-001",
+    "VA-C06": "VCS-JOURNEYQA-001",
+    "VA-C07": "VCS-JOURNEYQA-001",
+    "VA-C08": "VCS-JOURNEYQA-001",
+    "VA-C09": "VCS-JOURNEYQA-001",
+    "VA-C10": "VCS-JOURNEYQA-001",
+    "VA-C11": "VCS-JOURNEYQA-001",
+    "VA-C12": "VCS-JOURNEYQA-001",
+    "VA-S01": "VCS-JOURNEYQA-001",
+    "VA-S02": "VCS-JOURNEYQA-001",
+    "VA-S03": "VCS-JOURNEYQA-001",
+    "VA-S04": "VCS-JOURNEYQA-001",
+    "VA-S05": "VCS-JOURNEYQA-001",
+    "VA-H01": "VCS-TELEPHONY-001",
+    "VA-H02": "VCS-TELEPHONY-001",
+    "VA-H03": "VCS-TELEPHONY-001",
+    "VA-H04": "VCS-TELEPHONY-001",
+    "VA-H05": "VCS-TELEPHONY-001",
+    "VA-H06": "VCS-TELEPHONY-001",
+    "VA-H07": "VCS-TELEPHONY-001",
+    "VA-H08": "VCS-TELEPHONY-001",
+    "VA-H09": "VCS-TELEPHONY-001",
+    "VA-H10": "VCS-TELEPHONY-001",
+    "VA-H11": "VCS-TELEPHONY-001",
+    "VA-H12": "VCS-TELEPHONY-001",
+    "VA-R09": "VCS-TELEPHONY-001",
+    "VA-M01": "VCS-LANGGEOQA-001",
+    "VA-M02": "VCS-LANGGEOQA-001",
+    "VA-M03": "VCS-LANGGEOQA-001",
+    "VA-M04": "VCS-LANGGEOQA-001",
+    "VA-M05": "VCS-LANGGEOQA-001",
+    "VA-M06": "VCS-LANGGEOQA-001",
+    "VA-M07": "VCS-LANGGEOQA-001",
+    "VA-M08": "VCS-LANGGEOQA-001",
+    "VA-G01": "VCS-LANGGEOQA-001",
+    "VA-G02": "VCS-LANGGEOQA-001",
+    "VA-G03": "VCS-LANGGEOQA-001",
+    "VA-G04": "VCS-LANGGEOQA-001",
+    "VA-G05": "VCS-LANGGEOQA-001",
+    "VA-G06": "VCS-LANGGEOQA-001",
+    "VA-G07": "VCS-LANGGEOQA-001",
+    "VA-G08": "VCS-LANGGEOQA-001",
+    "VA-G09": "VCS-LANGGEOQA-001",
+    "VA-G10": "VCS-LANGGEOQA-001",
+    "VA-G11": "VCS-LANGGEOQA-001",
+    "VA-A03": "VCS-CLEANUP-001",
+    "VA-A07": "VCS-RELEASE-001",
+    "VA-A08": "VCS-RELEASE-001"
+  }
+}
