@@ -50,14 +50,8 @@ export class VoiceBookingAuthorizationService {
       );
     }
 
-    const intent = await this.repository.findActiveCreateIntent(voiceSessionId);
-    if (!intent || !intent.boundOrderId) {
-      return null;
-    }
-
-    const resourceScope = await this.repository.findResourceScopeById(
-      resourceScopeId,
-    );
+    const resourceScope =
+      await this.repository.findResourceScopeById(resourceScopeId);
     if (!resourceScope) {
       throw new ApiRequestError(
         403,
@@ -66,29 +60,116 @@ export class VoiceBookingAuthorizationService {
       );
     }
 
-    const receipt = await this.repository.findReceiptByActionKey(
-      resourceScope.brandId,
-      session.callId,
-      intent.intentId,
-      intent.action,
-    );
+    const intents = await this.repository.listSessionIntents(voiceSessionId);
+    const boundIntents = intents.filter((i) => Boolean(i.boundOrderId));
+    if (boundIntents.length === 0) {
+      return null;
+    }
 
-    if (
-      !receipt ||
-      receipt.status !== "succeeded" ||
-      receipt.orderId !== intent.boundOrderId
-    ) {
-      // The intent claims a bound order, but there is no matching succeeded
-      // command receipt backing it. Fail closed rather than trust the
-      // intent's cached bound_order_id column on its own.
+    const verifiedOrderIds: string[] = [];
+    for (const intent of boundIntents) {
+      const receipt = await this.repository.findReceiptByActionKey(
+        resourceScope.brandId,
+        session.callId,
+        intent.intentId,
+        intent.action,
+      );
+      if (
+        !receipt ||
+        receipt.status !== "succeeded" ||
+        receipt.orderId !== intent.boundOrderId
+      ) {
+        throw new ApiRequestError(
+          409,
+          "VOICE_ACTION_PAYLOAD_CONFLICT",
+          "Bound order is missing a matching succeeded command receipt.",
+        );
+      }
+      if (receipt.orderId) {
+        verifiedOrderIds.push(receipt.orderId);
+      }
+    }
+
+    return verifiedOrderIds[0] ?? null;
+  }
+
+  /**
+   * Lists all order IDs legitimately accessible in this voice session:
+   * (1) orders bound via succeeded call receipts, plus
+   * (2) order refs explicitly covered by an active `booking_access` identity grant.
+   * Never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
+   */
+  async listAuthorizedOrderIds(
+    voiceSessionId: string,
+    resourceScopeId: string,
+  ): Promise<string[]> {
+    const session = await this.repository.findSessionById(voiceSessionId);
+    if (!session) {
       throw new ApiRequestError(
-        409,
-        "VOICE_ACTION_PAYLOAD_CONFLICT",
-        "Bound order is missing a matching succeeded command receipt.",
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Voice session not found for this capability.",
+      );
+    }
+    if (session.resourceScopeId !== resourceScopeId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_DENIED",
+        "Session does not belong to the authorized resource scope.",
+      );
+    }
+    const resourceScope =
+      await this.repository.findResourceScopeById(resourceScopeId);
+    if (!resourceScope) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_DENIED",
+        "Resource scope for this session could not be resolved.",
       );
     }
 
-    return receipt.orderId;
+    const orderIds = new Set<string>();
+    const intents = await this.repository.listSessionIntents(voiceSessionId);
+    for (const intent of intents) {
+      if (!intent.boundOrderId) continue;
+      const receipt = await this.repository.findReceiptByActionKey(
+        resourceScope.brandId,
+        session.callId,
+        intent.intentId,
+        intent.action,
+      );
+      if (
+        receipt &&
+        receipt.status === "succeeded" &&
+        receipt.orderId === intent.boundOrderId
+      ) {
+        orderIds.add(receipt.orderId);
+      }
+    }
+
+    if (typeof this.repository.listCallResourceLinks === "function") {
+      const links = await this.repository.listCallResourceLinks(
+        voiceSessionId,
+        "order",
+      );
+      for (const link of links) {
+        orderIds.add(link.resourceRef);
+      }
+    }
+
+    if (typeof this.repository.listActiveIdentityGrants === "function") {
+      const grants = await this.repository.listActiveIdentityGrants(
+        voiceSessionId,
+        "booking_access",
+      );
+      for (const grant of grants) {
+        for (const ref of grant.allowedResourceRefs) {
+          orderIds.add(ref);
+        }
+      }
+    }
+
+    return [...orderIds];
   }
 
   /**

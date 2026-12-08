@@ -2413,11 +2413,7 @@ packages:
     engines: { node: ">=20.19.0" }
 
   "@drts/glob-v7-compat@file:packages/glob-v7-compat":
-    resolution:
-      {
-        directory: packages/glob-v7-compat,
-        type: directory,
-      }
+    resolution: { directory: packages/glob-v7-compat, type: directory }
 
   "@earendil-works/pi-tui@0.84.3":
     resolution:
@@ -18877,14 +18873,10 @@ snapshots:
 
   buffer-from@1.1.2: {}
 
-  buffer-indexof-polyfill@1.0.2: {}
-
   buffer@5.7.1:
     dependencies:
       base64-js: 1.5.1
       ieee754: 1.2.1
-
-  buffers@0.1.1: {}
 
   bundle-name@4.1.0:
     dependencies:
@@ -20050,6 +20042,7 @@ snapshots:
     dependencies:
       graceful-fs: 4.2.11
       jsonfile: 6.2.1
+      universalify: 2.0.1
 
   fsevents@2.3.2:
     optional: true
@@ -20502,6 +20495,8 @@ snapshots:
   jsonfile@6.2.1:
     dependencies:
       universalify: 2.0.1
+    optionalDependencies:
+      graceful-fs: 4.2.11
 
   jsonwebtoken@9.0.3:
     dependencies:

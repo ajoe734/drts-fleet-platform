@@ -178,11 +178,15 @@ import {
   exports: [
     PaymentMethodService,
     PaymentChargeService,
+    PaymentRefundService,
+    PaymentRefundRepository,
     PassengerAccountService,
     PassengerJwtService,
     PassengerFareRepository,
     PassengerFareService,
     PassengerBookingService,
+    PassengerOtpService,
+    PassengerComplaintService,
   ],
 })
 export class PassengerAppModule {}

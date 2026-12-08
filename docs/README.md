@@ -73,6 +73,12 @@ These documents describe the target and code-backed gaps, not deployed capabilit
 - [Mixed Mandarin/Taiwanese and conversational location resolution](02-architecture/target-voice-multilingual-and-conversational-geo.md)
 - [Target acceptance and required evidence](04-uat/target-voice-customer-service-acceptance.md)
 - [Existing architecture inventory and selective refactoring](03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)
+- [33 agent tasks, dependency graph, file ownership and parallel execution](03-runbooks/target-voice-customer-service-execution-tasks.md)
+- [Machine-readable task definitions and complete ownership mappings](03-runbooks/target-voice-customer-service-task-manifest.json)
+
+The execution packet is a committed task definition, not a live task-board snapshot.
+It reuses the existing supervisor lifecycle and includes a bootstrap registration
+task; this documentation update has not registered or dispatched implementation.
 
 The earlier voice packets below remain historical engineering evidence. Conflicting
 scope, classifier routing, numeric menus and single-task assumptions are superseded

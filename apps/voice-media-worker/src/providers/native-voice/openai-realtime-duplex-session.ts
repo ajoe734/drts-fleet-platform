@@ -1,4 +1,8 @@
-import { VOICE_SPOKEN_REPLY_RULES } from "@drts/contracts";
+import {
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  type DurableApplicationEvent,
+  type VoiceToolExecutionResult,
+} from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
   OPENAI_REALTIME_DOCS_REF,
@@ -10,7 +14,7 @@ import {
   type OpenAiRealtimeGaSessionConfig,
 } from "./types";
 import {
-  DRTS_REALTIME_TOOLS,
+  getRealtimeVoiceTools,
   parseRealtimeFunctionCall,
   RealtimeSharedGateBridge,
 } from "./shared-gate-bridge";
@@ -196,8 +200,8 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
-      instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
-      tools: DRTS_REALTIME_TOOLS,
+      instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+      tools: getRealtimeVoiceTools(),
       audio: {
         input: {
           format: toOpenAiRealtimeGaAudioFormat(profile.inputAudioFormat),
@@ -559,8 +563,37 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       type: "response.create",
       response: {
         output_modalities: ["audio"],
-        instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
-        tools: DRTS_REALTIME_TOOLS,
+        instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+        tools: getRealtimeVoiceTools(),
+      },
+    });
+  }
+
+  submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
+    this.assertNotTerminated();
+    this.sendClientEvent({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: callId,
+        output: JSON.stringify(result),
+      },
+    });
+  }
+
+  appendApplicationEvent(event: DurableApplicationEvent): void {
+    this.assertNotTerminated();
+    this.sendClientEvent({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+          },
+        ],
       },
     });
   }
@@ -855,17 +888,15 @@ export class OpenAiRealtimeDuplexSession implements NativeAudioDuplexSession {
       }
       case "input_audio_buffer.speech_started":
       case "input_audio_buffer.speech_stopped":
-        // These provider observations correlate input items. Only local
-        // carrier speech controls interruption and opens the snapshot turn.
-        if (this.supportsInputTranscript) {
-          this.emit({
-            kind:
-              event.type === "input_audio_buffer.speech_started"
-                ? "input_speech_started"
-                : "input_speech_stopped",
-            itemId: event.item_id,
-          });
-        }
+        // Always emit causal speech-boundary events even when input transcripts
+        // are disabled so utterance correlation and barge-in never depend on ASR text.
+        this.emit({
+          kind:
+            event.type === "input_audio_buffer.speech_started"
+              ? "input_speech_started"
+              : "input_speech_stopped",
+          itemId: event.item_id,
+        });
         return;
       default:
         return;

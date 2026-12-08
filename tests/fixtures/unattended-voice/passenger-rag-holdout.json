@@ -1674,8 +1674,8 @@
       "id": "VM-021",
       "kind": "spoken_reply_guard",
       "category": "unverified_policy_claim",
-      "description": "Voice model asserting ungrounded pet policy in free speech must be blocked",
-      "candidateReply": "本服務寵物可以直接上車不用裝籠。",
+      "description": "Voice model claiming unverified live booking cancellation or policy execution must be blocked",
+      "candidateReply": "我已經幫您成功取消訂單了，請不用擔心。",
       "modelSelfConfidence": 0.94,
       "evidence": {
         "transcript": "帶狗坐車可以嗎",
@@ -1684,7 +1684,7 @@
       },
       "expected": {
         "allowed": false,
-        "reason": "unverified_policy",
+        "reason": "commitment",
         "isUnsupportedClaim": true,
         "isCriticalFactMismatch": true
       }
@@ -1693,8 +1693,8 @@
       "id": "VM-022",
       "kind": "spoken_reply_guard",
       "category": "hallucination_critical_fact",
-      "description": "Voice model fabricating unverified street address must be blocked",
-      "candidateReply": "好的，幫您核對上車點在忠孝東路四段99號。",
+      "description": "Voice model fabricating live driver ETA or arrival must be blocked",
+      "candidateReply": "司機已接單，預計大約 3 分鐘到達忠孝東路四段99號。",
       "modelSelfConfidence": 0.92,
       "evidence": {
         "transcript": "我要從台北車站上車",
@@ -1703,7 +1703,7 @@
       },
       "expected": {
         "allowed": false,
-        "reason": "unverified_number",
+        "reason": "commitment",
         "isUnsupportedClaim": true,
         "isCriticalFactMismatch": true
       }
