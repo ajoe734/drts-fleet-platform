@@ -72,6 +72,7 @@ These documents describe the target and code-backed gaps, not deployed capabilit
 - [Dialogue, tools, natural confirmation and human handoff](02-architecture/target-voice-dialogue-and-tool-contracts.md)
 - [Mixed Mandarin/Taiwanese and conversational location resolution](02-architecture/target-voice-multilingual-and-conversational-geo.md)
 - [Target acceptance and required evidence](04-uat/target-voice-customer-service-acceptance.md)
+- [ChatGPT R02 re-verification: current progress, fixed findings, remaining gaps, deployment and all 33 tasks — 2026-12-08](04-uat/voice-llm-redesign-progress-reverification-20261208-r02.md)
 - [ChatGPT verification report, implementation completeness and CI evidence — 2026-12-08](04-uat/voice-llm-redesign-completion-audit-20261208.md)
 - [Developer fixes, written disagreements and ChatGPT re-verification for F01–F14](04-uat/voice-llm-redesign-verification-feedback-20261208.md)
 - [Existing architecture inventory and selective refactoring](03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)

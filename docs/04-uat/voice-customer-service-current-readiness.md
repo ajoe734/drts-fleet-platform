@@ -1,5 +1,7 @@
 # 持續對話式語音客服：現行環境、產品與外部資料證據盤點
 
+> **後續查核（ChatGPT，2026-12-08 R02）：**本文件保留 13:07–13:46 的原始盤點。晚間已觀察到 voice-media-worker 實際部署、native flags 仍停用及多項後續程式修復，詳見 [第二輪複驗的部署／CI／完整性證據](voice-llm-redesign-progress-reverification-20261208-r02.md)。不要將本文件當時未取得的資訊推成現在不存在，也不要以舊啟動／部署缺口覆蓋新進度。
+
 - Task ID: `VCS-READINESS-001`
 - Wave: `VOICE-LLM-REDESIGN-20261207`
 - task_spec_ref: `docs/03-runbooks/target-voice-customer-service-execution-tasks.md#vcs-readiness-001`
