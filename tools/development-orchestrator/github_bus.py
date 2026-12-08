@@ -897,7 +897,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for run_id in observed_ids:
         run = by_id.get(run_id)
-        if not run or run.get("head_sha") != observation.get("headRefOid"):
+        if not run or not run.get("head_sha") or run.get("head_sha") != observation.get("headRefOid"):
             raise ValueError("Missing or foreign-head workflow run")
         if observation.get("headRefName") and run.get("head_branch") != observation["headRefName"]:
             raise ValueError("Foreign-branch workflow run")
@@ -973,6 +973,18 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     return list(latest.values())
 
 
+IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+
+
+def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
+    """Return True when a provenance-matched workflow run has no final conclusion yet."""
+    if not isinstance(run, dict):
+        return False
+    status = str(run.get("status") or "").upper()
+    conclusion = str(run.get("conclusion") or "").upper()
+    return status in IN_FLIGHT_WORKFLOW_STATUSES and not conclusion
+
+
 def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary."""
     if str(observation.get("state") or "").upper() == "MERGED":
@@ -991,12 +1003,27 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
         return "running", ""
+    runs_by_id = {
+        run["id"]: run
+        for run in workflow_runs
+        if isinstance(run, dict) and isinstance(run.get("id"), int)
+    }
     for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
         conclusion = str(check.get("conclusion") or "").upper()
         status = str(check.get("status") or "").upper()
-        details_url = details_url or str(check.get("detailsUrl") or "")
-        if conclusion in {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", details_url
+        check_url = str(check.get("detailsUrl") or "")
+        details_url = details_url or check_url
+        if conclusion in {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
+            return "failure", check_url or details_url
+        if conclusion == "CANCELLED":
+            run_id = action_run_id(check)
+            # Before GitHub publishes a replacement run or final workflow
+            # conclusion, a completed CANCELLED job within an exact matched
+            # workflow still queued/in progress is incomplete CI.
+            if run_id is not None and _is_inflight_workflow_run(runs_by_id.get(run_id)):
+                pending = True
+                continue
+            return "failure", check_url or details_url
         if status != "COMPLETED" or not conclusion:
             pending = True
     for run in workflow_runs:

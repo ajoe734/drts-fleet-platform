@@ -548,6 +548,16 @@ jobs:
       EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
       DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
       DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+      # Repository secrets, not a workflow_dispatch input: the runner
+      # auto-masks every secrets-context value in all logs (including each
+      # step's own env header) from job start, before any step's own code
+      # could run `::add-mask::` -- a plain job-level env sourced from
+      # `inputs.*`/`vars.*` has no such protection and would print the raw
+      # pre-approved second Fleet/driver reference in every step header and
+      # in workflow_dispatch run metadata. The original authority owns
+      # creating/populating these two secrets; this job only reads them.
+      FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: ${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID }}
+      FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: ${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID }}
     steps:
       - name: Validate immutable definition and current dev target before authentication
         shell: bash
@@ -558,6 +568,12 @@ jobs:
           [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
           [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
           [[ "$DEV_GCP_REGION" == us-central1 ]]
+          # Fail closed before checkout, GCP auth or any Fleet/SMTP work: the
+          # cross-fleet negative control needs both pre-approved fixture ids
+          # from outside this run (see protocol.ts resolveSecondFleetFixtureRefs),
+          # never a fabricated id.
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID:-}" ]]
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID:-}" ]]
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}

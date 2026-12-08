@@ -21,6 +21,8 @@ export interface AriChannelCaller {
 export interface AriChannel {
   id: string;
   name: string;
+  /** Asterisk's creation timestamp distinguishes a recycled channel ID. */
+  creationtime?: string;
   state?: string;
   caller?: AriChannelCaller;
   dialplan?: {
@@ -40,6 +42,7 @@ export interface AriChannel {
 export interface AriStasisStartEvent {
   type: "StasisStart";
   application: string;
+  asterisk_id?: string;
   args: string[];
   channel: AriChannel;
 }
@@ -48,6 +51,26 @@ export interface AriStasisEndEvent {
   type: "StasisEnd";
   application: string;
   channel: AriChannel;
+  /** Asterisk's own event-envelope timestamp (ISO 8601, present on every
+   * real ARI event) -- the trusted, independent wall-clock moment this
+   * call actually left Stasis, used to detect a directional recording
+   * that stopped (for any reason) well before the call really ended.
+   * Optional only so other fixtures unrelated to that check are not
+   * forced to fabricate one. */
+  timestamp?: string;
+}
+
+export interface AriChannelStateChangeEvent {
+  type: "ChannelStateChange";
+  application: string;
+  channel: AriChannel;
+}
+
+export interface AriChannelDestroyedEvent {
+  type: "ChannelDestroyed";
+  application: string;
+  channel: AriChannel;
+  cause: number;
 }
 
 export interface AriChannelHangupRequestEvent {
@@ -56,18 +79,75 @@ export interface AriChannelHangupRequestEvent {
   channel: AriChannel;
   cause?: number;
   soft?: boolean;
+  /** Same real ARI envelope timestamp as `AriStasisEndEvent.timestamp`,
+   * for the hangup request itself. Recording closure uses StasisEnd. */
+  timestamp?: string;
+}
+
+export interface AriChannelVarsetEvent {
+  type: "ChannelVarset";
+  application: string;
+  channel: AriChannel;
+  variable: string;
+  value: string;
+  timestamp?: string;
+  asterisk_id?: string;
 }
 
 export interface AriChannelDtmfReceivedEvent {
   type: "ChannelDtmfReceived";
   application: string;
+  asterisk_id?: string;
   channel: AriChannel;
   digit: string;
   duration_ms?: number;
+  timestamp?: string;
+}
+
+/** ARI's `LiveRecording` object (https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Asterisk_REST_Interface/,
+ * `recordings.json`) -- only the fields this controller actually reads.
+ * In the pinned Asterisk 22.6.0 build, `duration` is measured after the
+ * recorder exits its frame loop, then rounded to whole seconds. Active
+ * recording metadata omits it. `target_uri` identifies the exact channel/bridge that was
+ * recorded (`channel:<id>` or `bridge:<id>`) and must be cross-checked
+ * against the specific snoop channel this controller itself created before
+ * a completion is ever trusted -- a recording `name` alone is not evidence
+ * of which channel actually produced it. */
+export interface AriLiveRecording {
+  name: string;
+  format: string;
+  target_uri?: string;
+  state?: string;
+  duration?: number;
+  cause?: string;
+}
+
+/** Fired once a `POST /channels/{id}/record` recording is stopped and its
+ * stored file is durably written -- the trusted completion signal
+ * `../recording/pbx-recording-source.ts` uses to fetch that file's real
+ * bytes via `AriClient.getStoredRecordingFile`. */
+export interface AriRecordingFinishedEvent {
+  type: "RecordingFinished";
+  application: string;
+  recording: AriLiveRecording;
+}
+
+/** Fired when a recording could not be stored (e.g. the channel hung up
+ * before any audio reached disk) -- never treated as a completion; no
+ * stored file is fetched. */
+export interface AriRecordingFailedEvent {
+  type: "RecordingFailed";
+  application: string;
+  recording: AriLiveRecording;
 }
 
 export type AriEvent =
   | AriStasisStartEvent
   | AriStasisEndEvent
   | AriChannelHangupRequestEvent
-  | AriChannelDtmfReceivedEvent;
+  | AriChannelDestroyedEvent
+  | AriChannelStateChangeEvent
+  | AriChannelDtmfReceivedEvent
+  | AriChannelVarsetEvent
+  | AriRecordingFinishedEvent
+  | AriRecordingFailedEvent;

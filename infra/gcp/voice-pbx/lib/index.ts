@@ -1,6 +1,7 @@
 import {
   renderAriConf,
   renderAsteriskBuildManifest,
+  renderAsteriskNodeOptions,
   renderExtensionsConf,
   renderFirewallRulesPlan,
   renderGceInstancePlan,
@@ -19,6 +20,7 @@ export * from "./types";
 export * from "./constants";
 export * from "./validate";
 export * from "./render";
+export { planVoicePbxFailover, type VoicePbxFailoverNode } from "./failover";
 
 /**
  * Validates the pilot config (fail closed on any violation) and, only if
@@ -46,6 +48,7 @@ export function renderVoicePbxPilot(
     "secret-manager-plan.yaml": renderSecretManagerPlan(config),
     "reserved-ip-and-dns.yaml": renderReservedIpAndDnsPlan(config),
     "asterisk-build-manifest.yaml": renderAsteriskBuildManifest(),
+    "asterisk-node-options.conf": renderAsteriskNodeOptions(config),
     "media-contract.yaml": renderMediaContractPlan(config),
   };
 

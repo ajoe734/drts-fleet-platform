@@ -1429,6 +1429,122 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
             result = github_bus.candidate_pr_observation("example/repo", 1916)
         self.assertEqual(github_bus.candidate_ci_status(result)[0], "running")
 
+    def _pr3600_snapshot(self, *, job_conclusion="CANCELLED", workflow_runs=None):
+        head = "b6b768e21bca264776f21d88a2395bf265561d37"
+        branch = "gemini/uv-rag-003-native-narration-wiring"
+        run_id = 47367816892
+        default_run = {
+            "id": run_id,
+            "workflow_id": 259608992,
+            "head_sha": head,
+            "head_branch": branch,
+            "event": "pull_request",
+            "created_at": "2026-12-04T15:42:39Z",
+            "status": "queued",
+            "conclusion": None,
+            "html_url": f"https://github.com/ajoe734/drts-fleet-platform/actions/runs/{run_id}",
+            "pull_requests": [{"number": 3600}],
+        }
+        return {
+            "state": "OPEN",
+            "mergeStateStatus": "BLOCKED",
+            "number": 3600,
+            "headRefOid": head,
+            "headRefName": branch,
+            "statusCheckRollup": [
+                {
+                    "name": "Change scope",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": job_conclusion,
+                    "detailsUrl": f"https://github.com/ajoe734/drts-fleet-platform/actions/runs/{run_id}/job/145162301123",
+                    "startedAt": "2026-12-04T15:42:40Z",
+                }
+            ],
+            "workflowRuns": [default_run] if workflow_runs is None else workflow_runs,
+        }
+
+    def test_cancelled_job_before_workflow_completion_or_replacement_stays_running(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(workflow_status=status):
+                observation = self._pr3600_snapshot()
+                observation["workflowRuns"][0]["status"] = status
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_terminal_cancelled_workflow_without_replacement_fails(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0].update(status="completed", conclusion="cancelled")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        # Publishing a final workflow conclusion ends the grace window even if status lags.
+        observation["workflowRuns"][0].update(status="queued", conclusion="cancelled")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        # A completed workflow with success metadata must not mask a cancelled job.
+        observation["workflowRuns"][0].update(status="completed", conclusion="success")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_exact_later_queued_workflow_supersedes_cancelled_run_for_same_pr_and_head(self):
+        observation = self._pr3600_snapshot()
+        old_run = dict(observation["workflowRuns"][0], status="completed", conclusion="cancelled")
+        replacement = dict(
+            old_run,
+            id=47367827162,
+            created_at="2026-12-04T15:42:42Z",
+            status="queued",
+            conclusion=None,
+            html_url="https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367827162",
+        )
+        observation["workflowRuns"] = [old_run, replacement]
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_genuine_check_failure_from_unfinished_workflow_fails_immediately(self):
+        for conclusion in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"):
+            for status in ("queued", "in_progress"):
+                with self.subTest(conclusion=conclusion, workflow_status=status):
+                    observation = self._pr3600_snapshot(job_conclusion=conclusion)
+                    observation["workflowRuns"][0]["status"] = status
+                    self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_cancelled_job_requires_its_own_matched_workflow_to_be_inflight(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0].update(status="completed", conclusion="cancelled")
+        other_workflow_inflight = dict(
+            observation["workflowRuns"][0],
+            id=47367827999,
+            workflow_id=259608999,
+            created_at="2026-12-04T15:42:42Z",
+            status="in_progress",
+            conclusion=None,
+            html_url="https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367827999",
+        )
+        observation["workflowRuns"].append(other_workflow_inflight)
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def test_non_actions_cancelled_check_and_mixed_genuine_failure_still_fail(self):
+        observation = self._pr3600_snapshot()
+        observation["workflowRuns"][0]["status"] = "in_progress"
+        observation["statusCheckRollup"].append({
+            "name": "external",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "detailsUrl": "https://ci.example.invalid/check/9",
+        })
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+        mixed = self._pr3600_snapshot()
+        mixed["workflowRuns"][0]["status"] = "in_progress"
+        failing_url = "https://github.com/ajoe734/drts-fleet-platform/actions/runs/47367816892/job/145162301999"
+        mixed["statusCheckRollup"].append({
+            "name": "Unit tests",
+            "workflowName": "CI",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": failing_url,
+            "startedAt": "2026-12-04T15:42:41Z",
+        })
+        self.assertEqual(github_bus.candidate_ci_status(mixed), ("failure", failing_url))
+
 if __name__ == "__main__":
     unittest.main()
 

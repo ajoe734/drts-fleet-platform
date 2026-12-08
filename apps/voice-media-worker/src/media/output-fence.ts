@@ -252,8 +252,15 @@ export class VoiceMediaOutputFence {
     playbackId: string,
     chunk: Uint8Array,
     durationMs: number,
+    onWireSettlement?: (transmitted: boolean) => void,
   ): boolean {
-    return this.admitChunk(access, playbackId, chunk, durationMs);
+    return this.admitChunk(
+      access,
+      playbackId,
+      chunk,
+      durationMs,
+      onWireSettlement,
+    );
   }
 
   private admitChunk(
@@ -261,6 +268,7 @@ export class VoiceMediaOutputFence {
     playbackId: string,
     bytes: Uint8Array,
     durationMs: number,
+    onWireSettlement?: (transmitted: boolean) => void,
   ): boolean {
     if (!this.isCurrentAccess(access)) return false;
     let playback = this.playbacks.get(playbackId);
@@ -327,6 +335,7 @@ export class VoiceMediaOutputFence {
       if (trackedPlayback.generation === this.generation) {
         this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
       }
+      onWireSettlement?.(true);
     };
     // The discard counterpart: fires at most once, later, if the sink
     // instead drops this exact queued chunk without ever transmitting it
@@ -346,6 +355,7 @@ export class VoiceMediaOutputFence {
       if (trackedPlayback.generation === this.generation) {
         this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
       }
+      onWireSettlement?.(false);
     };
     // Tentatively queued/buffered BEFORE calling the sink below: a sink that
     // cannot actually hold this chunk (no leg attached, or already closed/
@@ -373,10 +383,7 @@ export class VoiceMediaOutputFence {
       // A disconnected CTI cannot establish whether this chunk played. Keep
       // that uncertainty explicit and do not account it as queued/buffered
       // audio.
-      playback.queuedAudioMs = Math.max(
-        0,
-        playback.queuedAudioMs - durationMs,
-      );
+      playback.queuedAudioMs = Math.max(0, playback.queuedAudioMs - durationMs);
       this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
       playback.outcome = "unknown";
       playback.timingPrecision = "unknown";
@@ -399,6 +406,7 @@ export class VoiceMediaOutputFence {
       // total admitted audio).
       playback.queuedAudioMs = Math.max(0, playback.queuedAudioMs - durationMs);
       playback.sentAudioMs += durationMs;
+      onWireSettlement?.(false);
     }
     return true;
   }

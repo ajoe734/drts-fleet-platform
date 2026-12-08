@@ -872,7 +872,7 @@ describe("BE-DRV-AUTHZ-001: Driver Authorization Server-Side Enforcement", () =>
 
       const binding2 = await service.register({
         deviceId: "device-2",
-        registrationCode: issued.registrationCode,
+        activationToken: issued.activationToken,
         platform: "android",
         appVersion: "1.0.0",
         deviceModel: "Pixel 7",

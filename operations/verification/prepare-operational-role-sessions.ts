@@ -752,10 +752,10 @@ async function verifyForeignFleetRoleSession(
 export async function revokeOperationalDriverInvitation(
   apiRequest: MapSessionRequest,
   provisionerToken: string,
-  registrationCode: string,
+  activationToken: string,
 ) {
   assertOpaqueCredential(provisionerToken, "provisionerToken");
-  assertOpaqueCredential(registrationCode, "registrationCode");
+  assertOpaqueCredential(activationToken, "activationToken");
   const result = await apiRequest<{
     data?: { revoked?: boolean };
   }>("auth/driver/device/invite/revoke", {
@@ -764,7 +764,7 @@ export async function revokeOperationalDriverInvitation(
       "content-type": "application/json",
       authorization: `Bearer ${provisionerToken}`,
     },
-    body: JSON.stringify({ registrationCode }),
+    body: JSON.stringify({ activationToken }),
   });
   assert.equal(result.data?.revoked, true);
 }
@@ -1303,7 +1303,7 @@ export async function prepareOperationalRoleSessions(
   let opsSessionRevoked = false;
   let systemToken: string | undefined;
   let driverToken: string | undefined;
-  let registrationCode: string | undefined;
+  let activationToken: string | undefined;
   let invitationAttempted = false;
   let driverInvitationRevoked = false;
   let foreignFleetToken: string | undefined;
@@ -1522,12 +1522,12 @@ export async function prepareOperationalRoleSessions(
 
   const cleanupIssuedResources = async () => {
     const cleanupFailures: string[] = [];
-    if (registrationCode && systemToken && !driverInvitationRevoked) {
+    if (activationToken && systemToken && !driverInvitationRevoked) {
       try {
         await revokeOperationalDriverInvitation(
           apiRequest,
           systemToken,
-          registrationCode,
+          activationToken,
         );
         driverInvitationRevoked = true;
         deps.exportSession(
@@ -1541,7 +1541,7 @@ export async function prepareOperationalRoleSessions(
       } catch {
         cleanupFailures.push("driver_invitation");
       }
-    } else if (invitationAttempted && !registrationCode) {
+    } else if (invitationAttempted && !activationToken) {
       cleanupFailures.push("driver_invitation_unconfirmed");
     }
 
@@ -1959,7 +1959,7 @@ export async function prepareOperationalRoleSessions(
     }
     if (cleanupFailures.length === 0) {
       if (
-        registrationCode ||
+        activationToken ||
         ownForeignFleetSessionId ||
         ownForeignFleetKeyIds.length > 0 ||
         ownForeignFleetEntrySlug ||
@@ -2388,7 +2388,7 @@ export async function prepareOperationalRoleSessions(
       evidence.cleanup = "unconfirmed";
 
       const invite = await apiRequest<{
-        data: { registrationCode: string };
+        data: { activationToken: string };
       }>("auth/driver/device/invite", {
         method: "POST",
         headers: {
@@ -2398,12 +2398,12 @@ export async function prepareOperationalRoleSessions(
         body: JSON.stringify({ driverId: config.driverId }),
       });
       const issuedCode = assertOpaqueCredential(
-        invite.data?.registrationCode,
-        "driver registrationCode",
+        invite.data?.activationToken,
+        "driver activationToken",
       );
       deps.mask(issuedCode);
-      registrationCode = issuedCode;
-      deps.exportSession("DRTS_LIVE_MAP_INVITE_CODE", registrationCode);
+      activationToken = issuedCode;
+      deps.exportSession("DRTS_LIVE_MAP_INVITE_CODE", activationToken);
       evidence.cleanup = "required";
 
       evidence.stage = "driver:register-device";
@@ -2421,7 +2421,7 @@ export async function prepareOperationalRoleSessions(
         headers: {
           "content-type": "application/json",
         },
-        body: JSON.stringify({ registrationCode, deviceId }),
+        body: JSON.stringify({ activationToken, deviceId }),
       });
       const issuedDriverToken = assertOpaqueCredential(
         registered.data?.accessToken,

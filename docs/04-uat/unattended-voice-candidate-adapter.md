@@ -180,3 +180,144 @@ The fair comparison was executed using the identical 120-scenario exploration be
 - `shared_gate_adapter_evidence`: Verification that Realtime function calling events are strictly mapped to `@drts/contracts` tool schemas, direct database writes are blocked, caller barge-in triggers `conversation.item.truncate` and synchronously clears `VoiceMediaOutputFence` and invalidates `VoiceConfirmationController`, and order truth is minted solely via `VoiceConfirmationService`.
 - `candidate_fixture_comparison`: Side-by-side evaluation across 120 exploration scenarios comparing `twm_llm_twm` and `openai_realtime`: native voice achieves 850ms p50 first audio and 980ms turn response latency (-32.4% vs modular baseline), with an economic trade-off of NT$ 13.942 vs NT$ 4.297 per call (3.24x cost ratio).
 - `reviewed_candidate_sha`: Handoff to reviewer `Codex2` for candidate SHA verification prior to PR and CI merge.
+
+### Signed hosted PSTN comparison
+
+**Task UV-NATIVE-004**
+
+The same evaluator validates admission and signed measurements for an isolated
+hosted PSTN run. The admission phase requires the approved GitHub-hosted job,
+its exact run and attempt, and a clean checkout at the approved full candidate
+SHA. It emits the approved profiles, canonical holdout IDs, and the required
+barge-in, reconnection, and handoff drills. The authorized hosted executor
+produces the measurements. This CLI performs no provider or telephone calls.
+
+Use the shared holdout, the approved load multiplier, and a fresh output path for either phase.
+
+```sh
+node operations/verification/unattended-voice-eval.mjs \
+  --mode live --dataset holdout --load-multiplier "$approved_load" \
+  --expected-sha "$candidate_sha" \
+  --authorization-ref "$authorization_ref" \
+  --hosted-authorization "$signed_approval" --output "$new_admission_path"
+```
+
+For evidence review, use the same candidate and approval with
+`--hosted-evidence "$signed_measurements"` and a new output path. The review
+phase verifies a previously completed run's signed envelope; it does not score
+it (see below). Its measurements must fall within the signed approval window.
+
+- The control plane supplies `UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY`.
+  The signed approval pins the repository and workflow SHA, run ID and attempt,
+  candidate SHA, `isolated-pstn` environment, approval window, and the SHA-256
+  digests for carrier, provider, billing, and privacy approvals.
+- The hosted collector uses a distinct key with the verifier's trusted public
+  half in `UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY`. The collector signs
+  the measurement payload and binds it to the SHA-256 of the exact approval
+  payload. Both JSON envelopes use Base64URL `payload` and `signature` fields
+  with an Ed25519 signature over the decoded payload bytes.
+- The two payloads bind the same holdout and tool-policy digests and each
+  profile's runtime digest. Each profile measures every holdout scenario
+  exactly once, runs the same three drills, and reports reconciled provider and
+  carrier billing ledger digests in the approved currency.
+- Hosted authorization and measurements use schema version 2. The authority
+  signs a `scenario_audio_sha256` map with one digest per canonical holdout ID.
+  The collector measures each profile using the approved source audio and
+  computes `input_audio_sha256` from the source bytes it plays, before any
+  topology-specific encoding. The evaluator compares every reported digest
+  against the signed map. The aggregate report retains a digest of the map in
+  holdout order. The restricted admission plan contains the per-case map.
+- The verified artifact records `measurement_sha256` and the list of approved
+  profile IDs that passed full verification (see the scoring boundary below
+  for why it stops there). The input schema rejects free-text payloads,
+  transcripts, names, and telephone-number fields. Fixture reports remain
+  tagged as modeled scenario expectations.
+- **Source-ledger binding (UV-NATIVE-004 R2/R3):** each profile's `billing.provider`
+  and `billing.carrier` are themselves independently signed Ed25519 envelopes
+  (Base64URL `payload`/`signature`), never plain self-reported numbers inside
+  the hosted executor's own signed measurement payload. `--mode live
+  --hosted-evidence` verifies each against its own trusted public key --
+  `UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY` and
+  `UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY` -- and requires all four
+  signers (approval authority, hosted executor, provider ledger, carrier
+  ledger) to be pairwise distinct. The hosted executor is never a trusted
+  party for billing amounts on either side. Without both ledger public keys
+  configured, hosted evidence stays unscored and fails closed, even when the
+  candidate SHA, environment, and every other signature already match.
+  Each ledger payload also binds the exact approved `run`, `candidate_sha`,
+  and `authorization_sha256`, the exact `candidate_id`/`runtime_profile_sha256`
+  it is for, and a deterministic SHA-256 of that profile's own ordered
+  `cases`/`drills` (`measurement_sha256`) -- `validateBilledUsage` compares
+  every one of these against the report and approval being scored, so a
+  signed ledger attestation issued for one run, candidate, profile, or
+  measurement set can never be replayed against a different comparison or
+  tampered case data.
+- **Hosted execution binding (UV-NATIVE-004 R4):** `--mode live --hosted-evidence`
+  previously trusted a measurement purely from its signatures, never
+  confirming the verifying process itself was running inside the approved
+  isolated GitHub-hosted job on the approved candidate's clean checkout.
+  A fully offline, self-signed report -- internally consistent but produced
+  with no real hosted job at all -- was verified and scored as `mode: "live"`
+  with a real `actual_cost`. `assertHostedExecution` (environment variables,
+  run binding, exact checkout SHA, clean tracked tree) now runs before either
+  admitting or scoring, closing this regardless of how plausible the
+  surrounding signatures are.
+- **Tool catalog binding (UV-NATIVE-004 R4):** `policy_sha256` alone never
+  constrained which wire-level tools a native speech-to-speech profile
+  (`openai_realtime`, `gemini_live`) actually executed, because the pinned
+  policy document's own tool list had drifted from
+  `DRTS_REALTIME_TOOLS` (the real function-calling catalog those adapters
+  expose). Both the signed approval's and the signed measurement's entries
+  for those two profiles now carry an explicit `tool_catalog_sha256`,
+  verified against an independently computed digest of the committed
+  `tools_catalog.tools` in `models-profiles.json` -- which a dedicated unit
+  test pins to `DRTS_REALTIME_TOOLS` itself so the two cannot silently drift
+  apart again. `twm_llm_twm` (a modular ASR+LLM+TTS pipeline) and
+  `openai_provider_direct_sip` (the isolated provider-direct SIP PoC) do not
+  bind to this catalog and are unaffected.
+- **Verification/scoring boundary (UV-NATIVE-004 R4, Supervisor provenance
+  decision 2026-12-04T22:35Z):** even with `assertHostedExecution` and the
+  tool catalog pin above, this CLI has no independent channel to the real
+  carrier/provider source records a genuine hosted PSTN call would produce --
+  only the hosted executor's own signed self-report of them, which a fully
+  offline, self-signed report is structurally indistinguishable from.
+  `--mode live --hosted-evidence` therefore still fully verifies every
+  signature and cross-field binding described above, but never emits
+  `mode: "live"` / `evidence_class: "live_pstn"` or any aggregate score
+  (matching outcomes, timings, `actual_cost`) from this path. It instead
+  returns `mode: "evidence_verification"`, `evidence_class:
+  "verified_hosted_envelope"`, `scoring_status: "pending_source_verification"`,
+  and `verified_profile_ids`: the approved profiles whose signed measurement
+  passed every check. A separate, genuinely authorized live task -- with its
+  own independent source-record channel (for example a verified GitHub OIDC
+  attestation of the executing job plus independently supplied, digest-
+  verified provider/carrier source receipts) -- is responsible for ever
+  reporting a live score from real evidence.
+
+Live PSTN execution and production readiness still require their operational
+approvals and acceptance evidence.
+
+## Hosted 原生 WebSocket 接線
+
+Hosted executor 可用 `createHostedNativeVoiceTransportFactory` 將兩個候選接到 Node 的 WebSocket。執行端須用已驗證的 hosted 授權核對目標與有效期，並提供撤銷 signal。每次連線都會重做目標核對。Bearer header 用於握手，模型與部署範圍由授權目標固定。OpenAI Realtime 使用指定模型的官方端點。Gemini 使用核准的 Vertex 專案、位置、API 版本及完整模型資源，第一個 setup 須吻合該資源。[Node WebSocket](https://github.com/nodejs/undici/blob/main/docs/docs/api/WebSocket.md) [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) [Google Gen AI 的 Live 接線](https://github.com/googleapis/js-genai/blob/main/src/live.ts)
+
+傳輸會在授權到期、撤銷、握手逾時、收到超過限制的訊息或送出佇列已滿時關閉。送往候選 adapter 的錯誤事件省略供應商回傳細節。Vertex setup 用 JSON Schema 欄位承接共用工具定義。離線測試用合成 socket 和帳密覆蓋這些路徑，正式 executor 仍須提供具名授權並完成 hosted 實測。
+
+Gemini 的輸入轉錄可能和其他 server 訊息交錯。要進入正式交易與政策播報，仍須接入可和當前 PBX 輸入核對的轉錄來源。[Gemini Live 轉錄協定](https://aistudio.google.com/api-reference/live#BidiGenerateContentServerContent)
+
+## 可重用的比較評測收集介面與離線執行證明
+
+`apps/voice-media-worker/src/providers/native-voice/comparison-collector.ts` 提供可由未來獲准 hosted executor 重用的收集介面：
+
+- `validateHostedAdmissionPlanForCollector`：核對主 CLI 產出的 schema version 2 `hosted_pstn_admission` 計畫（`holdout_sha256`、`policy_sha256`、`input_manifest_sha256`、`scenario_ids`、`scenario_audio_sha256` 與 `required_drills`），並在執行前比對每題編碼前來源音訊的 SHA-256。
+- `collectNativeVoiceComparison`：以注入的 `NativeAudioDuplexSession` factory（可接 `createHostedNativeVoiceTransportFactory` 與離線 fixture socket 或未來獲准 Node WebSocket）與注入的 `CollectorClock`，依相同 holdout 序列、相同編碼前來源音訊位元組及相同 `DRTS_REALTIME_TOOLS` 工具策略驅動各候選，從實際 adapter 事件量測 `first_audio_ms`、`barge_in_ms`、`reconnect_ms`、`outcome`、`checked_fields`、`correct_fields` 與三項 drill（`barge_in`、`reconnect`、`handoff`）。
+- 離線收集結果一律標記為 `mode: "fixture"`、`evidence_class: "fixture"`、`metrics_source: "fixture_duplex_adapter_events"`、`live_score_eligible: false`，且將供應商帳務、電信帳務、實體 PSTN 通話品質與台語／客語辨識保留為 `unknown_pending_live`。即使以 hosted 金鑰簽章後送入 `unattended-voice-eval.mjs --mode live --hosted-evidence`，主 CLI 仍維持 `[FAIL_CLOSED]` 拒絕且不寫出 live score。
+- `apps/voice-media-worker/src/providers/native-voice/comparison-collector.ts` 不再提供任何把 `CollectedProfileMeasurements`（無論底層是合成 socket 還是未來真正的 hosted session，型別上完全無法區分來源）投影、包裝成 hosted `profiles[]` 欄位的函式（原 `projectProfileMeasurementsForHostedExecutor`，`UV-NATIVE-004` R3 移除）。該函式先前兩輪（R1 行程環境檢查、R2 獨立台帳簽章）修補後仍被 Supervisor 判定為可被在本機重現的「matching hosted context」繞過，本質上是把 fixture 收集結果洗白成 live 證據的管道；由於它在正式架構裡從未被任何生產路徑呼叫（只有測試在用），直接移除比持續加固更安全。未來真正的 hosted executor 是完全獨立的程式，直接產出已簽章的量測結果，不經過這個離線收集器。
+- 主 CLI（`unattended-voice-eval.mjs`）的 `validateBilledUsage` 仍是 billing 唯一的信任邊界：`billing.provider`／`billing.carrier` 是各自獨立簽章的 Ed25519 envelope，解碼後除了 `source`／`evidence_sha256`／`amount_micros`，payload 內也必須帶 `run`、`candidate_sha`、`authorization_sha256`、`candidate_id`、`runtime_profile_sha256` 與該 profile 排序後 `cases`＋`drills` 的 deterministic SHA-256（`measurement_sha256`），並與這次要計分的 report/approval 逐一核對完全相同（`UV-NATIVE-004` R3）——單一簽署者核發的台帳憑證無法被重放到不同的 run、candidate、profile 或遭竄改的量測資料上。
+- `collectNativeVoiceComparison` 的 `checkBookingReceipt` 候選 hook 把「對話模型提出 `prepare_booking_readback`」與「後端真的核發訂單憑證」分開量測，呼應 `native-booking-output.ts` 的 `createNativeBookingReceiptRenderer` 僅在收到帶 `pending`／`succeeded`／`rejected` 狀態的 `PbxBookingReceipt` 後才播報。沒有實作此 hook，或其回傳不是 `"succeeded"`，該情境即使對話回合乾淨完成也絕不計為 `"booked"`（`UV-NATIVE-004` R1 修補）——避免把尚待確認或已遭拒絕的訂單誤報為成功。
+
+### 剩餘 Hosted 邊界
+
+- 須於核准的隔離 GitHub-hosted job（`isolated-pstn`）由授權 executor 提供真實憑證、兩把獨立 Ed25519 金鑰（control-plane approval 與 hosted evidence）及真實供應商／電信 SIP 連線。
+- 實際供應商與電信帳單對帳資料（`provider_usage_ledger`、`carrier_usage_ledger`）、真實 PSTN 抖動／掉包品質，以及 `nan-TW`／`hak-TW` 實測品質仍須等授權外部執行。
+- Gemini Live 同輪輸入轉錄對齊與正式 `UV-NATIVE-004` 前置依賴（`UV-NATIVE-003`、`UV-PBX-003`、`UV-RAG-004`）合併與獨立審查仍為正式驗收條件。

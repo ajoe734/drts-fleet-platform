@@ -115,7 +115,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const session = await sessionService.register({
-      registrationCode: issued.registrationCode,
+      activationToken: issued.activationToken,
       deviceId: "qa-device-001",
       deviceLabel: "QA Phone",
     });
@@ -150,7 +150,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const session = await sessionService.register({
-      registrationCode: issued.registrationCode,
+      activationToken: issued.activationToken,
       deviceId: "qa-device-005",
     });
 
@@ -178,7 +178,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const session = await sessionService.register({
-      registrationCode: issued.registrationCode,
+      activationToken: issued.activationToken,
       deviceId: "qa-device-006",
     });
 
@@ -204,7 +204,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
 
     await expect(
       sessionService.register({
-        registrationCode: "definitely-not-a-real-code",
+        activationToken: "definitely-not-a-real-code",
         deviceId: "qa-device-002",
       }),
     ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
@@ -218,7 +218,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const firstSession = await sessionService.register({
-      registrationCode: firstInvite.registrationCode,
+      activationToken: firstInvite.activationToken,
       deviceId: "qa-device-003",
     });
 
@@ -226,7 +226,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const secondSession = await sessionService.register({
-      registrationCode: secondInvite.registrationCode,
+      activationToken: secondInvite.activationToken,
       deviceId: "qa-device-003", // same physical device re-registering
     });
 
@@ -260,7 +260,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-002",
     });
     const otherDriverDevice = await sessionService.register({
-      registrationCode: otherDriverInvite.registrationCode,
+      activationToken: otherDriverInvite.activationToken,
       deviceId: "qa-device-other-driver",
     });
 
@@ -268,7 +268,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const deviceA = await sessionService.register({
-      registrationCode: inviteA.registrationCode,
+      activationToken: inviteA.activationToken,
       deviceId: "qa-device-phone-a",
       deviceLabel: "Old Handset A",
     });
@@ -286,7 +286,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
       driverId: "drv-demo-001",
     });
     const deviceB = await sessionService.register({
-      registrationCode: inviteB.registrationCode,
+      activationToken: inviteB.activationToken,
       deviceId: "qa-device-phone-b",
       deviceLabel: "Replacement Handset B",
     });
@@ -418,7 +418,7 @@ describe("SR-QA-DRIVER-001 C050: device binding lifecycle", () => {
 
     await expect(
       sessionService.register({
-        registrationCode: invite.registrationCode,
+        activationToken: invite.activationToken,
         deviceId: "qa-device-004",
       }),
     ).rejects.toMatchObject({ code: "DRIVER_AUTH_SUSPENDED" });

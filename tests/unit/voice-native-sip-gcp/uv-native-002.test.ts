@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   OpenAiRealtimeDuplexSession,
   DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
@@ -91,13 +91,17 @@ class OrderedFakeTransport implements NativeVoiceTransportLike {
 
   send(data: Uint8Array | string): void {
     if (this.readyState !== OrderedFakeTransport.OPEN) {
-      throw new Error(`Cannot send: transport is not OPEN (readyState=${this.readyState}).`);
+      throw new Error(
+        `Cannot send: transport is not OPEN (readyState=${this.readyState}).`,
+      );
     }
     this.sent.push(data);
     if (typeof data === "string") {
       const parsed = JSON.parse(data) as { type: string };
-      if (parsed.type === "response.cancel") this.order.push("wire:response.cancel");
-      if (parsed.type === "conversation.item.truncate") this.order.push("wire:conversation.item.truncate");
+      if (parsed.type === "response.cancel")
+        this.order.push("wire:response.cancel");
+      if (parsed.type === "conversation.item.truncate")
+        this.order.push("wire:conversation.item.truncate");
     }
   }
 
@@ -139,7 +143,9 @@ class OrderedFakeTransport implements NativeVoiceTransportLike {
 
   sentClientEvents(): Array<Record<string, unknown>> {
     return this.sent.map((entry) =>
-      JSON.parse(typeof entry === "string" ? entry : Buffer.from(entry).toString("utf8")),
+      JSON.parse(
+        typeof entry === "string" ? entry : Buffer.from(entry).toString("utf8"),
+      ),
     );
   }
 }
@@ -217,7 +223,10 @@ const LOUD_FRAME = new Uint8Array(160).fill(0x00);
  * frame, below the VAD threshold. */
 const QUIET_FRAME = new Uint8Array(160).fill(0xff);
 
-function startResponse(transport: OrderedFakeTransport, responseId: string): void {
+function startResponse(
+  transport: OrderedFakeTransport,
+  responseId: string,
+): void {
   transport.serverEvent({
     event_id: `evt_resp_created_${responseId}`,
     type: "response.created",
@@ -287,7 +296,12 @@ describe("UV-NATIVE-002: VoiceMediaOutputFence barge-in order and timing", () =>
     const { fence } = buildFence(order);
     const staleAccess = fence.issueAccess("provider-1")!;
     fence.localClear();
-    const accepted = fence.writeEncoded(staleAccess, "pb-stale", new Uint8Array([9, 9]), 20);
+    const accepted = fence.writeEncoded(
+      staleAccess,
+      "pb-stale",
+      new Uint8Array([9, 9]),
+      20,
+    );
     expect(accepted).toBe(false);
   });
 
@@ -422,7 +436,7 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
       item_id: "item_tool_1",
       output_index: 0,
       call_id: "call_1",
-      name: "check_booking_eligibility",
+      name: "list_bookings",
       arguments: "{}",
     });
     expect(toolEvents).toHaveLength(1);
@@ -445,10 +459,15 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     // that estimate.
     expect(order).toEqual(["pbx:flush", "wire:response.cancel"]);
     expect(
-      transport.sentClientEvents().some((e) => e.type === "conversation.item.truncate"),
+      transport
+        .sentClientEvents()
+        .some((e) => e.type === "conversation.item.truncate"),
     ).toBe(false);
     expect(pbx.flushCalls).toEqual(["call-sess-1"]);
-    expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_1" });
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "response.cancel",
+      response_id: "resp_1",
+    });
   });
 
   it("a genuinely MEASURED playback cursor (never fabricated from sent bytes) drives the real truncate() wire call, still strictly before the provider cancel", async () => {
@@ -468,12 +487,21 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(order).toEqual(["pbx:flush", "wire:conversation.item.truncate", "wire:response.cancel"]);
+    expect(order).toEqual([
+      "pbx:flush",
+      "wire:conversation.item.truncate",
+      "wire:response.cancel",
+    ]);
     expect(pbx.flushCalls).toEqual(["call-sess-1"]);
     expect(
-      transport.sentClientEvents().find((e) => e.type === "conversation.item.truncate"),
+      transport
+        .sentClientEvents()
+        .find((e) => e.type === "conversation.item.truncate"),
     ).toMatchObject({ item_id: "item_1", audio_end_ms: 17 });
-    expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_1" });
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "response.cancel",
+      response_id: "resp_1",
+    });
   });
 
   it("regression (UV-NATIVE-002 review r2, old-output/new-response race): a barge-in's own async cancellation settling late must never corrupt this route's tracking of a NEWER response that started in the meantime", async () => {
@@ -503,9 +531,13 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     // itself refuses that stale attempt -- NATIVE_VOICE_STALE_RESPONSE_ID
     // -- but only this route's OWN `activeResponseId` bookkeeping, fixed
     // here, is what protects resp_2's audio forwarding).
-    expect(pbx.sentAudio.at(-1)).toMatchObject({ chunk: new Uint8Array([4, 5, 6]) });
+    expect(pbx.sentAudio.at(-1)).toMatchObject({
+      chunk: new Uint8Array([4, 5, 6]),
+    });
     deliverAudio(transport, "resp_2", "item_2", [7, 8], "evt_audio_3");
-    expect(pbx.sentAudio.at(-1)).toMatchObject({ chunk: new Uint8Array([7, 8]) });
+    expect(pbx.sentAudio.at(-1)).toMatchObject({
+      chunk: new Uint8Array([7, 8]),
+    });
 
     // A genuine new barge-in must still be able to cancel resp_2 -- it
     // would silently no-op if the stale resp_1 settlement had wiped
@@ -515,7 +547,10 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-    expect(transport.sentClientEvents().at(-1)).toMatchObject({ type: "response.cancel", response_id: "resp_2" });
+    expect(transport.sentClientEvents().at(-1)).toMatchObject({
+      type: "response.cancel",
+      response_id: "resp_2",
+    });
   });
 
   it("unsupported truncate stays safe: a barge-in with an active response but no audio emitted yet skips the truncate wire call but still flushes the PBX and cancels the response", async () => {
@@ -526,7 +561,11 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     route.handleInboundAudio(LOUD_FRAME);
     await Promise.resolve();
 
-    expect(transport.sentClientEvents().some((e) => e.type === "conversation.item.truncate")).toBe(false);
+    expect(
+      transport
+        .sentClientEvents()
+        .some((e) => e.type === "conversation.item.truncate"),
+    ).toBe(false);
     expect(order).toEqual(["pbx:flush", "wire:response.cancel"]);
     expect(pbx.flushCalls).toHaveLength(1);
   });
@@ -550,7 +589,8 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     route.handleInboundAudio(LOUD_FRAME);
     await Promise.resolve();
     expect(
-      transport.sentClientEvents().filter((e) => e.type === "response.cancel").length,
+      transport.sentClientEvents().filter((e) => e.type === "response.cancel")
+        .length,
     ).toBe(cancelsAfterFirst);
     expect(pbx.flushCalls.length).toBe(flushesAfterFirst);
 
@@ -571,11 +611,16 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const cancels = transport.sentClientEvents().filter((e) => e.type === "response.cancel");
+    const cancels = transport
+      .sentClientEvents()
+      .filter((e) => e.type === "response.cancel");
     expect(cancels.length).toBeGreaterThanOrEqual(2);
-    for (const cancel of cancels) expect(cancel).toMatchObject({ response_id: "resp_1" });
+    for (const cancel of cancels)
+      expect(cancel).toMatchObject({ response_id: "resp_1" });
     expect(
-      transport.sentClientEvents().filter((e) => e.type === "conversation.item.truncate").length,
+      transport
+        .sentClientEvents()
+        .filter((e) => e.type === "conversation.item.truncate").length,
     ).toBe(truncatesBeforeSecondEdge);
     expect(pbx.flushCalls.length).toBeGreaterThanOrEqual(2);
   });
@@ -627,23 +672,32 @@ describe("UV-NATIVE-002: composeNativeVoiceRoute default-off gate", () => {
   });
 
   it("is disabled in a non-strict environment without the explicit opt-in", () => {
-    expect(
-      composeNativeVoiceRoute({ NODE_ENV: "development" }),
-    ).toMatchObject({ enabled: false });
+    expect(composeNativeVoiceRoute({ NODE_ENV: "development" })).toMatchObject({
+      enabled: false,
+    });
   });
 
   it("is enabled only with the explicit opt-in in a non-strict environment", () => {
     expect(
-      composeNativeVoiceRoute({ NODE_ENV: "development", VOICE_NATIVE_ROUTE_ENABLED: "true" }),
+      composeNativeVoiceRoute({
+        NODE_ENV: "development",
+        VOICE_NATIVE_ROUTE_ENABLED: "true",
+      }),
     ).toMatchObject({ enabled: true });
   });
 
   it("never enables in a strict (staging/production) environment even with the opt-in set", () => {
     expect(
-      composeNativeVoiceRoute({ DRTS_ENV: "production", VOICE_NATIVE_ROUTE_ENABLED: "true" }),
+      composeNativeVoiceRoute({
+        DRTS_ENV: "production",
+        VOICE_NATIVE_ROUTE_ENABLED: "true",
+      }),
     ).toMatchObject({ enabled: false });
     expect(
-      composeNativeVoiceRoute({ DRTS_ENV: "staging", VOICE_NATIVE_ROUTE_ENABLED: "true" }),
+      composeNativeVoiceRoute({
+        DRTS_ENV: "staging",
+        VOICE_NATIVE_ROUTE_ENABLED: "true",
+      }),
     ).toMatchObject({ enabled: false });
   });
 });
@@ -903,6 +957,303 @@ function buildBridgeDuplexFactory(order: string[]) {
 const BRIDGE_LOUD_FRAME = new Uint8Array(160).fill(0x00);
 const BRIDGE_QUIET_FRAME = new Uint8Array(160).fill(0xff);
 
+it.each([
+  "unverified",
+  "authorised",
+  "superseded",
+  "readback",
+  "readback-no-player",
+  "readback-xoff",
+  "readback-bare-frames",
+] as const)(
+  "holds the first native audio packet before a late tool proposal (%s)",
+  async (scenario) => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory([]);
+    const allowed = new Uint8Array(160).fill(0x32);
+    const untrusted = [111, 112, 113, 114];
+    type Options = Parameters<typeof attachNativeVoiceCallBridge>[1];
+    type Output = Awaited<ReturnType<NonNullable<Options["outputAuthority"]>>>;
+    let finish!: (output: Output) => void;
+    const rendering = new Promise<Output>((resolve) => {
+      finish = resolve;
+    });
+    const frameTransmitted = vi.fn();
+    const playReadback = vi.fn<NonNullable<Options["playReadback"]>>(
+      async (readback, transmit, signal) => {
+        for (const frame of readback.frames) await transmit(frame, signal);
+        frameTransmitted();
+      },
+    );
+    const outputAuthority = vi.fn<
+      NonNullable<
+        Parameters<typeof attachNativeVoiceCallBridge>[1]["outputAuthority"]
+      >
+    >(async (_request, signal) => {
+      expect(signal.aborted).toBe(false);
+      return rendering;
+    });
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession,
+      outputAuthority,
+      ...(scenario !== "readback-no-player" ? { playReadback } : {}),
+    });
+    try {
+      await attachExternalMediaLeg(gateway);
+      fireMediaStart(mediaSocket);
+      const transport = transports[0]!;
+      transport.open();
+      await Promise.resolve();
+      transport.serverEvent({
+        event_id: "evt-fixture-guard-ready",
+        type: "session.created",
+        session: { type: "realtime", id: "guard-session" },
+      });
+      startResponse(transport, "guard-response");
+      deliverAudio(
+        transport,
+        "guard-response",
+        "untrusted-early-audio",
+        untrusted,
+        "evt-first-untrusted",
+      );
+      expect(outputAuthority).not.toHaveBeenCalled();
+      expect(mediaSocket.sent).not.toContainEqual(new Uint8Array(untrusted));
+      transport.serverEvent({
+        event_id: "evt-fixture-late-readback",
+        type: "response.function_call_arguments.done",
+        response_id: "guard-response",
+        item_id: "readback-request",
+        output_index: 0,
+        call_id: "guard-readback",
+        name: scenario.startsWith("readback")
+          ? "present_confirmation"
+          : "list_bookings",
+        arguments: scenario.startsWith("readback")
+          ? JSON.stringify({ proposal_ref: "prop-1" })
+          : "{}",
+      });
+      deliverAudio(
+        transport,
+        "guard-response",
+        "untrusted-later-audio",
+        untrusted,
+        "evt-later-untrusted",
+      );
+      expect(outputAuthority).not.toHaveBeenCalled();
+      expect(mediaSocket.sent).not.toContainEqual(new Uint8Array(untrusted));
+      transport.serverEvent({
+        event_id: "evt-fixture-guard-terminal",
+        type: "response.done",
+        response: { id: "guard-response", status: "completed", output: [] },
+      });
+      expect(outputAuthority).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          sessionId: "call-sess-1",
+          responseId: "guard-response",
+          proposals: [expect.objectContaining({ callId: "guard-readback" })],
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(mediaSocket.sent).not.toContainEqual(allowed);
+      if (scenario === "superseded") {
+        startResponse(transport, "guard-replacement");
+        expect(outputAuthority.mock.calls[0]?.[1].aborted).toBe(true);
+      }
+      if (scenario === "readback-xoff")
+        mediaSocket.fire("message", { data: "MEDIA_XOFF" });
+      const readback =
+        scenario.startsWith("readback") && scenario !== "readback-bare-frames";
+      finish(
+        readback
+          ? {
+              binding: {
+                sessionId: "call-sess-1",
+                resourceScopeId: "scope",
+                inputEpoch: 1,
+                routeProfileVersion: 1,
+                sessionVersion: 2,
+                leaseEpoch: 1,
+                draftVersion: 1,
+                mediaEpoch: 0,
+                controlSequence: 1,
+              },
+              plan: {
+                confirmationId: "confirmation",
+                readbackPlaybackId: "playback-1",
+                snapshotHash: "snapshot",
+                script: "請確認",
+                readbackScriptHash: "script-hash",
+                templateVersion: "zh-TW-booking-v1",
+                expectedDigit: "1",
+                expiresAt: new Date(Date.now() + 20_000).toISOString(),
+              },
+              frames: [allowed],
+            }
+          : scenario === "unverified"
+            ? undefined
+            : [allowed],
+      );
+      if (scenario === "readback-xoff") {
+        await vi.waitFor(() => expect(playReadback).toHaveBeenCalledTimes(1));
+        expect(frameTransmitted).not.toHaveBeenCalled();
+        startResponse(transport, "guard-replacement");
+        mediaSocket.fire("message", { data: "MEDIA_XON" });
+        expect(mediaSocket.sent).toContain("FLUSH_MEDIA");
+      }
+      if (scenario === "readback") {
+        await vi.waitFor(() =>
+          expect(frameTransmitted).toHaveBeenCalledTimes(1),
+        );
+      }
+      if (scenario === "authorised" || scenario === "readback") {
+        await vi.waitFor(() =>
+          expect(mediaSocket.sent).toContainEqual(allowed),
+        );
+      } else {
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mediaSocket.sent).not.toContainEqual(allowed);
+      }
+      expect(mediaSocket.sent).not.toContainEqual(new Uint8Array(untrusted));
+    } finally {
+      finish(undefined);
+      bridge.close();
+    }
+  },
+);
+
+it.each(["match", "old-item", "superseded-snapshot"] as const)(
+  "binds protected tools to the current provider input and durable local snapshot (%s)",
+  async (scenario) => {
+    const { gateway, mediaSocket } = await buildAdmittedGateway();
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory([]);
+    const create = (...args: Parameters<typeof createDuplexSession>) => {
+      const session = createDuplexSession(...args);
+      session.configureInputTranscription("fixture-transcriber");
+      return session;
+    };
+    const proof = {
+      sessionId: "call-sess-1",
+      inputEpoch: 1,
+      mediaEpoch: 0,
+      sessionVersion: 7,
+    };
+    let complete!: (value: typeof proof) => void;
+    const persisted = new Promise<typeof proof>((resolve) => {
+      complete = resolve;
+    });
+    const submit = vi.fn(async () =>
+      scenario === "superseded-snapshot" ? persisted : proof,
+    );
+    const beginDialogueInput = vi.fn(async () => submit);
+    const outputAuthority = vi.fn(async () => undefined);
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "" },
+      createDuplexSession: create,
+      beginDialogueInput,
+      outputAuthority,
+    });
+    try {
+      await attachExternalMediaLeg(gateway);
+      fireMediaStart(mediaSocket);
+      const transport = transports[0]!;
+      transport.open();
+      await Promise.resolve();
+      transport.serverEvent({
+        event_id: "evt-input-session",
+        type: "session.created",
+        session: { type: "realtime", id: "input-session" },
+      });
+      const speech = (itemId: string) => {
+        transport.serverEvent({
+          type: "input_audio_buffer.speech_started",
+          event_id: `started-${itemId}`,
+          item_id: itemId,
+          audio_start_ms: 0,
+        });
+        transport.serverEvent({
+          type: "input_audio_buffer.speech_stopped",
+          event_id: `stopped-${itemId}`,
+          item_id: itemId,
+          audio_end_ms: 100,
+        });
+      };
+      const transcript = (itemId: string, suffix: string) => {
+        transport.serverEvent({
+          type: "conversation.item.input_audio_transcription.completed",
+          content_index: 0,
+          event_id: `transcript-${itemId}-${suffix}`,
+          item_id: itemId,
+          transcript: "請幫我安排叫車",
+        });
+      };
+      const callerStarts = () => {
+        mediaSocket.fire("message", { data: BRIDGE_QUIET_FRAME });
+        mediaSocket.fire("message", { data: BRIDGE_LOUD_FRAME });
+      };
+      callerStarts();
+      speech("first-item");
+      startResponse(transport, "qualified-turn");
+      transport.serverEvent({
+        type: "response.function_call_arguments.done",
+        event_id: "evt-qualify-tool",
+        response_id: "qualified-turn",
+        item_id: "tool-item",
+        output_index: 0,
+        call_id: "qualify",
+        name: "list_bookings",
+        arguments: "{}",
+      });
+      transport.serverEvent({
+        type: "response.done",
+        event_id: "evt-qualify-response",
+        response: { id: "qualified-turn", status: "completed", output: [] },
+      });
+      expect(outputAuthority).not.toHaveBeenCalled();
+      if (scenario === "old-item") {
+        callerStarts();
+        speech("new-item");
+        transcript("first-item", "late");
+      } else {
+        transcript("first-item", "first");
+        await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        if (scenario === "superseded-snapshot") {
+          callerStarts();
+          complete(proof);
+        } else {
+          transcript("first-item", "duplicated");
+        }
+      }
+      if (scenario === "match") {
+        await vi.waitFor(() =>
+          expect(outputAuthority).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              responseId: "qualified-turn",
+              verifiedInput: proof,
+            }),
+            expect.any(AbortSignal),
+          ),
+        );
+        expect(submit).toHaveBeenCalledExactlyOnceWith(
+          "first-item",
+          "請幫我安排叫車",
+        );
+      } else {
+        await vi.waitFor(() =>
+          expect(beginDialogueInput).toHaveBeenCalledTimes(2),
+        );
+        expect(outputAuthority).not.toHaveBeenCalled();
+        if (scenario === "old-item") expect(submit).not.toHaveBeenCalled();
+      }
+    } finally {
+      complete(proof);
+      bridge.close();
+    }
+  },
+);
+
 describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution entry point: PbxGateway -> NativeVoiceCallRoute)", () => {
   it("wires a real admitted call's ARI/ExternalMedia leg onto a NativeVoiceCallRoute: inbound carrier audio reaches the provider, and the provider's own audio reaches the real chan_websocket wire, with no transcript anywhere on this path", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
@@ -978,7 +1329,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       item_id: "item_tool_1",
       output_index: 0,
       call_id: "call_1",
-      name: "check_booking_eligibility",
+      name: "list_bookings",
       arguments: "{}",
     });
     expect(toolEvents).toHaveLength(1);
@@ -1164,8 +1515,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r3, event ordering): inbound audio arriving after the chan_websocket MEDIA_START handshake but before the ARI bridge-attach is confirmed is buffered rather than dispatched to a provider for a leg that might still fail to attach -- and reaches it, in order, once attach is actually confirmed", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1198,7 +1548,9 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     // the provider's own `session.created`) -- only the session config
     // itself has gone out so far, never the buffered caller audio.
     expect(
-      transport.sentClientEvents().some((e) => e.type === "input_audio_buffer.append"),
+      transport
+        .sentClientEvents()
+        .some((e) => e.type === "input_audio_buffer.append"),
     ).toBe(false);
     transport.serverEvent({
       event_id: "evt_session_created_1",
@@ -1219,8 +1571,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r3, connect lifecycle): a route created through the real bridge queues caller audio instead of throwing while its own native duplex session is still connecting, and flushes it once the provider's own session actually reports ready", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1250,7 +1601,9 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
     // before the provider's own `session.created`; only the session
     // config itself has gone out so far.
     expect(
-      transport.sentClientEvents().some((e) => e.type === "input_audio_buffer.append"),
+      transport
+        .sentClientEvents()
+        .some((e) => e.type === "input_audio_buffer.append"),
     ).toBe(false);
 
     transport.serverEvent({
@@ -1268,8 +1621,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r3, codec verification): a leg whose VERIFIED media.started format disagrees with this route's native profile never gets a route attached, even once media.ready and call.media_attached both fire -- the existing ASR/TTS path stays the only route for it", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1294,8 +1646,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r3, XOFF/XON sent-accounting): audio queued behind the real chan_websocket MEDIA_XOFF is tracked as queued, never sent, in this route's own fence timing until MEDIA_XON actually drains it to the wire", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1350,8 +1701,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r4, discard accounting): a barge-in flush while audio is still queued behind the real chan_websocket MEDIA_XOFF settles that chunk's own queuedAudioMs to zero, rather than leaving it reported as queued forever just because it was discarded instead of transmitted", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1416,8 +1766,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r4, bounded-queue eviction accounting): a chunk evicted from the real chan_websocket's own bounded backpressure queue settles its own queuedAudioMs to zero instead of staying reported as queued after the remaining frames reach the wire", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1530,8 +1879,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r5, transport-close accounting): the real chan_websocket's own 'close' event settles any still-queued audio to zero instead of leaving it stuck once the transport is gone", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1591,8 +1939,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r6, transport-capacity budget across turns): three consecutive un-paused PBX-ready response turns each transmit their own full 4s of audio to the real wire, instead of a later turn being starved because a whole-call buffer counter never released capacity for audio the earlier turns already confirmed sent", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1627,9 +1974,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
           item_id: "item_1",
           output_index: 0,
           content_index: 0,
-          delta: Buffer.from(new Uint8Array(160).fill(turn)).toString(
-            "base64",
-          ),
+          delta: Buffer.from(new Uint8Array(160).fill(turn)).toString("base64"),
         });
       }
       transport.serverEvent({
@@ -1655,8 +2000,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
   it("regression (UV-NATIVE-002 review r6, generated includes capacity-rejected frames): under sustained MEDIA_XOFF with a tight local transport-capacity budget, the provider's own generated-audio total still counts a frame the budget guard rejects outright, distinct from the smaller amount actually admitted, queued and later sent", async () => {
     const { gateway, mediaSocket } = await buildAdmittedGateway();
     const order: string[] = [];
-    const { createDuplexSession, transports } =
-      buildBridgeDuplexFactory(order);
+    const { createDuplexSession, transports } = buildBridgeDuplexFactory(order);
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "" },
       createDuplexSession,
@@ -1688,9 +2032,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
         item_id: "item_1",
         output_index: 0,
         content_index: 0,
-        delta: Buffer.from(new Uint8Array(160).fill(packet)).toString(
-          "base64",
-        ),
+        delta: Buffer.from(new Uint8Array(160).fill(packet)).toString("base64"),
       });
     }
 
@@ -1869,8 +2211,11 @@ describe("UV-NATIVE-002: composeNativeVoiceDuplexSessionFactory (the CLI entry p
     const sessionUpdate = transport.sentClientEvents()[0];
     expect(sessionUpdate).toMatchObject({ type: "session.update" });
     expect(
-      (sessionUpdate as { session: { audio: { input: { turn_detection: unknown } } } })
-        .session.audio.input.turn_detection,
+      (
+        sessionUpdate as {
+          session: { audio: { input: { turn_detection: unknown } } };
+        }
+      ).session.audio.input.turn_detection,
     ).toMatchObject({
       type: "server_vad",
       create_response: true,

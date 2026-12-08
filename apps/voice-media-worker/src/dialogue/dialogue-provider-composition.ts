@@ -6,6 +6,13 @@ import {
   OpenAiRealtimeDuplexSession,
   DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
 } from "../providers/native-voice/openai-realtime-duplex-session";
+import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
+import {
+  createHostedNativeVoiceTransportFactory,
+  hostedNativeVoiceEndpoint,
+  type HostedNativeVoiceAccess,
+  type HostedNativeVoiceTarget,
+} from "../providers/native-voice/hosted-native-websocket";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
@@ -140,53 +147,90 @@ const NATIVE_VOICE_REALTIME_URL = `wss://api.openai.com/v1/realtime?model=${DEFA
 
 export interface NativeVoiceDuplexSessionFactoryConfig {
   env?: NodeJS.ProcessEnv;
-  /** A real network transport capable of the documented `Authorization:
-   * Bearer` header -- no such implementation exists anywhere in this repo
-   * yet (`openai-realtime-duplex-session.ts`'s own doc: the platform
-   * `WebSocket` global cannot set custom headers). `server.ts`'s own
-   * `main()` passes its own test-only injection seam through here, the
-   * same convention `callAuthorityVerifier`/`recordingSource` already
-   * use there. Absent in every real invocation today, which keeps this
-   * composition's result `undefined` regardless of any env var below --
-   * the same unconfigured/unverified default every other provider seam
-   * in this worker already preserves. */
   transportFactory?: NativeVoiceTransportFactory;
+  hostedAccess?: HostedNativeVoiceAccess;
 }
 
 /**
- * Builds `attachNativeVoiceCallBridge`'s `createDuplexSession` factory
- * (`../server/native-voice-route.ts`) from environment configuration --
- * the entry-point seam `server.ts`'s own `main()` previously left
- * unfilled (UV-NATIVE-002 review r4: `1017-native-4ec62719f-exact-
- * review.json`'s `cli_supplies_factory: false`), so the native route
- * (`composeNativeVoiceRoute`'s own guard) had no way to ever actually
- * create a session even when an operator explicitly enabled it via
- * `VOICE_NATIVE_ROUTE_ENABLED`.
- *
- * Returns `undefined` -- the existing ASR/TTS path stays the only route --
- * unless BOTH a real transport factory is supplied (never constructed
- * here; see `transportFactory`'s own doc) AND an authorization token is
- * configured. Neither exists in any environment this worker runs in
- * today, so this always returns `undefined` there regardless of
- * `VOICE_NATIVE_ROUTE_ENABLED` -- exactly the same unconfigured/unverified
- * default `composeNativeVoiceRoute` and every other provider seam in this
- * worker already preserve.
+ * Builds the native speech-to-speech duplex session factory for either
+ * `openai_realtime` or `gemini_live` (`VOICE_NATIVE_PROVIDER`).
+ * Uses an injected `transportFactory` in tests or builds the real hosted Undici
+ * WebSocket transport via `createHostedNativeVoiceTransportFactory` when
+ * `hostedAccess` and provider credentials are supplied. Fails closed (`undefined`)
+ * when required credentials or transport access are absent.
  */
 export function composeNativeVoiceDuplexSessionFactory(
   config: NativeVoiceDuplexSessionFactoryConfig = {},
-): ((sessionId: string, fence: VoiceMediaOutputFence) => NativeAudioDuplexSession) | undefined {
+):
+  | ((
+      sessionId: string,
+      fence: VoiceMediaOutputFence,
+    ) => NativeAudioDuplexSession)
+  | undefined {
   const env = config.env ?? process.env;
-  const transportFactory = config.transportFactory;
-  if (!transportFactory) return undefined;
-  const token = env.VOICE_NATIVE_REALTIME_API_KEY?.trim();
+  const provider =
+    env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase() === "gemini_live"
+      ? "gemini_live"
+      : "openai_realtime";
+
+  if (provider === "gemini_live") {
+    const token = env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim();
+    const project = env.VOICE_NATIVE_GEMINI_PROJECT?.trim();
+    const location = env.VOICE_NATIVE_GEMINI_LOCATION?.trim() || "us-central1";
+    const modelId =
+      env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() || "gemini-live-2.5-flash";
+    const voice = env.VOICE_NATIVE_GEMINI_VOICE?.trim() || "Aoede";
+    if (!token || !project) return undefined;
+    const target: HostedNativeVoiceTarget = {
+      provider: "gemini_vertex",
+      modelId,
+      project,
+      location,
+      apiVersion: "v1beta1",
+    };
+    const transportFactory =
+      config.transportFactory ??
+      (config.hostedAccess
+        ? createHostedNativeVoiceTransportFactory(target, config.hostedAccess)
+        : undefined);
+    if (!transportFactory) return undefined;
+    const url = hostedNativeVoiceEndpoint(target);
+    return () =>
+      new GeminiLiveDuplexSession(transportFactory, {
+        url,
+        headers: { Authorization: `Bearer ${token}` },
+        model: `projects/${project}/locations/${location}/publishers/google/models/${modelId}`,
+        voice,
+      });
+  }
+
+  const token =
+    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
   if (!token) return undefined;
-  const url = env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
-  return (_sessionId: string, fence: VoiceMediaOutputFence) =>
-    new OpenAiRealtimeDuplexSession(
+  const target: HostedNativeVoiceTarget = {
+    provider: "openai",
+    modelId: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
+  };
+  const transportFactory =
+    config.transportFactory ??
+    (config.hostedAccess
+      ? createHostedNativeVoiceTransportFactory(target, config.hostedAccess)
+      : undefined);
+  if (!transportFactory) return undefined;
+  const url =
+    env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
+  const inputTranscriptionModel =
+    env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim();
+  return (_sessionId: string, fence: VoiceMediaOutputFence) => {
+    const session = new OpenAiRealtimeDuplexSession(
       transportFactory,
       url,
       token,
       NATIVE_VOICE_DUPLEX_PROFILE,
       { fence },
     );
+    if (inputTranscriptionModel)
+      session.configureInputTranscription(inputTranscriptionModel);
+    return session;
+  };
 }

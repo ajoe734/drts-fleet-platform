@@ -148,9 +148,87 @@ export function AiAssistPanel({
             <CanvasPill theme={theme} tone="neutral">
               {extractorLabel}
             </CanvasPill>
+            {draft.conversationMode && (
+              <CanvasPill
+                theme={theme}
+                tone={
+                  draft.conversationMode === "connected"
+                    ? "success"
+                    : draft.conversationMode === "handoff_wait" ||
+                        draft.conversationMode === "connecting"
+                      ? "warn"
+                      : "info"
+                }
+              >
+                {draft.conversationMode}
+                {draft.conversationMode === "connected" &&
+                draft.handoffMediaAcked
+                  ? " (media acked)"
+                  : ""}
+              </CanvasPill>
+            )}
+            {draft.conversationMode && (
+              <CanvasPill
+                theme={theme}
+                tone={
+                  draft.conversationMode === "connected"
+                    ? "success"
+                    : draft.conversationMode === "handoff_wait" ||
+                        draft.conversationMode === "connecting"
+                      ? "warn"
+                      : "info"
+                }
+              >
+                {draft.conversationMode}
+                {draft.conversationMode === "connected" &&
+                draft.handoffMediaAcked
+                  ? " (media acked)"
+                  : ""}
+              </CanvasPill>
+            )}
           </div>
         }
       >
+        {draft.authoritativeReceipts &&
+          draft.authoritativeReceipts.length > 0 && (
+            <div
+              data-callcenter-authoritative-receipts
+              style={{
+                marginBottom: 10,
+                padding: "8px 10px",
+                borderRadius: 6,
+                border: `1px solid ${theme.borderStrong}`,
+                background: theme.surfaceLo,
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                {copy.authoritativeReceiptsTitle}
+              </div>
+              <div style={{ display: "grid", gap: 4 }}>
+                {draft.authoritativeReceipts.map((r) => (
+                  <div
+                    key={r.operationRef}
+                    style={{
+                      fontSize: 12,
+                      display: "flex",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <CanvasPill
+                      theme={theme}
+                      tone={r.status === "succeeded" ? "success" : "warn"}
+                    >
+                      {r.effect}: {r.status}
+                    </CanvasPill>
+                    <span style={{ color: theme.textMuted }}>
+                      {r.resourceRef ?? r.operationRef}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         {blocking.length > 0 && (
           <div style={{ marginBottom: 8 }} data-callcenter-ai-assist-blocking>
             <CanvasBanner
@@ -389,6 +467,21 @@ export function HandoffQueueList({
               <span style={{ fontSize: 13, flex: "1 1 140px", minWidth: 0 }}>
                 {copy.reasons[item.reason] ?? item.reason}
               </span>
+              <CanvasPill
+                theme={theme}
+                tone={
+                  item.status === "connected"
+                    ? "success"
+                    : item.status === "handoff_wait" ||
+                        item.status === "connecting" ||
+                        item.status === "ringing"
+                      ? "warn"
+                      : "neutral"
+                }
+              >
+                {item.status}
+                {item.mediaAcked ? " · media acked" : ""}
+              </CanvasPill>
               <span style={{ color: theme.textMuted, fontSize: 12 }}>
                 {copy.queueWaiting(handoffWaitMinutes(item.enqueuedAt))}
               </span>

@@ -18,6 +18,7 @@ import type {
   IssueDriverDeviceInvitationCommand,
   RefreshDriverDeviceSessionCommand,
   RegisterDriverDeviceCommand,
+  RevokeDriverDeviceInvitationCommand,
   RevokeDriverDeviceBindingCommand,
 } from "@drts/contracts";
 
@@ -38,7 +39,6 @@ const SHORT_CODE_PATTERN = /^\d{6}$/;
 const ACTIVATION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 type DriverRegistrationProof =
-  | { kind: "legacy"; code: string; hash: string }
   | { kind: "short_code"; code: string; hash: string }
   | { kind: "activation_link"; hash: string };
 
@@ -110,18 +110,13 @@ export class DriverDeviceSessionService implements OnModuleInit {
     DriverRefreshFamilyRecord
   >();
 
-  private readonly invitationsByHash = new Map<
-    string,
-    DriverDeviceInvitationRecord
-  >();
-
   private inMemoryLockChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly jwtAuthService: JwtAuthService,
     private readonly driverProfileService: DriverProfileService,
     @Optional()
-    private readonly repository?: DriverDeviceSessionRepository,
+    private readonly repository: DriverDeviceSessionRepository = new DriverDeviceSessionRepository(),
     @Optional()
     private readonly regulatoryRegistryService?: RegulatoryRegistryService,
     @Optional()
@@ -130,49 +125,19 @@ export class DriverDeviceSessionService implements OnModuleInit {
 
   async onModuleInit() {
     await this.loadPersistedState();
-    this.seedDemoInvitations();
   }
 
-  async issueRegistrationInvitation(
-    command: IssueDriverDeviceInvitationCommand,
-  ): Promise<{
-    invitation: DriverDeviceInvitationRecord;
-    registrationCode: string;
-  }> {
+  async issueRegistrationInvitation(command: IssueDriverDeviceInvitationCommand) {
     const driverId = command.driverId.trim();
-    const registrationCode =
-      command.registrationCode?.trim() || createOpaqueToken("regcode");
-    const registrationCodeHash = this.hashToken(registrationCode);
-    const expiresInHours =
-      command.expiresInHours ?? DRIVER_INVITATION_EXPIRES_IN_HOURS;
-
-    const now = new Date();
-    const expiresAt = new Date(
-      now.getTime() + expiresInHours * 60 * 60 * 1000,
-    ).toISOString();
-
-    const invitation: DriverDeviceInvitationRecord = {
-      invitationId: createOpaqueToken("drvinv"),
-      driverId,
-      registrationCodeHash,
-      status: "pending",
-      expiresAt,
-      acceptedAt: null,
-      revokedAt: null,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    };
-
-    const saved = this.repository
-      ? await this.repository.saveInvitation(invitation)
-      : invitation;
-
-    this.invitationsByHash.set(saved.registrationCodeHash, saved);
-
-    return {
-      invitation: saved,
-      registrationCode,
-    };
+    const activationToken = randomBytes(32).toString("base64url");
+    const invitation = await this.repository.saveOnboardingInvitation(
+      this.createInvitation(
+        driverId,
+        activationToken,
+        command.expiresInHours ?? DRIVER_INVITATION_EXPIRES_IN_HOURS,
+      ),
+    );
+    return { invitation, activationToken };
   }
 
   async issueOnboardingInvitation(
@@ -192,41 +157,50 @@ export class DriverDeviceSessionService implements OnModuleInit {
         "A valid driver and mobile number are required for registration.",
       );
     }
-    if (!this.repository) {
-      throw new ApiRequestError(
-        503,
-        "DRIVER_ONBOARDING_UNAVAILABLE",
-        "New driver registration is temporarily unavailable.",
-      );
+    if (this.repository.isEnabled() && !executor) {
+      throw new Error("Driver onboarding requires the approval transaction");
     }
+
     const registrationCode = String(randomInt(1_000_000)).padStart(6, "0");
     const activationToken = randomBytes(32).toString("base64url");
-    const invitationId = `drvinv_${randomBytes(16).toString("hex")}`;
-    const now = Date.now();
-    const timestamp = new Date(now).toISOString();
     const invitation = await this.repository.saveOnboardingInvitation(
-      {
-        invitationId,
+      this.createInvitation(
         driverId,
-        registrationCodeHash: onboardingProofHash(
-          "code",
-          invitationId,
-          registrationCode,
-        ),
-        onboardingContactHash: onboardingProofHash("contact", mobile),
-        activationTokenHash: this.hashToken(activationToken),
-        status: "pending",
-        expiresAt: new Date(
-          now + DRIVER_INVITATION_EXPIRES_IN_HOURS * 60 * 60 * 1000,
-        ).toISOString(),
-        acceptedAt: null,
-        revokedAt: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      },
+        activationToken,
+        DRIVER_INVITATION_EXPIRES_IN_HOURS,
+        { code: registrationCode, mobile },
+      ),
       executor,
     );
     return { invitation, registrationCode, activationToken };
+  }
+
+  private createInvitation(
+    driverId: string,
+    activationToken: string,
+    expiresInHours: number,
+    manualRegistration?: { code: string; mobile: string },
+  ): DriverDeviceInvitationRecord {
+    const now = Date.now();
+    const timestamp = new Date(now).toISOString();
+    const invitationId = `drvinv_${randomBytes(16).toString("hex")}`;
+    return {
+      invitationId,
+      driverId,
+      registrationCodeHash: manualRegistration
+        ? onboardingProofHash("code", invitationId, manualRegistration.code)
+        : this.hashToken(`activation-only:${activationToken}`),
+      ...(manualRegistration && {
+        onboardingContactHash: onboardingProofHash("contact", manualRegistration.mobile),
+      }),
+      activationTokenHash: this.hashToken(activationToken),
+      status: "pending",
+      expiresAt: new Date(now + expiresInHours * 60 * 60 * 1000).toISOString(),
+      acceptedAt: null,
+      revokedAt: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
   }
 
   async canDeliverOnboardingInvitation(invitationId: string): Promise<boolean> {
@@ -262,60 +236,29 @@ export class DriverDeviceSessionService implements OnModuleInit {
     if (command.activationToken !== undefined) {
       if (
         !ACTIVATION_TOKEN_PATTERN.test(activationToken) ||
-        code ||
+        command.registrationCode !== undefined ||
         command.registrationContact !== undefined
       ) {
         throw invalidDriverRegistration();
       }
       return { kind: "activation_link", hash: this.hashToken(activationToken) };
     }
-    if (!code) {
-      throw new ApiRequestError(
-        400,
-        "FIELD_REQUIRED",
-        "registrationCode is required.",
-        { field: "registrationCode" },
-      );
-    }
-    if (command.registrationContact !== undefined) {
-      const mobile = normalizeDriverOnboardingMobile(
-        command.registrationContact,
-      );
-      if (!SHORT_CODE_PATTERN.test(code) || !mobile)
-        throw invalidDriverRegistration();
-      return {
-        kind: "short_code",
-        code,
-        hash: onboardingProofHash("contact", mobile),
-      };
-    }
-    return { kind: "legacy", code, hash: this.hashToken(code) };
+    const mobile = normalizeDriverOnboardingMobile(command.registrationContact);
+    if (!SHORT_CODE_PATTERN.test(code) || !mobile)
+      throw invalidDriverRegistration();
+    return {
+      kind: "short_code",
+      code,
+      hash: onboardingProofHash("contact", mobile),
+    };
   }
 
   private async findRegistrationInvitation(proof: DriverRegistrationProof) {
-    if (proof.kind === "activation_link") {
-      return this.repository?.findOnboardingInvitation({
-        activationTokenHash: proof.hash,
-      });
-    }
-    if (proof.kind === "short_code") {
-      return this.repository?.findOnboardingInvitation({
-        contactHash: proof.hash,
-      });
-    }
-    const stored =
-      (await this.repository?.findInvitationByCodeHash?.(proof.hash)) ??
-      this.invitationsByHash.get(proof.hash);
-    if (stored) return stored.activationTokenHash ? null : stored;
-    const driverId = this.driverProfileService.resolveProvisionableDriverId(
-      proof.code,
+    return this.repository.findOnboardingInvitation(
+      proof.kind === "activation_link"
+        ? { activationTokenHash: proof.hash }
+        : { contactHash: proof.hash },
     );
-    if (!driverId) return null;
-    const issued = await this.issueRegistrationInvitation({
-      driverId,
-      registrationCode: proof.code,
-    });
-    return issued.invitation;
   }
 
   private async verifyShortCode(
@@ -344,82 +287,80 @@ export class DriverDeviceSessionService implements OnModuleInit {
   }
 
   async revokeInvitation(
-    command: { registrationCode: string },
+    command: RevokeDriverDeviceInvitationCommand,
     allowedDriverId?: string,
   ): Promise<{ revoked: boolean }> {
-    const code = command.registrationCode.trim();
-    if (!code) return { revoked: false };
+    const token = typeof command.activationToken === "string" ? command.activationToken.trim() : "";
+    if (!token || !ACTIVATION_TOKEN_PATTERN.test(token)) return { revoked: false };
 
-    const hash = this.hashToken(code);
-    const invitation =
-      (await this.repository?.findInvitationByCodeHash?.(hash)) ??
-      this.invitationsByHash.get(hash) ??
-      undefined;
+    const hash = this.hashToken(token);
+    return this.runWithRegistrationLock({ regCodeHash: hash }, async () => {
+      const invitation = await this.repository.findOnboardingInvitation({
+        activationTokenHash: hash,
+      });
 
-    if (
-      allowedDriverId &&
-      invitation &&
-      invitation.driverId !== allowedDriverId
-    ) {
-      throw new ApiRequestError(
-        403,
-        "WORKLOAD_DRIVER_TARGET_DENIED",
-        "Driver provisioning grant does not allow this invitation.",
-      );
-    }
+      if (
+        allowedDriverId &&
+        invitation &&
+        invitation.driverId !== allowedDriverId
+      ) {
+        throw new ApiRequestError(
+          403,
+          "WORKLOAD_DRIVER_TARGET_DENIED",
+          "Driver provisioning grant does not allow this invitation.",
+        );
+      }
 
-    if (
-      !invitation ||
-      (invitation.status !== "pending" &&
-        invitation.status !== "used" &&
-        invitation.status !== "revoked")
-    ) {
-      return { revoked: false };
-    }
+      if (
+        !invitation ||
+        (invitation.status !== "pending" &&
+          invitation.status !== "used" &&
+          invitation.status !== "revoked")
+      ) {
+        return { revoked: false };
+      }
 
-    let newlyRevoked = false;
-    if (invitation.status !== "revoked") {
-      invitation.status = "revoked";
-      invitation.revokedAt = new Date().toISOString();
-      invitation.updatedAt = invitation.revokedAt;
+      await this.repository.lockDriverRegistrationScope?.(invitation.driverId);
+      if (invitation.status !== "revoked") {
+        invitation.status = "revoked";
+        invitation.revokedAt = new Date().toISOString();
+        invitation.updatedAt = invitation.revokedAt;
 
-      if (this.repository) {
         await this.repository.saveInvitation(invitation);
       }
-      this.invitationsByHash.set(hash, invitation);
-      newlyRevoked = true;
-    }
 
-    if (invitation.boundBindingId) {
-      const binding =
-        (await this.repository?.findBindingById?.(invitation.boundBindingId)) ??
-        this.bindingsById.get(invitation.boundBindingId);
-      if (binding) {
-        const revokedAt = invitation.revokedAt ?? new Date().toISOString();
-        await this.revokeBindingAndFamily(
-          invitation.boundBindingId,
-          revokedAt,
-          "INVITATION_REVOKED",
-        );
-        // Keep the driver profile's embedded binding summary in sync; it is
-        // read independently (e.g. isolation checks) from the IAM table, and
-        // was previously left stale by this path. Called unconditionally,
-        // same as the manual revoke() path: binding.status can already read
-        // "revoked" here from an earlier attempt that failed after mutating
-        // it but before this profile sync ran, so that flag cannot gate it.
-        await this.driverProfileService.prepareProfileAuthority?.(
-          binding.driverId,
-        );
-        this.driverProfileService.recordDeviceBindingRevocation(
-          binding.driverId,
-          invitation.boundBindingId,
-          revokedAt,
-          { actorId: binding.driverId, actorType: "system", tenantId: null },
-        );
+      if (invitation.boundBindingId) {
+        const binding =
+          (await this.repository?.findBindingById?.(invitation.boundBindingId)) ??
+          this.bindingsById.get(invitation.boundBindingId);
+        if (binding) {
+          const revokedAt = invitation.revokedAt ?? new Date().toISOString();
+          await this.revokeBindingAndFamily(
+            invitation.boundBindingId,
+            revokedAt,
+            "INVITATION_REVOKED",
+          );
+          // Keep the driver profile's embedded binding summary in sync; it is
+          // read independently (e.g. isolation checks) from the IAM table, and
+          // was previously left stale by this path. Called unconditionally,
+          // same as the manual revoke() path: binding.status can already read
+          // "revoked" here from an earlier attempt that failed after mutating
+          // it but before this profile sync ran, so that flag cannot gate it.
+          await this.driverProfileService.prepareProfileAuthority?.(
+            binding.driverId,
+          );
+          this.driverProfileService.recordDeviceBindingRevocation(
+            binding.driverId,
+            invitation.boundBindingId,
+            revokedAt,
+            { actorId: binding.driverId, actorType: "system", tenantId: null },
+          );
+        }
       }
-    }
 
-    return { revoked: newlyRevoked || invitation.status === "revoked" };
+
+      return { revoked: true };
+    });
   }
 
   async register(
@@ -518,10 +459,7 @@ export class DriverDeviceSessionService implements OnModuleInit {
       invitation.acceptedAt = nowIso;
       invitation.updatedAt = nowIso;
       invitation.boundBindingId = savedBinding.bindingId;
-      if (this.repository) {
-        await this.repository.saveInvitation(invitation);
-      }
-      this.invitationsByHash.set(invitation.registrationCodeHash, invitation);
+      await this.repository.saveInvitation(invitation);
 
       this.bindingsById.set(savedBinding.bindingId, savedBinding);
       this.activeBindingIdsByDeviceId.set(deviceId, savedBinding.bindingId);
@@ -1023,12 +961,6 @@ export class DriverDeviceSessionService implements OnModuleInit {
   private async runWithInMemoryRollbackGuard<T>(
     callback: () => Promise<T>,
   ): Promise<T> {
-    const invitationsSnapshot = new Map(
-      Array.from(this.invitationsByHash.entries(), ([key, value]) => [
-        key,
-        { ...value },
-      ]),
-    );
     const bindingsSnapshot = new Map(
       Array.from(this.bindingsById.entries(), ([key, value]) => [
         key,
@@ -1059,10 +991,6 @@ export class DriverDeviceSessionService implements OnModuleInit {
     try {
       return await callback();
     } catch (error) {
-      this.invitationsByHash.clear();
-      for (const [key, value] of invitationsSnapshot.entries()) {
-        this.invitationsByHash.set(key, value);
-      }
       this.bindingsById.clear();
       for (const [key, value] of bindingsSnapshot.entries()) {
         this.bindingsById.set(key, value);
@@ -1088,7 +1016,7 @@ export class DriverDeviceSessionService implements OnModuleInit {
   }
 
   private async runWithRegistrationLock<T>(
-    scope: { regCodeHash: string; deviceId: string },
+    scope: { regCodeHash: string; deviceId?: string },
     callback: () => Promise<T>,
   ): Promise<T> {
     const guardedCallback = () => this.runWithInMemoryRollbackGuard(callback);
@@ -1137,35 +1065,6 @@ export class DriverDeviceSessionService implements OnModuleInit {
       if (family) {
         this.refreshFamiliesByBindingId.set(binding.bindingId, family);
         this.refreshFamiliesByTokenHash.set(family.currentTokenHash, family);
-      }
-    }
-  }
-
-  private seedDemoInvitations() {
-    const defaultExpiry = new Date(
-      Date.now() + 365 * 24 * 60 * 60 * 1000,
-    ).toISOString();
-
-    const seeds = [
-      { driverId: "drv-demo-001", code: "demo-driver-code" },
-      { driverId: "drv-demo-001", code: "driver-demo-001" },
-    ];
-
-    for (const seed of seeds) {
-      const codeHash = this.hashToken(seed.code);
-      if (!this.invitationsByHash.has(codeHash)) {
-        const inv: DriverDeviceInvitationRecord = {
-          invitationId: createOpaqueToken("drvinv"),
-          driverId: seed.driverId,
-          registrationCodeHash: codeHash,
-          status: "pending",
-          expiresAt: defaultExpiry,
-          acceptedAt: null,
-          revokedAt: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-        this.invitationsByHash.set(codeHash, inv);
       }
     }
   }

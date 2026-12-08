@@ -319,9 +319,11 @@ describe("driver onboarding normal production release configuration", () => {
       expect(
         controller.androidAssociation()[0]!.target.sha256_cert_fingerprints,
       ).toEqual([first, other]);
-      expect(controller.appleAssociation().applinks.details[0]!.appIDs).toEqual(
-        [f.vars.PROD_DRIVER_ONBOARDING_IOS_APP_ID],
-      );
+      expect(JSON.parse(controller.appleAssociation())).toMatchObject({
+        applinks: {
+          details: [{ appIDs: [f.vars.PROD_DRIVER_ONBOARDING_IOS_APP_ID] }],
+        },
+      });
     } finally {
       process.env = previous;
     }

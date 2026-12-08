@@ -675,11 +675,10 @@ it.each([false, true])(
       (node) =>
         ts.isFunctionDeclaration(node) && node.name?.text === "registerDriver",
     );
+    const activationToken = "A".repeat(43);
     const locator = {
       selectOption: vi.fn(async () => undefined),
       click: vi.fn(async () => undefined),
-      fill: vi.fn(async () => undefined),
-      count: async () => 0,
       first: () => locator,
     };
     const registrationData = {
@@ -689,7 +688,7 @@ it.each([false, true])(
     };
     const invite = {
       status: () => 201,
-      json: async () => ({ data: { registrationCode: "synthetic-code" } }),
+      json: async () => ({ data: { activationToken } }),
     };
     const registered = {
       status: () => 201,
@@ -702,8 +701,6 @@ it.each([false, true])(
     };
     const driver = {
       goto: vi.fn(async () => undefined),
-      getByLabel: () => locator,
-      getByRole: () => locator,
       getByText: () => locator,
       waitForResponse: async () => registered,
     };
@@ -718,9 +715,7 @@ it.each([false, true])(
       value !== locator && value !== driver
         ? expect(value)
         : {
-            toBeVisible: async () => undefined,
-            toHaveCount: async () => undefined,
-            toHaveValue: async () => undefined,
+            not: { toHaveURL: async () => undefined },
             toHaveURL: async () => undefined,
           };
     const camel = sourceExpression(
@@ -744,5 +739,6 @@ it.each([false, true])(
       await expect(result).resolves.toEqual(session);
       expect(steps).toContain("Driver open jobs after registration");
     }
+    expect(driver.goto).toHaveBeenCalledWith(`${base}/driver-activate#token=${activationToken}`);
   },
 );

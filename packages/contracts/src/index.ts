@@ -935,7 +935,7 @@ export type RegisterDriverDeviceCommand = {
 } & (
   | {
       registrationCode: string;
-      registrationContact?: string;
+      registrationContact: string;
       activationToken?: never;
     }
   | {
@@ -1025,12 +1025,11 @@ export interface DriverDeviceBindingRecord {
 
 export interface IssueDriverDeviceInvitationCommand {
   driverId: string;
-  registrationCode?: string;
   expiresInHours?: number;
 }
 
 export interface RevokeDriverDeviceInvitationCommand {
-  registrationCode: string;
+  activationToken: string;
 }
 
 export interface TenantPartnerSummary {
@@ -3701,6 +3700,15 @@ export interface OwnedOrderRecord {
   // (`ops.phase1_owned_orders.aggregate_version`, a generated column derived
   // from this same field) treats a missing value as version 1.
   aggregateVersion?: number;
+  // Monotonic route version for an owned travel order with an active Driver
+  // task, materialized and bumped only when an ordinary booking edit changes
+  // route geometry on an assigned task (never on initial assignment, no-op,
+  // failed, or retried edits). Absent on unedited, legacy, or non-dispatched
+  // orders; mirrored atomically onto the paired Driver task's
+  // `routeRevision`/`routeHistory` in the same durable transaction so Driver
+  // task list/get and restricted order readback agree.
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   recordingId: string | null;
   reservationWindowStart: string | null;
   reservationWindowEnd: string | null;
@@ -4154,7 +4162,16 @@ export interface DispatchAssignmentRecord {
   updatedAt: string;
 }
 
+/** Immutable geometry for one same-task route revision; visits retain their original revision. */
+export interface WaypointRouteRevision {
+  revision: number;
+  waypoints: Array<
+    Pick<WaypointRecord, "sequence" | "label" | "address" | "lat" | "lng">
+  >;
+}
+
 export interface WaypointRecord {
+  routeRevision?: number;
   sequence: number;
   label: string;
   address: string;
@@ -4177,6 +4194,8 @@ export interface DriverTaskRecord extends Partial<DriverDeclaredSurnameSnapshot>
   vehicleId: string;
   sourcePlatform: string | null;
   routeProvided: boolean;
+  routeRevision?: number;
+  routeHistory?: WaypointRouteRevision[];
   waypoints: WaypointRecord[];
   status: DriverTaskStatus;
   acceptedAt: string | null;
@@ -4984,7 +5003,26 @@ export interface CallbackTaskRecord {
   callerPhone: string;
   agentId: string | null;
   linkedOrderId: string | null;
+  linkedOrderIds?: string[];
   linkedCaseNo: string | null;
+  linkedCaseNos?: string[];
+  voiceSessionId?: string | null;
+  conversationMode?:
+    | "active"
+    | "handoff_wait"
+    | "connecting"
+    | "human"
+    | "closing"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  voiceTaskReceipts?: Array<{
+    taskRef: string;
+    operationRef: string;
+    effect: string;
+    status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
+    resourceType: string | null;
+    resourceRef: string | null;
+  }>;
   dueAt: string;
   note: string | null;
   status: CallbackTaskStatus;
@@ -5020,7 +5058,26 @@ export interface CallSessionRecord {
   providerRecordingRef: string | null;
   recordingUrl: string | null;
   linkedOrderId: string | null;
+  linkedOrderIds?: string[];
   linkedCaseNo: string | null;
+  linkedCaseNos?: string[];
+  voiceSessionId?: string | null;
+  conversationMode?:
+    | "active"
+    | "handoff_wait"
+    | "connecting"
+    | "human"
+    | "closing"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  voiceTaskReceipts?: Array<{
+    taskRef: string;
+    operationRef: string;
+    effect: string;
+    status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
+    resourceType: string | null;
+    resourceRef: string | null;
+  }>;
   lastEtaQuotedMinutes: number | null;
   lastEtaQuotedAt: string | null;
   callbackTask: CallbackTaskRecord | null;
@@ -8035,6 +8092,7 @@ export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";
 export * from "./p5-fare-anomaly-admin";
 export * from "./unattended-voice";
+export * from "./voice-agent-tools";
 export * from "./voice-dialogue";
 export * from "./voice-callback-operations";
 export * from "./system-remediation";

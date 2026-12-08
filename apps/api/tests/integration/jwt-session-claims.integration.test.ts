@@ -260,7 +260,7 @@ describe("JWT Session Claims Integration", () => {
     );
 
     const registered = await driverDeviceSessionService.register({
-      registrationCode: "driver-demo-001",
+      activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
       deviceId: `driver-device-${randomUUID()}`,
       deviceLabel: "JWT Session Claims Integration",
     });

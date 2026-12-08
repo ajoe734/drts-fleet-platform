@@ -271,10 +271,13 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
             },
           });
         }
-        if (path.endsWith("/handoffs")) {
+        if (path.endsWith("/tool-executions")) {
           return jsonResponse(200, {
             data: {
-              results: [{ status: "queued", handoffId: "handoff-real-1" }],
+              tool: "request_handoff",
+              outcome: "ok",
+              data: { status: "queued", handoff_ref: "handoff-real-1" },
+              correlation_ref: "exec-1",
             },
           });
         }
@@ -344,8 +347,11 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
         (c.body as { scopes: string[] }).scopes.includes("handoff_request"),
     );
     expect(handoffCapabilityCall).toBeDefined();
-    const handoffCall = calls.find((c) => c.path.endsWith("/handoffs"));
-    expect(handoffCall?.body).toMatchObject({ inputEpoch: 1 });
+    const handoffCall = calls.find((c) => c.path.endsWith("/tool-executions"));
+    expect(handoffCall?.body).toMatchObject({
+      toolCall: { name: "request_handoff" },
+      trustedContext: { inputEpoch: 1 },
+    });
 
     // The engine still spoke its own emergency prompt (the real
     // `request_handoff` result does not change *that* -- see
@@ -466,10 +472,13 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
             },
           });
         }
-        if (path.endsWith("/handoffs")) {
+        if (path.endsWith("/tool-executions")) {
           return jsonResponse(200, {
             data: {
-              results: [{ status: "queued", handoffId: "handoff-real-2" }],
+              tool: "request_handoff",
+              outcome: "ok",
+              data: { status: "queued", handoff_ref: "handoff-real-2" },
+              correlation_ref: "exec-2",
             },
           });
         }
@@ -523,8 +532,11 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
         (c.body as { content?: unknown })?.content,
     );
     expect(snapshotCall?.body).toMatchObject({ inputEpoch: 1 });
-    const handoffCall = calls.find((c) => c.path.endsWith("/handoffs"));
-    expect(handoffCall?.body).toMatchObject({ inputEpoch: 1 });
+    const handoffCall = calls.find((c) => c.path.endsWith("/tool-executions"));
+    expect(handoffCall?.body).toMatchObject({
+      toolCall: { name: "request_handoff" },
+      trustedContext: { inputEpoch: 1 },
+    });
 
     expect(sentBinary.length).toBeGreaterThan(0);
   });
@@ -926,10 +938,13 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
             },
           });
         }
-        if (path.endsWith("/handoffs")) {
+        if (path.endsWith("/tool-executions")) {
           return jsonResponse(200, {
             data: {
-              results: [{ status: "queued", handoffId: "handoff-retry" }],
+              tool: "request_handoff",
+              outcome: "ok",
+              data: { status: "queued", handoff_ref: "handoff-retry" },
+              correlation_ref: "exec-retry",
             },
           });
         }
@@ -1132,33 +1147,13 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
             },
           });
         }
-        if (path.endsWith("/handoffs")) {
-          // AUDIT-VOICE-APPLICATION-REGRESSION-20261018: `resolve_location`
-          // now has real apps/api domain backing for any bound attachment
-          // (see `VoiceDomainToolPorts`), so the later final below ("你好",
-          // which the shared `OpenAiRealtimeFixtureAdapter` fixture's own
-          // fallback branch turns into a `resolve_location` proposal, not a
-          // handoff) now actually reaches this same first-party route --
-          // see .local/passenger-bureau-gap-correction-20261018/
-          // Voice-R4-exact-fetch-fixture-scope-coordination-20261018T205514Z.json
-          // for the coordinated scope grant covering this one branch.
-          // `results: []` (no candidates proposal even attempted) rather
-          // than a one-element real `resolve_location` result: this test's
-          // own trailing assertion (`sentBinary.length` > 0, unmodified --
-          // see the coordination grant's own hunk boundary) proves the
-          // point this test actually exists for ("a later final still
-          // reaches the provider instead of being wedged behind the first,
-          // now-aborted write"), and `VoiceDialogueEngine.turn` only speaks
-          // its own collection prompt when `results.length` is zero. A
-          // non-empty `results` array here would make this specific
-          // assertion fail for a reason orthogonal to what this test
-          // verifies (an empty `resolve_location` candidate list is itself
-          // a legitimate real outcome, but it still counts as "handled",
-          // producing no further prompt -- see `call-turn-coordinator.test.ts`'s
-          // own dedicated coverage of real resolve_location routing).
+        if (path.endsWith("/tool-executions")) {
           return jsonResponse(200, {
             data: {
-              results: [],
+              tool: "resolve_location",
+              outcome: "needs_input",
+              data: { candidates: [] },
+              correlation_ref: "exec-r4",
             },
           });
         }
@@ -1342,12 +1337,16 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
               },
             });
           }
-          if (path.endsWith("/handoffs")) {
+          if (path.endsWith("/tool-executions")) {
             return jsonResponse(200, {
               data: {
-                results: [
-                  { status: "queued", handoffId: "handoff-should-not-happen" },
-                ],
+                tool: "request_handoff",
+                outcome: "ok",
+                data: {
+                  status: "queued",
+                  handoff_ref: "handoff-should-not-happen",
+                },
+                correlation_ref: "exec-deny",
               },
             });
           }
@@ -1412,17 +1411,21 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
 
       asr.emitFinal("救命", "seg-1");
       await waitForHandoffCapability();
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
 
       (channel as unknown as EventEmitter).emit("close");
       releaseHandoffCapability();
       await waitForQueuedWork();
 
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
       expect(sentBinary).toHaveLength(0);
     });
 
-    it("sends no /handoffs request when a speech.started control frame arrives (barge-in) while the handoff capability call is still outstanding", async () => {
+    it("sends no /tool-executions request when a speech.started control frame arrives (barge-in) while the handoff capability call is still outstanding", async () => {
       const {
         calls,
         releaseHandoffCapability,
@@ -1435,7 +1438,9 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
 
       asr.emitFinal("救命", "seg-1");
       await waitForHandoffCapability();
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
 
       (channel as unknown as EventEmitter).emit(
         "message",
@@ -1445,12 +1450,14 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
       releaseHandoffCapability();
       await waitForQueuedWork();
 
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
       // Zero audio for the invalidated turn -- no laundered output either.
       expect(sentBinary).toHaveLength(0);
     });
 
-    it("sends no /handoffs request when the media-authority epoch advances (handoff/reconnect) while the handoff capability call is still outstanding", async () => {
+    it("sends no /tool-executions request when the media-authority epoch advances (handoff/reconnect) while the handoff capability call is still outstanding", async () => {
       const {
         binding,
         calls,
@@ -1464,13 +1471,17 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
 
       asr.emitFinal("救命", "seg-1");
       await waitForHandoffCapability();
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
 
       expect(composer.advanceMediaEpoch(binding.voiceSessionId)).toBe(2);
       releaseHandoffCapability();
       await waitForQueuedWork();
 
-      expect(calls.some((c) => c.path.endsWith("/handoffs"))).toBe(false);
+      expect(calls.some((c) => c.path.endsWith("/tool-executions"))).toBe(
+        false,
+      );
       expect(sentBinary).toHaveLength(0);
     });
 
@@ -1494,10 +1505,15 @@ describe("Trusted composition: real VoiceSessionComposer + VoiceCallTurnCoordina
           (c.body as { scopes: string[] }).scopes.includes("handoff_request"),
       );
       expect(handoffCapabilityCall?.hasSignal).toBe(true);
-      const handoffCall = calls.find((c) => c.path.endsWith("/handoffs"));
+      const handoffCall = calls.find((c) =>
+        c.path.endsWith("/tool-executions"),
+      );
       expect(handoffCall).toBeDefined();
       expect(handoffCall?.hasSignal).toBe(true);
-      expect(handoffCall?.body).toMatchObject({ inputEpoch: 1 });
+      expect(handoffCall?.body).toMatchObject({
+        toolCall: { name: "request_handoff" },
+        trustedContext: { inputEpoch: 1 },
+      });
       expect(sentBinary.length).toBeGreaterThan(0);
     });
   });

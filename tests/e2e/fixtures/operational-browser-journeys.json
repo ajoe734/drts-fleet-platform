@@ -197,7 +197,8 @@
           "method": "POST",
           "body": {
             "name": "Release acceptance driver",
-            "mobile": "0912345678",
+            "mobile": "0900000001",
+            "email": "operational-fleet-driver@reserved.invalid",
             "professionalDriverLicenseNo": "ACC-PDL-{{runId}}",
             "professionalDriverLicenseExpiry": "2029-12-31",
             "taxiDriverRegistrationNo": "ACC-TAXI-{{runId}}",
@@ -306,7 +307,8 @@
           "method": "POST",
           "body": {
             "name": "Release admin review driver",
-            "mobile": "0912345678",
+            "mobile": "0900000002",
+            "email": "operational-admin-driver@reserved.invalid",
             "professionalDriverLicenseNo": "ACC-ADMIN-PDL-{{runId}}",
             "professionalDriverLicenseExpiry": "2029-12-31",
             "taxiDriverRegistrationNo": "ACC-ADMIN-TAXI-{{runId}}",
@@ -551,7 +553,8 @@
         "method": "POST",
         "body": {
           "name": "C125 full family driver",
-          "mobile": "0912345679",
+          "mobile": "0900000003",
+          "email": "operational-c125-driver@reserved.invalid",
           "professionalDriverLicenseNo": "C125-PDL-{{runId}}",
           "professionalDriverLicenseExpiry": "2029-12-31",
           "taxiDriverRegistrationNo": "C125-TAXI-{{runId}}",

@@ -26,7 +26,11 @@
  */
 
 import type { NativeVoiceTruncationRecord } from "./types";
-import type { VoiceToolProposal } from "@drts/contracts";
+import type {
+  DurableApplicationEvent,
+  VoiceAgentToolCall,
+  VoiceToolExecutionResult,
+} from "@drts/contracts";
 
 // ---------------------------------------------------------------------------
 // Transport seam -- same shape as `TwmWebSocketLike`/`TwmWebSocketFactory`
@@ -101,6 +105,11 @@ export interface NativeVoiceAudioOutputDoneEvent {
   contentIndex: number;
 }
 
+export interface NativeVoiceInputSpeechEvent {
+  kind: "input_speech_started" | "input_speech_stopped";
+  itemId: string;
+}
+
 /** Emitted only when `NativeAudioDuplexSession.supportsInputTranscript` is
  * `true` for this session's configuration. */
 export interface NativeVoiceInputTranscriptEvent {
@@ -114,7 +123,7 @@ export interface NativeVoiceToolProposalEvent {
   responseId: string;
   itemId: string;
   callId: string;
-  proposal: VoiceToolProposal;
+  proposal: VoiceAgentToolCall;
 }
 
 export interface NativeVoiceUsageEvent {
@@ -176,6 +185,7 @@ export type NativeVoiceDuplexEvent =
   | NativeVoiceResponseStartedEvent
   | NativeVoiceAudioOutputEvent
   | NativeVoiceAudioOutputDoneEvent
+  | NativeVoiceInputSpeechEvent
   | NativeVoiceInputTranscriptEvent
   | NativeVoiceToolProposalEvent
   | NativeVoiceUsageEvent
@@ -194,6 +204,8 @@ export type NativeVoiceDuplexEvent =
 export interface NativeAudioDuplexSession {
   readonly candidateId: string;
   readonly supportsInputTranscript: boolean;
+  /** Provider server-VAD silence window (ms) that ends an input item, if known. */
+  readonly inputSilenceDurationMs?: number | undefined;
   connect(): Promise<void>;
   /** Closes the current transport (if any) and opens a fresh one via the
    * injected factory, re-sending this session's configuration. Fences every
@@ -204,6 +216,8 @@ export interface NativeAudioDuplexSession {
   commitInput(): void;
   clearInput(): void;
   requestResponse(): void;
+  submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
+  appendApplicationEvent?(event: DurableApplicationEvent): void;
   /** Rejects (without sending anything) a `responseId` that is not the
    * currently active response -- including when omitted and no response is
    * active -- instead of forwarding a stale cancellation to the transport. */
@@ -217,4 +231,49 @@ export interface NativeAudioDuplexSession {
   onEvent(listener: (event: NativeVoiceDuplexEvent) => void): () => void;
   isConnected(): boolean;
   isTerminated(): boolean;
+}
+
+/**
+ * VCS-CONTRACT-001: Causal utterance, response scheduler, and continuous
+ * duplex session interfaces shared across OpenAI Realtime, Gemini Live,
+ * and CallTurnCoordinator.
+ */
+export interface NativeVoiceInputUtteranceRef {
+  readonly utteranceRef: string;
+  readonly inputItemId: string;
+  readonly callerLegId: string;
+  readonly inputSequence: number;
+  readonly startedAfterPlaybackSeq: number;
+  readonly echoFiltered: boolean;
+  readonly audioSha256?: string | undefined;
+  readonly capturedAt: string;
+}
+
+export interface NativeVoiceCausalCallMetadata {
+  readonly connectionGeneration: number;
+  readonly responseId: string;
+  readonly itemId: string;
+  readonly callId: string;
+  readonly sourceUtteranceRefs: readonly string[];
+  readonly inputEpoch: number;
+  readonly lastProcessedInputSequence: number;
+}
+
+export interface NativeVoiceSessionSchedulerPort {
+  submitToolResultOnce(
+    callId: string,
+    connectionGeneration: number,
+    result: VoiceToolExecutionResult,
+  ): boolean;
+  scheduleResponse(
+    reason: "tool_batch_settled" | "application_event" | "barge_in_recovery",
+  ): void;
+  enqueueApplicationEvent(event: DurableApplicationEvent): void;
+}
+
+export interface VoiceAgentDuplexSession extends NativeAudioDuplexSession {
+  submitToolResult(callId: string, result: VoiceToolExecutionResult): void;
+  appendApplicationEvent(event: DurableApplicationEvent): void;
+  getConnectionGeneration(): number;
+  getLatestUtteranceRefs(): readonly NativeVoiceInputUtteranceRef[];
 }

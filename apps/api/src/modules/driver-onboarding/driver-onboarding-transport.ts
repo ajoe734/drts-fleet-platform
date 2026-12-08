@@ -5,8 +5,10 @@ import {
 import { createMailTransportFromEnv } from "../notification-delivery/smtp-mail.transport";
 import {
   createSmsPortFromEnv,
+  type MitakeSmsAdapter,
   type TwilioSmsAdapter,
-} from "../passenger-app/otp/twilio-sms.adapter";
+} from "../passenger-app/otp/sms.port";
+import { isSyntheticReviewMobile } from "../passenger-app/review-demo/review-demo.config";
 import type { DriverOnboardingChannel } from "./driver-onboarding-outbox.repository";
 
 export const DRIVER_ONBOARDING_TRANSPORT = Symbol(
@@ -23,6 +25,7 @@ export interface DriverOnboardingPayload {
 type SendOutcome =
   | { status: "accepted" }
   | { status: "delivered" }
+  | { status: "skipped"; reasonCode: "synthetic_recipient" }
   | { status: "failed"; reasonCode: string; retryable: boolean }
   | { status: "uncertain"; reasonCode: "acknowledgement_unknown" };
 
@@ -71,8 +74,12 @@ function acknowledgementUnknown(): SendOutcome {
 export class PlatformDriverOnboardingTransport implements DriverOnboardingTransport {
   constructor(
     private readonly mail: MailTransport | null,
-    private readonly sms: Pick<TwilioSmsAdapter, "sendDriverOnboarding">,
+    private readonly sms: Pick<
+      TwilioSmsAdapter | MitakeSmsAdapter,
+      "sendDriverOnboarding"
+    >,
     private readonly fromEmail: string,
+    private readonly skipSyntheticSms = false,
   ) {}
 
   send(
@@ -84,7 +91,7 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
     if (channel === "sms") {
       return this.sendSms(
         payload.recipient,
-        `DRTS 司機資格已核可。啟用 App ${message.link}\n手動驗證碼 ${payload.registrationCode}，限用一次，有效至 ${message.expiresAt}（台灣時間）。`,
+        `DRTS 司機資格已核可。啟用 App ${message.link}\n手動註冊請輸入車隊登記手機及六位數註冊碼 ${payload.registrationCode}，限用一次，有效至 ${message.expiresAt}（台灣時間）。`,
       );
     }
     return this.sendEmail(
@@ -155,6 +162,9 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
   }
 
   private async sendSms(recipient: string, body: string): Promise<SendOutcome> {
+    if (this.skipSyntheticSms && isSyntheticReviewMobile(recipient.trim())) {
+      return { status: "skipped", reasonCode: "synthetic_recipient" };
+    }
     const result = await this.sms.sendDriverOnboarding(recipient, body);
     if (result.status === "not_configured") return unavailable();
     if (result.status === "sent") {
@@ -202,5 +212,6 @@ export function createDriverOnboardingTransport(
     env.REMOTE_SMTP_FROM_EMAIL?.trim() ||
       env.NOTIFICATION_FROM_EMAIL?.trim() ||
       DEFAULT_FROM,
+    env.DRTS_ENV === "development",
   );
 }

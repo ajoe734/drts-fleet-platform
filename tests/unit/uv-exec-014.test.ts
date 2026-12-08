@@ -15,6 +15,7 @@ import type {
 import { VoiceEvidenceService } from "../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import type { VoiceCheckpointRepository } from "../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
 import type { VoiceBookingDraftService } from "../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
+import { VoiceBookingController } from "../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceConfirmationController } from "../../apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller";
 
 function snapshot() {
@@ -184,6 +185,10 @@ async function harness(method: "speech" | "dtmf" = "speech") {
     ) => work({ query }),
     findSessionById: async () => structuredClone(session),
     findIntentById: async () => structuredClone(intent),
+    findConfirmationById: async (id: string) =>
+      confirmation?.confirmationId === id
+        ? structuredClone(confirmation)
+        : null,
     findDraftRevision: async () => structuredClone(draft),
     findActiveConfirmation: async () =>
       confirmation &&
@@ -249,6 +254,7 @@ async function harness(method: "speech" | "dtmf" = "speech") {
     },
   });
   const plan = await service.beginReadback("credential", fence());
+  expect(plan.sessionVersion).toBe(session.sessionVersion);
   const playback = event("playback_completed", {
     readbackPlaybackId: plan.readbackPlaybackId,
     readbackScriptHash: plan.readbackScriptHash,
@@ -362,7 +368,7 @@ describe("UV-EXEC-014 deterministic readback", () => {
     expect(rendered.script).toContain("中山路1 2 3號");
     expect(rendered.script).toContain("0 9 8 7 6 5 4 3 2 1");
     expect(rendered.script).toContain("司機將聯絡乘車聯絡人");
-    expect(rendered.script).toContain("按 1");
+    expect(rendered.script).toContain("請直接說好或確認");
     const before = voiceSnapshotHash(s);
     s.bookingRequirements.luggageCount++;
     expect(voiceSnapshotHash(s)).not.toBe(before);
@@ -382,6 +388,75 @@ describe("UV-EXEC-014 deterministic readback", () => {
 });
 
 describe("UV-EXEC-014 speech/DTMF durable confirmation", () => {
+  it.each(["acknowledged", "acknowledgement lost"])(
+    "accepts the registered PBX checkpoint through the recorder route (%s)",
+    async (outcome) => {
+      const h = await harness("dtmf");
+      const claims = {
+        voiceSessionId: h.session.voiceSessionId,
+        servicePrincipalId: "recorder",
+        scopes: ["session_execute"],
+      };
+      const controller = Object.assign(
+        Object.create(VoiceBookingController.prototype),
+        {
+          voiceCapabilityGuard: { authenticate: vi.fn(async () => claims) },
+          voiceConfirmationService: h.service,
+        },
+      ) as VoiceBookingController;
+      const identity = {
+        actorType: "system",
+        principalId: "recorder",
+        scopes: ["voice:capability:issue"],
+      } as const;
+      const request = {
+        confirmationId: h.plan.confirmationId,
+        checkpointId: h.checkpoint.checkpointId,
+      };
+      const accept = (actor = identity, body = request) =>
+        controller.acceptPbxBookingConfirmation(
+          h.session.voiceSessionId,
+          actor as never,
+          "Bearer test",
+          body,
+        );
+
+      await expect(
+        accept({ ...identity, principalId: "foreign" } as never),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+      await expect(
+        accept(identity, { ...request, confirmationId: "model-supplied" }),
+      ).rejects.toMatchObject({ code: "VOICE_INVALID_RECORDING_CONFIRMATION" });
+      expect(h.reader.readTrusted).not.toHaveBeenCalled();
+      if (outcome === "acknowledgement lost") {
+        const original = h.service.accept.bind(h.service);
+        vi.spyOn(h.service, "accept").mockImplementationOnce(
+          async (...args) => {
+            await original(...args);
+            throw new Error("confirmation acknowledgement lost after commit");
+          },
+        );
+      }
+      const accepted = await accept();
+      expect(accepted.data).toEqual(request);
+      expect((await accept()).data).toEqual(request);
+      expect(h.confirmation().state).toBe("accepted");
+      expect(h.reader.readTrusted).toHaveBeenCalledTimes(
+        outcome === "acknowledged" ? 2 : 3,
+      );
+      expect(
+        h.query.mock.calls.filter(([sql]) =>
+          sql.startsWith("UPDATE voice.confirmation SET state = 'accepted'"),
+        ),
+      ).toHaveLength(1);
+      await expect(
+        accept(identity, { ...request, checkpointId: randomUUID() }),
+      ).rejects.toThrow();
+      h.reader.readTrusted.mockRejectedValueOnce(new Error("object missing"));
+      await expect(accept()).rejects.toThrow();
+    },
+  );
+
   it.each(["speech", "dtmf"] as const)(
     "accepts %s only after evidence retrieval and locked current snapshot validation",
     async (method) => {
@@ -415,7 +490,17 @@ describe("UV-EXEC-014 speech/DTMF durable confirmation", () => {
       await expect(h.accept()).rejects.toThrow();
     },
   );
-  it.each(["好", "對", "對，但是去別的地方", "確認叫車嗎？", "", "不要叫車"])(
+  it.each(["好", "對"])(
+    "accepts natural affirmative speech %s when readback completed and turn is clean",
+    async (text) => {
+      const h = await harness();
+      Object.assign(h.answer.payload as object, { text });
+      const receipt = await h.accept();
+      expect(receipt.confirmationMethod).toBe("speech");
+      expect(h.confirmation().state).toBe("accepted");
+    },
+  );
+  it.each(["對，但是去別的地方", "確認叫車嗎？", "", "不要叫車"])(
     "does not accept ambiguous/negative text %s",
     async (text) => {
       const h = await harness();

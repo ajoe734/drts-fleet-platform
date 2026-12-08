@@ -1,5 +1,9 @@
 # 無人語音叫車：Supervisor Execution Packet
 
+> **2026-12-07 目標設計更新：** 本文的「工作包所依據的有限服務範圍、語言入口與對話控制」不再作為新版語音客服的設計依據。
+> 已確認方向見 [SD-DP-20261207-001](../01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)，完整設計由[目標架構](../02-architecture/target-voice-customer-service-architecture.md)統一導覽。
+> 本文保留為原設計／原驗收的追溯；仍適用的 PBX、交易、去重、資料歸屬與稽核基礎繼續沿用。新文件不表示新版已實作或部署，原有通過紀錄也不等於新目標驗收通過。
+
 - 日期／任務族：2026-09-06／`UV-EXEC-*`；任務化交付：`UV-DISPATCH-001`。
 - 授權：[使用者要求任務化及執行的範圍](../01-decisions/SD-DP-20260906-013-unattended-voice-execution.md)。
 - 需求：[SA v0.2](../02-architecture/phase1-unattended-voice-booking-sa-20260906.md)；技術：[SD v0.2](../02-architecture/phase1-unattended-voice-booking-sd-20260906.md)；修正依據：[兩輪盤點](../02-architecture/phase1-unattended-voice-booking-two-pass-audit-20260906.md)。

@@ -1,5 +1,9 @@
 # DRTS 原生語音叫車、SIP 與 GCP 部署目標架構
 
+> **2026-12-07 目標設計更新：** 本文的「對話入口、工具清單／結果回送、確認與轉接控制權時點」不再作為新版語音客服的設計依據。
+> 已確認方向見 [SD-DP-20261207-001](../01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)，完整設計由[目標架構](../02-architecture/target-voice-customer-service-architecture.md)統一導覽。
+> 本文保留為原設計／原驗收的追溯；仍適用的 PBX、交易、去重、資料歸屬與稽核基礎繼續沿用。新文件不表示新版已實作或部署，原有通過紀錄也不等於新目標驗收通過。
+
 - 文件代號：UV-ADR-20261130-001
 - 日期：2026-11-30
 - 狀態：Proposed；待電信商 handoff、供應商 live API 與端到端驗收

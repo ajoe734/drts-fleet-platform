@@ -3,6 +3,9 @@ import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
   bookingRequirementsSchema,
   type BookingQualification,
+  type TrustedExecutionContext,
+  type VoiceConfirmationDecision,
+  type VoiceToolErrorCode,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
@@ -12,6 +15,7 @@ import {
   type VoiceIntentRecord,
   type VoiceDraftRevisionRecord,
   type VoiceConfirmationRecord,
+  type VoiceProposalRecord,
 } from "./voice-booking.repository";
 import {
   VoiceBookingDraftService,
@@ -52,6 +56,11 @@ export interface ReadbackPlan {
   templateVersion: "zh-TW-booking-v1";
   expectedDigit: "1";
   expiresAt: string;
+  /** Older stored plans predate the version bound at canonical preparation. */
+  sessionVersion?: number;
+  mediaEpoch?: number;
+  controlSequence?: number;
+  preparedAt?: string;
 }
 export class VoiceConfirmationError extends ApiRequestError {
   constructor(message: string) {
@@ -119,8 +128,10 @@ export function renderVoiceReadback(
   ) as unknown as BookingQualification;
   requireGate(
     q.runtimeProfileCode === "ordinary_taxi" &&
-      q.serviceProductCode === "taxi_realtime" &&
-      q.timingMode === "on_demand" &&
+      ((q.serviceProductCode === "taxi_realtime" &&
+        q.timingMode === "on_demand") ||
+        (q.serviceProductCode === "taxi_reservation" &&
+          q.timingMode === "scheduled")) &&
       q.timeZone === "Asia/Taipei",
     "Unsupported product",
   );
@@ -168,7 +179,9 @@ export function renderVoiceReadback(
     minute: "2-digit",
     hourCycle: "h23",
   }).format(new Date(q.requestedAt));
-  const script = `請確認本次一般計程車即時叫車：台北時間 ${text(date)}，上車地點 ${location(q.pickup)}，目的地 ${location(q.dropoff)}。乘客 ${r.passengerCount} 位，行李 ${r.luggageCount} 件，${r.luggageSize === "standard" ? "標準" : "超規"}尺寸，特殊需求 ${r.requiredCapabilities.map((c) => (c === "wheelchair" ? "輪椅" : "兒童座椅")).join("、") || "無"}。代叫聯絡人 ${contact(r.bookerContact)}，乘車聯絡人 ${contact(r.passengerContact)}。司機將聯絡${r.driverContactRole === "booker" ? "代叫聯絡人" : "乘車聯絡人"}。上車備註：${snapshot.pickupNotes ? text(snapshot.pickupNotes) : "無"}。若資料正確且要叫車，請說「確認叫車」或在回讀結束後按 1；需要更正請直接說明。`;
+  const bookingKindLabel =
+    q.timingMode === "scheduled" ? "一般計程車預約叫車" : "一般計程車即時叫車";
+  const script = `請確認本次${bookingKindLabel}：台北時間 ${text(date)}，上車地點 ${location(q.pickup)}，目的地 ${location(q.dropoff)}。乘客 ${r.passengerCount} 位，行李 ${r.luggageCount} 件，${r.luggageSize === "standard" ? "標準" : "超規"}尺寸，特殊需求 ${r.requiredCapabilities.map((c) => (c === "wheelchair" ? "輪椅" : "兒童座椅")).join("、") || "無"}。代叫聯絡人 ${contact(r.bookerContact)}，乘車聯絡人 ${contact(r.passengerContact)}。司機將聯絡${r.driverContactRole === "booker" ? "代叫聯絡人" : "乘車聯絡人"}。上車備註：${snapshot.pickupNotes ? text(snapshot.pickupNotes) : "無"}。若資料正確且要叫車，請直接說好或確認；需要更正請直接說明。`;
   return {
     script,
     readbackScriptHash: hash(script),
@@ -296,6 +309,10 @@ export class VoiceConfirmationService {
         confirmationId: randomUUID(),
         readbackPlaybackId: randomUUID(),
         snapshotHash: s.draft.snapshotHash,
+        sessionVersion: s.session.sessionVersion + 1,
+        mediaEpoch: f.controlCutoff.mediaEpoch,
+        controlSequence: f.controlCutoff.controlSequence,
+        preparedAt: new Date().toISOString(),
         expiresAt: new Date(
           Math.min(
             Date.now() + 120_000,
@@ -333,6 +350,96 @@ export class VoiceConfirmationService {
       await this.state(s, "readback_playing");
       return plan;
     });
+  }
+
+  async acceptRegisteredPbxCheckpoint(
+    credential: string,
+    voiceSessionId: string,
+    input: { confirmationId: string; checkpointId: string },
+  ): Promise<{ confirmationId: string; checkpointId: string }> {
+    const { confirmationId, checkpointId } = input;
+    requireGate(
+      this.access && credential.trim(),
+      "Confirmation adapter unavailable",
+    );
+    const authority = await this.access.authorize(credential, voiceSessionId);
+    const readFence = async () => {
+      const session = await this.repository.findSessionById(voiceSessionId);
+      const confirmation =
+        await this.repository.findConfirmationById(confirmationId);
+      requireGate(
+        session &&
+          confirmation?.voiceSessionId === voiceSessionId &&
+          session.leaseEpoch === authority.leaseEpoch &&
+          session.resourceScopeId === authority.resourceScopeId &&
+          session.providerAccountId === authority.providerAccountId &&
+          confirmation.leaseEpoch === session.leaseEpoch,
+        "Confirmation authority is stale",
+      );
+      const fence: ConfirmationFence = {
+        voiceSessionId,
+        intentId: confirmation.intentId,
+        sessionVersion: session.sessionVersion,
+        draftVersion: confirmation.draftVersion,
+        inputEpoch: session.inputEpoch,
+        leaseEpoch: session.leaseEpoch,
+        controlCutoff: {
+          mediaEpoch: confirmation.mediaEpoch,
+          controlSequence: session.lastAppliedControlSequence,
+        },
+      };
+      return { fence, session, confirmation };
+    };
+    const requireAccepted = async (
+      current: Awaited<ReturnType<typeof readFence>>,
+    ) => {
+      const checkpoint = await this.evidence.requireCheckpoint(
+        credential,
+        current.session.callId,
+        checkpointId,
+      );
+      await this.locked(current.fence, authority, async (locked) => {
+        const confirmed = locked.confirmation;
+        requireGate(
+          confirmed?.state === "accepted" &&
+            confirmed.confirmationId === confirmationId &&
+            checkpoint.checkpointId === checkpointId &&
+            confirmed.recordingCheckpointId === checkpoint.checkpointId &&
+            confirmed.inputEpoch === current.fence.inputEpoch &&
+            confirmed.mediaEpoch === current.fence.controlCutoff.mediaEpoch &&
+            confirmed.controlSequence ===
+              current.fence.controlCutoff.controlSequence &&
+            object(confirmed.evidence).checkpointManifestHash ===
+              checkpoint.manifestHash &&
+            Date.parse(confirmed.expiresAt) > Date.now(),
+          "Accepted checkpoint is no longer current",
+        );
+        await this.cutoff(locked, current.fence);
+      });
+    };
+    const current = await readFence();
+    if (current.confirmation.state === "accepted") {
+      await requireAccepted(current);
+    } else {
+      try {
+        await this.accept(credential, {
+          ...current.fence,
+          confirmationId,
+          checkpointId,
+        });
+      } catch (error) {
+        // A lost acknowledgement or concurrent request is recoverable only
+        // by reading the same accepted confirmation and immutable checkpoint.
+        const observed = await readFence();
+        if (
+          observed.confirmation.state !== "accepted" ||
+          observed.confirmation.recordingCheckpointId !== checkpointId
+        )
+          throw error;
+        await requireAccepted(observed);
+      }
+    }
+    return { confirmationId, checkpointId };
   }
 
   /** Download/checksum/ledger verification occurs outside the database lock;
@@ -456,26 +563,30 @@ export class VoiceConfirmationService {
         "New input after affirmation",
       );
       let proof: Record<string, unknown>;
-      if (answer.method === "speech") {
+      if (answer.method === "speech" || answer.method === "speech_llm") {
         requireGate(
-          affirmation.eventType === "asr_final" &&
+          (affirmation.eventType === "asr_final" ||
+            affirmation.eventType === "speech_llm_confirm") &&
             spoken.isFinal === true &&
             spoken.vadPassed === true &&
             spoken.echoDetected === false &&
             spoken.competingSpeech === false &&
             spoken.sourceAttribution === "passenger" &&
-            spoken.intent === "confirm_booking" &&
+            (spoken.intent === "confirm_booking" ||
+              spoken.intent === "confirm_proposal") &&
             typeof spoken.turnId === "string" &&
             /^[0-9a-f-]{36}$/i.test(spoken.turnId),
           "Untrusted or ambiguous speech",
         );
-        requireGate(
-          typeof spoken.text === "string" &&
-            /^(確認叫車|請幫我叫車|我要叫車|confirm booking|book the taxi)[。.!！]?$/i.test(
-              spoken.text.trim(),
-            ),
-          "Explicit booking consent required",
-        );
+        if (spoken.intent === "confirm_booking") {
+          requireGate(
+            typeof spoken.text === "string" &&
+              /^(確認叫車|請幫我叫車|我要叫車|好|好的|對|沒錯|可以|按呢就好|confirm booking|book the taxi)[。.!！]?$/i.test(
+                spoken.text.trim(),
+              ),
+            "Explicit booking consent required",
+          );
+        }
         proof = { turnId: spoken.turnId, finalEventId: affirmation.eventId };
       } else {
         requireGate(
@@ -677,5 +788,427 @@ export class VoiceConfirmationService {
       "UPDATE voice.session SET confirmation_state = $2, pending_input = $3, session_version = session_version + 1 WHERE voice_session_id = $1",
       [s.session.voiceSessionId, state, pending],
     );
+  }
+
+  /**
+   * Presents an authoritative proposal summary for natural voice confirmation
+   * across all 8 proposal effects. Enforces at most one active confirmation
+   * slot per session and rejects waiting-mode non-callback proposals.
+   */
+  async presentProposalConfirmation(input: {
+    voiceSessionId: string;
+    proposalRef: string;
+    trustedContext: TrustedExecutionContext;
+  }): Promise<
+    | {
+        ok: true;
+        confirmationId: string;
+        readbackPlaybackId: string;
+        proposal: VoiceProposalRecord;
+      }
+    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+  > {
+    return this.repository.withTransaction(async (tx) => {
+      await tx.query(
+        "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+        [input.voiceSessionId],
+      );
+      const session = await this.repository.findSessionById(
+        input.voiceSessionId,
+        tx,
+      );
+      if (
+        !session ||
+        session.dialogState === "closed" ||
+        session.controlOwner !== "ai" ||
+        session.leaseEpoch !== input.trustedContext.leaseEpoch
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "Session owner or lease changed.",
+        };
+      }
+      const proposal = await this.repository.findProposalByRef(
+        input.proposalRef,
+        tx,
+      );
+      if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: "Proposal is not accessible in this session.",
+        };
+      }
+      if (
+        session.conversationMode === "handoff_wait" &&
+        proposal.effect !== "schedule_callback"
+      ) {
+        return {
+          ok: false,
+          errorCode: "HANDOFF_WAIT_ACTIVE",
+          message:
+            "Only callback confirmation is permitted while waiting for a human agent.",
+        };
+      }
+      if (
+        proposal.status === "invalidated" ||
+        proposal.status === "expired" ||
+        proposal.status === "consumed" ||
+        Date.parse(proposal.expiresAt) <= Date.now()
+      ) {
+        return {
+          ok: false,
+          errorCode: "PROPOSAL_EXPIRED",
+          message:
+            "Proposal expired or was superseded; re-prepare before confirming.",
+        };
+      }
+
+      // Invalidate any prior active confirmation slot for a different proposal
+      await tx.query(
+        `UPDATE voice.confirmation
+         SET state = 'invalidated'
+         WHERE voice_session_id = $1
+           AND state IN ('readback_playing', 'awaiting_answer')`,
+        [input.voiceSessionId],
+      );
+
+      const confirmationId = randomUUID();
+      const readbackPlaybackId = randomUUID();
+      const intent = await this.repository.findIntentById(
+        proposal.intentId,
+        tx,
+      );
+      const draftVersion = intent?.currentDraftVersion ?? 0;
+
+      // Ensure draft_revision row exists for FK if intent came from non-booking proposal
+      if (draftVersion === 0) {
+        await tx.query(
+          `INSERT INTO voice.draft_revision (
+             intent_id, draft_version, slots, validation_refs, canonical_snapshot, snapshot_hash
+           ) VALUES ($1, 0, '{}'::jsonb, '[]'::jsonb, $2::jsonb, $3)
+           ON CONFLICT (intent_id, draft_version) DO NOTHING`,
+          [
+            proposal.intentId,
+            JSON.stringify({
+              proposalRef: proposal.proposalRef,
+              effect: proposal.effect,
+            }),
+            proposal.payloadHash,
+          ],
+        );
+      }
+
+      await tx.query(
+        `INSERT INTO voice.confirmation (
+           confirmation_id, voice_session_id, intent_id, draft_version, action,
+           confirmation_method, snapshot_hash, readback_playback_id, input_epoch,
+           media_epoch, control_sequence, lease_epoch, evidence, state, expires_at,
+           proposal_id, confirmation_purpose, playback_generation
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           'speech_llm', $6, $7, $8,
+           0, $9, $10, $11::jsonb, 'readback_playing', $12,
+           $13, $14, $15
+         )`,
+        [
+          confirmationId,
+          input.voiceSessionId,
+          proposal.intentId,
+          draftVersion,
+          proposal.effect,
+          proposal.payloadHash,
+          readbackPlaybackId,
+          input.trustedContext.inputEpoch,
+          input.trustedContext.lastProcessedInputSequence,
+          input.trustedContext.leaseEpoch,
+          JSON.stringify({
+            proposalRef: proposal.proposalRef,
+            proposalVersion: proposal.proposalVersion,
+            effect: proposal.effect,
+            readbackVersion: proposal.readbackVersion,
+            authoritativeReadback: proposal.authoritativeReadback,
+          }),
+          proposal.expiresAt,
+          proposal.proposalId,
+          proposal.confirmationPurpose,
+          input.trustedContext.providerConnectionGeneration,
+        ],
+      );
+
+      await this.repository.updateProposalStatus(
+        proposal.proposalId,
+        "awaiting_confirmation",
+        tx,
+      );
+      await tx.query(
+        `UPDATE voice.session
+         SET confirmation_state = 'readback_playing',
+             active_confirmation_id = $2,
+             session_version = session_version + 1
+         WHERE voice_session_id = $1`,
+        [input.voiceSessionId, confirmationId],
+      );
+
+      const updatedProposal =
+        (await this.repository.findProposalByRef(input.proposalRef, tx)) ??
+        proposal;
+      return {
+        ok: true,
+        confirmationId,
+        readbackPlaybackId,
+        proposal: updatedProposal,
+      };
+    });
+  }
+
+  async markProposalReadbackCompleted(input: {
+    voiceSessionId: string;
+    confirmationId: string;
+    playbackSequence: number;
+    playbackGeneration: number;
+  }): Promise<boolean> {
+    return this.repository.withTransaction(async (tx) => {
+      const updated = await tx.query(
+        `UPDATE voice.confirmation
+         SET state = 'awaiting_answer',
+             armed_after_playback_seq = $3,
+             playback_generation = $4
+         WHERE confirmation_id = $1
+           AND voice_session_id = $2
+           AND state = 'readback_playing'
+         RETURNING confirmation_id`,
+        [
+          input.confirmationId,
+          input.voiceSessionId,
+          input.playbackSequence,
+          input.playbackGeneration,
+        ],
+      );
+      if (updated.rows.length === 0) return false;
+      await tx.query(
+        `UPDATE voice.session
+         SET confirmation_state = 'awaiting_answer',
+             session_version = session_version + 1
+         WHERE voice_session_id = $1`,
+        [input.voiceSessionId],
+      );
+      return true;
+    });
+  }
+
+  /**
+   * Adjudicates the model's semantic decision (`confirm`, `reject`, `correct`,
+   * `unclear`) against the single active confirmation slot, causal utterance
+   * provenance, input epoch freshness, and proposal version/purpose.
+   */
+  async respondToProposalConfirmation<T = undefined>(input: {
+    voiceSessionId: string;
+    proposalRef: string;
+    decision: VoiceConfirmationDecision;
+    trustedContext: TrustedExecutionContext;
+    onConfirmed?: (
+      tx: VoiceQueryExecutor,
+      proposal: VoiceProposalRecord,
+      confirmationId: string,
+    ) => Promise<T>;
+  }): Promise<
+    | {
+        ok: true;
+        status: "accepted" | "rejected" | "corrected" | "unclear";
+        confirmationId: string;
+        proposal: VoiceProposalRecord;
+        executionResult?: T;
+      }
+    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+  > {
+    return this.repository.withTransaction(async (tx) => {
+      await tx.query(
+        "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+        [input.voiceSessionId],
+      );
+      const session = await this.repository.findSessionById(
+        input.voiceSessionId,
+        tx,
+      );
+      if (
+        !session ||
+        session.dialogState === "closed" ||
+        session.controlOwner !== "ai" ||
+        session.leaseEpoch !== input.trustedContext.leaseEpoch
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "Session control owner or lease changed.",
+        };
+      }
+      const proposal = await this.repository.findProposalByRef(
+        input.proposalRef,
+        tx,
+      );
+      if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: "Proposal is not accessible in this session.",
+        };
+      }
+      if (
+        session.conversationMode === "handoff_wait" &&
+        proposal.effect !== "schedule_callback"
+      ) {
+        return {
+          ok: false,
+          errorCode: "HANDOFF_WAIT_ACTIVE",
+          message:
+            "Waiting for human handoff; cancel handoff before executing non-callback actions.",
+        };
+      }
+      if (Date.parse(proposal.expiresAt) <= Date.now()) {
+        await this.repository.updateProposalStatus(
+          proposal.proposalId,
+          "expired",
+          tx,
+        );
+        return {
+          ok: false,
+          errorCode: "PROPOSAL_EXPIRED",
+          message: "Proposal expired before confirmation.",
+        };
+      }
+
+      const active = await this.repository.findActiveSessionConfirmation(
+        input.voiceSessionId,
+        tx,
+      );
+      if (
+        !active ||
+        active.proposalId !== proposal.proposalId ||
+        active.confirmationPurpose !== proposal.confirmationPurpose
+      ) {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_NOT_ARMED",
+          message: "This proposal is not the active confirmation target.",
+        };
+      }
+
+      if (input.decision === "unclear") {
+        return {
+          ok: true,
+          status: "unclear",
+          confirmationId: active.confirmationId,
+          proposal,
+        };
+      }
+
+      if (input.decision === "reject" || input.decision === "correct") {
+        await tx.query(
+          `UPDATE voice.confirmation
+           SET state = 'invalidated', decision = $2,
+               source_utterance_refs = $3::jsonb
+           WHERE confirmation_id = $1`,
+          [
+            active.confirmationId,
+            input.decision,
+            JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+          ],
+        );
+        await this.repository.updateProposalStatus(
+          proposal.proposalId,
+          input.decision === "correct" ? "invalidated" : "prepared",
+          tx,
+        );
+        await tx.query(
+          `UPDATE voice.session
+           SET confirmation_state = 'invalidated',
+               active_confirmation_id = NULL,
+               session_version = session_version + 1
+           WHERE voice_session_id = $1`,
+          [input.voiceSessionId],
+        );
+        return {
+          ok: true,
+          status: input.decision === "correct" ? "corrected" : "rejected",
+          confirmationId: active.confirmationId,
+          proposal,
+        };
+      }
+
+      // decision === "confirm": enforce readback completed, causal utterance,
+      // and no newer caller input arrived before acceptance.
+      if (active.state === "readback_playing") {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_NOT_ARMED",
+          message: "Authoritative summary playback has not finished yet.",
+        };
+      }
+      if (active.state !== "awaiting_answer") {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_NOT_ARMED",
+          message: "Confirmation slot is not awaiting an answer.",
+        };
+      }
+      if (input.trustedContext.sourceUtteranceRefs.length === 0) {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+          message:
+            "Caller speech source reference is missing for confirmation.",
+        };
+      }
+      if (
+        session.pendingInput ||
+        input.trustedContext.inputEpoch < session.inputEpoch
+      ) {
+        return {
+          ok: false,
+          errorCode: "NEWER_INPUT_PENDING",
+          message: "A newer caller utterance arrived before confirmation.",
+        };
+      }
+
+      const confirmedAt = new Date().toISOString();
+      await tx.query(
+        `UPDATE voice.confirmation
+         SET state = 'consumed',
+             decision = 'confirm',
+             source_utterance_refs = $2::jsonb,
+             confirmed_at = $3
+         WHERE confirmation_id = $1`,
+        [
+          active.confirmationId,
+          JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+          confirmedAt,
+        ],
+      );
+      await this.repository.updateProposalStatus(
+        proposal.proposalId,
+        "consumed",
+        tx,
+      );
+      await tx.query(
+        `UPDATE voice.session
+         SET confirmation_state = 'consumed',
+             active_confirmation_id = NULL,
+             session_version = session_version + 1
+         WHERE voice_session_id = $1`,
+        [input.voiceSessionId],
+      );
+      const executionResult = input.onConfirmed
+        ? await input.onConfirmed(tx, proposal, active.confirmationId)
+        : undefined;
+      return {
+        ok: true,
+        status: "accepted",
+        confirmationId: active.confirmationId,
+        proposal,
+        ...(executionResult !== undefined ? { executionResult } : {}),
+      };
+    });
   }
 }
