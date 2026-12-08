@@ -90,6 +90,7 @@ env:
   DEV_GCP_CHANNEL_PARTNER_PORTAL_SERVICE: ${{ vars.DEV_GCP_CHANNEL_PARTNER_PORTAL_SERVICE }}
   DEV_GCP_PASSENGER_APP_SERVICE: ${{ vars.DEV_GCP_PASSENGER_APP_SERVICE }}
   DEV_GCP_AGENCY_PORTAL_SERVICE: ${{ vars.DEV_GCP_AGENCY_PORTAL_SERVICE }}
+  DEV_GCP_VOICE_MEDIA_WORKER_SERVICE: ${{ vars.DEV_GCP_VOICE_MEDIA_WORKER_SERVICE }}
   DEV_GCP_MIGRATION_JOB: ${{ vars.DEV_GCP_MIGRATION_JOB }}
   DEV_API_ALLOW_UNAUTHENTICATED: ${{ vars.DEV_API_ALLOW_UNAUTHENTICATED }}
   DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED: ${{ vars.DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED }}
@@ -168,6 +169,7 @@ jobs:
       agency_portal_service: ${{ steps.resolve.outputs.agency_portal_service }}
       partner_booking_service: ${{ steps.resolve.outputs.partner_booking_service }}
       partner_booking_entry_slug: ${{ steps.resolve.outputs.partner_booking_entry_slug }}
+      voice_media_worker_service: ${{ steps.resolve.outputs.voice_media_worker_service }}
       migration_job: ${{ steps.resolve.outputs.migration_job }}
       api_exposure_flag: ${{ steps.resolve.outputs.api_exposure_flag }}
       platform_admin_exposure_flag: ${{ steps.resolve.outputs.platform_admin_exposure_flag }}
@@ -278,6 +280,7 @@ jobs:
             echo "::error::Set DEV_PARTNER_BOOKING_ENTRY_SLUG to the active persisted Partner entry before deployment."
             exit 1
           fi
+          voice_media_worker_service="$(pick "${DEV_GCP_VOICE_MEDIA_WORKER_SERVICE:-}" "" "drts-dev-voice-media-worker")"
           migration_job="$(pick "${DEV_GCP_MIGRATION_JOB:-}" "" "drts-migrate")"
 
           assert_exact_active_service() {
@@ -302,6 +305,10 @@ jobs:
           assert_exact_active_service passenger-app-web "$passenger_app_service" "drts-dev-passenger-app-web"
           assert_exact_active_service agency-portal-web "$agency_portal_service" "drts-dev-agency-portal-web"
           assert_exact_active_service partner-booking-web "$partner_booking_service" "drts-dev-partner-booking-web"
+          if [[ "$voice_media_worker_service" != "drts-dev-voice-media-worker" ]]; then
+            echo "::error::Resolved voice-media-worker target ${voice_media_worker_service} is outside the reviewed dev worker inventory; expected drts-dev-voice-media-worker. Service-target changes require a reviewed workflow update."
+            exit 1
+          fi
 
           api_exposure_flag="$(exposure_flag "${DEV_API_ALLOW_UNAUTHENTICATED:-}" false)"
           platform_admin_exposure_flag="$(exposure_flag "${DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED:-}" false)"
@@ -443,6 +450,7 @@ jobs:
           emit agency_portal_service "$agency_portal_service"
           emit partner_booking_service "$partner_booking_service"
           emit partner_booking_entry_slug "$partner_booking_entry_slug"
+          emit voice_media_worker_service "$voice_media_worker_service"
           emit migration_job "$migration_job"
           emit api_exposure_flag "$api_exposure_flag"
           emit platform_admin_exposure_flag "$platform_admin_exposure_flag"
@@ -474,7 +482,7 @@ jobs:
     # Migration still waits for every image to succeed.
     strategy:
       fail-fast: false
-      max-parallel: 13
+      max-parallel: 14
       matrix:
         image:
           [
@@ -491,6 +499,7 @@ jobs:
             passenger-app-web,
             agency-portal-web,
             partner-booking-web,
+            voice-media-worker,
           ]
     # These outputs are identical for every matrix entry: all check out the
     # same immutable source. No per-image value is exposed as a shared output.
@@ -714,6 +723,18 @@ jobs:
             ${{ needs.prepare.outputs.registry }}/partner-booking-web:${{ steps.tag.outputs.tag }}
           cache-from: type=gha,scope=partner-booking-web
           cache-to: type=gha,scope=partner-booking-web,mode=min
+
+      - name: Build & push — voice-media-worker
+        if: matrix.image == 'voice-media-worker' && steps.existing.outputs.voice-media-worker != 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/voice-media-worker/Dockerfile
+          push: true
+          tags: |
+            ${{ needs.prepare.outputs.registry }}/voice-media-worker:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=voice-media-worker
+          cache-to: type=gha,scope=voice-media-worker,mode=min
 
   migrate:
     name: DB migration
@@ -2083,6 +2104,50 @@ jobs:
               ;;
           esac
 
+      - name: Resolve voice-media-worker secret mounts
+        id: voice_media_worker_secrets
+        run: |
+          set -euo pipefail
+          ./operations/deployment/resolve-voice-media-worker-secret-mounts.sh \
+            "${{ needs.prepare.outputs.secret_prefix }}" \
+            "${{ needs.prepare.outputs.project_id }}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy — voice-media-worker
+        run: |
+          set -euo pipefail
+          IMAGE="${{ needs.prepare.outputs.registry }}/voice-media-worker:${{ needs.build-push.outputs.image_tag }}"
+          secret_mounts="${{ steps.voice_media_worker_secrets.outputs.secret_mounts }}"
+          native_route_enabled="${{ steps.voice_media_worker_secrets.outputs.native_route_enabled }}"
+          secret_flags=(--clear-secrets)
+          if [[ -n "$secret_mounts" ]]; then
+            secret_flags=(--set-secrets "$secret_mounts")
+          fi
+          env_vars="^@^NODE_ENV=production@DRTS_ENV=development@DRTS_CANDIDATE_SHA=${{ needs.build-push.outputs.candidate_sha }}@VOICE_MEDIA_PORT=3002@VOICE_API_BASE_URL=${{ steps.api_url.outputs.url }}@VOICE_API_WORKLOAD_AUDIENCE=${{ steps.api_url.outputs.url }}@VOICE_NATIVE_ROUTE_ENABLED=${native_route_enabled}@VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED=${native_route_enabled}"
+          operations/deployment/deploy-cloud-run-service.sh "${{ needs.prepare.outputs.voice_media_worker_service }}" \
+            --region "${{ needs.prepare.outputs.region }}" \
+            --image "$IMAGE" \
+            --port 3002 \
+            --ingress all \
+            --service-account "${{ needs.prepare.outputs.runtime_service_account }}" \
+            "${secret_flags[@]}" \
+            --set-env-vars "$env_vars" \
+            --no-allow-unauthenticated \
+            --cpu 1 \
+            --memory 512Mi \
+            --concurrency 80 \
+            --execution-environment gen1 \
+            --no-cpu-boost \
+            --min-instances 0 \
+            --max-instances 1 \
+            --project "${{ needs.prepare.outputs.project_id }}"
+
+      - name: Enforce no public access — voice-media-worker
+        run: |
+          ./operations/deployment/enforce-no-public-access.sh \
+            "${{ needs.prepare.outputs.voice_media_worker_service }}" \
+            "${{ needs.prepare.outputs.region }}" \
+            "${{ needs.prepare.outputs.project_id }}"
+
   health-check:
     name: Dev health check
     runs-on: ubuntu-latest
@@ -2102,6 +2167,7 @@ jobs:
       passenger_app: ${{ steps.urls.outputs.passenger_app }}
       agency_portal: ${{ steps.urls.outputs.agency_portal }}
       partner_booking: ${{ steps.urls.outputs.partner_booking }}
+      voice_media_worker: ${{ steps.urls.outputs.voice_media_worker }}
       referral_entry_host: ${{ needs.deploy.outputs.referral_entry_host }}
 
     steps:
@@ -2133,7 +2199,8 @@ jobs:
             "${{ needs.prepare.outputs.channel_partner_portal_service }}" \
             "${{ needs.prepare.outputs.passenger_app_service }}" \
             "${{ needs.prepare.outputs.agency_portal_service }}" \
-            "${{ needs.prepare.outputs.partner_booking_service }}"; do
+            "${{ needs.prepare.outputs.partner_booking_service }}" \
+            "${{ needs.prepare.outputs.voice_media_worker_service }}"; do
             echo "Waiting for ${svc} ..."
             service_ready=false
             for i in $(seq 1 24); do
@@ -2210,6 +2277,10 @@ jobs:
             --region "${{ needs.prepare.outputs.region }}" \
             --project "${{ needs.prepare.outputs.project_id }}" \
             --format='value(status.url)')"
+          voice_media_worker_url="$(gcloud run services describe "${{ needs.prepare.outputs.voice_media_worker_service }}" \
+            --region "${{ needs.prepare.outputs.region }}" \
+            --project "${{ needs.prepare.outputs.project_id }}" \
+            --format='value(status.url)')"
 
           echo "api=${api_url}" >> "$GITHUB_OUTPUT"
           echo "platform_admin=${platform_admin_url}" >> "$GITHUB_OUTPUT"
@@ -2223,6 +2294,7 @@ jobs:
           echo "passenger_app=${passenger_app_url}" >> "$GITHUB_OUTPUT"
           echo "agency_portal=${agency_portal_url}" >> "$GITHUB_OUTPUT"
           echo "partner_booking=${partner_booking_url}" >> "$GITHUB_OUTPUT"
+          echo "voice_media_worker=${voice_media_worker_url}" >> "$GITHUB_OUTPUT"
 
       # gcloud auth print-identity-token, and IAM credentials API generateIdToken
       # called with an *already-impersonated* SA access token (self-impersonation),
@@ -2341,6 +2413,17 @@ jobs:
           project_id: ${{ needs.prepare.outputs.project_id }}
           token_format: id_token
           id_token_audience: ${{ steps.urls.outputs.partner_booking }}
+          id_token_include_email: true
+
+      - name: Mint identity token — voice media worker
+        id: id_token_voice_media_worker
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.DEV_WIF_PROVIDER || env.WIF_PROVIDER }}
+          service_account: ${{ env.DEV_WIF_SERVICE_ACCOUNT || env.WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ needs.prepare.outputs.project_id }}
+          token_format: id_token
+          id_token_audience: ${{ steps.urls.outputs.voice_media_worker }}
           id_token_include_email: true
 
       - name: Verify active Partner Booking entry
@@ -2476,6 +2559,24 @@ jobs:
           curl_ready_auth "${{ steps.urls.outputs.agency_portal }}" "${AGENCY_PORTAL_ID_TOKEN}" >/dev/null
           curl_ready_auth "${{ steps.urls.outputs.agency_portal }}/login" "${AGENCY_PORTAL_ID_TOKEN}" >/dev/null
           curl_ready_auth "${{ steps.urls.outputs.agency_portal }}/invite" "${AGENCY_PORTAL_ID_TOKEN}" >/dev/null
+
+      - name: Verify voice media worker health
+        env:
+          VOICE_MEDIA_WORKER_ID_TOKEN: ${{ steps.id_token_voice_media_worker.outputs.id_token }}
+          VOICE_MEDIA_WORKER_URL: ${{ steps.urls.outputs.voice_media_worker }}
+        run: |
+          set -euo pipefail
+          [[ -n "$VOICE_MEDIA_WORKER_ID_TOKEN" ]]
+          echo "::add-mask::${VOICE_MEDIA_WORKER_ID_TOKEN}"
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+          status="$(curl --silent --show-error \
+            --retry 10 --retry-all-errors --retry-delay 3 --max-time 30 \
+            --header "Authorization: Bearer ${VOICE_MEDIA_WORKER_ID_TOKEN}" \
+            --output "$body" --write-out '%{http_code}' \
+            "${VOICE_MEDIA_WORKER_URL}/health")"
+          [[ "$status" == "200" ]]
+          jq -e '.status == "ok" and .service == "voice-media-worker"' "$body" >/dev/null
 
       - name: Re-authenticate to GCP (restore access-token credentials)
         uses: google-github-actions/auth@v2
@@ -2685,6 +2786,7 @@ jobs:
           echo "  fleet-partner-portal: ${{ steps.urls.outputs.fleet_partner_portal }}"
           echo "  tenant-console: ${{ steps.urls.outputs.tenant_console }}"
           echo "  bank-console: ${{ steps.urls.outputs.bank_console }}"
+          echo "  voice-media-worker: ${{ steps.urls.outputs.voice_media_worker }}"
           echo "  referral-embed-web: ${{ steps.urls.outputs.referral_embed }}/embed/${{ needs.prepare.outputs.referral_embed_entry_slug }}"
           echo "  partner-booking: ${{ steps.urls.outputs.partner_booking }}/${{ needs.prepare.outputs.partner_booking_entry_slug }}/eligibility (normal entry; create/completion separately verified)"
           echo "  enterprise-dispatch: ${{ steps.urls.outputs.enterprise_dispatch }}"

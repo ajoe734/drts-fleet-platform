@@ -33,7 +33,10 @@ const intendedServices = [
   "drts-dev-agency-portal-web",
   "drts-dev-partner-booking-web",
 ] as const;
-const optionalServices = ["drts-dev-scanner"] as const;
+const optionalServices = [
+  "drts-dev-scanner",
+  "drts-dev-voice-media-worker",
+] as const;
 const retiredService = "drts-passenger-web";
 
 function runCleanup(action: string, inventory: readonly string[] = []) {
