@@ -937,10 +937,9 @@ describe("VCS-REFUND-001 createVoiceRefundAutoEffectHandler.executeConfirmedEffe
       resolveAutoRefundPolicyMaxMinor: vi.fn(async () => 3000),
     });
     await handler.executeConfirmedEffect(makeEffectInput());
-    const forwarded = executeVoicePolicyRefund.mock.calls[0]![0] as Record<
-      string,
-      unknown
-    >;
+    const forwarded = (
+      executeVoicePolicyRefund as unknown as { mock: { calls: unknown[][] } }
+    ).mock.calls[0]![0] as Record<string, unknown>;
     expect(Object.keys(forwarded).sort()).toEqual(
       [
         "voiceSessionId",
