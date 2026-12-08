@@ -137,7 +137,7 @@ describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring",
     expect(workflow).toContain("Mint identity token — voice media worker");
     expect(workflow).toContain("Verify voice media worker health");
     expect(workflow).toContain(
-      'assert_exact_active_service voice-media-worker "$voice_media_worker_service" "drts-dev-voice-media-worker"',
+      'if [[ "$voice_media_worker_service" != "drts-dev-voice-media-worker" ]]; then',
     );
   });
 

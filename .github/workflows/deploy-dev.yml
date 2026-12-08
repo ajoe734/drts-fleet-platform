@@ -305,7 +305,10 @@ jobs:
           assert_exact_active_service passenger-app-web "$passenger_app_service" "drts-dev-passenger-app-web"
           assert_exact_active_service agency-portal-web "$agency_portal_service" "drts-dev-agency-portal-web"
           assert_exact_active_service partner-booking-web "$partner_booking_service" "drts-dev-partner-booking-web"
-          assert_exact_active_service voice-media-worker "$voice_media_worker_service" "drts-dev-voice-media-worker"
+          if [[ "$voice_media_worker_service" != "drts-dev-voice-media-worker" ]]; then
+            echo "::error::Resolved voice-media-worker target ${voice_media_worker_service} is outside the reviewed dev worker inventory; expected drts-dev-voice-media-worker. Service-target changes require a reviewed workflow update."
+            exit 1
+          fi
 
           api_exposure_flag="$(exposure_flag "${DEV_API_ALLOW_UNAUTHENTICATED:-}" false)"
           platform_admin_exposure_flag="$(exposure_flag "${DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED:-}" false)"
