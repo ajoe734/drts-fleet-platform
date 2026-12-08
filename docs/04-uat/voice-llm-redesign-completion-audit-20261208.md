@@ -1,4 +1,8 @@
-# 連續 LLM 語音客服：開發完整性稽核（2026-12-08）
+# 連續 LLM 語音客服：ChatGPT 驗證報告暨開發完整性稽核（2026-12-08）
+
+> **驗證者與報告撰寫者：ChatGPT（OpenAI，本次對話主審）。** 本報告由我依專案負責人的要求執行程式與交付證據查核，彙整三個平行稽核方向，並交叉核對關鍵呼叫鏈、正式 schema、GitHub CI job logs 與正式 scheduler 類別的有限重現。下列判讀由 ChatGPT 提出；不預設開發團隊已同意，也不把尚未實測的能力標為測試失敗。
+>
+> **開發團隊請逐項修正或提出書面異議：**使用 [F01–F14 修正／異議回覆索引](voice-llm-redesign-verification-feedback-20261208.md) 與其中的回覆模板，提供固定候選版本、證據與待複驗事項。若證據推翻本報告的判斷，我會在後續複驗文件中明確更正並保留原因與歷史版本。
 
 ## 1. 結論與查核範圍
 
@@ -8,6 +12,8 @@
 
 | 範圍 | 固定依據 |
 | --- | --- |
+| 驗證文件識別 | `VOICE-LLM-VERIFY-20261208`；交付於 [PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631) |
+| 驗證責任 | ChatGPT 主審；來源核對、有限動態重現與已存在 CI 結果覆核分開記錄 |
 | 日期 | 2026-12-08，Asia/Taipei；GitHub 交付／Actions 清單初查截點 10:19 |
 | 主要程式審查 | `f9ce8667831d729ad844510eee87c0a773b56713`；下列固定 source links 使用此版本 |
 | 發布前 dev 覆核 | `cadf21166810ca7fd0fcf067faeecbb0344bd28d`（#3630，12/8 10:23:59 台北）；與上述版本只差 REGISTER adapter/tests 兩檔，產品程式未變 |
@@ -19,6 +25,25 @@
 | 邊界 | 沒有啟動產品／PG／PBX／瀏覽器伺服器，沒有執行付費 provider、真電話或部署；沒有更改產品碼或任務板 |
 
 此 checkout 沒有 active `ai-status.json`，所以不推測 Supervisor 的 live task status，也不以 33 個任務必須各有一張 PR 計算完成率。後續修正應回到既有任務 owner、write scopes、review 與 acceptance，不重複開發已存在的能力。
+
+### 1.1 我實際驗證了什麼
+
+下表是**本報告的證據取得方式**，與第 7 節 D0–D4 的產品完成層級不同。
+
+| 證據類型 | 本次實際工作 | 結論邊界 |
+| --- | --- | --- |
+| 原始碼與契約靜態核對 | F01、F02、F04–F13：我核對固定 SHA 的正式 caller/callee、資料約束、權限與讀寫路徑 | 能指出特定版本的具體矛盾；不是宣稱已在真電話或線上環境觸發每個問題 |
+| 正式類別有限動態重現 | F03：我實際執行附錄 probe，直接載入正式 scheduler，觀察 MR/RMR 卡住、RRM 正常 | 有重現輸出與原始檔 hash；I/O 使用替身、執行於 Node 24，不能代替專案 Node 22 或完整電話驗收 |
+| 既有 hosted 執行結果覆核 | 我讀取第 4 節指定的 GitHub run/job logs，確認真 PG migration、integration 與部分 UI 證據 | 這些既有工作流不是本輪由我重新啟動；通過結論只適用於記錄的候選及覆蓋範圍 |
+| 驗收證據尚未取得 | F14、真 provider／PSTN／完整混語與地理旅程、同候選 release 證據 | 記為尚未證實，不記為全部實測失敗，也不據此推論所有相應程式不存在 |
+
+**版本限制：**本報告保留上述固定查核版本，並非即時 dev 狀態。補上具名與回覆流程時，另核對 [dev `354260087ea7cffa7da3438ca20cc2b22c6ad462`](https://github.com/ajoe734/drts-fleet-platform/commit/354260087ea7cffa7da3438ca20cc2b22c6ad462)（#3626，12/8 10:53:54 台北），相對 cadf211 只改 fleet hosted 測試的 invoker header 及其 unit tests，未修改本報告引用的語音產品檔案。此文件增補沒有重跑全產品驗收；更晚提交是否已消除 finding，須以新的候選與複驗紀錄確認。
+
+### 1.2 開發團隊如何接續修正與回覆
+
+本報告的 F01–F14 是查核索引，沿用第 5、8 節的既有 VCS 任務與 write scopes。請在 [回覆文件](voice-llm-redesign-verification-feedback-20261208.md) 逐項登錄修正證據、部分同意或有據異議。已有原 task review artifact 可直接引用其固定版本與 hash，不必為每個 finding 另造任務或 PR。
+
+「已修好」是交審主張，須由相同情境的舊／新版本證據和正式路徑複驗確認；有反證時同樣應重新判讀原 finding。尚無共識的單項不阻止其他無依賴項目繼續修正。文件交付、finding 複驗、原任務完成、合併、部署及真電話驗收各自記錄，不能互相替代。
 
 ## 2. 已實際交付、應保留的成果
 
