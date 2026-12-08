@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | I01 | B | VCS-CONTRACT-001 | schema／registry 已統一；owning task done，reviewer Claude2 approve |
 | I02 | C | VCS-CONTRACT-001 | 固定句確認規則已由新 `VOICE_SPOKEN_REPLY_RULES` 取代；done |
-| I03 | D | VCS-COMPOSE-001 | **直接確認**：`apps/voice-media-worker/src/dialogue/intent-routing/passenger-input-route.ts` 已不存在（整個 `intent-routing/` 目錄已刪除，見第 3 節）；`containsProtectedVoiceContent` 已搬到 `apps/voice-media-worker/src/dialogue/reply-guard.ts`，沒有遺留 dangling import |
+| I03 | D | VCS-COMPOSE-001 | **直接確認**：`intent-routing/passenger-input-route.ts` 已不存在（原路徑 `apps/voice-media-worker/src/dialogue/intent-routing/`，整個目錄已刪除，見第 3 節）；`containsProtectedVoiceContent` 已搬到 `apps/voice-media-worker/src/dialogue/reply-guard.ts`，沒有遺留 dangling import |
 | I04 | D | VCS-COMPOSE-001 | **直接確認**：`intent-router.ts`／`VoiceIntentRouter.route` 已不存在，repo 無任何 caller（見第 3 節） |
 | I05 | C | VCS-COMPOSE-001 | `intent-routing-guard.ts`／`capability-registry.ts` 已隨目錄刪除；能力設定改由新 registry 管理，done |
 | I06 | B | VCS-COMPOSE-001 | `dialogue-engine.ts` 責任併入單一 native tool loop；done |
