@@ -368,6 +368,23 @@ export interface PbxHandoffReservation {
   leaseEpoch: number;
 }
 
+export interface PbxHandoffTakeoverReceipt {
+  session?: {
+    voiceSessionId?: string;
+    leaseEpoch?: number;
+    sessionVersion?: number;
+    controlOwner?: string;
+    dialogState?: string;
+  };
+  handoff?: {
+    handoffId?: string;
+    bridgeAttempts?: number;
+    reboundLeaseEpoch?: number;
+    handoffStatus?: string;
+  };
+  reboundLeaseEpoch?: number;
+}
+
 export interface CompletePbxHandoffCommand {
   expectedBridgeAttempt: number;
   expectedSessionVersion: number;
@@ -1036,7 +1053,7 @@ export class VoiceApiClient {
     capabilityToken: string,
     command: { agentId: string },
     signal: AbortSignal,
-  ): Promise<{ session: unknown; handoff: unknown }> {
+  ): Promise<PbxHandoffTakeoverReceipt> {
     return this.requestWithWorkloadIdentity(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-takeover`,

@@ -23,7 +23,8 @@ type HandoffGateway = Pick<
   | "activateHumanHandoffMedia"
   | "discardHumanHandoffLeg"
   | "collectHandoffCallbackConsent"
->;
+> &
+  Partial<Pick<PbxGateway, "rebindReservedHumanHandoff">>;
 type HandoffApi = Pick<
   VoiceApiClient,
   "getSession" | "issueCapability" | "reportPbxDialFailure"
@@ -124,13 +125,14 @@ async function processHandoff(
   const reportFailure = async (
     reservation: PbxHandoffReservation,
     reason: PbxDialFailure,
+    capabilityToken: string = coordinator.token,
   ) => {
     let unanswered = false;
     for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
       try {
         const receipt = await api.reportPbxDialFailure(
           reservation,
-          coordinator.token,
+          capabilityToken,
           reason,
           AbortSignal.any([signal, AbortSignal.timeout(6_000)]),
         );
@@ -149,7 +151,7 @@ async function processHandoff(
       gateway,
       callback,
       reservation,
-      coordinator.token,
+      capabilityToken,
       signal,
     );
   };
@@ -182,23 +184,69 @@ async function processHandoff(
   let forwarding = false;
   try {
     if (!reservation) return "finished";
+    let activeCoordinator = coordinator;
+    let activeReservation = reservation;
     if (isWaitingHandoff) {
-      await api.beginPbxHandoffTakeover?.(
+      const takeover = await api.beginPbxHandoffTakeover?.(
         voiceSessionId,
         reservation.handoffId,
         coordinator.token,
         { agentId: reservation.agentId },
         signal,
       );
+      const isPositiveSafeInt = (value: unknown): value is number =>
+        typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+      const reboundLeaseEpoch = isPositiveSafeInt(takeover?.reboundLeaseEpoch)
+        ? takeover.reboundLeaseEpoch
+        : isPositiveSafeInt(takeover?.session?.leaseEpoch)
+          ? takeover.session.leaseEpoch
+          : isPositiveSafeInt(takeover?.handoff?.reboundLeaseEpoch)
+            ? takeover.handoff.reboundLeaseEpoch
+            : session.leaseEpoch;
+      const nextSessionVersion = isPositiveSafeInt(
+        takeover?.session?.sessionVersion,
+      )
+        ? takeover.session.sessionVersion
+        : reservation.expectedSessionVersion;
+      const nextBridgeAttempt = isPositiveSafeInt(
+        takeover?.handoff?.bridgeAttempts,
+      )
+        ? takeover.handoff.bridgeAttempts
+        : reservation.expectedBridgeAttempt;
+      activeReservation =
+        gateway.rebindReservedHumanHandoff?.(leg, {
+          leaseEpoch: reboundLeaseEpoch,
+          expectedSessionVersion: nextSessionVersion,
+          expectedBridgeAttempt: nextBridgeAttempt,
+        }) ?? {
+          ...reservation,
+          leaseEpoch: reboundLeaseEpoch,
+          expectedSessionVersion: nextSessionVersion,
+          expectedBridgeAttempt: nextBridgeAttempt,
+        };
+      if (reboundLeaseEpoch !== session.leaseEpoch) {
+        activeCoordinator = await capabilityFor(reboundLeaseEpoch);
+        await gateway.bindPbxCarrierRecovery(
+          voiceSessionId,
+          activeCoordinator.token,
+          signal,
+        );
+      }
       if (!gateway.fencePendingHumanHandoff(voiceSessionId)) return "wait";
     }
     const prepared = await gateway.prepareHumanHandoffMedia(leg, signal);
     if (signal.aborted) return "finished";
-    if (!prepared) return await reportFailure(reservation, "setup_failed");
+    if (!prepared) {
+      return await reportFailure(
+        activeReservation,
+        "setup_failed",
+        activeCoordinator.token,
+      );
+    }
     const completion = await gateway.completeReservedHumanHandoff(
       leg,
       prepared,
-      coordinator.token,
+      activeCoordinator.token,
       signal,
     );
     if (signal.aborted) return "finished";
@@ -209,9 +257,9 @@ async function processHandoff(
         leg,
         prepared,
         {
-          handoffId: reservation.handoffId,
-          agentId: reservation.agentId,
-          expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+          handoffId: activeReservation.handoffId,
+          agentId: activeReservation.agentId,
+          expectedBridgeAttempt: activeReservation.expectedBridgeAttempt,
           capabilityToken: human.token,
         },
         signal,
@@ -220,7 +268,7 @@ async function processHandoff(
     if (forwarding) {
       await api.recordPbxMediaAck?.(
         voiceSessionId,
-        reservation.handoffId,
+        activeReservation.handoffId,
         human.token,
         { mediaAckVersion: 1 },
         signal,
