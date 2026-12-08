@@ -332,6 +332,21 @@ function makeHarness(options?: {
     }),
   };
 
+  const paymentRefund = {
+    evaluateVoiceRefundEligibility: vi.fn(async () => ({
+      eligibility: "eligible_auto",
+      reason: "auto",
+      refundableAmountMinor: 150,
+      currency: "TWD",
+      paymentStatus: "paid",
+    })),
+    executeVoicePolicyRefund: vi.fn(async () => ({
+      success: true,
+      refundId: "refund_1",
+      amountMinor: 150,
+    })),
+  };
+
   const ports = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(repository as never, handoffService as never),
     undefined,
@@ -390,20 +405,7 @@ function makeHarness(options?: {
     {
       ownedMobility: ownedMobility as never,
       complaints: options?.complaintsOverride as never,
-      paymentRefund: {
-        evaluateVoiceRefundEligibility: vi.fn(async () => ({
-          eligibility: "eligible_auto",
-          reason: "auto",
-          refundableAmountMinor: 150,
-          currency: "TWD",
-          paymentStatus: "paid",
-        })),
-        executeVoicePolicyRefund: vi.fn(async () => ({
-          success: true,
-          refundId: "refund_1",
-          amountMinor: 150,
-        })),
-      } as never,
+      paymentRefund: paymentRefund as never,
       callbacks: options?.callbacksOverride as never,
       handoffService: handoffService as never,
     },
@@ -437,6 +439,7 @@ function makeHarness(options?: {
     confirmation,
     handoffService,
     ownedMobility,
+    paymentRefund,
   };
 }
 
@@ -912,6 +915,7 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
 
   it("F11: rejects prepare_refund without active refund_access grant, rejects revoked/tightened grants at commit, and rejects call-bound: in PaymentRefundService", async () => {
     // 1. No refund_access grant -> prepare_refund rejects with IDENTITY_REQUIRED
+    //    BEFORE evaluating or disclosing refund eligibility / payment_status (VA-S01)
     const noGrant = makeHarness({ refundGrants: [] });
     const prepNoGrant = await noGrant.ports.executeToolCall(
       {
@@ -922,6 +926,35 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     );
     expect(prepNoGrant.outcome).toBe("rejected");
     expect(prepNoGrant.error_code).toBe("IDENTITY_REQUIRED");
+    expect(
+      noGrant.paymentRefund.evaluateVoiceRefundEligibility,
+    ).not.toHaveBeenCalled();
+
+    const wrongOrderGrant = makeHarness({
+      refundGrants: [
+        {
+          grantId: "g_ref_other",
+          grantRef: "g_ref_other",
+          voiceSessionId: SID,
+          purpose: "refund_access",
+          allowedResourceRefs: ["ord_other"],
+          revokedAt: null,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        },
+      ],
+    });
+    const prepWrongOrderGrant = await wrongOrderGrant.ports.executeToolCall(
+      {
+        name: "prepare_refund",
+        args: { booking_ref: ORDER_ID, reason: "司機未到" },
+      },
+      wrongOrderGrant.ctx("prep_refund_wrong_order"),
+    );
+    expect(prepWrongOrderGrant.outcome).toBe("rejected");
+    expect(prepWrongOrderGrant.error_code).toBe("IDENTITY_REQUIRED");
+    expect(
+      wrongOrderGrant.paymentRefund.evaluateVoiceRefundEligibility,
+    ).not.toHaveBeenCalled();
 
     // 2. Grant revoked between prepare and commit -> commit rejects with IDENTITY_REQUIRED
     const grants = [

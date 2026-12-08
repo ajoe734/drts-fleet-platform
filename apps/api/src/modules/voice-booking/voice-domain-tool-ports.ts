@@ -1803,6 +1803,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const grants = await repo.listActiveIdentityGrants(
+      context.claims.voiceSessionId,
+      "refund_access",
+    );
+    const activeGrant = grants.find((g) =>
+      this.isRefundGrantAuthorizedForOrder(g, args.booking_ref),
+    );
+    if (!activeGrant) {
+      return this.rejected(
+        "prepare_refund",
+        "IDENTITY_REQUIRED",
+        "An active refund_access identity grant covering this booking is required.",
+        corr,
+      );
+    }
+
     const runtimeMapping =
       context.verifiedCallScope?.resourceScope.runtimeMapping;
     const policyAutoMaxMinor =
@@ -1829,22 +1845,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           eligibility: "ineligible",
           payment_status: eligibility.paymentStatus,
         },
-      );
-    }
-
-    const grants = await repo.listActiveIdentityGrants(
-      context.claims.voiceSessionId,
-      "refund_access",
-    );
-    const activeGrant = grants.find((g) =>
-      this.isRefundGrantAuthorizedForOrder(g, args.booking_ref),
-    );
-    if (!activeGrant) {
-      return this.rejected(
-        "prepare_refund",
-        "IDENTITY_REQUIRED",
-        "An active refund_access identity grant covering this booking is required.",
-        corr,
       );
     }
 
