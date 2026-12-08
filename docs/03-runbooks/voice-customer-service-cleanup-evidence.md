@@ -2,7 +2,7 @@
 
 - 日期：2026-12-08，Asia/Taipei。
 - 任務：`VCS-CLEANUP-001`（owner `Claude`，reviewer `Claude2`）。
-- 查核基準：此 worktree `claude/vcs-cleanup-001`，fork 自 `origin/dev@687ba218a0818f748295f8ad65c7fec053dddefe`（含 `VCS-COMPOSE-001` #3684）。本文件所有「已確認」結論均以此 SHA 的實際原始碼為準；凍結候選 F 的實際 merge SHA 由 Supervisor 在候選合併後另記，不在此自填。
+- 查核基準：此 worktree `claude/vcs-cleanup-001`，fork 自 `origin/dev@687ba218a0818f748295f8ad65c7fec053dddefe`（含 `VCS-COMPOSE-001` #3684）。本文件所有「已確認」結論均以此 SHA 的實際原始碼為準；凍結候選 F 已合併，merge SHA `527724b19293821ee38ed7005c2158102cbfa33c`（PR #3686），第 7 節記錄其與交審 SHA 的樹狀一致性複核，完整 manifest 見 [release-candidate.md](../04-uat/voice-customer-service-release-candidate.md)。
 - 依據：[53 項盤點](voice-architecture-inventory-and-selective-refactoring.md)、[33 項任務](target-voice-customer-service-execution-tasks.md#7-53-項盤點與19工具沒有漏分工)、[86 驗收 VA-A03](../04-uat/target-voice-customer-service-acceptance.md)、[稽核報告](../04-uat/voice-llm-redesign-completion-audit-20261208.md)、[異議回覆索引](../04-uat/voice-llm-redesign-verification-feedback-20261208.md)。
 - 範圍：本次只讀碼與執行既有 scoped 單元測試，沒有啟動產品服務、PG/Compose 或瀏覽器伺服器（VM 限制），沒有修改 33 項任務板之外的產品碼。`apps/voice-media-worker/src/dialogue/intent-routing/` 在此 SHA 已不存在，本任務對該 write_scope 無需新增程式變更；交付即為本證據文件與下方 release-candidate 文件。
 
@@ -158,7 +158,9 @@ npx vitest run tests/unit/voice-native-sip-gcp/
 - 第 4 節列出的保留入口均為合法產品責任，非清理對象。
 - 第 5 節 scoped 測試通過（本任務 write_scope 的兩個測試檔；`voice-native-sip-gcp` 僅 1 個因本機環境缺套件失敗，非產品缺陷）。
 
-**結果：`passed`**（本次查核時點，審查 SHA `687ba218a0818f748295f8ad65c7fec053dddefe`；若凍結候選 F 與此 SHA 不同，以 F 的實際 merge SHA 重新核對第 3 節掃描）。
+**結果：`passed`**（本次查核時點，審查 SHA `687ba218a0818f748295f8ad65c7fec053dddefe`；候選修正後實際交審 SHA 為 `a87f740bb3368433dbb677ae6892582f869940a6`，reviewer `Claude2` 已核准）。
+
+**VA-A03 on F（凍結候選）複核：** 候選已於 2026-12-08T22:48:41Z 以 PR [#3686](https://github.com/ajoe734/drts-fleet-platform/pull/3686) squash merge 進 `dev`，merge SHA 為 `527724b19293821ee38ed7005c2158102cbfa33c`（即 F，見 [release-candidate.md](../04-uat/voice-customer-service-release-candidate.md) 第 3 節）。`git diff a87f740bb3368433dbb677ae6892582f869940a6 527724b19293821ee38ed7005c2158102cbfa33c --stat` 輸出為空，即 F 的完整檔案樹與 reviewer 核准的交審 SHA `a87f740bb` 逐字元相同（squash merge 未引入任何額外變更）。因此上方第 2–5 節基於 `a87f740bb`／其前身 `687ba218a` 所做的逐項核對、全 repo reference 掃描與 scoped 測試，其結論對 F 本身同樣有效，不需重跑；VA-A03 判讀為 **`passed` on F**。
 
 ## 8. 結論
 
