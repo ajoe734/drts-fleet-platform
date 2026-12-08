@@ -672,4 +672,143 @@ describe("VCS-HANDOFF-001 queue, cancel, takeover/media-ack gate, and callback r
     expect(finalStatus.data.media_acked).toBe(true);
     expect(finalStatus.data.can_cancel).toBe(false);
   });
+
+  it("allows PBX reserve during ai/handoff_wait, preserves bridgeAttempt on takeover, rebinds proofs, and rejects stale leaseEpoch (F07)", async () => {
+    const prevEndpoints = process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS;
+    process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = JSON.stringify([
+      {
+        brandId: "brand-1",
+        operatorId: "agent-lin",
+        endpointName: "op-lin-1",
+      },
+    ]);
+    try {
+      const queueSvc = new VoiceHandoffQueueService();
+      const { repo } = makeMemorySessionRepo({
+        voiceSessionId: "vs-ho-f07",
+        callId: "call-ho-f07",
+        resourceScopeId: "scope-taxi-1",
+        providerAccountId: "acct-1",
+        providerCallId: "carrier-ch-1",
+        routeProfileVersion: 1,
+        mediaState: "active",
+        callerPhone: "0912345678",
+        dialogState: "collecting",
+        conversationMode: "active",
+        controlOwner: "ai",
+        leaseEpoch: 1,
+        inputEpoch: 1,
+        lastAppliedControlSequence: 0,
+        pendingInput: false,
+        confirmationState: "none",
+        activeConfirmationId: null,
+        commitStatus: "none",
+        sessionVersion: 1,
+        createdAt: new Date().toISOString(),
+      } as unknown as VoiceSessionRecord);
+
+      const bookingRepo = {
+        findLatestDialogueSnapshot: async () => null,
+        findResourceScopeById: async () => ({
+          resourceScopeId: "scope-taxi-1",
+          brandId: "brand-1",
+          status: "active",
+        }),
+      } as unknown as VoiceBookingRepository;
+      const handoffSvc = new VoiceHandoffService(
+        repo,
+        {} as VoiceSessionService,
+        bookingRepo,
+        queueSvc,
+      );
+      const port = createVoiceHandoffCoordinationPort(handoffSvc);
+      const ctx = makeCtx("vs-ho-f07", 1);
+
+      const enqueued = await port.requestHandoff(
+        {
+          initiated_by: "customer_request",
+          reason_summary: "乘客排隊轉接測試",
+          customer_goal: "測試 F07",
+        },
+        ctx,
+      );
+      const handoffId = String(enqueued.data.handoff_ref);
+      await queueSvc.assignAgent(handoffId, "agent-lin");
+
+      // While AI still controls session in handoff_wait, PBX worker can reserve!
+      const reserved = await handoffSvc.reservePbxHandoff({
+        voiceSessionId: "vs-ho-f07",
+        resourceScopeId: "scope-taxi-1",
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        carrierChannelId: "carrier-ch-1",
+      });
+      expect(reserved).not.toBeNull();
+      expect(reserved!.expectedBridgeAttempt).toBe(1);
+      expect(reserved!.leaseEpoch).toBe(1);
+      expect(reserved!.endpointName).toBe("op-lin-1");
+
+      // Seed a planned proof from attempt 1 and verify beginTakeover preserves
+      // bridgeAttempts=1 and rebinds proof to the new leaseEpoch=2 and sessionVersion.
+      const dialPlanProof = {
+        carrierChannelId: "carrier-ch-1",
+        agentChannelId: "agent-ch-1",
+        endpointName: "op-lin-1",
+      };
+      await queueSvc.updateSummaryWith(handoffId, async () => ({
+        result: true,
+        summary: {
+          pbxDialPlan: {
+            bridgeAttempt: 1,
+            agentId: "agent-lin",
+            leaseEpoch: 1,
+            sessionVersion: reserved!.expectedSessionVersion,
+            proof: dialPlanProof,
+          },
+        },
+      }));
+
+      const takeover = await handoffSvc.beginTakeover({
+        voiceSessionId: "vs-ho-f07",
+        handoffRef: handoffId,
+        agentId: "agent-lin",
+        expectedLeaseEpoch: 1,
+      });
+      expect(takeover.reboundLeaseEpoch).toBe(2);
+      expect(takeover.expectedBridgeAttempt).toBe(1);
+      expect(takeover.handoff.bridgeAttempts).toBe(1);
+      expect(takeover.session.controlOwner).toBe("coordinator");
+      expect(takeover.session.dialogState).toBe("handoff_pending");
+      expect(
+        (takeover.handoff.summary as Record<string, unknown>).pbxDialPlan,
+      ).toEqual({
+        bridgeAttempt: 1,
+        agentId: "agent-lin",
+        leaseEpoch: 2,
+        sessionVersion: takeover.expectedSessionVersion,
+        proof: dialPlanProof,
+      });
+
+      // Stale pre-takeover leaseEpoch=1 fails closed on reportPbxDialFailure & reserve.
+      await expect(
+        handoffSvc.reportPbxDialFailure({
+          voiceSessionId: "vs-ho-f07",
+          handoffId,
+          resourceScopeId: "scope-taxi-1",
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          expectedBridgeAttempt: 1,
+          agentId: "agent-lin",
+          carrierChannelId: "carrier-ch-1",
+          reason: "no_answer",
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+    } finally {
+      if (prevEndpoints === undefined) {
+        delete process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS;
+      } else {
+        process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = prevEndpoints;
+      }
+    }
+  });
 });
