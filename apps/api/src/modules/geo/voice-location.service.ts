@@ -10,6 +10,11 @@ import {
   type VoiceLocationResolutionState,
   type VoiceResolvedLocation,
 } from "@drts/contracts";
+import type {
+  VoiceConversationalGeoPort,
+  VoiceLocationTaskSnapshot,
+  VoiceVerifiedExecutionContext,
+} from "../voice-booking/voice-customer-service-ports";
 import { ApiRequestError } from "../../common/api-envelope";
 import { GeoService } from "./geo.service";
 
@@ -69,10 +74,10 @@ export interface ConversationalLocationStore {
 export type ResolveLocationToolInput =
   | {
       mode: "search";
-      task_ref?: string;
+      task_ref?: string | undefined;
       field: VoiceLocationField;
       description: string;
-      clues?: VoiceLocationClues;
+      clues?: VoiceLocationClues | undefined;
     }
   | {
       mode: "refine";
@@ -81,7 +86,7 @@ export type ResolveLocationToolInput =
       expected_resolution_version: number;
       description: string;
       clue_updates: VoiceLocationClueUpdate[];
-      reject_candidate_refs?: string[];
+      reject_candidate_refs?: string[] | undefined;
     }
   | {
       mode: "select";
@@ -89,7 +94,7 @@ export type ResolveLocationToolInput =
       location_task_ref: string;
       expected_resolution_version: number;
       candidate_ref: string;
-      pickup_point_ref?: string;
+      pickup_point_ref?: string | undefined;
     };
 
 export interface ResolveLocationToolOutput {
@@ -120,6 +125,54 @@ function cluesToRecords(
   return entries;
 }
 
+const RELATION_QUERY_CUES: Record<string, string> = {
+  near: "附近",
+  beside: "旁邊",
+  opposite: "對面",
+  behind: "後面",
+  at_entrance: "門口",
+};
+
+const VERIFIABLE_RELATIONS = new Set(Object.keys(RELATION_QUERY_CUES));
+
+function buildUnresolvedConstraintQuestions(
+  unresolvedConstraints: readonly string[],
+): string[] {
+  const questions: string[] = [];
+  const hasEntranceGap = unresolvedConstraints.some(
+    (c) =>
+      c === "relative_position_at_entrance_unverified" ||
+      c === "entrance_selection_required" ||
+      c === "entrance_description_unverified" ||
+      c === "poi_pickup_point_unverified",
+  );
+  const hasRelativeGap = unresolvedConstraints.some(
+    (c) =>
+      c.startsWith("relative_position_") &&
+      c !== "relative_position_at_entrance_unverified",
+  );
+  const hasMobilityGap = unresolvedConstraints.includes(
+    "mobility_access_unverified",
+  );
+  if (hasEntranceGap) {
+    questions.push(
+      "已找到地標位置，請再確認實際會合的入口名稱或可停靠的路邊接送點。",
+    );
+  }
+  if (hasRelativeGap) {
+    questions.push("已找到地標位置，請再確認實際要上車的路口側別或相對位置。");
+  }
+  if (hasMobilityGap) {
+    questions.push(
+      "請再確認此處是否方便無障礙上下車，或是否需要改選附近已核實的無障礙接送點。",
+    );
+  }
+  if (questions.length === 0) {
+    questions.push("已找到地標位置，請再確認實際可停靠的上車點細節。");
+  }
+  return questions;
+}
+
 function buildSearchQueryFromClues(
   description: string,
   clues: Array<{ clue_ref: string; field: string; value: unknown }>,
@@ -129,7 +182,9 @@ function buildSearchQueryFromClues(
   const locality = byField.get("locality");
   const roads = byField.get("road_names");
   const landmark = byField.get("landmark");
+  const relation = byField.get("relation");
   const entrance = byField.get("entrance_description");
+  const mobility = byField.get("mobility_constraints");
   if (typeof locality === "string" && locality.trim())
     parts.push(locality.trim());
   if (Array.isArray(roads) && roads.length > 0) {
@@ -137,9 +192,45 @@ function buildSearchQueryFromClues(
   }
   if (typeof landmark === "string" && landmark.trim())
     parts.push(landmark.trim());
+  if (typeof relation === "string" && RELATION_QUERY_CUES[relation]) {
+    parts.push(RELATION_QUERY_CUES[relation]);
+  }
   if (typeof entrance === "string" && entrance.trim())
     parts.push(entrance.trim());
-  return parts.length > 0 ? parts.join(" ") : description;
+  if (Array.isArray(mobility) && mobility.length > 0) {
+    const joinedMobility = mobility
+      .map((item) => String(item).trim())
+      .filter(Boolean)
+      .join(" ");
+    if (joinedMobility) parts.push(joinedMobility);
+  }
+  const trimmedDesc = description.trim();
+  if (parts.length === 0) return trimmedDesc;
+  const joined = parts.join(" ");
+  if (trimmedDesc && !joined.includes(trimmedDesc)) {
+    return `${joined} ${trimmedDesc}`;
+  }
+  return joined;
+}
+
+function deriveCluePickupHints(
+  clues: Array<{ clue_ref: string; field: string; value: unknown }>,
+  baseHints?: readonly string[],
+): string[] {
+  const hints: string[] = [...(baseHints ?? [])];
+  for (const clue of clues) {
+    if (
+      clue.field === "entrance_description" &&
+      typeof clue.value === "string" &&
+      clue.value.trim()
+    ) {
+      hints.push(clue.value.trim());
+    } else if (clue.field === "relation" && typeof clue.value === "string") {
+      const localized = RELATION_QUERY_CUES[clue.value];
+      if (localized) hints.push(localized);
+    }
+  }
+  return hints;
 }
 
 function inferLocationKind(candidate: GeocodeCandidate): string {
@@ -335,10 +426,19 @@ export class VoiceLocationService {
         limit: 5,
         surface: "callcenter",
       });
+      if (searchResult.degraded) {
+        return {
+          outcome: "unavailable",
+          data: {
+            reason: "Geo search returned degraded results.",
+            operational_status: "unknown",
+          },
+        };
+      }
 
       const candidates = this.normalizeCandidates(
         searchResult.candidates,
-        params.pickupHints,
+        deriveCluePickupHints(clues, params.pickupHints),
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -366,7 +466,7 @@ export class VoiceLocationService {
       });
       const state = saved!;
       return {
-        outcome: candidates.length === 0 ? "needs_input" : "needs_input",
+        outcome: "needs_input",
         data: {
           task_ref: state.taskRef,
           location_task_ref: state.locationTaskRef,
@@ -425,6 +525,17 @@ export class VoiceLocationService {
       let nextClues = [...existing.currentClues];
       for (const update of input.clue_updates) {
         if (update.op === "remove") {
+          const exists = nextClues.some((c) => c.clue_ref === update.clue_ref);
+          if (!exists) {
+            return {
+              outcome: "rejected",
+              errorCode: "RESOURCE_NOT_ACCESSIBLE",
+              data: {
+                location_task_ref: existing.locationTaskRef,
+                reason: "Clue reference does not belong to this location task.",
+              },
+            };
+          }
           nextClues = nextClues.filter((c) => c.clue_ref !== update.clue_ref);
         } else {
           nextClues = nextClues.filter((c) => c.field !== update.field);
@@ -435,29 +546,69 @@ export class VoiceLocationService {
           });
         }
       }
+      const knownCandidateRefs = new Set([
+        ...existing.candidates.map((c) => String(c.candidate_ref)),
+        ...existing.rejectedCandidateRefs.filter(
+          (entry) => !entry.startsWith("place:"),
+        ),
+      ]);
+      for (const ref of input.reject_candidate_refs ?? []) {
+        if (!knownCandidateRefs.has(ref)) {
+          return {
+            outcome: "rejected",
+            errorCode: "RESOURCE_NOT_ACCESSIBLE",
+            data: {
+              location_task_ref: existing.locationTaskRef,
+              reason: "Candidate ref does not belong to this location task.",
+            },
+          };
+        }
+      }
       const rejected = new Set([
         ...existing.rejectedCandidateRefs,
         ...(input.reject_candidate_refs ?? []),
       ]);
+      const rejectedPlaceKeys = new Set(
+        existing.rejectedCandidateRefs
+          .filter((entry) => entry.startsWith("place:"))
+          .map((entry) => entry.slice("place:".length)),
+      );
+      for (const candidate of existing.candidates) {
+        if (rejected.has(String(candidate.candidate_ref))) {
+          const placeKey = String(
+            candidate.placeId ??
+              candidate.providerCandidateId ??
+              candidate.candidateId ??
+              "",
+          );
+          if (placeKey) {
+            rejectedPlaceKeys.add(placeKey);
+            rejected.add(`place:${placeKey}`);
+          }
+        }
+      }
       const queryText = buildSearchQueryFromClues(input.description, nextClues);
       const searchResult = await this.geo.search({
         q: queryText,
         limit: 5,
         surface: "callcenter",
       });
-      const rejectedPlaceIds = new Set(
-        existing.candidates
-          .filter((c) => rejected.has(String(c.candidate_ref)))
-          .map((c) => String(c.placeId ?? c.providerCandidateId ?? ""))
-          .filter(Boolean),
-      );
+      if (searchResult.degraded) {
+        return {
+          outcome: "unavailable",
+          data: {
+            reason: "Geo search returned degraded results.",
+            operational_status: "unknown",
+          },
+        };
+      }
       const filteredRaw = searchResult.candidates.filter((c) => {
         const key = c.placeId ?? c.providerCandidateId ?? c.candidateId;
-        return !rejectedPlaceIds.has(key);
+        return !rejectedPlaceKeys.has(key);
       });
       const candidates = this.normalizeCandidates(
         filteredRaw,
-        params.pickupHints,
+        deriveCluePickupHints(nextClues, params.pickupHints),
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -579,6 +730,32 @@ export class VoiceLocationService {
       };
     }
 
+    const existingExpiresMs = existing.expiresAt
+      ? Date.parse(existing.expiresAt)
+      : Number.NaN;
+    const candidateListExpired =
+      Number.isFinite(existingExpiresMs) && existingExpiresMs <= Date.now();
+    const hasStableIdentity = Boolean(
+      candidate.placeId || candidate.providerCandidateId,
+    );
+    if (candidateListExpired && !hasStableIdentity) {
+      return {
+        outcome: "needs_input",
+        data: {
+          task_ref: existing.taskRef,
+          location_task_ref: existing.locationTaskRef,
+          field: existing.field,
+          resolution_version: existing.resolutionVersion,
+          resolution_state: "collecting_clues",
+          operational_status: "unknown",
+          unresolved_constraints: ["candidate_expired_research_required"],
+          discriminating_questions: [
+            "先前的地點候選已過期，請再確認地點描述以便重新查詢。",
+          ],
+        },
+      };
+    }
+
     const resolved = await this.geo.resolve({
       candidateId: String(
         candidate.providerCandidateId ?? candidate.candidateId,
@@ -605,10 +782,67 @@ export class VoiceLocationService {
       };
     }
 
+    const resolvedMs = Date.parse(resolved.resolvedAt);
+    if (
+      !Number.isFinite(resolvedMs) ||
+      resolvedMs > Date.now() + 5_000 ||
+      Date.now() - resolvedMs >= 120_000
+    ) {
+      return {
+        outcome: "needs_input",
+        data: {
+          task_ref: existing.taskRef,
+          location_task_ref: existing.locationTaskRef,
+          field: existing.field,
+          resolution_version: existing.resolutionVersion,
+          resolution_state: "collecting_clues",
+          operational_status: "unknown",
+          unresolved_constraints: ["resolution_expired"],
+          discriminating_questions: [
+            "地點解析結果已過期，請再確認一次位置以便重新查詢。",
+          ],
+        },
+      };
+    }
+
+    if (
+      (candidate.placeId &&
+        resolved.address.placeId &&
+        resolved.address.placeId !== candidate.placeId) ||
+      (candidate.provider && resolved.provider !== candidate.provider)
+    ) {
+      return {
+        outcome: "needs_input",
+        data: {
+          task_ref: existing.taskRef,
+          location_task_ref: existing.locationTaskRef,
+          field: existing.field,
+          resolution_version: existing.resolutionVersion,
+          resolution_state: "selection_required",
+          operational_status: "needs_input",
+          unresolved_constraints: ["candidate_identity_changed"],
+          discriminating_questions: [
+            "重新查詢後的地點與先前候選不一致，請再確認一次正確位置。",
+          ],
+        },
+      };
+    }
+
     // Product-differentiated operational pickup validation:
-    // - Ordinary taxi: serviceable when provider-resolved road/POI is valid
-    //   and not explicitly marked unserviceable; does not require AV ODD zones.
+    // - Ordinary taxi: serviceable when provider-resolved road/POI is valid,
+    //   curbside stopping is not prohibited, bare POI centroids are not treated
+    //   as pickup points, and any caller-stated relative position (including
+    //   at_entrance), entrance description, or mobility constraints are
+    //   verified (otherwise needs_input).
     // - Autonomous: strictly requires an approved autonomous zone / pickup point.
+    const clueByField = new Map(
+      existing.currentClues.map((c) => [c.field, c.value]),
+    );
+    const relation = clueByField.get("relation");
+    const entranceDescription = clueByField.get("entrance_description");
+    const mobilityConstraints = clueByField.get("mobility_constraints");
+    const unresolvedConstraints: string[] = [];
+
     let operationalStatus: VoiceLocationOperationalStatus = "eligible";
     let resolutionState: VoiceLocationResolutionState =
       "operationally_validated";
@@ -624,6 +858,110 @@ export class VoiceLocationService {
         (params.approvedAutonomousZoneIds?.includes(zoneId) ?? false);
       if (!allowed) {
         operationalStatus = "ineligible";
+        resolutionState = "resolved";
+        unresolvedConstraints.push("autonomous_approved_pickup_zone_required");
+      }
+    }
+
+    if (
+      candidate.curbsideStopAllowed === false ||
+      selectedPickupOption?.curbside_stop_allowed === false
+    ) {
+      operationalStatus = "ineligible";
+      resolutionState = "resolved";
+      unresolvedConstraints.push("curbside_stopping_prohibited");
+    }
+
+    if (operationalStatus !== "ineligible") {
+      const verifiedRelations = Array.isArray(candidate.verifiedRelations)
+        ? candidate.verifiedRelations.map((r) => String(r))
+        : [];
+      const verifiedFeatures = Array.isArray(candidate.verified_features)
+        ? candidate.verified_features.map((f) => String(f))
+        : [];
+      const trimmedEntranceDesc =
+        typeof entranceDescription === "string"
+          ? entranceDescription.trim()
+          : "";
+      const selectedEntranceId =
+        typeof selectedPickupOption?.entrance_id === "string" &&
+        selectedPickupOption.entrance_id.trim().length > 0
+          ? selectedPickupOption.entrance_id.trim()
+          : typeof candidate.entranceId === "string" &&
+              candidate.entranceId.trim().length > 0
+            ? candidate.entranceId.trim()
+            : null;
+      const selectedPickupLabel =
+        typeof selectedPickupOption?.label === "string"
+          ? selectedPickupOption.label.trim()
+          : "";
+      const hasPickupZone = Boolean(
+        candidate.pickupZoneId || selectedPickupOption?.pickup_zone_id,
+      );
+      const entranceDescriptionConfirmed =
+        trimmedEntranceDesc.length > 0 &&
+        (verifiedFeatures.some((f) => f.includes(trimmedEntranceDesc)) ||
+          (selectedPickupLabel.length > 0 &&
+            selectedPickupLabel.includes(trimmedEntranceDesc)) ||
+          selectedEntranceId === trimmedEntranceDesc);
+
+      if (typeof relation === "string" && VERIFIABLE_RELATIONS.has(relation)) {
+        const relationCue = RELATION_QUERY_CUES[relation];
+        const featureConfirmsRelative =
+          relation !== "at_entrance" &&
+          trimmedEntranceDesc.length > 0 &&
+          verifiedFeatures.some(
+            (f) =>
+              f.includes(trimmedEntranceDesc) &&
+              (!relationCue || f.includes(relationCue)),
+          );
+        const relationConfirmed =
+          selectedPickupOption?.relation === relation ||
+          verifiedRelations.includes(relation) ||
+          (relation === "at_entrance" && selectedEntranceId !== null) ||
+          featureConfirmsRelative;
+        if (!relationConfirmed) {
+          unresolvedConstraints.push(`relative_position_${relation}_unverified`);
+        }
+      }
+
+      if (trimmedEntranceDesc.length > 0 && !entranceDescriptionConfirmed) {
+        unresolvedConstraints.push("entrance_description_unverified");
+      }
+
+      const requiresEntrance =
+        candidate.requiresEntranceSelection === true ||
+        candidate.hasCampusId === true ||
+        (Array.isArray(candidate.types) &&
+          candidate.types.some((t) =>
+            ["hospital", "university", "airport"].includes(String(t)),
+          ));
+      if (requiresEntrance && selectedEntranceId === null && !hasPickupZone) {
+        unresolvedConstraints.push("entrance_selection_required");
+      } else if (
+        input.field === "pickup" &&
+        candidate.location_kind === "poi" &&
+        !selectedPickupOption &&
+        candidate.curbsideStopAllowed !== true &&
+        verifiedRelations.length === 0
+      ) {
+        unresolvedConstraints.push("poi_pickup_point_unverified");
+      }
+
+      if (
+        Array.isArray(mobilityConstraints) &&
+        mobilityConstraints.length > 0
+      ) {
+        const accessibleConfirmed =
+          selectedPickupOption?.accessible === true ||
+          candidate.accessiblePickup === true;
+        if (!accessibleConfirmed) {
+          unresolvedConstraints.push("mobility_access_unverified");
+        }
+      }
+
+      if (unresolvedConstraints.length > 0) {
+        operationalStatus = "needs_input";
         resolutionState = "resolved";
       }
     }
@@ -647,6 +985,13 @@ export class VoiceLocationService {
       productKind,
       pickupPointRef: selectedPickupOption?.pickup_point_ref ?? null,
       operationalStatus,
+      relation: typeof relation === "string" ? relation : null,
+      entranceDescription:
+        typeof entranceDescription === "string" ? entranceDescription : null,
+      mobilityConstraints: Array.isArray(mobilityConstraints)
+        ? mobilityConstraints
+        : [],
+      unresolvedConstraints,
       verifiedAt: new Date().toISOString(),
     };
 
@@ -692,7 +1037,28 @@ export class VoiceLocationService {
           location_ref: updated.locationRef,
           location_kind: updated.locationKind,
           operational_status: updated.operationalStatus,
-          unresolved_constraints: ["autonomous_approved_pickup_zone_required"],
+          unresolved_constraints: unresolvedConstraints,
+          expires_at: updated.expiresAt,
+        },
+      };
+    }
+
+    if (operationalStatus === "needs_input") {
+      return {
+        outcome: "needs_input",
+        data: {
+          task_ref: updated.taskRef,
+          location_task_ref: updated.locationTaskRef,
+          field: updated.field,
+          resolution_version: updated.resolutionVersion,
+          resolution_state: updated.resolutionState,
+          location_ref: updated.locationRef,
+          location_kind: updated.locationKind,
+          pickup_point_options: pickupOptions,
+          operational_status: updated.operationalStatus,
+          unresolved_constraints: unresolvedConstraints,
+          discriminating_questions:
+            buildUnresolvedConstraintQuestions(unresolvedConstraints),
           expires_at: updated.expiresAt,
         },
       };
@@ -770,6 +1136,23 @@ export class VoiceLocationService {
           typeof candidate.metadata?.pickupZoneId === "string"
             ? candidate.metadata.pickupZoneId
             : null,
+        accessiblePickup:
+          typeof candidate.metadata?.accessiblePickup === "boolean"
+            ? candidate.metadata.accessiblePickup
+            : null,
+        curbsideStopAllowed:
+          typeof candidate.metadata?.curbsideStopAllowed === "boolean"
+            ? candidate.metadata.curbsideStopAllowed
+            : null,
+        verifiedRelations: Array.isArray(candidate.metadata?.verifiedRelations)
+          ? candidate.metadata.verifiedRelations.map((r) => String(r))
+          : [],
+        requiresEntranceSelection:
+          candidate.metadata?.requiresEntranceSelection === true,
+        hasCampusId: Boolean(candidate.metadata?.campusId),
+        types: Array.isArray(candidate.metadata?.types)
+          ? candidate.metadata.types.map((t) => String(t))
+          : [],
         verified_features: verifiedFeatures,
         pickup_point_options: pickupPointOptions,
       };
@@ -792,5 +1175,59 @@ function toPublicCandidate(
     c.pickup_point_options.length > 0
       ? { pickup_point_options: c.pickup_point_options }
       : {}),
+  };
+}
+
+export interface CreateVoiceConversationalGeoPortOptions {
+  readonly locationService: VoiceLocationService;
+  readonly store: ConversationalLocationStore & {
+    findVerifiedLocationSnapshot?: (
+      voiceSessionId: string,
+      locationRef: string,
+    ) => Promise<VoiceLocationTaskSnapshot | null>;
+  };
+  readonly resolveProductPolicy?: (ctx: VoiceVerifiedExecutionContext) => {
+    productKind: "ordinary_taxi" | "autonomous";
+    approvedAutonomousZoneIds?: readonly string[];
+    pickupHints?: readonly string[];
+  };
+}
+
+export function createVoiceConversationalGeoPort(
+  options: CreateVoiceConversationalGeoPortOptions,
+): VoiceConversationalGeoPort {
+  return {
+    async resolveLocation(args, ctx) {
+      const policy = options.resolveProductPolicy?.(ctx);
+      const result = await options.locationService.executeConversationalResolve(
+        {
+          voiceSessionId: ctx.trusted.voiceSessionId,
+          input: args,
+          store: options.store,
+          productKind: policy?.productKind ?? "ordinary_taxi",
+          ...(policy?.approvedAutonomousZoneIds
+            ? { approvedAutonomousZoneIds: policy.approvedAutonomousZoneIds }
+            : {}),
+          ...(policy?.pickupHints ? { pickupHints: policy.pickupHints } : {}),
+        },
+      );
+      return {
+        tool: "resolve_location",
+        outcome: result.outcome,
+        ...(result.errorCode ? { error_code: result.errorCode } : {}),
+        data: result.data,
+        correlation_ref: `geo_${ctx.trusted.executionRef}`,
+      };
+    },
+
+    async getVerifiedLocationSnapshot(voiceSessionId, locationRef) {
+      if (!options.store.findVerifiedLocationSnapshot) {
+        return null;
+      }
+      return options.store.findVerifiedLocationSnapshot(
+        voiceSessionId,
+        locationRef,
+      );
+    },
   };
 }
