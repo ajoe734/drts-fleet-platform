@@ -5,6 +5,7 @@ import {
   createVoiceBookingCancellationEffectHandler,
   createVoiceBookingChangeEffectHandler,
   createVoiceBookingChangeToolPort,
+  type VoiceOrderTransactionWriter,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-change-tools";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
@@ -83,6 +84,16 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
     },
     ...overrides,
   } as OwnedOrderRecord;
+}
+
+// exactOptionalPropertyTypes forbids `bookingRequirements: undefined` in an
+// override object; this drops the key entirely instead, matching a real
+// order that was created without ever having a requirements baseline.
+function makeOrderWithoutBookingRequirements(
+  overrides: Partial<OwnedOrderRecord> = {},
+): OwnedOrderRecord {
+  const { bookingRequirements, ...order } = makeOrder(overrides);
+  return order as OwnedOrderRecord;
 }
 
 function makeRepository(overrides: Record<string, unknown> = {}) {
@@ -252,7 +263,7 @@ describe("VCS-CHANGE-001 prepareBookingChange", () => {
     expect(String(result.data.diff_summary)).toContain("上車點");
     expect(repo.createProposal).toHaveBeenCalledTimes(1);
     const proposalInput = (repo.createProposal as ReturnType<typeof vi.fn>).mock
-      .calls[0][0];
+      .calls[0]![0];
     expect(proposalInput.effect).toBe("change_booking");
     expect(proposalInput.payload.expectedAggregateVersion).toBe(3);
     expect(proposalInput.payload.changes.luggage_count).toBe(2);
@@ -269,9 +280,7 @@ describe("VCS-CHANGE-001 prepareBookingChange", () => {
       repository: makeRepository(),
       authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
       orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({ bookingRequirements: undefined }),
-        ),
+        getOrderForRead: vi.fn(async () => makeOrderWithoutBookingRequirements()),
       },
     });
     const wheelchair = await port.prepareBookingChange(
@@ -302,9 +311,7 @@ describe("VCS-CHANGE-001 prepareBookingChange", () => {
       repository: repo,
       authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
       orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({ bookingRequirements: undefined }),
-        ),
+        getOrderForRead: vi.fn(async () => makeOrderWithoutBookingRequirements()),
       },
     });
     const result = await port.prepareBookingChange(
@@ -447,7 +454,11 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
           makeProposalRecord("change_booking", payload),
         ),
       },
-      orders: { commitVoiceOrderMutation, cancelOwnedOrder: vi.fn() },
+      orders: {
+        commitVoiceOrderMutation:
+          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
+        cancelOwnedOrder: vi.fn(),
+      },
     });
     const receipt = await handler.executeConfirmedEffect(
       makeEffectInput("change_booking", computePayloadHash(payload)),
@@ -456,7 +467,7 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
     expect(receipt.effect).toBe("change_booking");
     expect(receipt.resourceRef).toBe(ORDER_ID);
     expect(commitVoiceOrderMutation).toHaveBeenCalledTimes(1);
-    const [, , preparedCallback] = commitVoiceOrderMutation.mock.calls[0];
+    const [, , preparedCallback] = commitVoiceOrderMutation.mock.calls[0]!;
     const { order: writtenOrder } = preparedCallback(order, order.aggregateVersion ?? 1);
     expect(writtenOrder.luggageCount).toBe(2);
     expect(writtenOrder.bookingRequirements?.luggageCount).toBe(2);
@@ -475,7 +486,7 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
       changes: { required_capabilities: ["wheelchair"] },
       expectedAggregateVersion: 3,
     };
-    const order = makeOrder({ bookingRequirements: undefined });
+    const order = makeOrderWithoutBookingRequirements();
     const commitVoiceOrderMutation = vi.fn(
       async (
         _orderId: string,
@@ -495,7 +506,11 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
           makeProposalRecord("change_booking", payload),
         ),
       },
-      orders: { commitVoiceOrderMutation, cancelOwnedOrder: vi.fn() },
+      orders: {
+        commitVoiceOrderMutation:
+          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
+        cancelOwnedOrder: vi.fn(),
+      },
     });
     await expect(
       handler.executeConfirmedEffect(
@@ -530,7 +545,11 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
           makeProposalRecord("change_booking", payload),
         ),
       },
-      orders: { commitVoiceOrderMutation, cancelOwnedOrder: vi.fn() },
+      orders: {
+        commitVoiceOrderMutation:
+          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
+        cancelOwnedOrder: vi.fn(),
+      },
     });
     await expect(
       handler.executeConfirmedEffect(
