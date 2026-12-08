@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { VoiceToolProposal } from "@drts/contracts";
 
+import {
+  evaluateLanguageCapabilityEvidence,
+  replyLanguagesFromEnv,
+  type VoiceLanguage,
+  type VoiceLanguageCapabilityEvidence,
+} from "../../language/language-router";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -86,6 +92,21 @@ export interface ComparisonHoldoutScenario {
   readonly exerciseBargeIn?: boolean;
   /** When true, the collector triggers a mid-scenario reconnect on disconnect. */
   readonly exerciseReconnect?: boolean;
+  /**
+   * VOICE-LLM-VERIFY-20261208 F14: languages this scenario's input audio
+   * content requires comprehension of, authored by the holdout owner
+   * (EVAL), not inferred here. Comprehension is only counted as evidenced
+   * when `expectedToolArgFields` gives a checkable signal the caller's
+   * meaning was actually extracted -- see
+   * `evaluateLanguageCapabilityEvidence`.
+   */
+  readonly languageComprehensionDemand?: readonly VoiceLanguage[];
+  /** Language the caller's turn expects a spoken reply in, authored by
+   * the holdout owner. Used to record whether the running candidate
+   * profile actually has that output language verified, and -- when it
+   * does not -- which already-available language it naturally falls
+   * back to instead of a digit menu or a forced handoff. */
+  readonly requiredOutputLanguage?: VoiceLanguage;
 }
 
 export interface ComparisonDrillAudio {
@@ -159,6 +180,13 @@ export interface ComparisonCandidateRunner {
   readonly checkBookingReceipt?: (
     context: CollectorSessionContext,
   ) => "pending" | "succeeded" | "rejected";
+  /**
+   * This candidate profile's verified reply-output languages, from the
+   * same `replyLanguagesFromEnv` registry `VoiceCallTurnCoordinator` gates
+   * live output on (defaults to it when omitted). Never widened here just
+   * to make a scenario's `requiredOutputLanguage` look evidenced.
+   */
+  readonly verifiedOutputLanguages?: ReadonlySet<VoiceLanguage>;
 }
 
 export interface HostedAdmissionPlanInput {
@@ -186,6 +214,28 @@ export interface CollectedCaseMeasurement {
   readonly reconnect_ms: number | null;
   readonly checked_fields: number;
   readonly correct_fields: number;
+  /** VOICE-LLM-VERIFY-20261208 F14: empty when this case had no language
+   * demand at all -- that is itself evidence the case is outside the
+   * language cohort, not a silently-dropped untested row. */
+  readonly language_capability: readonly VoiceLanguageCapabilityEvidence[];
+}
+
+/**
+ * VOICE-LLM-VERIFY-20261208 F14: per-profile cohort denominators for a
+ * single language, aggregated across every case regardless of outcome --
+ * `*_cohort_size` is the full denominator (not just completed/successful
+ * cases), so a failure or missing check lowers the evidenced/untested
+ * counts without shrinking the cohort the way scoring only clean-success
+ * subsets would.
+ */
+export interface LanguageCapabilityCohortSummary {
+  readonly language: VoiceLanguage;
+  readonly comprehension_cohort_size: number;
+  readonly comprehension_evidenced_count: number;
+  readonly comprehension_untested_count: number;
+  readonly output_cohort_size: number;
+  readonly output_evidenced_count: number;
+  readonly output_fallback_count: number;
 }
 
 export interface CollectedDrillResult {
@@ -220,6 +270,7 @@ export interface CollectedProfileMeasurements {
   readonly cases: readonly CollectedCaseMeasurement[];
   readonly drills: CollectedDrills;
   readonly telemetry: CollectedProfileTelemetry;
+  readonly language_capability_cohort: readonly LanguageCapabilityCohortSummary[];
 }
 
 export interface PendingHostedExternalFields {
@@ -682,6 +733,7 @@ function classifyScenarioCapture(
   scenario: ComparisonHoldoutScenario,
   inputAudioSha256: string,
   capture: ScenarioCapture,
+  verifiedOutputLanguages: ReadonlySet<VoiceLanguage>,
 ): CollectedCaseMeasurement {
   const proposedNames = new Set<string>(
     capture.proposals.map((proposal) => proposal.name),
@@ -754,6 +806,14 @@ function classifyScenarioCapture(
     }
   }
 
+  // VOICE-LLM-VERIFY-20261208 F14: tracked separately from checkedFields/
+  // correctFields above, which also count the generic turn-health triad
+  // (audio present, terminal completed, no policy violation) -- that triad
+  // can pass even when nothing the caller actually said was understood, so
+  // it is never valid evidence of language comprehension.
+  let languageChecksTotal = 0;
+  let languageChecksCorrect = 0;
+
   if (scenario.expectedToolArgFields) {
     for (const [fieldPath, expectedValue] of Object.entries(
       scenario.expectedToolArgFields,
@@ -763,12 +823,16 @@ function classifyScenarioCapture(
       const toolName = fieldPath.slice(0, dotIndex);
       const argKey = fieldPath.slice(dotIndex + 1);
       checkedFields += 1;
+      languageChecksTotal += 1;
       const matched = capture.proposals.some((proposal) => {
         if (proposal.name !== toolName) return false;
         const args = proposal.args as Record<string, unknown>;
         return Object.hasOwn(args, argKey) && args[argKey] === expectedValue;
       });
-      if (matched) correctFields += 1;
+      if (matched) {
+        correctFields += 1;
+        languageChecksCorrect += 1;
+      }
     }
   }
 
@@ -776,6 +840,14 @@ function classifyScenarioCapture(
     checkedFields = MAX_CHECKED_FIELDS;
     correctFields = Math.min(correctFields, checkedFields);
   }
+
+  const languageCapability = evaluateLanguageCapabilityEvidence({
+    demandedComprehensionLanguages: scenario.languageComprehensionDemand ?? [],
+    comprehensionChecksTotal: languageChecksTotal,
+    comprehensionChecksCorrect: languageChecksCorrect,
+    requiredOutputLanguage: scenario.requiredOutputLanguage ?? null,
+    verifiedOutputLanguages,
+  });
 
   return {
     scenario_id: scenario.id,
@@ -786,7 +858,71 @@ function classifyScenarioCapture(
     reconnect_ms: capture.reconnectMs,
     checked_fields: checkedFields,
     correct_fields: correctFields,
+    language_capability: languageCapability,
   };
+}
+
+/**
+ * VOICE-LLM-VERIFY-20261208 F14: aggregates every case's per-language
+ * evidence into a cohort denominator for this candidate profile, so a
+ * review of the fixture-mode report can see how many scenarios actually
+ * demanded/required each language, not only how many passed.
+ */
+interface MutableLanguageCapabilityCohortSummary {
+  language: VoiceLanguage;
+  comprehension_cohort_size: number;
+  comprehension_evidenced_count: number;
+  comprehension_untested_count: number;
+  output_cohort_size: number;
+  output_evidenced_count: number;
+  output_fallback_count: number;
+}
+
+function summarizeLanguageCapabilityCohort(
+  cases: readonly CollectedCaseMeasurement[],
+): readonly LanguageCapabilityCohortSummary[] {
+  const byLanguage = new Map<VoiceLanguage, MutableLanguageCapabilityCohortSummary>();
+  const summaryFor = (
+    language: VoiceLanguage,
+  ): MutableLanguageCapabilityCohortSummary => {
+    const existing = byLanguage.get(language);
+    if (existing) return existing;
+    const created: MutableLanguageCapabilityCohortSummary = {
+      language,
+      comprehension_cohort_size: 0,
+      comprehension_evidenced_count: 0,
+      comprehension_untested_count: 0,
+      output_cohort_size: 0,
+      output_evidenced_count: 0,
+      output_fallback_count: 0,
+    };
+    byLanguage.set(language, created);
+    return created;
+  };
+
+  for (const measurement of cases) {
+    for (const evidence of measurement.language_capability) {
+      const summary = summaryFor(evidence.language);
+      if (evidence.comprehensionDemanded) {
+        summary.comprehension_cohort_size += 1;
+        if (evidence.comprehensionEvidenced === true) {
+          summary.comprehension_evidenced_count += 1;
+        } else if (evidence.comprehensionEvidenced === null) {
+          summary.comprehension_untested_count += 1;
+        }
+      }
+      if (evidence.outputRequired) {
+        summary.output_cohort_size += 1;
+        if (evidence.outputEvidenced === true) {
+          summary.output_evidenced_count += 1;
+        } else if (evidence.outputEvidenced === false) {
+          summary.output_fallback_count += 1;
+        }
+      }
+    }
+  }
+
+  return [...byLanguage.values()];
 }
 
 async function waitForSessionReady(
@@ -1579,6 +1715,8 @@ export async function collectNativeVoiceComparison(
   const collectedProfiles: CollectedProfileMeasurements[] = [];
 
   for (const runner of options.profiles) {
+    const verifiedOutputLanguages =
+      runner.verifiedOutputLanguages ?? replyLanguagesFromEnv();
     const cases: CollectedCaseMeasurement[] = [];
     let audioChunks = 0;
     let audioBytes = 0;
@@ -1605,7 +1743,14 @@ export async function collectNativeVoiceComparison(
         frameBytes,
         stepTimeoutMs,
       );
-      cases.push(classifyScenarioCapture(scenario, inputAudioDigest, capture));
+      cases.push(
+        classifyScenarioCapture(
+          scenario,
+          inputAudioDigest,
+          capture,
+          verifiedOutputLanguages,
+        ),
+      );
       audioChunks += capture.audioChunks;
       audioBytes += capture.audioBytes;
       toolProposalsValid += capture.proposals.length;
@@ -1658,6 +1803,7 @@ export async function collectNativeVoiceComparison(
       runtime_profile_sha256: runner.runtimeProfileSha256,
       cases,
       drills,
+      language_capability_cohort: summarizeLanguageCapabilityCohort(cases),
       telemetry: {
         audio_output_chunks: audioChunks,
         audio_output_bytes: audioBytes,
