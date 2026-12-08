@@ -64,9 +64,9 @@ async function requestContactPhoneOtp(page: Page, phone: string) {
         headers: { "Content-Type": "application/json", Origin: PAX },
       },
     );
-    if (requested.status() === 200) return requested;
+    if (requested.status() === 201) return requested;
     if (requested.status() !== 429 || Date.now() >= deadline) {
-      expect(requested.status(), "Rehearsal contact-phone OTP").toBe(200);
+      expect(requested.status(), "Rehearsal contact-phone OTP").toBe(201);
     }
     await new Promise((resolve) => setTimeout(resolve, 3_000));
   }
@@ -93,7 +93,7 @@ export async function verifyRehearsalContactPhone(page: Page, phone: string) {
     code,
     challenge,
   });
-  expect(verified.status(), "Rehearsal contact-phone verify").toBe(200);
+  expect(verified.status(), "Rehearsal contact-phone verify").toBe(201);
 }
 
 /**
