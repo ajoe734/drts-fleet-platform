@@ -910,9 +910,13 @@ export class NativeVoiceCallRoute {
       });
 
     if (isMutation) {
-      const next = this.toolMutationTail.then(async () => {
-        if (this.activeReadPromises.size > 0) {
-          await Promise.allSettled([...this.activeReadPromises]);
+      // Snapshot prior in-flight reads before advancing toolMutationTail so a
+      // read queued after this mutation cannot deadlock the mutation barrier.
+      const priorReads = [...this.activeReadPromises];
+      const prevTail = this.toolMutationTail;
+      const next = prevTail.then(async () => {
+        if (priorReads.length > 0) {
+          await Promise.allSettled(priorReads);
         }
         await runOne();
       });
