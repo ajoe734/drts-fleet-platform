@@ -2,12 +2,14 @@ import type {
   VoiceCapabilityScope,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
+import type { PbxPlaybackFence } from "../pbx/external-media-socket";
 import type { PbxGateway } from "../pbx/pbx-gateway";
 import type { NativeVoiceToolProposalEvent } from "../providers/native-voice/duplex-transport";
 import {
   wavToMuLawCarrierFrames,
   type NativeBookingWavRenderer,
 } from "./native-booking-output";
+import type { VoiceSessionProviderFactory } from "./session-composer";
 import type {
   NativeConfirmationReadbackMeta,
   NativeVoiceToolCallMeta,
@@ -76,8 +78,7 @@ export function createNativeToolCallExecutor(
           leaseEpoch: session.leaseEpoch,
           sessionVersion: session.sessionVersion,
           inputEpoch: session.inputEpoch ?? 0,
-          lastProcessedInputSequence:
-            session.lastAppliedControlSequence ?? 0,
+          lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
           sourceUtteranceRefs: meta?.sourceUtteranceRefs
             ? [...meta.sourceUtteranceRefs]
             : [],
@@ -185,8 +186,53 @@ async function sendCarrierFrame(
   });
 }
 
+export function createRuntimeConfirmationWavRenderer(
+  providerFactory: Pick<VoiceSessionProviderFactory, "createAdapters">,
+  isProductionCapable: boolean,
+): NativeBookingWavRenderer | undefined {
+  if (!isProductionCapable) return undefined;
+  return async ({ sessionId, text }, signal) => {
+    signal.throwIfAborted();
+    const { ttsAdapter } = providerFactory.createAdapters(sessionId);
+    if (!ttsAdapter?.isProductionCapable) {
+      throw new Error(
+        `TTS adapter '${ttsAdapter?.providerName ?? "unknown"}' is not production-capable.`,
+      );
+    }
+    const playback = await ttsAdapter.synthesize({
+      sessionId,
+      text,
+      languageCode: "zh-TW",
+      generation: 1,
+    });
+    signal.throwIfAborted();
+    const chunks = playback.audioChunks.filter((c) => c.byteLength > 0);
+    if (chunks.length === 0) {
+      throw new Error(
+        "TTS adapter returned no audio chunks for confirmation readback.",
+      );
+    }
+    const totalLength = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+    const merged = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  };
+}
+
 export function createPbxConfirmationReadbackAudioPlayer(
-  pbxGateway: Pick<PbxGateway, "sendAudio">,
+  pbxGateway: Pick<PbxGateway, "sendAudio"> &
+    Partial<
+      Pick<
+        PbxGateway,
+        | "capturePlaybackFence"
+        | "awaitPlaybackBoundary"
+        | "isRecordingNoticeCurrent"
+      >
+    >,
   renderWav: NativeBookingWavRenderer,
 ): NativeConfirmationReadbackAudioPlayer {
   return async ({ sessionId, text }, signal) => {
@@ -195,10 +241,36 @@ export function createPbxConfirmationReadbackAudioPlayer(
     if (signal.aborted) return false;
     const frames = wavToMuLawCarrierFrames(wav);
     if (!frames || frames.length === 0) return false;
+
+    let fence: PbxPlaybackFence | undefined;
+    if (typeof pbxGateway.capturePlaybackFence === "function") {
+      try {
+        fence = pbxGateway.capturePlaybackFence(sessionId);
+      } catch {
+        return false;
+      }
+    }
+
     for (const frame of frames) {
       const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
       if (!sent) return false;
     }
+
+    if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
+      try {
+        await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
+      } catch {
+        return false;
+      }
+      if (signal.aborted) return false;
+      if (
+        typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+        !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+      ) {
+        return false;
+      }
+    }
+
     return !signal.aborted;
   };
 }

@@ -29,12 +29,12 @@
 
 執行正式 `VoiceBookingController`、`VoiceConfirmationService`、`NativeVoiceCallRoute`、`createNativeToolCallExecutor`、`createNativeConfirmationReadbackPlayer` 與 `createPbxConfirmationReadbackAudioPlayer`（以記憶體 SQL tx dispatcher 與 fake duplex/PBX 替身替代 DB 與網路 I/O）：
 
-| Finding 子項／情境 | 原版本結果（`3c4499ecff`） | 新版本結果（本分支） | 命令、環境、退出碼 | 未驗項與具體限制 |
-| --- | --- | --- | --- | --- |
-| 回讀尚未完成前執行確認 | `failed`（無 caller 可完成 arming，卡在 `CONFIRMATION_NOT_ARMED`） | `passed`（未播完前正確回 `CONFIRMATION_NOT_ARMED`，播完後由 controller → service 轉為 `awaiting_answer`） | `pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f02-confirmation-readback-wiring.test.ts tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts`（**2 files / 11 tests passed**，exit 0） | 使用記憶體 DB tx dispatcher 與 fake audio/duplex 替身 |
-| 播報中發生 caller barge-in 插話 | `not_wired` | `passed`（`activeReadbackCancel` 中止播放、不呼叫 `markConfirmationReadbackCompleted`、維持 `readback_playing`，後續確認仍回 `CONFIRMATION_NOT_ARMED`） | 同上 | 同上 |
-| 無前置語音時 `sourceUtteranceRefs` 為空 | `failed`（永遠為空陣列） | `passed`（未說話前傳空陣列並正確拒絕 `CONFIRMATION_SOURCE_AMBIGUOUS`；`handleInboundAudio` + `input_speech_started` 後帶入 `utt_*` 與 `item:*` 並成功轉為 `accepted` / `consumed`） | 同上 | 真麥克風/PSTN 音訊端到端需 D2–D3 實測 |
-| Controller 權限與輸入邊界驗證 | `not_present` | `passed`（跨 session token 回 403 `VOICE_SESSION_NOT_OWNER`；非法 `playbackSequence`/`playbackGeneration` 回 400 `VOICE_CONFIRMATION_READBACK_INVALID`） | 同上 | — |
+| Finding 子項／情境                      | 原版本結果（`3c4499ecff`）                                         | 新版本結果（本分支）                                                                                                                                                                | 命令、環境、退出碼                                                                                                                                                                                                | 未驗項與具體限制                                      |
+| --------------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| 回讀尚未完成前執行確認                  | `failed`（無 caller 可完成 arming，卡在 `CONFIRMATION_NOT_ARMED`） | `passed`（未播完前正確回 `CONFIRMATION_NOT_ARMED`，播完後由 controller → service 轉為 `awaiting_answer`）                                                                           | `pnpm exec vitest run tests/unit/voice-llm-redesign-20261207/f02-confirmation-readback-wiring.test.ts tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts`（**2 files / 11 tests passed**，exit 0） | 使用記憶體 DB tx dispatcher 與 fake audio/duplex 替身 |
+| 播報中發生 caller barge-in 插話         | `not_wired`                                                        | `passed`（`activeReadbackCancel` 中止播放、不呼叫 `markConfirmationReadbackCompleted`、維持 `readback_playing`，後續確認仍回 `CONFIRMATION_NOT_ARMED`）                             | 同上                                                                                                                                                                                                              | 同上                                                  |
+| 無前置語音時 `sourceUtteranceRefs` 為空 | `failed`（永遠為空陣列）                                           | `passed`（未說話前傳空陣列並正確拒絕 `CONFIRMATION_SOURCE_AMBIGUOUS`；`handleInboundAudio` + `input_speech_started` 後帶入 `utt_*` 與 `item:*` 並成功轉為 `accepted` / `consumed`） | 同上                                                                                                                                                                                                              | 真麥克風/PSTN 音訊端到端需 D2–D3 實測                 |
+| Controller 權限與輸入邊界驗證           | `not_present`                                                      | `passed`（跨 session token 回 403 `VOICE_SESSION_NOT_OWNER`；非法 `playbackSequence`/`playbackGeneration` 回 400 `VOICE_CONFIRMATION_READBACK_INVALID`）                            | 同上                                                                                                                                                                                                              | —                                                     |
 
 - TypeScript / Lint 檢查：
   - `eslint`（7 個修改／新增檔案，`--max-warnings=0`）：0 errors / 0 warnings（exit 0）。
@@ -50,3 +50,15 @@
 - 理由、支持證據與仍未覆蓋項：尚未複驗
 - 如須更正原報告：不適用
 - 原 VCS 任務 required_acceptance 的影響：待複驗
+
+---
+
+## F02 / F01 — 回覆輪次 R02 補充修正
+
+- 回覆日期與時間（Asia/Taipei）：2026-12-08 22:50
+- 針對 R02 報告具體段落：[`docs/04-uat/voice-llm-redesign-progress-reverification-20261208-r02.md` §3.1 F01/F02](voice-llm-redesign-progress-reverification-20261208-r02.md#31-f01f03正式原生語音入口與自然確認)（strict `/ready` 引用舊 `composition.productionCapable`、標準 `main()` 缺 `renderBookingWav`、以及 player 僅等到 `sendAudio` 完成就標記 arming 而未經 `capturePlaybackFence`／`awaitPlaybackBoundary`）。
+- 修正內容：
+  1. **實際播放完成邊界（`apps/voice-media-worker/src/server/native-confirmation-wiring.ts`）**：`createPbxConfirmationReadbackAudioPlayer` 於發送 μ-law 音框前呼叫 `pbxGateway.capturePlaybackFence(sessionId)`，全部音框送出後呼叫 `await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal)` 並檢查 `isRecordingNoticeCurrent(sessionId, fence)`；若 PBX 播放尚未完成、遭插話 flush 或拋錯，回傳 `false` 且不呼叫 `markConfirmationReadbackCompleted`。
+  2. **標準啟動確認回讀 renderer（`apps/voice-media-worker/src/server/native-confirmation-wiring.ts`、`apps/voice-media-worker/src/server.ts`）**：新增 `createRuntimeConfirmationWavRenderer(composition.providerFactory, composition.productionCapable)` 並接入 `main()`，當 runtime 具備 production-capable TTS adapter 時可合成確認回讀 WAV；未設定時維持 fail-closed（不製造假音訊）。
+  3. **F01 strict `/ready` 一致性（`apps/voice-media-worker/src/server.ts`）**：新增並套用 `computeVoiceRuntimeReadiness(...)`，使 `nativeVoiceRouteDecision.enabled && nativeVoiceDuplexSessionFactory && pbxGateway && voiceApiClient` 成立時不再因舊 ASR/TTS `composition.productionCapable === false` 而令 strict `/ready` 誤報 503。
+- 尚未完成與待 COMPOSE／D2–D3 實測項目：實際啟用 OpenAI/Gemini secret、真實 PBX SIP/ARI 音訊回路播放、以及 OpenAI/Gemini caller leg／echo evidence 整合驗收仍待 `VCS-COMPOSE-001` 與 `VCS-INTEGRATION-001`／`VCS-TELEPHONY-001` 收證。

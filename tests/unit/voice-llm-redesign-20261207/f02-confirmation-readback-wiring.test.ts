@@ -23,7 +23,10 @@ import {
   createNativeConfirmationReadbackPlayer,
   createNativeToolCallExecutor,
   createPbxConfirmationReadbackAudioPlayer,
+  createRuntimeConfirmationWavRenderer,
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import { computeVoiceRuntimeReadiness } from "../../../apps/voice-media-worker/src/server";
+import type { PbxPlaybackFence } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import {
   NativeVoiceCallRoute,
   type NativePbxAudioPort,
@@ -209,7 +212,11 @@ function createRealConfirmationStack() {
 
   const tx = {
     async query(sql: string, params: unknown[] = []) {
-      if (sql.includes("UPDATE voice.confirmation") && sql.includes("SET state = 'invalidated'") && sql.includes("state IN ('readback_playing', 'awaiting_answer')")) {
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'invalidated'") &&
+        sql.includes("state IN ('readback_playing', 'awaiting_answer')")
+      ) {
         for (const c of confirmations) {
           if (
             c.voiceSessionId === params[0] &&
@@ -242,7 +249,10 @@ function createRealConfirmationStack() {
         });
         return { rows: [], rowCount: 1 };
       }
-      if (sql.includes("UPDATE voice.confirmation") && sql.includes("SET state = 'awaiting_answer'")) {
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'awaiting_answer'")
+      ) {
         const confId = String(params[0]);
         const sid = String(params[1]);
         const seq = Number(params[2]);
@@ -259,7 +269,10 @@ function createRealConfirmationStack() {
         found.playbackGeneration = gen;
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
       }
-      if (sql.includes("UPDATE voice.confirmation") && sql.includes("SET state = 'consumed'")) {
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'consumed'")
+      ) {
         const confId = String(params[0]);
         const found = confirmations.find((c) => c.confirmationId === confId);
         if (found) {
@@ -300,7 +313,8 @@ function createRealConfirmationStack() {
 
   const repo = {
     isEnabled: () => true,
-    withTransaction: async <T>(fn: (executor: typeof tx) => Promise<T>) => fn(tx),
+    withTransaction: async <T>(fn: (executor: typeof tx) => Promise<T>) =>
+      fn(tx),
     findSessionById: async (sid: string) =>
       sid === sessionState.voiceSessionId ? sessionState : null,
     findProposalByRef: async (ref: string) =>
@@ -348,12 +362,14 @@ function createRealConfirmationStack() {
   };
 
   const guard = {
-    authenticate: vi.fn(async (headers: Record<string, string | string[] | undefined>) => {
-      if (headers.authorization === "Bearer tok-other-session") {
-        return { ...claims, voiceSessionId: OTHER_SESSION_ID };
-      }
-      return claims;
-    }),
+    authenticate: vi.fn(
+      async (headers: Record<string, string | string[] | undefined>) => {
+        if (headers.authorization === "Bearer tok-other-session") {
+          return { ...claims, voiceSessionId: OTHER_SESSION_ID };
+        }
+        return claims;
+      },
+    ),
   } as unknown as VoiceCapabilityGuard;
 
   const controller = new VoiceBookingController(
@@ -435,19 +451,20 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       ),
       markConfirmationReadbackCompleted: vi.fn(
         async (sid, token, confId, cmd) => {
-          const envelope = (await stack.controller.markConfirmationReadbackCompleted(
-            sid,
-            confId,
-            { authorization: `Bearer ${token}` },
-            cmd,
-          )) as {
-            data: {
-              armed: boolean;
-              confirmationId: string;
-              playbackSequence: number;
-              playbackGeneration: number;
+          const envelope =
+            (await stack.controller.markConfirmationReadbackCompleted(
+              sid,
+              confId,
+              { authorization: `Bearer ${token}` },
+              cmd,
+            )) as {
+              data: {
+                armed: boolean;
+                confirmationId: string;
+                playbackSequence: number;
+                playbackGeneration: number;
+              };
             };
-          };
           return envelope.data;
         },
       ),
@@ -580,7 +597,9 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
 
     expect(wavRenderer).toHaveBeenCalledTimes(1);
     expect(sentFrames.length).toBe(2); // 320 samples / 160 samples per 20ms frame
-    expect(apiClient.markConfirmationReadbackCompleted).toHaveBeenCalledTimes(1);
+    expect(apiClient.markConfirmationReadbackCompleted).toHaveBeenCalledTimes(
+      1,
+    );
     expect(duplex.appendedEvents[0]).toMatchObject({
       event_type: "confirmation_readback_completed",
       public_projection: {
@@ -836,6 +855,242 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     ).rejects.toMatchObject({
       status: 400,
       code: "VOICE_CONFIRMATION_READBACK_INVALID",
+    });
+  });
+
+  it("R02 F02 playback boundary: awaits PBX awaitPlaybackBoundary after sendAudio and refuses to arm when playback boundary fails or fence turns stale", async () => {
+    const makeClosedWav = (): Uint8Array => {
+      const dataSize = 320;
+      const buf = Buffer.alloc(44 + dataSize);
+      buf.write("RIFF", 0, "latin1");
+      buf.writeUInt32LE(36 + dataSize, 4);
+      buf.write("WAVEfmt ", 8, "latin1");
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20);
+      buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(8_000, 24);
+      buf.writeUInt32LE(16_000, 28);
+      buf.writeUInt16LE(2, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write("data", 36, "latin1");
+      buf.writeUInt32LE(dataSize, 40);
+      return new Uint8Array(buf);
+    };
+
+    const events: string[] = [];
+    const fence: PbxPlaybackFence = {
+      connectionId: "conn-1",
+      generation: 1,
+    };
+    let resolveBoundary!: (boundary: {
+      connectionId: string;
+      sessionId: string;
+      markerId: string;
+    }) => void;
+
+    const pbx = {
+      capturePlaybackFence: vi.fn(() => {
+        events.push("captureFence");
+        return fence;
+      }),
+      sendAudio: vi.fn(
+        (_sid: string, _frame: Uint8Array, onTx?: () => void) => {
+          events.push("sendAudio");
+          onTx?.();
+          return undefined;
+        },
+      ),
+      awaitPlaybackBoundary: vi.fn(
+        () =>
+          new Promise<{
+            connectionId: string;
+            sessionId: string;
+            markerId: string;
+          }>((resolve) => {
+            events.push("awaitBoundary:start");
+            resolveBoundary = resolve;
+          }),
+      ),
+      isRecordingNoticeCurrent: vi.fn(() => {
+        events.push("checkCurrent");
+        return true;
+      }),
+    };
+
+    const player = createPbxConfirmationReadbackAudioPlayer(pbx, async () =>
+      makeClosedWav(),
+    );
+
+    const controller = new AbortController();
+    let settled = false;
+    const playPromise = player(
+      {
+        sessionId: SESSION_ID,
+        confirmationId: "conf-1",
+        text: "請確認預約",
+        result: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: { confirmation_id: "conf-1" },
+          correlation_ref: "corr-1",
+        },
+      },
+      controller.signal,
+    ).then((ok) => {
+      settled = true;
+      return ok;
+    });
+
+    await waitFor(() => {
+      expect(events).toContain("awaitBoundary:start");
+    });
+    // Sending wire frames alone must NOT settle playback before PBX drains the buffer.
+    expect(settled).toBe(false);
+
+    resolveBoundary({
+      connectionId: "conn-1",
+      sessionId: SESSION_ID,
+      markerId: "pb_1",
+    });
+    await expect(playPromise).resolves.toBe(true);
+    expect(events).toEqual([
+      "captureFence",
+      "sendAudio",
+      "awaitBoundary:start",
+      "checkCurrent",
+    ]);
+
+    // When fence is invalidated (e.g. barge-in flush during playback), player returns false so confirmation is NOT armed.
+    const stalePbx = {
+      capturePlaybackFence: vi.fn(() => fence),
+      sendAudio: vi.fn(() => undefined),
+      awaitPlaybackBoundary: vi.fn(async () => ({
+        connectionId: "conn-1",
+        sessionId: SESSION_ID,
+        markerId: "pb_stale",
+      })),
+      isRecordingNoticeCurrent: vi.fn(() => false),
+    };
+    const stalePlayer = createPbxConfirmationReadbackAudioPlayer(
+      stalePbx,
+      async () => makeClosedWav(),
+    );
+    await expect(
+      stalePlayer(
+        {
+          sessionId: SESSION_ID,
+          confirmationId: "conf-2",
+          text: "請確認預約",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: { confirmation_id: "conf-2" },
+            correlation_ref: "corr-2",
+          },
+        },
+        new AbortController().signal,
+      ),
+    ).resolves.toBe(false);
+  });
+
+  it("R02 F02/F01 runtime WAV renderer & strict /ready: fails closed when non-capable, synthesizes when TTS-capable, and derives strict readiness from native route", async () => {
+    const disabledRenderer = createRuntimeConfirmationWavRenderer(
+      {
+        createAdapters: () => ({
+          asrAdapter: {
+            providerName: "sandbox",
+            isProductionCapable: false,
+          } as never,
+          ttsAdapter: {
+            providerName: "sandbox",
+            isProductionCapable: false,
+            synthesize: vi.fn(),
+          } as never,
+        }),
+      },
+      false,
+    );
+    expect(disabledRenderer).toBeUndefined();
+
+    const sampleWav = new Uint8Array([1, 2, 3, 4]);
+    const synthesizeSpy = vi.fn(async () => ({
+      playbackId: "pb-tts-1",
+      generation: 1,
+      audioChunks: [sampleWav],
+    }));
+    const enabledRenderer = createRuntimeConfirmationWavRenderer(
+      {
+        createAdapters: () => ({
+          asrAdapter: {
+            providerName: "twm",
+            isProductionCapable: true,
+          } as never,
+          ttsAdapter: {
+            providerName: "twm",
+            isProductionCapable: true,
+            synthesize: synthesizeSpy,
+          } as never,
+        }),
+      },
+      true,
+    );
+    expect(enabledRenderer).toBeDefined();
+    const wav = await enabledRenderer!(
+      { sessionId: SESSION_ID, text: "確認行程" },
+      new AbortController().signal,
+    );
+    expect(wav).toEqual(sampleWav);
+    expect(synthesizeSpy).toHaveBeenCalledWith({
+      sessionId: SESSION_ID,
+      text: "確認行程",
+      languageCode: "zh-TW",
+      generation: 1,
+    });
+
+    // F01 strict readiness: native route capable => ready even when legacy ASR/TTS is false
+    expect(
+      computeVoiceRuntimeReadiness({
+        legacyCompositionCapable: false,
+        legacyNotCapableReason: "twm_unconfigured",
+        nativeRouteEnabled: true,
+        hasNativeDuplexSessionFactory: true,
+        hasPbxGateway: true,
+        hasVoiceApiClient: true,
+      }),
+    ).toEqual({
+      productionCapable: true,
+      notCapableReason: undefined,
+    });
+
+    // Native route enabled but missing factory/gateway => not ready with explicit native reason
+    expect(
+      computeVoiceRuntimeReadiness({
+        legacyCompositionCapable: false,
+        legacyNotCapableReason: "twm_unconfigured",
+        nativeRouteEnabled: true,
+        hasNativeDuplexSessionFactory: false,
+        hasPbxGateway: true,
+        hasVoiceApiClient: true,
+      }),
+    ).toEqual({
+      productionCapable: false,
+      notCapableReason:
+        "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured.",
+    });
+
+    // Neither legacy nor native enabled => preserves legacy reason
+    expect(
+      computeVoiceRuntimeReadiness({
+        legacyCompositionCapable: false,
+        legacyNotCapableReason: "twm_unconfigured",
+        nativeRouteEnabled: false,
+        hasNativeDuplexSessionFactory: false,
+        hasPbxGateway: false,
+        hasVoiceApiClient: false,
+      }),
+    ).toEqual({
+      productionCapable: false,
+      notCapableReason: "twm_unconfigured",
     });
   });
 });

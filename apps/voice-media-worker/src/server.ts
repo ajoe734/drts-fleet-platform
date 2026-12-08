@@ -25,6 +25,7 @@ import {
   createNativeConfirmationReadbackPlayer,
   createNativeToolCallExecutor,
   createPbxConfirmationReadbackAudioPlayer,
+  createRuntimeConfirmationWavRenderer,
   type NativeConfirmationReadbackAudioPlayer,
 } from "./server/native-confirmation-wiring";
 import {
@@ -419,10 +420,19 @@ async function main(
   const executeNativeToolCall = voiceApiClient
     ? createNativeToolCallExecutor(voiceApiClient)
     : undefined;
+  const effectiveConfirmationWavRenderer =
+    renderBookingWav ??
+    createRuntimeConfirmationWavRenderer(
+      composition.providerFactory,
+      composition.productionCapable,
+    );
   const confirmationReadbackAudioPlayer =
     options.nativeConfirmationReadbackAudioPlayer ??
-    (pbxGateway && renderBookingWav
-      ? createPbxConfirmationReadbackAudioPlayer(pbxGateway, renderBookingWav)
+    (pbxGateway && effectiveConfirmationWavRenderer
+      ? createPbxConfirmationReadbackAudioPlayer(
+          pbxGateway,
+          effectiveConfirmationWavRenderer,
+        )
       : undefined);
   const playNativeConfirmationReadback =
     voiceApiClient && confirmationReadbackAudioPlayer
@@ -465,6 +475,15 @@ async function main(
         )
       : undefined;
 
+  const runtimeReadiness = computeVoiceRuntimeReadiness({
+    legacyCompositionCapable: composition.productionCapable,
+    legacyNotCapableReason: composition.notCapableReason,
+    nativeRouteEnabled: nativeVoiceRouteDecision.enabled,
+    hasNativeDuplexSessionFactory: Boolean(nativeVoiceDuplexSessionFactory),
+    hasPbxGateway: Boolean(pbxGateway),
+    hasVoiceApiClient: Boolean(voiceApiClient),
+  });
+
   const server = new MediaWorkerServer({
     pbxStatus: pbxGateway
       ? () => {
@@ -503,8 +522,8 @@ async function main(
     recordingCheckpointPublisher: voiceApiClient,
     recordingConfirmationLedger,
     callAuthorityVerifier,
-    voiceRuntimeProductionCapable: composition.productionCapable,
-    voiceRuntimeNotCapableReason: composition.notCapableReason,
+    voiceRuntimeProductionCapable: runtimeReadiness.productionCapable,
+    voiceRuntimeNotCapableReason: runtimeReadiness.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
     // durable journal metadata and immutable S3 readback. The legacy adapter
     // preserves the original unconfigured-source denial when no upstream
@@ -521,9 +540,14 @@ async function main(
         "/drain, /sessions, /recording/finalize and the WebSocket upgrade will refuse every request until it is configured.",
     );
   }
-  console.warn(
-    `[voice-media-worker] ${composition.notCapableReason} /ready will report not-ready in a staging/production environment.`,
-  );
+  if (
+    !runtimeReadiness.productionCapable &&
+    runtimeReadiness.notCapableReason
+  ) {
+    console.warn(
+      `[voice-media-worker] ${runtimeReadiness.notCapableReason} /ready will report not-ready in a staging/production environment.`,
+    );
+  }
   if (isStrictVoiceMediaEnvironment()) {
     console.warn(
       `[voice-media-worker] ${dialogueComposition.notCapableReason} Every attach() will fail closed in this staging/production environment.`,
@@ -588,6 +612,33 @@ async function main(
 
 if (require.main === module) {
   void main();
+}
+
+export function computeVoiceRuntimeReadiness(input: {
+  legacyCompositionCapable: boolean;
+  legacyNotCapableReason: string;
+  nativeRouteEnabled: boolean;
+  hasNativeDuplexSessionFactory: boolean;
+  hasPbxGateway: boolean;
+  hasVoiceApiClient: boolean;
+}): {
+  productionCapable: boolean;
+  notCapableReason: string | undefined;
+} {
+  const nativeVoiceProductionCapable = Boolean(
+    input.nativeRouteEnabled &&
+    input.hasNativeDuplexSessionFactory &&
+    input.hasPbxGateway &&
+    input.hasVoiceApiClient,
+  );
+  const productionCapable =
+    input.legacyCompositionCapable || nativeVoiceProductionCapable;
+  const notCapableReason = productionCapable
+    ? undefined
+    : input.nativeRouteEnabled
+      ? "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
+      : input.legacyNotCapableReason;
+  return { productionCapable, notCapableReason };
 }
 
 export { main };
