@@ -18,19 +18,19 @@
 
 | 欄位 | 內容規則 | 值（合併後填） |
 | --- | --- | --- |
-| `merge_sha` | `VCS-CLEANUP-001` 候選合併進 `dev` 的完整 40 字元 SHA | 尚未合併 |
-| `merge_pr` | 對應 GitHub PR 編號與連結 | 尚未合併 |
-| `dev_ancestor_check` | 確認該 SHA 是 `dev` 的 ancestor（`git merge-base --is-ancestor <sha> origin/dev`） | 尚未合併 |
-| `schema_manifest` | 該 SHA 下 `infra/migrations/` 的最新檔名與其內容 sha256（本次查核時點為 `V0147__voice_continuous_llm_multi_task.sql`，若合併後仍是此檔，直接引用；若有新 migration，列出新增檔名） | 尚未合併 |
-| `config_profile_manifest` | 該 SHA 下 voice-media-worker／API 實際讀取的 provider/transport 設定鍵名清單（不含秘密值，只列鍵名與來源，例如 `VOICE_REPLY_VERIFIED_LANGUAGES`、native transport/provider 選擇鍵），來源為 `apps/voice-media-worker/src/server.ts` 與 `dialogue-provider-composition.ts` 的實際讀取點 | 尚未合併 |
-| `runtime_manifest` | 該 SHA 下 `apps/voice-media-worker`、`apps/api`、`apps/ops-console-web` 的 build/version 識別（例如各自 `package.json` 版本與對應 CI run 編號） | 尚未合併 |
+| `merge_sha` | `VCS-CLEANUP-001` 候選合併進 `dev` 的完整 40 字元 SHA | `527724b19293821ee38ed7005c2158102cbfa33c` |
+| `merge_pr` | 對應 GitHub PR 編號與連結 | [#3686](https://github.com/ajoe734/drts-fleet-platform/pull/3686)（squash merge，headRefOid `a87f740bb3368433dbb677ae6892582f869940a6`，mergedAt 2026-12-08T22:48:41Z） |
+| `dev_ancestor_check` | 確認該 SHA 是 `dev` 的 ancestor（`git merge-base --is-ancestor <sha> origin/dev`） | `git merge-base --is-ancestor 527724b19293821ee38ed7005c2158102cbfa33c origin/dev` → exit 0（即 `dev` 當前 head，squash merge 不保留 `a87f740bb` 為其 ancestor，故以 `merge_sha` 本身查核） |
+| `schema_manifest` | 該 SHA 下 `infra/migrations/` 的最新檔名與其內容 sha256（本次查核時點為 `V0147__voice_continuous_llm_multi_task.sql`，若合併後仍是此檔，直接引用；若有新 migration，列出新增檔名） | `V0147__voice_continuous_llm_multi_task.sql`（合併後仍是最新檔，無新增 migration），sha256 `07cba50f186ddc5dac94201fceb2774db9ac3e9eb6c9156b690907ec37e7c46e` |
+| `config_profile_manifest` | 該 SHA 下 voice-media-worker／API 實際讀取的 provider/transport 設定鍵名清單（不含秘密值，只列鍵名與來源，例如 `VOICE_REPLY_VERIFIED_LANGUAGES`、native transport/provider 選擇鍵），來源為 `apps/voice-media-worker/src/server.ts` 與 `dialogue-provider-composition.ts` 的實際讀取點 | `server.ts`：`VOICE_MEDIA_INTERNAL_KEY`、`VOICE_PBX_CALLBACK_NOTICE_DIR`、`VOICE_PBX_RECORDING_NOTICE_DIR`、`VOICE_DIALOGUE_PROVIDER_NAME`。`dialogue-provider-composition.ts`：`VOICE_DIALOGUE_PROVIDER_NAME`、`VOICE_NATIVE_PROVIDER`、`VOICE_NATIVE_GEMINI_ACCESS_TOKEN`、`VOICE_NATIVE_GEMINI_PROJECT`、`VOICE_NATIVE_GEMINI_LOCATION`、`VOICE_NATIVE_GEMINI_MODEL_ID`、`VOICE_NATIVE_GEMINI_VOICE`、`VOICE_NATIVE_REALTIME_API_KEY`、`OPENAI_API_KEY`、`VOICE_NATIVE_REALTIME_URL`、`VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL`。`language-router.ts`：`VOICE_REPLY_VERIFIED_LANGUAGES` |
+| `runtime_manifest` | 該 SHA 下 `apps/voice-media-worker`、`apps/api`、`apps/ops-console-web` 的 build/version 識別（例如各自 `package.json` 版本與對應 CI run 編號） | 三者 `package.json` `version` 均為 `0.1.0`（未各自獨立 bump）。合併前候選 CI（gating）：`CI (integration trunk)` on `a87f740bb` → [run 48175932471](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48175932471/job/147865817068) success。合併後 trunk CI：`CI (integration trunk)` on `527724b19` → [run 48180324007](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48180324007)，記錄時仍 `in_progress`（merge 前已通過的候選 CI 已滿足凍結 F 的綠燈前提，見第 1 節第 2 點；此 trunk run 僅供後續任務另行核對 dev head 狀態，不做為本次凍結的前提條件） |
 | `data_version` | 若 DBQA/INTEGRATION 執行前有額外回填或 dry run，記錄其資料版本標識 | 由後續驗收任務在執行時回填，本文件只預留欄位 |
 
 ## 3. 候選歷史
 
 | 候選 | merge_sha | 狀態 | 備註 |
 | --- | --- | --- | --- |
-| F | 待填 | 待凍結 | 本任務 handoff 後由 reviewer 核准、CI 綠燈、Supervisor merge 後填入 |
+| F | `527724b19293821ee38ed7005c2158102cbfa33c` | **已凍結** | PR [#3686](https://github.com/ajoe734/drts-fleet-platform/pull/3686)，reviewer `Claude2` 於 2026-12-08T22:46:14Z approve `a87f740bb3368433dbb677ae6892582f869940a6`；候選 CI [run 48175932471](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48175932471/job/147865817068) success；[cleanup-evidence.md](../03-runbooks/voice-customer-service-cleanup-evidence.md) 第 7 節 VA-A03 = passed；squash merge 於 2026-12-08T22:48:41Z 進 `dev`。第 2 節 manifest 已填值 |
 
 ## 4. F2 失效範圍記錄（預留，目前無內容）
 
