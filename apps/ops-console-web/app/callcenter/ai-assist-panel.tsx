@@ -13,8 +13,14 @@ import type { buildCanvasTheme } from "@drts/ui-web";
 import {
   ASSIST_FIELDS,
   assistFieldStatus,
+  collectSubmittedCaseIds,
+  collectSubmittedOrderIds,
   formatCapabilities,
   handoffWaitMinutes,
+  isMediaHandoffConfirmed,
+  isReceiptConfirmedSuccess,
+  resolveHandoffCallbackConflict,
+  summarizeDraftTasks,
   type AssistDraftView,
   type AssistField,
   type AssistFieldStatusView,
@@ -123,6 +129,14 @@ export function AiAssistPanel({
       : draft.extractor === "voice_dialogue"
         ? copy.extractorVoice
         : copy.extractorRules;
+  const mediaConfirmed = isMediaHandoffConfirmed(
+    draft.conversationMode,
+    draft.handoffMediaAcked,
+  );
+  const channelConflict = resolveHandoffCallbackConflict(draft);
+  const tasks = summarizeDraftTasks(draft);
+  const linkedOrderIds = collectSubmittedOrderIds(draft);
+  const linkedCaseIds = collectSubmittedCaseIds(draft);
 
   return (
     <div
@@ -152,43 +166,154 @@ export function AiAssistPanel({
               <CanvasPill
                 theme={theme}
                 tone={
-                  draft.conversationMode === "connected"
+                  mediaConfirmed
                     ? "success"
-                    : draft.conversationMode === "handoff_wait" ||
+                    : draft.conversationMode === "connected" ||
+                        draft.conversationMode === "handoff_wait" ||
                         draft.conversationMode === "connecting"
                       ? "warn"
                       : "info"
                 }
               >
                 {draft.conversationMode}
-                {draft.conversationMode === "connected" &&
-                draft.handoffMediaAcked
-                  ? " (media acked)"
+                {draft.conversationMode === "connected"
+                  ? ` (${mediaConfirmed ? copy.mediaAcked : copy.mediaUnacked})`
                   : ""}
               </CanvasPill>
             )}
-            {draft.conversationMode && (
-              <CanvasPill
-                theme={theme}
-                tone={
-                  draft.conversationMode === "connected"
-                    ? "success"
-                    : draft.conversationMode === "handoff_wait" ||
-                        draft.conversationMode === "connecting"
-                      ? "warn"
-                      : "info"
-                }
-              >
-                {draft.conversationMode}
-                {draft.conversationMode === "connected" &&
-                draft.handoffMediaAcked
-                  ? " (media acked)"
-                  : ""}
-              </CanvasPill>
-            )}
+            {channelConflict.callbackActive &&
+              !channelConflict.liveHandoffActive && (
+                <span data-callcenter-callback-status="active">
+                  <CanvasPill theme={theme} tone="info">
+                    {copy.callbackActive}
+                  </CanvasPill>
+                </span>
+              )}
           </div>
         }
       >
+        {channelConflict.mutuallyExclusiveConflict && (
+          <div
+            style={{ marginBottom: 10 }}
+            data-callcenter-handoff-callback-conflict
+          >
+            <CanvasBanner
+              theme={theme}
+              tone="danger"
+              icon="warn"
+              title={copy.handoffCallbackConflictTitle}
+              body={copy.handoffCallbackConflictBody}
+            />
+          </div>
+        )}
+        {tasks.length > 0 && (
+          <div
+            data-callcenter-tasks
+            style={{
+              marginBottom: 10,
+              padding: "8px 10px",
+              borderRadius: 6,
+              border: `1px solid ${theme.border}`,
+              background: theme.surfaceLo,
+            }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              {copy.tasksTitle}
+            </div>
+            <div style={{ display: "grid", gap: 4 }}>
+              {tasks.map((task) => (
+                <div
+                  key={task.taskRef}
+                  data-callcenter-task-ref={task.taskRef}
+                  style={{
+                    fontSize: 12,
+                    display: "flex",
+                    gap: 6,
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                  }}
+                >
+                  <CanvasPill
+                    theme={theme}
+                    tone={
+                      task.status === "succeeded" || task.status === "completed"
+                        ? "success"
+                        : task.status === "paused"
+                          ? "neutral"
+                          : "info"
+                    }
+                  >
+                    {task.kind}: {task.status}
+                  </CanvasPill>
+                  {task.focused && (
+                    <CanvasPill theme={theme} tone="accent">
+                      {copy.taskFocused}
+                    </CanvasPill>
+                  )}
+                  {task.status === "paused" && !task.focused && (
+                    <CanvasPill theme={theme} tone="neutral">
+                      {copy.taskPaused}
+                    </CanvasPill>
+                  )}
+                  <span style={{ color: theme.textMuted }}>
+                    {task.resourceRef ?? task.taskRef}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {(linkedOrderIds.length > 0 || linkedCaseIds.length > 0) && (
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 10,
+            }}
+          >
+            {linkedOrderIds.length > 0 && (
+              <div
+                data-callcenter-linked-orders
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                }}
+              >
+                <span style={{ fontSize: 12, color: theme.textMuted }}>
+                  {copy.linkedOrdersTitle}:
+                </span>
+                {linkedOrderIds.map((orderId) => (
+                  <CanvasPill key={orderId} theme={theme} tone="success">
+                    {orderId}
+                  </CanvasPill>
+                ))}
+              </div>
+            )}
+            {linkedCaseIds.length > 0 && (
+              <div
+                data-callcenter-linked-cases
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                }}
+              >
+                <span style={{ fontSize: 12, color: theme.textMuted }}>
+                  {copy.linkedCasesTitle}:
+                </span>
+                {linkedCaseIds.map((caseId) => (
+                  <CanvasPill key={caseId} theme={theme} tone="info">
+                    {caseId}
+                  </CanvasPill>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {draft.authoritativeReceipts &&
           draft.authoritativeReceipts.length > 0 && (
             <div
@@ -217,7 +342,7 @@ export function AiAssistPanel({
                   >
                     <CanvasPill
                       theme={theme}
-                      tone={r.status === "succeeded" ? "success" : "warn"}
+                      tone={isReceiptConfirmedSuccess(r) ? "success" : "warn"}
                     >
                       {r.effect}: {r.status}
                     </CanvasPill>
@@ -470,9 +595,10 @@ export function HandoffQueueList({
               <CanvasPill
                 theme={theme}
                 tone={
-                  item.status === "connected"
+                  isMediaHandoffConfirmed(item.status, item.mediaAcked)
                     ? "success"
-                    : item.status === "handoff_wait" ||
+                    : item.status === "connected" ||
+                        item.status === "handoff_wait" ||
                         item.status === "connecting" ||
                         item.status === "ringing"
                       ? "warn"
@@ -480,7 +606,11 @@ export function HandoffQueueList({
                 }
               >
                 {item.status}
-                {item.mediaAcked ? " · media acked" : ""}
+                {item.status === "connected"
+                  ? ` · ${item.mediaAcked ? copy.mediaAcked : copy.mediaUnacked}`
+                  : item.mediaAcked
+                    ? ` · ${copy.mediaAcked}`
+                    : ""}
               </CanvasPill>
               <span style={{ color: theme.textMuted, fontSize: 12 }}>
                 {copy.queueWaiting(handoffWaitMinutes(item.enqueuedAt))}

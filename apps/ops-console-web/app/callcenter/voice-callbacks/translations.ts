@@ -63,6 +63,8 @@ export const voiceCallbackCopy = {
     phoneNotice:
       "電話由承辦人撥接。本頁記錄實際觀察到的聯繫結果；取消待辦不代表電話已掛斷。",
     reconcile: "仍有未確認結束的電話，請確認通話狀態。",
+    liveHandoffBlocksCallback:
+      "目前正在進行真人即時轉接，禁止執行回撥操作（僅允許先取消回撥）。",
     pending: "上一次操作尚未確認結果，可用原操作重新查回結果。",
     retry: "重試上一次操作",
     discard: "放棄待確認操作並重新讀取",
@@ -163,6 +165,8 @@ export const voiceCallbackCopy = {
     phoneNotice:
       "The operator places the call. Record the observed outcome here; cancelling a task does not hang up a phone call.",
     reconcile: "A phone call has no confirmed hangup. Check the call status.",
+    liveHandoffBlocksCallback:
+      "A live human handoff is active; callback operations are blocked except cancelling the callback.",
     pending:
       "The previous action has no confirmed result. Retry the same action to recover its result.",
     retry: "Retry previous action",
