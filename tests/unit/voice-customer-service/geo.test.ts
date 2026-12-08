@@ -1,0 +1,486 @@
+import type { GeocodeCandidate } from "@drts/contracts";
+import { describe, expect, it } from "vitest";
+
+import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { InMemoryVoiceLocationRevisionRepository } from "../../../apps/api/src/modules/geo/voice-location-revision.repository";
+import {
+  VoiceLocationService,
+  createVoiceConversationalGeoPort,
+} from "../../../apps/api/src/modules/geo/voice-location.service";
+import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
+
+function makeCtx(voiceSessionId = "vs-geo-1"): VoiceVerifiedExecutionContext {
+  return {
+    trusted: {
+      voiceSessionId,
+      resourceScopeId: "scope-taxi-1",
+      routeProfileVersion: 1,
+      controlOwner: "ai",
+      leaseEpoch: 1,
+      sessionVersion: 1,
+      providerConnectionGeneration: 1,
+      providerResponseId: "resp-1",
+      providerCallId: "pcall-1",
+      executionRef: "exec-geo-1",
+      sourceUtteranceRefs: [],
+      inputEpoch: 1,
+      lastProcessedInputSequence: 1,
+    },
+    conversationMode: "active",
+    grant: null,
+    activeTaskRef: "task-1",
+  };
+}
+
+function makeGeoServiceStub(
+  searchCandidates: readonly GeocodeCandidate[],
+  opts?: { degraded?: boolean; unserviceable?: boolean },
+): GeoService {
+  const nowIso = new Date().toISOString();
+  return {
+    health: () =>
+      opts?.degraded
+        ? { status: "degraded", failClosed: true, mode: "external" }
+        : { status: "healthy", failClosed: false, mode: "external" },
+    search: async () => ({
+      degraded: Boolean(opts?.degraded),
+      candidates: [...searchCandidates],
+    }),
+    resolve: async (req: {
+      candidateId: string;
+      placeId?: string | null;
+      addressText?: string;
+    }) => {
+      const matched =
+        searchCandidates.find(
+          (c) =>
+            c.candidateId === req.candidateId ||
+            c.providerCandidateId === req.candidateId,
+        ) ?? searchCandidates[0]!;
+      return {
+        provider: matched.provider,
+        resolvedAt: nowIso,
+        address: opts?.unserviceable
+          ? {
+              address: matched.address,
+              normalizedAddress: null,
+              lat: matched.location?.lat ?? 25.0478,
+              lng: matched.location?.lng ?? 121.518,
+              placeId: matched.placeId ?? null,
+              coordinateSource: "user_pin" as const,
+              geocodeConfidence: "approximate" as const,
+            }
+          : {
+              address: matched.address,
+              normalizedAddress: matched.address,
+              lat: matched.location?.lat ?? 25.0478,
+              lng: matched.location?.lng ?? 121.518,
+              placeId: matched.placeId ?? null,
+              coordinateSource: "provider_candidate" as const,
+              geocodeConfidence: "exact" as const,
+            },
+      };
+    },
+  } as unknown as GeoService;
+}
+
+describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS & product eligibility", () => {
+  const candidateA: GeocodeCandidate = {
+    candidateId: "cand-raw-a",
+    providerCandidateId: "prov-place-a",
+    placeId: "place-a",
+    provider: "google",
+    displayName: "台北車站東三門",
+    address: "台北市中正區北平西路3號東三門",
+    district: "中正區",
+    location: { lat: 25.0478, lng: 121.518 },
+    confidence: "exact",
+    metadata: {
+      entranceId: "east-3",
+      pickupZoneId: "av-zone-main",
+      verifiedFeatures: ["東三門"],
+      pickupPointOptions: [
+        { pickup_point_ref: "pp_e3", entrance_id: "east-3", label: "東三門" },
+        { pickup_point_ref: "pp_w1", entrance_id: "west-1", label: "西一門" },
+      ],
+    },
+  };
+
+  const candidateB: GeocodeCandidate = {
+    candidateId: "cand-raw-b",
+    providerCandidateId: "prov-place-b",
+    placeId: "place-b",
+    provider: "google",
+    displayName: "台大醫院東址門口",
+    address: "台北市中正區中山南路7號",
+    district: "中正區",
+    location: { lat: 25.0414, lng: 121.5194 },
+    confidence: "exact",
+    metadata: {
+      verifiedFeatures: ["中山南路側"],
+    },
+  };
+
+  it("keeps rejected places excluded across 3+ refine turns, supports clue set/remove & proposal invalidation (VA-G01..G06, VA-C09)", async () => {
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    const locService = new VoiceLocationService(
+      makeGeoServiceStub([candidateA, candidateB]),
+    );
+    const port = createVoiceConversationalGeoPort({
+      locationService: locService,
+      store: repo,
+    });
+    const ctx = makeCtx("vs-multi-turn");
+
+    const turn1 = await port.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-book-1",
+        field: "pickup",
+        description: "台北車站或台大醫院附近",
+        clues: { locality: "中正區", road_names: ["忠孝西路"] },
+      },
+      ctx,
+    );
+    expect(turn1.outcome).toBe("needs_input");
+    const locTaskRef = String(turn1.data.location_task_ref);
+    const cands1 = turn1.data.candidates as Array<Record<string, unknown>>;
+    const candA = cands1.find((c) => c.label === "台北車站東三門")!;
+
+    // Turn 2: reject candidateA and remove road_names clue
+    const clueToRemove = (
+      turn1.data.current_clues as Array<{ clue_ref: string; field: string }>
+    ).find((c) => c.field === "road_names")!.clue_ref;
+
+    const turn2 = await port.resolveLocation(
+      {
+        mode: "refine",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        description: "不是火車站，是在醫院",
+        clue_updates: [
+          { op: "remove", clue_ref: clueToRemove },
+          { op: "set", field: "landmark", value: "台大醫院" },
+        ],
+        reject_candidate_refs: [String(candA.candidate_ref)],
+      },
+      ctx,
+    );
+    expect(turn2.outcome).toBe("needs_input");
+    expect(turn2.data.resolution_version).toBe(2);
+    expect(repo.invalidatedProposals).toEqual([
+      { voiceSessionId: "vs-multi-turn", taskRef: "task-book-1" },
+    ]);
+    const labelsTurn2 = (
+      turn2.data.candidates as Array<Record<string, unknown>>
+    ).map((c) => c.label);
+    expect(labelsTurn2).toEqual(["台大醫院東址門口"]);
+
+    // Turn 3: another refine WITHOUT re-specifying candA — candA must STILL stay excluded!
+    const turn3 = await port.resolveLocation(
+      {
+        mode: "refine",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 2,
+        description: "中山南路側",
+        clue_updates: [
+          { op: "set", field: "entrance_description", value: "東側" },
+        ],
+      },
+      ctx,
+    );
+    const labelsTurn3 = (
+      turn3.data.candidates as Array<Record<string, unknown>>
+    ).map((c) => c.label);
+    expect(labelsTurn3).toEqual(["台大醫院東址門口"]);
+  });
+
+  it("enforces CAS, cross-field/session isolation, multi-entrance selection, and autonomous vs ordinary taxi eligibility (VA-G07..G11)", async () => {
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    const locService = new VoiceLocationService(makeGeoServiceStub([candidateA]));
+    const port = createVoiceConversationalGeoPort({
+      locationService: locService,
+      store: repo,
+      resolveProductPolicy: () => ({
+        productKind: "autonomous",
+        approvedAutonomousZoneIds: ["av-zone-other"],
+      }),
+    });
+    const ctx = makeCtx("vs-av-1");
+
+    const searchRes = await port.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-av-1",
+        field: "pickup",
+        description: "台北車站",
+      },
+      ctx,
+    );
+    const locTaskRef = String(searchRes.data.location_task_ref);
+    const candRef = String(
+      (searchRes.data.candidates as Array<Record<string, unknown>>)[0]!
+        .candidate_ref,
+    );
+
+    // Cross-field misuse is rejected.
+    const crossField = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "dropoff",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: candRef,
+      },
+      ctx,
+    );
+    expect(crossField.outcome).toBe("rejected");
+    expect(crossField.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+    // Stale version fails CAS.
+    const staleSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 99,
+        candidate_ref: candRef,
+      },
+      ctx,
+    );
+    expect(staleSelect.outcome).toBe("rejected");
+    expect(staleSelect.error_code).toBe("ORDER_VERSION_CHANGED");
+
+    // Multiple pickup_point_options without pickup_point_ref returns LOCATION_AMBIGUOUS.
+    const ambiguous = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: candRef,
+      },
+      ctx,
+    );
+    expect(ambiguous.outcome).toBe("needs_input");
+    expect(ambiguous.error_code).toBe("LOCATION_AMBIGUOUS");
+
+    // Unapproved autonomous zone is rejected with PICKUP_NOT_SERVICEABLE.
+    const avIneligible = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: candRef,
+        pickup_point_ref: "pp_e3",
+      },
+      ctx,
+    );
+    expect(avIneligible.outcome).toBe("rejected");
+    expect(avIneligible.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+
+    // Ordinary taxi succeeds at the same provider-verified entrance.
+    const taxiPort = createVoiceConversationalGeoPort({
+      locationService: locService,
+      store: repo,
+      resolveProductPolicy: () => ({ productKind: "ordinary_taxi" }),
+    });
+    const taxiOk = await taxiPort.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 2,
+        candidate_ref: candRef,
+        pickup_point_ref: "pp_e3",
+      },
+      ctx,
+    );
+    expect(taxiOk.outcome).toBe("ok");
+    expect(taxiOk.data.operational_status).toBe("eligible");
+    const locRef = String(taxiOk.data.location_ref);
+    const snapshot = await taxiPort.getVerifiedLocationSnapshot("vs-av-1", locRef);
+    expect(snapshot?.operationalStatus).toBe("eligible");
+    expect(snapshot?.resolutionState).toBe("operationally_validated");
+  });
+
+  it("fails closed when geo provider is degraded (never fabricates coordinates)", async () => {
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    const degradedService = new VoiceLocationService(
+      makeGeoServiceStub([candidateA], { degraded: true }),
+    );
+    const port = createVoiceConversationalGeoPort({
+      locationService: degradedService,
+      store: repo,
+    });
+    const res = await port.resolveLocation(
+      {
+        mode: "search",
+        field: "pickup",
+        description: "台北101",
+      },
+      makeCtx("vs-down"),
+    );
+    expect(res.outcome).toBe("unavailable");
+  });
+
+  it("preserves description, relation, and mobility constraints in query and gates operational validation on unverified relative/accessible pickup (F13, VA-G01..G11)", async () => {
+    const capturedQueries: string[] = [];
+    const anchorPoi: GeocodeCandidate = {
+      candidateId: "cand-anchor-poi",
+      providerCandidateId: "prov-anchor-poi",
+      placeId: "place-bento",
+      provider: "google",
+      displayName: "幸福便當店",
+      address: "台北市中正區信義路二段10號",
+      district: "中正區",
+      location: { lat: 25.0339, lng: 121.5295 },
+      confidence: "exact",
+      metadata: {
+        verifiedFeatures: ["路口招牌"],
+      },
+    };
+    const verifiedOppositeAccessible: GeocodeCandidate = {
+      candidateId: "cand-bus-behind",
+      providerCandidateId: "prov-bus-behind",
+      placeId: "place-opposite-accessible",
+      provider: "google",
+      displayName: "對面公車站無障礙避車彎",
+      address: "台北市中正區信義路二段11號對面避車彎",
+      district: "中正區",
+      location: { lat: 25.0341, lng: 121.5297 },
+      confidence: "exact",
+      metadata: {
+        verifiedRelations: ["opposite"],
+        accessiblePickup: true,
+        curbsideStopAllowed: true,
+        verifiedFeatures: ["對面無障礙候車區"],
+      },
+    };
+    const noStoppingCurb: GeocodeCandidate = {
+      candidateId: "cand-red-curb",
+      providerCandidateId: "prov-red-curb",
+      placeId: "place-red-curb",
+      provider: "google",
+      displayName: "紅線禁停區",
+      address: "台北市中正區信義路二段12號",
+      district: "中正區",
+      location: { lat: 25.0342, lng: 121.5298 },
+      confidence: "exact",
+      metadata: {
+        curbsideStopAllowed: false,
+      },
+    };
+
+    const baseGeo = makeGeoServiceStub([
+      anchorPoi,
+      verifiedOppositeAccessible,
+      noStoppingCurb,
+    ]);
+    const spyGeo = {
+      ...baseGeo,
+      search: async (query: Parameters<GeoService["search"]>[0]) => {
+        capturedQueries.push(query.q);
+        return baseGeo.search(query);
+      },
+    } as unknown as GeoService;
+
+    const repo = new InMemoryVoiceLocationRevisionRepository();
+    const locService = new VoiceLocationService(spyGeo);
+    const port = createVoiceConversationalGeoPort({
+      locationService: locService,
+      store: repo,
+      resolveProductPolicy: () => ({ productKind: "ordinary_taxi" }),
+    });
+    const ctx = makeCtx("vs-f13-rel");
+
+    const searchRes = await port.resolveLocation(
+      {
+        mode: "search",
+        task_ref: "task-f13",
+        field: "pickup",
+        description: "不是門口，是對面公車站後面",
+        clues: {
+          locality: "中正區",
+          landmark: "幸福便當店",
+          relation: "opposite",
+          mobility_constraints: ["wheelchair"],
+        },
+      },
+      ctx,
+    );
+    expect(capturedQueries[0]).toContain("不是門口，是對面公車站後面");
+    expect(capturedQueries[0]).toContain("對面");
+    expect(capturedQueries[0]).toContain("wheelchair");
+    expect(capturedQueries[0]).toContain("中正區");
+
+    const locTaskRef = String(searchRes.data.location_task_ref);
+    const candidates = searchRes.data.candidates as Array<
+      Record<string, unknown>
+    >;
+    const anchorRef = String(
+      candidates.find((c) => c.label === "幸福便當店")!.candidate_ref,
+    );
+    const verifiedRef = String(
+      candidates.find((c) => c.label === "對面公車站無障礙避車彎")!.candidate_ref,
+    );
+    const redCurbRef = String(
+      candidates.find((c) => c.label === "紅線禁停區")!.candidate_ref,
+    );
+
+    // Selecting unverified anchor POI must stay unresolved (needs_input) rather than eligible.
+    const unverifiedSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: anchorRef,
+      },
+      ctx,
+    );
+    expect(unverifiedSelect.outcome).toBe("needs_input");
+    expect(unverifiedSelect.data.resolution_state).toBe("resolved");
+    expect(unverifiedSelect.data.operational_status).toBe("needs_input");
+    expect(unverifiedSelect.data.unresolved_constraints).toEqual([
+      "relative_position_opposite_unverified",
+      "mobility_access_unverified",
+    ]);
+
+    // Selecting verified opposite + wheelchair accessible pickup succeeds.
+    const verifiedSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 2,
+        candidate_ref: verifiedRef,
+      },
+      ctx,
+    );
+    expect(verifiedSelect.outcome).toBe("ok");
+    expect(verifiedSelect.data.resolution_state).toBe("operationally_validated");
+    expect(verifiedSelect.data.operational_status).toBe("eligible");
+    expect(verifiedSelect.data.unresolved_constraints).toEqual([]);
+
+    // Selecting red curb fails closed even for ordinary taxi.
+    const redCurbSelect = await port.resolveLocation(
+      {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: locTaskRef,
+        expected_resolution_version: 3,
+        candidate_ref: redCurbRef,
+      },
+      ctx,
+    );
+    expect(redCurbSelect.outcome).toBe("rejected");
+    expect(redCurbSelect.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+    expect(redCurbSelect.data.unresolved_constraints).toEqual([
+      "curbside_stopping_prohibited",
+    ]);
+  });
+});
