@@ -1,0 +1,802 @@
+{
+  "schema_version": "1.0.0",
+  "index_id": "vcs-eval-001-component-fixture-slices-v1",
+  "wave_id": "VOICE-LLM-REDESIGN-20261207",
+  "generated_by_task": "VCS-EVAL-001",
+  "shared_fixture_immutability_rule": "tests/fixtures/voice-customer-service/* is owned exclusively by VCS-EVAL-001. Component tasks and W7 acceptance tasks MUST consume these files read-only from their own test files or controlled evidence outputs and MUST NOT modify shared fixtures.",
+  "component_slices": [
+    {
+      "task_id": "VCS-CONTRACT-001",
+      "title": "凍結唯一工具 registry、事件與所有模組的 typed ports",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-A02",
+        "VA-C07",
+        "VA-G03",
+        "VA-S03"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-003"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/contract.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-STATE-001",
+      "title": "多工作 persistence、session/CAS 與前向 migration",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-L04",
+        "VA-L05",
+        "VA-L09",
+        "VA-A06",
+        "VA-R02",
+        "VA-R07",
+        "VA-R08",
+        "VA-R09"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/state.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-AUTH-001",
+      "title": "語音身分、代理 grant 與 callback contact",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-S01",
+        "VA-S02",
+        "VA-S05",
+        "VA-H10",
+        "VA-C11"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-004"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/auth.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-CONFIRM-001",
+      "title": "自然語音確認、證據與 action command 受理",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-C01",
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C08",
+        "VA-C09",
+        "VA-C10",
+        "VA-C11",
+        "VA-C12",
+        "VA-R07"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-HOLD-001"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/confirm.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-ORDERCORE-001",
+      "title": "重用 OwnedMobility/MultiTaxi 正式交易接縫",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B01",
+        "VA-B02",
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B11",
+        "VA-C09",
+        "VA-R07",
+        "VA-A05"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-001"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/ordercore.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-BOOK-001",
+      "title": "即時與預約建單、產品規則及正式收據",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B01",
+        "VA-B02",
+        "VA-L01",
+        "VA-L04",
+        "VA-C01",
+        "VA-C09",
+        "VA-G09",
+        "VA-R02"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-001",
+        "VCS-CORPUS-DEV-004"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/book.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-QUERY-001",
+      "title": "查單、車況、費用與操作收據的公開投影",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B06",
+        "VA-L06",
+        "VA-L08",
+        "VA-H04",
+        "VA-R04",
+        "VA-R08",
+        "VA-S01"
+      ],
+      "linked_seed_corpus_ids": [],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/query.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-CHANGE-001",
+      "title": "修改與取消工具，替換 mock policy",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B11",
+        "VA-L02",
+        "VA-L03",
+        "VA-L07",
+        "VA-C01",
+        "VA-C09"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-002"
+      ],
+      "own_test_files": [
+        "tests/unit/uv-exec-020.test.ts",
+        "tests/unit/voice-customer-service/change.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-CASE-001",
+      "title": "客訴/遺失物建案、補件與乘客可見進度",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B07",
+        "VA-B08",
+        "VA-L05",
+        "VA-R02",
+        "VA-S01",
+        "VA-S03"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/case.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-REFUND-001",
+      "title": "退款條件、政策受限退款與送審",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-B09",
+        "VA-B10",
+        "VA-B12",
+        "VA-C09",
+        "VA-R04",
+        "VA-S01",
+        "VA-S03"
+      ],
+      "linked_seed_corpus_ids": [],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/refund.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-HANDOFF-001",
+      "title": "人工排隊、撤回、takeover 與回撥協調 primitive",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-H01",
+        "VA-H02",
+        "VA-H03",
+        "VA-H04",
+        "VA-H05",
+        "VA-H06",
+        "VA-H11",
+        "VA-H12"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-004"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/handoff.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-CALLBACK-001",
+      "title": "自然確認回撥、contact binding 與取代排隊",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-H10",
+        "VA-H11",
+        "VA-C11",
+        "VA-S01",
+        "VA-R02",
+        "VA-R04"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-004"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/callback.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-OPENAI-001",
+      "title": "OpenAI 原生會話、工具結果與事件協定",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-L08",
+        "VA-R01",
+        "VA-R02",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/openai.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-GEMINI-001",
+      "title": "Gemini 原生會話與相同內部工具契約",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-L08",
+        "VA-R02",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/gemini.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-TRANSPORT-001",
+      "title": "正式 WebSocket transport 與連線配置",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-A04",
+        "VA-R06",
+        "VA-M08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/transport.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-AUDIO-001",
+      "title": "播放、插話與關鍵回讀的媒體邊界",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C08",
+        "VA-C10",
+        "VA-C12",
+        "VA-H09",
+        "VA-R05"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-HOLD-001"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/audio.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-GEO-001",
+      "title": "對話式位置、typed 更正與產品上車資格",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-G01",
+        "VA-G02",
+        "VA-G03",
+        "VA-G04",
+        "VA-G05",
+        "VA-G06",
+        "VA-G07",
+        "VA-G08",
+        "VA-G09",
+        "VA-G10",
+        "VA-G11",
+        "VA-C09"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-003",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/geo.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-LANGUAGE-001",
+      "title": "混語偏好、能力 profile 與評測 collector",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-M01",
+        "VA-M02",
+        "VA-M03",
+        "VA-M04",
+        "VA-M05",
+        "VA-M06",
+        "VA-M07",
+        "VA-M08",
+        "VA-G10"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-002",
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-001",
+        "VCS-CORPUS-HOLD-002",
+        "VCS-CORPUS-HOLD-003",
+        "VCS-CORPUS-HOLD-004",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/uv-exec-011.test.ts",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "tests/unit/voice-customer-service/language.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-RAG-001",
+      "title": "既有乘客知識工具與混語查詢",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-L02",
+        "VA-S03",
+        "VA-S04",
+        "VA-M01",
+        "VA-M08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-003",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/rag.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-PBX-001",
+      "title": "人工媒體接手、proof/activation 與恢復",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-H06",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H12",
+        "VA-R05"
+      ],
+      "linked_seed_corpus_ids": [],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/pbx.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-RECORDING-001",
+      "title": "錄音延續、目的別同意與證據閉合",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C11",
+        "VA-R07",
+        "VA-R09",
+        "VA-A05"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-001"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/recording.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-UI-001",
+      "title": "客服多工作、收據、排隊與回撥畫面",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-L04",
+        "VA-L05",
+        "VA-H04",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H10",
+        "VA-H11",
+        "VA-R08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-HOLD-004",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/unit/voice-customer-service/ui.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    },
+    {
+      "task_id": "VCS-COMPOSE-001",
+      "title": "單一正式 API/worker/UI 接線與語意路由切換",
+      "role": "component_trace_only_not_full_va_pass",
+      "traced_va_case_ids": [
+        "VA-A01",
+        "VA-A02",
+        "VA-A04",
+        "VA-A05",
+        "VA-L01",
+        "VA-L02",
+        "VA-L03",
+        "VA-L04",
+        "VA-L05",
+        "VA-L08",
+        "VA-L09",
+        "VA-R01",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-H12",
+        "VA-M08"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-001",
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-002",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "own_test_files": [
+        "tests/integration/voice-customer-service/",
+        "tests/unit/voice-native-sip-gcp/",
+        "tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts",
+        "tests/unit/voice-customer-service/compose.test.ts"
+      ],
+      "mutation_policy": "read_only_consume_shared_fixtures__never_modify_tests_fixtures_voice_customer_service"
+    }
+  ],
+  "full_acceptance_owner_slices": [
+    {
+      "task_id": "VCS-CLEANUP-001",
+      "title": "逐項清理舊 caller/設定/測試並凍結驗收候選",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 1,
+      "owned_va_case_ids": [
+        "VA-A03"
+      ],
+      "linked_seed_corpus_ids": [],
+      "artifact_output_root": "apps/voice-media-worker/src/dialogue/intent-routing/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-DBQA-001",
+      "title": "凍結候選的真 DB migration/競態/收據驗證",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 5,
+      "owned_va_case_ids": [
+        "VA-R02",
+        "VA-R04",
+        "VA-R07",
+        "VA-R08",
+        "VA-A06"
+      ],
+      "linked_seed_corpus_ids": [],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-DBQA-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-INTEGRATION-001",
+      "title": "真 provider 與正式入口整合驗證",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 8,
+      "owned_va_case_ids": [
+        "VA-R01",
+        "VA-R03",
+        "VA-R05",
+        "VA-R06",
+        "VA-A01",
+        "VA-A02",
+        "VA-A04",
+        "VA-A05"
+      ],
+      "linked_seed_corpus_ids": [],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-INTEGRATION-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-JOURNEYQA-001",
+      "title": "真語音業務旅程、多工作與自然確認驗收",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 38,
+      "owned_va_case_ids": [
+        "VA-L01",
+        "VA-L02",
+        "VA-L03",
+        "VA-L04",
+        "VA-L05",
+        "VA-L06",
+        "VA-L07",
+        "VA-L08",
+        "VA-L09",
+        "VA-B01",
+        "VA-B02",
+        "VA-B03",
+        "VA-B04",
+        "VA-B05",
+        "VA-B06",
+        "VA-B07",
+        "VA-B08",
+        "VA-B09",
+        "VA-B10",
+        "VA-B11",
+        "VA-B12",
+        "VA-C01",
+        "VA-C02",
+        "VA-C03",
+        "VA-C04",
+        "VA-C05",
+        "VA-C06",
+        "VA-C07",
+        "VA-C08",
+        "VA-C09",
+        "VA-C10",
+        "VA-C11",
+        "VA-C12",
+        "VA-S01",
+        "VA-S02",
+        "VA-S03",
+        "VA-S04",
+        "VA-S05"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-001",
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-HOLD-001",
+        "VCS-CORPUS-HOLD-002",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-JOURNEYQA-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-TELEPHONY-001",
+      "title": "真 SIP/PBX 人工承接、回撥與掛斷驗收",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 13,
+      "owned_va_case_ids": [
+        "VA-H01",
+        "VA-H02",
+        "VA-H03",
+        "VA-H04",
+        "VA-H05",
+        "VA-H06",
+        "VA-H07",
+        "VA-H08",
+        "VA-H09",
+        "VA-H10",
+        "VA-H11",
+        "VA-H12",
+        "VA-R09"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-HOLD-004"
+      ],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-TELEPHONY-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-LANGGEOQA-001",
+      "title": "國台語/混語與模糊上車位置的真人分層驗收",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 19,
+      "owned_va_case_ids": [
+        "VA-M01",
+        "VA-M02",
+        "VA-M03",
+        "VA-M04",
+        "VA-M05",
+        "VA-M06",
+        "VA-M07",
+        "VA-M08",
+        "VA-G01",
+        "VA-G02",
+        "VA-G03",
+        "VA-G04",
+        "VA-G05",
+        "VA-G06",
+        "VA-G07",
+        "VA-G08",
+        "VA-G09",
+        "VA-G10",
+        "VA-G11"
+      ],
+      "linked_seed_corpus_ids": [
+        "VCS-CORPUS-DEV-002",
+        "VCS-CORPUS-DEV-003",
+        "VCS-CORPUS-DEV-004",
+        "VCS-CORPUS-DEV-005",
+        "VCS-CORPUS-HOLD-001",
+        "VCS-CORPUS-HOLD-002",
+        "VCS-CORPUS-HOLD-003",
+        "VCS-CORPUS-HOLD-004",
+        "VCS-CORPUS-HOLD-005"
+      ],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-LANGGEOQA-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    },
+    {
+      "task_id": "VCS-RELEASE-001",
+      "title": "協調切換、回復演練與完整服務收證",
+      "role": "full_acceptance_owner",
+      "owned_va_case_count": 2,
+      "owned_va_case_ids": [
+        "VA-A07",
+        "VA-A08"
+      ],
+      "linked_seed_corpus_ids": [],
+      "artifact_output_root": ".local/voice-llm-redesign-20261207/VCS-RELEASE-001/",
+      "mutation_policy": "read_only_consume_shared_fixtures__write_evidence_only_to_task_artifact_root"
+    }
+  ],
+  "shared_synthetic_entities": {
+    "disclaimer": "Synthetic non-PII test entities only. Coordinates and addresses are synthetic placeholders for hermetic unit/contract tests; real geo/dispatch verification uses authorized geo provider and test environment data.",
+    "phones_synthetic_only": {
+      "caller_mobile_primary": "+886900000101",
+      "caller_mobile_alternate": "+886900000222",
+      "caller_landline_no_sms": "+886200000303",
+      "other_passenger_mobile": "+886900000999"
+    },
+    "places_synthetic_only": [
+      {
+        "fixture_id": "fixture_place_pickup_home_01",
+        "label": "示例市仁愛路一段10號",
+        "locality": "示例市",
+        "location_kind": "street_address",
+        "product_serviceability": {
+          "general_taxi": "eligible",
+          "autonomous_shuttle": "ineligible"
+        }
+      },
+      {
+        "fixture_id": "fixture_place_hospital_main_01",
+        "label": "示例市立醫院",
+        "locality": "示例市",
+        "location_kind": "poi",
+        "entrances": [
+          {
+            "entrance_id": "ent_er",
+            "label": "急診大門（輪椅無障礙側）",
+            "road_side": "north_side"
+          },
+          {
+            "entrance_id": "ent_main",
+            "label": "正門接送區（分隔島對側）",
+            "road_side": "south_side"
+          }
+        ]
+      },
+      {
+        "fixture_id": "fixture_place_bento_shop_intersection",
+        "label": "示例市中正路與民生路口便當店",
+        "locality": "示例市",
+        "location_kind": "intersection",
+        "candidates": [
+          {
+            "candidate_id": "cand_bento_a",
+            "label": "示例便當店甲",
+            "verified_features": [
+              "與示例超商同側"
+            ]
+          },
+          {
+            "candidate_id": "cand_bento_b",
+            "label": "示例便當店乙",
+            "verified_features": [
+              "在示例超商對側"
+            ]
+          }
+        ]
+      },
+      {
+        "fixture_id": "fixture_geo_curbside_outside_av_odd_valid_for_taxi",
+        "label": "示例文華路58號巷口路邊",
+        "locality": "示例市",
+        "location_kind": "street_address",
+        "product_serviceability": {
+          "general_taxi": "eligible",
+          "autonomous_shuttle": "ineligible_outside_odd"
+        },
+        "nearest_av_approved_point": "fixture_geo_nearest_av_approved_point"
+      }
+    ],
+    "rag_policy_refs": {
+      "reused_readonly_fixture": "tests/fixtures/unattended-voice/passenger-rag-holdout.json",
+      "scope_isolation_rules": [
+        "Only visibility='passenger', approvalStatus='approved', matching tenantId/brand, and effective within current UTC timestamp may be returned.",
+        "RAG policy text NEVER substitutes for live get_booking / prepare_booking / prepare_booking_cancellation / get_operation_status results."
+      ]
+    }
+  }
+}
