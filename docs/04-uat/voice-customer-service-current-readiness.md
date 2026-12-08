@@ -103,7 +103,7 @@
 
 | 項目 | 現況 | 來源 | 查核時間 |
 | --- | --- | --- | --- |
-| `VCS-EVAL-001`（86 案例、分層語料、評測協議）板上狀態 | `status: backlog`，owner `Claude`、reviewer `Claude2`；`write_scopes` 為尚未新增的 `tests/fixtures/voice-customer-service/`、`docs/04-uat/voice-customer-service-evaluation-protocol.md` | `ai-status.sh show VCS-EVAL-001` | 2026-12-08T05:44:06Z |
+| `VCS-EVAL-001`（86 案例、分層語料、評測協議）板上狀態 | `status: backlog`，owner `Claude`、reviewer `Claude2`；`write_scopes` 為尚未新增的 `tests/fixtures/voice-customer-service/`、docs/04-uat/voice-customer-service-evaluation-protocol.md（尚不存在，由 VCS-EVAL-001 建立） | `ai-status.sh show VCS-EVAL-001` | 2026-12-08T05:44:06Z |
 | `VCS-LANGGEOQA-001`（真人分層驗收）板上狀態 | `status: blocked`，owner `Claude2`、reviewer `Claude`，依賴 `VCS-DBQA-001`／`VCS-INTEGRATION-001`／`VCS-EVAL-001` 均未完成 | `ai-status.sh show VCS-LANGGEOQA-001` | 2026-12-08T05:44:06Z |
 | 真人評測者／母語者名單 | **unknown**：repo 內未找到任何具名語言評測人員、母語者審查者或委外評測供應商的名單或合約；現行任務規格僅以角色標籤（`language_geo_acceptance`／`independent_language_geo_acceptance`）表示需要這個能力，不代表已指派真人 | 全文 grep `docs/03-runbooks/target-voice-customer-service-execution-tasks.md`、`docs/04-uat/` 無具名人員或供應商記錄 | 2026-12-08T05:46Z |
 | 國台語能力的程式層現況 | 共用 prompt 已要求同句國台語理解，不要求選數字語言；舊 `VoiceLanguageRouter` class 已移除；但缺分層原始音訊、獨立語意標註、選定 provider/profile 下的分層結果（F14，見 §2） | `voice-llm-redesign-completion-audit-20261208.md` F14 | 文件日期 2026-12-08 |
