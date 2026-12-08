@@ -199,7 +199,7 @@ function makeRunner(
     responseTrigger: "server_vad",
     bargeInStrategy: "cancel_only",
     createSession: () => new ScriptedDuplexSession(onCommit),
-    verifiedOutputLanguages,
+    ...(verifiedOutputLanguages !== undefined ? { verifiedOutputLanguages } : {}),
   };
 }
 
