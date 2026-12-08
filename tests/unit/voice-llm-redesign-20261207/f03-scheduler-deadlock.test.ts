@@ -9,6 +9,11 @@ import type {
   NativeVoiceDuplexEvent,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 
+function getActiveToolExecutionsCount(route: NativeVoiceCallRoute): number {
+  return (route as unknown as { activeToolExecutions: number })
+    .activeToolExecutions;
+}
+
 function createTestRoute(
   executeImpl: (
     proposalName: string,
@@ -122,7 +127,7 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
     expect(events.indexOf("start:M2")).toBeGreaterThan(events.indexOf("end:R0"));
     expect(events.indexOf("start:M2")).toBeGreaterThan(events.indexOf("end:R1"));
     expect(requestResponse).toHaveBeenCalledTimes(1);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -144,7 +149,7 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
     expect(submitted.map((s) => s.callId)).toEqual(["M0", "R1"]);
     expect(events).toEqual(["start:M0", "end:M0", "start:R1", "end:R1"]);
     expect(requestResponse).toHaveBeenCalledTimes(1);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -174,7 +179,7 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
       "end:R2",
     ]);
     expect(requestResponse).toHaveBeenCalledTimes(1);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -200,7 +205,7 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
     expect(events.indexOf("start:R2")).toBeGreaterThan(events.indexOf("end:M1"));
     expect(events.indexOf("start:M3")).toBeGreaterThan(events.indexOf("end:R2"));
     expect(requestResponse).toHaveBeenCalledTimes(1);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -221,7 +226,7 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
 
     expect(executed).toEqual(["dup-m", "dup-r"]);
     expect(submitted.map((s) => s.callId)).toEqual(["dup-m", "dup-r"]);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -240,12 +245,13 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
     await settleTicks();
 
     expect(submitted).toHaveLength(2);
-    expect(submitted[0].callId).toBe("M0");
-    expect(submitted[0].result.outcome).toBe("unavailable");
-    expect(submitted[1].callId).toBe("R1");
-    expect(submitted[1].result.outcome).toBe("ok");
+    const [firstSubmitted, secondSubmitted] = submitted;
+    expect(firstSubmitted?.callId).toBe("M0");
+    expect(firstSubmitted?.result.outcome).toBe("unavailable");
+    expect(secondSubmitted?.callId).toBe("R1");
+    expect(secondSubmitted?.result.outcome).toBe("ok");
     expect(requestResponse).toHaveBeenCalledTimes(1);
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
     route.close();
   });
 
@@ -270,6 +276,6 @@ describe("F03 NativeVoiceCallRoute tool scheduler regressions", () => {
 
     expect(submitted).toHaveLength(0);
     expect(requestResponse).not.toHaveBeenCalled();
-    expect(route.activeToolExecutions).toBe(0);
+    expect(getActiveToolExecutionsCount(route)).toBe(0);
   });
 });
