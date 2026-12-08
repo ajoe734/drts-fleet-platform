@@ -235,7 +235,14 @@ function makeResolvedLocation(
     rawText: "台北車站東三門",
     selectedCandidateId: "cand-1",
     entranceId: null,
-    address: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
+    address: {
+      address: "台北車站東三門",
+      lat: 25.0478,
+      lng: 121.5191,
+      coordinateSource: "provider_candidate",
+      geocodeConfidence: "exact",
+      resolvedAt: new Date().toISOString(),
+    },
     resolutionVersion: "provider:now",
     validUntil: new Date(Date.now() + 120_000).toISOString(),
     ...overrides,
@@ -283,13 +290,27 @@ function makeRealDraftService(repository: VoiceBookingRepository) {
           // Away from DEFAULT_STOP_POLICIES' TPE_STATION_PICKUP_BLOCK
           // (220m around 25.0478,121.517) so this is a genuinely
           // serviceable pickup curb, not the station's blocked one.
-          address: { address: "台北市大安區仁愛路四段", lat: 25.0338, lng: 121.5436 },
+          address: {
+            address: "台北市大安區仁愛路四段",
+            lat: 25.0338,
+            lng: 121.5436,
+            coordinateSource: "provider_candidate",
+            geocodeConfidence: "exact",
+            resolvedAt: new Date().toISOString(),
+          },
         });
       }
       return makeResolvedLocation({
         rawText: selection.rawText,
         selectedCandidateId: selection.candidateId,
-        address: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+        address: {
+          address: "台北市信義區市府路1號",
+          lat: 25.0375,
+          lng: 121.5637,
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+          resolvedAt: new Date().toISOString(),
+        },
       });
     },
   };
