@@ -47,7 +47,9 @@ function makeTrustedContext(executionRef: string): TrustedExecutionContext {
   } as unknown as TrustedExecutionContext;
 }
 
-function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord {
+function makeOrder(
+  overrides: Partial<OwnedOrderRecord> = {},
+): OwnedOrderRecord {
   return {
     orderId: ORDER_ID,
     orderNo: "VOICE-ORD-1",
@@ -237,13 +239,12 @@ function makeHarness(options?: {
       links.push(input);
       return input;
     }),
-    listCallResourceLinks: vi.fn(
-      async (sid: string, resourceType?: string) =>
-        links.filter(
-          (l) =>
-            l.voiceSessionId === sid &&
-            (!resourceType || l.resourceType === resourceType),
-        ),
+    listCallResourceLinks: vi.fn(async (sid: string, resourceType?: string) =>
+      links.filter(
+        (l) =>
+          l.voiceSessionId === sid &&
+          (!resourceType || l.resourceType === resourceType),
+      ),
     ),
     listActiveIdentityGrants: vi.fn(async (_sid: string, purpose?: string) =>
       grants.filter((g) => !purpose || g.purpose === purpose),
@@ -255,16 +256,18 @@ function makeHarness(options?: {
   };
 
   const confirmation = {
-    presentProposalConfirmation: vi.fn(async ({ proposalRef }: { proposalRef: string }) => {
-      const p = proposals.get(proposalRef)!;
-      p.status = "awaiting_confirmation";
-      return {
-        ok: true as const,
-        confirmationId: `conf_${proposalRef}`,
-        readbackPlaybackId: `pb_${proposalRef}`,
-        proposal: p,
-      };
-    }),
+    presentProposalConfirmation: vi.fn(
+      async ({ proposalRef }: { proposalRef: string }) => {
+        const p = proposals.get(proposalRef)!;
+        p.status = "awaiting_confirmation";
+        return {
+          ok: true as const,
+          confirmationId: `conf_${proposalRef}`,
+          readbackPlaybackId: `pb_${proposalRef}`,
+          proposal: p,
+        };
+      },
+    ),
     respondToProposalConfirmation: vi.fn(
       async (input: {
         proposalRef: string;
@@ -344,7 +347,41 @@ function makeHarness(options?: {
       } as never,
       contacts: {} as never,
       repository: repository as never,
-      drafts: {} as never,
+      drafts: {
+        areas: {
+          evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
+            decision: "serviceable" as const,
+            serviceProductType: cmd.serviceProductType,
+            evaluatedAt: new Date().toISOString(),
+            stops: [
+              {
+                kind: "pickup" as const,
+                location: { lat: 25.0478, lng: 121.5191 },
+                serviceAreaCodes: ["taipei-metro"],
+                policyCodes: [],
+                geometryVersionRefs: ["runtime-scope-default"],
+                decision: "serviceable" as const,
+                reasonCodes: [],
+                reasonMessages: [],
+              },
+              {
+                kind: "dropoff" as const,
+                location: { lat: 25.0375, lng: 121.5637 },
+                serviceAreaCodes: ["taipei-metro"],
+                policyCodes: [],
+                geometryVersionRefs: ["runtime-scope-default"],
+                decision: "serviceable" as const,
+                reasonCodes: [],
+                reasonMessages: [],
+              },
+            ],
+            serviceAreaCodes: ["taipei-metro"],
+            geometryVersionRefs: ["runtime-scope-default"],
+            reasonCodes: [],
+            reasonMessages: [],
+          })),
+        },
+      } as never,
       confirmation: confirmation as never,
       credential: "cred-1",
     },
@@ -449,6 +486,17 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       expect(created.serviceProductCode).toBe(
         timing.mode === "scheduled" ? "taxi_reservation" : "taxi_realtime",
       );
+      if (timing.mode === "scheduled") {
+        expect(created.reservationWindowStart).toBe(
+          new Date(timing.pickup_at).toISOString(),
+        );
+        expect(created.reservationWindowEnd).toBe(
+          new Date(Date.parse(timing.pickup_at) + 30 * 60_000).toISOString(),
+        );
+      } else {
+        expect(created.reservationWindowStart).toBeNull();
+        expect(created.reservationWindowEnd).toBeNull();
+      }
     }
 
     // Missing asserted caller phone must reject instead of fabricating +886900000000
@@ -495,8 +543,12 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
             requestedAt: new Date().toISOString(),
             timeZone: "Asia/Taipei",
             timingMode: "on_demand",
-            pickup: { address: makeOrder().pickup } as BookingQualification["pickup"],
-            dropoff: { address: makeOrder().dropoff } as BookingQualification["dropoff"],
+            pickup: {
+              address: makeOrder().pickup,
+            } as BookingQualification["pickup"],
+            dropoff: {
+              address: makeOrder().dropoff,
+            } as BookingQualification["dropoff"],
             serviceArea: {
               decision: "serviceable",
               serviceProductType: "taxi_realtime",
@@ -531,7 +583,8 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
             validatedAt: new Date().toISOString(),
             validUntil: new Date(Date.now() + 60_000).toISOString(),
           },
-          bookingRequirements: makeOrder().bookingRequirements as BookingRequirements,
+          bookingRequirements: makeOrder()
+            .bookingRequirements as BookingRequirements,
         },
       ),
     ).toThrow(ApiRequestError);
@@ -592,10 +645,13 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       h.ctx("confirm_same_exec"),
     );
     expect(confirm.outcome).toBe("ok");
-    const callArg = h.confirmation.respondToProposalConfirmation.mock.calls[0]?.[0];
+    const callArg =
+      h.confirmation.respondToProposalConfirmation.mock.calls[0]?.[0];
     expect(typeof callArg?.onConfirmed).toBe("function");
     expect(h.repository.updateProposalStatus).not.toHaveBeenCalled();
-    expect(h.proposals.get(String(prep1.data.proposal_ref))?.status).toBe("consumed");
+    expect(h.proposals.get(String(prep1.data.proposal_ref))?.status).toBe(
+      "consumed",
+    );
   });
 
   it("F08: checks callback capability/phone before cancelling handoff and invokes createCallbackDurable with parsed window", async () => {
@@ -670,7 +726,11 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
         isDbBacked: () => true,
         createCallbackDurable: vi.fn(async (input: Record<string, unknown>) => {
           durableCalls.push(input);
-          return { task: { taskId: "cb_durable_1" }, receipt: null, replayed: false };
+          return {
+            task: { taskId: "cb_durable_1" },
+            receipt: null,
+            replayed: false,
+          };
         }),
       },
     });
@@ -679,7 +739,8 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
         name: "prepare_callback",
         args: {
           contact_ref: "contact_1",
-          callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+          callback_window:
+            "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
           pending_goal: "改約回撥",
           replace_handoff_ref: "handoff_1",
         },
@@ -843,7 +904,9 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     );
     expect(authCommit.outcome).toBe("ok");
     expect(authCommit.data.case_ref).toBe(ownCase.caseNo);
-    const timeline = await complaints.getComplaintTimelineForOps(ownCase.caseNo);
+    const timeline = await complaints.getComplaintTimelineForOps(
+      ownCase.caseNo,
+    );
     expect(JSON.stringify(timeline)).toContain("金色鑰匙扣");
   });
 
@@ -896,10 +959,7 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     expect(commitRevoked.error_code).toBe("IDENTITY_REQUIRED");
 
     // 3. Real PaymentRefundService rejects synthetic call-bound: grantRef
-    const refundService = new PaymentRefundService(
-      {} as never,
-      {} as never,
-    );
+    const refundService = new PaymentRefundService({} as never, {} as never);
     await expect(
       refundService.executeVoicePolicyRefund({
         voiceSessionId: SID,
