@@ -651,6 +651,11 @@ function createConversationalHarness() {
         voiceSessionId: string;
         proposalRef: string;
         decision: "confirm" | "reject" | "correct" | "unclear";
+        onConfirmed?: (
+          tx: unknown,
+          proposal: Record<string, unknown>,
+          confirmationId: string,
+        ) => Promise<unknown>;
       }) => {
         const proposal = proposals.get(input.proposalRef);
         if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
@@ -676,12 +681,17 @@ function createConversationalHarness() {
             proposal,
           };
         }
-        proposal.status = "accepted";
+        proposal.status = "consumed";
+        const confirmationId = String(proposal.confirmationId);
+        const executionResult = input.onConfirmed
+          ? await input.onConfirmed({}, proposal, confirmationId)
+          : undefined;
         return {
           ok: true as const,
           status: "accepted" as const,
-          confirmationId: String(proposal.confirmationId),
+          confirmationId,
           proposal,
+          executionResult,
         };
       },
     ),
@@ -707,7 +717,53 @@ function createConversationalHarness() {
       } as never,
       contacts: {} as never,
       repository,
-      drafts: {} as never,
+      drafts: {
+        areas: {
+          evaluate: vi.fn(
+            (cmd: {
+              serviceProductType: "taxi_realtime" | "taxi_reservation";
+              pickup: { lat?: number; lng?: number };
+              dropoff: { lat?: number; lng?: number };
+            }) => ({
+              decision: "serviceable" as const,
+              serviceProductType: cmd.serviceProductType,
+              evaluatedAt: new Date().toISOString(),
+              stops: [
+                {
+                  kind: "pickup" as const,
+                  location: {
+                    lat: Number(cmd.pickup?.lat ?? 25.0478),
+                    lng: Number(cmd.pickup?.lng ?? 121.5191),
+                  },
+                  serviceAreaCodes: ["taipei-metro"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["v1"],
+                  decision: "serviceable" as const,
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+                {
+                  kind: "dropoff" as const,
+                  location: {
+                    lat: Number(cmd.dropoff?.lat ?? 25.0375),
+                    lng: Number(cmd.dropoff?.lng ?? 121.5637),
+                  },
+                  serviceAreaCodes: ["taipei-metro"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["v1"],
+                  decision: "serviceable" as const,
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+              ],
+              serviceAreaCodes: ["taipei-metro"],
+              geometryVersionRefs: ["v1"],
+              reasonCodes: [],
+              reasonMessages: [],
+            }),
+          ),
+        },
+      } as never,
       confirmation: confirmation as never,
       credential: "test-confirmation-credential",
     },
@@ -1051,7 +1107,7 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
       dropoff_location_ref: loc1Selected.data.location_ref,
       timing: {
         mode: "scheduled",
-        pickup_at: "2026-12-08T14:00:00+08:00",
+        pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
         time_zone: "Asia/Taipei",
       },
       passenger_count: 2,

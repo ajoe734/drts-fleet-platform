@@ -71,7 +71,7 @@ export interface VoiceOtpChallengeDriver {
   >;
 }
 
-interface PendingChallengeRecord {
+export interface PendingChallengeRecord {
   readonly challengeRef: string;
   readonly voiceSessionId: string;
   readonly purpose: VoiceVerificationPurpose;
@@ -87,12 +87,24 @@ interface PendingChallengeRecord {
   consumedAt: string | null;
 }
 
+export interface VoiceIdentityChallengeStore {
+  get(
+    challengeRef: string,
+  ):
+    | Promise<PendingChallengeRecord | undefined>
+    | PendingChallengeRecord
+    | undefined;
+  set(challengeRef: string, record: PendingChallengeRecord): unknown;
+  delete?(challengeRef: string): unknown;
+}
+
 export interface CreateVoiceIdentityToolPortOptions {
   readonly repository?: Pick<
     VoiceBookingRepository,
     "createIdentityGrant" | "listActiveIdentityGrants" | "isEnabled"
   >;
   readonly challengeDriver: VoiceOtpChallengeDriver;
+  readonly challengeStore?: VoiceIdentityChallengeStore;
   readonly listSessionContacts: (
     voiceSessionId: string,
   ) =>
@@ -152,7 +164,8 @@ export function createVoiceIdentityToolPort(
   const challengeTtlMs = options.challengeTtlMs ?? 300_000;
   const grantTtlMs = options.grantTtlMs ?? 900_000;
   const maxAttempts = options.maxAttempts ?? 5;
-  const pendingChallenges = new Map<string, PendingChallengeRecord>();
+  const pendingChallenges: VoiceIdentityChallengeStore =
+    options.challengeStore ?? new Map<string, PendingChallengeRecord>();
   const memoryGrants = new Map<string, VoiceIdentityGrant[]>();
 
   const listAllGrants = async (
@@ -348,7 +361,7 @@ export function createVoiceIdentityToolPort(
       });
 
       const maskedDestination = maskPhoneNumber(resolvedContact.phone);
-      pendingChallenges.set(issued.challengeRef, {
+      await pendingChallenges.set(issued.challengeRef, {
         challengeRef: issued.challengeRef,
         voiceSessionId,
         purpose: args.purpose,
@@ -390,7 +403,7 @@ export function createVoiceIdentityToolPort(
     ): Promise<VoiceToolExecutionResult> {
       const voiceSessionId = ctx.trusted.voiceSessionId;
       const correlationRef = `id_${randomUUID().slice(0, 12)}`;
-      const challenge = pendingChallenges.get(args.challenge_ref);
+      const challenge = await pendingChallenges.get(args.challenge_ref);
 
       if (!challenge || challenge.voiceSessionId !== voiceSessionId) {
         return {
@@ -440,6 +453,7 @@ export function createVoiceIdentityToolPort(
       });
       if (!verified.verified) {
         challenge.attempts += 1;
+        await pendingChallenges.set(challenge.challengeRef, challenge);
         const exhausted =
           verified.reason === "exhausted" || challenge.attempts >= maxAttempts;
         return {
@@ -459,6 +473,7 @@ export function createVoiceIdentityToolPort(
       }
 
       challenge.consumedAt = new Date(nowFn()).toISOString();
+      await pendingChallenges.set(challenge.challengeRef, challenge);
       if (
         challenge.purpose !== "callback_contact" &&
         (!challenge.resolvedFromSessionContact ||

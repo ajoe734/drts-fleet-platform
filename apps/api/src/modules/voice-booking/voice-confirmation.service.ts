@@ -1020,6 +1020,7 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    releaseSessionLockBeforeEffect?: boolean;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
       proposal: VoiceProposalRecord,
@@ -1037,231 +1038,281 @@ export class VoiceConfirmationService {
       }
     | { ok: false; errorCode: VoiceToolErrorCode; message: string }
   > {
-    return this.repository.withTransaction(async (tx) => {
-      await tx.query(
-        "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
-        [input.voiceSessionId],
-      );
-      const session = await this.repository.findSessionById(
-        input.voiceSessionId,
-        tx,
-      );
-      if (
-        !session ||
-        session.dialogState === "closed" ||
-        session.controlOwner !== "ai" ||
-        session.leaseEpoch !== input.trustedContext.leaseEpoch
-      ) {
-        return {
-          ok: false,
-          errorCode: "OWNER_CHANGED",
-          message: "Session control owner or lease changed.",
-        };
-      }
-      const proposal = await this.repository.findProposalByRef(
-        input.proposalRef,
-        tx,
-      );
-      if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
-        return {
-          ok: false,
-          errorCode: "RESOURCE_NOT_ACCESSIBLE",
-          message: "Proposal is not accessible in this session.",
-        };
-      }
-      if (
-        session.conversationMode === "handoff_wait" &&
-        proposal.effect !== "schedule_callback"
-      ) {
-        return {
-          ok: false,
-          errorCode: "HANDOFF_WAIT_ACTIVE",
-          message:
-            "Waiting for human handoff; cancel handoff before executing non-callback actions.",
-        };
-      }
-      if (
-        input.decision === "confirm" &&
-        (proposal.status === "consumed" || proposal.status === "executed")
-      ) {
-        const recoveredReceipt =
-          await this.repository.findOperationReceiptByExecutionRef(
-            input.voiceSessionId,
-            proposal.operationRef,
-            tx,
-          );
-        if (recoveredReceipt && input.onConfirmed) {
-          const priorConfirmation = await tx.query<{
-            confirmation_id: string;
-          }>(
-            `SELECT confirmation_id
+    type RespondResult =
+      | {
+          ok: true;
+          status: "accepted" | "rejected" | "corrected" | "unclear";
+          confirmationId: string;
+          proposal: VoiceProposalRecord;
+          executionResult?: T;
+          idempotentReplay?: boolean;
+          recoveredReceipt?: VoiceOperationReceiptView;
+        }
+      | { ok: false; errorCode: VoiceToolErrorCode; message: string };
+    const txResult: RespondResult =
+      await this.repository.withTransaction<RespondResult>(async (tx) => {
+        await tx.query(
+          "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          [input.voiceSessionId],
+        );
+        const session = await this.repository.findSessionById(
+          input.voiceSessionId,
+          tx,
+        );
+        if (
+          !session ||
+          session.dialogState === "closed" ||
+          session.controlOwner !== "ai" ||
+          session.leaseEpoch !== input.trustedContext.leaseEpoch
+        ) {
+          return {
+            ok: false,
+            errorCode: "OWNER_CHANGED",
+            message: "Session control owner or lease changed.",
+          };
+        }
+        const proposal = await this.repository.findProposalByRef(
+          input.proposalRef,
+          tx,
+        );
+        if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
+          return {
+            ok: false,
+            errorCode: "RESOURCE_NOT_ACCESSIBLE",
+            message: "Proposal is not accessible in this session.",
+          };
+        }
+        if (
+          session.conversationMode === "handoff_wait" &&
+          proposal.effect !== "schedule_callback"
+        ) {
+          return {
+            ok: false,
+            errorCode: "HANDOFF_WAIT_ACTIVE",
+            message:
+              "Waiting for human handoff; cancel handoff before executing non-callback actions.",
+          };
+        }
+        if (
+          input.decision === "confirm" &&
+          (proposal.status === "consumed" || proposal.status === "executed")
+        ) {
+          const recoveredReceipt =
+            await this.repository.findOperationReceiptByExecutionRef(
+              input.voiceSessionId,
+              proposal.operationRef,
+              tx,
+            );
+          const isTerminalReceipt =
+            recoveredReceipt !== null &&
+            (recoveredReceipt.state === "succeeded" ||
+              recoveredReceipt.state === "failed" ||
+              recoveredReceipt.state === "rejected");
+          if (isTerminalReceipt && recoveredReceipt) {
+            const priorConfirmation = await tx.query<{
+              confirmation_id: string;
+            }>(
+              `SELECT confirmation_id
              FROM voice.confirmation
              WHERE voice_session_id = $1 AND proposal_id = $2
              ORDER BY created_at DESC
              LIMIT 1`,
-            [input.voiceSessionId, proposal.proposalId],
-          );
+              [input.voiceSessionId, proposal.proposalId],
+            );
+            return {
+              ok: true as const,
+              status: "accepted" as const,
+              confirmationId:
+                priorConfirmation.rows[0]?.confirmation_id ??
+                proposal.proposalId,
+              proposal,
+              idempotentReplay: true,
+              recoveredReceipt,
+            };
+          }
           return {
-            ok: true,
-            status: "accepted",
-            confirmationId:
-              priorConfirmation.rows[0]?.confirmation_id ?? proposal.proposalId,
-            proposal,
-            idempotentReplay: true,
-            recoveredReceipt,
+            ok: false as const,
+            errorCode: "OPERATION_PENDING" as const,
+            message:
+              "Proposal was already consumed; reconcile operation status via get_operation_status.",
           };
         }
-        return {
-          ok: false,
-          errorCode: "OPERATION_PENDING",
-          message:
-            "Proposal was already consumed; reconcile operation status via get_operation_status.",
-        };
-      }
-      if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          "expired",
+        if (Date.parse(proposal.expiresAt) <= Date.now()) {
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            "expired",
+            tx,
+          );
+          return {
+            ok: false,
+            errorCode: "PROPOSAL_EXPIRED",
+            message: "Proposal expired before confirmation.",
+          };
+        }
+
+        const active = await this.repository.findActiveSessionConfirmation(
+          input.voiceSessionId,
           tx,
         );
-        return {
-          ok: false,
-          errorCode: "PROPOSAL_EXPIRED",
-          message: "Proposal expired before confirmation.",
-        };
-      }
+        if (
+          !active ||
+          active.proposalId !== proposal.proposalId ||
+          active.confirmationPurpose !== proposal.confirmationPurpose
+        ) {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message: "This proposal is not the active confirmation target.",
+          };
+        }
 
-      const active = await this.repository.findActiveSessionConfirmation(
-        input.voiceSessionId,
-        tx,
-      );
-      if (
-        !active ||
-        active.proposalId !== proposal.proposalId ||
-        active.confirmationPurpose !== proposal.confirmationPurpose
-      ) {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "This proposal is not the active confirmation target.",
-        };
-      }
+        if (input.decision === "unclear") {
+          return {
+            ok: true,
+            status: "unclear",
+            confirmationId: active.confirmationId,
+            proposal,
+          };
+        }
 
-      if (input.decision === "unclear") {
-        return {
-          ok: true,
-          status: "unclear",
-          confirmationId: active.confirmationId,
-          proposal,
-        };
-      }
-
-      if (input.decision === "reject" || input.decision === "correct") {
-        await tx.query(
-          `UPDATE voice.confirmation
+        if (input.decision === "reject" || input.decision === "correct") {
+          await tx.query(
+            `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
                source_utterance_refs = $3::jsonb
            WHERE confirmation_id = $1`,
-          [
-            active.confirmationId,
-            input.decision,
-            JSON.stringify(input.trustedContext.sourceUtteranceRefs),
-          ],
-        );
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          input.decision === "correct" ? "invalidated" : "prepared",
-          tx,
-        );
-        await tx.query(
-          `UPDATE voice.session
+            [
+              active.confirmationId,
+              input.decision,
+              JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+            ],
+          );
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            input.decision === "correct" ? "invalidated" : "prepared",
+            tx,
+          );
+          await tx.query(
+            `UPDATE voice.session
            SET confirmation_state = 'invalidated',
                active_confirmation_id = NULL,
                session_version = session_version + 1
            WHERE voice_session_id = $1`,
-          [input.voiceSessionId],
-        );
-        return {
-          ok: true,
-          status: input.decision === "correct" ? "corrected" : "rejected",
-          confirmationId: active.confirmationId,
-          proposal,
-        };
-      }
+            [input.voiceSessionId],
+          );
+          return {
+            ok: true,
+            status: input.decision === "correct" ? "corrected" : "rejected",
+            confirmationId: active.confirmationId,
+            proposal,
+          };
+        }
 
-      // decision === "confirm": enforce readback completed, causal utterance,
-      // and no newer caller input arrived before acceptance.
-      if (active.state === "readback_playing") {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "Authoritative summary playback has not finished yet.",
-        };
-      }
-      if (active.state !== "awaiting_answer") {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "Confirmation slot is not awaiting an answer.",
-        };
-      }
-      if (input.trustedContext.sourceUtteranceRefs.length === 0) {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message:
-            "Caller speech source reference is missing for confirmation.",
-        };
-      }
-      if (
-        session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
-      ) {
-        return {
-          ok: false,
-          errorCode: "NEWER_INPUT_PENDING",
-          message: "A newer caller utterance arrived before confirmation.",
-        };
-      }
+        // decision === "confirm": enforce readback completed, causal utterance,
+        // and no newer caller input arrived before acceptance.
+        if (active.state === "readback_playing") {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message: "Authoritative summary playback has not finished yet.",
+          };
+        }
+        if (active.state !== "awaiting_answer") {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message: "Confirmation slot is not awaiting an answer.",
+          };
+        }
+        if (input.trustedContext.sourceUtteranceRefs.length === 0) {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+            message:
+              "Caller speech source reference is missing for confirmation.",
+          };
+        }
+        if (
+          session.pendingInput ||
+          input.trustedContext.inputEpoch < session.inputEpoch
+        ) {
+          return {
+            ok: false,
+            errorCode: "NEWER_INPUT_PENDING",
+            message: "A newer caller utterance arrived before confirmation.",
+          };
+        }
 
-      const confirmedAt = new Date().toISOString();
-      await tx.query(
-        `UPDATE voice.confirmation
+        const confirmedAt = new Date().toISOString();
+        await tx.query(
+          `UPDATE voice.confirmation
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
-        [
-          active.confirmationId,
-          JSON.stringify(input.trustedContext.sourceUtteranceRefs),
-          confirmedAt,
-        ],
-      );
-      await this.repository.updateProposalStatus(
-        proposal.proposalId,
-        "consumed",
-        tx,
-      );
-      await tx.query(
-        `UPDATE voice.session
+          [
+            active.confirmationId,
+            JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+            confirmedAt,
+          ],
+        );
+        await this.repository.updateProposalStatus(
+          proposal.proposalId,
+          "consumed",
+          tx,
+        );
+        await tx.query(
+          `UPDATE voice.session
          SET confirmation_state = 'consumed',
              active_confirmation_id = NULL,
              session_version = session_version + 1
          WHERE voice_session_id = $1`,
-        [input.voiceSessionId],
+          [input.voiceSessionId],
+        );
+        if (input.releaseSessionLockBeforeEffect) {
+          await tx.query(
+            `UPDATE voice.intent
+           SET status = 'pending'
+           WHERE intent_id = $1 AND status NOT IN ('committed', 'failed')`,
+            [proposal.intentId],
+          );
+          return {
+            ok: true,
+            status: "accepted",
+            confirmationId: active.confirmationId,
+            proposal,
+          };
+        }
+        const executionResult = input.onConfirmed
+          ? await input.onConfirmed(tx, proposal, active.confirmationId)
+          : undefined;
+        return {
+          ok: true,
+          status: "accepted",
+          confirmationId: active.confirmationId,
+          proposal,
+          ...(executionResult !== undefined ? { executionResult } : {}),
+        };
+      });
+    if (
+      txResult.ok &&
+      txResult.status === "accepted" &&
+      !txResult.idempotentReplay &&
+      input.releaseSessionLockBeforeEffect &&
+      input.onConfirmed
+    ) {
+      const executionResult = await input.onConfirmed(
+        undefined as unknown as VoiceQueryExecutor,
+        txResult.proposal,
+        txResult.confirmationId,
       );
-      const executionResult = input.onConfirmed
-        ? await input.onConfirmed(tx, proposal, active.confirmationId)
-        : undefined;
       return {
-        ok: true,
-        status: "accepted",
-        confirmationId: active.confirmationId,
-        proposal,
+        ...txResult,
         ...(executionResult !== undefined ? { executionResult } : {}),
       };
-    });
+    }
+    return txResult;
   }
 }
 
