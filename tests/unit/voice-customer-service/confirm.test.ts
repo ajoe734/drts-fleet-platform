@@ -20,6 +20,7 @@ import {
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import type {
   VoiceConfirmationEffectHandler,
+  VoiceConfirmationEffectInput,
   VoiceVerifiedExecutionContext,
 } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
 
@@ -460,23 +461,27 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
     let attempts = 0;
     const flakyHandler: VoiceConfirmationEffectHandler = {
       effect: "change_booking",
-      executeConfirmedEffect: vi.fn(async ({ proposal }) => {
-        attempts += 1;
-        if (attempts === 1) {
-          throw new Error("transient DB deadlock during commit");
-        }
-        return {
-          operationRef: proposal.operationRef,
-          taskRef: proposal.taskRef,
-          actionKey: `act_${proposal.operationRef}`,
-          effect: "change_booking",
-          state: "succeeded",
-          receiptVersion: 1,
-          resourceType: "order",
-          resourceRef: "RES-505",
-          updatedAt: "2026-12-08T06:00:07.000Z",
-        };
-      }),
+      executeConfirmedEffect: vi.fn(
+        async ({
+          proposal,
+        }: VoiceConfirmationEffectInput): Promise<VoiceOperationReceiptView> => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("transient DB deadlock during commit");
+          }
+          return {
+            operationRef: proposal.operationRef,
+            taskRef: proposal.taskRef,
+            actionKey: `act_${proposal.operationRef}`,
+            effect: "change_booking",
+            state: "succeeded",
+            receiptVersion: 1,
+            resourceType: "order",
+            resourceRef: "RES-505",
+            updatedAt: "2026-12-08T06:00:07.000Z",
+          };
+        },
+      ),
     };
     await expect(
       port.respondToConfirmation(
@@ -840,7 +845,7 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
     let activeConfirmationId: string | null = "conf-sql-1";
     let txConfirmationState = confirmationState;
     let txProposalStatus = proposalStatus;
-    let txActiveConfirmationId = activeConfirmationId;
+    let txActiveConfirmationId: string | null = activeConfirmationId;
     let receiptCommitted = false;
     const txEvents: string[] = [];
 
