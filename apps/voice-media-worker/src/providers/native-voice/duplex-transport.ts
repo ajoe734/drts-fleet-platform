@@ -232,3 +232,48 @@ export interface NativeAudioDuplexSession {
   isConnected(): boolean;
   isTerminated(): boolean;
 }
+
+/**
+ * VCS-CONTRACT-001: Causal utterance, response scheduler, and continuous
+ * duplex session interfaces shared across OpenAI Realtime, Gemini Live,
+ * and CallTurnCoordinator.
+ */
+export interface NativeVoiceInputUtteranceRef {
+  readonly utteranceRef: string;
+  readonly inputItemId: string;
+  readonly callerLegId: string;
+  readonly inputSequence: number;
+  readonly startedAfterPlaybackSeq: number;
+  readonly echoFiltered: boolean;
+  readonly audioSha256?: string | undefined;
+  readonly capturedAt: string;
+}
+
+export interface NativeVoiceCausalCallMetadata {
+  readonly connectionGeneration: number;
+  readonly responseId: string;
+  readonly itemId: string;
+  readonly callId: string;
+  readonly sourceUtteranceRefs: readonly string[];
+  readonly inputEpoch: number;
+  readonly lastProcessedInputSequence: number;
+}
+
+export interface NativeVoiceSessionSchedulerPort {
+  submitToolResultOnce(
+    callId: string,
+    connectionGeneration: number,
+    result: VoiceToolExecutionResult,
+  ): boolean;
+  scheduleResponse(
+    reason: "tool_batch_settled" | "application_event" | "barge_in_recovery",
+  ): void;
+  enqueueApplicationEvent(event: DurableApplicationEvent): void;
+}
+
+export interface VoiceAgentDuplexSession extends NativeAudioDuplexSession {
+  submitToolResult(callId: string, result: VoiceToolExecutionResult): void;
+  appendApplicationEvent(event: DurableApplicationEvent): void;
+  getConnectionGeneration(): number;
+  getLatestUtteranceRefs(): readonly NativeVoiceInputUtteranceRef[];
+}

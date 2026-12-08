@@ -62,7 +62,7 @@ export const voiceLocationCluesSchema = z
   .strict();
 export type VoiceLocationClues = z.infer<typeof voiceLocationCluesSchema>;
 
-export const voiceLocationClueUpdateSchema = z.discriminatedUnion("op", [
+export const voiceLocationClueUpdateSchema = z.union([
   z
     .object({
       op: z.literal("set"),
@@ -501,6 +501,7 @@ export interface VoiceAgentToolSpec {
   readonly executionMode: VoiceToolExecutionMode;
   readonly allowedInHandoffWait: boolean;
   readonly concurrency: "parallel_read" | "serialized_state";
+  readonly argSchema: z.ZodTypeAny;
   readonly parametersJsonSchema: Readonly<Record<string, unknown>>;
 }
 
@@ -520,6 +521,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
 > = {
   resolve_location: {
     name: "resolve_location",
+    argSchema: voiceAgentToolArgsSchemas.resolve_location,
     description:
       "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates.",
     executionMode: "read",
@@ -583,6 +585,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   search_service_knowledge: {
     name: "search_service_knowledge",
+    argSchema: voiceAgentToolArgsSchemas.search_service_knowledge,
     description:
       "Look up approved passenger service policies, rules, and fare/service disclosures scoped to this call.",
     executionMode: "read",
@@ -599,6 +602,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   begin_identity_verification: {
     name: "begin_identity_verification",
+    argSchema: voiceAgentToolArgsSchemas.begin_identity_verification,
     description:
       "Start an identity or callback-contact verification challenge using backend-supported methods.",
     executionMode: "identity",
@@ -637,6 +641,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   complete_identity_verification: {
     name: "complete_identity_verification",
+    argSchema: voiceAgentToolArgsSchemas.complete_identity_verification,
     description:
       "Submit passenger verification response for an active verification challenge_ref.",
     executionMode: "identity",
@@ -654,6 +659,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   list_bookings: {
     name: "list_bookings",
+    argSchema: voiceAgentToolArgsSchemas.list_bookings,
     description:
       "List bookings visible under the caller's current call-bound receipts or active identity grant.",
     executionMode: "read",
@@ -672,6 +678,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   get_booking: {
     name: "get_booking",
+    argSchema: voiceAgentToolArgsSchemas.get_booking,
     description:
       "Get authoritative order, dispatch, ETA, fare/payment projection, and allowed operations for a booking_ref.",
     executionMode: "read",
@@ -688,6 +695,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_booking: {
     name: "prepare_booking",
+    argSchema: voiceAgentToolArgsSchemas.prepare_booking,
     description:
       "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation.",
     executionMode: "prepare",
@@ -724,6 +732,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_booking_change: {
     name: "prepare_booking_change",
+    argSchema: voiceAgentToolArgsSchemas.prepare_booking_change,
     description:
       "Preview typed changes (pickup, dropoff, time, passenger count, luggage, capabilities, instructions) and their fare/dispatch impact. Does not mutate the booking.",
     executionMode: "prepare",
@@ -759,6 +768,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_booking_cancellation: {
     name: "prepare_booking_cancellation",
+    argSchema: voiceAgentToolArgsSchemas.prepare_booking_cancellation,
     description:
       "Preview applicable cancellation terms, fee, and cancellation proposal for a booking. Does not cancel the booking.",
     executionMode: "prepare",
@@ -777,6 +787,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   present_confirmation: {
     name: "present_confirmation",
+    argSchema: voiceAgentToolArgsSchemas.present_confirmation,
     description:
       "Present the authoritative readback summary for a prepared proposal so the caller can confirm, reject, or correct it.",
     executionMode: "confirm",
@@ -793,6 +804,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   respond_to_confirmation: {
     name: "respond_to_confirmation",
+    argSchema: voiceAgentToolArgsSchemas.respond_to_confirmation,
     description:
       "Submit the model's semantic interpretation of the caller's natural reply after present_confirmation completed.",
     executionMode: "confirm",
@@ -813,6 +825,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   get_operation_status: {
     name: "get_operation_status",
+    argSchema: voiceAgentToolArgsSchemas.get_operation_status,
     description:
       "Reconcile and retrieve the authoritative receipt and status for an operation_ref after pending execution, timeout, or reconnect.",
     executionMode: "read",
@@ -829,6 +842,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_customer_case: {
     name: "prepare_customer_case",
+    argSchema: voiceAgentToolArgsSchemas.prepare_customer_case,
     description:
       "Prepare a proposal to create a customer case (complaint, lost property, general inquiry) or append details to an existing case.",
     executionMode: "prepare",
@@ -854,6 +868,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   get_customer_case: {
     name: "get_customer_case",
+    argSchema: voiceAgentToolArgsSchemas.get_customer_case,
     description:
       "Retrieve passenger-visible case status, public replies, missing details, and linked refund progress.",
     executionMode: "read",
@@ -870,6 +885,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_refund: {
     name: "prepare_refund",
+    argSchema: voiceAgentToolArgsSchemas.prepare_refund,
     description:
       "Evaluate refund eligibility under policy (eligible_auto, review_required, or ineligible) and build an explicit refund or review proposal.",
     executionMode: "prepare",
@@ -889,6 +905,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   request_handoff: {
     name: "request_handoff",
+    argSchema: voiceAgentToolArgsSchemas.request_handoff,
     description:
       "請真人客服接續目前通話。乘客要求真人時直接使用；你也可以依整段對話判斷需要人工裁量、協調或有效協助時主動使用。一般預約、改單、取消、客訴與遺失物通報應使用可用業務工具，不因類別本身強制轉接。先簡短告知正在聯繫專員。申請或排隊不等於已接通，依工具與後續事件回報實際狀態。",
     executionMode: "handoff",
@@ -910,6 +927,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   get_handoff_status: {
     name: "get_handoff_status",
+    argSchema: voiceAgentToolArgsSchemas.get_handoff_status,
     description:
       "Query real handoff queue/ringing/connecting/connected/cancelled/unavailable state for handoff_ref.",
     executionMode: "handoff",
@@ -926,6 +944,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   cancel_handoff: {
     name: "cancel_handoff",
+    argSchema: voiceAgentToolArgsSchemas.cancel_handoff,
     description:
       "Cancel a queued/ringing handoff before media takeover starts so AI can resume full self-service. Never cancels any booking.",
     executionMode: "handoff",
@@ -942,6 +961,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   },
   prepare_callback: {
     name: "prepare_callback",
+    argSchema: voiceAgentToolArgsSchemas.prepare_callback,
     description:
       "Prepare a callback proposal using a trusted contact_ref and optional replace_handoff_ref. Does not schedule a callback until confirmed.",
     executionMode: "prepare",
@@ -1185,4 +1205,237 @@ export const locationOperationalStatusSchema = z.enum([
 ]);
 export type VoiceLocationOperationalStatus = z.infer<
   typeof locationOperationalStatusSchema
+>;
+
+// ---------------------------------------------------------------------------
+// VCS-CONTRACT-001: Browser-safe registry hash & frozen inter-module schemas
+// ---------------------------------------------------------------------------
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(value: number, bits: number): number {
+  return (value >>> bits) | (value << (32 - bits));
+}
+
+function sha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = sortJsonValue((value as Record<string, unknown>)[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeVoiceToolRegistryHash(): string {
+  const payload = sortJsonValue({
+    version: VOICE_TOOL_CONTRACT_VERSION,
+    catalog: buildProviderToolCatalog(),
+  });
+  return sha256Hex(JSON.stringify(payload));
+}
+
+export const voiceIdentityGrantSchema = z
+  .object({
+    grantRef: opaqueRef,
+    voiceSessionId: opaqueRef,
+    principalId: opaqueRef,
+    actorKind: z.enum(["passenger", "booker", "authorized_proxy"]),
+    allowedScopes: z.array(verificationPurposeSchema).min(1),
+    boundBookingRefs: z.array(opaqueRef),
+    verifiedMethod: verificationMethodSchema,
+    issuedAt: z.string().regex(voiceDatetimeUtcRegex),
+    expiresAt: z.string().regex(voiceDatetimeUtcRegex),
+    revokedAt: z.string().regex(voiceDatetimeUtcRegex).nullable(),
+  })
+  .strict();
+export type VoiceIdentityGrant = z.infer<typeof voiceIdentityGrantSchema>;
+
+export const voiceCallbackContactCandidateSchema = z
+  .object({
+    contactRef: opaqueRef,
+    source: z.enum(["caller_ani", "verified_account", "claimed_verified"]),
+    maskedPhone: nonEmptyShort,
+    callbackOnly: z.boolean(),
+    identityVerified: z.boolean(),
+    expiresAt: z.string().regex(voiceDatetimeUtcRegex),
+  })
+  .strict();
+export type VoiceCallbackContactCandidate = z.infer<
+  typeof voiceCallbackContactCandidateSchema
+>;
+
+export const voiceConfirmationSlotSchema = z
+  .object({
+    slotId: opaqueRef,
+    voiceSessionId: opaqueRef,
+    operationRef: opaqueRef,
+    proposalRef: opaqueRef,
+    proposalVersion: z.number().int().positive(),
+    effect: proposalEffectSchema,
+    purpose: nonEmptyShort,
+    readbackPlaybackId: opaqueRef.nullable(),
+    playbackGeneration: z.number().int().nonnegative(),
+    leaseEpoch: z.number().int().nonnegative(),
+    armedAfterPlaybackSeq: z.number().int().nonnegative().nullable(),
+    state: z.enum([
+      "prepared",
+      "readback_playing",
+      "armed",
+      "consumed",
+      "invalidated",
+      "expired",
+    ]),
+    expiresAt: z.string().regex(voiceDatetimeUtcRegex),
+  })
+  .strict();
+export type VoiceConfirmationSlot = z.infer<typeof voiceConfirmationSlotSchema>;
+
+export const voiceUtteranceEvidenceSchema = z
+  .object({
+    evidenceRef: opaqueRef,
+    voiceSessionId: opaqueRef,
+    callerLegId: opaqueRef,
+    inputItemId: opaqueRef,
+    providerResponseId: opaqueRef.optional(),
+    providerCallId: opaqueRef.optional(),
+    inputSequence: z.number().int().nonnegative(),
+    startedAfterPlaybackSeq: z.number().int().nonnegative(),
+    echoFiltered: z.boolean(),
+    audioSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    capturedAt: z.string().regex(voiceDatetimeUtcRegex),
+  })
+  .strict();
+export type VoiceUtteranceEvidence = z.infer<
+  typeof voiceUtteranceEvidenceSchema
+>;
+
+export const voiceOperationReceiptViewSchema = z
+  .object({
+    operationRef: opaqueRef,
+    taskRef: opaqueRef,
+    actionKey: opaqueRef,
+    effect: proposalEffectSchema,
+    state: z.enum([
+      "accepted",
+      "pending",
+      "succeeded",
+      "rejected",
+      "failed",
+      "unknown",
+    ]),
+    receiptVersion: z.number().int().positive(),
+    resourceType: nonEmptyShort.nullable(),
+    resourceRef: opaqueRef.nullable(),
+    pendingReason: nonEmptyShort.nullable().optional(),
+    rejectionCode: nonEmptyShort.nullable().optional(),
+    updatedAt: z.string().regex(voiceDatetimeUtcRegex),
+  })
+  .strict();
+export type VoiceOperationReceiptView = z.infer<
+  typeof voiceOperationReceiptViewSchema
+>;
+
+export const voiceLanguageCapabilityEvidenceSchema = z
+  .object({
+    provider: nonEmptyShort,
+    profileId: nonEmptyShort,
+    taiwaneseUnderstandingVerified: z.boolean(),
+    mixedLanguageUnderstandingVerified: z.boolean(),
+    taiwaneseSpeechOutputVerified: z.boolean(),
+    mandarinSpeechOutputVerified: z.boolean(),
+    evidenceVersion: nonEmptyShort,
+  })
+  .strict();
+export type VoiceLanguageCapabilityEvidence = z.infer<
+  typeof voiceLanguageCapabilityEvidenceSchema
 >;
