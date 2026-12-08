@@ -204,6 +204,35 @@ function describeBookingChange(
   return descriptions;
 }
 
+/**
+ * `passenger_count` / `luggage_size` / `required_capabilities` live only
+ * inside `OwnedOrderRecord.bookingRequirements` -- there is no top-level
+ * fallback field for them (unlike `luggage_count`, which also lands in the
+ * order's top-level `luggageCount`). `bookingRequirements` is optional on
+ * `OwnedOrderRecord` (orders built without an initial requirements payload,
+ * e.g. `buildAndPersistCallCenterOrder`, never get one). Synthesizing a
+ * fresh `BookingRequirements` here is not safe either: the contract's
+ * `bookingRequirementsSchema` is `.strict()` and also requires
+ * `bookerContact`/`passengerContact`/`driverContactRole`/`policyVersion`/
+ * `validationReference`, none of which this change flow resolves -- a
+ * fabricated value would make `bookingRequirementFailures` fail closed with
+ * `BOOKING_REQUIREMENTS_UNSUPPORTED` for every vehicle at dispatch time,
+ * trading a silently dropped field for a silently stuck order. So an order
+ * without an existing requirements baseline cannot honestly accept these
+ * specific fields through voice change; report it as unavailable instead of
+ * claiming success and dropping the field.
+ */
+function hasUnsafeBookingRequirementChanges(
+  changes: Record<string, unknown>,
+): boolean {
+  return (
+    typeof changes.passenger_count === "number" ||
+    changes.luggage_size === "standard" ||
+    changes.luggage_size === "oversized" ||
+    Array.isArray(changes.required_capabilities)
+  );
+}
+
 /** Read-only authorization boundary (VCS-AUTH-001), narrowed like QUERY's. */
 export interface VoiceChangeAuthorizationReader {
   listAuthorizedOrderIds(
@@ -282,6 +311,17 @@ export function createVoiceBookingChangeToolPort(
           "prepare_booking_change",
           "ORDER_VERSION_CHANGED",
           `Order in '${order.status}' status cannot be changed.`,
+          corr,
+        );
+      }
+      if (
+        !order.bookingRequirements &&
+        hasUnsafeBookingRequirementChanges(args.changes)
+      ) {
+        return rejected(
+          "prepare_booking_change",
+          "CAPABILITY_UNAVAILABLE",
+          "This order has no recorded passenger-count/luggage-size/accessibility requirements baseline; voice change cannot safely apply that field. Please use agent handoff.",
           corr,
         );
       }
@@ -617,6 +657,21 @@ export function createVoiceBookingChangeEffectHandler(
               409,
               "ORDER_VERSION_CHANGED",
               "Order changed concurrently before confirmation commit.",
+            );
+          }
+          if (
+            !current.bookingRequirements &&
+            hasUnsafeBookingRequirementChanges(changes)
+          ) {
+            // Safety net mirroring the `prepareBookingChange` check above
+            // against a fresh read: `bookingRequirements` could not have
+            // been removed between preview and commit (it is only ever
+            // merged forward, never cleared), but never silently drop the
+            // field here either if that invariant is ever wrong.
+            throw new ApiRequestError(
+              409,
+              "CAPABILITY_UNAVAILABLE",
+              "This order has no recorded passenger-count/luggage-size/accessibility requirements baseline; voice change cannot safely apply that field.",
             );
           }
           const hasRequirementChanges =

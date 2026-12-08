@@ -263,6 +263,57 @@ describe("VCS-CHANGE-001 prepareBookingChange", () => {
     // has no mutation capability at all, so it cannot have changed anything.
     expect(getOrderForRead).toHaveBeenCalledWith(ORDER_ID);
   });
+
+  it("rejects CAPABILITY_UNAVAILABLE for passenger_count/luggage_size/required_capabilities on an order with no requirements baseline (F09: never silently drop the field)", async () => {
+    const port = createVoiceBookingChangeToolPort({
+      repository: makeRepository(),
+      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
+      orders: {
+        getOrderForRead: vi.fn(async () =>
+          makeOrder({ bookingRequirements: undefined }),
+        ),
+      },
+    });
+    const wheelchair = await port.prepareBookingChange(
+      { booking_ref: ORDER_ID, changes: { required_capabilities: ["wheelchair"] } },
+      makeCtx(),
+    );
+    expect(wheelchair.outcome).toBe("rejected");
+    expect(wheelchair.error_code).toBe("CAPABILITY_UNAVAILABLE");
+
+    const passengerCount = await port.prepareBookingChange(
+      { booking_ref: ORDER_ID, changes: { passenger_count: 2 } },
+      makeCtx(),
+    );
+    expect(passengerCount.outcome).toBe("rejected");
+    expect(passengerCount.error_code).toBe("CAPABILITY_UNAVAILABLE");
+
+    const luggageSize = await port.prepareBookingChange(
+      { booking_ref: ORDER_ID, changes: { luggage_size: "oversized" } },
+      makeCtx(),
+    );
+    expect(luggageSize.outcome).toBe("rejected");
+    expect(luggageSize.error_code).toBe("CAPABILITY_UNAVAILABLE");
+  });
+
+  it("still accepts a luggage_count-only change on an order with no requirements baseline (luggageCount has a top-level fallback field)", async () => {
+    const repo = makeRepository();
+    const port = createVoiceBookingChangeToolPort({
+      repository: repo,
+      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
+      orders: {
+        getOrderForRead: vi.fn(async () =>
+          makeOrder({ bookingRequirements: undefined }),
+        ),
+      },
+    });
+    const result = await port.prepareBookingChange(
+      { booking_ref: ORDER_ID, changes: { luggage_count: 2 } },
+      makeCtx(),
+    );
+    expect(result.outcome).toBe("ok");
+    expect(repo.createProposal).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("VCS-CHANGE-001 prepareBookingCancellation", () => {
@@ -416,6 +467,41 @@ describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the 
     expect((writtenOrder.pickup as { addressId?: string }).addressId).toBe(
       "pp_east3_gate",
     );
+  });
+
+  it("throws CAPABILITY_UNAVAILABLE at commit time instead of silently dropping required_capabilities when the order has no requirements baseline (F09 safety net)", async () => {
+    const payload = {
+      bookingRef: ORDER_ID,
+      changes: { required_capabilities: ["wheelchair"] },
+      expectedAggregateVersion: 3,
+    };
+    const order = makeOrder({ bookingRequirements: undefined });
+    const commitVoiceOrderMutation = vi.fn(
+      async (
+        _orderId: string,
+        _context: string,
+        prepare: (
+          current: OwnedOrderRecord,
+          currentVersion: number,
+        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
+      ) => {
+        const { result } = prepare(order, order.aggregateVersion ?? 1);
+        return result;
+      },
+    );
+    const handler = createVoiceBookingChangeEffectHandler({
+      repository: {
+        findProposalByRef: vi.fn(async () =>
+          makeProposalRecord("change_booking", payload),
+        ),
+      },
+      orders: { commitVoiceOrderMutation, cancelOwnedOrder: vi.fn() },
+    });
+    await expect(
+      handler.executeConfirmedEffect(
+        makeEffectInput("change_booking", computePayloadHash(payload)),
+      ),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
   });
 
   it("rejects ORDER_VERSION_CHANGED when the order version drifted since preview, applying no field", async () => {
