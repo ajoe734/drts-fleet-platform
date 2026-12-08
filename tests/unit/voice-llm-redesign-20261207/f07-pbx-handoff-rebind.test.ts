@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
 import { attachPbxHandoffWorker } from "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker";
 import type { PbxAnsweredAgentLeg } from "../../../apps/voice-media-worker/src/handoff/pbx-agent-leg";
 import type { AriChannel } from "../../../apps/voice-media-worker/src/pbx/ari-events";
@@ -48,6 +49,31 @@ async function waitForAssertion(fn: () => void, timeoutMs = 1_500): Promise<void
   throw lastError;
 }
 
+function makeCapabilityEnvelope(
+  token: string,
+  voiceSessionId: string,
+  leaseEpoch: number,
+): VoiceCapabilityTokenEnvelope {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    token,
+    tokenType: "Bearer",
+    expiresIn: 300,
+    claims: {
+      iss: "drts_voice_capability_issuer",
+      aud: "voice-tool-gateway",
+      exp: nowSec + 300,
+      iat: nowSec,
+      servicePrincipalId: "voice-worker-principal",
+      voiceSessionId,
+      resourceScopeId: "scope-1",
+      routeProfileVersion: 1,
+      leaseEpoch,
+      scopes: ["session_execute"],
+    },
+  };
+}
+
 describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover", () => {
   it("rebinds reservation, issues fresh epoch-2 coordinator token, completes, activates, and records media-ack", async () => {
     const gateway = new EventEmitter() as EventEmitter &
@@ -56,9 +82,6 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
       sessionId: "vs-f07-1",
       carrierChannelId: "carrier-1",
       agentChannelId: "agent-chan-1",
-      bridgeId: "bridge-1",
-      endpointName: "PJSIP/agent-lin",
-      answeredAt: "2026-12-08T09:00:00.000Z",
     };
     const initialReservation: PbxHandoffReservation = {
       voiceSessionId: "vs-f07-1",
@@ -140,11 +163,11 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
       })) as unknown as Parameters<typeof attachPbxHandoffWorker>[1]["getSession"],
       issueCapability: vi.fn(async ({ leaseEpoch }) => {
         issuedEpochs.push(leaseEpoch);
-        return {
-          token: `tok-epoch-${leaseEpoch}`,
-          expiresAt: "2026-12-08T10:00:00.000Z",
-          scopes: ["session_execute"],
-        };
+        return makeCapabilityEnvelope(
+          `tok-epoch-${leaseEpoch}`,
+          "vs-f07-1",
+          leaseEpoch,
+        );
       }),
       beginPbxHandoffTakeover: vi.fn(async () => ({
         reboundLeaseEpoch: 2,
@@ -212,9 +235,6 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
       sessionId: "vs-f07-2",
       carrierChannelId: "carrier-2",
       agentChannelId: "agent-chan-2",
-      bridgeId: "bridge-2",
-      endpointName: "PJSIP/agent-wu",
-      answeredAt: "2026-12-08T09:00:00.000Z",
     };
     const initialReservation: PbxHandoffReservation = {
       voiceSessionId: "vs-f07-2",
@@ -272,11 +292,13 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
           lastAppliedControlSequence: 0,
         },
       })) as unknown as Parameters<typeof attachPbxHandoffWorker>[1]["getSession"],
-      issueCapability: vi.fn(async ({ leaseEpoch }) => ({
-        token: `tok-epoch-${leaseEpoch}`,
-        expiresAt: "2026-12-08T10:00:00.000Z",
-        scopes: ["session_execute"],
-      })),
+      issueCapability: vi.fn(async ({ leaseEpoch }) =>
+        makeCapabilityEnvelope(
+          `tok-epoch-${leaseEpoch}`,
+          "vs-f07-2",
+          leaseEpoch,
+        ),
+      ),
       beginPbxHandoffTakeover: vi.fn(async () => ({
         reboundLeaseEpoch: 2,
         session: {
@@ -494,7 +516,7 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
         admitCall: vi.fn(async () => ({
           sessionId,
           callAuthorityToken: "call-auth-1",
-          lineCapability: { token: "line-cap-1" },
+          lineCapability: makeCapabilityEnvelope("line-cap-1", sessionId, 1),
           recordingEligible: false,
           carrierLegId: "durable-leg-1",
         })),
@@ -634,9 +656,6 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
       sessionId: "vs-f07-legacy",
       carrierChannelId: "carrier-leg",
       agentChannelId: "agent-chan-leg",
-      bridgeId: "bridge-leg",
-      endpointName: "PJSIP/agent-chen",
-      answeredAt: "2026-12-08T09:00:00.000Z",
     };
     const reservation: PbxHandoffReservation = {
       voiceSessionId: "vs-f07-legacy",
@@ -691,11 +710,13 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
           lastAppliedControlSequence: 0,
         },
       })) as unknown as Parameters<typeof attachPbxHandoffWorker>[1]["getSession"],
-      issueCapability: vi.fn(async ({ leaseEpoch }) => ({
-        token: `tok-leg-${leaseEpoch}`,
-        expiresAt: "2026-12-08T10:00:00.000Z",
-        scopes: ["session_execute"],
-      })),
+      issueCapability: vi.fn(async ({ leaseEpoch }) =>
+        makeCapabilityEnvelope(
+          `tok-leg-${leaseEpoch}`,
+          "vs-f07-legacy",
+          leaseEpoch,
+        ),
+      ),
       beginPbxHandoffTakeover: beginTakeover,
       reportPbxDialFailure: vi.fn(async () => ({ status: "unanswered" as const })),
       recordPbxMediaAck: vi.fn(async (_sid, _hid, _tok, body) => {
