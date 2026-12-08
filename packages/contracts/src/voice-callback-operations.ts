@@ -98,6 +98,10 @@ export interface VoiceCallbackTaskView {
   brandId: string;
   callId: string;
   linkedOrderId?: string | null;
+  linkedOrderIds?: string[];
+  linkedCaseIds?: string[];
+  replacesHandoffId?: string | null;
+  handoffReplacedStatus?: string | null;
   /**
    * AUDIT-VOICE-APPLICATION-REGRESSION-20261018 Package C/D: the server-
    * resolved, sealed callback recipient's name and the consent reference

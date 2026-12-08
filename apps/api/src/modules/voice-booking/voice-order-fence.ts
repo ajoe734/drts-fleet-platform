@@ -21,7 +21,7 @@ import { VoiceBookingRepository } from "./voice-booking.repository";
 export type VoiceOrderFenceOutcome =
   | { kind: "none" }
   | { kind: "pending"; intentId: string }
-  | { kind: "bound"; orderId: string };
+  | { kind: "bound"; orderId: string; orderIds: string[] };
 
 export async function resolveVoiceOrderFence(
   repository: VoiceBookingRepository | undefined,
@@ -36,47 +36,55 @@ export async function resolveVoiceOrderFence(
     return { kind: "none" };
   }
 
-  const intent = await repository.findActiveCreateIntent(session.voiceSessionId);
-  if (!intent) {
+  const intents = await repository.listSessionIntents(session.voiceSessionId);
+  if (intents.length === 0) {
     return { kind: "none" };
   }
 
   const resourceScope = await repository.findResourceScopeById(
     session.resourceScopeId,
   );
-  const receipt = resourceScope
-    ? await repository.findReceiptByActionKey(
-        resourceScope.brandId,
-        session.callId,
-        intent.intentId,
-        intent.action,
-      )
-    : null;
 
-  if (intent.boundOrderId) {
-    // Mirrors VoiceBookingAuthorizationService.resolveBoundOrderId: fail
-    // closed on a cached bound_order_id that a matching succeeded receipt
-    // does not actually back, rather than trusting the intent row alone.
-    if (
-      !receipt ||
-      receipt.status !== "succeeded" ||
-      receipt.orderId !== intent.boundOrderId
-    ) {
-      throw new ApiRequestError(
-        HttpStatus.CONFLICT,
-        "VOICE_ACTION_PAYLOAD_CONFLICT",
-        "Bound order is missing a matching succeeded command receipt.",
-        { callId, intentId: intent.intentId },
-      );
+  const boundOrderIds: string[] = [];
+  for (const intent of intents) {
+    const receipt = resourceScope
+      ? await repository.findReceiptByActionKey(
+          resourceScope.brandId,
+          session.callId,
+          intent.intentId,
+          intent.action,
+        )
+      : null;
+
+    if (intent.boundOrderId) {
+      if (
+        !receipt ||
+        receipt.status !== "succeeded" ||
+        receipt.orderId !== intent.boundOrderId
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "VOICE_ACTION_PAYLOAD_CONFLICT",
+          "Bound order is missing a matching succeeded command receipt.",
+          { callId, intentId: intent.intentId },
+        );
+      }
+      boundOrderIds.push(intent.boundOrderId);
+      continue;
     }
-    return { kind: "bound", orderId: intent.boundOrderId };
+
+    if (receipt?.status === "pending") {
+      return { kind: "pending", intentId: intent.intentId };
+    }
   }
 
-  if (receipt?.status === "pending") {
-    return { kind: "pending", intentId: intent.intentId };
+  if (boundOrderIds.length > 0) {
+    return {
+      kind: "bound",
+      orderId: boundOrderIds[0]!,
+      orderIds: boundOrderIds,
+    };
   }
 
-  // No receipt yet, or a `rejected` receipt with no order -- SD §7.4 bullet
-  // 3: the legacy entry point may proceed with its own manual booking.
   return { kind: "none" };
 }

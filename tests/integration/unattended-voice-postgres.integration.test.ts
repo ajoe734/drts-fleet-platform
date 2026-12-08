@@ -155,6 +155,7 @@ describe("UV-EXEC-024 Real PostgreSQL Two-Instance Race & Fault Matrix", () => {
       "V0122__voice_contact_role_revision.sql",
       "V0125__voice_recording_continuation_event.sql",
       "V0146__voice_pbx_admission_stop.sql",
+      "V0147__voice_continuous_llm_multi_task.sql",
     ]) {
       await pool.query(migration(name));
     }
@@ -1089,6 +1090,7 @@ describe("UV-EXEC-024 Real PostgreSQL Two-Instance Race & Fault Matrix", () => {
       expect(fenceBound).toEqual({
         kind: "bound",
         orderId: executed.orderId,
+        orderIds: [executed.orderId],
       });
 
       // Competing callcenter entry: Operator attempts to rebind call to a different order

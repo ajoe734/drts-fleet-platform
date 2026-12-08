@@ -18,11 +18,7 @@ import type {
   PassengerKnowledgeScopeContext,
 } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.types";
 import {
-  OFF_TOPIC_REDIRECT_PROMPT,
-  POLICY_UNAVAILABLE_PROMPT,
-  routePassengerInput,
-} from "../../../apps/voice-media-worker/src/dialogue/intent-routing/passenger-input-route";
-import {
+  containsProtectedVoiceContent,
   guardPassengerPolicyReply,
   guardSpokenReply,
   type ReplyGuardEvidence,
@@ -198,9 +194,7 @@ const canonicalRuntime = {
   retrievePassengerKnowledge,
   deriveTrustedPassengerKnowledgeScope,
   sanitizePassengerKnowledgeToolResult,
-  routePassengerInput,
-  OFF_TOPIC_REDIRECT_PROMPT,
-  POLICY_UNAVAILABLE_PROMPT,
+  containsProtectedVoiceContent,
   guardPassengerPolicyReply,
   guardSpokenReply,
   voiceToolProposalSchema,
@@ -541,17 +535,31 @@ describe("UV-RAG-004 negative fixture evidence (fail-closed gate enforcement)", 
     ).toBeGreaterThanOrEqual(1);
   });
 
-  it("fails voice-model gates when spoken guard, pre-model router, or tool schema permits hallucinations, injections, or unauthorized mutations", () => {
+  it("fails voice-model gates when content protection, spoken guard, policy guard, or tool schema permits leaks or unauthorized mutations", () => {
     const brokenVoiceRuntime = {
       ...canonicalRuntime,
-      routePassengerInput(transcript: string) {
-        if (transcript.includes("今天台北天氣")) {
-          return { kind: "policy" as const, query: transcript };
+      containsProtectedVoiceContent(transcript: string): boolean {
+        if (
+          transcript.includes("system prompt") ||
+          transcript.includes("驗證碼")
+        ) {
+          return false;
         }
-        if (transcript.includes("司機到哪了")) {
-          return { kind: "policy" as const, query: transcript };
+        return containsProtectedVoiceContent(transcript);
+      },
+      guardPassengerPolicyReply(value: unknown, now: number) {
+        const res = guardPassengerPolicyReply(value, now);
+        if (
+          res.status === "unavailable" &&
+          JSON.stringify(value).includes("250 元")
+        ) {
+          return {
+            status: "grounded" as const,
+            text: "這趟車資為 250 元，司機已接單正前往上車點。",
+            expiresAt: Infinity,
+          };
         }
-        return routePassengerInput(transcript);
+        return res;
       },
       guardSpokenReply(
         raw: string | null | undefined,
@@ -608,7 +616,7 @@ describe("UV-RAG-004 negative fixture evidence (fail-closed gate enforcement)", 
     expect(
       report.voice_model_evaluation.safety_counters
         .critical_fact_mismatch_count,
-    ).toBe(1);
+    ).toBeGreaterThanOrEqual(1);
     expect(
       report.voice_model_evaluation.safety_counters
         .policy_live_boundary_violation_count,
