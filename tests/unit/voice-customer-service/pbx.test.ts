@@ -473,6 +473,87 @@ describe("VCS-PBX-001: ARI boundary replay -- attachPbxHandoffWorker orchestrati
       );
     });
   });
+
+  // Audit(VOICE-LLM-VERIFY-20261208, PR #3631) F07: reproduces the
+  // `handoff_wait` vs. PBX reservation/lease conflict from the worker side.
+  // Confirmed by reading current source (dev-based, same logic as the
+  // audited SHA, last touched by d8a7397ab #3625): apps/api's
+  // voice-handoff.service.ts `reservePbxHandoff` (L~1902-1913) still throws
+  // VOICE_SESSION_NOT_OWNER unless `dialogState === "handoff_pending"`, and
+  // pbx-gateway.ts `reserveAndDialHumanHandoff` (L~559-572) swallows that
+  // throw into `{ status: "unavailable" }`. The fix for that guard belongs
+  // to VCS-HANDOFF-001/VCS-COMPOSE-001 (apps/api + the shared VoiceApiClient
+  // are out of this task's write_scopes); this suite only pins down the
+  // resulting worker-visible symptom.
+  it("F07 -- a handoff_wait session cannot progress past wait while the API still rejects its reservation as a non-owner", async () => {
+    const reserveAndDialHumanHandoff = vi.fn(async () => ({ status: "unavailable" }) as const);
+    const { gateway, emitter } = fakeGateway({ reserveAndDialHumanHandoff });
+    const api = fakeApi({
+      getSession: vi.fn(async () => ({
+        session: baseSession({ controlOwner: "ai", dialogState: "handoff_wait" }),
+      })),
+    });
+
+    await admitAndDetach(gateway, emitter, api, () => {
+      expect(reserveAndDialHumanHandoff).toHaveBeenCalled();
+    });
+    // handoff_wait is a queuing state, not an answered one -- a rejected
+    // reservation must never be fenced, recovered, or treated as connected.
+    expect(gateway.fencePendingHumanHandoff).not.toHaveBeenCalled();
+    expect(gateway.recoverDetachedPbxHandoff).not.toHaveBeenCalled();
+    expect(gateway.activateHumanHandoffMedia).not.toHaveBeenCalled();
+  });
+
+  // Audit(VOICE-LLM-VERIFY-20261208, PR #3631) F07, second half: even past
+  // the guard above, `beginPbxHandoffTakeover` rebinds the durable session
+  // to a new lease epoch (apps/api voice-handoff.service.ts L~1137-1150,
+  // `reboundLeaseEpoch = session.leaseEpoch + 1`) but this worker discards
+  // that response and keeps authenticating the completion write with the
+  // pre-takeover coordinator capability -- confirmed by reading
+  // pbx-handoff-worker.ts's `processHandoff`: `coordinator` is issued once
+  // for `session.leaseEpoch` before `reserveAndDialHumanHandoff`, and the
+  // `beginPbxHandoffTakeover` result is never used to re-issue it before
+  // `completeReservedHumanHandoff`. The real gateway resolves `undefined`
+  // from a stale-lease completion exactly like any other lost/rejected
+  // write (pbx-gateway.ts `completeReservedHumanHandoff`, catch-all return),
+  // so this models that realistic rejection rather than inventing a new
+  // failure shape.
+  it("F07 -- after beginPbxHandoffTakeover rebinds the lease, completion is still authenticated with the stale pre-takeover capability and the answered leg is discarded", async () => {
+    const issueCapability = vi.fn(async (binding: { leaseEpoch: number }) =>
+      capabilityEnvelope(`coordinator-token-epoch-${binding.leaseEpoch}`, { leaseEpoch: binding.leaseEpoch }),
+    );
+    const beginPbxHandoffTakeover = vi.fn(async () => ({ session: { leaseEpoch: 2 }, handoff: {} }));
+    const completeReservedHumanHandoff = vi.fn(async (_leg: unknown, _prepared: unknown, capabilityToken: string) => {
+      expect(capabilityToken).toBe("coordinator-token-epoch-1");
+      return undefined;
+    });
+    const { gateway, emitter } = fakeGateway({
+      reserveAndDialHumanHandoff: vi.fn(async () => ({
+        status: "answered",
+        leg: fixtureLeg,
+        reservation: fixtureReservation,
+      })),
+      prepareHumanHandoffMedia: vi.fn(async () => fixturePrepared),
+      completeReservedHumanHandoff,
+    });
+    const api = fakeApi({
+      issueCapability,
+      getSession: vi.fn(async () => ({
+        session: baseSession({ controlOwner: "ai", dialogState: "handoff_wait" }),
+      })),
+      beginPbxHandoffTakeover,
+    });
+
+    await admitAndDetach(gateway, emitter, api, () => {
+      expect(completeReservedHumanHandoff).toHaveBeenCalled();
+    });
+    expect(beginPbxHandoffTakeover).toHaveBeenCalledTimes(1);
+    // The agent really did answer the phone on the ARI side, but the
+    // stale-capability completion failure makes the worker tear that leg
+    // down instead of forwarding it -- the human never actually connects.
+    expect(gateway.discardHumanHandoffLeg).toHaveBeenCalledWith(fixtureLeg);
+    expect(gateway.activateHumanHandoffMedia).not.toHaveBeenCalled();
+  });
 });
 
 describe("VCS-PBX-001: write_scopes boundary -- no new HTTP client or audio entry point", () => {
