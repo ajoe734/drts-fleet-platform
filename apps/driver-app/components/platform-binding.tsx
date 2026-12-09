@@ -67,9 +67,7 @@ export function PlatformBinding({
         if (!active) return;
         setLoadError(() => () =>
           driverMessage("m1736", [
-            localizeDriverText(
-              formatDriverError(error, driverMessage("m1010")),
-            ),
+            formatDriverError(error, driverMessage("m1010")),
           ]),
         );
       } finally {

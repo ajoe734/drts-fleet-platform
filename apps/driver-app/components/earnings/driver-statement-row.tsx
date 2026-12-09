@@ -106,12 +106,10 @@ export function DriverStatementRow({
         } catch (openError) {
           if (generation.current === requestGeneration) {
             setError(() => () =>
-              localizeDriverText(
-                formatDriverError(
-                  openError,
-                  getDriverStringResources(getDriverLocale()).driverStrings
-                    .earnings.statement.downloadError,
-                ),
+              formatDriverError(
+                openError,
+                getDriverStringResources(getDriverLocale()).driverStrings
+                  .earnings.statement.downloadError,
               ),
             );
           }
@@ -121,12 +119,10 @@ export function DriverStatementRow({
       if (generation.current === requestGeneration) {
         setHasDetail(false);
         setError(() => () =>
-          localizeDriverText(
-            formatDriverError(
-              readError,
-              getDriverStringResources(getDriverLocale()).driverStrings.earnings
-                .statement.errorFallback,
-            ),
+          formatDriverError(
+            readError,
+            getDriverStringResources(getDriverLocale()).driverStrings.earnings
+              .statement.errorFallback,
           ),
         );
       }

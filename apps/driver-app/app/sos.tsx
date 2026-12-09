@@ -44,6 +44,7 @@ import {
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
 import { resetDriverAppToOnboarding } from "@/lib/driver-identity-routing";
+import { getDriverLocale } from "@/lib/driver-locale";
 import {
   useDriverLocale,
   useDriverStringResources,
@@ -173,7 +174,8 @@ function formatPlatformStatusLabel(status: string | null) {
   }
 
   const normalized = status.trim().toLowerCase();
-  const labels = getDriverStringResources().driverForwardedTaskStatusLabels;
+  const labels =
+    getDriverStringResources(getDriverLocale()).driverForwardedTaskStatusLabels;
   return (
     labels[normalized as keyof typeof labels] ??
     formatDriverTaskStatusLabel(status)
@@ -2101,10 +2103,7 @@ export default function DriverSosScreen() {
             />
             {activeCase.description ? (
               <Text style={styles.caseDescription}>
-                {activeCase.description
-                  .split("\n")
-                  .map((line) => localizeDriverText(line, locale))
-                  .join("\n")}
+                {activeCase.description}
               </Text>
             ) : null}
             <AttachmentList

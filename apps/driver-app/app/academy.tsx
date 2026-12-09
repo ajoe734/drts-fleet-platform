@@ -75,9 +75,7 @@ export default function DriverAcademyScreen() {
       setCourses(courseRes.items ?? []);
       setRecords(recordRes.items ?? []);
     } catch (err) {
-      setError(() => () =>
-        localizeDriverText(formatDriverError(err, driverMessage("m1462"))),
-      );
+      setError(() => () => formatDriverError(err, driverMessage("m1462")));
     } finally {
       setIsLoading(false);
     }
@@ -96,9 +94,7 @@ export default function DriverAcademyScreen() {
       setSelectedCourse(detail);
       setViewMode("detail");
     } catch (err) {
-      setError(() => () =>
-        localizeDriverText(formatDriverError(err, driverMessage("m1293"))),
-      );
+      setError(() => () => formatDriverError(err, driverMessage("m1293")));
     } finally {
       setIsDetailLoading(false);
     }
@@ -113,9 +109,7 @@ export default function DriverAcademyScreen() {
       setSelectedCourse(detail);
       setViewMode("detail");
     } catch (err) {
-      setError(() => () =>
-        localizeDriverText(formatDriverError(err, driverMessage("m1293"))),
-      );
+      setError(() => () => formatDriverError(err, driverMessage("m1293")));
     } finally {
       setIsDetailLoading(false);
     }
@@ -143,9 +137,7 @@ export default function DriverAcademyScreen() {
       // Refresh list in background so new score and status are immediately updated
       void loadData();
     } catch (err) {
-      setQuizError(() => () =>
-        localizeDriverText(formatDriverError(err, driverMessage("m1283"))),
-      );
+      setQuizError(() => () => formatDriverError(err, driverMessage("m1283")));
     } finally {
       setIsSubmitting(false);
     }

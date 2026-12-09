@@ -108,7 +108,7 @@ function logoutPrompt(sos: SignedInDriverSosState) {
 }
 
 function toErrorMessage(error: unknown): string {
-  return localizeDriverText(formatDriverError(error, driverMessage("m1010")));
+  return formatDriverError(error, driverMessage("m1010"));
 }
 
 function formatSectionList(labels: string[]): string {

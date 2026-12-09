@@ -439,7 +439,7 @@ function taskSourceLabel(task: UnifiedDriverTaskView): string {
 }
 
 function toErrorMessage(error: unknown, fallback: string) {
-  return localizeDriverText(formatDriverError(error, fallback));
+  return formatDriverError(error, fallback);
 }
 
 function formatCompactDateTime(value: string | null) {
@@ -532,7 +532,7 @@ export default function OnboardingScreen() {
         }
 
         setProvisioningError(() => () =>
-          localizeDriverText(formatDriverError(error, driverMessage("m1410"))),
+          formatDriverError(error, driverMessage("m1410")),
         );
       })
       .finally(() => {
@@ -1090,9 +1090,7 @@ export default function OnboardingScreen() {
       void initializeDriverIdentity()
         .catch((error: unknown) => {
           setProvisioningError(() => () =>
-            localizeDriverText(
-              formatDriverError(error, driverMessage("m1295")),
-            ),
+            formatDriverError(error, driverMessage("m1295")),
           );
         })
         .finally(() => setReady(true));

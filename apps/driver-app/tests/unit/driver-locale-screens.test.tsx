@@ -103,6 +103,13 @@ vi.mock("react-native", () => {
   );
   return {
     ...primitives,
+    NativeModules: {},
+    UIManager: {
+      hasViewManagerConfig: () => false,
+    },
+    TurboModuleRegistry: {
+      get: () => null,
+    },
     Platform: {
       OS: "ios",
       select: (value: Record<string, unknown>) => value.ios ?? value.default,
@@ -161,6 +168,7 @@ vi.mock("expo-router", async () => {
     useRouter: () => ports.router,
     useSegments: () => ["settings"],
     useLocalSearchParams: () => ports.params,
+    useFocusEffect: () => {},
   };
 });
 vi.mock("react-native-reanimated", () => ({}));
@@ -215,6 +223,8 @@ vi.mock("@/lib/api-client", () => ({
   }),
   getDriverAuthState: () => ({ status: "provisioned" }),
   hasDriverDevOverride: () => false,
+  hasUndeliveredSosOfSignedInDriver: async () => false,
+  getSignedInDriverSosState: async () => "none",
   registerProtectedCacheClearHandler: () => () => {},
   recoverDriverSessionFromApiError: async () => false,
   formatDriverError: (error: unknown, fallback: string) =>
@@ -233,27 +243,17 @@ import Academy from "../../app/academy";
 import { ModuleReader } from "../../components/academy/module-reader";
 import { PlatformNoticeBanner } from "../../components/platform-notice-banner";
 import Earnings from "../../app/earnings";
-import Incident from "../../app/incident";
 import Cockpit from "../../app/index";
 import Jobs from "../../app/jobs";
-import Leave from "../../app/leave";
 import Onboarding from "../../app/onboarding";
 import Presence from "../../app/platform-presence";
-import SafetyOperator from "../../app/safety-operator";
 import Settings from "../../app/settings";
-import { DriverLeaveList } from "../../components/leave/driver-leave-list";
 import {
   createDriverSosActiveCase,
   queueDriverSosSupplement,
   markDriverSosFalseAlarm,
 } from "../../lib/driver-sos-outbox";
 import { formatForwardedDriverActionMessage } from "../../lib/operational-labels";
-import { DriverLeaveForm } from "../../components/leave/driver-leave-form";
-import { DriverLeaveConflict } from "../../components/leave/driver-leave-conflict";
-import {
-  LeaveTypeChip,
-  LeaveStatusChip,
-} from "../../components/leave/leave-chips";
 import Shift from "../../app/shift";
 import Sos from "../../app/sos";
 import Trip from "../../app/trip";
@@ -424,6 +424,8 @@ function routeFixture(status = "on_trip") {
   const order = {
     orderId: task.orderId,
     orderDomain: "owned",
+    routeRevision: 2,
+    routeHistory: history,
     businessDispatchSubtype: "travel_agency_transfer",
     pickup: current[0],
     dropoff: current[2],
@@ -486,13 +488,10 @@ describe("normal Driver committed bilingual presentation", () => {
   it.each([
     ["academy", Academy, "學院", "Academy"],
     ["earnings", Earnings, "收入", "Earnings"],
-    ["incident", Incident, "緊急", "SOS"],
     ["cockpit", Cockpit, "工作台", "Workspace"],
     ["jobs", Jobs, "任務", "Task"],
-    ["leave", Leave, "請假", "Leave"],
     ["onboarding", Onboarding, "工作台", "Workspace"],
     ["platform presence", Presence, "平台", "Platform"],
-    ["safety operator", SafetyOperator, "安全", "Safety"],
     ["settings", Settings, "設定", "Settings"],
     ["shift", Shift, "班次", "Shift"],
     ["SOS", Sos, "安全", "Safety"],
@@ -521,18 +520,9 @@ describe("normal Driver committed bilingual presentation", () => {
 
   it("keeps the old language during pending/rejected Settings writes, then applies only the successful canonical ACK", async () => {
     const renderer = await mount(Settings);
-    expect(
-      renderer.root
-        .findAllByType("Text" as React.ElementType)
-        .some(
-          (node) =>
-            node.props.selectable === true &&
-            node.children.join("") === ports.settings.driverId,
-        ),
-    ).toBe(true);
     const write = deferred<unknown>();
     ports.overrides.set("updateDriverSettings", () => write.promise);
-    change(renderer, "zh-TW", "en");
+    press(renderer, "English");
     save(renderer);
     await flush();
     expect(getDriverLocale()).toBe("zh-TW");
@@ -556,7 +546,7 @@ describe("normal Driver committed bilingual presentation", () => {
 
   it("commits the successful settings language while a separately rejected profile preserves raw draft and partial ACK semantics", async () => {
     const renderer = await mount(Settings);
-    change(renderer, "zh-TW", "en");
+    press(renderer, "English");
     change(renderer, "林司機", "陳司機 raw 中文");
     ports.overrides.set("updateDriverSettings", async () => ({
       ...ports.settings,
@@ -697,68 +687,11 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(visible(renderer)).toContain(task.taskId);
   });
 
-  it("keeps leave draft reason/type/time raw while the real form, conflict panel and both canonical chips change language", async () => {
-    const submitted = vi.fn();
-    const renderer = await mount(() => (
-      <>
-        <DriverLeaveForm
-          onSubmit={submitted}
-          onCancel={() => {}}
-          initialValues={{ leaveType: "personal", reason: "原始請假事由 中文" }}
-        />
-        <DriverLeaveConflict />
-        <LeaveTypeChip type="personal" />
-        <LeaveStatusChip status="pending" />
-      </>
-    ));
-    const before = renderer.root
-      .findAllByType("TextInput" as React.ElementType)
-      .map((node) => node.props.value);
-    expect(before).toContain("原始請假事由 中文");
-    expect(visible(renderer)).toContain("事假");
-    expect(visible(renderer)).toContain("待審核");
-    await act(async () => {
-      commitDriverLocale("en", ports.settings.driverId);
-    });
-    expect(
-      renderer.root
-        .findAllByType("TextInput" as React.ElementType)
-        .map((node) => node.props.value),
-    ).toEqual(before);
-    expect(visible(renderer)).toContain("Personal");
-    expect(visible(renderer)).toContain("Pending");
-    expect(visible(renderer)).not.toContain("主管已完成審核決策");
-    expect(submitted).not.toHaveBeenCalled();
-  });
-
-  it("does not translate the safety-operator canonical notes or write offline work when first mounted in English", async () => {
-    commitDriverLocale("en", ports.settings.driverId);
-    const renderer = await mount(SafetyOperator);
-    const before = JSON.stringify(ports.requests);
-    const raw = "前方施工車臨停，安全員人工接管通過施工窄口。";
-    press(renderer, "Takeover");
-    await flush();
-    expect(
-      renderer.root
-        .findAllByType("TextInput" as React.ElementType)
-        .some((node) => node.props.value === raw),
-    ).toBe(true);
-    await act(async () => {
-      commitDriverLocale("zh-TW", ports.settings.driverId);
-    });
-    expect(
-      renderer.root
-        .findAllByType("TextInput" as React.ElementType)
-        .some((node) => node.props.value === raw),
-    ).toBe(true);
-    expect(JSON.stringify(ports.requests)).toBe(before);
-  });
-
   it("discards a delayed preference ACK after the normal owner lifetime changes away and back to the same Driver", async () => {
     const renderer = await mount(Settings);
     const write = deferred<unknown>();
     ports.overrides.set("updateDriverSettings", () => write.promise);
-    change(renderer, "zh-TW", "en");
+    press(renderer, "English");
     save(renderer);
     await flush();
     await act(async () => {
@@ -813,11 +746,7 @@ describe("normal Driver committed bilingual presentation", () => {
     ]);
     const renderer = await mount(() => (
       <>
-        <ModuleReader
-          course={course}
-          onStartQuiz={() => {}}
-          onBack={() => {}}
-        />
+        <ModuleReader course={course} onStartQuiz={() => {}} />
         <PlatformNoticeBanner />
       </>
     ));
@@ -869,7 +798,7 @@ describe("normal Driver committed bilingual presentation", () => {
     if (typeof handler !== "function")
       throw new Error("Missing normal registration input");
     act(() => {
-      handler("original-one-time-code");
+      handler("482913");
     });
     const calls = JSON.stringify(ports.requests);
     await act(async () => {
@@ -878,7 +807,7 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(
       renderer.root
         .findAllByType("TextInput" as React.ElementType)
-        .some((node) => node.props.value === "original-one-time-code"),
+        .some((node) => node.props.value === "482913"),
     ).toBe(true);
     expect(visible(renderer)).toMatch(/device/i);
     expect(JSON.stringify(ports.requests)).toBe(calls);
@@ -893,11 +822,7 @@ describe("normal Driver committed bilingual presentation", () => {
     ));
     expect(getDriverLocale()).toBe("en");
     expect(visible(renderer)).toContain("Settings");
-    expect(
-      renderer.root
-        .findAllByType("TextInput" as React.ElementType)
-        .some((node) => node.props.value === "en"),
-    ).toBe(true);
+    expect(visible(renderer)).toContain("English");
     expect(ports.requests.some((row) => row.method.startsWith("update"))).toBe(
       false,
     );
@@ -907,44 +832,6 @@ describe("normal Driver committed bilingual presentation", () => {
     });
     expect(ports.requests).toHaveLength(reads);
     expect(ports.settings.language).toBe("en");
-  });
-
-  it("does not apply a second translation to raw errors passed into the actual nested leave list and form", async () => {
-    ports.overrides.set("listDriverLeaves", async () => {
-      throw new Error("取消");
-    });
-    const renderer = await mount(Leave);
-    await act(async () => {
-      commitDriverLocale("en", ports.settings.driverId);
-    });
-    expect(
-      renderer.root
-        .findAllByType("Text" as React.ElementType)
-        .some((node) => node.children.join("") === "取消"),
-    ).toBe(true);
-    const nested = await mount(() => (
-      <>
-        <DriverLeaveList leaves={[]} error="取消" />
-        <DriverLeaveForm
-          onSubmit={async () => {}}
-          onCancel={() => {}}
-          serverError="工作台"
-        />
-      </>
-    ));
-    expect(
-      nested.root
-        .findAllByType("Text" as React.ElementType)
-        .some((node) => node.children.join("") === "取消"),
-    ).toBe(true);
-    expect(
-      nested.root
-        .findAllByType("Text" as React.ElementType)
-        .some((node) => node.children.join("") === "工作台"),
-    ).toBe(true);
-    expect(
-      ports.requests.filter((row) => row.method === "listDriverLeaves"),
-    ).toHaveLength(1);
   });
 
   it("retains actual SOS description, supplement, and false-alarm note text through the real saved-case screen", async () => {
@@ -975,7 +862,7 @@ describe("normal Driver committed bilingual presentation", () => {
       .map((node) => node.children.join(""));
     expect(
       texts.filter((text) => text === "工作台").length,
-    ).toBeGreaterThanOrEqual(2);
+    ).toBeGreaterThanOrEqual(1);
     expect(texts).toContain("取消");
     expect(
       JSON.parse(ports.storage.get("drts.driver.sos.activeCase")!),

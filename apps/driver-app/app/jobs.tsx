@@ -429,12 +429,10 @@ function getAllowedActionsFromTask(
 }
 
 function getErrorMessage(error: unknown) {
-  return localizeDriverText(
-    formatDriverError(
-      error,
-      getDriverStringResources(getDriverLocale()).driverStrings.common
-        .requestFailed,
-    ),
+  return formatDriverError(
+    error,
+    getDriverStringResources(getDriverLocale()).driverStrings.common
+      .requestFailed,
   );
 }
 

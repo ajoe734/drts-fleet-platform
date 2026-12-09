@@ -57,7 +57,7 @@ const THEME = driverCanvasTheme;
 const DEFAULT_CURRENCY = "TWD";
 
 function toErrorMessage(error: unknown): string {
-  return localizeDriverText(formatDriverError(error, driverMessage("m1431")));
+  return formatDriverError(error, driverMessage("m1431"));
 }
 
 function sumPlatformAmounts(
@@ -382,12 +382,10 @@ export default function EarningsScreen() {
           (readError: unknown) => ({
             rows: [] as DriverStatementRecord[],
             error: () =>
-              localizeDriverText(
-                formatDriverError(
-                  readError,
-                  getDriverStringResources(getDriverLocale()).driverStrings
-                    .earnings.statement.listError,
-                ),
+              formatDriverError(
+                readError,
+                getDriverStringResources(getDriverLocale()).driverStrings
+                  .earnings.statement.listError,
               ),
           }),
         ),

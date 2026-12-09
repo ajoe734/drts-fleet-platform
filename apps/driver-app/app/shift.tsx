@@ -110,7 +110,7 @@ function formatOdometer(value: number) {
 }
 
 function getErrorMessage(error: unknown, fallback: string): string {
-  return localizeDriverText(formatDriverError(error, fallback));
+  return formatDriverError(error, fallback);
 }
 
 function getElapsedMinutes(shift: ShiftRecord, now: number) {

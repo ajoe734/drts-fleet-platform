@@ -388,8 +388,12 @@ export async function openDriverNavigation({
 export function formatDriverNavigationStopLabel(
   stop: Pick<DriverNavigationStop, "target" | "label">,
 ): string {
-  if (stop.target === "pickup") return driverMessage("m0082");
-  if (stop.target === "dropoff") return driverMessage("m0101");
+  if (stop.target === "pickup" || stop.label === "上車點") {
+    return driverMessage("m0082");
+  }
+  if (stop.target === "dropoff" || stop.label === "下車點") {
+    return driverMessage("m0101");
+  }
   const match = /^waypoint-(\d+)$/.exec(stop.target);
   if (match && stop.label === `停靠點 ${Number(match[1]) + 1}`) {
     return driverMessage("m1135", [Number(match[1]) + 1]);

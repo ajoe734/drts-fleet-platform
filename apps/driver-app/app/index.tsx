@@ -206,11 +206,6 @@ const NOTICE_READ_FAILED_MESSAGE = "無法標示已讀，請稍後再試。";
 const TASK_LOAD_FAILED_MESSAGE = "讀取失敗，請檢查網路後重新整理。";
 const TASK_LOAD_DENIED_MESSAGE =
   "目前無法讀取任務資料，請確認帳號權限或聯繫管理員。";
-const UNKNOWN_PLATFORM_NAME = "外部平台";
-// Same wording as the platform page (PR #3451). Nothing in the system writes a
-// platform account binding, so the copy must not promise that anyone will.
-const PLATFORM_BINDING_UNAVAILABLE_MESSAGE =
-  "目前無法在 App 內綁定外部平台。車隊派單不用綁定，上班打卡後就能接單。";
 const REFRESH_TIER_INTERVAL_MS: Record<RefreshTier, number | null> = {
   urgent: 5_000,
   fast: 3_000,
@@ -1544,7 +1539,7 @@ export default function WorkspaceIndex() {
         }
 
         setIdentityIssue(() => () =>
-          localizeDriverText(formatDriverError(error, driverMessage("m1410"))),
+          formatDriverError(error, driverMessage("m1410")),
         );
       })
       .finally(() => {

@@ -7313,7 +7313,7 @@ export const DRIVER_UI_MESSAGES = {
   },
   m1829: {
     zhTW: "無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。",
-    en: "Unable to verify this device. For manual registration, check the phone number registered with your fleet and the latest 6-digit registration code. If your activation link or code has expired or was used, contact your fleet.",
+    en: "Unable to verify this device. For manual registration, check the phone number registered with your fleet and the latest six-digit registration code. If your activation link or code has expired or was used, contact your fleet.",
   },
   m1830: {
     zhTW: "註冊服務暫時無法使用，請稍後再試。",
@@ -7373,7 +7373,7 @@ export const DRIVER_UI_MESSAGES = {
   },
   m1844: {
     zhTW: "請輸入六位數註冊碼。",
-    en: "Enter the 6-digit registration code.",
+    en: "Enter the six-digit registration code.",
   },
   m1845: {
     zhTW: "請輸入在車隊登記的手機號碼。",
@@ -7417,11 +7417,11 @@ export const DRIVER_UI_MESSAGES = {
   },
   m1855: {
     zhTW: "六位數註冊碼",
-    en: "6-digit registration code",
+    en: "Six-digit registration code",
   },
   m1856: {
     zhTW: "請輸入六位數註冊碼",
-    en: "Enter 6-digit registration code",
+    en: "Enter six-digit registration code",
   },
   m1857: {
     zhTW: "重新綁定不會刪除還沒上傳的完單照片。",

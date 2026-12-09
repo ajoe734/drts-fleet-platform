@@ -14,10 +14,10 @@ import MapView, { Marker, PROVIDER_GOOGLE } from "react-native-maps";
 import type { DriverTaskRecord, OwnedOrderRecord } from "@drts/contracts";
 
 import { driverCanvasTheme } from "@/components/canvas-primitives";
-import { useDriverLocale } from "@/lib/driver-locale-context";
 import { driverMessage } from "@/lib/locale-presentation";
 import {
   buildDriverTripNavigationModel,
+  formatDriverNavigationStopLabel,
   getDriverLocationFixState,
   isValidDriverCoordinate,
   openDriverNavigation,
@@ -136,7 +136,6 @@ function StopCoordinateCard({
     provider: DriverNavigationProvider,
   ) => void;
 }) {
-  useDriverLocale();
   const hasCoordinate = stop.coordinate !== null;
   const coordinateTone = toneStyle(hasCoordinate ? "success" : "danger");
   // "Apple 導航" keeps a space after the Latin name; "系統導航" has none.
@@ -145,10 +144,12 @@ function StopCoordinateCard({
     ? driverMessage("m1758")
     : driverMessage("m1759");
 
+  const displayLabel = formatDriverNavigationStopLabel(stop);
+
   return (
     <View style={styles.stopCard}>
       <View style={styles.stopHeader}>
-        <Text style={styles.stopLabel}>{stop.label}</Text>
+        <Text style={styles.stopLabel}>{displayLabel}</Text>
         <View
           style={[
             styles.coordinateBadge,
@@ -179,7 +180,7 @@ function StopCoordinateCard({
         <View style={styles.navigationRow}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={driverMessage("m1760", [stop.label])}
+            accessibilityLabel={driverMessage("m1760", [displayLabel])}
             onPress={() => onOpenNavigation(stop, "google")}
             style={({ pressed }) => [
               styles.navButton,
@@ -192,8 +193,8 @@ function StopCoordinateCard({
             accessibilityRole="button"
             accessibilityLabel={
               isIos
-                ? driverMessage("m1761", [stop.label])
-                : driverMessage("m1762", [stop.label])
+                ? driverMessage("m1761", [displayLabel])
+                : driverMessage("m1762", [displayLabel])
             }
             onPress={() => onOpenNavigation(stop, "system")}
             style={({ pressed }) => [
@@ -220,7 +221,6 @@ export default function DriverTripMap({
   now = Date.now(),
   onNavigationResult,
 }: DriverTripMapProps) {
-  useDriverLocale();
   const model = buildDriverTripNavigationModel({ task, order });
   const fixState = getDriverLocationFixState({
     task,
@@ -316,7 +316,7 @@ export default function DriverTripMap({
                         ? driverCanvasTheme.danger
                         : driverCanvasTheme.info
                   }
-                  title={`${index + 1}. ${stop.label}`}
+                  title={`${index + 1}. ${formatDriverNavigationStopLabel(stop)}`}
                 />
               ) : null,
             )}
@@ -327,7 +327,7 @@ export default function DriverTripMap({
               <React.Fragment key={stop.target}>
                 {index > 0 ? <View style={styles.pinConnector} /> : null}
                 <View
-                  accessibilityLabel={`${index + 1}. ${stop.label}: ${stop.coordinateLabel}`}
+                  accessibilityLabel={`${index + 1}. ${formatDriverNavigationStopLabel(stop)}: ${stop.coordinateLabel}`}
                   style={[
                     styles.pin,
                     !stop.coordinate

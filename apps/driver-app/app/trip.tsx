@@ -84,6 +84,7 @@ import {
   subscribeTrackingDiagnostic,
   type TrackingDiagnosticState,
 } from "@/lib/driver-tracking-recovery";
+import { getDriverLocale } from "@/lib/driver-locale";
 import {
   useDriverLocale,
   useDriverStringResources,
@@ -264,7 +265,8 @@ const HEARTBEAT_TRACKED_TASK_STATUSES = new Set([
 ]);
 
 function formatTripActionSuccessLabel(action: TripPrimaryActionKey): string {
-  return getDriverStringResources().driverTripActionSuccessLabels[action];
+  return getDriverStringResources(getDriverLocale())
+    .driverTripActionSuccessLabels[action];
 }
 
 function getErrorMessage(error: unknown): string {
@@ -384,7 +386,8 @@ function getPartnerFulfillmentRows(
   order: OwnedOrderRecord | null,
 ): { label: string; value: string }[] | null {
   if (!order || order.serviceBucket !== "business_dispatch") return null;
-  const copy = getDriverStringResources().driverStrings.trip.fulfillment;
+  const copy =
+    getDriverStringResources(getDriverLocale()).driverStrings.trip.fulfillment;
   const text = (value: string | null | undefined) =>
     typeof value === "string" && value.trim() ? value.trim() : copy.notProvided;
   const count = (value: number | null | undefined) =>
@@ -464,7 +467,8 @@ function getPhoneFulfillmentRows(
     task?.orderId === order.orderId
       ? (task.bookingRequirements ?? order.bookingRequirements)
       : order.bookingRequirements;
-  const copy = getDriverStringResources().driverStrings.trip.fulfillment;
+  const copy =
+    getDriverStringResources(getDriverLocale()).driverStrings.trip.fulfillment;
   const text = (value: string | null | undefined) =>
     typeof value === "string" && value.trim() ? value.trim() : copy.notProvided;
   const count = (value: number | null | undefined) =>

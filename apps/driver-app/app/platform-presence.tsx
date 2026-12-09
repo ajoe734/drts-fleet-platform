@@ -91,12 +91,10 @@ type EnrichedPresence = {
 };
 
 function toErrorMessage(error: unknown): string {
-  return localizeDriverText(
-    formatDriverError(
-      error,
-      getDriverStringResources(getDriverLocale()).driverStrings.common
-        .requestFailed,
-    ),
+  return formatDriverError(
+    error,
+    getDriverStringResources(getDriverLocale()).driverStrings.common
+      .requestFailed,
   );
 }
 

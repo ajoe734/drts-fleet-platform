@@ -100,7 +100,7 @@ describe("complete Driver language resources", () => {
   it("provides every nested display resource while preserving all 22 canonical option codes", () => {
     const zh = leaves(getDriverStringResources("zh-TW"));
     const en = leaves(getDriverStringResources("en"));
-    expect(zh).toHaveLength(330);
+    expect(zh).toHaveLength(296);
     expect(en.map((leaf) => leaf.path)).toEqual(zh.map((leaf) => leaf.path));
     const canonicalFields = new Set(["id", "value", "state", "variant"]);
     let canonicalCount = 0;
@@ -123,7 +123,7 @@ describe("complete Driver language resources", () => {
     const entries = Object.entries(DRIVER_UI_MESSAGES);
     expect(entries.map(([key]) => key)).toEqual(
       Array.from(
-        { length: 1713 },
+        { length: 2015 },
         (_, index) => `m${String(index + 1).padStart(4, "0")}`,
       ),
     );
