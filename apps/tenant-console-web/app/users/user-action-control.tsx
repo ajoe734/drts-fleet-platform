@@ -367,7 +367,10 @@ export function UserActionControl({
                       type="email"
                       required
                       autoComplete="email"
-                      placeholder="member@company.com"
+                      placeholder={t(
+                        "users.modal.field.emailPlaceholder",
+                        locale,
+                      )}
                       style={fieldStyle}
                     />
                   </label>

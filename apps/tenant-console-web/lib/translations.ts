@@ -1168,6 +1168,7 @@ const en = {
   "users.modal.guard.selfChange":
     "This is your own account. Changing your own role or account status is blocked by backend guardrails.",
   "users.modal.field.email": "Work email",
+  "users.modal.field.emailPlaceholder": "member@company.com",
   "users.modal.field.displayName": "Display name",
   "users.modal.field.displayNamePlaceholder": "Full name",
   "users.modal.field.role": "Role",
@@ -5425,6 +5426,7 @@ const zh: Record<keyof typeof en, string> = {
   "users.modal.guard.selfChange":
     "此為您目前的登入帳號，後端防呆機制禁止變更自己的角色或狀態。",
   "users.modal.field.email": "公司電子郵件",
+  "users.modal.field.emailPlaceholder": "member@company.com",
   "users.modal.field.displayName": "顯示名稱",
   "users.modal.field.displayNamePlaceholder": "請輸入姓名",
   "users.modal.field.role": "角色",
