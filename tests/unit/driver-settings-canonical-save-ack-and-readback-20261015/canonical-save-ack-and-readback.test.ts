@@ -29,7 +29,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
         f.controller.updateSettings(
           "drv-ack-001",
           {
-            language: "zh-TW",
+            language: "en",
             notificationsEnabled: false,
             autoAcceptEnabled: true,
             maxAcceptRadius: 15,
@@ -48,7 +48,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       // Cache and audit must NOT be published before repository ACK
       expect(f.service.getSettings("drv-ack-001")).toMatchObject({
         driverId: "drv-ack-001",
-        language: "en",
+        language: "zh-TW",
         notificationsEnabled: true,
         autoAcceptEnabled: false,
         maxAcceptRadius: null,
@@ -65,7 +65,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       expect(patch.state.value).toMatchObject({
         data: {
           driverId: "drv-ack-001",
-          language: "zh-TW",
+          language: "en",
           notificationsEnabled: false,
           autoAcceptEnabled: true,
           maxAcceptRadius: 15,
@@ -129,7 +129,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       expect(f.service.listAll()).toEqual([]);
       expect(f.service.getSettings("drv-ack-reject")).toMatchObject({
         driverId: "drv-ack-reject",
-        language: "en",
+        language: "zh-TW",
         notificationsEnabled: true,
         autoAcceptEnabled: false,
         maxAcceptRadius: null,
@@ -492,7 +492,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       const defaults = service.getSettings("drv-nodb-001");
       expect(defaults).toMatchObject({
         driverId: "drv-nodb-001",
-        language: "en",
+        language: "zh-TW",
         notificationsEnabled: true,
         autoAcceptEnabled: false,
         maxAcceptRadius: null,
@@ -501,7 +501,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
 
       const areas = ["area-1", "area-2"];
       const updated = await service.updateSettings("drv-nodb-001", {
-        language: "zh-TW",
+        language: "en",
         notificationsEnabled: false,
         autoAcceptEnabled: true,
         maxAcceptRadius: 12,
@@ -510,7 +510,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
 
       expect(updated).toMatchObject({
         driverId: "drv-nodb-001",
-        language: "zh-TW",
+        language: "en",
         notificationsEnabled: false,
         autoAcceptEnabled: true,
         maxAcceptRadius: 12,
@@ -525,7 +525,7 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       const drv1Identity = buildDriverIdentity("e2e-driver-drv-nodb-001");
       expect(
         controller.getSettings("drv-nodb-001", drv1Identity).data.language,
-      ).toBe("zh-TW");
+      ).toBe("en");
       expect(controller.listAll(drv1Identity).data.items).toHaveLength(1);
 
       expect(() =>

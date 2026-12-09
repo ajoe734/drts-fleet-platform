@@ -1,5 +1,7 @@
 # 連續 LLM 語音客服：ChatGPT 驗證報告暨開發完整性稽核（2026-12-08）
 
+> **最新現況（ChatGPT，2026-12-09 R03）：**請先讀 [第三輪複驗](voice-llm-redesign-progress-reverification-20261209-r03.md)。OTP、replay、取消讀取失敗、退款政策、F07租約等已有實質修復；真PG新增5案通過，F2與cleanup已交付。正式player／業務交易／回撥與真電話、混語仍有待完成項。以下R01及後續R02導覽保留歷史，不作最新狀態。
+
 > **後續現況更新（2026-12-08 R02）：**ChatGPT 已重新檢查修正後的 `56aa5fa16f571559016e13d3b6448fb303658cfc`，另核對最新 `fd1c40e9c56d534b9ba2c860fcae99f939cc51b3` QUERY 增量。請先讀 [第二輪進度與完整性複驗](voice-llm-redesign-progress-reverification-20261208-r02.md) 及 [更新後回覆索引](voice-llm-redesign-verification-feedback-20261208.md)。main 啟動、排程、案件權限／持久化與多資源 API 已有修復；worker 也已部署但 native 停用。**以下保留第一輪固定版本的歷史判讀，不應直接當成晚間最新狀態。**
 
 > **驗證者與報告撰寫者：ChatGPT（OpenAI，本次對話主審）。** 本報告由我依專案負責人的要求執行程式與交付證據查核，彙整三個平行稽核方向，並交叉核對關鍵呼叫鏈、正式 schema、GitHub CI job logs 與正式 scheduler 類別的有限重現。下列判讀由 ChatGPT 提出；不預設開發團隊已同意，也不把尚未實測的能力標為測試失敗。

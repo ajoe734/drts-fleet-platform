@@ -1564,6 +1564,36 @@ jobs:
           name: voice-customer-service-compose-${{ github.sha }}
           path: .artifacts/voice-customer-service-compose/postgres-results.json
           if-no-files-found: warn
+      - name: Run VCS-DBQA-001 real PostgreSQL V0147 acceptance suite
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-customer-service-dbqa
+          pnpm exec vitest run tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-customer-service-dbqa/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('.artifacts/voice-customer-service-dbqa/postgres-results.json').read_text())
+          total = report.get('numTotalTests', 0)
+          passed = report.get('numPassedTests', 0)
+          pending = report.get('numPendingTests', 0)
+          if total < 5 or passed != total or pending or not report.get('success'):
+              raise SystemExit(f'VCS-DBQA-001 suite incomplete: total={total}, passed={passed}, pending={pending}')
+          print(f'VCS-DBQA-001 real PostgreSQL suite: {passed} passed, none skipped')
+          PY_GATE
+      - name: Upload VCS-DBQA-001 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-customer-service-dbqa-${{ github.sha }}
+          path: .artifacts/voice-customer-service-dbqa
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
       - name: Run integration tests
@@ -1878,6 +1908,22 @@ jobs:
   # ui-bureau-acceptance-e2e; this does not fix the underlying
   # mirror/network transfer speed. Both jobs remain required by the
   # original E2E aggregate below.
+  #
+  # PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208: rehearsal passengers now
+  # verify their contact phone through the real verify_contact_phone OTP
+  # path right after signing in. That OTP request shares the same per-target
+  # 60s resendAfter cooldown as the login OTP just consumed for the same
+  # phone (passenger-otp.service.ts; a real rate limit this task does not
+  # change), so each first-time rehearsal phone in a run pays a real ~61s
+  # wait (polled in tests/e2e/pax-review-shared-order/rehearsal-passenger.ts'
+  # requestContactPhoneOtp). This job onboards 3 such fresh phones (two in
+  # pax-review-shared-order-demo.spec.ts, one in
+  # pax-review-additional-branches.spec.ts), adding ~3m of required wait on
+  # top of the prior ~34m42s observed total; run 48226938944 then hit the
+  # 40-minute cap and was cancelled right after both suites had actually
+  # passed. timeout-minutes is raised 40->48 for headroom over that added
+  # wait plus runner variance; this is a CI budget change only, not a
+  # product, auth-policy or deploy-dev env change.
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
@@ -1885,7 +1931,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 40
+    timeout-minutes: 48
     services:
       postgres:
         image: postgis/postgis:16-3.4

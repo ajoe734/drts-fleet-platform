@@ -1,3 +1,5 @@
+import { localizeDriverText } from "@/lib/locale-presentation";
+import { driverMessage } from "@/lib/locale-presentation";
 import React from "react";
 import { View, Text, StyleSheet, Alert } from "react-native";
 import type { DriverTaskRecord, OwnedOrderRecord } from "@drts/contracts";
@@ -41,13 +43,13 @@ export default function RouteDisplay({
   })();
   const routeAuthorityDescription = forwarded
     ? routeIntent
-      ? `來源平台指定路線：${routeIntent}`
-      : "此任務路線由來源平台管理，本地只顯示同步過來的站點資訊。"
+      ? driverMessage("m0811", [routeIntent])
+      : driverMessage("m0639")
     : routeProvided === false
-      ? "目前僅有上下車點摘要；如需調整，請與派車台確認後再更新。"
-      : "此路線由 DRTS 任務管理，可依派遣規則確認或調整。";
+      ? driverMessage("m0524")
+      : driverMessage("m0662");
   const routeHeaderNote = forwarded
-    ? "以下內容為平台同步路線摘要。"
+    ? driverMessage("m0237")
     : routeAuthorityDescription;
 
   // Prefer platform-provided waypoints; otherwise fall back to order pickup/dropoff
@@ -61,43 +63,46 @@ export default function RouteDisplay({
   if (platformWaypoints && platformWaypoints.length > 0) {
     platformWaypoints.forEach((wp, idx) => {
       const addr =
-        wp?.formattedAddress ?? wp?.address ?? wp?.name ?? "未命名站點";
+        wp?.formattedAddress ??
+        wp?.address ??
+        wp?.name ??
+        driverMessage("m0389");
       displayWaypoints.push({
-        label: `途經點 ${idx + 1}`,
+        label: driverMessage("m1222", [idx + 1]),
         address: String(addr),
       });
     });
   } else if (order) {
     if (order.pickup) {
       displayWaypoints.push({
-        label: "上車點",
-        address: order.pickup.address ?? "待確認上車點",
+        label: driverMessage("m0082"),
+        address: order.pickup.address ?? driverMessage("m0968"),
       });
     }
     if (order.dropoff) {
       displayWaypoints.push({
-        label: "下車點",
-        address: order.dropoff.address ?? "待確認下車點",
+        label: driverMessage("m0101"),
+        address: order.dropoff.address ?? driverMessage("m0969"),
       });
     }
   }
 
   const onEditPress = () => {
-    Alert.alert("目前無法編輯", "此任務暫不開放編輯路線。");
+    Alert.alert(driverMessage("m0517"), driverMessage("m0641"));
   };
 
   return (
     <View style={styles.card}>
       <View style={styles.headerRow}>
         <View style={styles.headerCopy}>
-          <Text style={styles.eyebrow}>行程路線</Text>
-          <Text style={styles.sectionTitle}>路線資訊</Text>
+          <Text style={styles.eyebrow}>{driverMessage("m0694")}</Text>
+          <Text style={styles.sectionTitle}>{driverMessage("m1448")}</Text>
           <Text style={styles.headerNote}>{routeHeaderNote}</Text>
         </View>
         <View style={styles.badgeRow}>
           {routeLocked && (
             <View style={styles.lockBadge}>
-              <Text style={styles.lockBadgeText}>路線鎖定</Text>
+              <Text style={styles.lockBadgeText}>{driverMessage("m1449")}</Text>
             </View>
           )}
           <PlatformTaskBadge platformCode={task.sourcePlatform} />
@@ -106,21 +111,21 @@ export default function RouteDisplay({
 
       <PlatformAuthorityBanner
         platformCode={task.sourcePlatform}
-        description={routeAuthorityDescription}
+        description={localizeDriverText(routeAuthorityDescription)}
       />
 
       {forwarded && (
         <Text style={styles.note}>
-          {routeIntent
-            ? `來源平台指定路線：${routeIntent}`
-            : "此任務路線由來源平台管理，請依平台同步資訊執行。"}
+          {localizeDriverText(
+            routeIntent
+              ? driverMessage("m0811", [routeIntent])
+              : driverMessage("m0640"),
+          )}
         </Text>
       )}
 
       {routeProvided === false && (
-        <Text style={styles.hint}>
-          來源平台未提供完整路線，先顯示上下車點供確認。
-        </Text>
+        <Text style={styles.hint}>{driverMessage("m0805")}</Text>
       )}
 
       {displayWaypoints.length > 0 ? (
@@ -139,19 +144,21 @@ export default function RouteDisplay({
                 ) : null}
               </View>
               <View style={styles.wpContent}>
-                <Text style={styles.wpLabel}>{wp.label}</Text>
+                <Text style={styles.wpLabel}>
+                  {localizeDriverText(wp.label)}
+                </Text>
                 <Text style={styles.wpAddress}>{wp.address}</Text>
               </View>
             </View>
           ))}
         </View>
       ) : (
-        <Text style={styles.empty}>目前沒有可顯示的路線資料。</Text>
+        <Text style={styles.empty}>{driverMessage("m0479")}</Text>
       )}
 
       {!routeLocked && (
         <Text style={styles.link} onPress={onEditPress}>
-          編輯路線
+          {driverMessage("m1553")}
         </Text>
       )}
     </View>

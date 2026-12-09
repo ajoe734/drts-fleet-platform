@@ -6,6 +6,7 @@ import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
 import {
   composeVoiceDialogueProvider,
   composeNativeVoiceDuplexSessionFactory,
+  createRuntimeHostedNativeVoiceAccess,
 } from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
 import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
@@ -56,73 +57,8 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
 } from "./providers/native-voice/duplex-transport";
-import { DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE } from "./providers/native-voice/openai-realtime-duplex-session";
-import type {
-  HostedNativeVoiceAccess,
-  HostedNativeVoiceTarget,
-} from "./providers/native-voice/hosted-native-websocket";
 
-const DEFAULT_HOSTED_NATIVE_ACCESS_TTL_MS = 3_600_000;
-
-/**
- * Opt-in runtime hosted WebSocket access for real Realtime Voice LLM testing
- * (D2/D3). Remains `undefined` unless BOTH `VOICE_NATIVE_ROUTE_ENABLED=true`
- * and `VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED=true` are configured.
- */
-export function createRuntimeHostedNativeVoiceAccess(
-  env: NodeJS.ProcessEnv,
-  signal: AbortSignal,
-  ttlMs: number = DEFAULT_HOSTED_NATIVE_ACCESS_TTL_MS,
-): HostedNativeVoiceAccess | undefined {
-  if (
-    env.VOICE_NATIVE_ROUTE_ENABLED?.trim().toLowerCase() !== "true" ||
-    env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED?.trim().toLowerCase() !== "true"
-  ) {
-    return undefined;
-  }
-
-  const provider =
-    env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase() === "gemini_live"
-      ? "gemini_live"
-      : "openai_realtime";
-
-  if (provider === "gemini_live") {
-    const token = env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim();
-    const project = env.VOICE_NATIVE_GEMINI_PROJECT?.trim();
-    const location = env.VOICE_NATIVE_GEMINI_LOCATION?.trim() || "us-central1";
-    const modelId =
-      env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() || "gemini-live-2.5-flash";
-    if (!token || !project) {
-      return undefined;
-    }
-    return {
-      get expiresAt() {
-        return Date.now() + ttlMs;
-      },
-      signal,
-      allowsTarget: (target: HostedNativeVoiceTarget) =>
-        target.provider === "gemini_vertex" &&
-        target.project === project &&
-        target.location === location &&
-        target.modelId === modelId,
-    };
-  }
-
-  const openAiKey =
-    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
-  if (!openAiKey) {
-    return undefined;
-  }
-  return {
-    get expiresAt() {
-      return Date.now() + ttlMs;
-    },
-    signal,
-    allowsTarget: (target: HostedNativeVoiceTarget) =>
-      target.provider === "openai" &&
-      target.modelId === DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
-  };
-}
+export { createRuntimeHostedNativeVoiceAccess };
 
 /** The same canonical resolver consumed by main and socket-free composition. */
 export function createVoiceSessionBindingResolver(

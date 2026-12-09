@@ -1,3 +1,4 @@
+import { driverMessage } from "./locale-presentation";
 import type {
   DriverProfileRecord,
   DriverSettings,
@@ -110,13 +111,13 @@ export function validateSettingsValues(
   const radius = values.maxAcceptRadius.trim();
   if (radius.length > 0) {
     if (!/^\d+$/.test(radius)) {
-      errors.maxAcceptRadius = "接單範圍只能輸入整數公里數。";
+      errors.maxAcceptRadius = driverMessage("m1177");
     } else {
       const parsed = Number(radius);
       if (parsed <= 0) {
-        errors.maxAcceptRadius = "接單範圍需大於 0 公里。";
+        errors.maxAcceptRadius = driverMessage("m1178");
       } else if (parsed > MAX_RADIUS_KM) {
-        errors.maxAcceptRadius = `接單範圍不可超過 ${MAX_RADIUS_KM} 公里。`;
+        errors.maxAcceptRadius = driverMessage("m1176", [MAX_RADIUS_KM]);
       }
     }
   }
@@ -148,20 +149,20 @@ export function validateProfileValues(
   }
 
   if (!values.profileName.trim()) {
-    errors.profileName = "司機個人資料需要填寫姓名。";
+    errors.profileName = driverMessage("m0281");
   }
 
   const email = values.profileEmail.trim();
   if (email.length > 0 && !EMAIL_PATTERN.test(email)) {
-    errors.profileEmail = "電子郵件格式無效。";
+    errors.profileEmail = driverMessage("m1465");
   }
 
   if (hasEmergencyInput(values)) {
     if (!values.emergencyName.trim()) {
-      errors.emergencyName = "新增緊急聯絡人時，請填寫聯絡人姓名。";
+      errors.emergencyName = driverMessage("m1381");
     }
     if (!values.emergencyPhone.trim()) {
-      errors.emergencyPhone = "新增緊急聯絡人時，請填寫聯絡人電話。";
+      errors.emergencyPhone = driverMessage("m1382");
     }
   }
 
@@ -176,10 +177,16 @@ export function hasErrors(
 
 export function buildSettingsCommand(
   values: SettingsFormValues,
+  initial?: SettingsFormValues,
 ): UpdateDriverSettingsCommand {
   const radius = values.maxAcceptRadius.trim();
-  // language is not editable on screen; leave the stored value alone.
+  const nextLanguage = values.language.trim();
+  const includeLanguage =
+    initial !== undefined &&
+    nextLanguage.length > 0 &&
+    nextLanguage !== initial.language.trim();
   return {
+    ...(includeLanguage ? { language: nextLanguage } : {}),
     notificationsEnabled: values.notificationsEnabled,
     autoAcceptEnabled: values.autoAcceptEnabled,
     maxAcceptRadius: radius ? Number(radius) : null,

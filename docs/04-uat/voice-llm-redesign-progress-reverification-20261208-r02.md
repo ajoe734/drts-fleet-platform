@@ -1,5 +1,7 @@
 # 持續對話式 LLM 語音客服：進度、完整性與第二輪複驗 R02
 
+> **後續複驗（ChatGPT，2026-12-09 R03）：**[第三輪完整報告](voice-llm-redesign-progress-reverification-20261209-r03.md)已按f0cc6fb重新判讀；R02四個domain診斷與F07舊lease問題已修，F02/#3669已合併但標準main仍有新確認接線缺口。本文與原probe保留當時版本事實，請勿沿用為目前缺陷清單。
+
 - 驗證編號：`VOICE-LLM-VERIFY-20261208-R02`；這是驗證文件編號，不是新增開發任務或任務狀態。
 - **驗證者：ChatGPT（OpenAI，本次對話主審；分工交叉核對後由主審整合）。**
 - 日期：2026-12-08，全文時間採 **Asia/Taipei**。

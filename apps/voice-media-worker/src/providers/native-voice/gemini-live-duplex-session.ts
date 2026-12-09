@@ -39,6 +39,9 @@ export interface GeminiLiveSessionOptions {
   headers: Readonly<Record<string, string>>;
   model: string;
   voice: string;
+  /** Optional async OAuth access-token resolver (e.g. Cloud Run metadata server)
+   * invoked on every `connect()` / `reconnect()` to attach `Authorization`. */
+  getAccessToken?: (signal?: AbortSignal) => Promise<string>;
 }
 
 /**
@@ -54,6 +57,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   >();
   private readonly toolCalls = new Map<string, string | null>();
   private connection: Connection | null = null;
+  private pendingConnect: Promise<void> | null = null;
+  private connectAbort: AbortController | null = null;
   private terminated = false;
   private reconnects = 0;
   private nextConnection = 0;
@@ -75,9 +80,52 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated)
       return Promise.reject(new Error("Gemini Live session ended"));
     if (this.connection) return this.connection.ready;
+    if (this.pendingConnect) return this.pendingConnect;
+
+    if (!this.options.getAccessToken) {
+      return this.openConnection(this.options.headers);
+    }
+
+    const abortController = new AbortController();
+    this.connectAbort = abortController;
+    const pending = this.connectWithFreshToken(
+      this.options.getAccessToken,
+      abortController,
+    );
+    this.pendingConnect = pending;
+    return pending;
+  }
+
+  private async connectWithFreshToken(
+    getAccessToken: (signal?: AbortSignal) => Promise<string>,
+    abortController: AbortController,
+  ): Promise<void> {
+    try {
+      const token = (await getAccessToken(abortController.signal)).trim();
+      if (!token) {
+        throw new Error("Gemini Live access token must not be empty");
+      }
+      if (this.terminated || abortController.signal.aborted) {
+        throw new Error("Gemini Live session ended");
+      }
+      return await this.openConnection({
+        ...this.options.headers,
+        Authorization: `Bearer ${token}`,
+      });
+    } finally {
+      if (this.connectAbort === abortController) {
+        this.connectAbort = null;
+      }
+      if (this.pendingConnect) {
+        this.pendingConnect = null;
+      }
+    }
+  }
+
+  private openConnection(headers: Readonly<Record<string, string>>): Promise<void> {
     let transport: NativeVoiceTransportLike;
     try {
-      transport = this.createTransport(this.options.url, this.options.headers);
+      transport = this.createTransport(this.options.url, headers);
     } catch {
       return Promise.reject(new Error("Gemini Live transport could not open"));
     }
@@ -480,6 +528,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const connection = this.connection;
     const oldResponse = this.responseId;
     const alreadyCancelled = this.mutedTurn;
+    const hadPendingConnect = this.pendingConnect !== null;
+    if (this.connectAbort) {
+      this.connectAbort.abort();
+      this.connectAbort = null;
+    }
+    this.pendingConnect = null;
     this.connection = null;
     this.resetTurn();
     this.previousInput = undefined;
@@ -498,7 +552,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     }
     if (oldResponse && !alreadyCancelled)
       this.emit({ kind: "cancelled", responseId: oldResponse });
-    if (reason && connection) this.emit({ kind: "ended", reason });
+    if (reason && (connection || hadPendingConnect))
+      this.emit({ kind: "ended", reason });
   }
 }
 

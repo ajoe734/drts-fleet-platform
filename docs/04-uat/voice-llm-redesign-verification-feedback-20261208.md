@@ -1,8 +1,9 @@
 # 連續 LLM 語音客服：開發修正、異議回覆與 ChatGPT 複驗
 
-- 日期：2026-12-08（Asia/Taipei）。
+- 初版日期：2026-12-08；最新複驗更新：2026-12-09（Asia/Taipei）。
 - 原驗證者與本輪複驗者：**ChatGPT（OpenAI，本次對話主審）**。
-- 最新複驗：[`VOICE-LLM-VERIFY-20261208-R02` 第二輪完整報告](voice-llm-redesign-progress-reverification-20261208-r02.md)；產品查核固定 `56aa5fa16f571559016e13d3b6448fb303658cfc`，另核對 `fd1c40e9c56d534b9ba2c860fcae99f939cc51b3` 的 QUERY 增量；PR／run 快照 2026-12-08 21:38:13。
+- 最新複驗：[VOICE-LLM-VERIFY-20261209-R03 第三輪報告](voice-llm-redesign-progress-reverification-20261209-r03.md)；固定深入查核SHA為f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5，另核對最新4f2bae1be87d5a7aac64e8a7a7e8983dfe5b22a5的#3692增量，沿 [PR #3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675) 更新。
+- 前輪複驗：[`VOICE-LLM-VERIFY-20261208-R02` 第二輪完整報告](voice-llm-redesign-progress-reverification-20261208-r02.md)；產品查核固定 `56aa5fa16f571559016e13d3b6448fb303658cfc`，另核對 `fd1c40e9c56d534b9ba2c860fcae99f939cc51b3` 的 QUERY 增量；PR／run 快照 2026-12-08 21:38:13。
 - 原驗證文件：[`VOICE-LLM-VERIFY-20261208` 完整報告](voice-llm-redesign-completion-audit-20261208.md)，[交付 PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631)。
 - 原始已發布紀錄：[報告首次交付版本 `6d5e1828088cc198b4944ecc297f441dd145e0da`](https://github.com/ajoe734/drts-fleet-platform/blob/6d5e1828088cc198b4944ecc297f441dd145e0da/docs/04-uat/voice-llm-redesign-completion-audit-20261208.md)。F01–F14 的產品依據固定於 `f9ce8667831d729ad844510eee87c0a773b56713`，發布前覆核 `cadf21166810ca7fd0fcf067faeecbb0344bd28d`。
 - 使用者交辦：明確記錄由 ChatGPT 驗證，讓開發團隊據以繼續修正；若有不同意見，請寫成文件回饋給 ChatGPT。
@@ -21,11 +22,36 @@
 2. **選擇回覆類型。**「接受並修正／部分同意／有異議／補驗收證據」只是書面立場，不是新任務狀態。初始空白不代表團隊已同意或正在修復。
 3. **提交版本化文件。**可直接使用原 task review artifact，或在 `docs/04-uat/` 新增 `voice-llm-verification-response-<finding-or-group>-<date>-rNN.md`。相關 findings 可在同一份文件回覆，不要求一項一個 PR。依第 5 節模板填寫，PR 說明附文件連結及完整候選 SHA。
 4. **由單一整合者更新第 3 節索引。**各 owner 可平行撰寫各自回覆／測試資料，避免多人同時改共用索引與 `voice-domain-tool-ports.ts`、`server.ts`、contracts、migrations。沿原 write scopes 與 COMPOSE 協調整合，保留每輪候選。
-5. **提交給 ChatGPT 複驗。**在 [PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631) 的討論中附回覆文件連結、候選完整 SHA、相關 PR 及希望重查的 F 編號；由專案負責人或既有協作流程把這些連結帶入下一次 ChatGPT 查核。文件提交本身不建立自動監看或即時通知機制。
+5. **提交給 ChatGPT 複驗。**在 [PR #3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675) 的討論中附回覆文件連結、候選完整 SHA、相關 PR 及希望重查的 F 編號；由專案負責人或既有協作流程把這些連結帶入下一次 ChatGPT 查核。文件提交本身不建立自動監看或即時通知機制。
 
 本次所說的「繼續修正」沿用已授權的原開發流程，不要求每項先取得 ChatGPT 同意才開始。複驗記錄也不能冒充原正式 reviewer 的 approve 或 Supervisor 的完成判定。
 
 ## 3. F01–F14 回覆與複驗索引
+
+### 3.1 最新 R03（2026-12-09）
+
+以下是ChatGPT對固定f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5的實際複驗，並已核對發布前4f2bae的#3692增量；新provider交付已merge，原F02核心缺口未改。第3.2節保留R02歷史，**不得再以R02未修項或當時open PR描述現在**。完整caller、修復信用、剩餘觸發條件、診斷與CI/deployment證據見 [R03](voice-llm-redesign-progress-reverification-20261209-r03.md)。本表是review證據索引，不是live task board。
+
+| Finding | 原任務／本輪交付與回覆依據 | ChatGPT R03 結果與必要後續 |
+| --- | --- | --- |
+| F01 正式 native 入口 | TRANSPORT／COMPOSE／OPENAI／GEMINI；#3644、#3684；已合併[#3692](https://github.com/ajoe734/drts-fleet-platform/pull/3692) | main hosted access已接；新readiness仍漏confirmation player；真provider/native部署驗收待證。 |
+| F02 自然確認 | CONFIRM／AUDIO／COMPOSE；[#3669](https://github.com/ajoe734/drts-fleet-platform/pull/3669)已merge；[F02回覆](voice-llm-verification-response-f02-20261208-r01.md) | PBX boundary、source refs、endpoint已修；標準main renderer仍undefined，bounded probe重現；可信utterance gate未接正式caller。 |
+| F03 排程 | AUDIO／COMPOSE；#3656；[F03回覆](voice-llm-verification-response-f03-20261208-r01.md) | 原priorReads／prevTail修復保留；R02七情境為歷史結果，真provider取消／重連旅程仍待驗。 |
+| F04 身分／歷史訂單 | AUTH／QUERY／CALLBACK；[#3678](https://github.com/ajoe734/drts-fleet-platform/pull/3678) | 真OTP與durable challenge/contact已修；新來電OTP後仍未依權威身分解析歷史資源。 |
+| F05 建單／預約 | ORDERCORE／BOOK／COMPOSE；#3674/#3678/#3680 | canonical預約時間與區域拒絕已修；正式qualification仍硬組，create effect未入dispatch/notify/audit outbox。 |
+| F06 確認／effect／receipt | CONFIRM／STATE／ORDERCORE／DBQA；#3678/#3688；[DBQA](voice-customer-service-dbqa-evidence-f2-20261209.md) | recovered replay與拒絕rollback已修；正式effect仍有獨立tx／intent-link未傳executor。真PG5案通過，但未覆蓋這條consumer的跨層故障。 |
+| F07 人工接手 | HANDOFF／PBX／COMPOSE；[#3668](https://github.com/ajoe734/drts-fleet-platform/pull/3668)已merge；[F07回覆](voice-llm-verification-response-f07-20261208-r01.md) | takeover新lease/version/attempt、gateway rebind、token/recovery已修；真席位雙向音訊及恢復待驗。 |
+| F08 回撥 | CALLBACK／AUTH／HANDOFF；#3673/#3678 | 正式executor/SAVEPOINT已修；首次recipient consent未綁，已有A改B存在讀回B、實際用A的靜態路徑。 |
+| F09 修改／取消 | CHANGE／ORDERCORE；#3678/#3681 | change CAS/預約欄位與cancel讀失敗拒絕已修；修改再資格、取消confirmed version/fee鎖內比較未閉合。 |
+| F10 客服案件 | CASE／AUTH；#3671/#3678；[domain回覆](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | ownership、await、audit及stable commandIdentity有正式caller；保留原修復，受共通F06與完整案件旅程待驗限制。 |
+| F11 退款 | REFUND／AUTH／CASE；#3682/#3685；[F11回覆](voice-llm-verification-response-f11-refund-20261208-r02.md) | grant-before-disclosure與當下policy缺失拒絕已修，PSP journal/readback保留；真語音至PSP/receipt及partial送審範圍需分開驗。 |
+| F12 多資源工作台 | UI／STATE／COMPOSE；#3660；[F12回覆](voice-llm-verification-response-f12-20261208-r01.md) | 原API reader/writer/UI已修；同通多單＋案件＋人工接手及上游收據待完整驗收。 |
+| F13 模糊位置 | GEO／LANGGEOQA；#3649；Google live smoke已有 | 無證據會needs_input正確；Google producer缺正式關係／入口／停靠等metadata，真地點待驗。 |
+| F14 國台語混語 | LANGUAGE／EVAL／LANGGEOQA；#3653/#3662；[corpus](../../tests/fixtures/voice-customer-service/stratified-corpus-plan.json) | 分層規格存在，真人音檔仍0；130是最低holdout規劃，不是已驗數量。 |
+
+團隊正式回覆及後續進展：[12/09 08:12 的27/33快照](https://github.com/ajoe734/drts-fleet-platform/pull/3675#issuecomment-7535529692)、[#3688真PG5/5與待獨立簽核](https://github.com/ajoe734/drts-fleet-platform/pull/3688#issuecomment-7541272619)。本輪不代替獨立reviewer核准，亦未更改任何原回覆者的立場。第9節的修正分工回到原VCS任務；若有反證請按第5節模板回覆R03具體段落。
+
+### 3.2 R02 歷史複驗（2026-12-08）
 
 **2026-12-08 R02 更新：**團隊已提交書面回覆並合併多項修正；初版索引的「尚未提交」只代表當時未收錄，不能再用來描述目前開發進度。以下由 **ChatGPT 實際複驗**後更新，詳細方法、固定 source links、可重現附件與未驗範圍都在 [R02](voice-llm-redesign-progress-reverification-20261208-r02.md)。表內「已修」限定所列程式缺口，不是原任務 done 或 86 案驗收完成。
 
@@ -135,4 +161,4 @@ F03 原 [probe](evidence/voice-llm-redesign-20261208-scheduler-probe.mjs) 與 [J
 5. **不混用完成層級。**ChatGPT 複驗、正式 reviewer approve、CI、merge、部署與 D2–D4 實測分列。單一 finding 結案不等於原任務 done，更不等於 86 個 VA 案例或整套客服已完成。
 6. **必要時修訂主報告。**在主報告加入日期、複驗文件與候選連結，明示哪些判讀已被新證據更新；保留初次查核的版本邊界。若仍有產品語意衝突，沿原協作規則處理，其他無依賴修正繼續。
 
-初版未替團隊預填承諾；本次 R02 由 ChatGPT 依實際回覆、程式與診斷更新第 3 節。後續修正或異議請引用 R02 的具體子項與完整候選 SHA，保留本輪結果，不以新摘要抹去未解項。
+初版未替團隊預填承諾；ChatGPT依實際回覆、程式與診斷更新第3節，最新為R03，R02保留歷史。後續修正或異議請引用R03具體子項與完整候選SHA，保留已修信用，不以新摘要抹去未解項。

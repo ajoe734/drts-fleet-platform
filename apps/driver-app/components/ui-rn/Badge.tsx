@@ -1,3 +1,5 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { localizeDriverText } from "@/lib/locale-presentation";
 import React from "react";
 import {
   StyleSheet,
@@ -43,6 +45,7 @@ type ForwardedStatusBadgeProps = {
 export type BadgeProps = LabeledBadgeProps | ForwardedStatusBadgeProps;
 
 export function Badge(props: BadgeProps) {
+  const selectedLocale = useDriverLocale();
   const strong = props.strong ?? false;
   const dot = props.dot ?? false;
   const forwardedStatus =
@@ -53,7 +56,10 @@ export function Badge(props: BadgeProps) {
       ? resolveDriverTone(props.tone, driverTheme.mode)
       : undefined;
   const label = forwardedStatus
-    ? resolveForwardedStatusLabel(forwardedStatus, props.locale ?? "zhTW")
+    ? resolveForwardedStatusLabel(
+        forwardedStatus,
+        props.locale ?? (selectedLocale === "en" ? "en" : "zhTW"),
+      )
     : props.label;
 
   const backgroundColor = strong
@@ -85,7 +91,7 @@ export function Badge(props: BadgeProps) {
         variant="micro"
         style={[styles.text, { color: textColor }, props.textStyle]}
       >
-        {label}
+        {localizeDriverText(label)}
       </AppText>
     </View>
   );

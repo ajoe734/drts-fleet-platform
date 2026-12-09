@@ -1,5 +1,7 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Tokens } from "@/components/ui/tokens";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { driverMessage } from "@/lib/locale-presentation";
 import {
   formatCategoryLabel,
   formatTrainingStatusLabel,
@@ -49,6 +51,7 @@ function getStatusBadgeStyle(status?: TrainingStatus) {
 }
 
 export function CourseCard({ course, onSelect }: CourseCardProps) {
+  useDriverLocale();
   const statusStyle = getStatusBadgeStyle(course.userStatus);
 
   return (
@@ -67,7 +70,7 @@ export function CourseCard({ course, onSelect }: CourseCardProps) {
           </View>
           {course.isRequired && (
             <View style={styles.requiredBadge}>
-              <Text style={styles.requiredText}>必修課程</Text>
+              <Text style={styles.requiredText}>{driverMessage("m0375")}</Text>
             </View>
           )}
         </View>
@@ -89,14 +92,18 @@ export function CourseCard({ course, onSelect }: CourseCardProps) {
       <Text style={styles.title}>{course.title}</Text>
 
       <View style={styles.metaRow}>
-        <Text style={styles.metaText}>{course.modulesCount} 單元教材</Text>
+        <Text style={styles.metaText}>
+          {driverMessage("m1714", [course.modulesCount])}
+        </Text>
         <Text style={styles.metaDot}>·</Text>
-        <Text style={styles.metaText}>及格門檻：{course.passingScore} 分</Text>
+        <Text style={styles.metaText}>
+          {driverMessage("m1715", [course.passingScore])}
+        </Text>
         {course.validityDays !== null && (
           <>
             <Text style={styles.metaDot}>·</Text>
             <Text style={styles.metaText}>
-              有效期限：{course.validityDays} 天
+              {driverMessage("m1716", [course.validityDays])}
             </Text>
           </>
         )}
