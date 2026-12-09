@@ -50,6 +50,13 @@ test("original drafts, lost acknowledgement, payment methods and a second device
     await step("Passenger verifies contact phone before booking", () =>
       verifyRehearsalContactPhone(pax, phone),
     );
+    // This just issued (or found already pending) an OTP to `phone`, which
+    // sets the server's unchanged real 60s per-target resendAfter cooldown
+    // (passenger-otp.service.ts) regardless of purpose. UC02 below signs the
+    // same phone in again from a second device; without this wait that login
+    // OTP request lands inside the cooldown and the UI has no retry for a
+    // genuine 429, unlike verifyRehearsalContactPhone's own request.
+    const contactPhoneVerifiedAt = Date.now();
     if (sharedDev) {
       await info.attach("UC09-external-provider-fault-unexecuted", {
         body: JSON.stringify({
@@ -412,6 +419,9 @@ test("original drafts, lost acknowledgement, payment methods and a second device
     await step(
       "UC02 a separate device performs real OTP and recovers the original account, methods and order",
       async () => {
+        const cooldownRemaining =
+          contactPhoneVerifiedAt + 60_000 - Date.now();
+        if (cooldownRemaining > 0) await pax.waitForTimeout(cooldownRemaining);
         const device = await roleBrowser(
           browser,
           "pax",
