@@ -323,25 +323,32 @@ const en = {
     "Assistant widget header. Use arrow keys to move, Home or End to dock, Escape to close.",
   "opsAssistant.header.title": "Operations Assistant",
   "opsAssistant.header.subtitle":
-    "Floating shell · mock stream · persistent layout",
+    "Context-aware assistant · live API status",
   "opsAssistant.header.expand": "Expand assistant",
   "opsAssistant.header.minimize": "Minimize assistant",
   "opsAssistant.header.dockLeft": "Dock assistant to left edge",
   "opsAssistant.header.dockRight": "Dock assistant to right edge",
   "opsAssistant.header.close": "Close assistant",
   "opsAssistant.session.title": "Session",
-  "opsAssistant.session.online": "online",
+  "opsAssistant.session.checking": "checking",
+  "opsAssistant.session.healthy": "API healthy",
+  "opsAssistant.session.degraded": "API degraded",
+  "opsAssistant.session.down": "API down",
   "opsAssistant.session.systemAuthor": "System",
   "opsAssistant.session.assistantAuthor": "Assistant",
   "opsAssistant.session.operatorAuthor": "Operator",
-  "opsAssistant.session.initialMessage":
-    "Queue scan complete. No active blocking incidents in the shell frame.",
-  "opsAssistant.stream.0":
-    "Assistant shell online. Monitoring dispatch exceptions, handoff notes, and queue pressure.",
-  "opsAssistant.stream.1":
-    "Mock stream active. Replace this source with the real assistant transport when the API contract lands.",
-  "opsAssistant.stream.2":
-    "Widget state persists locally so operators keep position, dock choice, and density across route changes.",
+  "opsAssistant.session.checkingMessage":
+    "Checking assistant API health and runtime status...",
+  "opsAssistant.session.ready":
+    "Assistant API connected ({count} tools available).",
+  "opsAssistant.session.degradedStatus":
+    "API health is degraded. Assistant responses may be delayed or limited.",
+  "opsAssistant.session.downStatus":
+    "API is currently unreachable. Assistant streaming is unavailable.",
+  "opsAssistant.session.streaming":
+    "Streaming response from assistant API...",
+  "opsAssistant.session.runningTool": "Running tool: {tool}",
+  "opsAssistant.session.cancelStream": "Stop",
   "opsAssistant.bridge.title": "Action bridge",
   "opsAssistant.bridge.reasonRequired":
     "Existing confirmation flow requires a reason.",
@@ -360,6 +367,7 @@ const en = {
   "opsAssistant.actions.placeholder":
     "Ask about refresh tiers, current scope, or available actions",
   "opsAssistant.actions.ask": "Ask",
+  "opsAssistant.actions.sending": "Streaming...",
   "opsAssistant.actions.empty":
     "Open a board or detail page to let the assistant emit route-aware actions and deep links.",
   "opsAssistant.conversation.title": "Conversation",
@@ -375,14 +383,18 @@ const en = {
     "Header arrows move. Resize handle arrows resize. Layout persists in local storage.",
   "opsAssistant.footer.resize": "Resize assistant widget",
   "opsAssistant.minimized.message":
-    "Minimized. Expand to resume the live mock stream.",
+    "Minimized. Expand to open the operations assistant.",
   "opsAssistant.minimized.restore": "Restore",
   "opsAssistant.audit.view": "View audit",
   "opsAssistant.meta.available": "Available: {actions}",
   "opsAssistant.meta.noAlternatives": "No enabled alternatives.",
   "opsAssistant.meta.receiptIds": "actionId {actionId} · auditId {auditId}",
+  "opsAssistant.meta.toolsUsed": "Tools: {tools}",
   "opsAssistant.message.degradedFallback":
     "LLM degraded. Showing curated help-search fallback.\n\n{message}",
+  "opsAssistant.message.streamFailed":
+    "Assistant stream unavailable: {reason}",
+  "opsAssistant.message.streamCancelled": "Assistant stream cancelled.",
   "opsAssistant.message.proposed":
     "Proposed {action} for {resourceKind} {resourceId}.",
   "opsAssistant.message.proposeFailed": "Assistant action proposal failed.",
@@ -5106,25 +5118,29 @@ const zh: Record<keyof typeof en, string> = {
   "opsAssistant.header.aria":
     "助理小工具標頭。使用方向鍵移動，Home 或 End 停靠，Escape 關閉。",
   "opsAssistant.header.title": "營運助理",
-  "opsAssistant.header.subtitle": "浮動面板 · 模擬串流 · 持久化版面",
+  "opsAssistant.header.subtitle": "上下文感知助理 · 即時 API 狀態",
   "opsAssistant.header.expand": "展開助理",
   "opsAssistant.header.minimize": "最小化助理",
   "opsAssistant.header.dockLeft": "將助理停靠到左側",
   "opsAssistant.header.dockRight": "將助理停靠到右側",
   "opsAssistant.header.close": "關閉助理",
   "opsAssistant.session.title": "工作階段",
-  "opsAssistant.session.online": "連線中",
+  "opsAssistant.session.checking": "檢查中",
+  "opsAssistant.session.healthy": "API 正常",
+  "opsAssistant.session.degraded": "API 降級",
+  "opsAssistant.session.down": "API 失聯",
   "opsAssistant.session.systemAuthor": "系統",
   "opsAssistant.session.assistantAuthor": "助理",
   "opsAssistant.session.operatorAuthor": "操作員",
-  "opsAssistant.session.initialMessage":
-    "佇列掃描完成。目前 shell frame 內沒有阻塞中的事故。",
-  "opsAssistant.stream.0":
-    "助理外殼已上線。持續監看派遣例外、交接備註與佇列壓力。",
-  "opsAssistant.stream.1":
-    "目前為模擬串流。待 API 契約到位後，請以真實助理傳輸來源取代。",
-  "opsAssistant.stream.2":
-    "Widget 狀態會保存在本機，讓操作員跨路由保留位置、停靠方式與密度設定。",
+  "opsAssistant.session.checkingMessage": "正在確認助理 API 健康與執行狀態…",
+  "opsAssistant.session.ready": "助理 API 已連線（可用工具 {count} 項）。",
+  "opsAssistant.session.degradedStatus":
+    "API 健康狀態降級，助理回應可能延遲或受限。",
+  "opsAssistant.session.downStatus":
+    "目前無法連線至 API，助理串流暫時不可用。",
+  "opsAssistant.session.streaming": "正在串流助理 API 回應…",
+  "opsAssistant.session.runningTool": "執行工具中：{tool}",
+  "opsAssistant.session.cancelStream": "停止",
   "opsAssistant.bridge.title": "動作橋接",
   "opsAssistant.bridge.reasonRequired": "現有確認流程需要填寫原因。",
   "opsAssistant.bridge.availableFlow":
@@ -5142,6 +5158,7 @@ const zh: Record<keyof typeof en, string> = {
   "opsAssistant.actions.placeholder":
     "可詢問 refresh tier、目前 scope 或可用動作",
   "opsAssistant.actions.ask": "送出",
+  "opsAssistant.actions.sending": "串流中…",
   "opsAssistant.actions.empty":
     "開啟 board 或 detail page 後，助理才能提供帶有路由上下文的動作與 deep link。",
   "opsAssistant.conversation.title": "對話紀錄",
@@ -5156,14 +5173,17 @@ const zh: Record<keyof typeof en, string> = {
   "opsAssistant.footer.instructions":
     "標頭方向鍵可移動，縮放把手方向鍵可調整大小。版面會保存在本機儲存。",
   "opsAssistant.footer.resize": "調整助理小工具大小",
-  "opsAssistant.minimized.message": "已最小化。展開即可恢復即時模擬串流。",
+  "opsAssistant.minimized.message": "已最小化。展開以開啟營運助理。",
   "opsAssistant.minimized.restore": "還原",
   "opsAssistant.audit.view": "檢視稽核",
   "opsAssistant.meta.available": "可用：{actions}",
   "opsAssistant.meta.noAlternatives": "沒有可用的替代動作。",
   "opsAssistant.meta.receiptIds": "actionId {actionId} · auditId {auditId}",
+  "opsAssistant.meta.toolsUsed": "已呼叫工具：{tools}",
   "opsAssistant.message.degradedFallback":
     "LLM 已降級。顯示策展式 help-search 備援。\n\n{message}",
+  "opsAssistant.message.streamFailed": "助理串流不可用：{reason}",
+  "opsAssistant.message.streamCancelled": "已取消助理串流。",
   "opsAssistant.message.proposed":
     "已為 {resourceKind} {resourceId} 提議 {action} 動作。",
   "opsAssistant.message.proposeFailed": "助理動作提議失敗。",
