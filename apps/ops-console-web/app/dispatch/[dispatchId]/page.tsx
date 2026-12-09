@@ -44,11 +44,13 @@ import {
   type CanvasTone,
 } from "@drts/ui-web";
 import { getCandidateLocationState } from "../location-state";
+import { OwnedOrderWriteActions } from "./owned-order-write-actions";
 
 type DispatchDetailPageProps = {
   params: Promise<{
     dispatchId: string;
   }>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 };
 
 type CandidateRow = Record<string, unknown> & {
@@ -1406,6 +1408,7 @@ function synthesizeOwnedActions(
 
   const actions: ResourceActionDescriptor[] = [
     { action: "contact_passenger", enabled: true, riskLevel: "low" },
+    { action: "cancel", enabled: true, riskLevel: "high" },
   ];
 
   if (!job)
@@ -1462,6 +1465,38 @@ function synthesizeOwnedActions(
   const semantics = resolveQueueSemantics(order, locale);
   if (semantics.isStatutoryRefusal) {
     return actions.filter((a) => !isForbiddenStatutoryOverrideAction(a.action));
+  }
+
+  if (blockedByHold) {
+    const overrideRequest = order.exceptionHold?.overrideRequest;
+    if (overrideRequest && overrideRequest.status === "pending_approval") {
+      actions.push({
+        action: "approve_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+      actions.push({
+        action: "reject_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else if (order.exceptionHold?.overrideAllowed === true) {
+      actions.push({
+        action: "resolve_hold",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else {
+      actions.push({
+        action: "request_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    }
   }
 
   actions.push({
@@ -1988,12 +2023,21 @@ function toneColor(tone: CanvasTone) {
 
 export default async function DispatchDetailPage({
   params,
+  searchParams,
 }: DispatchDetailPageProps) {
   const { dispatchId } = await params;
-  const [client, locale] = await Promise.all([
+  const [client, locale, resolvedSearchParams] = await Promise.all([
     getServerOpsClient(),
     getServerLocale(),
+    (searchParams ??
+      Promise.resolve(
+        {} as Record<string, string | string[] | undefined>,
+      )) as Promise<Record<string, string | string[] | undefined>>,
   ]);
+  const focusActionParam = resolvedSearchParams.action;
+  const focusAction = Array.isArray(focusActionParam)
+    ? focusActionParam[0]
+    : focusActionParam;
   if (dispatchId === SMOKE_DISPATCH_ID) {
     return renderSmokeDispatchWorkspace(locale, dispatchId);
   }
@@ -2023,6 +2067,7 @@ export default async function DispatchDetailPage({
       generatedAt,
       ordersFailed: ordersResult.failed,
       client,
+      focusAction,
     });
   }
 
@@ -2079,12 +2124,14 @@ async function renderOwnedWorkspace({
   generatedAt,
   ordersFailed,
   client,
+  focusAction,
 }: {
   order: OwnedOrderRecord;
   locale: Locale;
   generatedAt: string;
   ordersFailed: boolean;
   client: Awaited<ReturnType<typeof getServerOpsClient>>;
+  focusAction?: string | undefined;
 }) {
   const [dispatchJobsResult, driverTasksResult] = await Promise.all([
     load(
@@ -2314,6 +2361,15 @@ async function renderOwnedWorkspace({
           terminal,
         )}
       />
+
+      {!terminal ? (
+        <OwnedOrderWriteActions
+          orderId={order.orderId}
+          actions={availableActions}
+          locale={locale}
+          focusAction={focusAction}
+        />
+      ) : null}
 
       {renderRefreshRow(
         refresh,

@@ -20,6 +20,7 @@ import type {
 import { DispatchAutoRefresh } from "@/components/dispatch-auto-refresh";
 import { GoogleMapBaseLayer } from "@/components/google-map-base-layer";
 import { PublishAssistantScope } from "@/components/ops-assistant";
+import { ForwardedOrderBoard } from "./forwarded-order-board";
 import { getServerOpsClient } from "@/lib/api-client.server";
 import { CanvasEmptyPanel } from "@/lib/canvas-workflow";
 import { formatOpsCodeLabel } from "@/lib/localized-labels";
@@ -1226,6 +1227,77 @@ function actionTone(
 
 function normalizeActions(record: BoardRecord): ResourceActionDescriptor[] {
   return Array.isArray(record.availableActions) ? record.availableActions : [];
+}
+
+function resolveOwnedBoardWriteActions(
+  order: OwnedOrderRecord,
+  job: DispatchJobRecord | undefined,
+): ResourceActionDescriptor[] {
+  const actions: ResourceActionDescriptor[] = [
+    { action: "cancel", enabled: true, riskLevel: "high" },
+  ];
+
+  const blockedByHold = Boolean(
+    order.exceptionHold && !order.exceptionHold.resolution,
+  );
+
+  if (job && job.status !== "assigned") {
+    actions.push({
+      action: "redispatch",
+      enabled: !blockedByHold,
+      riskLevel: "medium",
+      ...(blockedByHold ? { disabledReasonCode: "exception_hold_active" } : {}),
+    });
+  }
+
+  if (order.noSupplyEscalation && !order.noSupplyEscalation.resolvedAt) {
+    actions.push({
+      action: "resolve_no_supply",
+      enabled: true,
+      riskLevel: "medium",
+    });
+  }
+
+  if (blockedByHold) {
+    const overrideRequest = order.exceptionHold?.overrideRequest;
+    if (overrideRequest && overrideRequest.status === "pending_approval") {
+      actions.push({
+        action: "approve_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+      actions.push({
+        action: "reject_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else if (order.exceptionHold?.overrideAllowed === true) {
+      actions.push({
+        action: "resolve_hold",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else {
+      actions.push({
+        action: "request_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    }
+  }
+
+  actions.push({
+    action: "fare_override",
+    enabled: true,
+    requiresReason: true,
+    riskLevel: "high",
+  });
+
+  return actions;
 }
 
 function buildPlatformAdminHref(path: string) {
@@ -2654,7 +2726,10 @@ export default async function DispatchPage({
       OPS_DISPATCH_TASKS_WORKING_LIST,
     ),
     loadListRuntime<DriverTaskRecord>(client, "/api/driver/tasks"),
-    loadListRuntime<DriverRegistryRecord>(client, "/api/drivers"),
+    loadListRuntime<DriverRegistryRecord>(
+      client,
+      "/api/regulatory-registry/drivers",
+    ),
     loadListRuntime<RuntimeForwardedOrder>(client, "/api/forwarder/orders"),
     loadListRuntime<AdapterHealthRecord>(
       client,
@@ -2703,16 +2778,26 @@ export default async function DispatchPage({
     }
   }
 
-  const sortedOwnedOrders = [...ownedOrders].sort((left, right) => {
-    const leftBoard = getOwnedBoard(left, jobByOrderId.get(left.orderId));
-    const rightBoard = getOwnedBoard(right, jobByOrderId.get(right.orderId));
-    const leftPriority = BOARD_PRIORITY[leftBoard];
-    const rightPriority = BOARD_PRIORITY[rightBoard];
-    if (leftPriority !== rightPriority) {
-      return leftPriority - rightPriority;
-    }
-    return right.updatedAt.localeCompare(left.updatedAt);
-  });
+  const sortedOwnedOrders: RuntimeOwnedOrder[] = ownedOrders
+    .map(
+      (order): RuntimeOwnedOrder => ({
+        ...order,
+        availableActions: resolveOwnedBoardWriteActions(
+          order,
+          jobByOrderId.get(order.orderId),
+        ),
+      }),
+    )
+    .sort((left, right) => {
+      const leftBoard = getOwnedBoard(left, jobByOrderId.get(left.orderId));
+      const rightBoard = getOwnedBoard(right, jobByOrderId.get(right.orderId));
+      const leftPriority = BOARD_PRIORITY[leftBoard];
+      const rightPriority = BOARD_PRIORITY[rightBoard];
+      if (leftPriority !== rightPriority) {
+        return leftPriority - rightPriority;
+      }
+      return right.updatedAt.localeCompare(left.updatedAt);
+    });
 
   const boardCounts = {
     ready: sortedOwnedOrders.filter(
@@ -3021,12 +3106,27 @@ export default async function DispatchPage({
     board === "forwarded"
       ? forwardedOrdersResult.refresh
       : ownedOrdersResult.refresh;
-  const currentHealth =
+  const baseHealth =
     pageHealth ??
     ownedOrdersResult.health ??
     forwardedOrdersResult.health ??
     adapterHealthResult.health ??
     null;
+  const currentHealth: UiHealthEnvelope | null = driversResult.failed
+    ? {
+        status: baseHealth?.status === "down" ? "down" : "degraded",
+        degradedServices: [
+          ...(baseHealth?.degradedServices ?? []),
+          {
+            service: "driver_registry",
+            impact: "driver_roster_fetch_failed",
+            severity: "warning",
+          },
+        ],
+        lastCheckedAt:
+          baseHealth?.lastCheckedAt ?? driversResult.refresh.generatedAt,
+      }
+    : baseHealth;
 
   const boardEmptyState =
     board === "forwarded"
@@ -4557,6 +4657,14 @@ export default async function DispatchPage({
               </>
             )}
           </Card>
+          {board === "forwarded" ? (
+            <ForwardedOrderBoard
+              initialOrders={forwardedOrders}
+              initialAdapterHealth={adapterHealth}
+              initialReconciliationIssues={reconciliationIssues}
+              {...(focusWorkItemId ? { focusOrderId: focusWorkItemId } : {})}
+            />
+          ) : null}
         </div>
       </div>
     </>
