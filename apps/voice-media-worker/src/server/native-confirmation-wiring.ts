@@ -1,18 +1,25 @@
-import type {
-  VoiceCapabilityScope,
-  VoiceToolExecutionResult,
+import {
+  VOICE_AGENT_TOOL_REGISTRY,
+  type VoiceCapabilityScope,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
+import { VoiceMediaOutputFence } from "../media/output-fence";
 import type { PbxPlaybackFence } from "../pbx/external-media-socket";
 import type { PbxGateway } from "../pbx/pbx-gateway";
-import type { NativeVoiceToolProposalEvent } from "../providers/native-voice/duplex-transport";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceToolProposalEvent,
+} from "../providers/native-voice/duplex-transport";
 import {
   wavToMuLawCarrierFrames,
   type NativeBookingWavRenderer,
 } from "./native-booking-output";
+import type { ConfirmationTtsAdapter } from "./provider-composition";
 import type { VoiceSessionProviderFactory } from "./session-composer";
-import type {
-  NativeConfirmationReadbackMeta,
-  NativeVoiceToolCallMeta,
+import {
+  MAX_NATIVE_READBACK_AUDIO_MS,
+  type NativeConfirmationReadbackMeta,
+  type NativeVoiceToolCallMeta,
 } from "./native-voice-route";
 import {
   buildTrustedExecutionContext,
@@ -30,6 +37,20 @@ export type NativeConfirmationReadbackAudioPlayer = (
   signal: AbortSignal,
 ) => Promise<boolean>;
 
+export interface NativeToolCallExecutorOptions {
+  /**
+   * Whether authoritative confirmation readback audio playback is wired for
+   * this worker. Defaults to `true` for backward-compatible unit callers;
+   * `server.ts` passes `Boolean(playNativeConfirmationReadback)`. When `false`,
+   * transactional (`prepare` and `confirm`) tools fail closed with
+   * `CAPABILITY_UNAVAILABLE` and `suggested_next_actions: ["request_handoff"]`
+   * without calling apps/api so no confirmation ever gets stuck in
+   * `readback_playing`.
+   */
+  readonly confirmationReadbackAvailable?: boolean;
+  readonly confirmationReadbackUnavailableReason?: string;
+}
+
 type NativeConfirmationWiringClient = Pick<
   VoiceApiClient,
   | "getSession"
@@ -38,12 +59,22 @@ type NativeConfirmationWiringClient = Pick<
   | "markConfirmationReadbackCompleted"
 >;
 
+const DEFAULT_READBACK_UNAVAILABLE_MESSAGE =
+  "Confirmation readback audio playback is not configured; transactional requests cannot be confirmed and require human agent assistance.";
+
 export function createNativeToolCallExecutor(
   voiceApiClient: Pick<
     VoiceApiClient,
     "getSession" | "issueCapability" | "executeToolCall"
   >,
+  options: NativeToolCallExecutorOptions = {},
 ) {
+  const confirmationReadbackAvailable =
+    options.confirmationReadbackAvailable ?? true;
+  const unavailableMessage =
+    options.confirmationReadbackUnavailableReason?.trim() ||
+    DEFAULT_READBACK_UNAVAILABLE_MESSAGE;
+
   return async (
     sessionId: string,
     toolCall: NativeVoiceToolProposalEvent["proposal"],
@@ -51,6 +82,27 @@ export function createNativeToolCallExecutor(
     signal: AbortSignal,
     meta?: NativeVoiceToolCallMeta,
   ): Promise<VoiceToolExecutionResult> => {
+    const def = VOICE_AGENT_TOOL_REGISTRY[toolCall.name];
+    if (
+      !confirmationReadbackAvailable &&
+      (def?.executionMode === "prepare" || def?.executionMode === "confirm")
+    ) {
+      return {
+        tool: toolCall.name,
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message: unavailableMessage,
+        retryable: false,
+        suggested_next_actions: ["request_handoff"],
+        data: {
+          reason: "confirmation_readback_unavailable",
+          handoff_required: true,
+          handoff_reason: "provider_unavailable",
+        },
+        correlation_ref: callId,
+      };
+    }
+
     const { session } = await voiceApiClient.getSession(sessionId, signal);
     const scopes: VoiceCapabilityScope[] = [
       "session_execute",
@@ -249,6 +301,260 @@ export function createPbxConfirmationReadbackAudioPlayer(
       } catch {
         return false;
       }
+    }
+
+    for (const frame of frames) {
+      const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
+      if (!sent) return false;
+    }
+
+    if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
+      try {
+        await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
+      } catch {
+        return false;
+      }
+      if (signal.aborted) return false;
+      if (
+        typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+        !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+      ) {
+        return false;
+      }
+    }
+
+    return !signal.aborted;
+  };
+}
+
+export function createConfirmationTtsWavRenderer(
+  adapter: ConfirmationTtsAdapter,
+): NativeBookingWavRenderer | undefined {
+  if (!adapter.isProductionCapable) return undefined;
+  return async ({ sessionId, text }, signal) => {
+    signal.throwIfAborted();
+    return adapter.synthesizeWav(
+      { sessionId, text, languageCode: "zh-TW" },
+      signal,
+    );
+  };
+}
+
+const MULAW_CARRIER_FRAME_BYTES = 160;
+const MULAW_SILENCE_BYTE = 0xff;
+const DEFAULT_MULAW_SAMPLE_RATE_HZ = 8_000;
+
+function splitMuLawCarrierFrames(
+  chunks: readonly Uint8Array[],
+): readonly Uint8Array[] {
+  const totalBytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  if (totalBytes === 0) return [];
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const frames: Uint8Array[] = [];
+  for (let pos = 0; pos < merged.byteLength; pos += MULAW_CARRIER_FRAME_BYTES) {
+    const end = Math.min(pos + MULAW_CARRIER_FRAME_BYTES, merged.byteLength);
+    if (end - pos === MULAW_CARRIER_FRAME_BYTES) {
+      frames.push(merged.subarray(pos, end));
+    } else {
+      const padded = new Uint8Array(MULAW_CARRIER_FRAME_BYTES);
+      padded.fill(MULAW_SILENCE_BYTE);
+      padded.set(merged.subarray(pos, end), 0);
+      frames.push(padded);
+    }
+  }
+  return frames;
+}
+
+/**
+ * Plays authoritative confirmation readback over the PBX carrier leg using
+ * audio synthesized through an isolated native duplex session. Arms only
+ * after real G.711 μ-law audio chunks are received, transmitted frame-by-frame
+ * to the PBX, drained past `awaitPlaybackBoundary`, and verified still current
+ * via `isRecordingNoticeCurrent`. Fails closed on empty audio, provider error,
+ * cancellation, barge-in abort, or stale fence.
+ */
+export function createNativeDuplexConfirmationReadbackAudioPlayer(
+  pbxGateway: Pick<PbxGateway, "sendAudio"> &
+    Partial<
+      Pick<
+        PbxGateway,
+        | "capturePlaybackFence"
+        | "awaitPlaybackBoundary"
+        | "isRecordingNoticeCurrent"
+      >
+    >,
+  createDuplexSession: (
+    sessionId: string,
+    fence: VoiceMediaOutputFence,
+  ) => NativeAudioDuplexSession,
+  options?: {
+    readonly maxAudioMs?: number;
+    readonly sampleRateHz?: number;
+  },
+): NativeConfirmationReadbackAudioPlayer {
+  const maxAudioMs = options?.maxAudioMs ?? MAX_NATIVE_READBACK_AUDIO_MS;
+  const sampleRateHz = options?.sampleRateHz ?? DEFAULT_MULAW_SAMPLE_RATE_HZ;
+  const maxBytes = Math.floor((sampleRateHz * maxAudioMs) / 1_000);
+
+  return async ({ sessionId, confirmationId, text }, signal) => {
+    const trimmed = text.trim();
+    if (!trimmed || signal.aborted) return false;
+
+    let fence: PbxPlaybackFence | undefined;
+    if (typeof pbxGateway.capturePlaybackFence === "function") {
+      try {
+        fence = pbxGateway.capturePlaybackFence(sessionId);
+      } catch {
+        return false;
+      }
+    }
+
+    const readbackSessionId = `${sessionId}:readback:${confirmationId}`;
+    const localFence = new VoiceMediaOutputFence({
+      sessionId: readbackSessionId,
+      scopeId: sessionId,
+      maxBufferedAudioMs: maxAudioMs,
+      sink: { clear: () => undefined, write: () => undefined },
+    });
+    const duplexSession = createDuplexSession(readbackSessionId, localFence);
+
+    const audioChunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    let resolveReady!: () => void;
+    let rejectReady!: (error: Error) => void;
+    let readySettled = false;
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      resolveReady = () => {
+        if (readySettled) return;
+        readySettled = true;
+        resolve();
+      };
+      rejectReady = (error: Error) => {
+        if (readySettled) return;
+        readySettled = true;
+        reject(error);
+      };
+    });
+    // Attach a no-op rejection handler so aborting/failing before awaiting
+    // `readyPromise` (or when `isConnected()` skips awaiting it) never triggers
+    // Node.js `unhandledRejection`.
+    readyPromise.catch(() => undefined);
+
+    let resolveCompleted!: () => void;
+    let rejectCompleted!: (error: Error) => void;
+    let completedSettled = false;
+    const completedPromise = new Promise<void>((resolve, reject) => {
+      resolveCompleted = () => {
+        if (completedSettled) return;
+        completedSettled = true;
+        resolve();
+      };
+      rejectCompleted = (error: Error) => {
+        if (completedSettled) return;
+        completedSettled = true;
+        reject(error);
+      };
+    });
+    // Attach a no-op rejection handler so rejecting during connect/ready never
+    // leaves `completedPromise` unhandled before `await completedPromise`.
+    completedPromise.catch(() => undefined);
+
+    const onAbort = () => {
+      const err = new Error("confirmation_readback_aborted");
+      rejectReady(err);
+      rejectCompleted(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    const unsubscribe = duplexSession.onEvent((event) => {
+      switch (event.kind) {
+        case "session_ready":
+          resolveReady();
+          return;
+        case "audio_output":
+          if (event.audio.byteLength > 0) {
+            totalBytes += event.audio.byteLength;
+            if (totalBytes > maxBytes) {
+              rejectCompleted(
+                new Error("confirmation_readback_audio_limit_exceeded"),
+              );
+              return;
+            }
+            audioChunks.push(event.audio);
+          }
+          return;
+        case "response_terminal":
+          if (event.status === "completed") {
+            resolveCompleted();
+          } else {
+            rejectCompleted(new Error(`confirmation_readback_${event.status}`));
+          }
+          return;
+        case "cancelled":
+        case "ended":
+        case "error": {
+          const err = new Error(`confirmation_readback_${event.kind}`);
+          rejectReady(err);
+          rejectCompleted(err);
+          return;
+        }
+        default:
+          return;
+      }
+    });
+
+    try {
+      await duplexSession.connect();
+      if (signal.aborted) return false;
+      if (!duplexSession.isConnected()) {
+        await readyPromise;
+      }
+      if (signal.aborted) return false;
+      if (typeof duplexSession.appendApplicationEvent !== "function") {
+        return false;
+      }
+      duplexSession.appendApplicationEvent({
+        event_ref: `evt_rb_req_${confirmationId.slice(0, 16)}`,
+        session_ref: sessionId,
+        event_sequence: 0,
+        event_type: "confirmation_readback_request",
+        public_projection: {
+          confirmation_id: confirmationId,
+          authoritative_readback: trimmed,
+          verbatim_only: true,
+        },
+        occurred_at: new Date().toISOString(),
+      });
+      duplexSession.requestResponse();
+      await completedPromise;
+    } catch {
+      return false;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      unsubscribe();
+      try {
+        duplexSession.terminate("closed_by_caller");
+      } catch {
+        // Best-effort teardown of isolated readback synthesis session.
+      }
+    }
+
+    if (signal.aborted || totalBytes === 0) return false;
+    const frames = splitMuLawCarrierFrames(audioChunks);
+    if (frames.length === 0) return false;
+
+    if (
+      fence &&
+      typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+      !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+    ) {
+      return false;
     }
 
     for (const frame of frames) {
