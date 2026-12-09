@@ -445,6 +445,11 @@ export function PassengerAccountScreen({
                   )}
                 </View>
               )}
+              {!policy && mode === "configured" && (
+                <Text testID="account-policy-unavailable" accessibilityRole="alert">
+                  服務條款與隱私權政策設定尚未完成，請聯絡服務提供者。
+                </Text>
+              )}
               {!!providerError && (
                 <Text testID="account-provider-error">{providerError}</Text>
               )}
