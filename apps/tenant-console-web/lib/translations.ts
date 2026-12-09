@@ -1118,6 +1118,69 @@ const en = {
   "users.refresh.freshness.unknown": "unknown",
   "users.value.runtimeUnavailable": "runtime_unavailable",
   "users.value.none": "none",
+  "users.mutation.validation.emailRequired": "Email address is required.",
+  "users.mutation.validation.emailInvalid": "Enter a valid email address.",
+  "users.mutation.validation.displayNameRequired": "Display name is required.",
+  "users.mutation.validation.roleRequired": "Select a tenant role.",
+  "users.mutation.validation.userRequired": "Target user is required.",
+  "users.mutation.success.invite": "Invitation sent to {email}.",
+  "users.mutation.success.updateRole": "Role updated to {roleCode}. Active sessions for this user have been revoked.",
+  "users.mutation.success.suspend": "User {email} has been suspended and active sessions were revoked.",
+  "users.mutation.success.resendInvite": "Replacement invitation issued and queued for delivery.",
+  "users.mutation.error.duplicateInvite":
+    "A tenant user with this email already exists. Use Resend invite for pending invitations or update their existing account.",
+  "users.mutation.error.lastAdminRequired":
+    "Cannot demote or suspend the last active tenant administrator. Assign another active tenant admin first.",
+  "users.mutation.error.selfRoleChangeDenied":
+    "You cannot change your own role or account status. Ask another tenant administrator to perform this change.",
+  "users.mutation.error.selfElevationForbidden":
+    "Self-elevation of roles is not permitted.",
+  "users.mutation.error.stepUpRequired":
+    "Recent step-up authentication is required before performing this privileged user action.",
+  "users.mutation.error.permissionDenied":
+    "You do not have permission to manage tenant users.",
+  "users.mutation.error.authRequired":
+    "Your session is no longer authenticated. Sign in again and retry.",
+  "users.mutation.error.invitationNotPending":
+    "Only users with a pending invitation can receive a resent invitation.",
+  "users.mutation.error.identityAuthorityUnavailable":
+    "Invitation delivery is temporarily unavailable because the identity authority could not be reached.",
+  "users.mutation.error.userNotFound":
+    "The selected user was not found in this tenant.",
+  "users.mutation.error.roleUnsupported":
+    "The selected role is not supported or assignable for this tenant.",
+  "users.mutation.error.validationFailed":
+    "Check the submitted user fields and try again.",
+  "users.mutation.error.validationDetail":
+    "Invalid user management input: {detail}",
+  "users.mutation.error.actionFailedDetail": "{action} failed: {detail}",
+  "users.mutation.error.generic":
+    "Unable to complete the user management action. Please try again.",
+  "users.modal.submitting": "Submitting…",
+  "users.modal.submit.invite": "Send invite",
+  "users.modal.submit.updateRole": "Save role",
+  "users.modal.submit.suspend": "Confirm suspend",
+  "users.modal.submit.resendInvite": "Resend invitation",
+  "users.modal.close": "Close",
+  "users.modal.cancel": "Cancel",
+  "users.modal.guard.lastAdmin":
+    "This account is currently the only active tenant administrator. Demoting or suspending it will be rejected by backend guardrails.",
+  "users.modal.guard.selfChange":
+    "This is your own account. Changing your own role or account status is blocked by backend guardrails.",
+  "users.modal.field.email": "Work email",
+  "users.modal.field.emailPlaceholder": "member@company.com",
+  "users.modal.field.displayName": "Display name",
+  "users.modal.field.displayNamePlaceholder": "Full name",
+  "users.modal.field.role": "Role",
+  "users.modal.field.newRole": "New role",
+  "users.modal.confirm.updateRole":
+    "Changing a user's role revokes their active sessions so the new permissions take effect immediately.",
+  "users.modal.confirm.suspend":
+    "Suspend {name} ({email})? Active sessions will be revoked immediately and any pending invitation will be cancelled.",
+  "users.modal.confirm.resendInvite":
+    "Issue a new invitation for {email}? Any previous pending invitation link will be invalidated.",
+  "users.modal.invitationDeliveryMeta":
+    "Delivery: {status} · Expires: {expiresAt}",
 
   "newBooking.program.creditCard": "Credit-card airport transfer",
   "newBooking.program.enterprise": "Enterprise dispatch",
@@ -5313,6 +5376,69 @@ const zh: Record<keyof typeof en, string> = {
   "users.refresh.freshness.unknown": "未知",
   "users.value.runtimeUnavailable": "runtime_unavailable",
   "users.value.none": "無",
+  "users.mutation.validation.emailRequired": "請填寫電子郵件地址。",
+  "users.mutation.validation.emailInvalid": "請輸入有效的電子郵件地址。",
+  "users.mutation.validation.displayNameRequired": "請填寫顯示名稱。",
+  "users.mutation.validation.roleRequired": "請選擇租戶角色。",
+  "users.mutation.validation.userRequired": "缺少目標使用者。",
+  "users.mutation.success.invite": "已發送邀請給 {email}。",
+  "users.mutation.success.updateRole": "角色已更新為 {roleCode}，該使用者的既有連線已撤銷。",
+  "users.mutation.success.suspend": "已停用使用者 {email} 並撤銷其既有連線。",
+  "users.mutation.success.resendInvite": "已重新產生邀請並排入寄送。",
+  "users.mutation.error.duplicateInvite":
+    "此電子郵件已存在於本租戶中。若尚未接受邀請請改用「重送邀請」，或直接管理既有帳號。",
+  "users.mutation.error.lastAdminRequired":
+    "無法降級或停用最後一位啟用中的租戶管理員。請先指派另一位啟用中的租戶管理員。",
+  "users.mutation.error.selfRoleChangeDenied":
+    "無法變更自己的角色或帳號狀態，請由另一位租戶管理員執行此操作。",
+  "users.mutation.error.selfElevationForbidden":
+    "不允許自行提升角色權限。",
+  "users.mutation.error.stepUpRequired":
+    "此高權限使用者操作需要完成最新的二次驗證（Step-up）。",
+  "users.mutation.error.permissionDenied":
+    "您沒有管理租戶使用者的權限。",
+  "users.mutation.error.authRequired":
+    "登入工作階段已失效，請重新登入後再試。",
+  "users.mutation.error.invitationNotPending":
+    "僅限待接受邀請狀態的使用者才能重送邀請。",
+  "users.mutation.error.identityAuthorityUnavailable":
+    "身分驗證服務暫時無法連線，目前無法寄送邀請。",
+  "users.mutation.error.userNotFound":
+    "找不到指定的租戶使用者。",
+  "users.mutation.error.roleUnsupported":
+    "所選角色不受支援或不可指派給本租戶。",
+  "users.mutation.error.validationFailed":
+    "請確認輸入的使用者欄位後再試。",
+  "users.mutation.error.validationDetail":
+    "使用者管理輸入無效：{detail}",
+  "users.mutation.error.actionFailedDetail": "{action}失敗：{detail}",
+  "users.mutation.error.generic":
+    "無法完成使用者管理操作，請稍後再試。",
+  "users.modal.submitting": "送出中…",
+  "users.modal.submit.invite": "發送邀請",
+  "users.modal.submit.updateRole": "儲存角色",
+  "users.modal.submit.suspend": "確認停用",
+  "users.modal.submit.resendInvite": "確認重送邀請",
+  "users.modal.close": "關閉",
+  "users.modal.cancel": "取消",
+  "users.modal.guard.lastAdmin":
+    "此帳號是目前唯一啟用中的租戶管理員，後端防呆機制會拒絕降級或停用。",
+  "users.modal.guard.selfChange":
+    "此為您目前的登入帳號，後端防呆機制禁止變更自己的角色或狀態。",
+  "users.modal.field.email": "公司電子郵件",
+  "users.modal.field.emailPlaceholder": "member@company.com",
+  "users.modal.field.displayName": "顯示名稱",
+  "users.modal.field.displayNamePlaceholder": "請輸入姓名",
+  "users.modal.field.role": "角色",
+  "users.modal.field.newRole": "新角色",
+  "users.modal.confirm.updateRole":
+    "變更角色會立即撤銷該使用者的作用中工作階段，讓新權限生效。",
+  "users.modal.confirm.suspend":
+    "確定要停用 {name}（{email}）嗎？此動作會立即撤銷所有作用中工作階段並取消待接受邀請。",
+  "users.modal.confirm.resendInvite":
+    "確定要重新發送邀請給 {email} 嗎？先前的邀請連結將會失效。",
+  "users.modal.invitationDeliveryMeta":
+    "投遞狀態：{status} · 到期時間：{expiresAt}",
 
   "newBooking.program.creditCard": "信用卡／保險機場接送",
   "newBooking.program.enterprise": "企業派車",
