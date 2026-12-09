@@ -1,3 +1,4 @@
+import type { DriverLocale } from "./driver-locale";
 import type { DriverTaskAction } from "@drts/contracts";
 import type { TripPrimaryActionKey } from "@/lib/trip-workflow";
 
@@ -94,15 +95,18 @@ export const driverActivationSteps = [
 ] as const;
 
 // Taiwan has no daylight saving time, so UTC+8 is always local time.
-export function getTaipeiGreeting(now: Date = new Date()): string {
+export function getTaipeiGreeting(
+  now: Date = new Date(),
+  locale: DriverLocale = "zh-TW",
+): string {
   const hour = (now.getUTCHours() + 8) % 24;
   if (hour >= 4 && hour < 11) {
-    return "早安";
+    return locale === "en" ? "Good morning" : "早安";
   }
   if (hour >= 11 && hour < 18) {
-    return "午安";
+    return locale === "en" ? "Good afternoon" : "午安";
   }
-  return "晚安";
+  return locale === "en" ? "Good evening" : "晚安";
 }
 
 export const driverSaveStatusLabels = {
@@ -413,3 +417,448 @@ export const driverAuthStrings = {
     offlineProofNotice: "登出不會刪除還沒上傳的完單照片。",
   },
 } as const;
+
+const driverStringResourcesZh = {
+  driverRouteTitles,
+  driverWorkforceStrings,
+  driverTaskActionLabels,
+  driverTripActionSuccessLabels,
+  driverForwardedTaskStatusLabels,
+  driverJobFilterOptions,
+  driverEarningsPeriodOptions,
+  driverIncidentSituations,
+  driverActivationSteps,
+  driverSaveStatusLabels,
+  driverStrings,
+  driverAuthStrings,
+} as const;
+
+type DriverLocalizedResource<T> = T extends string
+  ? string
+  : T extends readonly unknown[]
+    ? { readonly [K in keyof T]: DriverLocalizedResource<T[K]> }
+    : T extends object
+      ? {
+          [K in keyof T]: K extends "id" | "value" | "state" | "variant"
+            ? T[K]
+            : DriverLocalizedResource<T[K]>;
+        }
+      : T;
+
+const driverStringResourcesEn = {
+  driverRouteTitles: {
+    onboarding: "Device activation",
+    jobs: "Task inbox",
+    trip: "Trip workspace",
+    sos: "Safety assistance",
+    earnings: "Earnings dashboard",
+    platformPresence: "Platform availability",
+    shift: "Shifts and attendance",
+    settings: "Settings",
+    academy: "Academy",
+  } as const,
+  driverWorkforceStrings: {
+    sectionTitle: "Attendance and learning",
+    sectionDescription:
+      "View courses and the training required to accept tasks.",
+    academyDetail:
+      "View courses, complete learning and check training eligibility",
+  } as const,
+  driverTaskActionLabels: {
+    accept: "Accept task",
+    reject: "Decline task",
+    depart: "Head to pickup",
+    arrived_pickup: "Report arrival",
+    start: "Start trip",
+    complete: "Complete trip",
+  },
+  driverTripActionSuccessLabels: {
+    accept: "Accept task",
+    depart: "Head to pickup",
+    arrived: "Arrive at pickup",
+    start: "Start trip",
+    complete: "Complete trip",
+  },
+  driverForwardedTaskStatusLabels: {
+    offered: "Available",
+    broadcasted: "Broadcasting",
+    accept_pending: "Awaiting platform confirmation",
+    confirmed: "Confirmed by platform",
+    confirmed_by_platform: "Confirmed by platform",
+    lost_race: "Accepted by another driver",
+    taken: "Accepted by another driver",
+    cancelled: "Cancelled by platform",
+    cancelled_by_platform: "Cancelled by platform",
+    sync_failed: "Synchronization issue",
+  } as const,
+  driverJobFilterOptions: [
+    { label: "All", value: "all" },
+    { label: "Pending", value: "needs_action" },
+    { label: "In progress", value: "in_progress" },
+    { label: "Closed by platform", value: "platform_closed" },
+    { label: "Needs synchronization", value: "sync_issue" },
+  ] as const,
+  driverEarningsPeriodOptions: [
+    { label: "Today", value: "today" },
+    { label: "This week", value: "week" },
+    { label: "This month", value: "month" },
+  ] as const,
+  driverIncidentSituations: [
+    { id: "passenger_conflict", label: "Passenger conflict" },
+    { id: "traffic_collision", label: "Traffic accident" },
+    { id: "vehicle_breakdown", label: "Vehicle breakdown" },
+    { id: "medical_emergency", label: "Medical emergency" },
+    { id: "route_threat", label: "Route threat" },
+    { id: "other", label: "Other" },
+  ] as const,
+  driverActivationSteps: [
+    {
+      title: "Register device",
+      description: "Enter the registration code from your fleet",
+      state: "active",
+    },
+    {
+      title: "Verify identity",
+      description: "Confirm this phone is signed into your driver account",
+      state: "pending",
+    },
+    {
+      title: "Clock in",
+      description: "Clock in to start receiving fleet dispatches",
+      state: "pending",
+    },
+  ] as const,
+  driverSaveStatusLabels: {
+    saving: { label: "Saving…", variant: "info" },
+    dirty: { label: "Unsaved changes", variant: "warning" },
+    saved: { label: "Saved", variant: "success" },
+    error: { label: "Save failed", variant: "danger" },
+    idle: { label: "No changes", variant: "default" },
+  } as const,
+  driverStrings: {
+    common: {
+      refresh: "Refresh",
+      retry: "Refresh",
+      all: "All",
+      notUpdatedYet: "No update yet",
+      requestFailed: "Request failed",
+      loading: "Loading…",
+    },
+    onboarding: {
+      heroEyebrow: "Next action",
+      title: "Device activation",
+      description:
+        "Connect to the fleet management system. Once activated, this device can receive dispatches and platform orders.",
+      deviceNameLabel: "Device name",
+      deviceNamePlaceholder: "For example: My phone",
+      registerDevice: "Register this device",
+      registerDeviceLoading: "Provisioning…",
+      provisioningWarning:
+        "An inactive device cannot receive dispatches. Use the code issued by your fleet instead of registering with a personal account.",
+      workspaceGreetingTitle: "Workspace",
+      platformSectionEyebrow: "Platform connections",
+      platformSectionTitle: "Platform readiness",
+      quickLinksEyebrow: "Quick access",
+      quickLinksTitle: "Work shortcuts",
+      quickLinkLabels: {
+        jobs: "Tasks",
+        trip: "Trip",
+        platform: "Platforms",
+        shift: "Shift",
+        earnings: "Earnings",
+        settings: "Settings",
+      },
+      quickLinkHelpers: {
+        trip: "Current trip",
+        platform: "Platform status",
+        shift: "Shifts and attendance",
+        earnings: "Today's earnings",
+        settings: "Account and bindings",
+      },
+      footerActions: {
+        sos: "Safety assistance",
+        refresh: "Refresh",
+      },
+      kpis: {
+        pending: "Pending",
+        shift: "Shift",
+        online: "Online",
+      },
+      seeAll: "All",
+    },
+    jobs: {
+      title: "Tasks",
+      subtitle: "Synchronized inbox",
+      heroTitle: "Tasks",
+      routeLocked: "Route locked",
+      fixedFare: "Fixed fare",
+      nextStep: "Next step",
+      openTripWorkspace: "Open trip workspace",
+      openCurrentTrip: "Open current trip",
+      kpis: {
+        total: "Total",
+        needsAction: "Needs action",
+        external: "External platforms",
+      },
+      actionStateLabels: {
+        action_required: "Awaiting driver action",
+        awaiting_platform: "Awaiting platform response",
+        in_progress: "In progress",
+        blocked: "Needs dispatch assistance",
+        completed: "Completed",
+        read_only: "View only",
+      },
+    },
+    trip: {
+      title: "Trip workspace",
+      subtitle: "Synchronize the currently assigned trip and its status",
+      routeLocked: "Route locked",
+      waypointVisits: {
+        title: "Stop progress",
+        arrive: "Arrive",
+        depart: "Depart",
+        hint: "Report arrival and departure at each stop in route order. Complete the trip only after arriving at the final drop-off.",
+        unavailable:
+          "Stop details have not fully synchronized. Refresh before reporting progress.",
+        completionBlocked:
+          "Complete all required stop arrival and departure reports in order first.",
+      },
+      fulfillment: {
+        title: "Service trip information",
+        notProvided: "Not provided",
+        direction: "Transfer direction",
+        pickup: "Airport pickup",
+        dropoff: "Airport drop-off",
+        flightNo: "Flight",
+        terminal: "Terminal",
+        luggageCount: "Luggage count",
+        contactRole: "Pickup contact role",
+        bookerContact: "Booking contact",
+        passengerContact: "Passenger contact",
+        contactName: "Pickup contact name",
+        contactPhone: "Pickup contact phone",
+        passengerCount: "Passenger count",
+        luggageSize: "Luggage size",
+        standardLuggage: "Standard",
+        oversizedLuggage: "Oversized",
+        groupCode: "Group code",
+        groupSize: "Group size",
+        meetingPoint: "Meeting point",
+        itineraryLink: "Itinerary link",
+        rosterPassengers: "Passenger roster",
+        guideName: "Tour leader / guide contact",
+        guidePhone: "Tour leader / guide phone",
+        plannedStops: "Planned stops (not the navigation route)",
+        signage: "Greeting sign text",
+        claimNumber: "Claim case number",
+        claimantName: "Replacement vehicle user",
+        replacementVehicleClass: "Replacement vehicle class",
+        replacementStart: "Replacement start",
+        replacementEnd: "Replacement end",
+        caseHandler: "Case contact",
+      },
+      actualFare: {
+        title: "Actual fare (TWD)",
+        hint: "Enter the four actual fare components for this trip. Leave all fields blank to use the existing completion method. If entering a fare, specify all four components and enter 0 for any component that did not occur.",
+        placeholder: "For example: 35 or 35.50",
+        aggregateHint:
+          "When entering all four fare components, also specify the actual total separately.",
+        fixedPriceHint: "Fixed-price trips use the fare approved on the order.",
+        invalidTitle: "Actual fare is incomplete",
+        fields: {
+          startMinor: "Actual starting fare",
+          distanceMinor: "Actual distance fare",
+          delayMinor: "Actual waiting fare",
+          nightMinor: "Actual night surcharge",
+          aggregate: "Actual fare total",
+        },
+        errors: {
+          partial:
+            "Enter all four actual fare components. Enter 0 for a component that did not occur.",
+          invalid:
+            "Fares must be non-negative amounts with no more than two decimal places and within the supported storage range.",
+          overflow:
+            "The four fare components exceed the supported storage range. Check the actual amounts.",
+          aggregate:
+            "Enter a valid actual fare total separately, with no more than two decimal places.",
+          fixedFare:
+            "The approved order fare is unavailable. Refresh the trip first.",
+        },
+      },
+      sections: {
+        availableActions: "Available actions and limits",
+        statusMetrics: "Trip status and metrics",
+        compliance: "Compliance checks",
+        completionProof: "Completion evidence",
+      },
+    },
+    platformPresence: {
+      title: "Platform connections",
+      subtitle: "Check which platforms can accept tasks",
+      managedByDrts: "Fleet dispatch",
+      external: "External",
+      noInAppBinding:
+        "External platforms cannot be bound in the app yet. Fleet dispatch needs no binding—clock in to accept tasks.",
+      kpis: {
+        available: "Available",
+        online: "Online",
+        attention: "Needs action",
+      },
+      sectionTitle: "Status by platform",
+    },
+    earnings: {
+      title: "Earnings",
+      loadingSubtitle: "Loading earnings",
+      periodEyebrow: "Settlement period",
+      emptyPeriod: "No earnings in this period yet.",
+      metrics: {
+        gross: "Gross earnings",
+        serviceFee: "Platform fee",
+        external: "External platforms",
+        pendingPayout: "Pending payout",
+      },
+      sections: {
+        ownedSettlement: "Fleet settlement",
+        platformSettlement: "Platform payout",
+        referenceOnly: "Reference only",
+        platformNote:
+          "Other platform amounts are for reference only; refer to that platform's payout.",
+        platformBreakdown: "Platform breakdown",
+        monthlyStatements: "Monthly statements",
+      },
+      statement: {
+        view: "View details",
+        close: "Hide details",
+        download: "Download statement",
+        loading: "Loading statement details…",
+        opening: "Refreshing and opening the download link…",
+        retry: "Reload details",
+        errorTitle: "Statement temporarily unavailable",
+        errorFallback:
+          "The statement could not be loaded. Reload and try again.",
+        listError:
+          "Monthly statements could not be read. Other earnings remain available.",
+        listRetry: "Reload monthly statements",
+        receipt: "Receipt number",
+        order: "Order",
+        gross: "Gross earnings",
+        fee: "Platform fee",
+        subsidy: "Subsidy",
+        net: "Net earnings",
+        lineItems: "Trip line items",
+        noLines: "This statement has no trip line items.",
+        reimbursement: "Reimbursement required",
+        missing:
+          "No statement is currently available to download. Reload the details and try again.",
+        expired: "The download link has expired. Reload and try again.",
+        unavailable:
+          "The download link is currently unavailable. Reload and try again.",
+        downloadError:
+          "The download link could not be opened. Please try again.",
+        downloadHint: "The download opens the currently valid statement link.",
+      },
+    },
+    shift: {
+      title: "Shift",
+      punchIn: "Clock in and go online",
+      punchOut: "Clock out and go offline",
+    },
+    settings: {
+      title: "Settings",
+      surname: {
+        label: "Surname (self-reported)",
+        placeholder: "Not provided; enter your surname",
+        help: "Compound and non-Chinese surnames are accepted and are not inferred from your full name. This information does not establish identity or legal verification. A saved surname cannot currently be cleared.",
+        errors: {
+          blank:
+            "A surname cannot contain only spaces. Leave it empty if you have not provided one.",
+          clear:
+            "A saved surname cannot be cleared. Keep the original value or enter the correct surname.",
+        },
+      },
+      sections: {
+        identity: "Driver identity",
+        emergency: "Emergency contact",
+        preferences: "Preferences",
+        bindings: "Platform account bindings",
+        misc: "Other",
+      },
+      utilityLabels: {
+        emergencyContact: "Emergency contact",
+        aboutDevice: "About this device",
+        viewEarnings: "View earnings",
+        logout: "Log out",
+      },
+    },
+    components: {
+      routeDisplay: {
+        eyebrow: "Trip route",
+        title: "Route information",
+        locked: "Route locked",
+        pickup: "Pickup",
+        dropoff: "Drop-off",
+        waypoint: "Waypoint",
+        noRouteData: "No route information is currently available.",
+        editRoute: "Edit route",
+      },
+      platformTaskBadge: {
+        ownedTitle: "Fleet dispatch",
+        ownedAuthority: "Local actions available",
+        forwardedTitlePrefix: "Platform-controlled · ",
+        forwardedAuthority: "Source platform rules apply",
+      },
+    },
+  } as const,
+  driverAuthStrings: {
+    states: {
+      not_provisioned: {
+        title: "Device not activated",
+        badge: "Not provisioned",
+        description:
+          "Connect to the fleet management system. Once activated, this device can receive dispatches and platform orders.",
+        action: "Register this device",
+      },
+      session_expired: {
+        title: "Device credentials expired",
+        badge: "Credentials expired",
+        description:
+          "Your sign-in has expired. Request a new registration code from your fleet to rebind this phone.",
+        action: "Rebind device",
+      },
+      device_revoked: {
+        title: "Device binding revoked",
+        badge: "Credentials revoked",
+        description:
+          "This phone has been logged out. Request a new registration code from your fleet; unsent completion photos will not be lost.",
+        action: "Register device again",
+      },
+      driver_suspended: {
+        title: "Driver account suspended",
+        badge: "Account suspended",
+        description:
+          "Your driver account is currently suspended or document review did not pass, so you cannot accept tasks. Contact your fleet.",
+        action: "Contact fleet administrator",
+      },
+    },
+    devices: {
+      title: "Device and identity binding",
+      subtitle:
+        "After logging out, you will need a new registration code from your fleet to sign in again.",
+      statusLabel: "Binding status",
+      issuedAtLabel: "Issued at",
+      rebindAction: "Rebind device",
+      revokeAction: "Log out and revoke device",
+      rebindModalTitle: "Rebind device",
+      rebindModalDesc:
+        "Enter a new registration code issued by your fleet to replace this device's connection credentials.",
+      offlineProofNotice:
+        "Logging out will not delete unsent completion photos.",
+    },
+  } as const,
+} as const satisfies DriverLocalizedResource<typeof driverStringResourcesZh>;
+
+export function getDriverStringResources(
+  locale: DriverLocale = "zh-TW",
+): DriverLocalizedResource<typeof driverStringResourcesZh> {
+  return locale === "en" ? driverStringResourcesEn : driverStringResourcesZh;
+}

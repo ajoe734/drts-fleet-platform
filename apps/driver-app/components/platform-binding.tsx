@@ -10,11 +10,19 @@ import { StatusChip } from "@/components/ui/StatusChip";
 import { Tokens } from "@/components/ui/tokens";
 import { formatDriverError, getDriverClient } from "@/lib/api-client";
 import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import {
   canReceiveOrders,
   deriveBlockingReasons,
   isRealPlatformPresence,
 } from "@/lib/platform-presence-view";
-import { driverStrings } from "@/lib/strings";
 
 interface PlatformBindingProps {
   showSectionTitle?: boolean;
@@ -35,12 +43,16 @@ function getPlatformDisplayName(record: PlatformPresenceRecord): string {
 export function PlatformBinding({
   showSectionTitle = true,
 }: PlatformBindingProps) {
+  const locale = useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
   const [presences, setPresences] = useState<PlatformPresenceRecord[]>([]);
   const [adapterStatuses, setAdapterStatuses] = useState<
     PlatformPresenceSummary["adapterStatuses"]
   >([]);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | (() => string) | null>(
+    null,
+  );
 
   useEffect(() => {
     let active = true;
@@ -53,8 +65,12 @@ export function PlatformBinding({
         setLoadError(null);
       } catch (error) {
         if (!active) return;
-        setLoadError(
-          `平台綁定資料暫時無法載入：${formatDriverError(error, "要求失敗")}`,
+        setLoadError(() => () =>
+          driverMessage("m1736", [
+            localizeDriverText(
+              formatDriverError(error, driverMessage("m1010")),
+            ),
+          ]),
         );
       } finally {
         if (active) setLoading(false);
@@ -70,7 +86,7 @@ export function PlatformBinding({
     return (
       <View style={styles.loadingRow}>
         <ActivityIndicator size="small" />
-        <Text style={styles.loadingText}>載入平台綁定中…</Text>
+        <Text style={styles.loadingText}>{driverMessage("m1455")}</Text>
       </View>
     );
   }
@@ -90,21 +106,27 @@ export function PlatformBinding({
       };
     })
     .sort((left, right) =>
-      left.displayName.localeCompare(right.displayName, "zh-TW"),
+      left.displayName.localeCompare(
+        right.displayName,
+        getDriverLocaleTag(locale),
+      ),
     );
 
   return (
     <View>
       {showSectionTitle ? (
-        <Text style={styles.sectionTitle}>平台帳號綁定</Text>
+        <Text style={styles.sectionTitle}>{driverMessage("m0351")}</Text>
       ) : null}
 
       {loadError ? (
-        <ErrorBanner message={loadError} style={styles.errorBanner} />
+        <ErrorBanner
+          message={localizeDriverText(loadError)}
+          style={styles.errorBanner}
+        />
       ) : null}
 
       {rows.length === 0 && !loadError ? (
-        <Text style={styles.emptyText}>目前沒有綁定外部平台。</Text>
+        <Text style={styles.emptyText}>{driverMessage("m1737")}</Text>
       ) : null}
 
       {rows.map(({ record, displayName, canReceive, reasons }) => (
@@ -112,12 +134,16 @@ export function PlatformBinding({
           <View style={styles.bindingHeader}>
             <Text style={styles.bindingName}>{displayName}</Text>
             <StatusChip
-              label={canReceive ? "可接單" : "暫停接單"}
+              label={
+                canReceive ? driverMessage("m0260") : driverMessage("m1535")
+              }
               variant={canReceive ? "success" : "warning"}
             />
           </View>
           {reasons.length > 0 ? (
-            <Text style={styles.bindingReasons}>{reasons.join("、")}</Text>
+            <Text style={styles.bindingReasons}>
+              {reasons.join(driverMessage("m1739"))}
+            </Text>
           ) : null}
         </View>
       ))}

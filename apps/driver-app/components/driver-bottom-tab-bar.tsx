@@ -1,3 +1,5 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { localizeDriverText } from "@/lib/locale-presentation";
 import React from "react";
 import {
   Platform,
@@ -54,6 +56,7 @@ export interface DriverBottomTabBarProps {
 }
 
 export function DriverBottomTabBar(props: DriverBottomTabBarProps) {
+  useDriverLocale();
   const insetsFallback = useSafeAreaInsets();
   const bottomInset = props.insets?.bottom ?? insetsFallback.bottom ?? 0;
 
@@ -121,7 +124,7 @@ export function DriverBottomTabBar(props: DriverBottomTabBarProps) {
             key={tab.key}
             accessibilityRole="tab"
             accessibilityState={{ selected: isActive }}
-            accessibilityLabel={tab.accessibilityLabel}
+            accessibilityLabel={localizeDriverText(tab.accessibilityLabel)}
             testID={tab.testID}
             onPress={() => handlePress(tab)}
             style={({ pressed }) => [
@@ -130,7 +133,9 @@ export function DriverBottomTabBar(props: DriverBottomTabBarProps) {
             ]}
           >
             <Ionicons name={iconName} size={22} color={color} />
-            <Text style={[styles.tabLabel, { color }]}>{tab.title}</Text>
+            <Text style={[styles.tabLabel, { color }]}>
+              {localizeDriverText(tab.title)}
+            </Text>
           </Pressable>
         );
       })}

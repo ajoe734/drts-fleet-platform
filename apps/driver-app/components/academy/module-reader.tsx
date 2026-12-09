@@ -9,6 +9,11 @@ import {
 } from "react-native";
 import { Tokens } from "@/components/ui/tokens";
 import { ActionButton } from "@/components/ui/ActionButton";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
 import {
   ACADEMY_NO_QUIZ_HINT,
   formatCategoryLabel,
@@ -38,6 +43,7 @@ export function ModuleReader({
   onOpenMaterial,
   onMaterialOpened,
 }: ModuleReaderProps) {
+  useDriverLocale();
   const [selectedModuleId, setSelectedModuleId] = useState<string>(
     course.modules[0]?.moduleId ?? "",
   );
@@ -162,7 +168,9 @@ export function ModuleReader({
             </View>
             {course.isRequired && (
               <View style={styles.requiredBadge}>
-                <Text style={styles.requiredText}>必修</Text>
+                <Text style={styles.requiredText}>
+                  {driverMessage("m0374")}
+                </Text>
               </View>
             )}
           </View>
@@ -174,8 +182,8 @@ export function ModuleReader({
         <View style={styles.requirementBanner} testID="academy-completion-rule">
           <Text style={styles.requirementText}>
             {course.questions.length > 0
-              ? `完訓標準：測驗成績需達 ${course.passingScore} 分（含）以上方可認證`
-              : ACADEMY_NO_QUIZ_HINT}
+              ? driverMessage("m1717", [course.passingScore])
+              : localizeDriverText(ACADEMY_NO_QUIZ_HINT)}
           </Text>
         </View>
       </View>
@@ -183,7 +191,7 @@ export function ModuleReader({
       {/* Module Selector */}
       <View style={styles.sectionHeader}>
         <Text style={styles.sectionTitle}>
-          教學單元教材 ({course.modules.length})
+          {driverMessage("m1719", [course.modules.length])}
         </Text>
       </View>
 
@@ -194,7 +202,7 @@ export function ModuleReader({
             <Pressable
               key={mod.moduleId}
               accessibilityRole="button"
-              accessibilityLabel={`選擇單元 ${idx + 1} ${mod.title}`}
+              accessibilityLabel={driverMessage("m1616", [idx + 1, mod.title])}
               accessibilityState={{ selected: isSelected }}
               testID={`academy-module-select-${mod.moduleId}`}
               style={[
@@ -205,7 +213,9 @@ export function ModuleReader({
             >
               <View style={styles.moduleItemHeader}>
                 <View style={styles.moduleNumberBadge}>
-                  <Text style={styles.moduleNumberText}>單元 {idx + 1}</Text>
+                  <Text style={styles.moduleNumberText}>
+                    {driverMessage("m1720", [idx + 1])}
+                  </Text>
                 </View>
                 <View style={styles.moduleTypeBadge}>
                   <Text style={styles.moduleTypeText}>
@@ -213,7 +223,7 @@ export function ModuleReader({
                   </Text>
                 </View>
                 <Text style={styles.durationText}>
-                  {mod.durationMinutes} 分鐘
+                  {driverMessage("m0024", [mod.durationMinutes])}
                 </Text>
               </View>
               <Text style={styles.moduleTitle}>{mod.title}</Text>
@@ -242,7 +252,9 @@ export function ModuleReader({
               style={styles.unavailableCard}
               testID="academy-material-unavailable"
             >
-              <Text style={styles.unavailableTitle}>教材資源無法使用</Text>
+              <Text style={styles.unavailableTitle}>
+                {driverMessage("m1193")}
+              </Text>
               <Text style={styles.unavailableReason}>{resolution.reason}</Text>
               <Pressable
                 accessibilityRole="button"
@@ -275,8 +287,11 @@ export function ModuleReader({
             >
               <Text style={styles.resourceHeading}>
                 {selectedModule.type === "video"
-                  ? `教學影片資源（時長 ${selectedModule.durationMinutes} 分鐘）`
-                  : `${getModuleTypeLabel(selectedModule.type)}資源（時長 ${selectedModule.durationMinutes} 分鐘）`}
+                  ? driverMessage("m1196", [selectedModule.durationMinutes])
+                  : driverMessage("m0068", [
+                      getModuleTypeLabel(selectedModule.type),
+                      selectedModule.durationMinutes,
+                    ])}
               </Text>
 
               {isCurrentModuleOpened && activeSession ? (
@@ -285,7 +300,7 @@ export function ModuleReader({
                   testID="academy-material-active-session"
                 >
                   <Text style={styles.activeSessionStatus}>
-                    {activeSession.statusLabel}
+                    {localizeDriverText(activeSession.statusLabel)}
                   </Text>
                   {activeSession.contentBody ? (
                     <Text
@@ -307,18 +322,24 @@ export function ModuleReader({
                   style={styles.errorBanner}
                   testID="academy-material-error"
                 >
-                  <Text style={styles.errorTitle}>教材開啟失敗</Text>
-                  <Text style={styles.errorBody}>{openError}</Text>
+                  <Text style={styles.errorTitle}>
+                    {driverMessage("m1190")}
+                  </Text>
+                  <Text style={styles.errorBody}>
+                    {localizeDriverText(openError)}
+                  </Text>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="重試開啟教材"
+                    accessibilityLabel={driverMessage("m1041")}
                     accessibilityState={{ disabled: isOpening }}
                     disabled={isOpening}
                     onPress={() => void handleOpenMaterial()}
                     style={styles.retryButton}
                     testID="academy-material-retry"
                   >
-                    <Text style={styles.retryButtonText}>重試開啟教材</Text>
+                    <Text style={styles.retryButtonText}>
+                      {driverMessage("m1041")}
+                    </Text>
                   </Pressable>
                 </View>
               ) : null}
@@ -350,7 +371,7 @@ export function ModuleReader({
                 ) : null}
                 <Text style={styles.materialActionButtonText}>
                   {isOpening
-                    ? "正在開啟教材..."
+                    ? driverMessage("m0434")
                     : isCurrentModuleOpened
                       ? resolution.reopenLabel
                       : resolution.actionLabel}
@@ -361,7 +382,7 @@ export function ModuleReader({
         </View>
       ) : (
         <View style={styles.unavailableCard} testID="academy-material-empty">
-          <Text style={styles.unavailableTitle}>本課程目前尚無教材單元</Text>
+          <Text style={styles.unavailableTitle}>{driverMessage("m0418")}</Text>
         </View>
       )}
 
@@ -369,7 +390,7 @@ export function ModuleReader({
       {course.questions.length > 0 ? (
         <View style={styles.actionContainer}>
           <ActionButton
-            title={`開始測驗 (${course.questions.length} 題)`}
+            title={driverMessage("m1361", [course.questions.length])}
             variant="primary"
             onPress={onStartQuiz}
           />

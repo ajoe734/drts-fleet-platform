@@ -18,6 +18,7 @@ import { BottomActionBar } from "@/components/ui/BottomActionBar";
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { FormField } from "@/components/ui/FormField";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { StatusChip, type StatusChipVariant } from "@/components/ui/StatusChip";
 import { Tokens } from "@/components/ui/tokens";
 import {
@@ -35,12 +36,21 @@ import {
 } from "@/lib/api-client";
 import { resetDriverAppToOnboarding } from "@/lib/driver-identity-routing";
 import {
-  driverAuthStrings,
-  driverRouteTitles,
-  driverSaveStatusLabels,
-  driverStrings,
-  driverWorkforceStrings,
-} from "@/lib/strings";
+  commitDriverLocaleRecord,
+  getDriverLocale,
+  getDriverLocaleOwnerGeneration,
+  getDriverLocaleSnapshot,
+  resolveDriverLocale,
+} from "@/lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getDriverStringResources } from "@/lib/strings";
 import {
   DEFAULT_PROFILE_VALUES,
   DEFAULT_SETTINGS_VALUES,
@@ -59,14 +69,6 @@ import {
   type SettingsFormValues,
 } from "@/lib/settings-form";
 
-const LOGOUT_CONFIRM_MESSAGE = "登出後需要重新完成裝置配置，確定要繼續嗎？";
-// Logging out deletes an SOS that has not reached the server (see
-// lib/api-client), so the driver is told before confirming.
-const LOGOUT_UNDELIVERED_SOS_WARNING =
-  "還有一筆 SOS 沒有送到派車台。登出後這筆 SOS 會被刪除。請先直接打電話聯絡派車台；有立即危險請撥 110 或 119。";
-// When the phone cannot tell in time, warn anyway rather than stay silent.
-const LOGOUT_UNKNOWN_SOS_WARNING =
-  "無法確認是否還有 SOS 沒有送到派車台。如果有，登出後會被刪除。請先直接打電話聯絡派車台；有立即危險請撥 110 或 119。";
 // The logout prompt waits for the stored SOS at most this long.
 const LOGOUT_SOS_CHECK_LIMIT_MS = 1_500;
 
@@ -88,24 +90,25 @@ async function checkSosBeforeLogout(): Promise<SignedInDriverSosState> {
 }
 
 function logoutPrompt(sos: SignedInDriverSosState) {
+  const confirmMessage = driverMessage("m1309");
   switch (sos) {
     case "undelivered":
       return {
-        title: "SOS 尚未送達",
-        message: `${LOGOUT_UNDELIVERED_SOS_WARNING}\n\n${LOGOUT_CONFIRM_MESSAGE}`,
+        title: driverMessage("m1774"),
+        message: `${driverMessage("m1772")}\n\n${confirmMessage}`,
       };
     case "unknown":
       return {
-        title: "登出裝置",
-        message: `${LOGOUT_UNKNOWN_SOS_WARNING}\n\n${LOGOUT_CONFIRM_MESSAGE}`,
+        title: driverMessage("m1310"),
+        message: `${driverMessage("m1773")}\n\n${confirmMessage}`,
       };
     default:
-      return { title: "登出裝置", message: LOGOUT_CONFIRM_MESSAGE };
+      return { title: driverMessage("m1310"), message: confirmMessage };
   }
 }
 
 function toErrorMessage(error: unknown): string {
-  return formatDriverError(error, "要求失敗");
+  return localizeDriverText(formatDriverError(error, driverMessage("m1010")));
 }
 
 function formatSectionList(labels: string[]): string {
@@ -113,9 +116,12 @@ function formatSectionList(labels: string[]): string {
     return labels[0] ?? "";
   }
   if (labels.length === 2) {
-    return `${labels[0]}和${labels[1]}`;
+    return driverMessage("m0067", [labels[0], labels[1]]);
   }
-  return `${labels.slice(0, -1).join("、")}和${labels.at(-1)}`;
+  return driverMessage("m0067", [
+    labels.slice(0, -1).join(getDriverLocale() === "en" ? ", " : "、"),
+    labels.at(-1),
+  ]);
 }
 
 interface SaveStatusDescriptor {
@@ -124,6 +130,7 @@ interface SaveStatusDescriptor {
 }
 
 function describeSaveStatus(state: SaveState): SaveStatusDescriptor {
+  const { driverSaveStatusLabels } = getDriverStringResources(getDriverLocale());
   switch (state) {
     case "saving":
       return driverSaveStatusLabels.saving;
@@ -242,6 +249,13 @@ function UtilityRow({
 }
 
 export default function SettingsScreen() {
+  const locale = useDriverLocale();
+  const {
+    driverAuthStrings,
+    driverRouteTitles,
+    driverStrings,
+    driverWorkforceStrings,
+  } = useDriverStringResources();
   const router = useRouter();
   const [identityReady, setIdentityReady] = useState(isDriverIdentityHydrated);
   const isProvisioned = identityReady && isDriverIdentityProvisioned();
@@ -249,8 +263,12 @@ export default function SettingsScreen() {
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | (() => string) | null>(
+    null,
+  );
+  const [saveError, setSaveError] = useState<string | (() => string) | null>(
+    null,
+  );
   const [lastResult, setLastResult] = useState<"success" | "error" | null>(
     null,
   );
@@ -275,7 +293,7 @@ export default function SettingsScreen() {
     let cancelled = false;
     initializeDriverIdentity()
       .catch((identityError: unknown) => {
-        if (!cancelled) setLoadError(toErrorMessage(identityError));
+        if (!cancelled) setLoadError(() => () => toErrorMessage(identityError));
       })
       .finally(() => {
         if (!cancelled) setIdentityReady(true);
@@ -306,6 +324,7 @@ export default function SettingsScreen() {
     const client = getDriverClient();
 
     const loadAll = async () => {
+      const localeAtRead = getDriverLocaleSnapshot();
       const [settingsResult, profileResult] = await Promise.allSettled([
         client.getDriverSettings(driverId),
         client.getDriverProfile(),
@@ -328,7 +347,7 @@ export default function SettingsScreen() {
 
       if (!isActive) return;
 
-      const failures: string[] = [];
+      const failures: Array<() => string> = [];
 
       if (settingsResult.status === "fulfilled") {
         const next = settingsValuesFromRecord(
@@ -337,8 +356,16 @@ export default function SettingsScreen() {
         setSettingsValues(next);
         setInitialSettings(next);
         setSettingsLoaded(true);
+        if (
+          getDriverLocaleSnapshot().revision === localeAtRead.revision &&
+          isDriverIdentityProvisioned() &&
+          getDriverId() === driverId
+        ) {
+          commitDriverLocaleRecord(settingsResult.value, driverId);
+        }
       } else {
-        failures.push(`偏好設定（${toErrorMessage(settingsResult.reason)}）`);
+        const reason = settingsResult.reason;
+        failures.push(() => driverMessage("m1134", [toErrorMessage(reason)]));
       }
 
       if (profileResult.status === "fulfilled") {
@@ -349,12 +376,15 @@ export default function SettingsScreen() {
         setInitialProfile(next);
         setProfileLoaded(true);
       } else {
-        failures.push(`個人資料（${toErrorMessage(profileResult.reason)}）`);
+        const reason = profileResult.reason;
+        failures.push(() => driverMessage("m1051", [toErrorMessage(reason)]));
       }
 
       if (failures.length > 0) {
-        setLoadError(
-          `已使用可用資料。無法載入 ${formatSectionList(failures)}。`,
+        setLoadError(() => () =>
+          driverMessage("m0137", [
+            formatSectionList(failures.map((entry) => entry())),
+          ]),
         );
       } else {
         setLoadError(null);
@@ -383,9 +413,7 @@ export default function SettingsScreen() {
   const hasValidation =
     (settingsLoaded && hasErrors(settingsErrors)) ||
     (profileLoaded && hasErrors(profileErrors));
-  const validationMessage = hasValidation
-    ? "請先修正標示欄位後再儲存設定。"
-    : null;
+  const validationMessage = hasValidation ? driverMessage("m1565") : null;
 
   const saveState = deriveSaveState({
     saving,
@@ -394,7 +422,8 @@ export default function SettingsScreen() {
     lastResult,
   });
   const saveStatus = describeSaveStatus(saveState);
-  const profileInitial = profileValues.profileName.trim().charAt(0) || "司";
+  const profileInitial =
+    profileValues.profileName.trim().charAt(0) || (locale === "en" ? "D" : "司");
   const identitySummary = profileValues.profilePhone.trim();
 
   const updateSettings = (patch: Partial<SettingsFormValues>) => {
@@ -425,13 +454,19 @@ export default function SettingsScreen() {
     setSaving(true);
     setSaveError(null);
     const client = getDriverClient();
+    const ownerAtSave = getDriverLocaleOwnerGeneration();
 
-    const tasks: Array<Promise<{ section: string }>> = [];
+    const tasks: Array<
+      Promise<{ section: "settings" | "profile"; record?: unknown }>
+    > = [];
     if (settingsDirty) {
       tasks.push(
         client
-          .updateDriverSettings(driverId, buildSettingsCommand(settingsValues))
-          .then(() => ({ section: "偏好設定" })),
+          .updateDriverSettings(
+            driverId,
+            buildSettingsCommand(settingsValues, initialSettings),
+          )
+          .then((record) => ({ section: "settings" as const, record })),
       );
     }
     if (profileDirty) {
@@ -440,7 +475,7 @@ export default function SettingsScreen() {
           .updateDriverProfile(
             buildProfileCommand(profileValues, initialProfile),
           )
-          .then(() => ({ section: "個人資料" })),
+          .then(() => ({ section: "profile" as const })),
       );
     }
 
@@ -456,47 +491,75 @@ export default function SettingsScreen() {
         }
       }
 
-      const saved: string[] = [];
-      const failed: string[] = [];
+      const saved: Array<"settings" | "profile"> = [];
+      const failed: Array<{ section: "settings" | "profile"; reason: unknown }> =
+        [];
+      let savedSettingsRecord: unknown;
 
       results.forEach((entry, index) => {
-        const isSettingsTask = settingsDirty && index === 0;
-        const sectionLabel = isSettingsTask ? "偏好設定" : "個人資料";
+        const section: "settings" | "profile" =
+          settingsDirty && index === 0 ? "settings" : "profile";
         if (entry.status === "fulfilled") {
           saved.push(entry.value.section);
+          if (entry.value.section === "settings") {
+            savedSettingsRecord = entry.value.record;
+          }
         } else {
-          failed.push(`${sectionLabel}（${toErrorMessage(entry.reason)}）`);
+          failed.push({ section, reason: entry.reason });
         }
       });
 
-      if (saved.includes("偏好設定")) {
+      if (saved.includes("settings")) {
         setInitialSettings(settingsValues);
+        if (
+          getDriverLocaleOwnerGeneration() === ownerAtSave &&
+          isDriverIdentityProvisioned() &&
+          getDriverId() === driverId
+        ) {
+          commitDriverLocaleRecord(savedSettingsRecord, driverId);
+        }
       }
-      if (saved.includes("個人資料")) {
+      if (saved.includes("profile")) {
         setInitialProfile(profileValues);
       }
 
+      const formatSectionName = (section: "settings" | "profile") =>
+        section === "settings"
+          ? driverMessage("m1133")
+          : driverMessage("m1049");
+      const formatFailureEntry = (entry: {
+        section: "settings" | "profile";
+        reason: unknown;
+      }) =>
+        entry.section === "settings"
+          ? driverMessage("m1134", [toErrorMessage(entry.reason)])
+          : driverMessage("m1051", [toErrorMessage(entry.reason)]);
+
       if (failed.length === 0) {
         setLastResult("success");
-        Alert.alert("儲存成功", "設定已成功儲存。");
+        Alert.alert(driverMessage("m1623"), driverMessage("m1220"));
         return;
       }
 
       if (saved.length === 0) {
         setLastResult("error");
-        setSaveError(`無法儲存 ${formatSectionList(failed)}。`);
-        Alert.alert("儲存失敗", `無法儲存 ${formatSectionList(failed)}。`);
+        const buildMessage = () =>
+          driverMessage("m1303", [
+            formatSectionList(failed.map(formatFailureEntry)),
+          ]);
+        setSaveError(() => buildMessage);
+        Alert.alert(driverMessage("m1622"), buildMessage());
         return;
       }
 
       setLastResult("error");
-      setSaveError(
-        `已儲存 ${formatSectionList(saved)}。無法儲存 ${formatSectionList(failed)}。`,
-      );
-      Alert.alert(
-        "部分儲存成功",
-        `已儲存 ${formatSectionList(saved)}。無法儲存 ${formatSectionList(failed)}。`,
-      );
+      const buildPartialMessage = () =>
+        driverMessage("m0194", [
+          formatSectionList(saved.map(formatSectionName)),
+          formatSectionList(failed.map(formatFailureEntry)),
+        ]);
+      setSaveError(() => buildPartialMessage);
+      Alert.alert(driverMessage("m1250"), buildPartialMessage());
     } finally {
       setSaving(false);
     }
@@ -505,9 +568,9 @@ export default function SettingsScreen() {
   const handleLogout = async () => {
     const prompt = logoutPrompt(await checkSosBeforeLogout());
     Alert.alert(prompt.title, prompt.message, [
-      { text: "取消", style: "cancel" },
+      { text: driverMessage("m0839"), style: "cancel" },
       {
-        text: "登出",
+        text: driverMessage("m1307"),
         style: "destructive",
         onPress: async () => {
           await revokeDriverDeviceBinding();
@@ -527,7 +590,7 @@ export default function SettingsScreen() {
         <PageHeader title={driverStrings.settings.title} />
         <View style={styles.center}>
           <ActivityIndicator size="large" color={Tokens.colors.primary} />
-          <Text style={styles.loadingLabel}>載入設定中…</Text>
+          <Text style={styles.loadingLabel}>{driverMessage("m1461")}</Text>
         </View>
       </AppScreen>
     );
@@ -543,12 +606,12 @@ export default function SettingsScreen() {
             <ActionButton
               title={
                 saving
-                  ? "正在儲存…"
+                  ? driverMessage("m0439")
                   : hasValidation
-                    ? "請先修正欄位"
+                    ? driverMessage("m1566")
                     : dirty
-                      ? "儲存設定"
-                      : "目前無變更"
+                      ? driverMessage("m1624")
+                      : driverMessage("m0522")
               }
               icon={saving ? undefined : "save-outline"}
               onPress={handleSave}
@@ -560,18 +623,20 @@ export default function SettingsScreen() {
         }
       >
         <View style={styles.heroHeader}>
-          <Text style={styles.screenTitle}>設定</Text>
-          <Text style={styles.screenSubtitle}>
-            個人資料、偏好設定與手機登入
-          </Text>
+          <Text style={styles.screenTitle}>{driverStrings.settings.title}</Text>
+          <Text style={styles.screenSubtitle}>{driverMessage("m1775")}</Text>
         </View>
 
         <View style={styles.content}>
-          {loadError ? <ErrorBanner message={loadError} /> : null}
+          {loadError ? (
+            <ErrorBanner message={localizeDriverText(loadError)} />
+          ) : null}
           {validationMessage ? (
             <ErrorBanner message={validationMessage} />
           ) : null}
-          {saveError ? <ErrorBanner message={saveError} /> : null}
+          {saveError ? (
+            <ErrorBanner message={localizeDriverText(saveError)} />
+          ) : null}
 
           <FormSection
             title={driverWorkforceStrings.sectionTitle}
@@ -588,8 +653,8 @@ export default function SettingsScreen() {
           </FormSection>
 
           <FormSection
-            title="司機身份"
-            description="維持最新的聯絡方式以便派遣與行政聯繫。"
+            title={driverMessage("m0279")}
+            description={driverMessage("m1481")}
           >
             <View style={styles.profileHeroCard}>
               <View style={styles.profileAvatar}>
@@ -597,10 +662,10 @@ export default function SettingsScreen() {
               </View>
               <View style={styles.profileIdentityBlock}>
                 <Text style={styles.profileName}>
-                  {profileValues.profileName.trim() || "尚未填寫司機姓名"}
+                  {profileValues.profileName.trim() || driverMessage("m0865")}
                 </Text>
                 <Text style={styles.profileMeta}>
-                  {identitySummary || "尚未填寫電話"}
+                  {identitySummary || driverMessage("m1776")}
                 </Text>
               </View>
               <StatusChip
@@ -611,11 +676,11 @@ export default function SettingsScreen() {
             </View>
 
             <FormField
-              label="姓名"
+              label={driverMessage("m0842")}
               value={profileValues.profileName}
               onChangeText={(value) => updateProfile({ profileName: value })}
-              placeholder="司機姓名"
-              error={profileErrors.profileName}
+              placeholder={driverMessage("m0280")}
+              error={localizeDriverText(profileErrors.profileName)}
               editable={profileLoaded && !saving}
             />
             <FormField
@@ -636,75 +701,93 @@ export default function SettingsScreen() {
               editable={profileLoaded && !saving}
             />
             <FormField
-              label="電話"
+              label={driverMessage("m1466")}
               value={profileValues.profilePhone}
               onChangeText={(value) => updateProfile({ profilePhone: value })}
               placeholder="+886-900-000-000"
               keyboardType="phone-pad"
-              error={profileErrors.profilePhone}
+              error={localizeDriverText(profileErrors.profilePhone)}
               editable={profileLoaded && !saving}
             />
             <FormField
-              label="電子郵件"
+              label={driverMessage("m1464")}
               value={profileValues.profileEmail}
               onChangeText={(value) => updateProfile({ profileEmail: value })}
               placeholder="driver@example.com"
               keyboardType="email-address"
               autoCapitalize="none"
-              error={profileErrors.profileEmail}
+              error={localizeDriverText(profileErrors.profileEmail)}
               editable={profileLoaded && !saving}
             />
           </FormSection>
 
           <FormSection
-            title="緊急聯絡人"
-            description="緊急情況時平台會優先聯絡此人；任一欄位填寫後姓名與電話為必填。"
+            title={driverMessage("m1487")}
+            description={driverMessage("m1486")}
           >
             <FormField
-              label="聯絡人姓名"
+              label={driverMessage("m1632")}
               value={profileValues.emergencyName}
               onChangeText={(value) => updateProfile({ emergencyName: value })}
-              placeholder="緊急聯絡人姓名"
-              error={profileErrors.emergencyName}
+              placeholder={driverMessage("m1488")}
+              error={localizeDriverText(profileErrors.emergencyName)}
               editable={profileLoaded && !saving}
             />
             <FormField
-              label="聯絡人電話"
+              label={driverMessage("m1633")}
               value={profileValues.emergencyPhone}
               onChangeText={(value) => updateProfile({ emergencyPhone: value })}
               placeholder="+886-900-000-001"
               keyboardType="phone-pad"
-              error={profileErrors.emergencyPhone}
+              error={localizeDriverText(profileErrors.emergencyPhone)}
               editable={profileLoaded && !saving}
             />
             <FormField
-              label="關係"
+              label={driverMessage("m1664")}
               value={profileValues.emergencyRelationship}
               onChangeText={(value) =>
                 updateProfile({ emergencyRelationship: value })
               }
-              placeholder="配偶、兄弟姐妹、父母…"
+              placeholder={driverMessage("m1128")}
               editable={profileLoaded && !saving}
             />
           </FormSection>
 
-          <FormSection title="偏好設定" description="調整接單範圍與通知。">
+          <FormSection
+            title={driverMessage("m1133")}
+            description={driverMessage("m1777")}
+          >
+            <View style={styles.languageField}>
+              <Text style={styles.languageLabel}>{driverMessage("m0209")}</Text>
+              <SegmentedControl
+                options={[
+                  { label: "繁體中文", value: "zh-TW" },
+                  { label: "English", value: "en" },
+                ]}
+                selectedValue={resolveDriverLocale(settingsValues.language)}
+                onValueChange={(value: string) => {
+                  if (settingsLoaded && !saving) {
+                    updateSettings({ language: value });
+                  }
+                }}
+              />
+            </View>
             <FormField
-              label="最大接單範圍（公里）"
+              label={driverMessage("m1254")}
               value={settingsValues.maxAcceptRadius}
               onChangeText={(value) =>
                 updateSettings({ maxAcceptRadius: value })
               }
-              placeholder="例如：10"
+              placeholder={driverMessage("m0826")}
               keyboardType="numeric"
-              error={settingsErrors.maxAcceptRadius}
-              helpText="留白代表不限制；最大可設定到 200 公里。"
+              error={localizeDriverText(settingsErrors.maxAcceptRadius)}
+              helpText={driverMessage("m1096")}
               editable={settingsLoaded && !saving}
             />
             <View style={styles.switchCard}>
               <SwitchRow
-                label="通知"
-                description="關閉後將不會收到任務指派與行政通知。"
+                label={driverMessage("m1237")}
+                description={driverMessage("m1666")}
                 value={settingsValues.notificationsEnabled}
                 onValueChange={(value) =>
                   updateSettings({ notificationsEnabled: value })
@@ -713,8 +796,8 @@ export default function SettingsScreen() {
               />
               <View style={styles.switchDivider} />
               <SwitchRow
-                label="自動接單（全平台）"
-                description="開啟後，所有已綁定平台符合條件的派單都會自動接受；外部平台仍依該平台自己的接單規則。"
+                label={driverMessage("m0665")}
+                description={driverMessage("m1778")}
                 value={settingsValues.autoAcceptEnabled}
                 onValueChange={(value) =>
                   updateSettings({ autoAcceptEnabled: value })
@@ -731,8 +814,8 @@ export default function SettingsScreen() {
             {/* No rebind button: /onboarding shows the home screen while this
                 phone is signed in, so signing out is the way to rebind. */}
             <ActionButton
-              accessibilityHint="撤銷此裝置的司機綁定並登出"
-              accessibilityLabel="登出並撤銷裝置"
+              accessibilityHint={driverMessage("m1529")}
+              accessibilityLabel={driverMessage("m1308")}
               icon="trash-outline"
               onPress={handleLogout}
               title={driverAuthStrings.devices.revokeAction}
@@ -744,15 +827,15 @@ export default function SettingsScreen() {
           </FormSection>
 
           {/* Read-only: the fleet binds external platform accounts. */}
-          <FormSection title="平台帳號綁定">
+          <FormSection title={driverMessage("m0351")}>
             <PlatformBinding showSectionTitle={false} />
           </FormSection>
 
-          <FormSection title="其他">
+          <FormSection title={driverMessage("m0832")}>
             <View style={styles.utilityCard}>
               <UtilityRow
-                label="查看收益"
-                detail="前往收益與月結摘要"
+                label={driverMessage("m0988")}
+                detail={driverMessage("m0936")}
                 onPress={() => router.push("/earnings")}
               />
             </View>
@@ -910,5 +993,14 @@ const styles = StyleSheet.create({
     ...Tokens.type.small,
     color: Tokens.colors.textMuted,
     marginTop: Tokens.spacing.xs,
+  },
+  languageField: {
+    gap: Tokens.spacing.xs,
+    marginBottom: Tokens.spacing.sm,
+  },
+  languageLabel: {
+    ...Tokens.type.label,
+    color: Tokens.colors.textStrong,
+    fontWeight: "600",
   },
 });

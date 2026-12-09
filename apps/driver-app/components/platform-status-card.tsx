@@ -1,3 +1,4 @@
+import { driverMessage } from "@/lib/locale-presentation";
 import type {
   PlatformPresenceAdapterStatusRecord,
   PlatformPresenceRecord,
@@ -23,7 +24,7 @@ export interface PlatformHealthAssessment {
 
 function getTokenExpiryInfo(tokenExpiresAt: string | null): TokenExpiryInfo {
   if (!tokenExpiresAt) {
-    return { label: "未設定到期時間", urgency: "safe" };
+    return { label: driverMessage("m0394"), urgency: "safe" };
   }
 
   const now = new Date().getTime();
@@ -31,26 +32,29 @@ function getTokenExpiryInfo(tokenExpiresAt: string | null): TokenExpiryInfo {
   const remainingMs = expiresAt - now;
 
   if (remainingMs <= 0) {
-    return { label: "已到期", urgency: "expired" };
+    return { label: driverMessage("m0138"), urgency: "expired" };
   }
 
   const remainingMinutes = Math.max(0, Math.floor(remainingMs / 60000));
   const remainingHours = Math.floor(remainingMinutes / 60);
 
   if (remainingHours < 1) {
-    return { label: `剩餘 ${remainingMinutes} 分鐘`, urgency: "urgent" };
+    return {
+      label: driverMessage("m1269", [remainingMinutes]),
+      urgency: "urgent",
+    };
   }
 
   if (remainingHours < 24) {
     return {
-      label: `剩餘 ${remainingHours} 小時 ${remainingMinutes % 60} 分鐘`,
+      label: driverMessage("m1268", [remainingHours, remainingMinutes % 60]),
       urgency: "warning",
     };
   }
 
   const remainingDays = Math.floor(remainingHours / 24);
   return {
-    label: `剩餘 ${remainingDays} 天 ${remainingHours % 24} 小時`,
+    label: driverMessage("m1270", [remainingDays, remainingHours % 24]),
     urgency: "safe",
   };
 }
@@ -59,16 +63,16 @@ function getAdapterLabel(
   adapterStatus?: PlatformPresenceAdapterStatusRecord | null,
 ) {
   if (!adapterStatus || adapterStatus.status === "unknown") {
-    return "尚未取得健康狀態";
+    return driverMessage("m0854");
   }
 
   switch (adapterStatus.status) {
     case "healthy":
-      return "連線正常";
+      return driverMessage("m1245");
     case "degraded":
-      return adapterStatus.blockingReason ?? "平台連線異常";
+      return adapterStatus.blockingReason ?? driverMessage("m0354");
     default:
-      return adapterStatus.blockingReason ?? "平台轉接服務中斷";
+      return adapterStatus.blockingReason ?? driverMessage("m0369");
   }
 }
 
@@ -97,35 +101,39 @@ export function assessPlatformHealth(
   const blockers: string[] = [];
 
   if (!record.accountId) {
-    blockers.push("尚未綁定帳號");
+    blockers.push(driverMessage("m0872"));
   }
   if (record.status !== "online") {
-    blockers.push("目前為離線狀態");
+    blockers.push(driverMessage("m0504"));
   }
   if (tokenInfo.urgency === "expired") {
-    blockers.push("平台憑證已到期");
+    blockers.push(driverMessage("m0366"));
   }
   if (record.reauthRequired) {
-    blockers.push("需要重新驗證");
+    blockers.push(driverMessage("m1508"));
   }
   if (record.eligibility === "pending") {
-    blockers.push("資格仍在審核");
+    blockers.push(driverMessage("m1435"));
   }
   if (record.eligibility === "ineligible") {
-    blockers.push("資格已被限制");
+    blockers.push(driverMessage("m1434"));
   }
   if (adapterStatus?.status === "degraded") {
-    blockers.push("平台轉接器降級");
+    blockers.push(driverMessage("m0372"));
   }
   if (adapterStatus?.status === "down") {
-    blockers.push("平台轉接器中斷");
+    blockers.push(driverMessage("m0371"));
   }
 
   const canReceiveOrders = blockers.length === 0;
   const attentionOnly =
     !canReceiveOrders &&
     blockers.every((reason) =>
-      ["需要重新驗證", "資格仍在審核", "平台轉接器降級"].includes(reason),
+      [
+        driverMessage("m1508"),
+        driverMessage("m1435"),
+        driverMessage("m0372"),
+      ].includes(reason),
     );
 
   const statusTone = canReceiveOrders
@@ -140,16 +148,16 @@ export function assessPlatformHealth(
     canReceiveOrders,
     blockers,
     statusLabel: canReceiveOrders
-      ? "可接單"
+      ? driverMessage("m0260")
       : attentionOnly
-        ? "需要處理"
-        : "不可接單",
+        ? driverMessage("m1509")
+        : driverMessage("m0198"),
     statusTone,
     adapterLabel: getAdapterLabel(adapterStatus),
     adapterTone: getAdapterTone(adapterStatus),
     readinessLabel: canReceiveOrders
-      ? "目前可以接收該平台訂單"
-      : `目前無法接單：${blockers.join("、")}`,
+      ? driverMessage("m0457")
+      : driverMessage("m0515", [blockers.join(driverMessage("m1739"))]),
     tokenInfo,
   };
 }

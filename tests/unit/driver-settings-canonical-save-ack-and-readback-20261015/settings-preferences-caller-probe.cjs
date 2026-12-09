@@ -376,6 +376,9 @@ async function press(r) {
   });
   const api = require(path.join(app, "lib/api-client.ts"));
   await api.initializeDriverIdentity();
+  // This original Chinese presentation scenario has an explicit persisted preference.
+  // The normal bilingual mounted suite separately covers the canonical English default.
+  await settingsService.updateSettings("fixture-driver", { language: "zh-TW" });
   const Screen = require(path.join(app, "app/settings.tsx")).default;
 
   let r;

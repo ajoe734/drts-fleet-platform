@@ -1,3 +1,4 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import type { ReactNode } from "react";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
 import {
@@ -134,6 +135,7 @@ export interface ShellProps {
 }
 
 export function Shell({
+  useDriverLocale();
   theme: providedTheme,
   children,
   footer,
@@ -192,6 +194,7 @@ export interface PageHeaderProps {
 }
 
 export function PageHeader({
+  useDriverLocale();
   theme: providedTheme,
   title,
   subtitle,
@@ -261,6 +264,7 @@ export interface BtnProps {
 }
 
 export function Btn({
+  useDriverLocale();
   theme: providedTheme,
   variant = "secondary",
   size = "sm",
@@ -326,6 +330,7 @@ export interface PillProps {
 }
 
 export function Pill({
+  useDriverLocale();
   theme: providedTheme,
   tone = "neutral",
   children,
@@ -368,6 +373,7 @@ export interface CardProps {
 }
 
 export function Card({
+  useDriverLocale();
   theme: providedTheme,
   title,
   subtitle,
@@ -453,6 +459,7 @@ function resolveColumnWidth(value?: string | number): ViewStyle["width"] {
 }
 
 export function Table<Row extends Record<string, unknown>>({
+  useDriverLocale();
   theme: providedTheme,
   columns,
   rows,
@@ -566,6 +573,7 @@ export interface BannerProps {
 }
 
 export function Banner({
+  useDriverLocale();
   theme: providedTheme,
   tone = "info",
   icon,
@@ -617,6 +625,7 @@ export interface KPIProps {
 }
 
 export function KPI({
+  useDriverLocale();
   theme: providedTheme,
   label,
   value,
@@ -691,6 +700,7 @@ export interface DLProps {
 }
 
 export function DL({
+  useDriverLocale();
   theme: providedTheme,
   items,
   cols = 2,
@@ -741,6 +751,7 @@ export interface FieldProps {
 }
 
 export function Field({
+  useDriverLocale();
   theme: providedTheme,
   label,
   hint,
@@ -792,6 +803,7 @@ export interface InputProps {
 }
 
 export function Input({
+  useDriverLocale();
   theme: providedTheme,
   value,
   ph,

@@ -39,17 +39,25 @@ import {
   isFleetOwnPlatformCode,
   isReferenceOnlyPlatformCode,
 } from "@/lib/platform-display-name";
-import { driverEarningsPeriodOptions, driverStrings } from "@/lib/strings";
+import { getDriverLocale } from "@/lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getDriverStringResources } from "@/lib/strings";
 import { listDriverEarningsStatements } from "@/lib/driver-statement-actions";
 
 type PeriodKey = "today" | "week" | "month";
 
 const THEME = driverCanvasTheme;
-const PERIOD_OPTIONS = driverEarningsPeriodOptions;
 const DEFAULT_CURRENCY = "TWD";
 
 function toErrorMessage(error: unknown): string {
-  return formatDriverError(error, "資料載入失敗，請稍後再試。");
+  return localizeDriverText(formatDriverError(error, driverMessage("m1431")));
 }
 
 function sumPlatformAmounts(
@@ -103,7 +111,7 @@ function getEarningsPeriodSubtitle(period: PeriodKey) {
   const today = getTaipeiCalendarDate(Date.now());
 
   if (period === "today") {
-    return `今日 ${formatMonthDay(today.month, today.day)}`;
+    return driverMessage("m1779", [formatMonthDay(today.month, today.day)]);
   }
 
   if (period === "week") {
@@ -115,25 +123,25 @@ function getEarningsPeriodSubtitle(period: PeriodKey) {
     const sunday = new Date(
       Date.UTC(today.year, today.month - 1, today.day - daysSinceMonday + 6),
     );
-    return `本週 ${formatMonthDay(
-      monday.getUTCMonth() + 1,
-      monday.getUTCDate(),
-    )}–${formatMonthDay(sunday.getUTCMonth() + 1, sunday.getUTCDate())}`;
+    return driverMessage("m1780", [
+      formatMonthDay(monday.getUTCMonth() + 1, monday.getUTCDate()),
+      formatMonthDay(sunday.getUTCMonth() + 1, sunday.getUTCDate()),
+    ]);
   }
 
-  return `本月 ${today.year}年${today.month}月`;
+  return driverMessage("m1781", [today.year, today.month]);
 }
 
 function getHeroLabel(period: PeriodKey) {
   if (period === "today") {
-    return "淨收入 · 今日";
+    return driverMessage("m1782");
   }
 
   if (period === "week") {
-    return "淨收入 · 本週";
+    return driverMessage("m1200");
   }
 
-  return "淨收入 · 本月";
+  return driverMessage("m1199");
 }
 
 // Only the fleet's own dispatch is 車隊結算. Any other code, including one the
@@ -164,6 +172,9 @@ function BreakdownRow({
   item: PlatformEarningsByPlatformResponse["items"][number];
   displayName: string;
 }) {
+  useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
+  const localizedDisplayName = localizeDriverText(displayName);
   const owned = !isOtherPlatformItem(item);
   const shadowOnly = isReferenceOnlyPlatformCode(item.platformCode);
   const forwarded = !owned;
@@ -195,7 +206,7 @@ function BreakdownRow({
               { color: markColor, fontFamily: THEME.monoFamily },
             ]}
           >
-            {Array.from(displayName)[0]?.toUpperCase() ?? ""}
+            {Array.from(localizedDisplayName)[0]?.toUpperCase() ?? ""}
           </Text>
         </View>
 
@@ -207,7 +218,7 @@ function BreakdownRow({
                 { color: THEME.text, fontFamily: THEME.fontFamily },
               ]}
             >
-              {displayName}
+              {localizedDisplayName}
             </Text>
             {/* The fleet's own row is already named 車隊派單. */}
             {forwarded ? (
@@ -260,7 +271,7 @@ function BreakdownRow({
             { color: THEME.textMuted, fontFamily: THEME.fontFamily },
           ]}
         >
-          毛收{" "}
+          {driverMessage("m0232")}{" "}
           <Text
             style={[
               styles.breakdownDetailValue,
@@ -276,7 +287,7 @@ function BreakdownRow({
             { color: THEME.textMuted, fontFamily: THEME.fontFamily },
           ]}
         >
-          抽成{" "}
+          {driverMessage("m0892")}{" "}
           <Text
             style={[
               styles.breakdownDetailValue,
@@ -297,7 +308,7 @@ function BreakdownRow({
             { color: THEME.textMuted, fontFamily: THEME.fontFamily },
           ]}
         >
-          補助{" "}
+          {driverMessage("m1402")}{" "}
           <Text
             style={[
               styles.breakdownDetailValue,
@@ -313,17 +324,22 @@ function BreakdownRow({
 }
 
 export default function EarningsScreen() {
+  useDriverLocale();
+  const { driverEarningsPeriodOptions, driverStrings } =
+    useDriverStringResources();
   const [summary, setSummary] = useState<PlatformEarningsSummary | null>(null);
   const [platformItems, setPlatformItems] = useState<
     PlatformEarningsByPlatformResponse["items"]
   >([]);
   const [statements, setStatements] = useState<DriverStatementRecord[]>([]);
-  const [statementError, setStatementError] = useState<string | null>(null);
+  const [statementError, setStatementError] = useState<
+    string | (() => string) | null
+  >(null);
   const [selectedPeriod, setSelectedPeriod] = useState<PeriodKey>("today");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [earningsEnabled, setEarningsEnabled] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -352,7 +368,10 @@ export default function EarningsScreen() {
       const requests: [
         Promise<PlatformEarningsSummary>,
         Promise<PlatformEarningsByPlatformResponse>,
-        Promise<{ rows: DriverStatementRecord[]; error: string | null }>,
+        Promise<{
+          rows: DriverStatementRecord[];
+          error: string | (() => string) | null;
+        }>,
       ] = [
         client.getPlatformEarningsSummary(),
         client.getPlatformEarningsByPlatform(period),
@@ -362,10 +381,14 @@ export default function EarningsScreen() {
           (rows) => ({ rows, error: null }),
           (readError: unknown) => ({
             rows: [] as DriverStatementRecord[],
-            error: formatDriverError(
-              readError,
-              driverStrings.earnings.statement.listError,
-            ),
+            error: () =>
+              localizeDriverText(
+                formatDriverError(
+                  readError,
+                  getDriverStringResources(getDriverLocale()).earnings.statement
+                    .listError,
+                ),
+              ),
           }),
         ),
       ];
@@ -379,14 +402,14 @@ export default function EarningsScreen() {
           right.updatedAt.localeCompare(left.updatedAt),
         ),
       );
-      setStatementError(statementResult.error);
+      setStatementError(() => statementResult.error);
       setError(null);
     } catch (nextError) {
       setSummary(null);
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
-      setError(toErrorMessage(nextError));
+      setError(() => () => toErrorMessage(nextError));
     }
   };
 
@@ -450,7 +473,7 @@ export default function EarningsScreen() {
               { color: THEME.textMuted, fontFamily: THEME.fontFamily },
             ]}
           >
-            載入收益資料中…
+            {driverMessage("m1458")}
           </Text>
         </View>
       </Shell>
@@ -463,13 +486,13 @@ export default function EarningsScreen() {
         <PageHeader
           theme={THEME}
           title={driverStrings.earnings.title}
-          subtitle="收益功能未啟用"
+          subtitle={driverMessage("m0618")}
         />
         <Banner
           theme={THEME}
           tone="info"
-          title="收益儀表板暫停提供"
-          body="此功能目前未啟用，請稍後再試或改從設定頁確認帳務通知。"
+          title={driverMessage("m0620")}
+          body={driverMessage("m0630")}
           icon={<Ionicons name="wallet-outline" size={16} color={THEME.info} />}
         />
       </Shell>
@@ -527,7 +550,7 @@ export default function EarningsScreen() {
         <PageHeader
           theme={THEME}
           title={driverStrings.earnings.title}
-          subtitle="收益資料同步失敗"
+          subtitle={driverMessage("m0619")}
           actions={
             <Btn
               theme={THEME}
@@ -543,8 +566,8 @@ export default function EarningsScreen() {
         <Banner
           theme={THEME}
           tone="danger"
-          title="收益資料同步失敗"
-          body={error}
+          title={driverMessage("m0619")}
+          body={localizeDriverText(error)}
           icon={<Ionicons name="alert-circle" size={16} color={THEME.danger} />}
         />
       </Shell>
@@ -566,7 +589,7 @@ export default function EarningsScreen() {
             onPress={() => void onRefresh()}
             disabled={refreshing}
           >
-            {refreshing ? "同步中" : driverStrings.common.refresh}
+            {refreshing ? driverMessage("m0583") : driverStrings.common.refresh}
           </Btn>
         }
       />
@@ -575,8 +598,8 @@ export default function EarningsScreen() {
         <Banner
           theme={THEME}
           tone="warn"
-          title="資料可能不是最新"
-          body={error}
+          title={driverMessage("m1426")}
+          body={localizeDriverText(error)}
           icon={
             <Ionicons name="warning-outline" size={16} color={THEME.warn} />
           }
@@ -593,7 +616,7 @@ export default function EarningsScreen() {
           {driverStrings.earnings.periodEyebrow}
         </Text>
         <View style={styles.periodButtons}>
-          {PERIOD_OPTIONS.map((option) => {
+          {driverEarningsPeriodOptions.map((option) => {
             const active = option.value === selectedPeriod;
             return (
               <Btn
@@ -804,7 +827,7 @@ export default function EarningsScreen() {
                 theme={THEME}
                 tone="warn"
                 title={driverStrings.earnings.statement.errorTitle}
-                body={statementError}
+                body={localizeDriverText(statementError)}
               />
               <Btn
                 theme={THEME}
