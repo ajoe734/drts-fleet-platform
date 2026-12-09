@@ -155,6 +155,43 @@ export const DEFAULT_GEMINI_LIVE_VERTEX_MODEL_ID =
 
 export type NativeVoiceProviderKind = "openai_realtime" | "gemini_live";
 
+export function resolveConfiguredNativeVoiceProvider(
+  env: NodeJS.ProcessEnv = process.env,
+): NativeVoiceProviderKind | undefined {
+  const mode = env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase();
+  const hasOpenAiKey = Boolean(
+    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim(),
+  );
+  const geminiCfg = resolveGeminiLiveVertexConfig(env);
+  const hasGeminiVertex = Boolean(
+    geminiCfg.project && (geminiCfg.staticToken || geminiCfg.useMetadataToken),
+  );
+
+  if (mode === "gemini_live") {
+    return hasGeminiVertex ? "gemini_live" : undefined;
+  }
+  if (mode === "openai_realtime") {
+    return hasOpenAiKey ? "openai_realtime" : undefined;
+  }
+  if (hasOpenAiKey) return "openai_realtime";
+  if (hasGeminiVertex) return "gemini_live";
+  return undefined;
+}
+
+/**
+ * Only providers that support programmatic text-driven audio synthesis turns
+ * (`appendApplicationEvent` + `requestResponse`) can drive isolated native
+ * duplex confirmation readback. Gemini Live triggers responses through voice
+ * activity detection rather than `requestResponse()`, so Gemini deployments
+ * rely on deterministic TTS (Google Cloud TTS or OpenAI TTS) for confirmation
+ * readback.
+ */
+export function nativeVoiceProviderSupportsDuplexReadback(
+  provider: NativeVoiceProviderKind | undefined,
+): boolean {
+  return provider === "openai_realtime";
+}
+
 export interface GeminiLiveVertexConfig {
   readonly project: string | undefined;
   readonly location: string;
@@ -210,10 +247,8 @@ export function createRuntimeHostedNativeVoiceAccess(
   }
 
   const mode = env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase();
-  const allowOpenAiMode =
-    mode !== "gemini_live";
-  const allowGeminiMode =
-    mode !== "openai_realtime";
+  const allowOpenAiMode = mode !== "gemini_live";
+  const allowGeminiMode = mode !== "openai_realtime";
 
   const openAiConfigured =
     allowOpenAiMode &&
@@ -225,7 +260,7 @@ export function createRuntimeHostedNativeVoiceAccess(
     allowGeminiMode &&
     Boolean(
       geminiCfg.project &&
-        (geminiCfg.staticToken || geminiCfg.useMetadataToken),
+      (geminiCfg.staticToken || geminiCfg.useMetadataToken),
     );
 
   if (!openAiConfigured && !geminiConfigured) {
@@ -380,7 +415,10 @@ export function composeNativeVoiceDuplexSessionFactory(
     );
   }
   return (
-    composeNativeVoiceDuplexSessionFactoryForProvider("openai_realtime", config) ??
+    composeNativeVoiceDuplexSessionFactoryForProvider(
+      "openai_realtime",
+      config,
+    ) ??
     composeNativeVoiceDuplexSessionFactoryForProvider("gemini_live", config)
   );
 }
