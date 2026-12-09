@@ -61,6 +61,14 @@ type SubmitEmbeddedAirportBookingInput = {
   tenantSlug: string;
   partnerEntry?: PartnerChannelEntryRecord | null;
   partnerUserRef: string | null;
+  /**
+   * Bank-issued partner ingress credential ("發卡行簽章 session") carried by
+   * the embed URL. When present it is forwarded to the authority as
+   * `apiKey` so `authenticatePartnerBootstrap` verifies it against a
+   * registered, revocable partner credential instead of trusting the
+   * caller's own identity (see `resolveEmbedHandoffAuthorization`).
+   */
+  partnerApiKey?: string | null;
   referenceToken: string | null;
   cardLast4: string | null;
   cardholderName: string | null;
@@ -70,6 +78,60 @@ type SubmitEmbeddedAirportBookingInput = {
   locale: Locale;
   submission: AirportTransferBookingSubmission;
 };
+
+/**
+ * Non-production embed traffic (shared dev rehearsals, local/CI runs) has no
+ * bank-issued credential to present. `DRTS_ENV` is the explicit, operator-set
+ * signal already used for this distinction elsewhere in the platform (see
+ * `apps/referral-embed-web`); real deployments must set it to something
+ * other than `development`/`test` for the strict gate in
+ * `resolveEmbedHandoffAuthorization` to apply.
+ */
+export function isEmbedDemoHandoffEnvironment(): boolean {
+  const environment = process.env.DRTS_ENV?.trim().toLowerCase();
+  return environment === "development" || environment === "test";
+}
+
+export type EmbedHandoffAuthorization =
+  | { ready: true; mode: "signed_session"; partnerApiKey: string }
+  | { ready: true; mode: "demo_handoff"; partnerApiKey: null }
+  | {
+      ready: false;
+      reason: "partner_user_ref_missing" | "signed_session_required";
+    };
+
+/**
+ * Decides whether an embed request is allowed to proceed. A bare
+ * `partnerUserRef` from the URL query string is not, by itself, proof that
+ * the issuing bank authenticated the request -- it is only trustworthy when
+ * paired with a bank-issued partner ingress credential (`partnerApiKey`),
+ * which the authority can verify against a registered credential. The
+ * query-only path remains available in the identifiable dev/demo
+ * environment so existing rehearsal flows keep working.
+ */
+export function resolveEmbedHandoffAuthorization(input: {
+  partnerUserRef: string | null;
+  partnerApiKey: string | null;
+}): EmbedHandoffAuthorization {
+  const partnerUserRef = input.partnerUserRef?.trim() || null;
+  if (!partnerUserRef) {
+    return { ready: false, reason: "partner_user_ref_missing" };
+  }
+
+  const partnerApiKey = input.partnerApiKey?.trim() || null;
+  if (partnerApiKey) {
+    return { ready: true, mode: "signed_session", partnerApiKey };
+  }
+
+  if (isEmbedDemoHandoffEnvironment()) {
+    console.warn("embedded_airport_booking_demo_handoff_used", {
+      reason: "no_partner_api_key_in_embed_query",
+    });
+    return { ready: true, mode: "demo_handoff", partnerApiKey: null };
+  }
+
+  return { ready: false, reason: "signed_session_required" };
+}
 
 function hasValidDateTime(value: string | null | undefined) {
   return (
@@ -193,9 +255,11 @@ export async function submitEmbeddedAirportBooking(
     );
   }
 
+  const partnerApiKey = input.partnerApiKey?.trim() || null;
   const handoff = await dependencies.createPartnerIngressHandoff({
     entrySlug: entry.entrySlug,
     partnerUserRef: input.partnerUserRef,
+    ...(partnerApiKey ? { apiKey: partnerApiKey } : {}),
   });
 
   const session = createPartnerSessionFromIngressHandoff(handoff, entry);

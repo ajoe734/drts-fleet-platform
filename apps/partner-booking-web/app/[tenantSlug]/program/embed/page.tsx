@@ -5,6 +5,7 @@ import {
   type AirportTransferBookingSubmission,
 } from "@/components/airport-transfer-site";
 import {
+  resolveEmbedHandoffAuthorization,
   submitEmbeddedAirportBooking,
   toAirportBookingOperationalError,
 } from "@/lib/embed-airport-booking";
@@ -24,6 +25,7 @@ type PageProps = {
     cardholderName?: string | string[];
     eligibilityVerificationId?: string | string[];
     flightNo?: string | string[];
+    partnerApiKey?: string | string[];
     partnerUserRef?: string | string[];
     referenceToken?: string | string[];
   }>;
@@ -50,6 +52,8 @@ export default async function ProgramEmbedFlowPage({
 
   const partnerUserRef =
     getSingleValue(resolvedSearchParams.partnerUserRef)?.trim() ?? null;
+  const partnerApiKey =
+    getSingleValue(resolvedSearchParams.partnerApiKey)?.trim() ?? null;
   const referenceToken =
     getSingleValue(resolvedSearchParams.referenceToken)?.trim() ?? null;
   const cardLast4 =
@@ -63,7 +67,11 @@ export default async function ProgramEmbedFlowPage({
   const existingEligibilityVerificationId =
     getSingleValue(resolvedSearchParams.eligibilityVerificationId)?.trim() ??
     null;
-  const embedSessionReady = Boolean(partnerUserRef);
+  const authorization = resolveEmbedHandoffAuthorization({
+    partnerUserRef,
+    partnerApiKey,
+  });
+  const embedSessionReady = authorization.ready;
 
   if (!entry || inactive) {
     notFound();
@@ -93,6 +101,10 @@ export default async function ProgramEmbedFlowPage({
           tenantSlug,
           partnerEntry: entry,
           partnerUserRef,
+          partnerApiKey:
+            authorization.ready && authorization.mode === "signed_session"
+              ? authorization.partnerApiKey
+              : null,
           referenceToken,
           cardLast4,
           cardholderName,
