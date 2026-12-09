@@ -385,8 +385,8 @@ export default function EarningsScreen() {
               localizeDriverText(
                 formatDriverError(
                   readError,
-                  getDriverStringResources(getDriverLocale()).earnings.statement
-                    .listError,
+                  getDriverStringResources(getDriverLocale()).driverStrings
+                    .earnings.statement.listError,
                 ),
               ),
           }),

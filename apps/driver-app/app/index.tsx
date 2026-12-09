@@ -65,7 +65,14 @@ import {
   getCurrencyLabel,
   sumMoneyAmounts,
 } from "@/lib/money";
-import { driverStrings } from "@/lib/strings";
+import { getDriverLocale } from "@/lib/driver-locale";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getDriverStringResources } from "@/lib/strings";
 
 type WorkspaceRoute =
   | "/jobs"
@@ -265,70 +272,70 @@ function getActionSubjectKey(action: WorkspaceActionModel) {
 function getPlatformName(platformCode: string) {
   return (
     PLATFORM_CODE_REGISTRY[platformCode as keyof typeof PLATFORM_CODE_REGISTRY]
-      ?.displayName ?? UNKNOWN_PLATFORM_NAME
+      ?.displayName ?? driverMessage("m1868")
   );
 }
 
 function getActionLabel(action: string) {
   switch (action) {
     case "accept":
-      return "接受任務";
+      return driverMessage("m1171");
     case "reject":
-      return "婉拒任務";
+      return driverMessage("m1146");
     case "depart":
-      return "前往上車點";
+      return driverMessage("m0933");
     case "arrived_pickup":
-      return "已抵達上車點";
+      return driverMessage("m0140");
     case "start":
-      return "開始行程";
+      return driverMessage("m1352");
     case "complete":
-      return "完成行程";
+      return driverMessage("m0715");
     case "start_shift":
-      return "前往打卡";
+      return driverMessage("m0935");
     case "resolve_reauth":
-      return "處理重新授權";
+      return driverMessage("m1217");
     case "return_to_trip":
-      return "回到行程";
+      return driverMessage("m0594");
     case "review_urgent_task":
-      return "審視任務";
+      return driverMessage("m1523");
     case "open_jobs":
-      return "查看任務";
+      return driverMessage("m0983");
     case "open_trip":
-      return "行程工作區";
+      return driverMessage("m0681");
     case "open_platform_presence":
-      return "平台中心";
+      return driverMessage("m0318");
     case "open_earnings":
-      return "查看收入";
+      return driverMessage("m0987");
     case "open_shift":
-      return "查看班次";
+      return driverMessage("m0989");
     case "open_settings":
-      return "前往設定";
+      return driverMessage("m0942");
     case "review_eligibility":
-      return "檢查資格";
+      return driverMessage("m1630");
     case "review_sos":
-      return "查看 SOS";
+      return driverMessage("m0978");
     default:
-      return "查看詳情";
+      return driverMessage("m0993");
   }
 }
 
 function getActionDisabledReason(
   reasonCode: string | undefined,
-  fallback = "目前無法執行此動作。",
+  fallback = driverMessage("m0514"),
 ) {
   switch (reasonCode) {
     case "feature_disabled":
-      return "此功能目前未啟用。";
+      return driverMessage("m0631");
     case "shift_data_unavailable":
-      return "班次資料尚未同步完成。";
+      return driverMessage("m1088");
     case "permission_denied":
-      return "目前帳號權限不足，請聯繫管理員。";
+      return driverMessage("m0509");
     case "external_unavailable":
-      return "外部平台暫時不可用，請稍後再試。";
+      return driverMessage("m0298");
     case "not_provisioned":
-      return "裝置或平台尚未完成設定。";
+      return driverMessage("m1414");
     case "no_active_trip":
-      return "目前沒有進行中的行程。";
+      return driverMessage("m0487");
     default:
       return fallback;
   }
@@ -485,7 +492,8 @@ function formatClockLabel(value: string | null | undefined) {
 
 function formatCompactDateTime(value: string | null | undefined) {
   if (!value) {
-    return driverStrings.common.notUpdatedYet;
+    return getDriverStringResources(getDriverLocale()).driverStrings.common
+      .notUpdatedYet;
   }
 
   const wall = toTaiwanWallClock(value);
@@ -512,19 +520,19 @@ function isSameTaiwanDay(value: string, reference: Date) {
 
 function formatShiftDuration(shift: ShiftRecord | null) {
   if (!shift) {
-    return "未上班";
+    return driverMessage("m0381");
   }
 
   if (
     typeof shift.totalHours === "number" &&
     Number.isFinite(shift.totalHours)
   ) {
-    return `${shift.totalHours.toFixed(1)} 小時`;
+    return driverMessage("m0019", [shift.totalHours.toFixed(1)]);
   }
 
   const startedAt = new Date(shift.clockedInAt);
   if (Number.isNaN(startedAt.getTime())) {
-    return "上班中";
+    return driverMessage("m0083");
   }
 
   const minutes = Math.max(
@@ -535,10 +543,10 @@ function formatShiftDuration(shift: ShiftRecord | null) {
   const remainder = minutes % 60;
 
   if (hours === 0) {
-    return `${remainder} 分鐘`;
+    return driverMessage("m0024", [remainder]);
   }
 
-  return `${hours} 小時 ${remainder} 分`;
+  return driverMessage("m0020", [hours, remainder]);
 }
 
 function getPlatformTone(
@@ -578,7 +586,7 @@ function formatTaskHeadline(task: UnifiedDriverTaskView): string | null {
 }
 
 function getTaskPlatformLabel(task: UnifiedDriverTaskView) {
-  return task.platformDisplayName?.trim() || UNKNOWN_PLATFORM_NAME;
+  return task.platformDisplayName?.trim() || driverMessage("m1868");
 }
 
 function formatTaskRouteSummary(task: UnifiedDriverTaskView) {
@@ -586,12 +594,14 @@ function formatTaskRouteSummary(task: UnifiedDriverTaskView) {
     return `${task.pickupSummary} → ${task.dropoffSummary}`;
   }
 
-  return task.pickupSummary ?? task.dropoffSummary ?? "開啟任務查看完整路線";
+  return task.pickupSummary ?? task.dropoffSummary ?? driverMessage("m1371");
 }
 
 function formatTaskActionSummary(task: UnifiedDriverTaskView) {
   if (task.allowedActions.length > 0) {
-    return `可執行 ${task.allowedActions.map(getActionLabel).join(" / ")}`;
+    return driverMessage("m0255", [
+      task.allowedActions.map(getActionLabel).join(" / "),
+    ]);
   }
 
   if (task.blockingReason?.trim()) {
@@ -599,10 +609,10 @@ function formatTaskActionSummary(task: UnifiedDriverTaskView) {
   }
 
   if (hasUnifiedTaskSyncIssue(task)) {
-    return task.syncIssueSummary?.trim() ?? "需由派車台協助確認";
+    return task.syncIssueSummary?.trim() ?? driverMessage("m1493");
   }
 
-  return "目前無可直接操作的任務動作";
+  return driverMessage("m0510");
 }
 
 function createEmptyStateEnvelope(
@@ -797,16 +807,17 @@ async function checkUndeliveredSos(): Promise<boolean> {
  * SOS older than 30 minutes asks first), so this promises no automatic send.
  */
 function UndeliveredSosCard({ onOpen }: { onOpen: () => void }) {
+  useDriverLocale();
   return (
     <Banner
       theme={THEME}
       tone="danger"
-      title="SOS 尚未送達"
-      body="請直接打電話聯絡派車台；有立即危險請撥 110 或 119。打開 SOS 頁面可以再送出。"
+      title={driverMessage("m1774")}
+      body={driverMessage("m1872")}
       actions={
         <View style={styles.bannerActionRow}>
           <Btn theme={THEME} variant="primary" size="sm" onPress={onOpen}>
-            打開 SOS
+            {driverMessage("m1873")}
           </Btn>
         </View>
       }
@@ -871,9 +882,12 @@ function HeaderActionButton({
 // The workspace is always read live from the server (this screen keeps no
 // offline copy), so the line only says when it was last updated.
 function RefreshStamp({ loadedAt }: { loadedAt: string | null }) {
+  useDriverLocale();
   return (
     <Text style={styles.refreshLabel}>
-      {loadedAt ? `更新於 ${formatTaiwanClock(loadedAt)}` : "尚未更新"}
+      {loadedAt
+        ? driverMessage("m1874", [formatTaiwanClock(loadedAt)])
+        : driverMessage("m1875")}
     </Text>
   );
 }
@@ -1151,24 +1165,25 @@ function PlatformHealthCard({
   forwardedPendingCount: number;
   onPress: () => void;
 }) {
+  useDriverLocale();
   // Only counts above zero get a pill; a row of "0" pills says nothing.
   const summaryPills = [
     {
       key: "reauth",
       tone: "warn" as const,
-      label: "重新授權",
+      label: driverMessage("m1018"),
       count: reauthCount,
     },
     {
       key: "unstable",
       tone: "warn" as const,
-      label: "連線不穩",
+      label: driverMessage("m1783"),
       count: degradedCount,
     },
     {
       key: "forwarded-pending",
       tone: "info" as const,
-      label: "待平台確認",
+      label: driverMessage("m0947"),
       count: forwardedPendingCount,
     },
   ].filter((pill) => pill.count > 0);
@@ -1177,9 +1192,9 @@ function PlatformHealthCard({
     <View style={styles.sectionBlock}>
       <View style={styles.sectionHeader}>
         <View>
-          <Text style={styles.sectionEyebrow}>平台</Text>
+          <Text style={styles.sectionEyebrow}>{driverMessage("m0304")}</Text>
           <Text style={styles.sectionTitle}>
-            在線 {onlineCount}／{totalCount}
+            {driverMessage("m1876", [onlineCount, totalCount])}
           </Text>
         </View>
       </View>
@@ -1198,7 +1213,7 @@ function PlatformHealthCard({
             <Pressable
               key={row.key}
               accessibilityRole="button"
-              accessibilityLabel={`${row.name} 平台摘要`}
+              accessibilityLabel={driverMessage("m0030", [row.name])}
               onPress={onPress}
               style={({ pressed }) => [
                 styles.platformRow,
@@ -1211,7 +1226,7 @@ function PlatformHealthCard({
                   {/* A fleet row's name already says 車隊派單. */}
                   {row.forwarded ? (
                     <Pill theme={THEME} tone="info">
-                      外部
+                      {driverMessage("m0287")}
                     </Pill>
                   ) : null}
                 </View>
@@ -1220,14 +1235,14 @@ function PlatformHealthCard({
               </View>
               <Pill theme={THEME} tone={row.tone} dot>
                 {row.tone === "success"
-                  ? "在線"
+                  ? driverMessage("m0599")
                   : row.tone === "warn"
-                    ? "注意"
+                    ? driverMessage("m0901")
                     : row.tone === "danger"
-                      ? "不可用"
+                      ? driverMessage("m0197")
                       : row.tone === "info"
-                        ? "待審"
-                        : "離線"}
+                        ? driverMessage("m0964")
+                        : driverMessage("m1640")}
               </Pill>
             </Pressable>
           ))}
@@ -1296,11 +1311,12 @@ function ActiveTripSummaryCard({
   onPrimaryPress: () => void;
   onSecondaryPress: () => void;
 }) {
+  useDriverLocale();
   return (
     <Card theme={THEME} padding={14} style={styles.activeTripCard}>
       <View style={styles.sectionHeader}>
         <View>
-          <Text style={styles.sectionEyebrow}>目前行程</Text>
+          <Text style={styles.sectionEyebrow}>{driverMessage("m0466")}</Text>
           <Text style={styles.sectionTitle}>{model.title}</Text>
         </View>
         <Pill theme={THEME} tone="accent" dot>
@@ -1361,6 +1377,7 @@ function NotificationInboxCard({
   onMarkRead: (notificationId: string) => void;
   onMarkAllRead: () => void;
 }) {
+  useDriverLocale();
   const unreadCount = items.filter((item) => item.readAt === null).length;
 
   return (
@@ -1373,16 +1390,22 @@ function NotificationInboxCard({
         <Card theme={THEME} padding={14}>
           <View style={styles.sectionHeader}>
             <View>
-              <Text style={styles.sectionEyebrow}>通知</Text>
+              <Text style={styles.sectionEyebrow}>
+                {driverMessage("m1237")}
+              </Text>
               <Text style={styles.sectionTitle}>
-                {unreadCount > 0 ? `${unreadCount} 則待讀通知` : "通知已清空"}
+                {unreadCount > 0
+                  ? driverMessage("m0046", [unreadCount])
+                  : driverMessage("m1238")}
               </Text>
             </View>
             <Pill theme={THEME} tone={unreadCount > 0 ? "warn" : "neutral"} dot>
-              {expanded ? "收合" : "展開"}
+              {expanded ? driverMessage("m0617") : driverMessage("m1066")}
             </Pill>
           </View>
-          {error ? <Text style={styles.sectionBody}>{error}</Text> : null}
+          {error ? (
+            <Text style={styles.sectionBody}>{localizeDriverText(error)}</Text>
+          ) : null}
         </Card>
       </Pressable>
 
@@ -1396,12 +1419,12 @@ function NotificationInboxCard({
               disabled={loading || unreadCount === 0}
               onPress={onMarkAllRead}
             >
-              全部標記已讀
+              {driverMessage("m0577")}
             </Btn>
           </View>
           <View style={styles.notificationList}>
             {items.length === 0 ? (
-              <Text style={styles.sectionBody}>目前沒有通知。</Text>
+              <Text style={styles.sectionBody}>{driverMessage("m1877")}</Text>
             ) : (
               items.map((item) => (
                 <View key={item.notificationId} style={styles.notificationRow}>
@@ -1441,7 +1464,9 @@ function NotificationInboxCard({
                           tone={item.readAt === null ? item.tone : "neutral"}
                           dot
                         >
-                          {item.readAt === null ? "未讀" : "已讀"}
+                          {item.readAt === null
+                            ? driverMessage("m0402")
+                            : driverMessage("m0196")}
                         </Pill>
                       </View>
                       <Text style={styles.notificationBody}>{item.body}</Text>
@@ -1458,7 +1483,7 @@ function NotificationInboxCard({
                         size="xs"
                         onPress={() => item.route && onOpen(item.route)}
                       >
-                        開啟
+                        {driverMessage("m1367")}
                       </Btn>
                     ) : null}
                     <Btn
@@ -1468,7 +1493,7 @@ function NotificationInboxCard({
                       disabled={loading || item.readAt !== null}
                       onPress={() => onMarkRead(item.notificationId)}
                     >
-                      已讀
+                      {driverMessage("m0196")}
                     </Btn>
                   </View>
                 </View>
@@ -1482,9 +1507,12 @@ function NotificationInboxCard({
 }
 
 export default function WorkspaceIndex() {
+  const locale = useDriverLocale();
   const router = useRouter();
   const [ready, setReady] = useState(false);
-  const [identityIssue, setIdentityIssue] = useState<string | null>(null);
+  const [identityIssue, setIdentityIssue] = useState<
+    string | (() => string) | null
+  >(null);
   const [provisioned, setProvisioned] = useState(false);
   const [workspace, setWorkspace] =
     useState<WorkspaceLoadResult>(INITIAL_WORKSPACE);
@@ -1515,8 +1543,8 @@ export default function WorkspaceIndex() {
           return;
         }
 
-        setIdentityIssue(
-          formatDriverError(error, "裝置初始化失敗，請稍後再試。"),
+        setIdentityIssue(() => () =>
+          localizeDriverText(formatDriverError(error, driverMessage("m1410"))),
         );
       })
       .finally(() => {
@@ -1653,15 +1681,17 @@ export default function WorkspaceIndex() {
   const platformRows = useMemo(() => {
     const ownedRow: PlatformWorkspaceRow = {
       key: "owned-drts",
-      name: "車隊派單",
+      name: driverMessage("m1740"),
       summary: isDriverOnShift
-        ? `已上線 · ${formatClockLabel(workspace.activeShift?.clockedInAt)} 起`
-        : "離線 · 尚未上班",
+        ? driverMessage("m0119", [
+            formatClockLabel(workspace.activeShift?.clockedInAt),
+          ])
+        : driverMessage("m1641"),
       meta: workspace.shiftLoadError
-        ? "班次同步延遲"
+        ? driverMessage("m1083")
         : workspace.shiftFeatureEnabled
-          ? `班次 ${formatShiftDuration(workspace.activeShift)}`
-          : "班次功能未啟用",
+          ? driverMessage("m1078", [formatShiftDuration(workspace.activeShift)])
+          : driverMessage("m1081"),
       tone: isDriverOnShift ? "success" : "neutral",
       forwarded: false,
     };
@@ -1677,18 +1707,22 @@ export default function WorkspaceIndex() {
           key: `platform-${record.platformCode}`,
           name: getPlatformName(record.platformCode),
           summary: record.reauthRequired
-            ? "需重新授權"
+            ? driverMessage("m1513")
             : record.eligibility === "pending"
-              ? "資格待審核"
+              ? driverMessage("m1439")
               : record.eligibility === "ineligible"
-                ? "目前不可接該平台任務"
+                ? driverMessage("m0451")
                 : `${
-                    record.status === "online" ? "已上線" : "離線"
+                    record.status === "online"
+                      ? driverMessage("m0118")
+                      : driverMessage("m1640")
                   } · ${formatClockLabel(latestAt ?? record.updatedAt)}`,
           meta:
             adapter?.status === "degraded" || adapter?.status === "down"
-              ? "平台連線不穩"
-              : `更新於 ${formatCompactDateTime(record.updatedAt)}`,
+              ? driverMessage("m1878")
+              : driverMessage("m1874", [
+                  formatCompactDateTime(record.updatedAt),
+                ]),
           tone: getPlatformTone(record, adapter),
           forwarded: true,
         };
@@ -1711,7 +1745,7 @@ export default function WorkspaceIndex() {
 
         return (
           weight(right.tone) - weight(left.tone) ||
-          left.name.localeCompare(right.name, "zh-TW")
+          left.name.localeCompare(right.name, getDriverLocaleTag(locale))
         );
       });
 
@@ -1720,6 +1754,7 @@ export default function WorkspaceIndex() {
     adapterStatusByCode,
     externalPresences,
     isDriverOnShift,
+    locale,
     workspace.activeShift,
     workspace.shiftFeatureEnabled,
     workspace.shiftLoadError,
@@ -1769,9 +1804,12 @@ export default function WorkspaceIndex() {
       const reason = classifyErrorReason(workspace.taskLoadError);
       return {
         tone: reason === "permission_denied" ? "warn" : "danger",
-        title: reason === "permission_denied" ? "權限不足" : "資料讀取失敗",
+        title:
+          reason === "permission_denied"
+            ? driverMessage("m1670")
+            : driverMessage("m1432"),
         // taskLoadError is already one of two fixed sentences.
-        body: workspace.taskLoadError,
+        body: localizeDriverText(workspace.taskLoadError),
         action: createWorkspaceAction(
           "/settings",
           "open_settings",
@@ -1799,8 +1837,8 @@ export default function WorkspaceIndex() {
     ) {
       return {
         tone: "warn",
-        title: "外部平台暫時不可用",
-        body: workspace.platformLoadError,
+        title: driverMessage("m0297"),
+        body: localizeDriverText(workspace.platformLoadError),
         action: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
@@ -1830,8 +1868,8 @@ export default function WorkspaceIndex() {
     ) {
       return {
         tone: "warn",
-        title: "平台連線不穩",
-        body: "所有平台目前連線異常，請到平台頁查看。",
+        title: driverMessage("m1878"),
+        body: driverMessage("m1879"),
         action: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
@@ -1858,8 +1896,8 @@ export default function WorkspaceIndex() {
         // Nothing can bind an external platform account today (not the app,
         // not the fleet), so this card only says so and offers no button.
         // Same copy as the platform page.
-        title: "尚未綁定外部平台",
-        body: PLATFORM_BINDING_UNAVAILABLE_MESSAGE,
+        title: driverMessage("m1880"),
+        body: driverMessage("m1869"),
         action: null,
         envelope: createEmptyStateEnvelope("not_provisioned"),
       };
@@ -1871,8 +1909,8 @@ export default function WorkspaceIndex() {
     ) {
       return {
         tone: "danger",
-        title: "目前不具備接單資格",
-        body: "外部平台目前都無法派單給你，原因可在平台頁查看，需要協助請聯絡派車台。",
+        title: driverMessage("m0452"),
+        body: driverMessage("m1881"),
         action: createWorkspaceAction(
           "/platform-presence",
           "review_eligibility",
@@ -1900,8 +1938,8 @@ export default function WorkspaceIndex() {
     ) {
       return {
         tone: "info",
-        title: "目前沒有新任務",
-        body: "新的派單會優先出現在這裡。",
+        title: driverMessage("m0488"),
+        body: driverMessage("m1882"),
         action: createWorkspaceAction("/jobs", "open_jobs"),
         envelope: createEmptyStateEnvelope(
           "no_data",
@@ -1918,8 +1956,8 @@ export default function WorkspaceIndex() {
     ) {
       return {
         tone: "info",
-        title: "目前沒有需立即處理的項目",
-        body: "目前沒有需要優先處理的任務。",
+        title: driverMessage("m0489"),
+        body: driverMessage("m1883"),
         action: createWorkspaceAction("/earnings", "open_earnings"),
         envelope: createEmptyStateEnvelope(
           "filtered_empty",
@@ -1931,6 +1969,7 @@ export default function WorkspaceIndex() {
     return null;
   }, [
     externalPresences,
+    locale,
     onlinePlatformCount,
     degradedPlatformCount,
     taskSummary.activeTripTask,
@@ -1952,8 +1991,10 @@ export default function WorkspaceIndex() {
       items.push({
         key: `reauth-${platform.platformCode}`,
         tone: "warn",
-        title: `${name} 需重新授權`,
-        body: `授權已過期 · 更新於 ${formatCompactDateTime(platform.updatedAt)}`,
+        title: driverMessage("m0063", [name]),
+        body: driverMessage("m1884", [
+          formatCompactDateTime(platform.updatedAt),
+        ]),
         action: withSubject(
           createWorkspaceAction(
             "/platform-presence",
@@ -1973,7 +2014,9 @@ export default function WorkspaceIndex() {
       items.push({
         key: `urgent-${taskSummary.actionRequiredTask.taskId}`,
         tone: "info",
-        title: headline ? `任務待回應 · ${headline}` : "任務待回應",
+        title: headline
+          ? driverMessage("m0561", [headline])
+          : driverMessage("m1885"),
         body: formatTaskActionSummary(taskSummary.actionRequiredTask),
         action: getPrimaryTaskAction(taskSummary.actionRequiredTask),
         iconName: "timer-outline",
@@ -1987,10 +2030,12 @@ export default function WorkspaceIndex() {
       items.push({
         key: `sync-${taskSummary.syncIssueTask.taskId}`,
         tone: "danger",
-        title: `${taskSummary.syncIssueTask.platformDisplayName} 同步異常`,
+        title: driverMessage("m0041", [
+          taskSummary.syncIssueTask.platformDisplayName,
+        ]),
         body:
           taskSummary.syncIssueTask.syncIssueSummary?.trim() ||
-          "外部平台回傳狀態異常，需要派車台協助確認。",
+          driverMessage("m0290"),
         action: getTaskOpenAction(taskSummary.syncIssueTask),
         iconName: "warning-outline",
       });
@@ -2005,8 +2050,8 @@ export default function WorkspaceIndex() {
       items.push({
         key: "off-shift-pending",
         tone: "info",
-        title: "尚未上班",
-        body: "還有待處理的任務。上班打卡後才能接車隊派單。",
+        title: driverMessage("m0850"),
+        body: driverMessage("m1886"),
         action: createWorkspaceAction("/shift", "open_shift"),
         iconName: "time-outline",
       });
@@ -2015,6 +2060,7 @@ export default function WorkspaceIndex() {
     return items.slice(0, 3);
   }, [
     isDriverOnShift,
+    locale,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.pendingCount,
@@ -2066,13 +2112,14 @@ export default function WorkspaceIndex() {
       return {
         state: "reauth",
         tone: "warn",
-        eyebrow: "建議動作",
-        title: `先恢復 ${name} 授權`,
+        eyebrow: driverMessage("m0944"),
+        title: driverMessage("m0570", [name]),
         // The platform page offers 重新登入 only when the platform supports
         // it in the app; otherwise dispatch has to help.
-        detail:
-          "重新登入前，這個平台不會派單給你。請到平台頁重新登入，無法登入時請聯絡派車台。",
-        meta: `更新於 ${formatCompactDateTime(platform.updatedAt)}`,
+        detail: driverMessage("m1887"),
+        meta: driverMessage("m1874", [
+          formatCompactDateTime(platform.updatedAt),
+        ]),
         primaryAction: withSubject(
           createWorkspaceAction(
             "/platform-presence",
@@ -2095,8 +2142,10 @@ export default function WorkspaceIndex() {
       return {
         state: "urgent_task",
         tone: "info",
-        eyebrow: "建議動作",
-        title: headline ? `優先回應 ${headline}` : "新任務",
+        eyebrow: driverMessage("m0944"),
+        title: headline
+          ? driverMessage("m1620", [headline])
+          : driverMessage("m1888"),
         detail: formatTaskRouteSummary(task),
         meta: `${task.platformDisplayName} · ${formatTaskActionSummary(task)}`,
         primaryAction,
@@ -2108,25 +2157,27 @@ export default function WorkspaceIndex() {
       const task = taskSummary.activeTripTask;
       const fareLabel = workspace.orderMap[task.orderId]?.quotedFare
         ? formatMoney(workspace.orderMap[task.orderId]?.quotedFare)
-        : "車資待確認";
+        : driverMessage("m0761");
       const primaryAction = getPrimaryTaskAction(task);
       const secondaryAction = getSecondaryTaskAction(task, primaryAction);
 
       return {
         state: "trip",
         tone: "accent",
-        eyebrow: "建議動作",
+        eyebrow: driverMessage("m0944"),
         title:
           task.allowedActions.length > 0
-            ? `下一步：${getActionLabel(primaryAction.descriptor.action)}`
-            : "返回進行中的行程",
+            ? driverMessage("m0098", [
+                getActionLabel(primaryAction.descriptor.action),
+              ])
+            : driverMessage("m0914"),
         detail: formatTaskRouteSummary(task),
         // The trip card is hidden while the top card shows the trip, so the
         // top card carries the source platform for external trips.
         meta: [
           isOwnedUnifiedTask(task) ? null : getTaskPlatformLabel(task),
           fareLabel,
-          `更新於 ${formatCompactDateTime(task.updatedAt)}`,
+          driverMessage("m1874", [formatCompactDateTime(task.updatedAt)]),
         ]
           .filter(Boolean)
           .join(" · "),
@@ -2143,10 +2194,10 @@ export default function WorkspaceIndex() {
       return {
         state: "off_shift",
         tone: "accent",
-        eyebrow: "建議動作",
-        title: "先開始班次",
-        detail: "尚未開始班次時，最優先要做的是先啟動班次。",
-        meta: "上班打卡後就能接車隊派單。",
+        eyebrow: driverMessage("m0944"),
+        title: driverMessage("m0572"),
+        detail: driverMessage("m0863"),
+        meta: driverMessage("m1848"),
         primaryAction: createWorkspaceAction("/shift", "start_shift"),
         secondaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2159,14 +2210,14 @@ export default function WorkspaceIndex() {
       return {
         state: "go_online",
         tone: "info",
-        eyebrow: "建議動作",
+        eyebrow: driverMessage("m0944"),
         // Drivers cannot bind platforms or switch them online in the app, so
         // this only explains and links to the read-only platform page. The
         // 打卡 sentence is left out when the shift feature is off.
-        title: "目前沒有可接單的平台",
+        title: driverMessage("m1889"),
         detail: workspace.shiftFeatureEnabled
-          ? `新的派單暫時不會送達。${PLATFORM_BINDING_UNAVAILABLE_MESSAGE}`
-          : "新的派單暫時不會送達。目前無法在 App 內綁定外部平台。",
+          ? driverMessage("m1890", [driverMessage("m1869")])
+          : driverMessage("m1891"),
         meta: "",
         primaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2183,10 +2234,10 @@ export default function WorkspaceIndex() {
       return {
         state: "awaiting_platform",
         tone: "info",
-        eyebrow: "建議動作",
-        title: "等待平台確認",
+        eyebrow: driverMessage("m0944"),
+        title: driverMessage("m1317"),
         detail: formatTaskRouteSummary(taskSummary.awaitingPlatformTask),
-        meta: "來源平台尚未回覆前，請不要提前前往接送點。",
+        meta: driverMessage("m0810"),
         primaryAction: getTaskOpenAction(taskSummary.awaitingPlatformTask),
         secondaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2198,15 +2249,16 @@ export default function WorkspaceIndex() {
     return {
       state: "standing_by",
       tone: "accent",
-      eyebrow: "建議動作",
-      title: "工作台待命中",
-      detail: "沒有需要立即處理的任務，新的派單會出現在這裡。",
+      eyebrow: driverMessage("m0944"),
+      title: driverMessage("m0112"),
+      detail: driverMessage("m1892"),
       meta: "",
       primaryAction: createWorkspaceAction("/jobs", "open_jobs"),
       secondaryAction: createWorkspaceAction("/earnings", "open_earnings"),
     };
   }, [
     isDriverOnShift,
+    locale,
     onlinePlatformCount,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
@@ -2227,34 +2279,35 @@ export default function WorkspaceIndex() {
     const primaryAction = getPrimaryTaskAction(task);
     const secondaryAction = getSecondaryTaskAction(task, primaryAction);
     return {
-      title: formatTaskHeadline(task) ?? "進行中的行程",
+      title: formatTaskHeadline(task) ?? driverMessage("m1893"),
       routeSummary: formatTaskRouteSummary(task),
-      meta: `更新於 ${formatCompactDateTime(task.updatedAt)}`,
-      fareLabel: quotedFare ? formatMoney(quotedFare) : "車資待確認",
+      meta: driverMessage("m1874", [formatCompactDateTime(task.updatedAt)]),
+      fareLabel: quotedFare ? formatMoney(quotedFare) : driverMessage("m0761"),
       platformLabel: getTaskPlatformLabel(task),
       primaryAction,
       secondaryAction,
     };
-  }, [taskSummary.activeTripTask, workspace.orderMap]);
+  }, [locale, taskSummary.activeTripTask, workspace.orderMap]);
 
   const deepLinks = useMemo<DeepLinkTileModel[]>(() => {
     const activeTripHeadline = taskSummary.activeTripTask
-      ? (formatTaskHeadline(taskSummary.activeTripTask) ?? "進行中的行程")
+      ? (formatTaskHeadline(taskSummary.activeTripTask) ??
+        driverMessage("m1893"))
       : null;
     const tiles: DeepLinkTileModel[] = [
       {
         iconName: "briefcase-outline",
-        label: "任務收件匣",
+        label: driverMessage("m0557"),
         helper:
           taskSummary.pendingCount > 0
-            ? `${taskSummary.pendingCount} 件待處理`
-            : "查看全部任務",
+            ? driverMessage("m0037", [taskSummary.pendingCount])
+            : driverMessage("m1894"),
         action: createWorkspaceAction("/jobs", "open_jobs"),
       },
       {
         iconName: "car-sport-outline",
-        label: "行程",
-        helper: activeTripHeadline ?? "目前沒有行程",
+        label: driverMessage("m0680"),
+        helper: activeTripHeadline ?? driverMessage("m1895"),
         action: createWorkspaceAction(
           "/trip",
           "open_trip",
@@ -2264,13 +2317,13 @@ export default function WorkspaceIndex() {
       },
       {
         iconName: "layers-outline",
-        label: "平台中心",
+        label: driverMessage("m0318"),
         helper:
           reauthPlatforms.length > 0
-            ? `${reauthPlatforms.length} 個平台需重新授權`
+            ? driverMessage("m0051", [reauthPlatforms.length])
             : onlinePlatformCount > 0
-              ? `${onlinePlatformCount} 個平台在線`
-              : "查看平台狀態",
+              ? driverMessage("m0050", [onlinePlatformCount])
+              : driverMessage("m0981"),
         action: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
@@ -2279,8 +2332,8 @@ export default function WorkspaceIndex() {
       },
       {
         iconName: "cash-outline",
-        label: "收入",
-        helper: "查看收入明細",
+        label: driverMessage("m0616"),
+        helper: driverMessage("m1896"),
         action: createWorkspaceAction("/earnings", "open_earnings"),
       },
     ];
@@ -2289,7 +2342,7 @@ export default function WorkspaceIndex() {
     if (workspace.shiftFeatureEnabled) {
       tiles.push({
         iconName: "time-outline",
-        label: "班次",
+        label: driverMessage("m1077"),
         helper: formatShiftDuration(workspace.activeShift),
         action: createWorkspaceAction("/shift", "open_shift"),
       });
@@ -2297,13 +2350,14 @@ export default function WorkspaceIndex() {
 
     tiles.push({
       iconName: "settings-outline",
-      label: "設定",
-      helper: "裝置身份、帳號與通知設定",
+      label: driverMessage("m1219"),
+      helper: driverMessage("m1411"),
       action: createWorkspaceAction("/settings", "open_settings"),
     });
 
     return tiles;
   }, [
+    locale,
     onlinePlatformCount,
     reauthPlatforms.length,
     taskSummary.activeTripTask,
@@ -2314,20 +2368,23 @@ export default function WorkspaceIndex() {
 
   const headerStatusLabel = useMemo(() => {
     if (!workspace.shiftFeatureEnabled) {
-      return "班次功能未啟用";
+      return driverMessage("m1081");
     }
 
     if (workspace.shiftLoadError) {
-      return "班次同步延遲";
+      return driverMessage("m1083");
     }
 
     if (isDriverOnShift) {
-      return `上班中 · ${formatClockLabel(workspace.activeShift?.clockedInAt)} 起`;
+      return driverMessage("m0084", [
+        formatClockLabel(workspace.activeShift?.clockedInAt),
+      ]);
     }
 
-    return "尚未上班";
+    return driverMessage("m0850");
   }, [
     isDriverOnShift,
+    locale,
     workspace.activeShift,
     workspace.shiftFeatureEnabled,
     workspace.shiftLoadError,
@@ -2446,7 +2503,7 @@ export default function WorkspaceIndex() {
   };
 
   if (!ready) {
-    return <LoadingState label="正在檢查裝置配置…" />;
+    return <LoadingState label={driverMessage("m0441")} />;
   }
 
   if (!provisioned) {
@@ -2461,7 +2518,7 @@ export default function WorkspaceIndex() {
   ) {
     return (
       <LoadingState
-        label="正在載入工作台…"
+        label={driverMessage("m0436")}
         notice={
           undeliveredSos ? (
             <UndeliveredSosCard onOpen={() => navigateTo("/sos")} />
@@ -2480,8 +2537,8 @@ export default function WorkspaceIndex() {
       <PageHeader
         title={
           <View style={styles.headerTitleStack}>
-            <Text style={styles.headerTitle}>工作台</Text>
-            <Text style={styles.headerSubtitle}>掌握任務、行程與平台狀態</Text>
+            <Text style={styles.headerTitle}>{driverMessage("m0105")}</Text>
+            <Text style={styles.headerSubtitle}>{driverMessage("m1278")}</Text>
           </View>
         }
         subtitle={
@@ -2506,18 +2563,18 @@ export default function WorkspaceIndex() {
           <View style={styles.headerActions}>
             <HeaderActionButton
               iconName="refresh-outline"
-              label="重新整理"
+              label={driverMessage("m1030")}
               onPress={() => setRefreshSeed((current) => current + 1)}
             />
             <HeaderActionButton
               iconName="notifications-outline"
-              label="查看通知"
+              label={driverMessage("m1897")}
               withDot={unreadNotificationCount > 0}
               onPress={() => setNotificationPanelOpen((current) => !current)}
             />
             <HeaderActionButton
               iconName="warning-outline"
-              label="開啟 SOS"
+              label={driverMessage("m1369")}
               danger
               onPress={navigate("/sos")}
             />
@@ -2529,8 +2586,8 @@ export default function WorkspaceIndex() {
         <Banner
           theme={THEME}
           tone="danger"
-          title="裝置身份異常"
-          body={identityIssue}
+          title={driverMessage("m1412")}
+          body={localizeDriverText(identityIssue)}
         />
       ) : null}
 
@@ -2538,8 +2595,8 @@ export default function WorkspaceIndex() {
         <Banner
           theme={THEME}
           tone="info"
-          title="任務資料可能不完整"
-          body="請到任務頁確認最新狀態。"
+          title={driverMessage("m1898")}
+          body={driverMessage("m1899")}
         />
       ) : null}
 
@@ -2547,8 +2604,8 @@ export default function WorkspaceIndex() {
         <Banner
           theme={THEME}
           tone="warn"
-          title="平台狀態更新延遲"
-          body={workspace.platformLoadError}
+          title={driverMessage("m1900")}
+          body={localizeDriverText(workspace.platformLoadError)}
         />
       ) : null}
 
@@ -2566,7 +2623,7 @@ export default function WorkspaceIndex() {
                 size="sm"
                 onPress={() => navigateTo("/sos")}
               >
-                查看 SOS
+                {driverMessage("m0978")}
               </Btn>
               <Btn
                 theme={THEME}
@@ -2579,7 +2636,7 @@ export default function WorkspaceIndex() {
                   ])
                 }
               >
-                關閉
+                {driverMessage("m1665")}
               </Btn>
             </View>
           }
@@ -2616,11 +2673,11 @@ export default function WorkspaceIndex() {
             <View style={styles.kpiCell}>
               <KPI
                 theme={THEME}
-                label="待處理"
+                label={driverMessage("m0958")}
                 value={String(taskSummary.pendingCount)}
                 sub={
                   taskSummary.urgentCount > 0
-                    ? `${taskSummary.urgentCount} 件需立即回應`
+                    ? driverMessage("m0038", [taskSummary.urgentCount])
                     : undefined
                 }
               />
@@ -2630,13 +2687,15 @@ export default function WorkspaceIndex() {
             <View style={styles.kpiCell}>
               <KPI
                 theme={THEME}
-                label="今日預估車資"
+                label={driverMessage("m1901")}
                 value={`${
                   getCurrencyLabel(todayFareEstimate.amount.currency) || "NT$"
                 } ${formatAmountNumber(todayFareEstimate.amount, {
                   fractionDigits: 0,
                 })}`}
-                sub={`已完成 ${todayFareEstimate.pricedTripCount} 趟`}
+                sub={driverMessage("m1902", [
+                  todayFareEstimate.pricedTripCount,
+                ])}
               />
             </View>
           ) : null}
@@ -2697,7 +2756,7 @@ export default function WorkspaceIndex() {
       />
 
       <View style={styles.sectionBlock}>
-        <Text style={styles.sectionTitle}>捷徑</Text>
+        <Text style={styles.sectionTitle}>{driverMessage("m1903")}</Text>
         <View style={styles.deepLinkGrid}>
           {deepLinks.map((item) => (
             <DeepLinkTile

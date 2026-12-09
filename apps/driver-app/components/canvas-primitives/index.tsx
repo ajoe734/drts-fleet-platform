@@ -135,12 +135,12 @@ export interface ShellProps {
 }
 
 export function Shell({
-  useDriverLocale();
   theme: providedTheme,
   children,
   footer,
   contentContainerStyle,
 }: ShellProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const insets = useSafeAreaInsets();
 
@@ -194,7 +194,6 @@ export interface PageHeaderProps {
 }
 
 export function PageHeader({
-  useDriverLocale();
   theme: providedTheme,
   title,
   subtitle,
@@ -203,6 +202,7 @@ export function PageHeader({
   activeTab,
   style,
 }: PageHeaderProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (
@@ -264,7 +264,6 @@ export interface BtnProps {
 }
 
 export function Btn({
-  useDriverLocale();
   theme: providedTheme,
   variant = "secondary",
   size = "sm",
@@ -275,6 +274,7 @@ export function Btn({
   onPress,
   style,
 }: BtnProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const sizing =
     size === "xs"
@@ -330,13 +330,13 @@ export interface PillProps {
 }
 
 export function Pill({
-  useDriverLocale();
   theme: providedTheme,
   tone = "neutral",
   children,
   dot = false,
   style,
 }: PillProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const toneSet = toToneSet(theme, tone);
 
@@ -373,7 +373,6 @@ export interface CardProps {
 }
 
 export function Card({
-  useDriverLocale();
   theme: providedTheme,
   title,
   subtitle,
@@ -382,6 +381,7 @@ export function Card({
   padding,
   style,
 }: CardProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const bodyPadding = padding ?? theme.cardPad;
 
@@ -459,12 +459,12 @@ function resolveColumnWidth(value?: string | number): ViewStyle["width"] {
 }
 
 export function Table<Row extends Record<string, unknown>>({
-  useDriverLocale();
   theme: providedTheme,
   columns,
   rows,
   dense = true,
 }: TableProps<Row>) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const verticalPadding = dense ? theme.cellY : theme.cellY + 3;
 
@@ -573,7 +573,6 @@ export interface BannerProps {
 }
 
 export function Banner({
-  useDriverLocale();
   theme: providedTheme,
   tone = "info",
   icon,
@@ -581,6 +580,7 @@ export function Banner({
   body,
   actions,
 }: BannerProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const toneSet = toToneSet(theme, tone);
 
@@ -625,7 +625,6 @@ export interface KPIProps {
 }
 
 export function KPI({
-  useDriverLocale();
   theme: providedTheme,
   label,
   value,
@@ -634,6 +633,7 @@ export function KPI({
   sub,
   hint,
 }: KPIProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const deltaColor =
     deltaTone === "up"
@@ -700,12 +700,12 @@ export interface DLProps {
 }
 
 export function DL({
-  useDriverLocale();
   theme: providedTheme,
   items,
   cols = 2,
   monoVal = false,
 }: DLProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const multiColumn = cols > 1;
 
@@ -751,13 +751,13 @@ export interface FieldProps {
 }
 
 export function Field({
-  useDriverLocale();
   theme: providedTheme,
   label,
   hint,
   children,
   required = false,
 }: FieldProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (
@@ -803,7 +803,6 @@ export interface InputProps {
 }
 
 export function Input({
-  useDriverLocale();
   theme: providedTheme,
   value,
   ph,
@@ -815,6 +814,7 @@ export function Input({
   autoCapitalize = "sentences",
   autoCorrect = true,
 }: InputProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (

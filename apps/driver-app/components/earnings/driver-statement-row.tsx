@@ -109,8 +109,8 @@ export function DriverStatementRow({
               localizeDriverText(
                 formatDriverError(
                   openError,
-                  getDriverStringResources(getDriverLocale()).earnings.statement
-                    .downloadError,
+                  getDriverStringResources(getDriverLocale()).driverStrings
+                    .earnings.statement.downloadError,
                 ),
               ),
             );
@@ -124,8 +124,8 @@ export function DriverStatementRow({
           localizeDriverText(
             formatDriverError(
               readError,
-              getDriverStringResources(getDriverLocale()).earnings.statement
-                .errorFallback,
+              getDriverStringResources(getDriverLocale()).driverStrings.earnings
+                .statement.errorFallback,
             ),
           ),
         );

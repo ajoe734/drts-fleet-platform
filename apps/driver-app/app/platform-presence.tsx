@@ -94,7 +94,8 @@ function toErrorMessage(error: unknown): string {
   return localizeDriverText(
     formatDriverError(
       error,
-      getDriverStringResources(getDriverLocale()).common.requestFailed,
+      getDriverStringResources(getDriverLocale()).driverStrings.common
+        .requestFailed,
     ),
   );
 }
@@ -170,8 +171,8 @@ function isOwnedPlatform(record: PlatformPresenceRecord): boolean {
 
 function getPlatformDisplayName(record: PlatformPresenceRecord): string {
   if (isOwnedPlatform(record)) {
-    return getDriverStringResources(getDriverLocale()).platformPresence
-      .managedByDrts;
+    return getDriverStringResources(getDriverLocale()).driverStrings
+      .platformPresence.managedByDrts;
   }
   return (
     PLATFORM_CODE_REGISTRY[record.platformCode]?.displayName ??

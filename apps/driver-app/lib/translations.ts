@@ -7191,6 +7191,874 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "載入平台連線中…",
     en: "Loading platform connections…",
   },
+  m1799: {
+    zhTW: "任務資料可能延遲，請以平台 App 為準；有問題請聯絡派車台。",
+    en: "Task data may be delayed; refer to the platform app and contact dispatch if needed.",
+  },
+  m1800: {
+    zhTW: "派車台訂單",
+    en: "Dispatch order",
+  },
+  m1801: {
+    zhTW: "車隊",
+    en: "Fleet",
+  },
+  m1802: {
+    zhTW: "這張單暫時無法同步，請聯絡派車台處理。",
+    en: "This order cannot synchronize right now. Contact dispatch for assistance.",
+  },
+  m1803: {
+    zhTW: "這趟已完成，可以在這裡查看結果。",
+    en: "This trip is complete. You can review the result here.",
+  },
+  m1804: {
+    zhTW: "點開這張單，處理下一步。",
+    en: "Open this task to take the next step.",
+  },
+  m1805: {
+    zhTW: "請依序完成出發、抵達、接客與完單。",
+    en: "Complete departure, arrival, pickup, and drop-off in order.",
+  },
+  m1806: {
+    zhTW: "這張單已結束，僅供查看。",
+    en: "This task has ended and is view-only.",
+  },
+  m1807: {
+    zhTW: "這張單由{0}管理，請在{0} App 操作。",
+    en: "This order is managed by {0}. Perform actions in the {0} app.",
+  },
+  m1808: {
+    zhTW: "按「接受」後要等{0}確認，可能會被其他司機先接走。",
+    en: "After tapping Accept, wait for {0} to confirm; another driver may claim it first.",
+  },
+  m1809: {
+    zhTW: "已送出接單，{0}確認前請先不要出車。",
+    en: "Acceptance sent. Do not depart until {0} confirms.",
+  },
+  m1810: {
+    zhTW: "這張單已在{0}完成。",
+    en: "This order was completed on {0}.",
+  },
+  m1811: {
+    zhTW: "已由其他司機接走",
+    en: "Accepted by another driver",
+  },
+  m1812: {
+    zhTW: "{0}已把這張單給其他司機，不用再處理。",
+    en: "{0} assigned this order to another driver. No further action is needed.",
+  },
+  m1813: {
+    zhTW: "{0}已取消這張單，不用再處理。",
+    en: "{0} cancelled this order. No further action is needed.",
+  },
+  m1814: {
+    zhTW: "平台行程進行中",
+    en: "Platform trip in progress",
+  },
+  m1815: {
+    zhTW: "清單檢視",
+    en: "List view",
+  },
+  m1816: {
+    zhTW: "卡片檢視",
+    en: "Card view",
+  },
+  m1817: {
+    zhTW: "下一步 · {0}",
+    en: "Next · {0}",
+  },
+  m1818: {
+    zhTW: "任務資料可能延遲，請以平台 App 為準。",
+    en: "Task data may be delayed. Refer to the platform app.",
+  },
+  m1819: {
+    zhTW: "完單資料等待上傳",
+    en: "Completion data waiting to upload",
+  },
+  m1820: {
+    zhTW: "有一筆完單資料還在手機裡，恢復連線後會自動上傳。",
+    en: "One completion record is saved on this device and will upload automatically once back online.",
+  },
+  m1821: {
+    zhTW: "目前沒有任務",
+    en: "No tasks right now",
+  },
+  m1822: {
+    zhTW: "派車台派單，或已綁定的平台有新單時，會出現在這裡。",
+    en: "Dispatches from your fleet or bound platforms will appear here.",
+  },
+  m1823: {
+    zhTW: "切換到「全部」可以看到其他任務。",
+    en: "Switch to \"All\" to view other tasks.",
+  },
+  m1824: {
+    zhTW: "{0} 筆任務",
+    en: "{0} tasks",
+  },
+  m1825: {
+    zhTW: "{0} 需動作",
+    en: "{0} need action",
+  },
+  m1826: {
+    zhTW: "依急迫程度排序",
+    en: "Sorted by urgency",
+  },
+  m1827: {
+    zhTW: "目前篩選：{0}",
+    en: "Current filter: {0}",
+  },
+  m1828: {
+    zhTW: "同步/授權異常 {0} 筆，請依卡片指示聯繫派車台或重新登入。",
+    en: "{0} sync/authorization issue(s). Follow the card instructions to contact dispatch or sign in again.",
+  },
+  m1829: {
+    zhTW: "無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。",
+    en: "Unable to verify this device. For manual registration, check the phone number registered with your fleet and the latest 6-digit registration code. If your activation link or code has expired or was used, contact your fleet.",
+  },
+  m1830: {
+    zhTW: "註冊服務暫時無法使用，請稍後再試。",
+    en: "Registration service is temporarily unavailable. Please try again later.",
+  },
+  m1831: {
+    zhTW: "裝置驗證失敗。請稍後再試，或聯絡車隊。",
+    en: "Device verification failed. Please try again later or contact your fleet.",
+  },
+  m1832: {
+    zhTW: "SOS 尚未送達。請直接打電話聯絡派車台；有立即危險請撥 110 或 119。重新登入後，打開 SOS 頁面可以再送出。",
+    en: "SOS has not been delivered yet. Call dispatch directly; if you are in immediate danger, call 110 or 119. After signing in again, open the SOS screen to resend.",
+  },
+  m1833: {
+    zhTW: "查看{0}平台狀態",
+    en: "View {0} platform status",
+  },
+  m1834: {
+    zhTW: "目前無法確認您的司機身份。",
+    en: "Unable to verify your driver identity right now.",
+  },
+  m1835: {
+    zhTW: "最近上線 {0}",
+    en: "Last online {0}",
+  },
+  m1836: {
+    zhTW: "最近離線 {0}",
+    en: "Last offline {0}",
+  },
+  m1837: {
+    zhTW: "正在確認班次，稍後就會顯示能不能接車隊派單。",
+    en: "Checking shift status to see if you can accept fleet dispatches.",
+  },
+  m1838: {
+    zhTW: "可接車隊派單",
+    en: "Ready for fleet dispatches",
+  },
+  m1839: {
+    zhTW: "您已上班，可以接車隊派單。",
+    en: "You are on shift and can accept fleet dispatches.",
+  },
+  m1840: {
+    zhTW: "上班打卡後才會收到車隊派單。",
+    en: "Clock in to start receiving fleet dispatches.",
+  },
+  m1841: {
+    zhTW: "沒有綁定外部平台",
+    en: "No external platforms bound",
+  },
+  m1842: {
+    zhTW: "上班中 · 車隊派單與平台都能接單",
+    en: "On shift · Fleet dispatch and platforms ready",
+  },
+  m1843: {
+    zhTW: "上班中 · 可接車隊派單",
+    en: "On shift · Ready for fleet dispatches",
+  },
+  m1844: {
+    zhTW: "請輸入六位數註冊碼。",
+    en: "Enter the 6-digit registration code.",
+  },
+  m1845: {
+    zhTW: "請輸入在車隊登記的手機號碼。",
+    en: "Enter the mobile number registered with your fleet.",
+  },
+  m1846: {
+    zhTW: "返回目前行程",
+    en: "Return to current trip",
+  },
+  m1847: {
+    zhTW: "{0}有一筆任務等您處理。",
+    en: "You have a task from {0} waiting for your action.",
+  },
+  m1848: {
+    zhTW: "上班打卡後就能接車隊派單。",
+    en: "Clock in to accept fleet dispatches.",
+  },
+  m1849: {
+    zhTW: "檢查平台狀態",
+    en: "Check platform status",
+  },
+  m1850: {
+    zhTW: "外部平台目前都不能接單，請查看原因。",
+    en: "No external platforms can receive orders right now. Check the reason.",
+  },
+  m1851: {
+    zhTW: "目前沒有待處理任務",
+    en: "No pending tasks right now",
+  },
+  m1852: {
+    zhTW: "有新派單時會出現在任務頁。",
+    en: "New dispatches will appear on the Tasks tab.",
+  },
+  m1853: {
+    zhTW: "登記手機號碼",
+    en: "Registered mobile number",
+  },
+  m1854: {
+    zhTW: "請輸入車隊建檔時登記的手機號碼。",
+    en: "Enter the mobile number on file with your fleet.",
+  },
+  m1855: {
+    zhTW: "六位數註冊碼",
+    en: "6-digit registration code",
+  },
+  m1856: {
+    zhTW: "請輸入六位數註冊碼",
+    en: "Enter 6-digit registration code",
+  },
+  m1857: {
+    zhTW: "重新綁定不會刪除還沒上傳的完單照片。",
+    en: "Rebinding will not delete unsent completion photos.",
+  },
+  m1858: {
+    zhTW: "點開核可簡訊或 Email 中的啟用連結，可直接完成裝置註冊。",
+    en: "Tap the activation link in your approval SMS or email to complete device registration directly.",
+  },
+  m1859: {
+    zhTW: "連線不穩，部分功能暫時無法使用",
+    en: "Unstable connection — some features are temporarily unavailable",
+  },
+  m1860: {
+    zhTW: "請確認網路後按「重新連線」。",
+    en: "Check your connection and tap Reconnect.",
+  },
+  m1861: {
+    zhTW: "重新連線",
+    en: "Reconnect",
+  },
+  m1862: {
+    zhTW: "先查看任務",
+    en: "View tasks first",
+  },
+  m1863: {
+    zhTW: "重新確認身份",
+    en: "Verify identity again",
+  },
+  m1864: {
+    zhTW: "無法標示已讀，請按右上角重新整理後再試。",
+    en: "Unable to mark as read. Tap Refresh at the top right and try again.",
+  },
+  m1865: {
+    zhTW: "無法標示已讀，請稍後再試。",
+    en: "Unable to mark as read. Please try again later.",
+  },
+  m1866: {
+    zhTW: "讀取失敗，請檢查網路後重新整理。",
+    en: "Failed to load. Check your connection and refresh.",
+  },
+  m1867: {
+    zhTW: "目前無法讀取任務資料，請確認帳號權限或聯繫管理員。",
+    en: "Unable to read task data right now. Check account permissions or contact an administrator.",
+  },
+  m1868: {
+    zhTW: "外部平台",
+    en: "External platform",
+  },
+  m1869: {
+    zhTW: "目前無法在 App 內綁定外部平台。車隊派單不用綁定，上班打卡後就能接單。",
+    en: "External platforms cannot be bound in the app yet. Fleet dispatch needs no binding—clock in to accept tasks.",
+  },
+  m1870: {
+    zhTW: "平台狀態暫時無法更新，請稍後再試。",
+    en: "Platform status is temporarily unavailable. Please try again later.",
+  },
+  m1871: {
+    zhTW: "通知暫時無法載入，請稍後再試。",
+    en: "Notifications are temporarily unavailable. Please try again later.",
+  },
+  m1872: {
+    zhTW: "請直接打電話聯絡派車台；有立即危險請撥 110 或 119。打開 SOS 頁面可以再送出。",
+    en: "Call dispatch directly; if you are in immediate danger, call 110 or 119. Open the SOS screen to resend.",
+  },
+  m1873: {
+    zhTW: "打開 SOS",
+    en: "Open SOS",
+  },
+  m1874: {
+    zhTW: "更新於 {0}",
+    en: "Updated at {0}",
+  },
+  m1875: {
+    zhTW: "尚未更新",
+    en: "Not updated yet",
+  },
+  m1876: {
+    zhTW: "在線 {0}／{1}",
+    en: "Online {0}/{1}",
+  },
+  m1877: {
+    zhTW: "目前沒有通知。",
+    en: "No notifications right now.",
+  },
+  m1878: {
+    zhTW: "平台連線不穩",
+    en: "Unstable platform connection",
+  },
+  m1879: {
+    zhTW: "所有平台目前連線異常，請到平台頁查看。",
+    en: "All platforms currently have connection issues. Check the Platforms tab.",
+  },
+  m1880: {
+    zhTW: "尚未綁定外部平台",
+    en: "No external platforms bound",
+  },
+  m1881: {
+    zhTW: "外部平台目前都無法派單給你，原因可在平台頁查看，需要協助請聯絡派車台。",
+    en: "No external platforms can dispatch orders to you right now. Check the Platforms tab for reasons or contact dispatch.",
+  },
+  m1882: {
+    zhTW: "新的派單會優先出現在這裡。",
+    en: "New dispatches will appear here first.",
+  },
+  m1883: {
+    zhTW: "目前沒有需要優先處理的任務。",
+    en: "No tasks need immediate attention right now.",
+  },
+  m1884: {
+    zhTW: "授權已過期 · 更新於 {0}",
+    en: "Authorization expired · Updated at {0}",
+  },
+  m1885: {
+    zhTW: "任務待回應",
+    en: "Task awaiting response",
+  },
+  m1886: {
+    zhTW: "還有待處理的任務。上班打卡後才能接車隊派單。",
+    en: "There are pending tasks. Clock in to accept fleet dispatches.",
+  },
+  m1887: {
+    zhTW: "重新登入前，這個平台不會派單給你。請到平台頁重新登入，無法登入時請聯絡派車台。",
+    en: "This platform will not dispatch orders to you until you sign in again. Open Platforms to sign in, or contact dispatch.",
+  },
+  m1888: {
+    zhTW: "新任務",
+    en: "New task",
+  },
+  m1889: {
+    zhTW: "目前沒有可接單的平台",
+    en: "No platforms available to accept orders",
+  },
+  m1890: {
+    zhTW: "新的派單暫時不會送達。{0}",
+    en: "New dispatches will not arrive right now. {0}",
+  },
+  m1891: {
+    zhTW: "新的派單暫時不會送達。目前無法在 App 內綁定外部平台。",
+    en: "New dispatches will not arrive right now. External platforms cannot be bound in the app yet.",
+  },
+  m1892: {
+    zhTW: "沒有需要立即處理的任務，新的派單會出現在這裡。",
+    en: "No tasks need immediate action. New dispatches will appear here.",
+  },
+  m1893: {
+    zhTW: "進行中的行程",
+    en: "Trip in progress",
+  },
+  m1894: {
+    zhTW: "查看全部任務",
+    en: "View all tasks",
+  },
+  m1895: {
+    zhTW: "目前沒有行程",
+    en: "No active trip",
+  },
+  m1896: {
+    zhTW: "查看收入明細",
+    en: "View earnings details",
+  },
+  m1897: {
+    zhTW: "查看通知",
+    en: "View notifications",
+  },
+  m1898: {
+    zhTW: "任務資料可能不完整",
+    en: "Task data may be incomplete",
+  },
+  m1899: {
+    zhTW: "請到任務頁確認最新狀態。",
+    en: "Check the Tasks tab for the latest status.",
+  },
+  m1900: {
+    zhTW: "平台狀態更新延遲",
+    en: "Platform status update delayed",
+  },
+  m1901: {
+    zhTW: "今日預估車資",
+    en: "Today's estimated fare",
+  },
+  m1902: {
+    zhTW: "已完成 {0} 趟",
+    en: "{0} completed trips",
+  },
+  m1903: {
+    zhTW: "捷徑",
+    en: "Shortcuts",
+  },
+  m1904: {
+    zhTW: "請直接打電話聯絡派車台；有立即危險請撥 110 或 119。",
+    en: "Please call dispatch directly; if you are in immediate danger, dial 110 or 119.",
+  },
+  m1905: {
+    zhTW: "打完電話請回到這個畫面，App 會繼續自動再送。",
+    en: "Return to this screen after your call and the app will continue retrying automatically.",
+  },
+  m1906: {
+    zhTW: "登入已失效，這筆 SOS 沒有送到車隊。{0}重新登入後打開 SOS 頁面，會再送出。",
+    en: "Your session expired and this SOS was not delivered to the fleet. {0} Open the SOS screen after signing back in to resend it.",
+  },
+  m1907: {
+    zhTW: "附件處理逾時。",
+    en: "Attachment processing timed out.",
+  },
+  m1908: {
+    zhTW: "{0} 不會自動再送。",
+    en: "{0} Will not retry automatically.",
+  },
+  m1909: {
+    zhTW: "{0} 已超過 30 分鐘，不會自動再送。",
+    en: "{0} More than 30 minutes have passed; will not retry automatically.",
+  },
+  m1910: {
+    zhTW: "下次自動重送：{0}",
+    en: "Next automatic retry: {0}",
+  },
+  m1911: {
+    zhTW: "SOS 會先保存起來，連線後自動送出。",
+    en: "SOS will be saved locally and sent automatically once reconnected.",
+  },
+  m1912: {
+    zhTW: "SOS 會直接送到車隊值班人員。",
+    en: "SOS will be sent directly to fleet duty staff.",
+  },
+  m1913: {
+    zhTW: "可送出 SOS",
+    en: "Ready to send SOS",
+  },
+  m1914: {
+    zhTW: "沒有網路時會先保存起來，稍後自動再送。",
+    en: "If offline, it will be saved locally and retried automatically later.",
+  },
+  m1915: {
+    zhTW: "這筆 SOS 不會再送出。",
+    en: "This SOS will not be sent again.",
+  },
+  m1916: {
+    zhTW: "車隊不會自動收到這個標記，請打電話告知派車台。",
+    en: "The fleet will not receive this flag automatically. Please call dispatch to let them know.",
+  },
+  m1917: {
+    zhTW: "正在通知車隊值班人員，請稍候。",
+    en: "Notifying fleet duty staff, please wait.",
+  },
+  m1918: {
+    zhTW: "SOS 已通報車隊值班。",
+    en: "SOS reported to fleet duty staff.",
+  },
+  m1919: {
+    zhTW: "附件待補送",
+    en: "Attachments pending",
+  },
+  m1920: {
+    zhTW: "SOS 已通報車隊值班，部分附件還沒傳出。",
+    en: "SOS reported to fleet duty staff; some attachments have not uploaded yet.",
+  },
+  m1921: {
+    zhTW: "無法送出",
+    en: "Unable to send",
+  },
+  m1922: {
+    zhTW: "不會自動再送，可按「重新送出」再試。",
+    en: "Will not retry automatically. Tap Resubmit to try again.",
+  },
+  m1923: {
+    zhTW: "尚未送達",
+    en: "Not delivered",
+  },
+  m1924: {
+    zhTW: "已超過 30 分鐘，不會自動送出。",
+    en: "More than 30 minutes have passed; will not send automatically.",
+  },
+  m1925: {
+    zhTW: "{0}，連線後會自動送出。",
+    en: "{0}. It will send automatically once reconnected.",
+  },
+  m1926: {
+    zhTW: "{0}，也可按「重新送出」。",
+    en: "{0}. You can also tap Resubmit.",
+  },
+  m1927: {
+    zhTW: "{0}，正在自動再送，也可按「重新送出」。",
+    en: "{0}. Retrying automatically, or tap Resubmit.",
+  },
+  m1928: {
+    zhTW: "稍後補送",
+    en: "Retry later",
+  },
+  m1929: {
+    zhTW: "向右滑，標記為誤觸",
+    en: "Slide right to mark as accidental",
+  },
+  m1930: {
+    zhTW: "重新送出 SOS…",
+    en: "Resending SOS…",
+  },
+  m1931: {
+    zhTW: "正在送出 SOS…",
+    en: "Sending SOS…",
+  },
+  m1932: {
+    zhTW: "SOS {0} 已送達；附件暫時傳不出去，{1}，可稍後按「重新送出」。",
+    en: "SOS {0} delivered; attachments could not be uploaded right now ({1}). Tap Resubmit later.",
+  },
+  m1933: {
+    zhTW: "SOS {0} 與附件都已送達。",
+    en: "SOS {0} and attachments delivered.",
+  },
+  m1934: {
+    zhTW: "登入已失效，SOS 還沒送到。",
+    en: "Your session expired and the SOS was not delivered.",
+  },
+  m1935: {
+    zhTW: "登入已失效，SOS 還沒送到。重新登入後打開 SOS 頁面會再送出。",
+    en: "Your session expired and the SOS was not delivered. Open the SOS screen after signing back in to resend it.",
+  },
+  m1936: {
+    zhTW: "附件還沒傳出，{0}，可稍後按「重新送出」。",
+    en: "Attachments have not uploaded yet ({0}). Tap Resubmit later.",
+  },
+  m1937: {
+    zhTW: "裝置離線，SOS {0}，連線後自動送出。",
+    en: "Device offline. SOS is {0} and will send automatically once reconnected.",
+  },
+  m1938: {
+    zhTW: "司機選擇不送出這筆較早的 SOS。",
+    en: "Driver chose not to send this earlier SOS.",
+  },
+  m1939: {
+    zhTW: "請先建立 SOS，再加入補充照片。",
+    en: "Please submit an SOS before adding follow-up photos.",
+  },
+  m1940: {
+    zhTW: "請先加入照片。",
+    en: "Please add a photo first.",
+  },
+  m1941: {
+    zhTW: "補充照片{0}，SOS 送達後會一起上傳。",
+    en: "Follow-up photos ({0}) will upload once the SOS is delivered.",
+  },
+  m1942: {
+    zhTW: "補充照片已加入，正在上傳。",
+    en: "Follow-up photos added and uploading.",
+  },
+  m1943: {
+    zhTW: "補充照片{0}，連線後按「重新送出」上傳。",
+    en: "Follow-up photos ({0}). Tap Resubmit once reconnected to upload.",
+  },
+  m1944: {
+    zhTW: "標記誤觸後，這筆 SOS 不會再自動送出。車隊不會自動收到這個標記，若 SOS 已送達，請打電話告知派車台。確定要繼續嗎？",
+    en: "After marking as accidental, this SOS will no longer retry automatically. The fleet will not receive this flag automatically; if the SOS was already delivered, please call dispatch. Continue?",
+  },
+  m1945: {
+    zhTW: "已標記誤觸。車隊不會自動收到這個標記，請打電話告知派車台。",
+    en: "Marked as accidental. The fleet will not receive this flag automatically; please call dispatch.",
+  },
+  m1946: {
+    zhTW: "已標記誤觸，這筆 SOS 不會再送出。",
+    en: "Marked as accidental. This SOS will not be sent again.",
+  },
+  m1947: {
+    zhTW: "這筆 SOS 送不出去。{0}可以按「重新送出」再試一次。",
+    en: "This SOS could not be sent. {0} You can tap Resubmit to try again.",
+  },
+  m1948: {
+    zhTW: "登入曾失效，這筆 SOS 還沒送到。{0}{1}",
+    en: "Your session expired earlier and this SOS was not delivered. {0} {1}",
+  },
+  m1949: {
+    zhTW: "重新登入",
+    en: "Sign in again",
+  },
+  m1950: {
+    zhTW: "清除這筆紀錄",
+    en: "Clear this record",
+  },
+  m1951: {
+    zhTW: "尚未送達的 SOS",
+    en: "Undelivered SOS",
+  },
+  m1952: {
+    zhTW: "這筆 SOS 是 {0} 建立的，還沒送達。仍要送出嗎？",
+    en: "This SOS was created at {0} and has not been delivered yet. Send it now?",
+  },
+  m1953: {
+    zhTW: "送出",
+    en: "Send",
+  },
+  m1954: {
+    zhTW: "不用了",
+    en: "Cancel it",
+  },
+  m1955: {
+    zhTW: "正在讀取目前行程…",
+    en: "Loading current trip…",
+  },
+  m1956: {
+    zhTW: "請選擇目前狀況",
+    en: "Select the current situation",
+  },
+  m1957: {
+    zhTW: "目前沒有進行中的行程，仍可直接送出 SOS。",
+    en: "No active trip right now. You can still send an SOS directly.",
+  },
+  m1958: {
+    zhTW: "每筆 SOS 合計最多 {0} 件。附件會跟著本機紀錄一起保留。",
+    en: "Up to {0} attachments per SOS. Attachments are kept with the local record.",
+  },
+  m1959: {
+    zhTW: "本次 SOS",
+    en: "Current SOS",
+  },
+  m1960: {
+    zhTW: "事件編號 {0}",
+    en: "Event #{0}",
+  },
+  m1961: {
+    zhTW: "值班人員已收到",
+    en: "Received by duty staff",
+  },
+  m1962: {
+    zhTW: "等待值班人員回應",
+    en: "Waiting for duty staff response",
+  },
+  m1963: {
+    zhTW: "補充照片",
+    en: "Follow-up photos",
+  },
+  m1964: {
+    zhTW: "照片會先保存起來，再上傳給車隊。",
+    en: "Photos are saved locally first and then uploaded to the fleet.",
+  },
+  m1965: {
+    zhTW: "要補充說明請直接打電話給派車台。",
+    en: "Please call dispatch directly to share additional details.",
+  },
+  m1966: {
+    zhTW: "加入照片",
+    en: "Add photos",
+  },
+  m1967: {
+    zhTW: "送出照片",
+    en: "Send photos",
+  },
+  m1968: {
+    zhTW: "尚未加入照片。",
+    en: "No photos added yet.",
+  },
+  m1969: {
+    zhTW: "補充照片 {0} 張",
+    en: "{0} follow-up photos",
+  },
+  m1970: {
+    zhTW: "已上傳",
+    en: "Uploaded",
+  },
+  m1971: {
+    zhTW: "待上傳",
+    en: "Pending upload",
+  },
+  m1972: {
+    zhTW: "向右滑到底，再按一次確認。",
+    en: "Slide all the way right, then confirm once more.",
+  },
+  m1973: {
+    zhTW: "已於 {0} 標記誤觸。",
+    en: "Marked as accidental at {0}.",
+  },
+  m1974: {
+    zhTW: "目前還沒有進度。",
+    en: "No progress yet.",
+  },
+  m1975: {
+    zhTW: "已暫存在這個瀏覽器分頁",
+    en: "temporarily saved in this browser tab",
+  },
+  m1976: {
+    zhTW: "已存在手機",
+    en: "saved on this phone",
+  },
+  m1977: {
+    zhTW: "已存在手機。",
+    en: "Saved on this phone.",
+  },
+  m1978: {
+    zhTW: "事件編號 {0} 已送達車隊安全值班，等待值班人員回應。",
+    en: "Event #{0} delivered to fleet safety duty; waiting for duty staff response.",
+  },
+  m1979: {
+    zhTW: "系統已建立安全事件。",
+    en: "Safety incident created.",
+  },
+  m1980: {
+    zhTW: "{0} 已暫存在這個瀏覽器分頁，稍後會自動再送。",
+    en: "{0} Temporarily saved in this browser tab; will retry automatically later.",
+  },
+  m1981: {
+    zhTW: "{0} 已存在手機，稍後會自動再送。",
+    en: "{0} Saved on this phone; will retry automatically later.",
+  },
+  m1982: {
+    zhTW: "平台同步有問題，請聯絡派車台。",
+    en: "Platform sync issue. Please contact dispatch.",
+  },
+  m1983: {
+    zhTW: "平台訂單不記錄里程。",
+    en: "Mileage is not recorded for platform orders.",
+  },
+  m1984: {
+    zhTW: "追蹤已結束，不再更新里程與時長。",
+    en: "Tracking ended; mileage and duration are no longer updated.",
+  },
+  m1985: {
+    zhTW: "開始行程後會開始記錄里程與時長。",
+    en: "Mileage and duration recording begins once the trip starts.",
+  },
+  m1986: {
+    zhTW: "可以繼續這趟行程，請遵守平台規則。",
+    en: "You may continue this trip. Please follow the platform rules.",
+  },
+  m1987: {
+    zhTW: "這筆平台訂單已完成，不需要再操作。",
+    en: "This platform order is complete; no further action is needed.",
+  },
+  m1988: {
+    zhTW: "這筆平台訂單已結束，不需要再操作。",
+    en: "This platform order has ended; no further action is needed.",
+  },
+  m1989: {
+    zhTW: "請先確認任務，接著前往上車點。",
+    en: "Confirm the task first, then head to the pickup point.",
+  },
+  m1990: {
+    zhTW: "請依行程步驟完成操作與完單佐證。",
+    en: "Follow the trip steps and complete any required proof.",
+  },
+  m1991: {
+    zhTW: "這筆訂單已完成，不需要再操作。",
+    en: "This order is complete; no further action is needed.",
+  },
+  m1992: {
+    zhTW: "平台已把訂單交給其他司機，不需要再操作。",
+    en: "The platform assigned this order to another driver; no further action is needed.",
+  },
+  m1993: {
+    zhTW: "請依步驟完成接單、接送與完單。",
+    en: "Follow the steps to accept, pick up, and complete the trip.",
+  },
+  m1994: {
+    zhTW: "已送出接單要求。平台回覆前，暫時不能操作。",
+    en: "Acceptance request sent. Actions are paused until the platform responds.",
+  },
+  m1995: {
+    zhTW: "平台已確認此單，可以繼續行程，請遵守平台規則。",
+    en: "Platform confirmed this order. You may continue the trip following platform rules.",
+  },
+  m1996: {
+    zhTW: "來源平台已完成此訂單，不需要再操作。",
+    en: "The source platform completed this order; no further action is needed.",
+  },
+  m1997: {
+    zhTW: "來源平台已取消訂單，請勿繼續接送。",
+    en: "The source platform cancelled this order. Do not continue pickup or drop-off.",
+  },
+  m1998: {
+    zhTW: "暫時不能操作，請等派車台處理。",
+    en: "Actions are temporarily unavailable. Please wait for dispatch.",
+  },
+  m1999: {
+    zhTW: "平台訂單",
+    en: "Platform order",
+  },
+  m2000: {
+    zhTW: "這是平台派來的訂單，請依平台規則操作。",
+    en: "This order came from a partner platform. Follow platform rules.",
+  },
+  m2001: {
+    zhTW: "平台目前離線，暫時不能接這筆訂單。",
+    en: "The platform is currently offline; you cannot accept this order right now.",
+  },
+  m2002: {
+    zhTW: "這個平台不能在 App 接單。",
+    en: "Orders from this platform cannot be accepted in the app.",
+  },
+  m2003: {
+    zhTW: "平台目前離線，暫時不能婉拒這筆訂單。",
+    en: "The platform is currently offline; you cannot decline this order right now.",
+  },
+  m2004: {
+    zhTW: "這個平台不能在 App 婉拒。",
+    en: "Orders from this platform cannot be declined in the app.",
+  },
+  m2005: {
+    zhTW: "完單資料已存在手機，連線後自動送出。{0}",
+    en: "Completion details are saved on this phone and will send automatically once reconnected.{0}",
+  },
+  m2006: {
+    zhTW: "（{0} 存入）",
+    en: " (saved {0})",
+  },
+  m2007: {
+    zhTW: "{0} 目前離線，暫時不能接或婉拒這個平台的訂單。請先到平台頁重新上線。",
+    en: "{0} is currently offline; you cannot accept or decline its orders right now. Go to Platforms to reconnect.",
+  },
+  m2008: {
+    zhTW: "待載入",
+    en: "Loading",
+  },
+  m2009: {
+    zhTW: "暫時無法記錄里程",
+    en: "Unable to record mileage right now",
+  },
+  m2010: {
+    zhTW: "完單資料待送出",
+    en: "Completion pending upload",
+  },
+  m2011: {
+    zhTW: "平台目前離線",
+    en: "Platform offline",
+  },
+  m2012: {
+    zhTW: "平台訂單編號：{0}",
+    en: "Platform order ID: {0}",
+  },
+  m2013: {
+    zhTW: "接了任務後，行程會顯示在這裡。",
+    en: "Once you accept a task, your trip will appear here.",
+  },
+  m2014: {
+    zhTW: "偵測到定位中斷約 {0} 分 {1} 秒（App 重啟前車跡未上傳）。系統不會補造這段連續車跡，已如實標記為缺漏，恢復後將從目前位置重新記錄。",
+    en: "Detected a location tracking gap of about {0} min {1} sec (trail not uploaded before app restart). The system will not fabricate a continuous trail; this gap is marked honestly and recording resumes from your current position.",
+  },
+  m2015: {
+    zhTW: "偵測到定位中斷約 {0} 秒（App 重啟前車跡未上傳）。系統不會補造這段連續車跡，已如實標記為缺漏，恢復後將從目前位置重新記錄。",
+    en: "Detected a location tracking gap of about {0} sec (trail not uploaded before app restart). The system will not fabricate a continuous trail; this gap is marked honestly and recording resumes from your current position.",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;
