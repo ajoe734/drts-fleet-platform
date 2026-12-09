@@ -48,11 +48,16 @@ import {
   summarizeWorkspaceTasks,
 } from "@/lib/driver-workspace-cockpit";
 import {
-  driverActivationSteps,
-  driverAuthStrings,
-  driverStrings,
-  getTaipeiGreeting,
-} from "@/lib/strings";
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  formatDriverDate,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getTaipeiGreeting } from "@/lib/strings";
 
 type WorkspaceRoute =
   | "/jobs"
@@ -71,17 +76,9 @@ type ActivationStep = {
   state: StepState;
 };
 
-const ACTIVATION_STEPS: ReadonlyArray<ActivationStep> = driverActivationSteps;
-
 // Test builds may supply a device label. Real registration starts empty.
 const DEFAULT_TEST_DEVICE_LABEL =
   process.env.EXPO_PUBLIC_DRIVER_TEST_DEVICE_LABEL ?? "";
-// Shown while signed out when the session ended before an SOS reached the
-// server. Calling comes first. After signing back in the SOS screen can send
-// it again, but not always by itself (an SOS older than 30 minutes asks first,
-// a refused one needs 重新送出), so this promises no automatic sending.
-const SESSION_LOST_SOS_NOTICE =
-  "SOS 尚未送達。請直接打電話聯絡派車台；有立即危險請撥 110 或 119。重新登入後，打開 SOS 頁面可以再送出。";
 
 /**
  * Read only. The check itself errs toward warning when the stored SOS cannot
@@ -232,6 +229,7 @@ function HeroCard({
   onPrimaryPress: () => void;
   onSecondaryPress: () => void;
 }) {
+  const { driverStrings } = useDriverStringResources();
   return (
     <View style={styles.heroCard}>
       <View pointerEvents="none" style={styles.heroGlow} />
@@ -367,7 +365,7 @@ function PlatformRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`查看${displayName}平台狀態`}
+      accessibilityLabel={driverMessage("m1833", [displayName])}
       onPress={onPress}
       style={[styles.platformRow, isLast ? null : styles.platformRowDivider]}
     >
@@ -435,7 +433,9 @@ function QuickTile({
 type StatusTone = "success" | "warning" | "danger" | "neutral";
 
 function taskSourceLabel(task: UnifiedDriverTaskView): string {
-  return isOwnedUnifiedTask(task) ? "車隊派單" : task.platformDisplayName;
+  return isOwnedUnifiedTask(task)
+    ? driverMessage("m1740")
+    : task.platformDisplayName;
 }
 
 function toErrorMessage(error: unknown, fallback: string) {
@@ -444,7 +444,7 @@ function toErrorMessage(error: unknown, fallback: string) {
 
 function formatCompactDateTime(value: string | null) {
   if (!value) {
-    return "尚無更新";
+    return driverMessage("m0881");
   }
 
   const parsed = new Date(value);
@@ -452,7 +452,7 @@ function formatCompactDateTime(value: string | null) {
     return value;
   }
 
-  return parsed.toLocaleString("zh-TW", {
+  return formatDriverDate(parsed, {
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -477,33 +477,42 @@ function toneToStatusVariant(tone: StatusTone) {
 // an identity problem needs its own explanation.
 function resolveWorkspaceIssue(identityOk: boolean): string | null {
   if (!identityOk) {
-    return getDriverIdentityIssue() ?? "目前無法確認您的司機身份。";
+    return localizeDriverText(
+      getDriverIdentityIssue() ?? driverMessage("m1834"),
+    );
   }
 
   return null;
 }
 
 export default function OnboardingScreen() {
+  const locale = useDriverLocale();
+  const { driverActivationSteps, driverAuthStrings, driverStrings } =
+    useDriverStringResources();
   const [ready, setReady] = useState(false);
   const [flagsOk, setFlagsOk] = useState<boolean | null>(null);
   const [identityOk, setIdentityOk] = useState<boolean | null>(null);
   const [registrationCode, setRegistrationCode] = useState("");
   const [registrationContact, setRegistrationContact] = useState("");
   const [deviceLabel, setDeviceLabel] = useState(DEFAULT_TEST_DEVICE_LABEL);
-  const [provisioningError, setProvisioningError] = useState<string | null>(
-    null,
-  );
-  const [workspaceIssue, setWorkspaceIssue] = useState<string | null>(null);
+  const [provisioningError, setProvisioningError] = useState<
+    string | (() => string) | null
+  >(null);
+  const [workspaceIssue, setWorkspaceIssue] = useState<
+    string | (() => string) | null
+  >(null);
   const [submitting, setSubmitting] = useState(false);
   const [refreshSeed, setRefreshSeed] = useState(0);
   const [taskViews, setTaskViews] = useState<UnifiedDriverTaskView[]>([]);
   const [taskFallbackMode, setTaskFallbackMode] = useState(false);
-  const [taskLoadError, setTaskLoadError] = useState<string | null>(null);
+  const [taskLoadError, setTaskLoadError] = useState<
+    string | (() => string) | null
+  >(null);
   const [platformSummary, setPlatformSummary] =
     useState<PlatformPresenceSummary | null>(null);
-  const [platformLoadError, setPlatformLoadError] = useState<string | null>(
-    null,
-  );
+  const [platformLoadError, setPlatformLoadError] = useState<
+    string | (() => string) | null
+  >(null);
   const [activeShift, setActiveShift] = useState<ShiftRecord | null>(null);
   const [shiftFeatureEnabled, setShiftFeatureEnabled] = useState<
     boolean | null
@@ -522,8 +531,8 @@ export default function OnboardingScreen() {
           return;
         }
 
-        setProvisioningError(
-          formatDriverError(error, "裝置初始化失敗，請稍後再試。"),
+        setProvisioningError(() => () =>
+          formatDriverError(error, driverMessage("m1410")),
         );
       })
       .finally(() => {
@@ -631,29 +640,30 @@ export default function OnboardingScreen() {
           setIdentityOk(nextIdentityOk);
 
           if (!nextFlagsOk || !nextIdentityOk) {
-            setWorkspaceIssue(resolveWorkspaceIssue(nextIdentityOk));
+            setWorkspaceIssue(() => () =>
+              resolveWorkspaceIssue(nextIdentityOk) ?? "",
+            );
           }
 
           if (tasksResult.status === "fulfilled") {
             setTaskViews(tasksResult.value.tasks);
             setTaskFallbackMode(tasksResult.value.fallbackMode);
           } else {
+            const reason = tasksResult.reason;
             setTaskViews([]);
             setTaskFallbackMode(false);
-            setTaskLoadError(
-              toErrorMessage(tasksResult.reason, "任務狀態暫時無法同步。"),
+            setTaskLoadError(() => () =>
+              toErrorMessage(reason, driverMessage("m0560")),
             );
           }
 
           if (platformResult.status === "fulfilled") {
             setPlatformSummary(platformResult.value);
           } else {
+            const reason = platformResult.reason;
             setPlatformSummary(null);
-            setPlatformLoadError(
-              toErrorMessage(
-                platformResult.reason,
-                "平台就緒狀態暫時無法同步。",
-              ),
+            setPlatformLoadError(() => () =>
+              toErrorMessage(reason, driverMessage("m0356")),
             );
           }
 
@@ -700,7 +710,7 @@ export default function OnboardingScreen() {
 
         setFlagsOk(false);
         setIdentityOk(false);
-        setWorkspaceIssue(resolveWorkspaceIssue(false));
+        setWorkspaceIssue(() => () => resolveWorkspaceIssue(false) ?? "");
         setShiftFeatureEnabled(false);
         setLoadingShiftData(false);
         console.error(
@@ -751,27 +761,29 @@ export default function OnboardingScreen() {
         let tone: StatusTone = "neutral";
         let statusLabel =
           record.status === "online"
-            ? "待命"
+            ? driverMessage("m0953")
             : record.status === "busy"
-              ? "載客中"
-              : "離線";
+              ? driverMessage("m1789")
+              : driverMessage("m1640");
 
         if (record.reauthRequired) {
           tone = "warning";
-          statusLabel = "需重新授權";
+          statusLabel = driverMessage("m1513");
         } else if (syncIssueCount > 0) {
           tone = "danger";
           statusLabel =
-            syncIssueCount > 1 ? `${syncIssueCount} 筆同步異常` : "同步異常";
+            syncIssueCount > 1
+              ? driverMessage("m0057", [syncIssueCount])
+              : driverMessage("m0588");
         } else if (pendingPlatformCount > 0) {
           tone = "warning";
           statusLabel =
             pendingPlatformCount > 1
-              ? `${pendingPlatformCount} 筆待平台確認`
-              : "待平台確認";
+              ? driverMessage("m0058", [pendingPlatformCount])
+              : driverMessage("m0947");
         } else if (assessment.canReceiveOrders) {
           tone = "success";
-          statusLabel = "可接平台單";
+          statusLabel = driverMessage("m0258");
         } else if (record.status === "online") {
           tone = assessment.statusTone === "danger" ? "danger" : "warning";
           statusLabel = assessment.statusLabel;
@@ -782,10 +794,14 @@ export default function OnboardingScreen() {
             ? record.lastOnlineAt
             : record.lastOfflineAt;
         const subtitle = record.reauthRequired
-          ? `憑證需更新 · 最近更新 ${formatCompactDateTime(record.updatedAt)}`
-          : `${record.status === "online" ? "最近上線" : "最近離線"} ${formatCompactDateTime(
-              latestAt ?? record.updatedAt,
-            )}`;
+          ? driverMessage("m1605", [formatCompactDateTime(record.updatedAt)])
+          : record.status === "online"
+            ? driverMessage("m1835", [
+                formatCompactDateTime(latestAt ?? record.updatedAt),
+              ])
+            : driverMessage("m1836", [
+                formatCompactDateTime(latestAt ?? record.updatedAt),
+              ]);
 
         return {
           record,
@@ -825,11 +841,15 @@ export default function OnboardingScreen() {
           return delta;
         }
 
-        return left.displayName.localeCompare(right.displayName);
+        return left.displayName.localeCompare(
+          right.displayName,
+          getDriverLocaleTag(locale),
+        );
       });
   }, [
     externalPresences,
     isDriverOnShift,
+    locale,
     shiftFeatureEnabled,
     shiftLoadError,
     taskViews,
@@ -848,46 +868,49 @@ export default function OnboardingScreen() {
     if (shiftFeatureEnabled === null || loadingShiftData) {
       return {
         tone: "warning" as StatusTone,
-        label: "班次同步中",
-        description: "正在確認班次，稍後就會顯示能不能接車隊派單。",
+        label: driverMessage("m1082"),
+        description: driverMessage("m1837"),
       };
     }
 
     if (shiftFeatureEnabled === false) {
       return {
         tone: "neutral" as StatusTone,
-        label: "班次功能未啟用",
-        description: "目前僅能確認裝置身份；班次追蹤暫停提供。",
+        label: driverMessage("m1081"),
+        description: driverMessage("m0525"),
       };
     }
 
     if (shiftLoadError) {
       return {
         tone: "warning" as StatusTone,
-        label: "班次待確認",
-        description: "班次資料暫時無法載入，請重新整理或前往班次頁確認。",
+        label: driverMessage("m1085"),
+        description: driverMessage("m1092"),
       };
     }
 
     if (isDriverOnShift) {
       return {
         tone: "success" as StatusTone,
-        label: "可接車隊派單",
+        label: driverMessage("m1838"),
         description: activeShift?.clockedInAt
-          ? `本次班次已於 ${formatCompactDateTime(activeShift.clockedInAt)} 開始。`
-          : "您已上班，可以接車隊派單。",
+          ? driverMessage("m0413", [
+              formatCompactDateTime(activeShift.clockedInAt),
+            ])
+          : driverMessage("m1839"),
       };
     }
 
     return {
       tone: "warning" as StatusTone,
-      label: "尚未上班",
-      description: "上班打卡後才會收到車隊派單。",
+      label: driverMessage("m0850"),
+      description: driverMessage("m1840"),
     };
   }, [
     activeShift,
     isDriverOnShift,
     loadingShiftData,
+    locale,
     shiftFeatureEnabled,
     shiftLoadError,
   ]);
@@ -896,15 +919,15 @@ export default function OnboardingScreen() {
     if (platformLoadError && externalPresences.length === 0) {
       return {
         tone: "warning" as StatusTone,
-        label: "平台狀態待確認",
-        description: platformLoadError,
+        label: driverMessage("m0340"),
+        description: localizeDriverText(platformLoadError),
       };
     }
 
     if (externalPresences.length === 0) {
       return {
         tone: "neutral" as StatusTone,
-        label: "沒有綁定外部平台",
+        label: driverMessage("m1841"),
         description: driverStrings.platformPresence.noInAppBinding,
       };
     }
@@ -914,35 +937,46 @@ export default function OnboardingScreen() {
         tone: "warning" as StatusTone,
         label:
           reauthPlatforms.length > 1
-            ? `${reauthPlatforms.length} 個平台需重新授權`
-            : `${platformRows.find((row) => row.record.reauthRequired)?.displayName ?? "平台"} 需重新授權`,
-        description: "授權過期會阻止外部平台派單送達此裝置。",
+            ? driverMessage("m0051", [reauthPlatforms.length])
+            : driverMessage("m0063", [
+                platformRows.find((row) => row.record.reauthRequired)
+                  ?.displayName ?? driverMessage("m0304"),
+              ]),
+        description: driverMessage("m1165"),
       };
     }
 
     if (readyExternalCount === externalPresences.length) {
       return {
         tone: "success" as StatusTone,
-        label: `${readyExternalCount}/${externalPresences.length} 可接平台單`,
-        description: "所有外部平台連線正常，工作台可接收轉送任務。",
+        label: driverMessage("m0064", [
+          readyExternalCount,
+          externalPresences.length,
+        ]),
+        description: driverMessage("m0886"),
       };
     }
 
     if (readyExternalCount > 0) {
       return {
         tone: "warning" as StatusTone,
-        label: `${readyExternalCount}/${externalPresences.length} 可接平台單`,
-        description: "部分平台仍待處理，請檢查離線、同步或資格限制。",
+        label: driverMessage("m0064", [
+          readyExternalCount,
+          externalPresences.length,
+        ]),
+        description: driverMessage("m1248"),
       };
     }
 
     return {
       tone: "neutral" as StatusTone,
-      label: "外部平台待命",
-      description: "目前沒有可接單的外部平台通道，請先檢查平台狀態。",
+      label: driverMessage("m0291"),
+      description: driverMessage("m0475"),
     };
   }, [
+    driverStrings.platformPresence.noInAppBinding,
     externalPresences.length,
+    locale,
     platformLoadError,
     platformRows,
     readyExternalCount,
@@ -953,35 +987,35 @@ export default function OnboardingScreen() {
     if (shiftFeatureEnabled === null || loadingShiftData) {
       return {
         dotColor: tokens.colors.warning,
-        text: "正在同步班次與平台狀態",
+        text: driverMessage("m0423"),
       };
     }
 
     if (taskSummary.activeTripTask) {
       return {
         dotColor: tokens.colors.success,
-        text: "進行中行程 · 優先返回行程作業",
+        text: driverMessage("m1351"),
       };
     }
 
     if (taskSummary.syncIssueCount > 0 || reauthPlatforms.length > 0) {
       return {
         dotColor: tokens.colors.warning,
-        text: "需處理授權或同步異常",
+        text: driverMessage("m1519"),
       };
     }
 
     if (taskSummary.pendingPlatformCount > 0) {
       return {
         dotColor: tokens.colors.warning,
-        text: "等待來源平台確認",
+        text: driverMessage("m1319"),
       };
     }
 
     if (taskSummary.actionRequiredTask) {
       return {
         dotColor: tokens.colors.brand,
-        text: "有待處理任務",
+        text: driverMessage("m0623"),
       };
     }
 
@@ -990,25 +1024,26 @@ export default function OnboardingScreen() {
         dotColor: tokens.colors.success,
         text:
           readyExternalCount > 0
-            ? "上班中 · 車隊派單與平台都能接單"
-            : "上班中 · 可接車隊派單",
+            ? driverMessage("m1842")
+            : driverMessage("m1843"),
       };
     }
 
     if (mismatchedPlatforms.length > 0) {
       return {
         dotColor: tokens.colors.warning,
-        text: "未上班 · 外部平台仍在線",
+        text: driverMessage("m0382"),
       };
     }
 
     return {
       dotColor: tokens.colors.textMuted,
-      text: "工作台待命",
+      text: driverMessage("m0111"),
     };
   }, [
     isDriverOnShift,
     loadingShiftData,
+    locale,
     mismatchedPlatforms.length,
     readyExternalCount,
     reauthPlatforms.length,
@@ -1020,11 +1055,11 @@ export default function OnboardingScreen() {
     const normalizedCode = registrationCode.trim();
     const normalizedContact = registrationContact.replace(/[\s()-]/g, "");
     if (!/^[0-9]{6}$/.test(normalizedCode)) {
-      setProvisioningError("請輸入六位數註冊碼。");
+      setProvisioningError(() => () => driverMessage("m1844"));
       return;
     }
     if (!/^(?:09|\+8869)[0-9]{8}$/.test(normalizedContact)) {
-      setProvisioningError("請輸入在車隊登記的手機號碼。");
+      setProvisioningError(() => () => driverMessage("m1845"));
       return;
     }
 
@@ -1039,7 +1074,9 @@ export default function OnboardingScreen() {
       setIdentityOk(null);
       setWorkspaceIssue(null);
     } catch (error) {
-      setProvisioningError(formatDriverRegistrationError(error));
+      setProvisioningError(() => () =>
+        localizeDriverText(formatDriverRegistrationError(error)),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -1052,8 +1089,8 @@ export default function OnboardingScreen() {
     setTimeout(() => {
       void initializeDriverIdentity()
         .catch((error: unknown) => {
-          setProvisioningError(
-            formatDriverError(error, "無法重新初始化裝置身份。"),
+          setProvisioningError(() => () =>
+            formatDriverError(error, driverMessage("m1295")),
           );
         })
         .finally(() => setReady(true));
@@ -1065,14 +1102,14 @@ export default function OnboardingScreen() {
   const pendingValue = String(taskSummary.pendingCount);
   const shiftKpiValue =
     shiftFeatureEnabled === null || loadingShiftData
-      ? "同步中"
+      ? driverMessage("m0583")
       : shiftFeatureEnabled === false
-        ? "未啟用"
+        ? driverMessage("m0392")
         : shiftLoadError
-          ? "待確認"
+          ? driverMessage("m0967")
           : isDriverOnShift
-            ? "上班中"
-            : "未上班";
+            ? driverMessage("m0083")
+            : driverMessage("m0381");
 
   const nextAction = useMemo(() => {
     if (taskSummary.activeTripTask) {
@@ -1082,14 +1119,14 @@ export default function OnboardingScreen() {
           ? `${task.pickupSummary} → ${task.dropoffSummary}`
           : task.pickupSummary ||
             task.dropoffSummary ||
-            "打開行程作業查看下一步";
+            driverMessage("m0379");
 
       return {
-        title: "返回目前行程",
+        title: driverMessage("m1846"),
         meta: `${taskSourceLabel(task)} · ${routeSummary}`,
-        primaryLabel: "前往行程",
+        primaryLabel: driverMessage("m0937"),
         primaryRoute: "/trip" as WorkspaceRoute,
-        secondaryLabel: "查看任務",
+        secondaryLabel: driverMessage("m0983"),
         secondaryRoute: "/jobs" as WorkspaceRoute,
       };
     }
@@ -1101,17 +1138,19 @@ export default function OnboardingScreen() {
           ? "/platform-presence"
           : "/jobs";
       return {
-        title: "處理授權或同步異常",
+        title: driverMessage("m1218"),
         meta:
           task.syncIssueSummary?.trim() ||
-          `${task.platformDisplayName} 任務需要派車台介入，請先確認狀態。`,
+          driverMessage("m0039", [task.platformDisplayName]),
         primaryLabel:
           primaryRoute === "/platform-presence"
-            ? "查看平台中心"
-            : "查看異常任務",
+            ? driverMessage("m0980")
+            : driverMessage("m0990"),
         primaryRoute: primaryRoute as WorkspaceRoute,
         secondaryLabel:
-          primaryRoute === "/platform-presence" ? "查看任務" : "檢查平台",
+          primaryRoute === "/platform-presence"
+            ? driverMessage("m0983")
+            : driverMessage("m1626"),
         secondaryRoute:
           primaryRoute === "/platform-presence"
             ? ("/jobs" as WorkspaceRoute)
@@ -1122,22 +1161,22 @@ export default function OnboardingScreen() {
     if (taskSummary.actionRequiredTask) {
       const task = taskSummary.actionRequiredTask;
       return {
-        title: "優先處理待回應任務",
-        meta: `${taskSourceLabel(task)}有一筆任務等您處理。`,
-        primaryLabel: "打開任務收件匣",
+        title: driverMessage("m1621"),
+        meta: driverMessage("m1847", [taskSourceLabel(task)]),
+        primaryLabel: driverMessage("m0378"),
         primaryRoute: "/jobs" as WorkspaceRoute,
-        secondaryLabel: "查看平台",
+        secondaryLabel: driverMessage("m0979"),
         secondaryRoute: "/platform-presence" as WorkspaceRoute,
       };
     }
 
     if (taskSummary.awaitingPlatformTask) {
       return {
-        title: "查看平台確認進度",
-        meta: `目前有 ${taskSummary.pendingPlatformCount} 筆任務等待來源平台確認，確認前請勿自行出車。`,
-        primaryLabel: "查看任務狀態",
+        title: driverMessage("m0982"),
+        meta: driverMessage("m0465", [taskSummary.pendingPlatformCount]),
+        primaryLabel: driverMessage("m0985"),
         primaryRoute: "/jobs" as WorkspaceRoute,
-        secondaryLabel: "平台中心",
+        secondaryLabel: driverMessage("m0318"),
         secondaryRoute: "/platform-presence" as WorkspaceRoute,
       };
     }
@@ -1149,11 +1188,11 @@ export default function OnboardingScreen() {
       !isDriverOnShift
     ) {
       return {
-        title: "開始班次",
-        meta: "上班打卡後就能接車隊派單。",
-        primaryLabel: "前往班次",
+        title: driverMessage("m1359"),
+        meta: driverMessage("m1848"),
+        primaryLabel: driverMessage("m0939"),
         primaryRoute: "/shift" as WorkspaceRoute,
-        secondaryLabel: "查看平台",
+        secondaryLabel: driverMessage("m0979"),
         secondaryRoute: "/platform-presence" as WorkspaceRoute,
       };
     }
@@ -1162,38 +1201,39 @@ export default function OnboardingScreen() {
     // dispatch needs no binding.
     if (externalPresences.length > 0 && readyExternalCount === 0) {
       return {
-        title: "檢查平台狀態",
-        meta: "外部平台目前都不能接單，請查看原因。",
-        primaryLabel: "查看平台",
+        title: driverMessage("m1849"),
+        meta: driverMessage("m1850"),
+        primaryLabel: driverMessage("m0979"),
         primaryRoute: "/platform-presence" as WorkspaceRoute,
-        secondaryLabel: "查看任務",
+        secondaryLabel: driverMessage("m0983"),
         secondaryRoute: "/jobs" as WorkspaceRoute,
       };
     }
 
     if (taskSummary.pendingCount > 0) {
       return {
-        title: "查看任務收件匣",
-        meta: `目前共有 ${taskSummary.pendingCount} 筆未完成任務，建議先確認優先順序。`,
-        primaryLabel: "打開任務",
+        title: driverMessage("m0984"),
+        meta: driverMessage("m0462", [taskSummary.pendingCount]),
+        primaryLabel: driverMessage("m0377"),
         primaryRoute: "/jobs" as WorkspaceRoute,
-        secondaryLabel: "平台中心",
+        secondaryLabel: driverMessage("m0318"),
         secondaryRoute: "/platform-presence" as WorkspaceRoute,
       };
     }
 
     return {
-      title: "目前沒有待處理任務",
-      meta: "有新派單時會出現在任務頁。",
-      primaryLabel: "查看任務",
+      title: driverMessage("m1851"),
+      meta: driverMessage("m1852"),
+      primaryLabel: driverMessage("m0983"),
       primaryRoute: "/jobs" as WorkspaceRoute,
-      secondaryLabel: "查看班次",
+      secondaryLabel: driverMessage("m0989"),
       secondaryRoute: "/shift" as WorkspaceRoute,
     };
   }, [
     externalPresences.length,
     isDriverOnShift,
     loadingShiftData,
+    locale,
     readyExternalCount,
     reauthPlatforms.length,
     shiftFeatureEnabled,
@@ -1202,7 +1242,7 @@ export default function OnboardingScreen() {
   ]);
 
   if (!ready) {
-    return <LoadingState label="正在檢查裝置配置…" />;
+    return <LoadingState label={driverMessage("m0441")} />;
   }
 
   if (!provisioned) {
@@ -1250,7 +1290,7 @@ export default function OnboardingScreen() {
           <WarningCallout
             tone="danger"
             iconName="warning"
-            message={SESSION_LOST_SOS_NOTICE}
+            message={driverMessage("m1832")}
           />
         ) : null}
         <View style={styles.provisionHero}>
@@ -1264,7 +1304,7 @@ export default function OnboardingScreen() {
             <View style={styles.devOverrideTag}>
               <StatusChip label={badgeLabel} variant={badgeVariant} />
               {hasDriverDevOverride() ? (
-                <StatusChip label="開發覆寫" variant="info" />
+                <StatusChip label={driverMessage("m1375")} variant="info" />
               ) : null}
             </View>
           </View>
@@ -1272,53 +1312,57 @@ export default function OnboardingScreen() {
 
         {/* The lead above already says what happened and what to do. */}
         <View style={styles.stepPanel}>
-          <StepTimeline steps={ACTIVATION_STEPS} />
+          <StepTimeline steps={driverActivationSteps} />
         </View>
 
         <View style={styles.formCard}>
           {provisioningError ? (
-            <ErrorBanner message={provisioningError} />
+            <ErrorBanner message={localizeDriverText(provisioningError)} />
           ) : null}
           <FormField
-            accessibilityLabel="登記手機號碼"
+            accessibilityLabel={driverMessage("m1853")}
             autoComplete="tel"
             editable={!submitting}
-            helpText="請輸入車隊建檔時登記的手機號碼。"
+            helpText={driverMessage("m1854")}
             keyboardType="phone-pad"
-            label="登記手機號碼"
+            label={driverMessage("m1853")}
             onChangeText={setRegistrationContact}
             placeholder="0912 345 678"
             value={registrationContact}
           />
           <FormField
-            accessibilityLabel="裝置註冊碼"
+            accessibilityLabel={driverMessage("m1418")}
             autoComplete="one-time-code"
             autoCapitalize="none"
             autoCorrect={false}
             editable={!submitting}
             keyboardType="number-pad"
-            label="六位數註冊碼"
+            label={driverMessage("m1855")}
             maxLength={6}
-            onChangeText={(value) => setRegistrationCode(value.replace(/[^0-9]/g, ""))}
-            placeholder="請輸入六位數註冊碼"
+            onChangeText={(value) =>
+              setRegistrationCode(value.replace(/[^0-9]/g, ""))
+            }
+            placeholder={driverMessage("m1856")}
             secureTextEntry
             style={styles.monoInput}
             value={registrationCode}
           />
           <FormField
-            accessibilityHint="方便平台與車隊辨識此行動裝置的名稱"
-            accessibilityLabel="裝置名稱"
+            accessibilityHint={driverMessage("m0227")}
+            accessibilityLabel={driverMessage("m1409")}
             editable={!submitting}
-            helpText="選填，方便平台與營運端辨識此裝置。"
-            label="裝置名稱"
+            helpText={driverMessage("m1615")}
+            label={driverMessage("m1409")}
             onChangeText={setDeviceLabel}
             placeholder={driverStrings.onboarding.deviceNamePlaceholder}
             value={deviceLabel}
           />
           <ActionButton
-            accessibilityHint="送出代碼進行裝置綁定與連線"
+            accessibilityHint={driverMessage("m1112")}
             accessibilityLabel={
-              isExpired || isRevoked ? "重新綁定此裝置" : "註冊此裝置"
+              isExpired || isRevoked
+                ? driverMessage("m1023")
+                : driverMessage("m1336")
             }
             icon="shield-checkmark-outline"
             loading={submitting}
@@ -1327,10 +1371,10 @@ export default function OnboardingScreen() {
             }}
             title={
               submitting
-                ? "配置中…"
+                ? driverMessage("m1129")
                 : isExpired || isRevoked
-                  ? "重新綁定此裝置"
-                  : "註冊此裝置"
+                  ? driverMessage("m1023")
+                  : driverMessage("m1336")
             }
           />
         </View>
@@ -1338,9 +1382,7 @@ export default function OnboardingScreen() {
         {isRevoked ? null : (
           <WarningCallout
             message={
-              isExpired
-                ? "重新綁定不會刪除還沒上傳的完單照片。"
-                : "點開核可簡訊或 Email 中的啟用連結，可直接完成裝置註冊。"
+              isExpired ? driverMessage("m1857") : driverMessage("m1858")
             }
             tone={isExpired ? "warning" : "info"}
           />
@@ -1350,10 +1392,11 @@ export default function OnboardingScreen() {
   }
 
   if (flagsOk === null || identityOk === null) {
-    return <LoadingState label="正在初始化司機工作台…" />;
+    return <LoadingState label={driverMessage("m0425")} />;
   }
 
   if (!flagsOk || !identityOk) {
+    const resolvedWorkspaceIssue = localizeDriverText(workspaceIssue);
     return (
       <AppScreen contentContainerStyle={styles.degradeContent}>
         <View style={styles.degradeHero}>
@@ -1365,21 +1408,19 @@ export default function OnboardingScreen() {
             />
           </View>
           <View style={styles.degradeHeader}>
-            <Text style={styles.degradeTitle}>
-              連線不穩，部分功能暫時無法使用
-            </Text>
-            <Text style={styles.degradeSubtitle}>
-              請確認網路後按「重新連線」。
-            </Text>
+            <Text style={styles.degradeTitle}>{driverMessage("m1859")}</Text>
+            <Text style={styles.degradeSubtitle}>{driverMessage("m1860")}</Text>
           </View>
         </View>
 
         <View style={styles.degradePanel}>
-          {workspaceIssue ? <ErrorBanner message={workspaceIssue} /> : null}
+          {resolvedWorkspaceIssue ? (
+            <ErrorBanner message={resolvedWorkspaceIssue} />
+          ) : null}
           <ActionButton
             icon="refresh-outline"
             onPress={() => setRefreshSeed((current) => current + 1)}
-            title="重新連線"
+            title={driverMessage("m1861")}
           />
           <ActionButton
             icon={identityOk ? "list-outline" : "person-circle-outline"}
@@ -1392,7 +1433,9 @@ export default function OnboardingScreen() {
               handleReinitializeIdentity();
             }}
             style={styles.degradeSecondaryAction}
-            title={identityOk ? "先查看任務" : "重新確認身份"}
+            title={
+              identityOk ? driverMessage("m1862") : driverMessage("m1863")
+            }
             variant="secondary"
           />
         </View>
@@ -1408,9 +1451,11 @@ export default function OnboardingScreen() {
       <View style={styles.cockpitHeader}>
         <View style={styles.cockpitGreetingBlock}>
           <Text style={styles.cockpitGreetingEyebrow}>
-            {getTaipeiGreeting()}
+            {getTaipeiGreeting(undefined, locale)}
           </Text>
-          <Text style={styles.cockpitGreetingLabel}>工作台</Text>
+          <Text style={styles.cockpitGreetingLabel}>
+            {driverMessage("m0105")}
+          </Text>
           <View style={styles.cockpitStatusRow}>
             <View
               style={[
@@ -1436,19 +1481,19 @@ export default function OnboardingScreen() {
       <View style={styles.kpiRow}>
         <KpiTile
           iconName="alert-circle-outline"
-          label="待處理"
+          label={driverMessage("m0958")}
           tone={notificationCount > 0 ? "warning" : "brand"}
           value={String(notificationCount)}
         />
         <KpiTile
           iconName="time-outline"
-          label="班次"
+          label={driverMessage("m1077")}
           tone={isDriverOnShift ? "success" : "neutral"}
           value={shiftKpiValue}
         />
         <KpiTile
           iconName="swap-horizontal-outline"
-          label="已上線"
+          label={driverMessage("m0118")}
           tone={readyExternalCount > 0 ? "success" : "neutral"}
           unit={
             externalPresences.length > 0
@@ -1464,14 +1509,14 @@ export default function OnboardingScreen() {
           authorityLabel={ownedReadiness.label}
           description={ownedReadiness.description}
           icon="shield-checkmark-outline"
-          title="車隊派單"
+          title={driverMessage("m1740")}
           tone={ownedReadiness.tone === "success" ? "owned" : "warning"}
         />
         <AuthorityBanner
           authorityLabel={externalReadiness.label}
           description={externalReadiness.description}
           icon="swap-horizontal-outline"
-          title="外部平台就緒狀態"
+          title={driverMessage("m0294")}
           tone={
             externalReadiness.tone === "danger"
               ? "danger"
@@ -1484,17 +1529,17 @@ export default function OnboardingScreen() {
 
       {reauthPlatform ? (
         <ReauthAlert
-          actionLabel="處理"
-          description="授權過期會阻止平台派單送達此裝置。"
+          actionLabel={driverMessage("m1216")}
+          description={driverMessage("m1166")}
           onPress={navigate("/platform-presence")}
-          title={`${reauthPlatform.displayName} 需重新授權`}
+          title={driverMessage("m0063", [reauthPlatform.displayName])}
         />
       ) : null}
 
       {taskSummary.syncIssueCount > 0 ? (
         <WarningCallout
           iconName="warning-outline"
-          message={`目前有 ${taskSummary.syncIssueCount} 筆任務處於同步或人工接手狀態，請先確認任務與平台說明。`}
+          message={driverMessage("m0464", [taskSummary.syncIssueCount])}
           tone="danger"
         />
       ) : null}
@@ -1502,7 +1547,7 @@ export default function OnboardingScreen() {
       {taskSummary.pendingPlatformCount > 0 ? (
         <WarningCallout
           iconName="time-outline"
-          message={`有 ${taskSummary.pendingPlatformCount} 筆平台任務等待來源平台確認，確認前請勿自行前往接送點。`}
+          message={driverMessage("m0622", [taskSummary.pendingPlatformCount])}
           tone="info"
         />
       ) : null}
@@ -1510,7 +1555,7 @@ export default function OnboardingScreen() {
       {taskFallbackMode ? (
         <WarningCallout
           iconName="cloud-offline-outline"
-          message="任務資料可能延遲，請以平台 App 為準。"
+          message={driverMessage("m1818")}
           tone="info"
         />
       ) : null}
@@ -1518,7 +1563,7 @@ export default function OnboardingScreen() {
       {taskLoadError ? (
         <WarningCallout
           iconName="list-outline"
-          message={taskLoadError}
+          message={localizeDriverText(taskLoadError)}
           tone="warning"
         />
       ) : null}
@@ -1526,7 +1571,7 @@ export default function OnboardingScreen() {
       {platformLoadError ? (
         <WarningCallout
           iconName="cloud-offline-outline"
-          message={platformLoadError}
+          message={localizeDriverText(platformLoadError)}
           tone="warning"
         />
       ) : null}
@@ -1537,7 +1582,7 @@ export default function OnboardingScreen() {
       !loadingShiftData ? (
         <WarningCallout
           iconName="power-outline"
-          message={`偵測到 ${mismatchedPlatforms.length} 個外部平台在您未執勤時仍為上線狀態，可能影響派單與考勤一致性。`}
+          message={driverMessage("m1138", [mismatchedPlatforms.length])}
         />
       ) : null}
 
@@ -1555,7 +1600,9 @@ export default function OnboardingScreen() {
             accessibilityRole="button"
             onPress={navigate("/platform-presence")}
           >
-            <Text style={styles.sectionAction}>全部</Text>
+            <Text style={styles.sectionAction}>
+              {driverStrings.onboarding.seeAll}
+            </Text>
           </Pressable>
         </View>
 
@@ -1596,44 +1643,44 @@ export default function OnboardingScreen() {
         </View>
         <View style={styles.quickGrid}>
           <QuickTile
-            helper={`${pendingValue} 筆未完成`}
+            helper={driverMessage("m0054", [pendingValue])}
             iconName="briefcase-outline"
-            label="任務"
+            label={driverStrings.onboarding.quickLinkLabels.jobs}
             tone="brand"
             onPress={navigate("/jobs")}
           />
           <QuickTile
-            helper="目前行程"
+            helper={driverStrings.onboarding.quickLinkHelpers.trip}
             iconName="navigate-outline"
-            label="行程"
+            label={driverStrings.onboarding.quickLinkLabels.trip}
             tone="brand"
             onPress={navigate("/trip")}
           />
           <QuickTile
-            helper="平台接單狀態"
+            helper={driverStrings.onboarding.quickLinkHelpers.platform}
             iconName="swap-horizontal-outline"
-            label="平台"
+            label={driverStrings.onboarding.quickLinkLabels.platform}
             tone="brand"
             onPress={navigate("/platform-presence")}
           />
           <QuickTile
-            helper="班次與出勤"
+            helper={driverStrings.onboarding.quickLinkHelpers.shift}
             iconName="time-outline"
-            label="班次"
+            label={driverStrings.onboarding.quickLinkLabels.shift}
             tone="brand"
             onPress={navigate("/shift")}
           />
           <QuickTile
-            helper="今日收益"
+            helper={driverStrings.onboarding.quickLinkHelpers.earnings}
             iconName="cash-outline"
-            label="收入"
+            label={driverStrings.onboarding.quickLinkLabels.earnings}
             tone="brand"
             onPress={navigate("/earnings")}
           />
           <QuickTile
-            helper="帳號與綁定"
+            helper={driverStrings.onboarding.quickLinkHelpers.settings}
             iconName="settings-outline"
-            label="設定"
+            label={driverStrings.onboarding.quickLinkLabels.settings}
             tone="brand"
             onPress={navigate("/settings")}
           />

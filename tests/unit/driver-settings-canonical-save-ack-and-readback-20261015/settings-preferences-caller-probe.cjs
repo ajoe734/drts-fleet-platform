@@ -376,6 +376,9 @@ async function press(r) {
   });
   const api = require(path.join(app, "lib/api-client.ts"));
   await api.initializeDriverIdentity();
+  // This original Chinese presentation scenario has an explicit persisted preference.
+  // The normal bilingual mounted suite separately covers the canonical English default.
+  await settingsService.updateSettings("fixture-driver", { language: "zh-TW" });
   const Screen = require(path.join(app, "app/settings.tsx")).default;
 
   let r;
@@ -447,7 +450,7 @@ async function press(r) {
       );
       assert.equal(
         settingsService.getSettings("fixture-driver").language,
-        "en",
+        "zh-TW",
         "Saving other preferences must leave the stored language untouched",
       );
       assert.equal(
@@ -559,8 +562,8 @@ async function press(r) {
       );
       assert.equal(
         settingsService.getSettings("fixture-driver").language,
-        "en",
-        "Reconstructed service must keep the stored language the screen no longer edits",
+        "zh-TW",
+        "Reconstructed service must keep the stored language untouched when other fields save",
       );
       assert.equal(
         switches(r)[0].props.value,

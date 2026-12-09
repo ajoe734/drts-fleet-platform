@@ -1,3 +1,4 @@
+import { driverMessage } from "@/lib/locale-presentation";
 import type {
   AcademyCourseCategory,
   AcademyCourseDetail,
@@ -31,13 +32,13 @@ export type {
 export function formatCategoryLabel(category: AcademyCourseCategory): string {
   switch (category) {
     case "compliance":
-      return "法規法遵";
+      return driverMessage("m0900");
     case "safety":
-      return "安全防禦";
+      return driverMessage("m0603");
     case "service_quality":
-      return "服務品質";
+      return driverMessage("m0897");
     case "operations":
-      return "營運作業";
+      return driverMessage("m1631");
     default:
       return category;
   }
@@ -46,15 +47,15 @@ export function formatCategoryLabel(category: AcademyCourseCategory): string {
 export function formatTrainingStatusLabel(status: TrainingStatus): string {
   switch (status) {
     case "passed":
-      return "已完訓";
+      return driverMessage("m0135");
     case "in_progress":
-      return "學習中";
+      return driverMessage("m1602");
     case "not_started":
-      return "未開始";
+      return driverMessage("m0398");
     case "failed":
-      return "未通過";
+      return driverMessage("m0395");
     case "expired":
-      return "已過期需重訓";
+      return driverMessage("m0184");
     default:
       return status;
   }

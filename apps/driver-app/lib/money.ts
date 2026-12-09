@@ -1,6 +1,6 @@
+import { driverMessage, getDriverLocaleTag } from "./locale-presentation";
 import type { MoneyAmount } from "@drts/contracts";
 
-const LOCALE = "zh-TW";
 const MINUS_SIGN = "−";
 
 const CURRENCY_LABELS: Record<string, string> = {
@@ -21,10 +21,10 @@ export function buildMoneyAmount(
 
 export function formatMoney(amount: MoneyAmount | null | undefined): string {
   if (!amount) {
-    return "金額待確認";
+    return driverMessage("m0919");
   }
 
-  const formatter = new Intl.NumberFormat(LOCALE, {
+  const formatter = new Intl.NumberFormat(getDriverLocaleTag(), {
     style: "currency",
     currency: amount.currency,
     minimumFractionDigits: 2,
@@ -66,7 +66,7 @@ export function formatAmountNumber(
     return options.zeroPlaceholder;
   }
 
-  const formatter = new Intl.NumberFormat(LOCALE, {
+  const formatter = new Intl.NumberFormat(getDriverLocaleTag(), {
     minimumFractionDigits: fractionDigits,
     maximumFractionDigits: fractionDigits,
   });
