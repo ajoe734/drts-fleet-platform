@@ -4,7 +4,11 @@ import { JwtAuthService } from "../../src/common/auth/jwt-auth.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import type { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
 import type { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
-import type { TenantIntegrationReadinessItem } from "@drts/contracts";
+import type {
+  IdentityContext,
+  TenantIntegrationReadinessItem,
+} from "@drts/contracts";
+import { ApiRequestError } from "../../src/common/api-envelope";
 import { TenantPartnerController } from "../../src/modules/tenant-partner/tenant-partner.controller";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
 
@@ -123,5 +127,122 @@ describe("GET /api/tenant/integration-governance/readiness", () => {
     expect(findItem(items, "partner_entries")).toMatchObject({
       status: "not_provisioned",
     });
+  });
+
+  it("reports blocked for api_keys, webhooks, notifications, and partner_entries once the only records are revoked, disabled, or inactive", async () => {
+    const { controller, tenantPartnerService } = createController();
+    const tenantId = "tenant-readiness-blocked-001";
+
+    const issued = await controller.issueApiKey(
+      { keyName: "Readiness blocked key", scopes: ["tenant:read"] },
+      null,
+      tenantId,
+      "req-readiness-blocked-issue-key",
+    );
+    await controller.revokeApiKey(
+      issued.data.apiKey.apiKeyId,
+      null,
+      tenantId,
+      "req-readiness-blocked-revoke-key",
+    );
+
+    const webhook = await controller.createWebhookEndpoint(
+      {
+        url: "https://tenant.example/webhooks/readiness-blocked",
+        secret: "whsec_readiness_blocked",
+        events: ["booking.created"],
+      },
+      tenantId,
+      "req-readiness-blocked-create-webhook",
+      null,
+    );
+    await controller.updateWebhookEndpoint(
+      webhook.data.webhookId,
+      { status: "disabled", disableReason: "readiness regression test" },
+      tenantId,
+      "req-readiness-blocked-disable-webhook",
+      null,
+    );
+
+    const subscriptions =
+      tenantPartnerService.getNotificationPreferences(tenantId).subscriptions;
+    controller.updateTenantNotifications(
+      {
+        subscriptions: subscriptions.map((subscription) => ({
+          ...subscription,
+          enabled: false,
+        })),
+      },
+      tenantId,
+      "req-readiness-blocked-disable-notifications",
+      null,
+    );
+
+    await tenantPartnerService.createPlatformPartnerEntry(
+      {
+        tenantId,
+        partnerCode: "bank_readiness_blocked",
+        partnerType: "bank_partner",
+        programId: "program-readiness-blocked",
+        programCode: "READINESS_BLOCKED",
+        bankCode: "BANK_READINESS_BLOCKED",
+        entrySlug: "bank-readiness-blocked",
+        displayName: "Bank Readiness Blocked",
+        businessDispatchSubtype: "credit_card_airport_transfer",
+        authMode: "partner_api_key",
+        eligibilityMode: "reference_required",
+        activeFlag: false,
+      },
+      "req-readiness-blocked-create-partner-entry",
+    );
+
+    const response = await controller.getTenantIntegrationReadiness(
+      null,
+      tenantId,
+      "req-readiness-blocked-001",
+    );
+    const items = response.data.items;
+
+    expect(findItem(items, "api_keys")).toMatchObject({ status: "blocked" });
+    expect(findItem(items, "webhooks")).toMatchObject({ status: "blocked" });
+    expect(findItem(items, "notifications")).toMatchObject({
+      status: "blocked",
+    });
+    expect(findItem(items, "partner_entries")).toMatchObject({
+      status: "blocked",
+    });
+  });
+
+  it("rejects a cross-tenant read with TENANT_SCOPE_MISMATCH when the identity's tenantId does not match the requested tenant", async () => {
+    const { controller } = createController();
+    const identity: IdentityContext = {
+      actorType: "tenant_admin",
+      actorId: "user-cross-tenant-001",
+      realm: "tenant",
+      authMode: "jwt_bearer",
+      roleFamilies: ["tenant"],
+      roles: ["tenant_admin"],
+      scopes: [],
+      tenantId: "tenant-readiness-owner-001",
+    };
+
+    await expect(
+      controller.getTenantIntegrationReadiness(
+        identity,
+        "tenant-readiness-other-002",
+        "req-readiness-scope-mismatch",
+      ),
+    ).rejects.toMatchObject({ code: "TENANT_SCOPE_MISMATCH" });
+
+    try {
+      await controller.getTenantIntegrationReadiness(
+        identity,
+        "tenant-readiness-other-002",
+        "req-readiness-scope-mismatch-2",
+      );
+      throw new Error("expected ApiRequestError to be thrown");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiRequestError);
+    }
   });
 });

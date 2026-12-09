@@ -2405,7 +2405,7 @@ export class TenantPartnerController {
   ) {
     const resolvedTenantId = this.requireTenantId(tenantId, identity);
 
-    const [apiKeys, webhookEndpoints, notificationPreferences, slaView] =
+    const [apiKeys, webhookEndpoints, notificationPreferences, slaView, partnerEntries] =
       await Promise.all([
         Promise.resolve(
           this.tenantPartnerService.listApiKeys(resolvedTenantId, identity),
@@ -2424,9 +2424,8 @@ export class TenantPartnerController {
         this.tenantPartnerService.getSlaProfileViewFromPersistence(
           resolvedTenantId,
         ),
+        this.tenantPartnerService.listPlatformPartnerEntriesFromPersistence(),
       ]);
-    const partnerEntries =
-      this.tenantPartnerService.listPlatformPartnerEntries();
 
     const items: TenantIntegrationReadinessItem[] = [
       this.buildApiKeyReadinessItem(apiKeys),
