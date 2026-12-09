@@ -2,7 +2,6 @@ import type { CanvasTone } from "@drts/ui-web";
 import { t as defaultTranslate } from "@/lib/translations";
 
 export const TENANT_CONSOLE_BRAND = "DRTS";
-export const TENANT_CONSOLE_ENV = "unknown";
 export const TENANT_CONSOLE_VERSION = "v0.1.0";
 
 type Translate = (key: string) => string;
@@ -40,7 +39,27 @@ export type TenantNavItem = {
 
 export type TenantNavEntry = TenantNavDivider | TenantNavItem;
 
-export function createTenantNavEntries(t: Translate): TenantNavEntry[] {
+export type TenantNavOptions = {
+  pendingBookingsCount?: number | null | undefined;
+};
+
+function formatPendingBookingsBadge(
+  count: number | null | undefined,
+): string | undefined {
+  if (typeof count !== "number" || !Number.isFinite(count)) {
+    return undefined;
+  }
+  const normalized = Math.floor(count);
+  return normalized > 0 ? String(normalized) : undefined;
+}
+
+export function createTenantNavEntries(
+  t: Translate,
+  options?: TenantNavOptions,
+): TenantNavEntry[] {
+  const bookingsBadge = formatPendingBookingsBadge(
+    options?.pendingBookingsCount,
+  );
   return [
     { divider: t("shell.nav.workspace") },
     { key: "home", href: "/", icon: "home", label: t("nav.home") },
@@ -49,8 +68,9 @@ export function createTenantNavEntries(t: Translate): TenantNavEntry[] {
       href: "/bookings",
       icon: "bookings",
       label: t("nav.bookings"),
-      badge: "5",
-      badgeTone: "accent",
+      ...(bookingsBadge
+        ? { badge: bookingsBadge, badgeTone: "accent" as const }
+        : {}),
       matchPaths: ["/bookings"],
     },
     {
