@@ -21,7 +21,7 @@ import {
   findNavItem,
 } from "@/lib/navigation";
 import { useTranslation } from "@/lib/i18n";
-import { getBrowserApiBaseUrl } from "@/lib/runtime-config";
+import { getBrowserApiBaseUrl, getRuntimeEnv } from "@/lib/runtime-config";
 import type { Locale } from "@/lib/translations";
 
 const tenantCanvasTheme = buildCanvasTheme({
@@ -902,16 +902,90 @@ export function resolveTenantEnvLabel(
   return t("shell.env.unknown");
 }
 
+export function resolveTenantShellContextLabel(
+  tenantName: string | null | undefined,
+  tenantId: string | null | undefined,
+  fallbackLabel: string,
+): string {
+  const normalizedName = tenantName?.trim();
+  if (normalizedName) {
+    return normalizedName;
+  }
+  const normalizedId = tenantId?.trim();
+  if (normalizedId) {
+    return normalizedId;
+  }
+  return fallbackLabel;
+}
+
+export function resolveTenantShellAvatarLabel(
+  tenantName: string | null | undefined,
+  tenantId: string | null | undefined,
+  fallbackLabel: string,
+): string {
+  const primary = tenantName?.trim();
+  if (primary) {
+    const compact = primary.replace(/\s+/g, "");
+    if (/^[\u3400-\u9FFF\uF900-\uFAFF]/.test(compact)) {
+      return Array.from(compact).slice(0, 2).join("");
+    }
+    const words = primary
+      .split(/[\s\-_./]+/)
+      .map((part) => part.replace(/[^A-Za-z0-9]/g, ""))
+      .filter(Boolean);
+    if (words.length >= 2) {
+      return `${words[0]![0]}${words[1]![0]}`.toUpperCase();
+    }
+    if (words.length === 1) {
+      return words[0]!.slice(0, 2).toUpperCase();
+    }
+    return Array.from(compact).slice(0, 2).join("").toUpperCase();
+  }
+
+  const normalizedId = tenantId?.trim();
+  if (normalizedId) {
+    const stripped = normalizedId.replace(/^tenant[-_]/i, "");
+    const source = stripped.length > 0 ? stripped : normalizedId;
+    const alnum = source.replace(/[^A-Za-z0-9]/g, "");
+    if (alnum.length > 0) {
+      return alnum.slice(0, 2).toUpperCase();
+    }
+  }
+
+  return fallbackLabel;
+}
+
 export function TenantShell({
   children,
   env,
+  tenantName,
+  tenantId,
+  pendingBookingsCount,
 }: {
   children: ReactNode;
   env?: string | undefined;
+  tenantName?: string | null | undefined;
+  tenantId?: string | null | undefined;
+  pendingBookingsCount?: number | null | undefined;
 }) {
   const pathname = usePathname();
   const { locale, setLocale, t } = useTranslation();
-  const navEntries = useMemo(() => createTenantNavEntries(t), [t]);
+  const resolvedEnv = env?.trim() ? env : getRuntimeEnv();
+  const normalizedTenantId = tenantId?.trim() || null;
+  const contextLabel = resolveTenantShellContextLabel(
+    tenantName,
+    normalizedTenantId,
+    t("shell.context"),
+  );
+  const avatarLabel = resolveTenantShellAvatarLabel(
+    tenantName,
+    normalizedTenantId,
+    t("shell.identity.actor"),
+  );
+  const navEntries = useMemo(
+    () => createTenantNavEntries(t, { pendingBookingsCount }),
+    [t, pendingBookingsCount],
+  );
   const activeItem = findNavItem(pathname, navEntries);
   const activeKey = activeItem?.key;
 
@@ -923,7 +997,10 @@ export function TenantShell({
     <ManagementThemeProvider defaultDark defaultDensity="compact">
       <div
         data-testid="tenant-console-shell"
-        data-environment={env ?? "unknown"}
+        data-environment={resolvedEnv}
+        {...(normalizedTenantId
+          ? { "data-tenant-id": normalizedTenantId }
+          : {})}
         style={{
           height: "100dvh",
           minHeight: "100dvh",
@@ -936,14 +1013,14 @@ export function TenantShell({
           brandLabel={TENANT_CONSOLE_BRAND}
           brandSubLabel={t("shell.brand.sub")}
           breadcrumb={[
-            t("shell.context"),
+            contextLabel,
             activeItem?.label ?? t("shell.breadcrumb.home"),
           ]}
-          env={resolveTenantEnvLabel(env, locale, t)}
+          env={resolveTenantEnvLabel(resolvedEnv, locale, t)}
           versionLabel={TENANT_CONSOLE_VERSION}
           searchPlaceholder={t("shell.search")}
           searchWidth={280}
-          avatarLabel={locale === "en" ? "YA" : t("shell.identity.actor")}
+          avatarLabel={avatarLabel}
           style={{ height: "100dvh", minHeight: "100dvh" }}
           topRight={
             <TenantShellControls locale={locale} setLocale={setLocale} t={t} />
