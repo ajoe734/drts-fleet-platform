@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bankApiGet, bankApiGetList } from "../../lib/server-bank-api";
-import { getBankConsoleApiScopes } from "../../lib/session";
+import {
+  getBankConsoleApiRoleCode,
+  getBankConsoleApiScopes,
+  type BankConsoleRole,
+} from "../../lib/session";
 
 vi.mock("server-only", () => ({}));
 
@@ -48,7 +52,7 @@ describe("bank console API identity is scoped to the signed-in bank role", () =>
   // ("tenant:write", "tenant:billing:write", ...). That's the gap under
   // test: a read-only role's call to the real production entrypoint must
   // not carry any write scope.
-  it("bank_program_admin receives full tenant write scopes", async () => {
+  it("bank_program_admin receives full tenant write scopes and the canonical tenant_admin role code", async () => {
     await bankApiGet(
       "api/tenant/service-programs",
       "tenant_acme",
@@ -59,10 +63,13 @@ describe("bank console API identity is scoped to the signed-in bank role", () =>
     expect(scopes).toContain("tenant:write");
     expect(scopes).toContain("tenant:billing:write");
     expect(capturedHeaders?.["x-actor-type"]).toBe("tenant_admin");
-    expect(capturedHeaders?.["x-roles"]).toBe("bank_program_admin");
+    // x-roles must carry the canonical IAM tenant role code the API/audit
+    // trail understands (bank-user-identity.ts's BANK_CANONICAL_TENANT_ROLES),
+    // not the BFF-internal role name.
+    expect(capturedHeaders?.["x-roles"]).toBe("tenant_admin");
   });
 
-  it("bank_finance receives billing write but not tenant write", async () => {
+  it("bank_finance receives billing write but not tenant write, under the canonical tenant_finance_admin role code", async () => {
     await bankApiGet(
       "api/tenant/service-programs",
       "tenant_acme",
@@ -72,9 +79,10 @@ describe("bank console API identity is scoped to the signed-in bank role", () =>
     const scopes = capturedHeaders?.["x-scopes"]?.split(",") ?? [];
     expect(scopes).toContain("tenant:billing:write");
     expect(scopes).not.toContain("tenant:write");
+    expect(capturedHeaders?.["x-roles"]).toBe("tenant_finance_admin");
   });
 
-  it("bank_ops_viewer receives no write scope at all", async () => {
+  it("bank_ops_viewer receives no write scope at all, under the canonical tenant_viewer role code", async () => {
     await bankApiGetList(
       "api/tenant/service-programs",
       "tenant_acme",
@@ -84,13 +92,33 @@ describe("bank console API identity is scoped to the signed-in bank role", () =>
     const scopes = capturedHeaders?.["x-scopes"]?.split(",") ?? [];
     expect(scopes.length).toBeGreaterThan(0);
     expect(scopes.some((scope) => scope.endsWith(":write"))).toBe(false);
+    expect(capturedHeaders?.["x-roles"]).toBe("tenant_viewer");
   });
 
   it("omitting the role (unmigrated call site) defaults to the least-privileged scope set, not tenant_admin's full preset", async () => {
     await bankApiGet("api/tenant/service-programs", "tenant_acme", "actor-4");
     const scopes = capturedHeaders?.["x-scopes"]?.split(",") ?? [];
     expect(scopes.some((scope) => scope.endsWith(":write"))).toBe(false);
-    expect(capturedHeaders?.["x-roles"]).toBe("bank_ops_viewer");
+    expect(capturedHeaders?.["x-roles"]).toBe("tenant_viewer");
+  });
+});
+
+describe("getBankConsoleApiRoleCode", () => {
+  it("maps every known bank console role to its canonical IAM tenant role code", () => {
+    expect(getBankConsoleApiRoleCode("bank_program_admin")).toBe(
+      "tenant_admin",
+    );
+    expect(getBankConsoleApiRoleCode("bank_finance")).toBe(
+      "tenant_finance_admin",
+    );
+    expect(getBankConsoleApiRoleCode("bank_ops_viewer")).toBe(
+      "tenant_viewer",
+    );
+  });
+
+  it("fails closed to tenant_viewer for an unrecognized role value", () => {
+    const unknownRole = "bank_unknown_future_role" as BankConsoleRole;
+    expect(getBankConsoleApiRoleCode(unknownRole)).toBe("tenant_viewer");
   });
 });
 
@@ -111,5 +139,39 @@ describe("getBankConsoleApiScopes", () => {
     const scopes = getBankConsoleApiScopes("bank_ops_viewer");
     expect(scopes.length).toBeGreaterThan(0);
     expect(scopes.some((scope) => scope.endsWith(":write"))).toBe(false);
+  });
+
+  it("fails closed to the read-only tenant_viewer scope set for an unrecognized role value, instead of sending an empty x-scopes", () => {
+    const unknownRole = "bank_unknown_future_role" as BankConsoleRole;
+    const scopes = getBankConsoleApiScopes(unknownRole);
+    expect(scopes.length).toBeGreaterThan(0);
+    expect(scopes.some((scope) => scope.endsWith(":write"))).toBe(false);
+    expect(scopes).toEqual(getBankConsoleApiScopes("bank_ops_viewer"));
+  });
+});
+
+describe("getBankConsoleApiScopes fail-closed on a missing IAM catalog entry", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.doUnmock("@drts/contracts");
+    vi.resetModules();
+  });
+
+  it("throws rather than sending an empty x-scopes header when the IAM catalog has no scopes for the resolved tenant role code", async () => {
+    vi.doMock("@drts/contracts", async () => {
+      const actual =
+        await vi.importActual<typeof import("@drts/contracts")>(
+          "@drts/contracts",
+        );
+      return { ...actual, getIamTenantRoleScopes: () => null };
+    });
+    const { getBankConsoleApiScopes: getScopesWithDriftedCatalog } =
+      await import("../../lib/session");
+    expect(() => getScopesWithDriftedCatalog("bank_ops_viewer")).toThrow(
+      /no registered IAM scopes/,
+    );
   });
 });

@@ -255,12 +255,33 @@ const BANK_CONSOLE_ROLE_TENANT_ROLE_CODE: Record<BankConsoleRole, string> = {
   bank_ops_viewer: "tenant_viewer",
 };
 
+// Fail-closed default: if a future BankConsoleRole value is ever added
+// without a matching entry above, treat it as the least-privileged tenant
+// role rather than silently falling through to an unmapped/undefined code
+// (which would send an empty x-roles/x-scopes pair and let the API's
+// deriveScopes() fall back to the full AUTH_SCOPE_PRESETS['tenant_admin']
+// preset -- see auth.extractor.ts).
+const FAIL_CLOSED_TENANT_ROLE_CODE = "tenant_viewer";
+
+// The BFF-facing role name (bank_program_admin/bank_finance/bank_ops_viewer)
+// must never be sent to the API as-is: the API only recognises the
+// canonical IAM tenant role codes (tenant_admin/tenant_finance_admin/
+// tenant_viewer, see bank-user-identity.ts's BANK_CANONICAL_TENANT_ROLES).
+export function getBankConsoleApiRoleCode(role: BankConsoleRole): string {
+  return BANK_CONSOLE_ROLE_TENANT_ROLE_CODE[role] ?? FAIL_CLOSED_TENANT_ROLE_CODE;
+}
+
 export function getBankConsoleApiScopes(
   role: BankConsoleRole,
 ): readonly string[] {
-  return (
-    getIamTenantRoleScopes(BANK_CONSOLE_ROLE_TENANT_ROLE_CODE[role]) ?? []
-  );
+  const tenantRoleCode = getBankConsoleApiRoleCode(role);
+  const scopes = getIamTenantRoleScopes(tenantRoleCode);
+  if (!scopes || scopes.length === 0) {
+    throw new Error(
+      `Bank console role "${role}" resolved to tenant role code "${tenantRoleCode}", which has no registered IAM scopes. Refusing to send an empty x-scopes header (the API would fall back to a full actor-type scope preset).`,
+    );
+  }
+  return scopes;
 }
 
 export function toHomeRole(role: BankConsoleRole): HomeRole {

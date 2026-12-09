@@ -1,7 +1,11 @@
 import "server-only";
 
 import type { ApiListData, ApiSuccessEnvelope } from "@drts/contracts";
-import { getBankConsoleApiScopes, type BankConsoleRole } from "./session";
+import {
+  getBankConsoleApiRoleCode,
+  getBankConsoleApiScopes,
+  type BankConsoleRole,
+} from "./session";
 
 // Callers that have not yet been updated to pass the actual signed-in bank
 // role (see verifyAuthenticatedIdentityAndRole in ./session) must not fall
@@ -50,7 +54,7 @@ async function buildDefaultHeaders(
     "x-actor-id": actorId,
     "x-realm": "tenant",
     "x-tenant-id": tenantId,
-    "x-roles": role,
+    "x-roles": getBankConsoleApiRoleCode(role),
     "x-scopes": getBankConsoleApiScopes(role).join(","),
   };
   const apiUrl = resolveServerApiBaseUrl();
