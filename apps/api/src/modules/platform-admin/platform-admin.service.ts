@@ -56,6 +56,7 @@ import type {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { detectAuthEnvironment } from "../../config/auth-startup-config";
 import {
   DEFAULT_CONTROLLED_DOWNLOAD_HOST,
   DEFAULT_CONTROLLED_DOWNLOAD_KEY_ID,
@@ -298,6 +299,60 @@ const PLATFORM_ADAPTERS_SEED: PlatformAdapter[] = [
   },
 ];
 
+const DEMO_ADAPTER_SEED_ENV_FLAG = "PLATFORM_ADMIN_DEMO_ADAPTER_SEED_ENABLED";
+const FICTIONAL_ADAPTER_SEED_IDS = new Set(["cityride-forwarder"]);
+const FICTIONAL_ADAPTER_SEED_WEBHOOK_URLS = new Set([
+  "https://cityride.example.com/webhooks/drts",
+]);
+const FICTIONAL_ADAPTER_SEED_CREDENTIAL_REFS = new Set([
+  "cityride-oauth-client-2026-09",
+]);
+
+/**
+ * Only opt-in demo development (`PLATFORM_ADMIN_DEMO_ADAPTER_SEED_ENABLED=true`)
+ * and default unit-test runs (`detectAuthEnvironment === "test"` unless opted
+ * out with `false`) seed the demo adapter fixtures. Production and staging
+ * always fail closed regardless of env flags, and non-demo development boots
+ * without seeding fictional partners into `admin.phase1_platform_adapters`.
+ */
+function isDemoAdapterSeedEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const environment = detectAuthEnvironment(env);
+  if (environment === "production" || environment === "staging") {
+    return false;
+  }
+  const flag = (env[DEMO_ADAPTER_SEED_ENV_FLAG] ?? "").trim().toLowerCase();
+  if (environment === "test") {
+    return flag !== "false";
+  }
+  return flag === "true";
+}
+
+function isFictionalAdapterSeedRecord(adapter: PlatformAdapter): boolean {
+  const normalizedId = adapter.id?.trim().toLowerCase();
+  if (normalizedId && FICTIONAL_ADAPTER_SEED_IDS.has(normalizedId)) {
+    return true;
+  }
+  const normalizedWebhookUrl = adapter.webhookStatus?.url?.trim().toLowerCase();
+  if (
+    normalizedWebhookUrl &&
+    FICTIONAL_ADAPTER_SEED_WEBHOOK_URLS.has(normalizedWebhookUrl)
+  ) {
+    return true;
+  }
+  const normalizedCredentialRef = adapter.credentialExpiry?.reference
+    ?.trim()
+    .toLowerCase();
+  if (
+    normalizedCredentialRef &&
+    FICTIONAL_ADAPTER_SEED_CREDENTIAL_REFS.has(normalizedCredentialRef)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const PLATFORM_ADMIN_USERS_SEED: PlatformAdminUserRecord[] = [
   {
     userId: "pa-admin-001",
@@ -427,9 +482,7 @@ export class PlatformAdminService implements OnModuleInit {
    */
   private readonly placardPublishQueue = new Map<string, Promise<unknown>>();
 
-  private adapters: PlatformAdapter[] = PLATFORM_ADAPTERS_SEED.map((adapter) =>
-    this.clonePlatformAdapter(adapter),
-  );
+  private adapters: PlatformAdapter[] = this.createInitialPlatformAdapters();
 
   private readonly noticeLifecycle: PlatformNoticeLifecycle;
 
@@ -544,18 +597,19 @@ export class PlatformAdminService implements OnModuleInit {
         }
 
         if (persistedAdapters.length === 0) {
-          this.persistChanges(
-            {
-              platformAdapters: this.adapters.map((adapter) =>
-                this.clonePlatformAdapter(adapter),
-              ),
-            },
-            "module init bootstrap adapters",
-          );
+          this.adapters = this.createInitialPlatformAdapters();
+          if (this.adapters.length > 0) {
+            this.persistChanges(
+              {
+                platformAdapters: this.adapters.map((adapter) =>
+                  this.clonePlatformAdapter(adapter),
+                ),
+              },
+              "module init bootstrap adapters",
+            );
+          }
         } else {
-          this.adapters = persistedAdapters.map((adapter) =>
-            this.clonePlatformAdapter(adapter),
-          );
+          this.adapters = this.sanitizePersistedAdapters(persistedAdapters);
         }
       } catch (error) {
         this.platformAdminRepository.reportPersistenceFailure(
@@ -1603,6 +1657,26 @@ export class PlatformAdminService implements OnModuleInit {
   }
 
   // ── Platform Adapters ───────────────────────────────────────────────────
+
+  private createInitialPlatformAdapters(): PlatformAdapter[] {
+    if (!isDemoAdapterSeedEnabled()) {
+      return [];
+    }
+    return PLATFORM_ADAPTERS_SEED.map((adapter) =>
+      this.clonePlatformAdapter(adapter),
+    );
+  }
+
+  private sanitizePersistedAdapters(
+    persistedAdapters: readonly PlatformAdapter[],
+  ): PlatformAdapter[] {
+    const visibleAdapters = isDemoAdapterSeedEnabled()
+      ? persistedAdapters
+      : persistedAdapters.filter(
+          (adapter) => !isFictionalAdapterSeedRecord(adapter),
+        );
+    return visibleAdapters.map((adapter) => this.clonePlatformAdapter(adapter));
+  }
 
   listPlatformAdapters(): PlatformAdapter[] {
     return this.adapters.map((adapter) =>
