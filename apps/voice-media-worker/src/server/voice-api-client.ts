@@ -368,6 +368,23 @@ export interface PbxHandoffReservation {
   leaseEpoch: number;
 }
 
+export interface PbxHandoffTakeoverReceipt {
+  session?: {
+    voiceSessionId?: string;
+    leaseEpoch?: number;
+    sessionVersion?: number;
+    controlOwner?: string;
+    dialogState?: string;
+  };
+  handoff?: {
+    handoffId?: string;
+    bridgeAttempts?: number;
+    reboundLeaseEpoch?: number;
+    handoffStatus?: string;
+  };
+  reboundLeaseEpoch?: number;
+}
+
 export interface CompletePbxHandoffCommand {
   expectedBridgeAttempt: number;
   expectedSessionVersion: number;
@@ -1036,7 +1053,7 @@ export class VoiceApiClient {
     capabilityToken: string,
     command: { agentId: string },
     signal: AbortSignal,
-  ): Promise<{ session: unknown; handoff: unknown }> {
+  ): Promise<PbxHandoffTakeoverReceipt> {
     return this.requestWithWorkloadIdentity(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-takeover`,
@@ -1061,6 +1078,35 @@ export class VoiceApiClient {
       signal,
       undefined,
       capabilityToken,
+    );
+  }
+
+  async markConfirmationReadbackCompleted(
+    sessionId: string,
+    capabilityToken: string,
+    confirmationId: string,
+    command: {
+      playbackSequence: number;
+      playbackGeneration: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    armed: boolean;
+    confirmationId: string;
+    playbackSequence: number;
+    playbackGeneration: number;
+  }> {
+    return this.request<{
+      armed: boolean;
+      confirmationId: string;
+      playbackSequence: number;
+      playbackGeneration: number;
+    }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/confirmations/${encodeURIComponent(confirmationId)}/readback-completed`,
+      capabilityToken,
+      command,
+      signal,
     );
   }
 

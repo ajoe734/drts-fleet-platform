@@ -2776,6 +2776,77 @@ export class VoiceBookingController {
   }
 
   /**
+   * Arms the active `readback_playing` confirmation slot once authoritative
+   * readback audio playback completes uninterrupted on the carrier/native leg.
+   */
+  @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
+  @OpenRoute()
+  async markConfirmationReadbackCompleted(
+    @Param("sessionId") sessionId: string,
+    @Param("confirmationId") confirmationId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body()
+    body: {
+      playbackSequence?: unknown;
+      playbackGeneration?: unknown;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const voiceCapabilityGuard = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityGuard,
+      "voiceCapabilityGuard",
+    );
+    const confirmationService = this.requireVoiceApplicationDependency(
+      this.voiceConfirmationService,
+      "voiceConfirmationService",
+    );
+    const claims = await voiceCapabilityGuard.authenticate(headers);
+    if (claims.voiceSessionId !== sessionId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Voice capability is bound to a different session id.",
+      );
+    }
+    assertVoiceCapabilityScope(claims, "session_execute");
+
+    const trimmedConfirmationId = confirmationId?.trim();
+    const playbackSequence = body?.playbackSequence;
+    const playbackGeneration = body?.playbackGeneration;
+    if (
+      !trimmedConfirmationId ||
+      typeof playbackSequence !== "number" ||
+      !Number.isSafeInteger(playbackSequence) ||
+      playbackSequence < 0 ||
+      typeof playbackGeneration !== "number" ||
+      !Number.isSafeInteger(playbackGeneration) ||
+      playbackGeneration < 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_CONFIRMATION_READBACK_INVALID",
+        "confirmationId, non-negative playbackSequence, and positive playbackGeneration are required.",
+      );
+    }
+
+    const armed = await confirmationService.markProposalReadbackCompleted({
+      voiceSessionId: sessionId,
+      confirmationId: trimmedConfirmationId,
+      playbackSequence,
+      playbackGeneration,
+    });
+    return toApiSuccessEnvelope(
+      {
+        armed,
+        confirmationId: trimmedConfirmationId,
+        playbackSequence,
+        playbackGeneration,
+      },
+      requestId,
+    );
+  }
+
+  /**
    * Transfers AI-session waiting handoff ownership to PBX coordinator right before
    * physical bridge creation; fences further AI bookings/cancellations safely while
    * keeping queue waiting state interruptible prior to this transition.

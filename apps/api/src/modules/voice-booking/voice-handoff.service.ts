@@ -981,6 +981,7 @@ export class VoiceHandoffService {
     handoffRef: string;
     expectedLeaseEpoch?: number;
     replacedByCallbackId?: string;
+    executor?: VoiceQueryExecutor;
   }): Promise<
     | {
         ok: true;
@@ -1018,118 +1019,123 @@ export class VoiceHandoffService {
       | {
           ok: false;
           errorCode:
+            | "TOO_LATE_CONNECTING"
             | "RESOURCE_NOT_ACCESSIBLE"
-            | "OWNER_CHANGED"
-            | "TOO_LATE_CONNECTING";
+            | "OWNER_CHANGED";
           message: string;
         }
-    >(command.handoffRef, async (lockedItem, executor) => {
-      const session = await this.sessionRepository.findSessionById(
-        command.voiceSessionId,
-        executor,
-        executor !== undefined,
-      );
-      if (!session) {
-        return {
-          result: {
-            ok: false as const,
-            errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
-            message: "Session not found.",
-          },
-          next: null,
-        };
-      }
-      if (
-        lockedItem.status === "bridging" ||
-        lockedItem.status === "connecting" ||
-        lockedItem.status === "connected" ||
-        lockedItem.handoffStatus === "connecting" ||
-        lockedItem.handoffStatus === "connected" ||
-        session.controlOwner === "coordinator" ||
-        session.controlOwner === "human"
-      ) {
-        return {
-          result: {
-            ok: false as const,
-            errorCode: "TOO_LATE_CONNECTING" as const,
-            message: "Human agent takeover is already connecting or connected.",
-          },
-          next: null,
-        };
-      }
-      if (
-        command.expectedLeaseEpoch !== undefined &&
-        session.leaseEpoch !== command.expectedLeaseEpoch
-      ) {
-        return {
-          result: {
-            ok: false as const,
-            errorCode: "OWNER_CHANGED" as const,
-            message: "Lease epoch changed before cancel.",
-          },
-          next: null,
-        };
-      }
-      if (
-        lockedItem.status === "cancelled" ||
-        lockedItem.handoffStatus === "cancelled"
-      ) {
+    >(
+      command.handoffRef,
+      async (lockedItem, executor) => {
+        const session = await this.sessionRepository.findSessionById(
+          command.voiceSessionId,
+          executor,
+          executor !== undefined,
+        );
+        if (!session) {
+          return {
+            result: {
+              ok: false as const,
+              errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
+              message: "Session not found.",
+            },
+            next: null,
+          };
+        }
+        if (
+          lockedItem.status === "bridging" ||
+          lockedItem.status === "connecting" ||
+          lockedItem.status === "connected" ||
+          lockedItem.handoffStatus === "connecting" ||
+          lockedItem.handoffStatus === "connected" ||
+          session.controlOwner === "coordinator" ||
+          session.controlOwner === "human"
+        ) {
+          return {
+            result: {
+              ok: false as const,
+              errorCode: "TOO_LATE_CONNECTING" as const,
+              message:
+                "Human agent takeover is already connecting or connected.",
+            },
+            next: null,
+          };
+        }
+        if (
+          command.expectedLeaseEpoch !== undefined &&
+          session.leaseEpoch !== command.expectedLeaseEpoch
+        ) {
+          return {
+            result: {
+              ok: false as const,
+              errorCode: "OWNER_CHANGED" as const,
+              message: "Lease epoch changed before cancel.",
+            },
+            next: null,
+          };
+        }
+        if (
+          lockedItem.status === "cancelled" ||
+          lockedItem.handoffStatus === "cancelled"
+        ) {
+          return {
+            result: {
+              ok: true as const,
+              handoffRef: lockedItem.handoffId,
+              status: "cancelled" as const,
+              session,
+            },
+            next: null,
+          };
+        }
+
+        const updatedSession =
+          await this.sessionRepository.casUpdateSessionControl(
+            session.voiceSessionId,
+            session.sessionVersion,
+            {
+              dialogState: command.replacedByCallbackId
+                ? "callback_pending"
+                : "collecting",
+              conversationMode: command.replacedByCallbackId
+                ? "active"
+                : "active",
+              controlOwner: "ai",
+            },
+            executor,
+          );
+        if (!updatedSession) {
+          return {
+            result: {
+              ok: false as const,
+              errorCode: "OWNER_CHANGED" as const,
+              message: "Session changed concurrently during handoff cancel.",
+            },
+            next: null,
+          };
+        }
+
         return {
           result: {
             ok: true as const,
             handoffRef: lockedItem.handoffId,
             status: "cancelled" as const,
-            session,
+            session: updatedSession,
           },
-          next: null,
+          next: {
+            ...lockedItem,
+            status: "cancelled",
+            handoffStatus: "cancelled",
+            assignedAgentId: null,
+            cancelledAt: new Date().toISOString(),
+            ...(command.replacedByCallbackId
+              ? { replacedByCallbackId: command.replacedByCallbackId }
+              : {}),
+          },
         };
-      }
-
-      const updatedSession =
-        await this.sessionRepository.casUpdateSessionControl(
-          session.voiceSessionId,
-          session.sessionVersion,
-          {
-            dialogState: command.replacedByCallbackId
-              ? "callback_pending"
-              : "collecting",
-            conversationMode: command.replacedByCallbackId
-              ? "active"
-              : "active",
-            controlOwner: "ai",
-          },
-          executor,
-        );
-      if (!updatedSession) {
-        return {
-          result: {
-            ok: false as const,
-            errorCode: "OWNER_CHANGED" as const,
-            message: "Session changed concurrently during handoff cancel.",
-          },
-          next: null,
-        };
-      }
-
-      return {
-        result: {
-          ok: true as const,
-          handoffRef: lockedItem.handoffId,
-          status: "cancelled" as const,
-          session: updatedSession,
-        },
-        next: {
-          ...lockedItem,
-          status: "cancelled",
-          handoffStatus: "cancelled",
-          assignedAgentId: null,
-          cancelledAt: new Date().toISOString(),
-          ...(command.replacedByCallbackId
-            ? { replacedByCallbackId: command.replacedByCallbackId }
-            : {}),
-        },
-      };
-    });
+      },
+      command.executor,
+    );
   }
 
   /**
