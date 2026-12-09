@@ -1378,7 +1378,7 @@ function renderHeaderActions(
   );
 }
 
-function synthesizeOwnedActions(
+export function synthesizeOwnedActions(
   order: OwnedOrderRecord,
   job: DispatchJobRecord | undefined,
   task: DriverTaskRecord | null,
@@ -1459,7 +1459,12 @@ function synthesizeOwnedActions(
   }
 
   if (job && job.status !== "assigned") {
-    actions.push({ action: "redispatch", enabled: true, riskLevel: "medium" });
+    actions.push({
+      action: "redispatch",
+      enabled: !blockedByHold,
+      riskLevel: "medium",
+      ...(blockedByHold ? { disabledReasonCode: "exception_hold_active" } : {}),
+    });
   }
 
   const semantics = resolveQueueSemantics(order, locale);

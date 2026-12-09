@@ -161,11 +161,14 @@ describe("OPS-DISPATCH-BOARD-WRITE-ACTIONS-20261209 OwnedOrderWriteActions", () 
     await act(async () => {
       fireEvent.click(submitFor("redispatch"));
     });
-    expect(state.client.redispatchOrder).toHaveBeenCalledWith(
-      ORDER_ID,
-      "operator_redispatch",
-      { reasonNote: "Driver cancelled" },
-    );
+    expect(state.client.redispatchOrder).toHaveBeenCalledTimes(1);
+    const [calledOrderId, reasonCode, options] =
+      state.client.redispatchOrder.mock.calls[0]!;
+    expect(calledOrderId).toBe(ORDER_ID);
+    expect(reasonCode).toBe("operator_redispatch");
+    expect(options.reasonNote).toBe("Driver cancelled");
+    expect(typeof options.idempotencyKey).toBe("string");
+    expect(options.idempotencyKey.length).toBeGreaterThan(0);
   });
 
   it("submits applyManualFareOverride with fare, reason, and a generated traceId", async () => {
@@ -196,7 +199,7 @@ describe("OPS-DISPATCH-BOARD-WRITE-ACTIONS-20261209 OwnedOrderWriteActions", () 
     const call = state.client.applyManualFareOverride.mock.calls[0]!;
     const [calledOrderId, command] = call;
     expect(calledOrderId).toBe(ORDER_ID);
-    expect(command.fare).toEqual({ currency: "NTD", amountMinor: 18800 });
+    expect(command.fare).toEqual({ currency: "TWD", amountMinor: 18800 });
     expect(command.reason).toBe("Airport surge approval");
     expect(typeof command.traceId).toBe("string");
     expect(command.traceId.length).toBeGreaterThan(0);

@@ -1229,9 +1229,10 @@ function normalizeActions(record: BoardRecord): ResourceActionDescriptor[] {
   return Array.isArray(record.availableActions) ? record.availableActions : [];
 }
 
-function resolveOwnedBoardWriteActions(
+export function resolveOwnedBoardWriteActions(
   order: OwnedOrderRecord,
   job: DispatchJobRecord | undefined,
+  locale: Locale,
 ): ResourceActionDescriptor[] {
   const actions: ResourceActionDescriptor[] = [
     { action: "cancel", enabled: true, riskLevel: "high" },
@@ -1256,6 +1257,11 @@ function resolveOwnedBoardWriteActions(
       enabled: true,
       riskLevel: "medium",
     });
+  }
+
+  const semantics = resolveQueueSemantics(order, locale);
+  if (semantics.isStatutoryRefusal) {
+    return actions.filter((a) => !isForbiddenStatutoryOverrideAction(a.action));
   }
 
   if (blockedByHold) {
@@ -2785,6 +2791,7 @@ export default async function DispatchPage({
         availableActions: resolveOwnedBoardWriteActions(
           order,
           jobByOrderId.get(order.orderId),
+          locale,
         ),
       }),
     )

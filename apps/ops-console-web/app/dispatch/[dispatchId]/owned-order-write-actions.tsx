@@ -60,12 +60,13 @@ type RowState = {
   currency: string;
   amountMinor: string;
   resolution: string;
+  idempotencyKey?: string | undefined;
 };
 
 function defaultRowState(action: string): RowState {
   return {
     reason: "",
-    currency: "NTD",
+    currency: "TWD",
     amountMinor: "",
     resolution:
       action === "resolve_no_supply" ? "retry_dispatch" : "release_to_dispatch",
@@ -89,7 +90,10 @@ export function OwnedOrderWriteActions({
   );
   const [rows, setRows] = useState<Record<string, RowState>>({});
   const [expanded, setExpanded] = useState<string | null>(
-    focusAction && writeActions.some((action) => action.action === focusAction)
+    focusAction &&
+      writeActions.some(
+        (action) => action.action === focusAction && action.enabled,
+      )
       ? focusAction
       : null,
   );
@@ -110,6 +114,9 @@ export function OwnedOrderWriteActions({
   }
 
   async function submit(action: ResourceActionDescriptor) {
+    if (!action.enabled) {
+      return;
+    }
     const row = rowFor(action.action);
     updateRow(action.action, {
       busy: true,
@@ -125,18 +132,30 @@ export function OwnedOrderWriteActions({
             ...(row.reason.trim() ? { reason: row.reason.trim() } : {}),
           });
           break;
-        case "redispatch":
+        case "redispatch": {
+          const idempotencyKey = row.idempotencyKey ?? crypto.randomUUID();
+          if (!row.idempotencyKey) {
+            updateRow(action.action, { idempotencyKey });
+          }
           await client.redispatchOrder(orderId, "operator_redispatch", {
             ...(row.reason.trim() ? { reasonNote: row.reason.trim() } : {}),
+            idempotencyKey,
           });
           break;
+        }
         case "fare_override": {
-          const amountMinor = Number(row.amountMinor);
-          if (!row.reason.trim() || !Number.isFinite(amountMinor)) {
+          const trimmedAmount = row.amountMinor.trim();
+          const amountMinor = Number(trimmedAmount);
+          if (
+            !row.reason.trim() ||
+            trimmedAmount === "" ||
+            !Number.isInteger(amountMinor) ||
+            amountMinor <= 0
+          ) {
             throw new Error(t("dispatch.writeAction.validationError", locale));
           }
           await client.applyManualFareOverride(orderId, {
-            fare: { currency: row.currency.trim() || "NTD", amountMinor },
+            fare: { currency: row.currency.trim() || "TWD", amountMinor },
             reason: row.reason.trim(),
             traceId: crypto.randomUUID(),
           });
@@ -368,6 +387,9 @@ export function OwnedOrderWriteActions({
                         onChange={(event) =>
                           updateRow(action.action, {
                             reason: event.target.value,
+                            ...(action.action === "redispatch"
+                              ? { idempotencyKey: undefined }
+                              : {}),
                           })
                         }
                       />
@@ -377,7 +399,7 @@ export function OwnedOrderWriteActions({
                     theme={theme}
                     variant="primary"
                     size="sm"
-                    disabled={row.busy === true}
+                    disabled={row.busy === true || !action.enabled}
                     data-drt-operation={`ops-dispatch-${action.action}-submit`}
                     onClick={() => void submit(action)}
                   >
