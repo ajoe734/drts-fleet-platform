@@ -1444,4 +1444,194 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       String(mediaWorkerServerConfigs[0]?.voiceRuntimeNotCapableReason ?? ""),
     ).toMatch(/TTS|confirmation/i);
   });
+
+  it("fails closed (not-ready + rejects transactional tools) without falling back to native_duplex when VOICE_CONFIRMATION_TTS_PROVIDER is explicitly misconfigured", async () => {
+    process.env.DRTS_ENV = "production";
+    process.env.VOICE_NATIVE_ROUTE_ENABLED = "true";
+    process.env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED = "true";
+    process.env.VOICE_NATIVE_PROVIDER = "openai_realtime";
+    process.env.OPENAI_API_KEY = "sk-test-explicit-tts-misconfig";
+    process.env.VOICE_CONFIRMATION_TTS_PROVIDER = "google_cloud";
+
+    const pbx = createFakePbxGateway();
+    const api = createRealConfirmationApiClient();
+    pbxGatewayHolder.current = pbx;
+    voiceApiClientHolder.current = api.client;
+
+    const transports: FakeRealtimeTransport[] = [];
+    await runMainIsolated({
+      nativeVoiceTransportFactory:
+        createAutoRespondingOpenAiTransportFactory(transports),
+    });
+
+    expect(mediaWorkerServerConfigs[0]).toMatchObject({
+      voiceRuntimeProductionCapable: false,
+    });
+    expect(
+      String(mediaWorkerServerConfigs[0]?.voiceRuntimeNotCapableReason ?? ""),
+    ).toMatch(/Google Cloud confirmation TTS/i);
+
+    pbx.emit("media.started", { sessionId: SESSION_ID, format: "ulaw" });
+    pbx.emit("media.ready", { sessionId: SESSION_ID });
+    pbx.emit("call.media_attached", { sessionId: SESSION_ID });
+
+    await waitFor(() => expect(transports.length).toBe(1));
+    const callTransport = transports[0]!;
+
+    callTransport.emitServerEvent({
+      type: "response.created",
+      response: { id: "resp_misconfig_1", status: "in_progress" },
+    });
+    callTransport.emitServerEvent({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_misconfig_1",
+      item_id: "item_misconfig_1",
+      call_id: "call_misconfig_present",
+      name: "present_confirmation",
+      arguments: JSON.stringify({ proposal_ref: "prop_wire_1" }),
+    });
+    callTransport.emitServerEvent({
+      type: "response.done",
+      response: { id: "resp_misconfig_1", status: "completed" },
+    });
+
+    await waitFor(() => {
+      const out = findOpenAiToolOutput(callTransport, "call_misconfig_present");
+      expect(out).toBeDefined();
+      expect(voiceToolExecutionResultSchema.safeParse(out).success).toBe(true);
+      expect(out?.outcome).toBe("unavailable");
+      expect(out?.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(out?.error_message).toMatch(/Google Cloud confirmation TTS/i);
+      expect(out?.suggested_next_actions).toContain("request_handoff");
+    });
+    expect(api.executedToolCalls).toHaveLength(0);
+    expect(api.getConfirmations()).toHaveLength(0);
+  });
+
+  it("fails closed (not-ready + rejects transactional tools) without falling back to native_duplex when VOICE_CONFIRMATION_TTS_URL is insecure http:// in production", async () => {
+    process.env.DRTS_ENV = "production";
+    process.env.VOICE_NATIVE_ROUTE_ENABLED = "true";
+    process.env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED = "true";
+    process.env.VOICE_NATIVE_PROVIDER = "openai_realtime";
+    process.env.OPENAI_API_KEY = "sk-test-insecure-tts-url";
+    process.env.VOICE_CONFIRMATION_TTS_URL =
+      "http://insecure-tts.example.invalid/v1/audio/speech";
+
+    const pbx = createFakePbxGateway();
+    const api = createRealConfirmationApiClient();
+    pbxGatewayHolder.current = pbx;
+    voiceApiClientHolder.current = api.client;
+
+    const transports: FakeRealtimeTransport[] = [];
+    await runMainIsolated({
+      nativeVoiceTransportFactory:
+        createAutoRespondingOpenAiTransportFactory(transports),
+    });
+
+    expect(mediaWorkerServerConfigs[0]).toMatchObject({
+      voiceRuntimeProductionCapable: false,
+    });
+    expect(
+      String(mediaWorkerServerConfigs[0]?.voiceRuntimeNotCapableReason ?? ""),
+    ).toMatch(/VOICE_CONFIRMATION_TTS_URL/i);
+
+    pbx.emit("media.started", { sessionId: SESSION_ID, format: "ulaw" });
+    pbx.emit("media.ready", { sessionId: SESSION_ID });
+    pbx.emit("call.media_attached", { sessionId: SESSION_ID });
+
+    await waitFor(() => expect(transports.length).toBe(1));
+    const callTransport = transports[0]!;
+
+    callTransport.emitServerEvent({
+      type: "response.created",
+      response: { id: "resp_badurl_1", status: "in_progress" },
+    });
+    callTransport.emitServerEvent({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_badurl_1",
+      item_id: "item_badurl_1",
+      call_id: "call_badurl_prepare",
+      name: "prepare_booking_cancellation",
+      arguments: JSON.stringify({ booking_ref: "bk_1" }),
+    });
+    callTransport.emitServerEvent({
+      type: "response.done",
+      response: { id: "resp_badurl_1", status: "completed" },
+    });
+
+    await waitFor(() => {
+      const out = findOpenAiToolOutput(callTransport, "call_badurl_prepare");
+      expect(out).toBeDefined();
+      expect(out?.outcome).toBe("unavailable");
+      expect(out?.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(out?.error_message).toMatch(/VOICE_CONFIRMATION_TTS_URL/i);
+      expect(out?.suggested_next_actions).toContain("request_handoff");
+    });
+    expect(api.executedToolCalls).toHaveLength(0);
+  });
+
+  it("honors VOICE_CONFIRMATION_READBACK_MODE=native_duplex by bypassing WAV renderer / HTTP TTS and using isolated native duplex playback through main()", async () => {
+    process.env.VOICE_NATIVE_ROUTE_ENABLED = "true";
+    process.env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED = "true";
+    process.env.VOICE_NATIVE_PROVIDER = "openai_realtime";
+    process.env.OPENAI_API_KEY = "sk-test-native-duplex-mode";
+    process.env.VOICE_CONFIRMATION_READBACK_MODE = "native_duplex";
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const wavRendererSpy = vi.fn(async () =>
+      encodeAsteriskWavFromPcm16(makePcm8kSamples(160)),
+    );
+
+    const pbx = createFakePbxGateway();
+    const api = createRealConfirmationApiClient();
+    pbxGatewayHolder.current = pbx;
+    voiceApiClientHolder.current = api.client;
+
+    const transports: FakeRealtimeTransport[] = [];
+    await runMainIsolated({
+      nativeBookingWavRenderer: wavRendererSpy,
+      nativeVoiceTransportFactory:
+        createAutoRespondingOpenAiTransportFactory(transports),
+    });
+
+    expect(mediaWorkerServerConfigs[0]).toMatchObject({
+      voiceRuntimeProductionCapable: true,
+      voiceRuntimeNotCapableReason: undefined,
+    });
+
+    pbx.emit("media.started", { sessionId: SESSION_ID, format: "ulaw" });
+    pbx.emit("media.ready", { sessionId: SESSION_ID });
+    pbx.emit("call.media_attached", { sessionId: SESSION_ID });
+
+    await waitFor(() => expect(transports.length).toBe(1));
+    const callTransport = transports[0]!;
+
+    callTransport.emitServerEvent({
+      type: "response.created",
+      response: { id: "resp_duplex_mode_1", status: "in_progress" },
+    });
+    callTransport.emitServerEvent({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_duplex_mode_1",
+      item_id: "item_duplex_mode_1",
+      call_id: "call_duplex_mode_present",
+      name: "present_confirmation",
+      arguments: JSON.stringify({ proposal_ref: "prop_wire_1" }),
+    });
+    callTransport.emitServerEvent({
+      type: "response.done",
+      response: { id: "resp_duplex_mode_1", status: "completed" },
+    });
+
+    await waitFor(() => {
+      expect(api.markReadbackCalls.length).toBe(1);
+    });
+    // Must have used the isolated native duplex session (2nd transport), NOT the WAV renderer or HTTP TTS.
+    expect(transports.length).toBe(2);
+    expect(wavRendererSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(pbx.sentFrames.length).toBeGreaterThan(0);
+    expect(pbx.boundaryAwaitCount).toBe(1);
+    expect(api.getConfirmations()[0]?.state).toBe("awaiting_answer");
+  });
 });

@@ -441,6 +441,10 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
         reject(error);
       };
     });
+    // Attach a no-op rejection handler so aborting/failing before awaiting
+    // `readyPromise` (or when `isConnected()` skips awaiting it) never triggers
+    // Node.js `unhandledRejection`.
+    readyPromise.catch(() => undefined);
 
     let resolveCompleted!: () => void;
     let rejectCompleted!: (error: Error) => void;
@@ -457,6 +461,9 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
         reject(error);
       };
     });
+    // Attach a no-op rejection handler so rejecting during connect/ready never
+    // leaves `completedPromise` unhandled before `await completedPromise`.
+    completedPromise.catch(() => undefined);
 
     const onAbort = () => {
       const err = new Error("confirmation_readback_aborted");
@@ -541,6 +548,14 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
     if (signal.aborted || totalBytes === 0) return false;
     const frames = splitMuLawCarrierFrames(audioChunks);
     if (frames.length === 0) return false;
+
+    if (
+      fence &&
+      typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+      !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+    ) {
+      return false;
+    }
 
     for (const frame of frames) {
       const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);

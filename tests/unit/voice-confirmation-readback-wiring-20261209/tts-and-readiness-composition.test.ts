@@ -305,6 +305,257 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: TTS adapters, 
     expect(terminated).toHaveBeenCalledWith("closed_by_caller");
   });
 
+  it("createNativeDuplexConfirmationReadbackAudioPlayer emits 0 unhandledRejections on abort/error/ended/cancelled before session_ready or during synthesis when isConnected() is true", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    const flushTimers = () =>
+      new Promise<void>((resolve) => setImmediate(resolve));
+
+    const makeControllableDuplex = (options: {
+      connectedImmediately: boolean;
+      onConnect?: (
+        emit: (event: NativeVoiceDuplexEvent) => void,
+        abort: () => void,
+      ) => void;
+      onRequestResponse?: (
+        emit: (event: NativeVoiceDuplexEvent) => void,
+        abort: () => void,
+      ) => void;
+    }) => {
+      const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+      const terminated = vi.fn();
+      const emit = (event: NativeVoiceDuplexEvent) => {
+        for (const l of listeners) l(event);
+      };
+      let abortFn: () => void = () => undefined;
+      const session: NativeAudioDuplexSession = {
+        candidateId: "openai_realtime",
+        supportsInputTranscript: false,
+        connect: async () => {
+          options.onConnect?.(emit, () => abortFn());
+        },
+        reconnect: async () => undefined,
+        sendAudioFrame: vi.fn(),
+        commitInput: vi.fn(),
+        clearInput: vi.fn(),
+        requestResponse: () => {
+          options.onRequestResponse?.(emit, () => abortFn());
+        },
+        appendApplicationEvent: vi.fn(),
+        cancelResponse: vi.fn(),
+        truncate: vi.fn(),
+        terminate: terminated,
+        onEvent: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        isConnected: () => options.connectedImmediately,
+        isTerminated: () => false,
+      };
+      return {
+        session,
+        terminated,
+        setAbort: (fn: () => void) => {
+          abortFn = fn;
+        },
+      };
+    };
+
+    const pbx = {
+      sendAudio: vi.fn(),
+      capturePlaybackFence: vi.fn(() => ({
+        connectionId: "c-f1",
+        generation: 1,
+      })),
+      awaitPlaybackBoundary: vi.fn(),
+      isRecordingNoticeCurrent: vi.fn(() => true),
+    };
+
+    const runScenario = async (
+      name: string,
+      opts: Parameters<typeof makeControllableDuplex>[0],
+    ) => {
+      const ctrl = new AbortController();
+      const duplex = makeControllableDuplex(opts);
+      duplex.setAbort(() => ctrl.abort());
+      const player = createNativeDuplexConfirmationReadbackAudioPlayer(
+        pbx,
+        () => duplex.session,
+      );
+      const result = await player(
+        {
+          sessionId: `sess-${name}`,
+          confirmationId: `conf-${name}`,
+          text: "確認取消訂單嗎？",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: { confirmation_id: `conf-${name}` },
+            correlation_ref: `corr-${name}`,
+          },
+        },
+        ctrl.signal,
+      );
+      await flushTimers();
+      expect(result).toBe(false);
+      expect(duplex.terminated).toHaveBeenCalledWith("closed_by_caller");
+    };
+
+    try {
+      // 1) Abort before session_ready (isConnected() === false)
+      await runScenario("abort-before-ready", {
+        connectedImmediately: false,
+        onConnect: (_emit, abort) => {
+          queueMicrotask(() => abort());
+        },
+      });
+
+      // 2) Provider error before session_ready (isConnected() === false)
+      await runScenario("error-before-ready", {
+        connectedImmediately: false,
+        onConnect: (emit) => {
+          queueMicrotask(() =>
+            emit({
+              kind: "error",
+              code: "provider_error",
+              message: "realtime failure",
+            }),
+          );
+        },
+      });
+
+      // 3) Abort during synthesis when isConnected() === true (readyPromise never awaited)
+      await runScenario("abort-while-connected", {
+        connectedImmediately: true,
+        onRequestResponse: (_emit, abort) => {
+          queueMicrotask(() => abort());
+        },
+      });
+
+      // 4) Provider error during synthesis when isConnected() === true
+      await runScenario("error-while-connected", {
+        connectedImmediately: true,
+        onRequestResponse: (emit) => {
+          queueMicrotask(() =>
+            emit({
+              kind: "error",
+              code: "provider_error",
+              message: "synthesis error",
+            }),
+          );
+        },
+      });
+
+      // 5) Provider ended/cancelled during synthesis when isConnected() === true
+      await runScenario("ended-while-connected", {
+        connectedImmediately: true,
+        onRequestResponse: (emit) => {
+          queueMicrotask(() =>
+            emit({ kind: "ended", reason: "closed_by_provider" }),
+          );
+        },
+      });
+
+      await runScenario("cancelled-while-connected", {
+        connectedImmediately: true,
+        onRequestResponse: (emit) => {
+          queueMicrotask(() =>
+            emit({ kind: "cancelled", responseId: "resp-cancelled" }),
+          );
+        },
+      });
+
+      expect(unhandled).toEqual([]);
+      expect(pbx.sendAudio).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+
+  it("createNativeDuplexConfirmationReadbackAudioPlayer does not send stale PBX frames if playback fence becomes non-current during synthesis", async () => {
+    let noticeCurrent = true;
+    const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+    const duplex: NativeAudioDuplexSession = {
+      candidateId: "openai_realtime",
+      supportsInputTranscript: false,
+      connect: async () => undefined,
+      reconnect: async () => undefined,
+      sendAudioFrame: vi.fn(),
+      commitInput: vi.fn(),
+      clearInput: vi.fn(),
+      requestResponse: () => {
+        // Simulate barge-in / flush invalidating the playback fence while synthesis is running.
+        noticeCurrent = false;
+        queueMicrotask(() => {
+          for (const l of listeners) {
+            l({
+              kind: "audio_output",
+              responseId: "resp-stale-synth",
+              itemId: "item-stale-synth",
+              outputIndex: 0,
+              contentIndex: 0,
+              sequence: 1,
+              audio: new Uint8Array(320).fill(0x2a),
+            });
+            l({
+              kind: "response_terminal",
+              responseId: "resp-stale-synth",
+              status: "completed",
+            });
+          }
+        });
+      },
+      appendApplicationEvent: vi.fn(),
+      cancelResponse: vi.fn(),
+      truncate: vi.fn(),
+      terminate: vi.fn(),
+      onEvent: (l) => {
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+      isConnected: () => true,
+      isTerminated: () => false,
+    };
+
+    const pbx = {
+      sendAudio: vi.fn(),
+      capturePlaybackFence: vi.fn(() => ({
+        connectionId: "c-stale",
+        generation: 1,
+      })),
+      awaitPlaybackBoundary: vi.fn(),
+      isRecordingNoticeCurrent: vi.fn(() => noticeCurrent),
+    };
+
+    const player = createNativeDuplexConfirmationReadbackAudioPlayer(
+      pbx,
+      () => duplex,
+    );
+
+    const played = await player(
+      {
+        sessionId: "sess-stale-synth",
+        confirmationId: "conf-stale-synth",
+        text: "確認從台北車站搭車嗎？",
+        result: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: { confirmation_id: "conf-stale-synth" },
+          correlation_ref: "corr-stale",
+        },
+      },
+      new AbortController().signal,
+    );
+
+    expect(played).toBe(false);
+    expect(pbx.sendAudio).not.toHaveBeenCalled();
+    expect(pbx.awaitPlaybackBoundary).not.toHaveBeenCalled();
+  });
+
   it("createNativeToolCallExecutor allows read-only tools while rejecting transactional tools when confirmationReadbackAvailable is false", async () => {
     const apiClient = {
       getSession: vi.fn(async () => ({

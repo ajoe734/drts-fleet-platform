@@ -432,24 +432,40 @@ async function main(
   const confirmationReadbackMode =
     process.env.VOICE_CONFIRMATION_READBACK_MODE?.trim().toLowerCase() ||
     "auto";
-  const confirmationTtsComposition = composeConfirmationTtsProvider({
-    env: process.env,
-  });
-  const effectiveConfirmationWavRenderer =
-    renderBookingWav ??
-    createRuntimeConfirmationWavRenderer(
-      composition.providerFactory,
-      composition.productionCapable,
-    ) ??
-    (confirmationTtsComposition.adapter &&
-    confirmationTtsComposition.productionCapable
-      ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
-      : undefined);
   const confirmationReadbackModeValid =
     confirmationReadbackMode === "auto" ||
     confirmationReadbackMode === "tts_only" ||
     confirmationReadbackMode === "native_duplex" ||
     confirmationReadbackMode === "disabled";
+  const explicitConfirmationTtsProvider =
+    process.env.VOICE_CONFIRMATION_TTS_PROVIDER?.trim().toLowerCase();
+  const explicitConfirmationTtsRequested =
+    Boolean(
+      explicitConfirmationTtsProvider &&
+      explicitConfirmationTtsProvider !== "auto",
+    ) || Boolean(process.env.VOICE_CONFIRMATION_TTS_URL?.trim());
+  const confirmationTtsComposition = composeConfirmationTtsProvider({
+    env: process.env,
+  });
+  const explicitConfirmationTtsFailed =
+    confirmationReadbackMode !== "native_duplex" &&
+    explicitConfirmationTtsRequested &&
+    !confirmationTtsComposition.productionCapable;
+  const effectiveConfirmationWavRenderer =
+    renderBookingWav ??
+    (explicitConfirmationTtsRequested
+      ? confirmationTtsComposition.adapter &&
+        confirmationTtsComposition.productionCapable
+        ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
+        : undefined
+      : (createRuntimeConfirmationWavRenderer(
+          composition.providerFactory,
+          composition.productionCapable,
+        ) ??
+        (confirmationTtsComposition.adapter &&
+        confirmationTtsComposition.productionCapable
+          ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
+          : undefined)));
   const configuredNativeProvider = resolveConfiguredNativeVoiceProvider(
     process.env,
   );
@@ -457,6 +473,7 @@ async function main(
     confirmationReadbackModeValid &&
     confirmationReadbackMode !== "disabled" &&
     confirmationReadbackMode !== "tts_only" &&
+    !explicitConfirmationTtsFailed &&
     nativeVoiceRouteDecision.enabled &&
     Boolean(nativeVoiceDuplexSessionFactory) &&
     (Boolean(options.nativeVoiceDuplexSessionFactory) ||
@@ -465,6 +482,8 @@ async function main(
     options.nativeConfirmationReadbackAudioPlayer ??
     (confirmationReadbackModeValid &&
     confirmationReadbackMode !== "disabled" &&
+    confirmationReadbackMode !== "native_duplex" &&
+    !explicitConfirmationTtsFailed &&
     pbxGateway &&
     effectiveConfirmationWavRenderer
       ? createPbxConfirmationReadbackAudioPlayer(
@@ -488,11 +507,14 @@ async function main(
       : undefined;
   const confirmationReadbackUnavailableReason = playNativeConfirmationReadback
     ? undefined
-    : confirmationReadbackMode === "native_duplex" &&
-        !canUseNativeDuplexReadback
-      ? "Confirmation readback is set to native_duplex, but the configured native voice provider does not support programmatic duplex readback; configure OpenAI Realtime or a confirmation TTS provider."
-      : (confirmationTtsComposition.notCapableReason ??
-        "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.");
+    : !confirmationReadbackModeValid
+      ? (confirmationTtsComposition.notCapableReason ??
+        `Unsupported VOICE_CONFIRMATION_READBACK_MODE '${confirmationReadbackMode}'.`)
+      : confirmationReadbackMode === "native_duplex" &&
+          !canUseNativeDuplexReadback
+        ? "Confirmation readback is set to native_duplex, but the configured native voice provider does not support programmatic duplex readback; configure OpenAI Realtime or a confirmation TTS provider."
+        : (confirmationTtsComposition.notCapableReason ??
+          "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.");
   const executeNativeToolCall = voiceApiClient
     ? createNativeToolCallExecutor(voiceApiClient, {
         confirmationReadbackAvailable: Boolean(playNativeConfirmationReadback),

@@ -679,6 +679,15 @@ export function composeConfirmationTtsProvider(
     env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED?.trim().toLowerCase() === "true";
 
   const customEndpointRaw = env.VOICE_CONFIRMATION_TTS_URL?.trim();
+  if (customEndpointRaw && !validateTtsEndpointUrl(customEndpointRaw, strict)) {
+    return {
+      adapter: undefined,
+      providerName: "none",
+      productionCapable: false,
+      notCapableReason:
+        "VOICE_CONFIRMATION_TTS_URL is invalid or not allowed in this environment.",
+    };
+  }
   const resolveEndpoint = (fallback: string): string | undefined =>
     customEndpointRaw
       ? validateTtsEndpointUrl(customEndpointRaw, strict)
