@@ -39,6 +39,16 @@ const disposablePhones = {
 } as const;
 export type PhoneCase = keyof typeof disposablePhones;
 
+/** Bureau-shared-run-reserved block: 0900000100-0900000999 (PAX-BUREAU-
+ * SYNTHETIC-POOL-20261209). deploy-dev rehearsal specs
+ * (rehearsal-passenger.ts's rehearsalPhones) only ever draw from
+ * 0900000000-0900000099, so restricting bureau allocation to this disjoint
+ * block means a bureau run can never collide with a concurrent rehearsal.
+ * See docs/04-uat/passenger-app-20261009/PAX-BUREAU-JOURNEY-COVERAGE-20261018.md
+ * for the allocation rule and the list of blocks already consumed.
+ */
+const BUREAU_RESERVED_PHONE = /^0900000[1-9][0-9]{2}$/;
+
 /** Shared runs must explicitly allocate existing rehearsal-pool identities.
  * The real observed consent prompt still proves first consent; this declaration
  * never clears an account or bypasses the ordinary OTP/account flow.
@@ -49,9 +59,9 @@ export function bureauPhone(name: PhoneCase, env: Environment = process.env) {
     env.PAX_BUREAU_PHONES || "{}",
   );
   const phone = allocated[name];
-  if (typeof phone !== "string" || !/^09000000\d{2}$/.test(phone))
+  if (typeof phone !== "string" || !BUREAU_RESERVED_PHONE.test(phone))
     throw new Error(
-      `Allocate a rehearsal phone for ${name} in PAX_BUREAU_PHONES`,
+      `Allocate a rehearsal phone for ${name} in PAX_BUREAU_PHONES, from the bureau-reserved 0900000100-0900000999 block`,
     );
   const phones = Object.values(allocated);
   if (new Set(phones).size !== phones.length)

@@ -15,6 +15,7 @@ import {
 import { bureauPhone } from "./review-runtime";
 import { roleBrowser } from "./role-browser";
 import { loginPassenger } from "./otp-consent-journey";
+import { verifyRehearsalContactPhone } from "../pax-review-shared-order/rehearsal-passenger";
 
 async function methods(page: Page) {
   const response = await page.request.get(
@@ -42,6 +43,12 @@ test("original drafts, lost acknowledgement, payment methods and a second device
     const passengerId = await step(
       "UC01 ordinary first consent for the dedicated reliability account",
       () => loginPassenger(pax, phone),
+    );
+    // Shared runs set REQUIRE_SMS_VERIFICATION=true; booking needs a verified
+    // contact phone, not just a logged-in session. Idempotent: a no-op once
+    // this account already holds it verified.
+    await step("Passenger verifies contact phone before booking", () =>
+      verifyRehearsalContactPhone(pax, phone),
     );
     if (sharedDev) {
       await info.attach("UC09-external-provider-fault-unexecuted", {

@@ -62,8 +62,8 @@ describe("bureau browser role and identity contracts", () => {
       bureauPhone("consent", {
         ...privateServices,
         PAX_BUREAU_PHONES: JSON.stringify({
-          consent: "0900000030",
-          trip: "0900000030",
+          consent: "0900000130",
+          trip: "0900000130",
         }),
       }),
     ).toThrow("own allocated");
@@ -71,10 +71,29 @@ describe("bureau browser role and identity contracts", () => {
       bureauPhone("consent", {
         ...privateServices,
         PAX_BUREAU_PHONES: JSON.stringify({
-          consent: "0900000030",
-          trip: "0900000031",
+          consent: "0900000130",
+          trip: "0900000131",
         }),
       }),
-    ).toBe("0900000030");
+    ).toBe("0900000130");
+  });
+
+  it("rejects the deploy-dev rehearsal block (0900000000-0900000099) for a bureau allocation", () => {
+    // rehearsal-passenger.ts's rehearsalPhones draws from this block on every
+    // deploy-dev run; bureau runs must use the disjoint reserved block
+    // (0900000100-0900000999) so the two can never collide (11-28 run
+    // 46132725001).
+    expect(() =>
+      bureauPhone("trip", {
+        ...privateServices,
+        PAX_BUREAU_PHONES: JSON.stringify({ trip: "0900000016" }),
+      }),
+    ).toThrow("bureau-reserved");
+    expect(
+      bureauPhone("trip", {
+        ...privateServices,
+        PAX_BUREAU_PHONES: JSON.stringify({ trip: "0900000999" }),
+      }),
+    ).toBe("0900000999");
   });
 });
