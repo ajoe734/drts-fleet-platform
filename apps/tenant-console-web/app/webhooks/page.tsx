@@ -2320,8 +2320,10 @@ export default async function WebhooksPage({
                   </CanvasPill>
                 </div>
                 <p style={mutedStyle}>
-                  {webhookReadiness?.detail ??
-                    t("webhooks.readiness.unavailable", locale)}
+                  {webhookReadiness
+                    ? webhookReadiness.detail ??
+                      t("webhooks.readiness.noDetail", locale)
+                    : t("webhooks.readiness.unavailable", locale)}
                 </p>
               </div>
             </div>

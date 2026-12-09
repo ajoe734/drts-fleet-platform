@@ -74,6 +74,8 @@ import type {
   TenantCostCenterQuotaSummary,
   TenantServiceProgramRecord,
   TenantIntegrationGovernancePackage,
+  TenantIntegrationReadinessItem,
+  TenantIntegrationReadinessSummary,
   TenantPartnerSummary,
   TenantProgramUsageRecord,
   TenantQuotaLedgerEntry,
@@ -85,6 +87,7 @@ import type {
   UpdateTenantNotificationsCommand,
   UpdateTenantRoleCommand,
   UpdateTenantSlaProfileCommand,
+  TenantSlaProfileView,
   UpsertTenantAddressCommand,
   UpsertTenantApprovalRuleCommand,
   UpsertTenantCostCenterCommand,
@@ -2391,6 +2394,213 @@ export class TenantPartnerController {
         identity,
       );
     return toApiSuccessEnvelope(item, requestId);
+  }
+
+  @Get("tenant/integration-governance/readiness")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantIntegrationReadiness(
+    @CurrentIdentity() identity: IdentityContext | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId, identity);
+
+    const [apiKeys, webhookEndpoints, notificationPreferences, slaView] =
+      await Promise.all([
+        Promise.resolve(
+          this.tenantPartnerService.listApiKeys(resolvedTenantId, identity),
+        ),
+        Promise.resolve(
+          this.tenantPartnerService.listWebhookEndpoints(
+            resolvedTenantId,
+            identity,
+          ),
+        ),
+        Promise.resolve(
+          this.tenantPartnerService.getNotificationPreferences(
+            resolvedTenantId,
+          ),
+        ),
+        this.tenantPartnerService.getSlaProfileViewFromPersistence(
+          resolvedTenantId,
+        ),
+      ]);
+    const partnerEntries =
+      this.tenantPartnerService.listPlatformPartnerEntries();
+
+    const items: TenantIntegrationReadinessItem[] = [
+      this.buildApiKeyReadinessItem(apiKeys),
+      this.buildWebhookReadinessItem(webhookEndpoints),
+      this.buildNotificationReadinessItem(notificationPreferences),
+      this.buildSlaReadinessItem(slaView),
+      this.buildPartnerEntryReadinessItem(partnerEntries, resolvedTenantId),
+    ];
+
+    const summary: TenantIntegrationReadinessSummary = {
+      tenantId: resolvedTenantId,
+      items,
+      computedAt: new Date().toISOString(),
+    };
+    return toApiSuccessEnvelope(summary, requestId);
+  }
+
+  private buildApiKeyReadinessItem(
+    apiKeys: ReturnType<TenantPartnerService["listApiKeys"]>,
+  ): TenantIntegrationReadinessItem {
+    if (apiKeys.length === 0) {
+      return {
+        subSystem: "api_keys",
+        status: "not_provisioned",
+        nextAction: { action: "issue_api_key", enabled: true, riskLevel: "medium" },
+      };
+    }
+
+    const usable = apiKeys.filter(
+      (apiKey) =>
+        (apiKey.status === "active" || apiKey.status === "overlap_active") &&
+        !apiKey.revokedAt,
+    );
+
+    if (usable.length === 0) {
+      return {
+        subSystem: "api_keys",
+        status: "blocked",
+        nextAction: { action: "issue_api_key", enabled: true, riskLevel: "medium" },
+      };
+    }
+
+    const degraded = usable.some(
+      (apiKey) => apiKey.signals?.approachingExpiry || apiKey.signals?.dormant,
+    );
+    return { subSystem: "api_keys", status: degraded ? "partial" : "ready" };
+  }
+
+  private buildWebhookReadinessItem(
+    webhookEndpoints: ReturnType<TenantPartnerService["listWebhookEndpoints"]>,
+  ): TenantIntegrationReadinessItem {
+    if (webhookEndpoints.length === 0) {
+      return {
+        subSystem: "webhooks",
+        status: "not_provisioned",
+        nextAction: {
+          action: "create_webhook_endpoint",
+          enabled: true,
+          riskLevel: "medium",
+        },
+      };
+    }
+
+    const active = webhookEndpoints.filter(
+      (endpoint) => endpoint.status === "active",
+    );
+    const pending = webhookEndpoints.filter(
+      (endpoint) => endpoint.status === "test_pending",
+    );
+
+    if (active.length === 0 && pending.length === 0) {
+      return {
+        subSystem: "webhooks",
+        status: "blocked",
+        nextAction: {
+          action: "create_webhook_endpoint",
+          enabled: true,
+          riskLevel: "medium",
+        },
+      };
+    }
+
+    if (active.length === 0) {
+      // Endpoints exist but have not yet passed a test delivery.
+      return { subSystem: "webhooks", status: "partial" };
+    }
+
+    const degraded =
+      pending.length > 0 ||
+      active.some(
+        (endpoint) =>
+          endpoint.credentialSignals?.expired ||
+          endpoint.credentialSignals?.approachingExpiry ||
+          endpoint.credentialSignals?.autoRevoked,
+      );
+    return { subSystem: "webhooks", status: degraded ? "partial" : "ready" };
+  }
+
+  private buildNotificationReadinessItem(
+    preferences: ReturnType<
+      TenantPartnerService["getNotificationPreferences"]
+    >,
+  ): TenantIntegrationReadinessItem {
+    const subscriptions = preferences.subscriptions;
+    if (subscriptions.length === 0) {
+      return {
+        subSystem: "notifications",
+        status: "not_provisioned",
+        nextAction: {
+          action: "update_notifications",
+          enabled: true,
+          riskLevel: "low",
+        },
+      };
+    }
+
+    const enabledCount = subscriptions.filter(
+      (subscription) => subscription.enabled,
+    ).length;
+    if (enabledCount === 0) {
+      return {
+        subSystem: "notifications",
+        status: "blocked",
+        nextAction: {
+          action: "update_notifications",
+          enabled: true,
+          riskLevel: "low",
+        },
+      };
+    }
+
+    return {
+      subSystem: "notifications",
+      status: enabledCount === subscriptions.length ? "ready" : "partial",
+    };
+  }
+
+  private buildSlaReadinessItem(
+    slaView: TenantSlaProfileView,
+  ): TenantIntegrationReadinessItem {
+    if (!slaView.profile) {
+      return {
+        subSystem: "sla",
+        status: "not_provisioned",
+        nextAction: slaView.emptyState?.nextAction ?? {
+          action: "update_sla_profile",
+          enabled: true,
+          riskLevel: "high",
+        },
+      };
+    }
+
+    return { subSystem: "sla", status: "ready" };
+  }
+
+  private buildPartnerEntryReadinessItem(
+    partnerEntries: PartnerChannelEntryRecord[],
+    tenantId: string,
+  ): TenantIntegrationReadinessItem {
+    const tenantEntries = partnerEntries.filter(
+      (entry) => entry.tenantId === tenantId,
+    );
+
+    if (tenantEntries.length === 0) {
+      return { subSystem: "partner_entries", status: "not_provisioned" };
+    }
+
+    const active = tenantEntries.filter(
+      (entry) => entry.activeFlag && entry.status === "active",
+    );
+    return {
+      subSystem: "partner_entries",
+      status: active.length > 0 ? "ready" : "blocked",
+    };
   }
 
   @Get("tenant/notifications/feed")
