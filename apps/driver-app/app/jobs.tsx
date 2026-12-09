@@ -17,6 +17,7 @@ import {
   type DriverTaskAction,
   type DriverTaskRecord,
   type DriverTaskOrderSummary,
+  type ForwardedDriverActionResponse,
   type PlatformCode,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
@@ -49,14 +50,19 @@ import { formatMoney } from "@/lib/money";
 import {
   formatDriverServiceProductLabel,
   formatDriverTaskStatusLabel,
+  formatForwardedDriverActionMessage,
   readDriverServiceProductCode,
 } from "@/lib/operational-labels";
+import { getDriverLocale } from "@/lib/driver-locale";
 import {
-  driverForwardedTaskStatusLabels,
-  driverJobFilterOptions,
-  driverStrings,
-  driverTaskActionLabels,
-} from "@/lib/strings";
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getDriverStringResources } from "@/lib/strings";
 
 type TaskFilterValue =
   | "all"
@@ -72,7 +78,11 @@ type NoticeTone = "success" | "warn" | "danger" | "info";
 type InlineNotice = {
   tone: NoticeTone;
   title: string;
-  body?: string;
+  body?: string | (() => string);
+  forwardedResult?: Pick<
+    ForwardedDriverActionResponse,
+    "outcome" | "driverMessage"
+  >;
 };
 
 type SwipeActionDirection = "accept" | "reject";
@@ -98,7 +108,10 @@ type TaskAuthorityDescriptor = {
 };
 
 const THEME = driverCanvasTheme;
-const OWNED_TASK_LABEL = "車隊派單";
+
+function getOwnedTaskLabel() {
+  return driverMessage("m1740");
+}
 
 // One display name per platform, from the shared registry ("LINE Taxi").
 function platformDisplayName(platformCode: string | null | undefined) {
@@ -107,8 +120,6 @@ function platformDisplayName(platformCode: string | null | undefined) {
     : undefined;
   return registered ?? getPlatformDisplayLabel(platformCode);
 }
-const FILTER_OPTIONS = driverJobFilterOptions;
-const ACTION_LABELS: Record<DriverTaskAction, string> = driverTaskActionLabels;
 const SWIPE_LIMIT = 124;
 const SWIPE_TRIGGER = 78;
 
@@ -120,9 +131,12 @@ function humanizeCode(value: string) {
 
 function formatStatusLabel(status: string | null) {
   if (!status) {
-    return "待同步";
+    return driverMessage("m0949");
   }
 
+  const { driverForwardedTaskStatusLabels } = getDriverStringResources(
+    getDriverLocale(),
+  );
   return (
     driverForwardedTaskStatusLabels[
       status as keyof typeof driverForwardedTaskStatusLabels
@@ -133,6 +147,7 @@ function formatStatusLabel(status: string | null) {
 function formatActionStateLabel(
   actionState: UnifiedDriverTaskView["driverActionState"],
 ) {
+  const { driverStrings } = getDriverStringResources(getDriverLocale());
   switch (actionState) {
     case "action_required":
       return driverStrings.jobs.actionStateLabels.action_required;
@@ -277,53 +292,56 @@ function formatRelativeDeadline(value: string | null) {
 
   const deltaMs = deadlineAt - Date.now();
   if (deltaMs <= 0) {
-    return "已逾時";
+    return driverMessage("m0182");
   }
 
   const seconds = Math.ceil(deltaMs / 1000);
   if (seconds < 60) {
-    return `${seconds} 秒可接單`;
+    return driverMessage("m0047", [seconds]);
   }
 
   const minutes = Math.ceil(seconds / 60);
   if (minutes < 60) {
-    return `${minutes} 分鐘內出發`;
+    return driverMessage("m0025", [minutes]);
   }
 
   const hours = Math.ceil(minutes / 60);
-  return `${hours} 小時內處理`;
+  return driverMessage("m0021", [hours]);
 }
 
 function buildAllowedActionSummary(task: UnifiedDriverTaskView) {
   if (hasSyncIssue(task)) {
     return task.requiresReauth
-      ? "需重新登入或補授權後再同步"
-      : "需派車台介入同步";
+      ? driverMessage("m1514")
+      : driverMessage("m1498");
   }
 
   if (task.allowedActions.length > 0) {
+    const { driverTaskActionLabels } = getDriverStringResources(
+      getDriverLocale(),
+    );
     return task.allowedActions
-      .map((action) => ACTION_LABELS[action])
+      .map((action) => driverTaskActionLabels[action])
       .join(" / ");
   }
 
   if (isPlatformClosed(task)) {
-    return "來源平台已結案，僅供查閱";
+    return driverMessage("m0799");
   }
 
   if (task.driverActionState === "awaiting_platform") {
-    return "等待來源平台確認接單";
+    return driverMessage("m1320");
   }
 
   if (task.driverActionState === "in_progress") {
-    return "請前往行程作業查看下一步";
+    return driverMessage("m1579");
   }
 
   if (task.driverActionState === "completed") {
-    return "任務已完成";
+    return driverMessage("m0548");
   }
 
-  return task.blockingReason?.trim() || "目前無可執行操作";
+  return task.blockingReason?.trim() || driverMessage("m0511");
 }
 
 function buildFallbackUnifiedTaskView(
@@ -367,9 +385,7 @@ function buildFallbackUnifiedTaskView(
     driverPayoutAuthority: forwarded ? "external_platform" : "drts",
     requiresManualFallback: forwarded,
     requiresReauth: false,
-    syncIssueSummary: forwarded
-      ? "任務資料可能延遲，請以平台 App 為準；有問題請聯絡派車台。"
-      : null,
+    syncIssueSummary: forwarded ? driverMessage("m1799") : null,
     blockingReason: null,
     pickupSummary: null,
     dropoffSummary: null,
@@ -413,7 +429,11 @@ function getAllowedActionsFromTask(
 }
 
 function getErrorMessage(error: unknown) {
-  return formatDriverError(error, driverStrings.common.requestFailed);
+  return formatDriverError(
+    error,
+    getDriverStringResources(getDriverLocale()).driverStrings.common
+      .requestFailed,
+  );
 }
 
 function getTaskPillTone(task: UnifiedDriverTaskView) {
@@ -484,10 +504,10 @@ function buildTaskTitle(task: UnifiedDriverTaskView) {
   }
 
   if (!isOwnedTask(task)) {
-    return `${task.platformDisplayName} 平台訂單`;
+    return driverMessage("m0029", [task.platformDisplayName]);
   }
 
-  return "派車台訂單";
+  return driverMessage("m1800");
 }
 
 // Tests find a row by its full task ID; drivers never see it as text.
@@ -505,15 +525,15 @@ function formatShortReference(id: string | null | undefined): string | null {
 
 function buildTaskSubtitle(task: UnifiedDriverTaskView) {
   if (hasSyncIssue(task)) {
-    return task.syncIssueSummary ?? "來源平台同步異常，需派車台處理";
+    return task.syncIssueSummary ?? driverMessage("m0809");
   }
 
   if (!isOwnedTask(task) && task.driverActionState === "awaiting_platform") {
-    return "等待平台確認 · 已送出接單結果";
+    return driverMessage("m1318");
   }
 
   if (isPlatformClosed(task)) {
-    return `平台結案 · ${formatStatusLabel(task.nativeStatus)}`;
+    return driverMessage("m0358", [formatStatusLabel(task.nativeStatus)]);
   }
 
   if (task.pickupSummary || task.dropoffSummary) {
@@ -540,39 +560,42 @@ function buildCardMeta(task: UnifiedDriverTaskView) {
 
 function buildDenseStatusText(task: UnifiedDriverTaskView) {
   if (hasSyncIssue(task)) {
-    return "同步異常";
+    return driverMessage("m0588");
   }
 
   if (isPlatformClosed(task)) {
     const nativeStatus = normalizeStateCode(task.nativeStatus);
     if (nativeStatus === "lost_race" || nativeStatus === "taken") {
-      return "已失去";
+      return driverMessage("m0124");
     }
     if (
       nativeStatus === "cancelled" ||
       nativeStatus === "cancelled_by_platform"
     ) {
-      return "平台取消";
+      return driverMessage("m0338");
     }
-    return "平台結案";
+    return driverMessage("m0357");
   }
 
+  const { driverStrings } = getDriverStringResources(getDriverLocale());
   switch (task.driverActionState) {
     case "action_required": {
       const deadlineLabel = formatRelativeDeadline(task.deadlineAt);
       if (!isOwnedTask(task)) {
-        return deadlineLabel ? `可接 · ${deadlineLabel}` : "可接單";
+        return deadlineLabel
+          ? driverMessage("m0257", [deadlineLabel])
+          : driverMessage("m0260");
       }
-      return "待司機處理";
+      return driverMessage("m0946");
     }
     case "awaiting_platform":
-      return "等候確認";
+      return driverMessage("m1327");
     case "in_progress":
-      return "進行中";
+      return driverMessage("m1349");
     case "completed":
-      return "已完成";
+      return driverMessage("m0128");
     case "blocked":
-      return "需派車台處理";
+      return driverMessage("m1499");
     case "read_only":
       return driverStrings.jobs.actionStateLabels.read_only;
     default:
@@ -582,7 +605,7 @@ function buildDenseStatusText(task: UnifiedDriverTaskView) {
 
 function buildCardStatusLabel(task: UnifiedDriverTaskView) {
   if (hasSyncIssue(task)) {
-    return "同步異常";
+    return driverMessage("m0588");
   }
 
   if (isPlatformClosed(task)) {
@@ -593,17 +616,20 @@ function buildCardStatusLabel(task: UnifiedDriverTaskView) {
     return formatStatusLabel(task.nativeStatus);
   }
 
+  const { driverStrings } = getDriverStringResources(getDriverLocale());
   switch (task.driverActionState) {
     case "action_required":
-      return isOwnedTask(task) ? "待司機處理" : "可接單";
+      return isOwnedTask(task)
+        ? driverMessage("m0946")
+        : driverMessage("m0260");
     case "awaiting_platform":
-      return "等待平台確認";
+      return driverMessage("m1317");
     case "in_progress":
-      return "進行中";
+      return driverMessage("m1349");
     case "completed":
-      return "已完成";
+      return driverMessage("m0128");
     case "blocked":
-      return "需派車台處理";
+      return driverMessage("m1499");
     case "read_only":
       return driverStrings.jobs.actionStateLabels.read_only;
     default:
@@ -643,7 +669,7 @@ function buildTypeLabel(order: DriverTaskOrderSummary | null) {
 
 function getTaskPlatformCode(task: UnifiedDriverTaskView) {
   if (isOwnedTask(task)) {
-    return "車隊";
+    return driverMessage("m1801");
   }
 
   switch (task.sourcePlatform) {
@@ -667,7 +693,7 @@ function getTaskPlatformCode(task: UnifiedDriverTaskView) {
 
 function getTaskPlatformName(task: UnifiedDriverTaskView) {
   return isOwnedTask(task)
-    ? OWNED_TASK_LABEL
+    ? getOwnedTaskLabel()
     : task.platformDisplayName || platformDisplayName(task.sourcePlatform);
 }
 
@@ -714,42 +740,43 @@ function getTaskVisualState(task: UnifiedDriverTaskView): TaskVisualState {
 function buildTaskAuthorityDescriptor(
   task: UnifiedDriverTaskView,
 ): TaskAuthorityDescriptor {
+  const { driverStrings } = getDriverStringResources(getDriverLocale());
   const visualState = getTaskVisualState(task);
 
   // Fleet jobs never get platform wording: rejected and cancelled fleet jobs
   // arrive as read_only, and "drts" is not a platform the driver runs.
   if (isOwnedTask(task)) {
-    const authorityLabel = OWNED_TASK_LABEL;
+    const authorityLabel = getOwnedTaskLabel();
     switch (visualState) {
       case "sync_failed":
         return {
-          title: "同步異常",
+          title: driverMessage("m0588"),
           authorityLabel,
-          description: "這張單暫時無法同步，請聯絡派車台處理。",
+          description: driverMessage("m1802"),
           tone: "danger",
           icon: "alert-circle-outline",
         };
       case "completed":
         return {
-          title: "任務已完成",
+          title: driverMessage("m0548"),
           authorityLabel,
-          description: "這趟已完成，可以在這裡查看結果。",
+          description: driverMessage("m1803"),
           tone: "owned",
           icon: "checkmark-done-outline",
         };
       case "needs_action":
         return {
-          title: "待司機處理",
+          title: driverMessage("m0946"),
           authorityLabel,
-          description: "點開這張單，處理下一步。",
+          description: driverMessage("m1804"),
           tone: "owned",
           icon: "alert-circle-outline",
         };
       case "in_progress":
         return {
-          title: "進行中",
+          title: driverMessage("m1349"),
           authorityLabel,
-          description: "請依序完成出發、抵達、接客與完單。",
+          description: driverMessage("m1805"),
           tone: "owned",
           icon: "shield-checkmark",
         };
@@ -757,7 +784,7 @@ function buildTaskAuthorityDescriptor(
         return {
           title: driverStrings.jobs.actionStateLabels.read_only,
           authorityLabel,
-          description: "這張單已結束，僅供查看。",
+          description: driverMessage("m1806"),
           tone: "owned",
           icon: "eye-outline",
         };
@@ -766,36 +793,36 @@ function buildTaskAuthorityDescriptor(
 
   const platformLabel = getTaskPlatformName(task);
   const authorityLabel = platformLabel;
-  const managedByPlatform = `這張單由${platformLabel}管理，請在${platformLabel} App 操作。`;
+  const managedByPlatform = driverMessage("m1807", [platformLabel]);
 
   switch (visualState) {
     case "sync_failed":
       return {
-        title: "同步異常",
+        title: driverMessage("m0588"),
         authorityLabel,
-        description: "這張單暫時無法同步，請聯絡派車台處理。",
+        description: driverMessage("m1802"),
         tone: "danger",
         icon: "alert-circle-outline",
       };
     case "offered":
       return {
-        title: "平台派單",
+        title: driverMessage("m0341"),
         authorityLabel,
-        description: `按「接受」後要等${platformLabel}確認，可能會被其他司機先接走。`,
+        description: driverMessage("m1808", [platformLabel]),
         tone: "platform",
         icon: "swap-horizontal-outline",
       };
     case "accept_pending":
       return {
-        title: "等待平台確認",
+        title: driverMessage("m1317"),
         authorityLabel,
-        description: `已送出接單，${platformLabel}確認前請先不要出車。`,
+        description: driverMessage("m1809", [platformLabel]),
         tone: "warning",
         icon: "time-outline",
       };
     case "confirmed":
       return {
-        title: "平台已確認",
+        title: driverMessage("m0313"),
         authorityLabel,
         description: managedByPlatform,
         tone: "platform",
@@ -803,25 +830,25 @@ function buildTaskAuthorityDescriptor(
       };
     case "completed":
       return {
-        title: "平台已完成",
+        title: driverMessage("m0310"),
         authorityLabel,
-        description: `這張單已在${platformLabel}完成。`,
+        description: driverMessage("m1810", [platformLabel]),
         tone: "platform",
         icon: "checkmark-done-outline",
       };
     case "lost_race":
       return {
-        title: "已由其他司機接走",
+        title: driverMessage("m1811"),
         authorityLabel,
-        description: `${platformLabel}已把這張單給其他司機，不用再處理。`,
+        description: driverMessage("m1812", [platformLabel]),
         tone: "warning",
         icon: "close-circle-outline",
       };
     case "cancelled":
       return {
-        title: "平台已取消",
+        title: driverMessage("m0311"),
         authorityLabel,
-        description: `${platformLabel}已取消這張單，不用再處理。`,
+        description: driverMessage("m1813", [platformLabel]),
         tone: "warning",
         icon: "ban-outline",
       };
@@ -835,7 +862,7 @@ function buildTaskAuthorityDescriptor(
       };
     default:
       return {
-        title: "平台行程進行中",
+        title: driverMessage("m1814"),
         authorityLabel,
         description: managedByPlatform,
         tone: "platform",
@@ -852,37 +879,38 @@ function describeForwardedActionOutcome(
     case "accept_pending":
       return {
         tone: "warn",
-        title: "已送出接單，等待平台確認",
+        title: driverMessage("m0155"),
       };
     case "confirmed_by_platform":
       return {
         tone: "success",
-        title: "平台已確認接單",
+        title: driverMessage("m0316"),
       };
     case "lost_race":
       return {
         tone: "info",
-        title: "其他司機已被平台確認",
+        title: driverMessage("m0834"),
       };
     case "cancelled_by_platform":
       return {
         tone: "info",
-        title: "來源平台已取消此訂單",
+        title: driverMessage("m0795"),
       };
     case "sync_failed":
       return {
         tone: "danger",
-        title: "平台同步異常，需派車台處理",
+        title: driverMessage("m0331"),
       };
     case "rejected":
       return {
         tone: "info",
-        title: action === "reject" ? "已婉拒此平台訂單" : "此訂單已不再可接單",
+        title:
+          action === "reject" ? driverMessage("m0165") : driverMessage("m0645"),
       };
     default:
       return {
         tone: "info",
-        title: "平台回覆已更新",
+        title: driverMessage("m0334"),
       };
   }
 }
@@ -926,6 +954,7 @@ function LayoutToggle({
   onToggle: () => void;
   showToggle: boolean;
 }) {
+  useDriverLocale();
   return (
     <View style={styles.headerActions}>
       <Btn
@@ -937,7 +966,7 @@ function LayoutToggle({
         onPress={onRefresh}
         disabled={refreshing}
       >
-        同步
+        {driverMessage("m0581")}
       </Btn>
       {showToggle ? (
         <Btn
@@ -952,7 +981,7 @@ function LayoutToggle({
           }
           onPress={onToggle}
         >
-          {layout === "A" ? "清單檢視" : "卡片檢視"}
+          {layout === "A" ? driverMessage("m1815") : driverMessage("m1816")}
         </Btn>
       ) : null}
     </View>
@@ -972,6 +1001,8 @@ function TaskCard({
   onAccept: () => void;
   accepting: boolean;
 }) {
+  useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
   const forwarded = !isOwnedTask(task);
   const platformClosed = isPlatformClosed(task);
   const syncIssue = hasSyncIssue(task);
@@ -990,7 +1021,7 @@ function TaskCard({
       visualState === "in_progress" ||
       visualState === "confirmed");
   const actionLabel = showPrimaryAction
-    ? "接受平台訂單"
+    ? driverMessage("m1170")
     : showOpenAction
       ? driverStrings.jobs.openCurrentTrip
       : null;
@@ -1052,10 +1083,14 @@ function TaskCard({
           <View style={styles.cardPillRow}>
             <Pill tone="neutral">{typeLabel}</Pill>
             {task.serviceSelection?.accessible ? (
-              <Pill tone="info">輪椅需求</Pill>
+              <Pill tone="info">{driverMessage("m1600")}</Pill>
             ) : null}
-            {task.routeLocked ? <Pill tone="warn">路線鎖定</Pill> : null}
-            {order?.fixedPrice ? <Pill tone="info">固定車資</Pill> : null}
+            {task.routeLocked ? (
+              <Pill tone="warn">{driverStrings.jobs.routeLocked}</Pill>
+            ) : null}
+            {order?.fixedPrice ? (
+              <Pill tone="info">{driverStrings.jobs.fixedFare}</Pill>
+            ) : null}
           </View>
 
           <View style={styles.cardAuthorityWrap}>
@@ -1072,7 +1107,7 @@ function TaskCard({
             style={[styles.cardHint, syncIssue ? styles.cardHintDanger : null]}
             numberOfLines={2}
           >
-            下一步 · {nextStepText}
+            {driverMessage("m1817", [nextStepText])}
           </Text>
         </Pressable>
 
@@ -1107,7 +1142,7 @@ function TaskCard({
                 disabled={accepting}
                 onPress={showPrimaryAction ? onAccept : onOpen}
               >
-                {accepting ? "提交中…" : actionLabel}
+                {accepting ? driverMessage("m1280") : actionLabel}
               </Btn>
             ) : null}
           </View>
@@ -1132,6 +1167,7 @@ function DenseTaskRow({
   onAccept: () => void;
   onReject: () => void;
 }) {
+  useDriverLocale();
   const actionable = canSwipeForwardedTask(task);
   const translateX = useRef(new Animated.Value(0)).current;
   const dimmed =
@@ -1213,11 +1249,11 @@ function DenseTaskRow({
         <View style={styles.swipeActionLayer}>
           <View style={[styles.swipeActionPanel, styles.swipeActionAccept]}>
             <Ionicons name="checkmark" size={18} color="#FFFFFF" />
-            <Text style={styles.swipeActionLabel}>接受</Text>
+            <Text style={styles.swipeActionLabel}>{driverMessage("m1169")}</Text>
           </View>
           <View style={[styles.swipeActionPanel, styles.swipeActionReject]}>
             <Ionicons name="close" size={18} color="#FFFFFF" />
-            <Text style={styles.swipeActionLabel}>婉拒</Text>
+            <Text style={styles.swipeActionLabel}>{driverMessage("m1143")}</Text>
           </View>
         </View>
       ) : null}
@@ -1276,13 +1312,15 @@ function DenseTaskRow({
               ]}
               numberOfLines={1}
             >
-              {busy ? "正在提交平台回覆…" : buildDenseStatusText(task)}
+              {busy ? driverMessage("m0432") : buildDenseStatusText(task)}
             </Text>
             {task.serviceSelection?.accessible ? (
-              <Text style={styles.denseStatusText}>輪椅需求</Text>
+              <Text style={styles.denseStatusText}>
+                {driverMessage("m1600")}
+              </Text>
             ) : null}
             {actionable && !busy ? (
-              <Text style={styles.denseSwipeHint}>右滑接受 · 左滑婉拒</Text>
+              <Text style={styles.denseSwipeHint}>{driverMessage("m0271")}</Text>
             ) : null}
           </View>
           <View style={styles.denseAside}>
@@ -1307,13 +1345,15 @@ function DenseTaskRow({
 }
 
 export default function JobsScreen() {
+  useDriverLocale();
+  const { driverJobFilterOptions, driverStrings } = useDriverStringResources();
   const [tasks, setTasks] = useState<UnifiedDriverTaskView[]>([]);
   const [orderMap, setOrderMap] = useState<
     Record<string, DriverTaskOrderSummary>
   >({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
   const [tasksEnabled, setTasksEnabled] = useState(true);
   const [fallbackMode, setFallbackMode] = useState(false);
   const [selectedFilter, setSelectedFilter] = useState<TaskFilterValue>("all");
@@ -1337,7 +1377,7 @@ export default function JobsScreen() {
     // deciding whether to redirect or loading protected tasks.
     initializeDriverIdentity()
       .catch((identityError: unknown) => {
-        if (!cancelled) setError(getErrorMessage(identityError));
+        if (!cancelled) setError(() => () => getErrorMessage(identityError));
       })
       .finally(() => {
         if (!cancelled) setIdentityReady(true);
@@ -1391,7 +1431,7 @@ export default function JobsScreen() {
       setTasks([]);
       setOrderMap({});
       setFallbackMode(false);
-      setError(getErrorMessage(nextError) || "任務清單載入失敗。");
+      setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
     }
   };
 
@@ -1454,6 +1494,7 @@ export default function JobsScreen() {
         tone: summary.tone,
         title: summary.title,
         body: result.driverMessage?.trim() || undefined,
+        forwardedResult: result,
       });
       await loadTasks();
     } catch (actionError) {
@@ -1464,8 +1505,8 @@ export default function JobsScreen() {
 
       setActiveNotice({
         tone: "danger",
-        title: "平台回覆失敗",
-        body: getErrorMessage(actionError),
+        title: driverMessage("m0335"),
+        body: () => getErrorMessage(actionError),
       });
     } finally {
       setSubmittingTaskId(null);
@@ -1488,11 +1529,11 @@ export default function JobsScreen() {
               color={THEME.danger}
             />
           }
-          title="任務收件匣載入失敗"
-          body={error}
+          title={driverMessage("m0558")}
+          body={localizeDriverText(error)}
           actions={
             <Btn variant="secondary" size="xs" onPress={() => void onRefresh()}>
-              重新整理
+              {driverMessage("m1030")}
             </Btn>
           }
         />
@@ -1500,6 +1541,9 @@ export default function JobsScreen() {
     }
 
     if (activeNotice) {
+      const noticeBody = activeNotice.forwardedResult
+        ? formatForwardedDriverActionMessage(activeNotice.forwardedResult)
+        : localizeDriverText(activeNotice.body);
       return (
         <Banner
           tone={noticeToneToBannerTone(activeNotice.tone)}
@@ -1518,8 +1562,8 @@ export default function JobsScreen() {
               }
             />
           }
-          title={activeNotice.title}
-          body={activeNotice.body}
+          title={localizeDriverText(activeNotice.title)}
+          body={noticeBody ?? undefined}
         />
       );
     }
@@ -1535,7 +1579,7 @@ export default function JobsScreen() {
               color={THEME.warn}
             />
           }
-          title="任務資料可能延遲，請以平台 App 為準。"
+          title={driverMessage("m1818")}
         />
       );
     }
@@ -1551,8 +1595,8 @@ export default function JobsScreen() {
               color={THEME.info}
             />
           }
-          title="完單資料等待上傳"
-          body="有一筆完單資料還在手機裡，恢復連線後會自動上傳。"
+          title={driverMessage("m1819")}
+          body={driverMessage("m1820")}
         />
       );
     }
@@ -1565,7 +1609,7 @@ export default function JobsScreen() {
       return (
         <View style={styles.loadingState}>
           <ActivityIndicator size="large" color={THEME.accent} />
-          <Text style={styles.loadingLabel}>載入任務中…</Text>
+          <Text style={styles.loadingLabel}>{driverMessage("m1457")}</Text>
         </View>
       );
     }
@@ -1573,10 +1617,8 @@ export default function JobsScreen() {
     if (!tasksEnabled) {
       return (
         <Card style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>任務清單暫停提供</Text>
-          <Text style={styles.emptyBody}>
-            此功能目前未啟用，請稍後再試或改從行程作業查看目前任務。
-          </Text>
+          <Text style={styles.emptyTitle}>{driverMessage("m0564")}</Text>
+          <Text style={styles.emptyBody}>{driverMessage("m0629")}</Text>
           <View style={styles.emptyActionRow}>
             <Btn
               variant="primary"
@@ -1594,10 +1636,8 @@ export default function JobsScreen() {
       // A failed load is already explained by the error banner above.
       return error ? null : (
         <Card style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>目前沒有任務</Text>
-          <Text style={styles.emptyBody}>
-            派車台派單，或已綁定的平台有新單時，會出現在這裡。
-          </Text>
+          <Text style={styles.emptyTitle}>{driverMessage("m1821")}</Text>
+          <Text style={styles.emptyBody}>{driverMessage("m1822")}</Text>
         </Card>
       );
     }
@@ -1624,7 +1664,7 @@ export default function JobsScreen() {
             style={styles.filterRow}
             contentContainerStyle={styles.filterRowContent}
           >
-            {FILTER_OPTIONS.map((option) => {
+            {driverJobFilterOptions.map((option) => {
               const selected = option.value === selectedFilter;
 
               return (
@@ -1647,10 +1687,8 @@ export default function JobsScreen() {
           <View style={styles.taskStack}>
             {filteredTasks.length === 0 ? (
               <Card style={styles.emptyCard}>
-                <Text style={styles.emptyTitle}>此篩選條件下沒有任務</Text>
-                <Text style={styles.emptyBody}>
-                  切換到「全部」可以看到其他任務。
-                </Text>
+                <Text style={styles.emptyTitle}>{driverMessage("m0663")}</Text>
+                <Text style={styles.emptyBody}>{driverMessage("m1823")}</Text>
               </Card>
             ) : (
               filteredTasks.map((task) => (
@@ -1673,22 +1711,22 @@ export default function JobsScreen() {
       <>
         <View style={styles.variantSummaryRow}>
           <Text style={styles.variantSummaryText}>
-            {filteredTasks.length} 筆任務
+            {driverMessage("m1824", [filteredTasks.length])}
           </Text>
           <Text style={styles.variantSummaryWarn}>
-            {needsActionCount} 需動作
+            {driverMessage("m1825", [needsActionCount])}
           </Text>
           <View style={styles.variantSummarySpacer} />
-          <Text style={styles.variantSummaryMeta}>依急迫程度排序</Text>
+          <Text style={styles.variantSummaryMeta}>
+            {driverMessage("m1826")}
+          </Text>
         </View>
 
         <Card style={styles.denseListCard} padding={0}>
           {filteredTasks.length === 0 ? (
             <View style={styles.emptyDenseState}>
-              <Text style={styles.emptyTitle}>此篩選條件下沒有任務</Text>
-              <Text style={styles.emptyBody}>
-                切換到「全部」可以看到其他任務。
-              </Text>
+              <Text style={styles.emptyTitle}>{driverMessage("m0663")}</Text>
+              <Text style={styles.emptyBody}>{driverMessage("m1823")}</Text>
             </View>
           ) : (
             filteredTasks.map((task) => (
@@ -1717,7 +1755,9 @@ export default function JobsScreen() {
       <PageHeader
         title={driverStrings.jobs.title}
         subtitle={
-          lastSyncedAt ? `最近同步 ${formatTimestamp(lastSyncedAt)}` : undefined
+          lastSyncedAt
+            ? driverMessage("m1259", [formatTimestamp(lastSyncedAt)])
+            : undefined
         }
         actions={
           <LayoutToggle
@@ -1737,14 +1777,16 @@ export default function JobsScreen() {
 
       {layoutVariant === "B" && selectedFilter !== "all" && tasks.length > 0 ? (
         <Text style={styles.activeFilterHint}>
-          目前篩選：
-          {FILTER_OPTIONS.find((item) => item.value === selectedFilter)?.label}
+          {driverMessage("m1827", [
+            driverJobFilterOptions.find((item) => item.value === selectedFilter)
+              ?.label ?? "",
+          ])}
         </Text>
       ) : null}
 
       {syncIssueCount > 0 && !error ? (
         <Text style={styles.footerHint}>
-          同步/授權異常 {syncIssueCount} 筆，請依卡片指示聯繫派車台或重新登入。
+          {driverMessage("m1828", [syncIssueCount])}
         </Text>
       ) : null}
     </Shell>

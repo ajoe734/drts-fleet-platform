@@ -1,7 +1,10 @@
+import { getDriverLocale } from "./driver-locale";
+import { driverMessage } from "./locale-presentation";
 import type {
   BusinessDispatchSubtype,
   DispatchSemantics,
   DriverPayoutStatus,
+  ForwardedDriverActionResponse,
   DriverTaskStatus,
   Phase1ServiceBucket,
   ServiceProductType,
@@ -38,7 +41,7 @@ function humanizeCode(value: string) {
 
 export function formatDriverTaskStatusLabel(
   status: DriverTaskStatus | string | null | undefined,
-  locale: DriverLocale = "zh",
+  locale: DriverLocale = getDriverLocale() === "en" ? "en" : "zh",
 ) {
   if (!status) {
     return UNKNOWN_STATUS[locale];
@@ -52,7 +55,7 @@ export function formatDriverTaskStatusLabel(
 
 export function formatDriverPayoutStatusLabel(
   status: DriverPayoutStatus | string | null | undefined,
-  locale: DriverLocale = "zh",
+  locale: DriverLocale = getDriverLocale() === "en" ? "en" : "zh",
 ) {
   if (!status) {
     return UNKNOWN_STATUS[locale];
@@ -119,10 +122,7 @@ export function resolveDriverServiceProductCode({
   businessDispatchSubtype,
   dispatchSemantics,
 }: ServiceProductContext): ServiceProductType | null {
-  if (
-    serviceProductCode &&
-    serviceProductCode in SERVICE_PRODUCT_LABELS
-  ) {
+  if (serviceProductCode && serviceProductCode in SERVICE_PRODUCT_LABELS) {
     return serviceProductCode as ServiceProductType;
   }
 
@@ -148,11 +148,13 @@ export function resolveDriverServiceProductCode({
 
 export function formatDriverServiceProductLabel(
   context: ServiceProductContext,
-  locale: DriverLocale = "zh",
+  locale: DriverLocale = getDriverLocale() === "en" ? "en" : "zh",
 ) {
   const code = resolveDriverServiceProductCode(context);
   if (!code) {
-    return locale === "zh" ? "產品待同步" : "Service Product Pending";
+    return locale === "zh"
+      ? driverMessage("m1205", [], "zh-TW")
+      : "Service Product Pending";
   }
 
   return SERVICE_PRODUCT_LABELS[code][locale];
@@ -168,7 +170,7 @@ export function formatDriverTaskTypeLabel(
     businessDispatchSubtype: BusinessDispatchSubtype | string | null;
     dispatchSemantics: DispatchSemantics | string | null;
   },
-  locale: DriverLocale = "zh",
+  locale: DriverLocale = getDriverLocale() === "en" ? "en" : "zh",
 ) {
   if (businessDispatchSubtype === "enterprise_dispatch") {
     return TASK_TYPE_LABELS.enterprise_dispatch[locale];
@@ -191,4 +193,50 @@ export function formatDriverTaskTypeLabel(
   }
 
   return TASK_TYPE_LABELS.standard_taxi[locale];
+}
+
+/** Only exact messages emitted by the known forwarded outcome producer are UI copy.
+ * Unrecognized responses and operator-provided sync reasons remain verbatim. */
+export function formatForwardedDriverActionMessage(
+  result:
+    | Pick<ForwardedDriverActionResponse, "outcome" | "driverMessage">
+    | null
+    | undefined,
+  locale: DriverLocale = getDriverLocale() === "en" ? "en" : "zh",
+): string | undefined {
+  if (!result) return undefined;
+  const messages: Record<
+    ForwardedDriverActionResponse["outcome"],
+    LocalizedText
+  > = {
+    accept_pending: {
+      en: "Waiting for platform confirmation.",
+      zh: "等待來源平台確認。",
+    },
+    confirmed_by_platform: {
+      en: "Platform confirmed this order.",
+      zh: "來源平台已確認此訂單。",
+    },
+    completed_synced: {
+      en: "Platform marked this order completed.",
+      zh: "來源平台已將此訂單標記為完成。",
+    },
+    lost_race: {
+      en: "Another driver was confirmed by the platform.",
+      zh: "來源平台已確認由另一位司機承接。",
+    },
+    cancelled_by_platform: {
+      en: "The external platform cancelled this order.",
+      zh: "來源平台已取消此訂單。",
+    },
+    sync_failed: {
+      en: "Dispatch is verifying the platform result before more driver actions.",
+      zh: "調度正在確認來源平台結果，請暫候再進行操作。",
+    },
+    rejected: { en: "Offer declined.", zh: "已婉拒此派單。" },
+  };
+  const known = messages[result.outcome];
+  return known && result.driverMessage === known.en
+    ? known[locale]
+    : result.driverMessage;
 }

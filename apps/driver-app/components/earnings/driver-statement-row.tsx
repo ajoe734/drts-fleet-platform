@@ -17,15 +17,23 @@ import {
 } from "../../lib/driver-statement-actions";
 import { formatMoney } from "../../lib/money";
 import { formatDriverPayoutStatusLabel } from "../../lib/operational-labels";
-import { driverStrings } from "../../lib/strings";
+import { getDriverLocale } from "../../lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "../../lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "../../lib/locale-presentation";
+import { getDriverStringResources } from "../../lib/strings";
 
 const theme = driverCanvasTheme;
-const copy = driverStrings.earnings.statement;
 
 // Drivers only need enough of an order reference to match a trip, never the
 // full internal ID.
-function formatOrderReference(orderId: string) {
-  return `${copy.order} #${orderId.slice(-6)}`;
+function formatOrderReference(orderId: string, orderLabel: string) {
+  return `${orderLabel} #${orderId.slice(-6)}`;
 }
 
 export function DriverStatementRow({
@@ -37,10 +45,13 @@ export function DriverStatementRow({
   last: boolean;
   onLoaded: (record: DriverStatementRecord) => void;
 }) {
+  useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
+  const copy = driverStrings.earnings.statement;
   const [expanded, setExpanded] = useState(false);
   const [hasDetail, setHasDetail] = useState(false);
   const [busy, setBusy] = useState<"detail" | "download" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
   const inFlight = useRef(false);
   const generation = useRef(0);
   const parentStatement = useRef(statement);
@@ -94,14 +105,26 @@ export function DriverStatementRow({
           await Linking.openURL(target.url);
         } catch (openError) {
           if (generation.current === requestGeneration) {
-            setError(formatDriverError(openError, copy.downloadError));
+            setError(() => () =>
+              formatDriverError(
+                openError,
+                getDriverStringResources(getDriverLocale()).driverStrings
+                  .earnings.statement.downloadError,
+              ),
+            );
           }
         }
       }
     } catch (readError) {
       if (generation.current === requestGeneration) {
         setHasDetail(false);
-        setError(formatDriverError(readError, copy.errorFallback));
+        setError(() => () =>
+          formatDriverError(
+            readError,
+            getDriverStringResources(getDriverLocale()).driverStrings.earnings
+              .statement.errorFallback,
+          ),
+        );
       }
     } finally {
       if (generation.current === requestGeneration) {
@@ -134,7 +157,7 @@ export function DriverStatementRow({
               { color: theme.text, fontFamily: theme.fontFamily },
             ]}
           >
-            {current.periodMonth} 月結
+            {driverMessage("m1734", [current.periodMonth])}
           </Text>
           <Text
             style={[
@@ -142,7 +165,7 @@ export function DriverStatementRow({
               { color: theme.textMuted, fontFamily: theme.fontFamily },
             ]}
           >
-            {current.lines.length} 趟
+            {driverMessage("m1735", [current.lines.length])}
           </Text>
           <Text
             style={[
@@ -208,7 +231,7 @@ export function DriverStatementRow({
               theme={theme}
               tone="danger"
               title={copy.errorTitle}
-              body={error}
+              body={localizeDriverText(error)}
             />
           ) : null}
           {!busy && (error || download.state !== "ready") ? (
@@ -246,7 +269,7 @@ export function DriverStatementRow({
                         { color: theme.text, fontFamily: theme.monoFamily },
                       ]}
                     >
-                      {formatOrderReference(line.orderId)}
+                      {formatOrderReference(line.orderId, copy.order)}
                     </Text>
                     <Text style={styles.note}>
                       {copy.net}：{formatMoney(line.netAmount)}
