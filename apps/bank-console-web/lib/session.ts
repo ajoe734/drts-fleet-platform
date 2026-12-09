@@ -3,6 +3,7 @@ import {
   verifyIapJwtAssertion,
   type IapJwtPayload,
 } from "@drts/control-plane-auth";
+import { getIamTenantRoleScopes } from "@drts/contracts";
 import type { BankRole as HomeRole } from "./home-data";
 export type BankDemoTenantCode =
   | "acme"
@@ -239,6 +240,27 @@ export function resolveServerSessionRole(
 // artifact downloads so the three surfaces cannot diverge (R15).
 export function canViewSettlementAmounts(role: BankConsoleRole): boolean {
   return role === "bank_program_admin" || role === "bank_finance";
+}
+
+// Mirrors the real JWT-authenticated tenant login path (jwt-auth.service.ts,
+// oidc-pkce.service.ts): the API always fixes `x-actor-type: tenant_admin`
+// for the tenant realm and derives per-caller write permission from
+// getTenantRoleScopes(roleCode) instead. The bank console's bootstrap-header
+// BFF call to the API must mirror that scope derivation -- a read-only
+// bank_ops_viewer session must not inherit tenant_admin's write scopes
+// merely because it shares that fixed actor type/realm pair.
+const BANK_CONSOLE_ROLE_TENANT_ROLE_CODE: Record<BankConsoleRole, string> = {
+  bank_program_admin: "tenant_admin",
+  bank_finance: "tenant_finance_admin",
+  bank_ops_viewer: "tenant_viewer",
+};
+
+export function getBankConsoleApiScopes(
+  role: BankConsoleRole,
+): readonly string[] {
+  return (
+    getIamTenantRoleScopes(BANK_CONSOLE_ROLE_TENANT_ROLE_CODE[role]) ?? []
+  );
 }
 
 export function toHomeRole(role: BankConsoleRole): HomeRole {
