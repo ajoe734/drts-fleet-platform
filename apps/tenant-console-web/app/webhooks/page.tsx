@@ -1211,13 +1211,13 @@ async function loadWebhooksPageData(locale: Locale): Promise<WebhooksPageData> {
   };
 }
 
-export function getWebhookReadiness(
+function getWebhookReadiness(
   readiness: TenantIntegrationReadinessSummary | null,
 ) {
   return readiness?.items.find((item) => item.subSystem === "webhooks") ?? null;
 }
 
-export function getReadinessTone(
+function getReadinessTone(
   readiness: TenantIntegrationReadinessItem | null,
 ): CanvasTone {
   switch (readiness?.status) {
@@ -1234,18 +1234,18 @@ export function getReadinessTone(
   }
 }
 
-export function getReadinessLabel(readiness: TenantIntegrationReadinessItem | null) {
+function getReadinessLabel(readiness: TenantIntegrationReadinessItem | null) {
   return readiness?.status ?? "unknown";
 }
 
-export function getReadinessBannerTone(
+function getReadinessBannerTone(
   readiness: TenantIntegrationReadinessItem | null,
 ): BannerTone {
   const tone = getReadinessTone(readiness);
   return tone === "neutral" ? "info" : tone;
 }
 
-export function getReadinessDetailCopy(
+function getReadinessDetailCopy(
   readiness: TenantIntegrationReadinessItem | null,
   locale: Locale,
 ): string {
