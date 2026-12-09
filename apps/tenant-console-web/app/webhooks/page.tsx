@@ -1211,13 +1211,13 @@ async function loadWebhooksPageData(locale: Locale): Promise<WebhooksPageData> {
   };
 }
 
-function getWebhookReadiness(
+export function getWebhookReadiness(
   readiness: TenantIntegrationReadinessSummary | null,
 ) {
   return readiness?.items.find((item) => item.subSystem === "webhooks") ?? null;
 }
 
-function getReadinessTone(
+export function getReadinessTone(
   readiness: TenantIntegrationReadinessItem | null,
 ): CanvasTone {
   switch (readiness?.status) {
@@ -1234,15 +1234,24 @@ function getReadinessTone(
   }
 }
 
-function getReadinessLabel(readiness: TenantIntegrationReadinessItem | null) {
+export function getReadinessLabel(readiness: TenantIntegrationReadinessItem | null) {
   return readiness?.status ?? "unknown";
 }
 
-function getReadinessBannerTone(
+export function getReadinessBannerTone(
   readiness: TenantIntegrationReadinessItem | null,
 ): BannerTone {
   const tone = getReadinessTone(readiness);
   return tone === "neutral" ? "info" : tone;
+}
+
+export function getReadinessDetailCopy(
+  readiness: TenantIntegrationReadinessItem | null,
+  locale: Locale,
+): string {
+  return readiness
+    ? readiness.detail ?? t("webhooks.readiness.noDetail", locale)
+    : t("webhooks.readiness.unavailable", locale);
 }
 
 function EventChecklist({
@@ -2320,10 +2329,7 @@ export default async function WebhooksPage({
                   </CanvasPill>
                 </div>
                 <p style={mutedStyle}>
-                  {webhookReadiness
-                    ? webhookReadiness.detail ??
-                      t("webhooks.readiness.noDetail", locale)
-                    : t("webhooks.readiness.unavailable", locale)}
+                  {getReadinessDetailCopy(webhookReadiness, locale)}
                 </p>
               </div>
             </div>
