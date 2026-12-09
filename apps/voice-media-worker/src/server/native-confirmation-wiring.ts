@@ -38,12 +38,35 @@ type NativeConfirmationWiringClient = Pick<
   | "markConfirmationReadbackCompleted"
 >;
 
+export interface NativeToolCallExecutorOptions {
+  /** Whether a production-capable confirmation-readback player is actually
+   * wired for this worker (SD §6.2 requires the final confirmation turn to
+   * use controlled TTS or fixed-recording playback with real playback
+   * completion -- never free-form native speech -- before a confirmation
+   * may become armed). Defaults to `true` so existing callers that never
+   * exercised this axis keep their prior behavior; `server.ts`'s real
+   * `main()` wiring always passes the actually-computed value, which is
+   * `false` in every environment today (no verified controlled-TTS/native-
+   * readback vendor account exists yet, UV-EXEC-027/028). When `false`,
+   * a successful `present_confirmation` result is downgraded here to an
+   * honest `unavailable`/`CAPABILITY_UNAVAILABLE` outcome instead of being
+   * passed through as `ok` with no way for this worker to ever actually
+   * play or arm it -- the caller-facing fix for the
+   * "confirmation permanently stuck at readback_playing" failure mode,
+   * surfaced immediately instead of only much later as
+   * `CONFIRMATION_NOT_ARMED` on the eventual mutation attempt. */
+  confirmationReadbackAvailable?: boolean;
+}
+
 export function createNativeToolCallExecutor(
   voiceApiClient: Pick<
     VoiceApiClient,
     "getSession" | "issueCapability" | "executeToolCall"
   >,
+  options: NativeToolCallExecutorOptions = {},
 ) {
+  const confirmationReadbackAvailable =
+    options.confirmationReadbackAvailable ?? true;
   return async (
     sessionId: string,
     toolCall: NativeVoiceToolProposalEvent["proposal"],
@@ -66,7 +89,7 @@ export function createNativeToolCallExecutor(
       },
       signal,
     );
-    return voiceApiClient.executeToolCall(
+    const result = await voiceApiClient.executeToolCall(
       sessionId,
       capability.token,
       {
@@ -88,6 +111,22 @@ export function createNativeToolCallExecutor(
       },
       signal,
     );
+    if (
+      toolCall.name === "present_confirmation" &&
+      result.outcome === "ok" &&
+      !confirmationReadbackAvailable
+    ) {
+      return {
+        tool: result.tool,
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "No production-capable confirmation readback player is configured on this worker; this transaction cannot be confirmed right now.",
+        data: {},
+        correlation_ref: result.correlation_ref,
+      };
+    }
+    return result;
   };
 }
 

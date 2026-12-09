@@ -422,9 +422,10 @@ async function main(
         return fallbackOutput(request, signal);
       }
     : undefined;
-  const executeNativeToolCall = voiceApiClient
-    ? createNativeToolCallExecutor(voiceApiClient)
-    : undefined;
+  // VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: computed before
+  // `executeNativeToolCall` below (previously computed after it) so its
+  // actual availability can gate that executor's honesty override for
+  // `present_confirmation` -- see that composition's own doc.
   const effectiveConfirmationWavRenderer =
     renderBookingWav ??
     createRuntimeConfirmationWavRenderer(
@@ -446,6 +447,11 @@ async function main(
           playAudio: confirmationReadbackAudioPlayer,
         })
       : undefined;
+  const executeNativeToolCall = voiceApiClient
+    ? createNativeToolCallExecutor(voiceApiClient, {
+        confirmationReadbackAvailable: Boolean(playNativeConfirmationReadback),
+      })
+    : undefined;
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
         decision: nativeVoiceRouteDecision,
@@ -487,6 +493,7 @@ async function main(
     hasNativeDuplexSessionFactory: Boolean(nativeVoiceDuplexSessionFactory),
     hasPbxGateway: Boolean(pbxGateway),
     hasVoiceApiClient: Boolean(voiceApiClient),
+    hasConfirmationReadbackCapability: Boolean(playNativeConfirmationReadback),
   });
 
   const server = new MediaWorkerServer({
@@ -627,22 +634,40 @@ export function computeVoiceRuntimeReadiness(input: {
   hasNativeDuplexSessionFactory: boolean;
   hasPbxGateway: boolean;
   hasVoiceApiClient: boolean;
+  /** VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: whether a
+   * production-capable confirmation-readback player is actually wired
+   * (SD §6.2 -- the final confirmation turn needs controlled TTS or
+   * fixed-recording playback with real completion, never free-form native
+   * speech). Optional and defaults to `true` so existing callers that
+   * never exercised this axis keep their prior result; `main()` always
+   * passes the real computed value (`false` in every environment today,
+   * since no verified controlled-TTS/native-readback vendor account
+   * exists -- see `./server/native-confirmation-wiring.ts`'s own doc).
+   * Without this, a worker with the native route enabled could report
+   * itself production-ready while every transactional confirmation stays
+   * permanently stuck at `readback_playing`. */
+  hasConfirmationReadbackCapability?: boolean;
 }): {
   productionCapable: boolean;
   notCapableReason: string | undefined;
 } {
+  const hasConfirmationReadbackCapability =
+    input.hasConfirmationReadbackCapability ?? true;
   const nativeVoiceProductionCapable = Boolean(
     input.nativeRouteEnabled &&
     input.hasNativeDuplexSessionFactory &&
     input.hasPbxGateway &&
-    input.hasVoiceApiClient,
+    input.hasVoiceApiClient &&
+    hasConfirmationReadbackCapability,
   );
   const productionCapable =
     input.legacyCompositionCapable || nativeVoiceProductionCapable;
   const notCapableReason = productionCapable
     ? undefined
     : input.nativeRouteEnabled
-      ? "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
+      ? !hasConfirmationReadbackCapability
+        ? "Native voice route is enabled, but no production-capable confirmation readback player is configured; transactional confirmations cannot complete (SD §6.2 requires controlled TTS or fixed-recording playback, not free-form native speech)."
+        : "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
       : input.legacyNotCapableReason;
   return { productionCapable, notCapableReason };
 }
