@@ -3,6 +3,7 @@ import { Platform, Text, View } from "react-native";
 import Constants from "expo-constants";
 import * as FileSystem from "expo-file-system";
 import * as Sharing from "expo-sharing";
+import * as Linking from "expo-linking";
 import { NativePassengerApplication } from "../components/application/native-passenger-application";
 import { createNativePassengerBookingMap } from "../components/booking/native-passenger-booking-map";
 import { createNativePassengerRideMap } from "../components/ride/native-passenger-ride-map";
@@ -64,6 +65,18 @@ export function createNativePassengerBootstrap(
       });
     },
   });
+  const policyConfig = config.policy;
+  const policy = policyConfig
+    ? {
+        termsVersion: policyConfig.termsVersion,
+        privacyVersion: policyConfig.privacyVersion,
+        onOpen(kind: "terms" | "privacy") {
+          void Linking.openURL(
+            kind === "terms" ? policyConfig.termsUrl : policyConfig.privacyUrl,
+          );
+        },
+      }
+    : undefined;
   return {
     mode: "configured" as const,
     runtime: new NativePassengerRuntime({
@@ -74,6 +87,7 @@ export function createNativePassengerBootstrap(
       bookingMap: createNativePassengerBookingMap(),
       ...(renderRideMap ? { renderRideMap } : {}),
       renderPaymentFields: (props) => <NativeEcpayHostedFields {...props} />,
+      ...(policy ? { policy } : {}),
     }),
   };
 }
