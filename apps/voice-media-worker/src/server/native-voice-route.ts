@@ -1215,8 +1215,10 @@ export function composeNativeVoiceRoute(
     env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim(),
   );
   const hasGeminiVertex = Boolean(
-    env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() &&
-    env.VOICE_NATIVE_GEMINI_PROJECT?.trim(),
+    env.VOICE_NATIVE_GEMINI_PROJECT?.trim() &&
+      (env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() ||
+        env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN?.trim().toLowerCase() ===
+          "true"),
   );
   if (isStrictVoiceMediaEnvironment(env) && !hasOpenAiKey && !hasGeminiVertex) {
     return {

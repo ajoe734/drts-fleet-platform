@@ -91,6 +91,7 @@ env:
   DEV_GCP_PASSENGER_APP_SERVICE: ${{ vars.DEV_GCP_PASSENGER_APP_SERVICE }}
   DEV_GCP_AGENCY_PORTAL_SERVICE: ${{ vars.DEV_GCP_AGENCY_PORTAL_SERVICE }}
   DEV_GCP_VOICE_MEDIA_WORKER_SERVICE: ${{ vars.DEV_GCP_VOICE_MEDIA_WORKER_SERVICE }}
+  DEV_VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER }}
   DEV_GCP_MIGRATION_JOB: ${{ vars.DEV_GCP_MIGRATION_JOB }}
   DEV_API_ALLOW_UNAUTHENTICATED: ${{ vars.DEV_API_ALLOW_UNAUTHENTICATED }}
   DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED: ${{ vars.DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED }}
@@ -2118,11 +2119,25 @@ jobs:
           IMAGE="${{ needs.prepare.outputs.registry }}/voice-media-worker:${{ needs.build-push.outputs.image_tag }}"
           secret_mounts="${{ steps.voice_media_worker_secrets.outputs.secret_mounts }}"
           native_route_enabled="${{ steps.voice_media_worker_secrets.outputs.native_route_enabled }}"
+          vertex_service_output="$(gcloud services list --enabled --project="${{ needs.prepare.outputs.project_id }}" \
+            --filter="config.name:aiplatform.googleapis.com" --format="value(config.name)")"
+          vertex_enabled="false"
+          if printf '%s\n' "$vertex_service_output" | grep -qx "aiplatform.googleapis.com"; then
+            vertex_enabled="true"
+          fi
+          effective_native_route_enabled="$native_route_enabled"
+          if [[ "$vertex_enabled" == "true" ]]; then
+            effective_native_route_enabled="true"
+          fi
+          native_provider="${DEV_VOICE_NATIVE_PROVIDER:-auto}"
           secret_flags=(--clear-secrets)
           if [[ -n "$secret_mounts" ]]; then
             secret_flags=(--set-secrets "$secret_mounts")
           fi
-          env_vars="^@^NODE_ENV=production@DRTS_ENV=development@DRTS_CANDIDATE_SHA=${{ needs.build-push.outputs.candidate_sha }}@VOICE_MEDIA_PORT=3002@VOICE_API_BASE_URL=${{ steps.api_url.outputs.url }}@VOICE_API_WORKLOAD_AUDIENCE=${{ steps.api_url.outputs.url }}@VOICE_NATIVE_ROUTE_ENABLED=${native_route_enabled}@VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED=${native_route_enabled}"
+          env_vars="^@^NODE_ENV=production@DRTS_ENV=development@DRTS_CANDIDATE_SHA=${{ needs.build-push.outputs.candidate_sha }}@VOICE_MEDIA_PORT=3002@VOICE_API_BASE_URL=${{ steps.api_url.outputs.url }}@VOICE_API_WORKLOAD_AUDIENCE=${{ steps.api_url.outputs.url }}@VOICE_NATIVE_ROUTE_ENABLED=${effective_native_route_enabled}@VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED=${effective_native_route_enabled}@VOICE_NATIVE_PROVIDER=${native_provider}"
+          if [[ "$vertex_enabled" == "true" ]]; then
+            env_vars="${env_vars}@VOICE_NATIVE_GEMINI_PROJECT=${{ needs.prepare.outputs.project_id }}@VOICE_NATIVE_GEMINI_LOCATION=${{ needs.prepare.outputs.region }}@VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-2.5-flash-native-audio@VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN=true"
+          fi
           operations/deployment/deploy-cloud-run-service.sh "${{ needs.prepare.outputs.voice_media_worker_service }}" \
             --region "${{ needs.prepare.outputs.region }}" \
             --image "$IMAGE" \
