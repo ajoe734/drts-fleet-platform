@@ -26,6 +26,39 @@ import type {
   DataSource,
   ReferralPortalEvidence,
 } from "./referral-portal-evidence";
+import { getServerLocale } from "./server-locale";
+import { t, type Locale } from "./translations";
+
+const CHANNEL_PORTAL_DEMO_MODE_ENV = "DRTS_CHANNEL_PORTAL_DEMO_MODE";
+
+export function isChannelPortalDemoModeEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const drtsEnv = env.DRTS_ENV?.trim().toLowerCase();
+  if (drtsEnv === "production" || drtsEnv === "staging") {
+    return false;
+  }
+  const flag = env[CHANNEL_PORTAL_DEMO_MODE_ENV]?.trim().toLowerCase();
+  return flag === "true" || flag === "1" || flag === "demo";
+}
+
+async function resolveDataLocale(explicitLocale?: Locale): Promise<Locale> {
+  if (explicitLocale) {
+    return explicitLocale;
+  }
+  try {
+    return await getServerLocale();
+  } catch {
+    return "zh";
+  }
+}
+
+function describeApiError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  return "Failed to load referral partner data from API.";
+}
 
 // --- shared formatters ------------------------------------------------------
 
@@ -56,6 +89,35 @@ function formatStatementMoney(amount: MoneyAmount | null | undefined): string {
 
 // --- referral channel-partner data layer ------------------------------------
 
+type ReferralStatementLineWithOptionalFields = ReferralStatementLineRecord & {
+  route?: string | null;
+  routeLabel?: string | null;
+  pickupLabel?: string | null;
+  dropoffLabel?: string | null;
+  originLabel?: string | null;
+  destinationLabel?: string | null;
+  pickupAddress?: string | null;
+  dropoffAddress?: string | null;
+  maskedRider?: string | null;
+  riderRef?: string | null;
+  riderLabel?: string | null;
+  rider?: string | null;
+};
+
+function firstNonEmpty(
+  ...candidates: Array<string | null | undefined>
+): string | null {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") {
+      const trimmed = candidate.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
+      }
+    }
+  }
+  return null;
+}
+
 function mapReferralStatementStatus(
   status: ReferralStatementStatus,
 ): "published" | "paid" | "due" {
@@ -67,37 +129,50 @@ function formatStatementLineDate(iso: string) {
   return match ? `${match[1]} ${match[2]}` : iso;
 }
 
-function maskReferralRider(tripId: string) {
-  const suffix = tripId
-    .replace(/[^A-Z0-9]/gi, "")
-    .slice(-3)
-    .toUpperCase();
-  return `住戶 ••••${suffix || "REF"}`;
+function extractReferralRider(
+  line: ReferralStatementLineWithOptionalFields,
+): string | null {
+  return firstNonEmpty(
+    line.maskedRider,
+    line.riderRef,
+    line.riderLabel,
+    line.rider,
+  );
 }
 
-function inferReferralRoute(tripId: string) {
-  const routes = [
-    "社區 → 台北車站",
-    "社區 → 內湖科技園區",
-    "信義威秀 → 社區",
-    "社區 → 台北榮總",
-    "松山機場 → 社區",
-  ];
-  let sum = 0;
-  for (const char of tripId) {
-    sum += char.charCodeAt(0);
+function extractReferralRoute(
+  line: ReferralStatementLineWithOptionalFields,
+): string | null {
+  const direct = firstNonEmpty(line.route, line.routeLabel);
+  if (direct) {
+    return direct;
   }
-  return routes[sum % routes.length] ?? "社區 → 台北車站";
+  const pickup = firstNonEmpty(
+    line.pickupLabel,
+    line.originLabel,
+    line.pickupAddress,
+  );
+  const dropoff = firstNonEmpty(
+    line.dropoffLabel,
+    line.destinationLabel,
+    line.dropoffAddress,
+  );
+  if (pickup && dropoff) {
+    return `${pickup} → ${dropoff}`;
+  }
+  return null;
 }
 
 function mapReferralLine(
-  line: ReferralStatementLineRecord,
+  line: ReferralStatementLineWithOptionalFields,
+  locale: Locale,
 ): ReferralStatementLineView {
+  const notProvided = t("referral.field.notProvided", locale);
   return {
     trip: line.tripId,
     date: formatStatementLineDate(line.completedAt),
-    route: inferReferralRoute(line.tripId),
-    rider: maskReferralRider(line.tripId),
+    route: extractReferralRoute(line) ?? notProvided,
+    rider: extractReferralRider(line) ?? notProvided,
     fare: formatStatementMoney(line.fare),
     share: formatStatementMoney(line.shareAmount),
   };
@@ -105,6 +180,7 @@ function mapReferralLine(
 
 function mapReferralStatement(
   record: ReferralStatementRecord,
+  locale: Locale,
 ): ReferralStatementView {
   return {
     id: record.statementId,
@@ -118,16 +194,16 @@ function mapReferralStatement(
     artifactId: record.artifactRef.artifactId,
     artifactHash: record.artifactRef.manifestHash,
     direction: "DRTS → Partner",
-    lines: record.lines.map(mapReferralLine),
+    lines: record.lines.map((line) => mapReferralLine(line, locale)),
   };
 }
 
 function buildReferralDailyUsage(
-  lines: ReferralStatementLineRecord[],
+  lines: ReferralStatementLineWithOptionalFields[],
 ): ReferralUsageDailyRow[] {
   const grouped = new Map<
     string,
-    { trips: number; gmvMinor: number; users: Set<string> }
+    { trips: number; gmvMinor: number; currency: string; users: Set<string> }
   >();
 
   for (const line of lines) {
@@ -135,11 +211,15 @@ function buildReferralDailyUsage(
     const current = grouped.get(day) ?? {
       trips: 0,
       gmvMinor: 0,
+      currency: line.fare.currency || "TWD",
       users: new Set<string>(),
     };
     current.trips += 1;
     current.gmvMinor += line.fare.amountMinor;
-    current.users.add(maskReferralRider(line.tripId));
+    const rider = extractReferralRider(line);
+    if (rider) {
+      current.users.add(rider);
+    }
     grouped.set(day, current);
   }
 
@@ -148,16 +228,22 @@ function buildReferralDailyUsage(
     .slice(0, 5)
     .map(([day, value]) => ({
       day,
-      users: value.users.size.toLocaleString("en-US"),
+      users:
+        value.users.size > 0 ? value.users.size.toLocaleString("en-US") : "—",
       trips: value.trips.toLocaleString("en-US"),
-      gmv: formatMoney({ currency: "TWD", amountMinor: value.gmvMinor }),
+      gmv: formatMoney({
+        currency: value.currency,
+        amountMinor: value.gmvMinor,
+      }),
     }));
 }
 
 export interface ReferralDashboardView {
-  summary: ReferralDashboardFixture;
+  summary: ReferralDashboardFixture | null;
   periods: ReferralUsagePeriod[];
   source: DataSource;
+  error: string | null;
+  demoMode: boolean;
   evidence: ReferralPortalEvidence;
 }
 
@@ -192,6 +278,58 @@ function mapReferralUsagePeriod(
   };
 }
 
+function buildDemoDashboardSummary(
+  normalizedPeriod?: string,
+): ReferralDashboardFixture {
+  const foundStatement = normalizedPeriod
+    ? FX_REFERRAL_STATEMENTS.find((item) => item.period === normalizedPeriod)
+    : null;
+  const foundUsage = normalizedPeriod
+    ? FX_REFERRAL_USAGE_PERIODS.find((item) => item.period === normalizedPeriod)
+    : null;
+
+  if (foundStatement) {
+    return {
+      period: foundStatement.period,
+      activeUsers: foundStatement.activeUsers,
+      trips: foundStatement.trips,
+      gmv: foundStatement.gmv,
+      estimatedShare: foundStatement.share,
+      statementId: foundStatement.id,
+      statementStatus: foundStatement.status,
+      latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
+      pendingStatementCount: FX_REFERRAL_DASHBOARD.pendingStatementCount,
+    };
+  }
+  if (foundUsage) {
+    return {
+      period: foundUsage.period,
+      activeUsers: foundUsage.activeUsers,
+      trips: foundUsage.trips,
+      gmv: foundUsage.gmv,
+      estimatedShare: "—",
+      statementId: `referral-statement-${foundUsage.period}`,
+      statementStatus: "due",
+      latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
+      pendingStatementCount: "1",
+    };
+  }
+  if (normalizedPeriod) {
+    return {
+      period: normalizedPeriod,
+      activeUsers: "0",
+      trips: "0",
+      gmv: "NT$ 0",
+      estimatedShare: "NT$ 0",
+      statementId: `referral-statement-${normalizedPeriod}`,
+      statementStatus: "due",
+      latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
+      pendingStatementCount: "0",
+    };
+  }
+  return FX_REFERRAL_DASHBOARD;
+}
+
 export async function loadReferralDashboard(
   period?: string,
 ): Promise<ReferralDashboardView> {
@@ -212,59 +350,28 @@ export async function loadReferralDashboard(
       summary: mapReferralDashboard(summary),
       periods: usageResponse.items.map(mapReferralUsagePeriod),
       source: "live",
+      error: null,
+      demoMode: false,
       evidence: { ...requestEvidence, source: "live" },
     };
-  } catch {
-    const foundStatement = normalizedPeriod
-      ? FX_REFERRAL_STATEMENTS.find((item) => item.period === normalizedPeriod)
-      : null;
-    const foundUsage = normalizedPeriod
-      ? FX_REFERRAL_USAGE_PERIODS.find(
-          (item) => item.period === normalizedPeriod,
-        )
-      : null;
-    const fallbackSummary: ReferralDashboardFixture = foundStatement
-      ? {
-          period: foundStatement.period,
-          activeUsers: foundStatement.activeUsers,
-          trips: foundStatement.trips,
-          gmv: foundStatement.gmv,
-          estimatedShare: foundStatement.share,
-          statementId: foundStatement.id,
-          statementStatus: foundStatement.status,
-          latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
-          pendingStatementCount: FX_REFERRAL_DASHBOARD.pendingStatementCount,
-        }
-      : foundUsage
-        ? {
-            period: foundUsage.period,
-            activeUsers: foundUsage.activeUsers,
-            trips: foundUsage.trips,
-            gmv: foundUsage.gmv,
-            estimatedShare: "—",
-            statementId: `referral-statement-${foundUsage.period}`,
-            statementStatus: "due",
-            latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
-            pendingStatementCount: "1",
-          }
-        : normalizedPeriod
-          ? {
-              period: normalizedPeriod,
-              activeUsers: "0",
-              trips: "0",
-              gmv: "NT$ 0",
-              estimatedShare: "NT$ 0",
-              statementId: `referral-statement-${normalizedPeriod}`,
-              statementStatus: "due",
-              latestStatementPeriod: FX_REFERRAL_DASHBOARD.period,
-              pendingStatementCount: "0",
-            }
-          : FX_REFERRAL_DASHBOARD;
+  } catch (error) {
+    if (isChannelPortalDemoModeEnabled()) {
+      return {
+        summary: buildDemoDashboardSummary(normalizedPeriod),
+        periods: FX_REFERRAL_USAGE_PERIODS,
+        source: "fallback",
+        error: null,
+        demoMode: true,
+        evidence: { ...requestEvidence, source: "fallback" },
+      };
+    }
 
     return {
-      summary: fallbackSummary,
-      periods: FX_REFERRAL_USAGE_PERIODS,
+      summary: null,
+      periods: [],
       source: "fallback",
+      error: describeApiError(error),
+      demoMode: false,
       evidence: { ...requestEvidence, source: "fallback" },
     };
   }
@@ -275,18 +382,18 @@ export interface ReferralUsageView {
   dailyRows: ReferralUsageDailyRow[];
   tripRows: ReferralStatementLineView[];
   source: DataSource;
+  error: string | null;
+  demoMode: boolean;
   evidence: ReferralPortalEvidence;
 }
 
-export async function loadReferralUsage(): Promise<ReferralUsageView> {
-  const { client, requestEvidence } = await getServerReferralPartnerClient();
-  const fallback: ReferralUsageView = {
-    periods: FX_REFERRAL_USAGE_PERIODS,
-    dailyRows: FX_REFERRAL_USAGE_DAILY,
-    tripRows: FX_REFERRAL_STATEMENTS[0]?.lines ?? [],
-    source: "fallback",
-    evidence: { ...requestEvidence, source: "fallback" },
-  };
+export async function loadReferralUsage(
+  explicitLocale?: Locale,
+): Promise<ReferralUsageView> {
+  const [{ client, requestEvidence }, locale] = await Promise.all([
+    getServerReferralPartnerClient(),
+    resolveDataLocale(explicitLocale),
+  ]);
   try {
     const [usageResponse, statementResponse] = await Promise.all([
       client.get<{ items: PartnerReferralUsagePeriodRecord[] }>(
@@ -304,25 +411,51 @@ export async function loadReferralUsage(): Promise<ReferralUsageView> {
         dailyRows: [],
         tripRows: [],
         source: "live",
+        error: null,
+        demoMode: false,
         evidence: { ...requestEvidence, source: "live" },
       };
     }
-    const mappedStatement = mapReferralStatement(currentStatement);
+    const mappedStatement = mapReferralStatement(currentStatement, locale);
     return {
       periods,
       dailyRows: buildReferralDailyUsage(currentStatement.lines),
       tripRows: mappedStatement.lines,
       source: "live",
+      error: null,
+      demoMode: false,
       evidence: { ...requestEvidence, source: "live" },
     };
-  } catch {
-    return fallback;
+  } catch (error) {
+    if (isChannelPortalDemoModeEnabled()) {
+      return {
+        periods: FX_REFERRAL_USAGE_PERIODS,
+        dailyRows: FX_REFERRAL_USAGE_DAILY,
+        tripRows: FX_REFERRAL_STATEMENTS[0]?.lines ?? [],
+        source: "fallback",
+        error: null,
+        demoMode: true,
+        evidence: { ...requestEvidence, source: "fallback" },
+      };
+    }
+
+    return {
+      periods: [],
+      dailyRows: [],
+      tripRows: [],
+      source: "fallback",
+      error: describeApiError(error),
+      demoMode: false,
+      evidence: { ...requestEvidence, source: "fallback" },
+    };
   }
 }
 
 export interface ReferralRevenueView {
   rows: PartnerReferralRevenuePeriodRecord[];
   source: DataSource;
+  error: string | null;
+  demoMode: boolean;
   evidence: ReferralPortalEvidence;
 }
 
@@ -335,12 +468,16 @@ export async function loadReferralRevenue(): Promise<ReferralRevenueView> {
     return {
       rows: response.items,
       source: "live",
+      error: null,
+      demoMode: false,
       evidence: { ...requestEvidence, source: "live" },
     };
-  } catch {
+  } catch (error) {
     return {
       rows: [],
       source: "fallback",
+      error: describeApiError(error),
+      demoMode: false,
       evidence: { ...requestEvidence, source: "fallback" },
     };
   }
@@ -349,24 +486,45 @@ export async function loadReferralRevenue(): Promise<ReferralRevenueView> {
 export interface ReferralStatementsView {
   rows: ReferralStatementView[];
   source: DataSource;
+  error: string | null;
+  demoMode: boolean;
   evidence: ReferralPortalEvidence;
 }
 
-export async function loadReferralStatements(): Promise<ReferralStatementsView> {
-  const { client, requestEvidence } = await getServerReferralPartnerClient();
+export async function loadReferralStatements(
+  explicitLocale?: Locale,
+): Promise<ReferralStatementsView> {
+  const [{ client, requestEvidence }, locale] = await Promise.all([
+    getServerReferralPartnerClient(),
+    resolveDataLocale(explicitLocale),
+  ]);
   try {
     const response = await client.get<{ items: ReferralStatementRecord[] }>(
       "/api/partner/referral/statements",
     );
     return {
-      rows: response.items.map(mapReferralStatement),
+      rows: response.items.map((item) => mapReferralStatement(item, locale)),
       source: "live",
+      error: null,
+      demoMode: false,
       evidence: { ...requestEvidence, source: "live" },
     };
-  } catch {
+  } catch (error) {
+    if (isChannelPortalDemoModeEnabled()) {
+      return {
+        rows: FX_REFERRAL_STATEMENTS,
+        source: "fallback",
+        error: null,
+        demoMode: true,
+        evidence: { ...requestEvidence, source: "fallback" },
+      };
+    }
+
     return {
-      rows: FX_REFERRAL_STATEMENTS,
+      rows: [],
       source: "fallback",
+      error: describeApiError(error),
+      demoMode: false,
       evidence: { ...requestEvidence, source: "fallback" },
     };
   }
@@ -375,27 +533,47 @@ export async function loadReferralStatements(): Promise<ReferralStatementsView> 
 export interface ReferralStatementDetailView {
   statement: ReferralStatementView | null;
   source: DataSource;
+  error: string | null;
+  demoMode: boolean;
   evidence: ReferralPortalEvidence;
 }
 
 export async function loadReferralStatementDetail(
   period: string,
+  explicitLocale?: Locale,
 ): Promise<ReferralStatementDetailView> {
-  const { client, requestEvidence } = await getServerReferralPartnerClient();
+  const [{ client, requestEvidence }, locale] = await Promise.all([
+    getServerReferralPartnerClient(),
+    resolveDataLocale(explicitLocale),
+  ]);
   try {
     const statement = await client.get<ReferralStatementRecord>(
       `/api/partner/referral/statements/${encodeURIComponent(period)}`,
     );
     return {
-      statement: mapReferralStatement(statement),
+      statement: mapReferralStatement(statement, locale),
       source: "live",
+      error: null,
+      demoMode: false,
       evidence: { ...requestEvidence, source: "live" },
     };
-  } catch {
+  } catch (error) {
+    if (isChannelPortalDemoModeEnabled()) {
+      return {
+        statement:
+          FX_REFERRAL_STATEMENTS.find((item) => item.period === period) ?? null,
+        source: "fallback",
+        error: null,
+        demoMode: true,
+        evidence: { ...requestEvidence, source: "fallback" },
+      };
+    }
+
     return {
-      statement:
-        FX_REFERRAL_STATEMENTS.find((item) => item.period === period) ?? null,
+      statement: null,
       source: "fallback",
+      error: describeApiError(error),
+      demoMode: false,
       evidence: { ...requestEvidence, source: "fallback" },
     };
   }
