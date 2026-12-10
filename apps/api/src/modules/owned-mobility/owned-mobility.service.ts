@@ -2164,11 +2164,12 @@ export class OwnedMobilityService
 
     if (isPartnerSettledBilling) {
       // These bookings are never platform-priced, so the shared placeholder
-      // above (a 0-amount quote stamped "platform_pricing_rule") would
-      // misrepresent an unpriced, partner-settled booking as a real
-      // platform-rule price. Record that it genuinely has none; billing
-      // falls back to the driver task's recorded fare for settlement.
-      order.quotedFare = null;
+      // amount is kept (existing partner/tenant tooling reads a populated
+      // quotedFare off every fixed-price booking), but it must never be
+      // mislabeled as a real platform-rule price: billing falls back to the
+      // driver task's recorded fare for settlement regardless of this
+      // field, and nothing downstream should mistake it for a published
+      // tariff.
       order.quotedFareSource = null;
       order.quotedFareRuleVersion = null;
     }

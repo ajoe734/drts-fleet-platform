@@ -849,9 +849,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
 
     const detail = service.getOrder(booking.orderId);
     expect(detail.complianceFlags).toContain("service_area_serviceable");
-    // Partner-settlement bookings (partner pays/prices directly) must never
-    // be stamped with a platform-rule quote they never received.
-    expect(detail.quotedFare).toBeNull();
+    // Partner-settlement bookings (partner pays/prices directly) keep a
+    // populated quotedFare for existing fixed-price tooling, but it must
+    // never be stamped with a platform-rule quote they never received.
+    expect(detail.quotedFare).toMatchObject({ amountMinor: 0 });
     expect(detail.quotedFareSource).toBeNull();
     expect(detail.quotedFareRuleVersion).toBeNull();
   });
