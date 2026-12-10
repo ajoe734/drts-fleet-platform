@@ -76,6 +76,10 @@ export class BankCardInlineEligibilityAdapter implements PartnerEligibilityAdapt
       };
     }
 
+    // Demo decision: no real issuer is wired (see SR-LIVE-FINANCE-001), so the
+    // reason code carries a DEMO_ prefix even though decisionSource stays the
+    // contract-allowed "issuer_realtime" value, letting audit/ops distinguish
+    // this convention-derived decision from a genuine issuer response.
     const lastDigit = Number(cardLast4.at(-1) ?? "");
     const eligible = Number.isFinite(lastDigit) && lastDigit % 2 === 0;
 
@@ -83,8 +87,8 @@ export class BankCardInlineEligibilityAdapter implements PartnerEligibilityAdapt
       verificationStatus: eligible ? "eligible" : "ineligible",
       decisionSource: "issuer_realtime",
       verificationReasonCode: eligible
-        ? "CARD_PROGRAM_MATCHED"
-        : "CARD_PROGRAM_NOT_ELIGIBLE",
+        ? "DEMO_CARD_PROGRAM_MATCHED"
+        : "DEMO_CARD_PROGRAM_NOT_ELIGIBLE",
       cardProgramCode,
       benefitReference,
       issuerAuthorizationRef: `issuer-auth-${input.entry.partnerCode}-${cardLast4}`,

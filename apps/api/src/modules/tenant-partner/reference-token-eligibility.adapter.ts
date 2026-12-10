@@ -92,16 +92,19 @@ export class ReferenceTokenEligibilityAdapter implements PartnerEligibilityAdapt
     // reference-token convention so the non-eligible governance paths
     // (pending review / not found / expired / cancelled) are exercisable. Tokens
     // without a decision marker resolve to "eligible" (the default happy path).
+    // Reason codes carry a DEMO_ prefix even though decisionSource stays the
+    // contract-allowed "issuer_reference_lookup" value, so audit/ops can
+    // distinguish this convention-derived decision from a genuine issuer response.
     const rawToken = input.command.referenceToken?.trim().toLowerCase() ?? "";
     const decision = rawToken.includes("-pending")
-      ? { verificationStatus: "manual_review" as const, verificationReasonCode: "REFERENCE_PENDING_REVIEW" }
+      ? { verificationStatus: "manual_review" as const, verificationReasonCode: "DEMO_REFERENCE_PENDING_REVIEW" }
       : rawToken.includes("-missing")
-        ? { verificationStatus: "ineligible" as const, verificationReasonCode: "REFERENCE_NOT_FOUND" }
+        ? { verificationStatus: "ineligible" as const, verificationReasonCode: "DEMO_REFERENCE_NOT_FOUND" }
         : rawToken.includes("-expired")
-          ? { verificationStatus: "ineligible" as const, verificationReasonCode: "REFERENCE_EXPIRED" }
+          ? { verificationStatus: "ineligible" as const, verificationReasonCode: "DEMO_REFERENCE_EXPIRED" }
           : rawToken.includes("-cancelled")
-            ? { verificationStatus: "ineligible" as const, verificationReasonCode: "REFERENCE_CANCELLED" }
-            : { verificationStatus: "eligible" as const, verificationReasonCode: "REFERENCE_ACCEPTED" };
+            ? { verificationStatus: "ineligible" as const, verificationReasonCode: "DEMO_REFERENCE_CANCELLED" }
+            : { verificationStatus: "eligible" as const, verificationReasonCode: "DEMO_REFERENCE_ACCEPTED" };
 
     return {
       verificationStatus: decision.verificationStatus,

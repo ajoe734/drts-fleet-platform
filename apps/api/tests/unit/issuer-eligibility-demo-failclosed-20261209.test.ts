@@ -131,7 +131,7 @@ describe("BankCardInlineEligibilityAdapter strict-mode fail-closed", () => {
     expect(eligible).toMatchObject({
       verificationStatus: "eligible",
       decisionSource: "issuer_realtime",
-      verificationReasonCode: "CARD_PROGRAM_MATCHED",
+      verificationReasonCode: "DEMO_CARD_PROGRAM_MATCHED",
     });
 
     const ineligible = await adapter.verify(
@@ -140,8 +140,24 @@ describe("BankCardInlineEligibilityAdapter strict-mode fail-closed", () => {
     expect(ineligible).toMatchObject({
       verificationStatus: "ineligible",
       decisionSource: "issuer_realtime",
-      verificationReasonCode: "CARD_PROGRAM_NOT_ELIGIBLE",
+      verificationReasonCode: "DEMO_CARD_PROGRAM_NOT_ELIGIBLE",
     });
+  });
+
+  it("marks the dev demo reason code as distinguishable from a real issuer decision", async () => {
+    // decisionSource stays the contract-allowed "issuer_realtime" value (no
+    // "demo" variant exists in PARTNER_ELIGIBILITY_DECISION_SOURCES), so the
+    // DEMO_ reason-code prefix is what lets audit/ops tell this
+    // convention-derived decision apart from a genuine issuer response.
+    const adapter = new BankCardInlineEligibilityAdapter({
+      DRTS_ENV: "development",
+    });
+
+    const result = await adapter.verify(
+      buildInput({ entrySlug: "bank-demo-fixture", cardLast4: "2468" }),
+    );
+
+    expect(result.verificationReasonCode).toMatch(/^DEMO_/);
   });
 
   it("stays in demo mode for shared dev, where NODE_ENV=production but DRTS_ENV=development", async () => {
@@ -216,7 +232,7 @@ describe("ReferenceTokenEligibilityAdapter strict-mode fail-closed", () => {
     expect(accepted).toMatchObject({
       verificationStatus: "eligible",
       decisionSource: "issuer_reference_lookup",
-      verificationReasonCode: "REFERENCE_ACCEPTED",
+      verificationReasonCode: "DEMO_REFERENCE_ACCEPTED",
     });
 
     const pending = await adapter.verify(
@@ -227,8 +243,27 @@ describe("ReferenceTokenEligibilityAdapter strict-mode fail-closed", () => {
     );
     expect(pending).toMatchObject({
       verificationStatus: "manual_review",
-      verificationReasonCode: "REFERENCE_PENDING_REVIEW",
+      verificationReasonCode: "DEMO_REFERENCE_PENDING_REVIEW",
     });
+  });
+
+  it("marks the dev demo reason code as distinguishable from a real issuer decision", async () => {
+    // decisionSource stays the contract-allowed "issuer_reference_lookup"
+    // value (no "demo" variant exists in PARTNER_ELIGIBILITY_DECISION_SOURCES),
+    // so the DEMO_ reason-code prefix is what lets audit/ops tell this
+    // convention-derived decision apart from a genuine issuer response.
+    const adapter = new ReferenceTokenEligibilityAdapter({
+      DRTS_ENV: "development",
+    });
+
+    const result = await adapter.verify(
+      buildInput({
+        entrySlug: "bank-demo-fixture",
+        referenceToken: "raw-secret-token-987654",
+      }),
+    );
+
+    expect(result.verificationReasonCode).toMatch(/^DEMO_/);
   });
 
   it("stays in demo mode for shared dev, where NODE_ENV=production but DRTS_ENV=development", async () => {

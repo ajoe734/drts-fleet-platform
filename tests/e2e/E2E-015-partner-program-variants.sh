@@ -649,7 +649,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-pending-${SUFFIX}" \
     "manual_review" \
-    "REFERENCE_PENDING_REVIEW" \
+    "DEMO_REFERENCE_PENDING_REVIEW" \
     "${benefit_reference}-pending" \
     "$pickup" \
     "$dropoff" \
@@ -663,7 +663,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-missing-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_NOT_FOUND" \
+    "DEMO_REFERENCE_NOT_FOUND" \
     "${benefit_reference}-missing" \
     "$pickup" \
     "$dropoff" \
@@ -677,7 +677,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-expired-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_EXPIRED" \
+    "DEMO_REFERENCE_EXPIRED" \
     "${benefit_reference}-expired" \
     "$pickup" \
     "$dropoff" \
@@ -691,7 +691,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-cancelled-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_CANCELLED" \
+    "DEMO_REFERENCE_CANCELLED" \
     "${benefit_reference}-cancelled" \
     "$pickup" \
     "$dropoff" \
