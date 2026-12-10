@@ -2018,7 +2018,9 @@ export class OwnedMobilityService
       command.direction,
       command.flightNo,
     );
-    this.requireActiveBookingServiceProduct(command.businessDispatchSubtype);
+    const bookingServiceProduct = this.requireActiveBookingServiceProduct(
+      command.businessDispatchSubtype,
+    );
     const partnerContext = this.resolvePartnerBookingContext(
       command,
       tenantId,
@@ -2152,13 +2154,22 @@ export class OwnedMobilityService
       updatedAt: now,
     };
 
+    // Partner-settlement products (travel_agency_transfer,
+    // insurance_replacement_vehicle) are priced and paid by the partner
+    // directly, never by the platform's published tariff, so they never had
+    // (and still don't need) a tariff/geo-backed quote.
+    const isPartnerSettledBilling =
+      "defaultBillingMode" in bookingServiceProduct &&
+      bookingServiceProduct.defaultBillingMode === "partner_settlement";
+
     // Non-referral tenant/partner bookings have no pre-verified server quote:
     // price them from the currently published tariff instead of a hardcoded
     // platform default. This can be async (tariff/route lookups), so the rest
     // of this method runs inside afterMaybePromise's continuation, which
     // stays fully synchronous when quotedFareReady isn't a Promise (e.g. the
     // verifiedServerQuote/referral path below, which keeps its own quote).
-    const quotedFareReady: MaybePromise<void> = options?.verifiedServerQuote
+    const quotedFareReady: MaybePromise<void> =
+      options?.verifiedServerQuote || isPartnerSettledBilling
       ? undefined
       : this.afterMaybePromise(
           this.resolveTenantBookingFareQuote(
