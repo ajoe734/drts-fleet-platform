@@ -1229,7 +1229,7 @@ function normalizeActions(record: BoardRecord): ResourceActionDescriptor[] {
   return Array.isArray(record.availableActions) ? record.availableActions : [];
 }
 
-export function resolveOwnedBoardWriteActions(
+function resolveOwnedBoardWriteActions(
   order: OwnedOrderRecord,
   job: DispatchJobRecord | undefined,
   locale: Locale,

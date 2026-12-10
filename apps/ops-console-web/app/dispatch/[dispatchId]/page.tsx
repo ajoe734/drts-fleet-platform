@@ -1378,7 +1378,7 @@ function renderHeaderActions(
   );
 }
 
-export function synthesizeOwnedActions(
+function synthesizeOwnedActions(
   order: OwnedOrderRecord,
   job: DispatchJobRecord | undefined,
   task: DriverTaskRecord | null,
