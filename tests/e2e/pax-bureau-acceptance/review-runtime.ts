@@ -28,14 +28,14 @@ export function driverOrigin(env: Environment = process.env) {
 }
 
 const disposablePhones = {
-  consent: "0900000010",
-  wrong: "0900000011",
-  resend: "0900000012",
-  expiry: "0900000014",
-  returning: "0900000015",
-  trip: "0900000016",
-  reliability: "0900000017",
-  matching: "0900000018",
+  consent: "0900000110",
+  wrong: "0900000111",
+  resend: "0900000112",
+  expiry: "0900000114",
+  returning: "0900000115",
+  trip: "0900000116",
+  reliability: "0900000117",
+  matching: "0900000118",
 } as const;
 export type PhoneCase = keyof typeof disposablePhones;
 

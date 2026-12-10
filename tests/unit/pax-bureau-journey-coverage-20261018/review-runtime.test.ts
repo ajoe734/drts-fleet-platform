@@ -48,7 +48,7 @@ describe("bureau browser role and identity contracts", () => {
   });
 
   it("requires explicit, distinct lawful rehearsal-pool identities for shared first consent", () => {
-    expect(bureauPhone("consent", {})).toBe("0900000010");
+    expect(bureauPhone("consent", {})).toBe("0900000110");
     expect(() => bureauPhone("consent", privateServices)).toThrow(
       "PAX_BUREAU_PHONES",
     );
