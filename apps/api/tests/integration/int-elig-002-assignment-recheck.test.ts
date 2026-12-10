@@ -12,6 +12,10 @@ import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 import { ServiceProductService } from "../../src/modules/service-product/service-product.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function createHarness() {
   const eventEmitter = new EventEmitter2();
@@ -53,6 +57,23 @@ function createHarness() {
     undefined,
     vehicleEligibilityService,
     serviceProductService,
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   return {

@@ -498,11 +498,6 @@ const MAX_COMPLETION_PROOF_PHOTO_BYTES = 600 * 1024;
 const BASE64_DATA_URL_PREFIX = /^data:[^;]+;base64,/i;
 const BASE64_PAYLOAD_PATTERN =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const DEFAULT_PLATFORM_QUOTED_FARE: MoneyAmount = {
-  currency: PLATFORM_CURRENCY,
-  amountMinor: 150000,
-};
-const DEFAULT_PLATFORM_PRICING_RULE_VERSION = "enterprise_dispatch.default.v1";
 const DEFAULT_TENANT_SERVICE_PROGRAM_ID = "tenant-program-enterprise-dispatch";
 const DEFAULT_CERTIFICATE_SERVICE_PHONE = "02-2944-0985";
 const DEFAULT_AUTHORITY_COMPLAINT_PHONE = "1999";
@@ -2128,9 +2123,12 @@ export class OwnedMobilityService
       luggageCount: command.luggageCount ?? null,
       notes: this.normalizeNullableText(command.notes),
       fixedPrice: true,
-      quotedFare: { ...DEFAULT_PLATFORM_QUOTED_FARE },
+      // Placeholder until quotedFareReady resolves below; every non-referral
+      // path either overwrites these from the published tariff or throws
+      // FARE_QUOTE_UNAVAILABLE before the order is ever persisted.
+      quotedFare: { currency: PLATFORM_CURRENCY, amountMinor: 0 },
       quotedFareSource: "platform_pricing_rule",
-      quotedFareRuleVersion: DEFAULT_PLATFORM_PRICING_RULE_VERSION,
+      quotedFareRuleVersion: "",
       manualFareOverride: null,
       exceptionHold: null,
       proofRequirements: {
@@ -2154,28 +2152,51 @@ export class OwnedMobilityService
       updatedAt: now,
     };
 
-    if (options?.verifiedServerQuote) {
-      if (!this.ownedMobilityRepository?.isEnabled())
-        throw new ApiRequestError(
-          503,
-          "FARE_QUOTE_UNAVAILABLE",
-          "Referral storage is unavailable.",
+    // Non-referral tenant/partner bookings have no pre-verified server quote:
+    // price them from the currently published tariff instead of a hardcoded
+    // platform default. This can be async (tariff/route lookups), so the rest
+    // of this method runs inside afterMaybePromise's continuation, which
+    // stays fully synchronous when quotedFareReady isn't a Promise (e.g. the
+    // verifiedServerQuote/referral path below, which keeps its own quote).
+    const quotedFareReady: MaybePromise<void> = options?.verifiedServerQuote
+      ? undefined
+      : this.afterMaybePromise(
+          this.resolveTenantBookingFareQuote(
+            pickup,
+            dropoff,
+            command.reservationWindowStart,
+            identity,
+            requestId,
+          ),
+          (quote) => {
+            order.quotedFare = quote.quotedFare;
+            order.quotedFareRuleVersion = quote.quotedFareRuleVersion;
+          },
         );
-      const quote = options.verifiedServerQuote;
-      order.fixedPrice = false;
-      order.quotedFare = {
-        currency: quote.currency,
-        amountMinor: quote.estimatedMinMinor,
-      };
-      order.quotedFareSource = quote.quotedFareSource;
-      order.quotedFareRuleVersion = quote.quotedFareRuleVersion;
-      order.referralPassengerLifecycle = {
-        ...options.referralPassengerLifecyclePatch,
-        quote,
-      };
-    }
 
-    this.applyServiceAreaCreationPolicy(
+    return this.afterMaybePromise(quotedFareReady, () => {
+      if (options?.verifiedServerQuote) {
+        if (!this.ownedMobilityRepository?.isEnabled())
+          throw new ApiRequestError(
+            503,
+            "FARE_QUOTE_UNAVAILABLE",
+            "Referral storage is unavailable.",
+          );
+        const quote = options.verifiedServerQuote;
+        order.fixedPrice = false;
+        order.quotedFare = {
+          currency: quote.currency,
+          amountMinor: quote.estimatedMinMinor,
+        };
+        order.quotedFareSource = quote.quotedFareSource;
+        order.quotedFareRuleVersion = quote.quotedFareRuleVersion;
+        order.referralPassengerLifecycle = {
+          ...options.referralPassengerLifecyclePatch,
+          quote,
+        };
+      }
+
+      this.applyServiceAreaCreationPolicy(
       order,
       this.resolveBookingSpatialAuditContext(order, identity),
       requestId,
@@ -2502,6 +2523,116 @@ export class OwnedMobilityService
         ),
       () => this.restoreTenantGovernanceSnapshot(governanceSnapshot),
     );
+    });
+  }
+
+  /**
+   * Guard is intentionally synchronous (not declared `async`) so that
+   * callers without the published-tariff/geo infra wired up (the common
+   * case in unit-test harnesses that don't exercise pricing) get an
+   * immediate thrown ApiRequestError instead of a rejected Promise --
+   * matching createTenantBooking's pre-existing MaybePromise contract.
+   */
+  private resolveTenantBookingFareQuote(
+    pickup: AddressPayload,
+    dropoff: AddressPayload,
+    pricingAt: string,
+    identity?: BootstrapRequestIdentity | null,
+    requestId?: string,
+  ): MaybePromise<{ quotedFare: MoneyAmount; quotedFareRuleVersion: string }> {
+    if (!this.referralFareRepository || !this.passengerRouteGeoService)
+      throw new ApiRequestError(
+        503,
+        "FARE_QUOTE_UNAVAILABLE",
+        "Enterprise fare calculation is unavailable.",
+      );
+    return this.computeTenantBookingFareQuote(
+      pickup,
+      dropoff,
+      pricingAt,
+      identity,
+      requestId,
+    );
+  }
+
+  private async computeTenantBookingFareQuote(
+    pickup: AddressPayload,
+    dropoff: AddressPayload,
+    pricingAt: string,
+    identity?: BootstrapRequestIdentity | null,
+    requestId?: string,
+  ): Promise<{ quotedFare: MoneyAmount; quotedFareRuleVersion: string }> {
+    const resolvePoint = async (address: AddressPayload) => {
+      if (
+        typeof address.lat === "number" &&
+        Number.isFinite(address.lat) &&
+        typeof address.lng === "number" &&
+        Number.isFinite(address.lng)
+      )
+        return { lat: address.lat, lng: address.lng };
+      const resolved = await this.passengerRouteGeoService!.resolve(
+        {
+          addressText: address.address,
+          surface: "tenant_portal",
+          selectedByActorId: identity?.actorId ?? null,
+        },
+        requestId,
+      );
+      return { lat: resolved.address.lat, lng: resolved.address.lng };
+    };
+    const [origin, destination] = await Promise.all([
+      resolvePoint(pickup),
+      resolvePoint(dropoff),
+    ]);
+    if (
+      ![origin.lat, origin.lng, destination.lat, destination.lng].every(
+        (n) => typeof n === "number" && Number.isFinite(n),
+      )
+    )
+      throw new ApiRequestError(
+        503,
+        "FARE_QUOTE_UNAVAILABLE",
+        "Both actual route coordinates are required.",
+      );
+    const tariff =
+      await this.referralFareRepository!.publishedTariff(pricingAt);
+    if (!tariff)
+      throw new ApiRequestError(
+        503,
+        "FARE_QUOTE_UNAVAILABLE",
+        "No published fare covers the pickup time.",
+      );
+    const route = await this.passengerRouteGeoService!.route({
+      origin,
+      destination,
+      travelMode: "drive",
+      requestedByActorId: identity?.actorId ?? null,
+    });
+    let estimate;
+    try {
+      estimate = estimateFare(tariff, { ...route, scheduledAt: pricingAt });
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      throw new ApiRequestError(
+        503,
+        "FARE_QUOTE_UNAVAILABLE",
+        "Approved tariff or route metrics are unavailable.",
+      );
+    }
+    const amountMinor = BigInt(estimate.estimatedMin) * 100n;
+    if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new ApiRequestError(
+        503,
+        "FARE_QUOTE_UNAVAILABLE",
+        "Estimate exceeds monetary bounds.",
+      );
+    return {
+      quotedFare: {
+        currency: PLATFORM_CURRENCY,
+        amountMinor: Number(amountMinor),
+      },
+      quotedFareRuleVersion: tariff.version,
+    };
   }
 
   handleCallRecordingAttached(event: CallRecordingAttachmentEvent) {
