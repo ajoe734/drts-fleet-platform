@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bankApiGet, bankApiGetList } from "../../lib/server-bank-api";
 import {
+  loadBankAuditData,
+  loadBankProgramsData,
+  loadBankStatementsData,
+} from "../../lib/bank-dev-read-models";
+import {
   getBankConsoleApiRoleCode,
   getBankConsoleApiScopes,
   type BankConsoleRole,
@@ -47,7 +52,7 @@ describe("bank console API identity is scoped to the signed-in bank role", () =>
   // Prior behaviour: buildDefaultHeaders hard-coded x-actor-type:
   // tenant_admin for every bank console role, so the API (which derives
   // scopes from AUTH_SCOPE_PRESETS[actorType] when no x-scopes header is
-  // sent, apps/api/src/common/auth/auth.extractor.ts:142-148) would grant a
+  // sent, apps/api/src/common/auth/auth.extractor.ts:136-145) would grant a
   // read-only bank_ops_viewer session the full tenant_admin write preset
   // ("tenant:write", "tenant:billing:write", ...). That's the gap under
   // test: a read-only role's call to the real production entrypoint must
@@ -174,4 +179,119 @@ describe("getBankConsoleApiScopes fail-closed on a missing IAM catalog entry", (
       /no registered IAM scopes/,
     );
   });
+});
+
+// All write scopes that any bank console role can carry at all
+// (tenant_admin's full preset, per IAM_TENANT_ROLE_POLICY_DEFINITIONS). Used
+// below to assert that a role's call sites never leak a write scope the
+// role's canonical tenant role code does not actually hold.
+const ALL_TENANT_WRITE_SCOPES = [
+  "identity:sessions:write",
+  "tenant:write",
+  "tenant:webhooks:write",
+  "tenant:sla:write",
+  "tenant:billing:write",
+  "reports:write",
+];
+
+const EXPECTED_WRITE_SCOPES_BY_ROLE: Record<BankConsoleRole, string[]> = {
+  bank_program_admin: [
+    "identity:sessions:write",
+    "tenant:write",
+    "tenant:webhooks:write",
+    "tenant:sla:write",
+    "tenant:billing:write",
+    "reports:write",
+  ],
+  bank_finance: ["tenant:billing:write", "reports:write"],
+  bank_ops_viewer: [],
+};
+
+const EXPECTED_ROLE_CODE_BY_ROLE: Record<BankConsoleRole, string> = {
+  bank_program_admin: "tenant_admin",
+  bank_finance: "tenant_finance_admin",
+  bank_ops_viewer: "tenant_viewer",
+};
+
+// Regression coverage for the gap the first review round found: every
+// production call site of bankApiGetList lives inside bank-dev-read-models.ts
+// loaders (loadCoreBankData, loadBankStatementsData, loadBankProgramsData),
+// which all receive the signed-in BankConsoleRole as an argument but, before
+// this fix, never forwarded it to bankApiGetList -- so every real page load
+// sent the DEFAULT_BANK_API_ROLE (bank_ops_viewer) fallback regardless of who
+// was actually signed in. These tests call the real, exported loader
+// functions (not bankApiGetList directly) so a regression that re-drops the
+// role argument inside bank-dev-read-models.ts is caught even if
+// server-bank-api.ts itself is untouched.
+describe("bank console read-model loaders forward the signed-in role to every underlying API call", () => {
+  let capturedHeadersByPath: Map<string, Record<string, string>>;
+
+  beforeEach(() => {
+    capturedHeadersByPath = new Map();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        if (url.hostname === "metadata.google.internal") {
+          return new Response("metadata unavailable", { status: 404 });
+        }
+        capturedHeadersByPath.set(
+          url.pathname,
+          Object.fromEntries(new Headers(init?.headers)),
+        );
+        return envelope({ items: [] });
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function assertEveryCallCarriesRole(role: BankConsoleRole) {
+    const expectedWriteScopes = EXPECTED_WRITE_SCOPES_BY_ROLE[role];
+    const expectedRoleCode = EXPECTED_ROLE_CODE_BY_ROLE[role];
+    expect(capturedHeadersByPath.size).toBeGreaterThan(0);
+    for (const [path, headers] of capturedHeadersByPath) {
+      expect(headers["x-roles"], `x-roles for ${path}`).toBe(expectedRoleCode);
+      const scopes = headers["x-scopes"]?.split(",") ?? [];
+      for (const writeScope of ALL_TENANT_WRITE_SCOPES) {
+        const shouldHaveScope = expectedWriteScopes.includes(writeScope);
+        expect(
+          scopes.includes(writeScope),
+          `${path} x-scopes should ${shouldHaveScope ? "" : "not "}contain ${writeScope}`,
+        ).toBe(shouldHaveScope);
+      }
+    }
+  }
+
+  const roles: BankConsoleRole[] = [
+    "bank_program_admin",
+    "bank_finance",
+    "bank_ops_viewer",
+  ];
+
+  for (const role of roles) {
+    it(`loadBankStatementsData sends every underlying call as ${role}`, async () => {
+      await loadBankStatementsData("tenant_acme", role);
+      assertEveryCallCarriesRole(role);
+    });
+
+    it(`loadBankProgramsData sends every underlying call as ${role}`, async () => {
+      await loadBankProgramsData("tenant_acme", role);
+      assertEveryCallCarriesRole(role);
+    });
+
+    it(`loadBankAuditData sends every underlying call as ${role}`, async () => {
+      await loadBankAuditData("tenant_acme", role);
+      assertEveryCallCarriesRole(role);
+    });
+  }
 });
