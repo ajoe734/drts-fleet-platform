@@ -11,9 +11,12 @@ Readback date: 2026-12-09 UTC.
 ## Decision and boundary
 
 There is no missing payment/contract product choice to invent. The parent has
-an approved, merged, CI-green implementation and two outstanding external/
-procedural prerequisites, neither of which is a product decision this helper
-can resolve. Disposition: **explicit follow-up**, not a scope cut. Retain the
+a merged, CI-green implementation at its final head, and a Codex2 approval
+that is bound to the earlier reviewed SHA `2231e2c3b7` rather than the merged
+head `886eb4191` (see "Verified implementation and publication identity"
+below), plus two outstanding external/procedural prerequisites — none of
+which is a product decision this helper can resolve. Disposition:
+**explicit follow-up**, not a scope cut. Retain the
 existing contract, the existing `required_acceptance` key and the parent's
 `blocked` status. No acceptance waiver, scope reduction, new provider, routing
 scheme change or product-code change is approved by this helper.
@@ -80,7 +83,7 @@ unchanged.
 
 ## Concrete next step
 
-1. **Codex2** reviews the exact final head `886eb4191410a4ca6f4688f736402fe6bb9d16e8` (not `2231e2c3b7`), focused on the five changed files listed above (native routing in `+native-intent.ts`, the payment-methods screen status injection, and the translation extraction), and on success updates the parent's `candidate_sha`/`reviewed_sha`/`ci_status`/`ci_run_url` to match the final head and current green CI runs.
+1. **Codex2** reviews the exact final head `886eb4191410a4ca6f4688f736402fe6bb9d16e8` (not `2231e2c3b7`), focused on the five changed files listed above. The actual post-`2231e2c3b7` product diff (`git diff 2231e2c3b7..886eb4191`) is: in `+native-intent.ts`, the cold-start return route changes from always returning `path` on `initial` to `initial ? "/" : ""` for the native payment-return URI, so a cold-started app opens normally instead of staying on the system path; in `payment-methods-screen.tsx`, the previously synchronous `ecpayReturnStatus` computation (already present in `2231e2c3b7`) becomes `useState` populated by a post-mount `useEffect` (first client render must match the server, which cannot see the query), a new `readReturnStatus()` helper re-reads the status synchronously for the two `identityFence` call sites, and `setEcpayReturnStatus(null)` is called on subsequent bind/delete actions so the prior return notice does not describe the new attempt — this is a return-routing and notice-lifecycle fix, not a "status injection" (that computed value already existed in `2231e2c3b7`). Per `skills/candidate-lifecycle.md:17-18`, Codex2's `approve` only records `REVIEWED_SHA` matching `CANDIDATE_SHA`; it does not itself write `candidate_sha`/`ci_status`/`ci_run_url` on the parent. Reconciling those stale bus fields to the final head and its green CI runs needs Supervisor/GitHub-bus coordination alongside, not instead of, Codex2's independent source review.
 2. **Original release controller**, coordinated by Supervisor, continues to hold the real-device + ECPay Stage end-to-end evidence for the `required_acceptance` key; no new work is dispatched to an owner for this.
 3. Parent stays `blocked`, `waiting_for: Codex2`, until (1) lands; it stays blocked on acceptance pending (2) even after (1) lands.
 
@@ -115,10 +118,26 @@ Re-read both tasks first; if status, evidence or roles have advanced since
 | --- | --- | --- | --- | --- |
 | Resolve/route missing product or contract decision; record decision | No competing product decision found; explicit routing of (A) stale bus record and (B) device/Stage evidence | Generic planning label → explicit routing with named next actors | `pr-3399-readback.json`, `20261205-pax-3ds-3399-final-merged-head-review-gap.json`, `pax-native-3ds-reconciliation.json` | None — this is a document-only helper, no behavioral change to reproduce |
 | Scope cut or explicit follow-up | Concrete next steps 1–3 above | No scope cut; required_acceptance key and blocked status retained | Cross-checked parent slice, PR #3399, CI rollup, diff-gap readback | Actual Codex2 exact-head review and device/Stage receipts remain external |
-| Update parent with concrete next; safe helper disposition | Guarded writes above + Supervisor request | Two denials, no parent/canonical state mutated | `guarded-writes.json`, `supervisor-request.json` | **Not satisfied:** a genuine Supervisor session must persist both writes and this helper (or its successor) must read them back before handoff/merge |
-| Task-scoped commit/push/PR evidence | This document on the assigned branch | Anchor/ordinary push; handoff to Gemini2 | Candidate SHA/branch reported in handoff | Independent review/CI/merge pending |
+| Update parent with concrete next; safe helper disposition | Guarded writes above + Supervisor request | Two denials, no parent/canonical state mutated; this round fixed the `resolved_parent_next` placeholder (F2) | `guarded-writes.json`, `supervisor-request.json` | **Not satisfied:** a genuine Supervisor session must persist both writes and this helper (or its successor) must read them back; per F1 this helper is held via `system-block` rather than re-handed off to review in the interim |
+| Task-scoped commit/push/PR evidence | This document and `supervisor-request.json` on the assigned branch/worktree | Anchor/ordinary push this round; no new `handoff` to Gemini2 per F1 | Commit SHA on `claude/pax-native-3ds-return-to-payment-methods-20261123-unblock-planning-decision` | Review/CI/merge intentionally deferred until Supervisor persists `resolved_parent_*` (F1) |
 | Parent required acceptance | Parent's existing source, CI and review history | Preserved unchanged; no acceptance credit claimed by this helper | Items above | **Not satisfied:** real device + ECPay Stage evidence remains external |
 
 `.local/pax-native-3ds-payment-methods-planning-20261209/source-inventory.json`
 records hashes and sizes of referenced existing parent evidence; none of it is
 copied, per the disk-space rule in `AGENTS.md`.
+
+## 2026-12-10 reviewer reopen (Gemini2) — fixes in this round
+
+Gemini2 verified the prior round's core disposition (PR #3399 merged head,
+CI-green, 13/13 source-inventory hashes, no scope cut/waiver) but reopened for
+three concrete defects, fixed here:
+
+| Finding | What was wrong | Fix applied |
+| --- | --- | --- |
+| F1 (P0) — pre-merge `resolved_parent_*` metadata missing | Merging this helper without `resolved_parent_status` defaults the parent to `todo` (`ai_status.py:1173-1176,1203-1254`), overwriting `blocked`/`waiting_for=Codex2`; `github_bus.py:578-611` could create/ready a PR and auto-merge before Supervisor persists metadata | No re-`handoff` to review this round. This helper is held `blocked` via `system-block` below until a genuine Supervisor session runs the "Guarded parent writes" commands and this owner reads both tasks back |
+| F2 (P1) — literal placeholder in `supervisor-request.json` | `.local/pax-native-3ds-payment-methods-planning-20261209/supervisor-request.json:8` had the literal string `"<same exact parent_next string above>"` for `resolved_parent_next`, which the documented Supervisor command would have persisted verbatim onto the parent's `next` | `helper_metadata.resolved_parent_next` now set to the full `parent_next` string via `jq '.helper_metadata.resolved_parent_next = .parent_next'`; verified `jq -e '.helper_metadata.resolved_parent_next == .parent_next'` → `true` (1,771 chars, within the 4,000-char handoff limit) |
+| F3 (P2) — factual inaccuracies | (1) "approved, merged, CI-green implementation" did not flag that Codex2's approval is bound to `2231e2c3b7`, not the merged head; (2) "payment-methods screen status injection" mischaracterized the diff (that computed value already existed in `2231e2c3b7`); (3) said Codex2 "updates `candidate_sha`/`ci_status`/`ci_run_url`" when `approve` only records `REVIEWED_SHA` (`skills/candidate-lifecycle.md:17-18`) | Corrected the "Decision and boundary" section and step 1 of "Concrete next step" above with the actual `git diff 2231e2c3b7..886eb4191` content (cold-start routing in `+native-intent.ts`; `useState`/`useEffect` + `readReturnStatus()` + `setEcpayReturnStatus(null)` on bind/delete in `payment-methods-screen.tsx`) and clarified that bus-field reconciliation needs Supervisor/bus coordination alongside, not instead of, Codex2's review |
+
+No source file was edited; no product/dev/preview/browser/E2E/Compose
+service was started on this VM. Diff verification command used:
+`git diff 2231e2c3b78798f620d2e9ac5991c52f31682815 886eb4191410a4ca6f4688f736402fe6bb9d16e8 -- apps/passenger-app/app/+native-intent.ts apps/passenger-app-web/components/payment/payment-methods-screen.tsx`.
