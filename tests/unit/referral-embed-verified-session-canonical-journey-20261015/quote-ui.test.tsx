@@ -55,6 +55,10 @@ const context = {
   },
   issues: [],
   fallbackEntry: null,
+  // This file exercises quote/booking wiring, not the no-session-data
+  // prefill behavior (covered by referral-embed-no-hardcoded-resident-data),
+  // so it keeps demo mode on to get a populated starting form.
+  demoTrip: true,
 };
 let root: Root | undefined;
 afterEach(() => {
