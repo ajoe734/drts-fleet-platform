@@ -307,6 +307,19 @@ describe("GET /api/tenant/integration-governance/readiness", () => {
       "req-readiness-reports-create",
       tenantId,
     );
+
+    // Immediately after creation (before the microtask that runs the job
+    // completes), the job is "queued" -- in progress, not failed. This must
+    // report "partial", not "blocked": nothing has actually gone wrong yet.
+    const pending = await controller.getTenantIntegrationReadiness(
+      null,
+      tenantId,
+      "req-readiness-reports-pending",
+    );
+    expect(findItem(pending.data.items, "reports")).toMatchObject({
+      status: "partial",
+    });
+
     await flushBackgroundWork();
 
     const after = await controller.getTenantIntegrationReadiness(

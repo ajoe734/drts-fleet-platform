@@ -2619,6 +2619,14 @@ export class TenantPartnerController {
 
     const completed = reportJobs.filter((job) => job.status === "completed");
     if (completed.length === 0) {
+      const unresolved = reportJobs.some(
+        (job) => job.status === "failed" || job.status === "expired",
+      );
+      if (!unresolved) {
+        // Jobs exist but are still pending/queued/running; nothing has
+        // failed or expired yet, so this is in-progress, not blocked.
+        return { subSystem: "reports", status: "partial" };
+      }
       return {
         subSystem: "reports",
         status: "blocked",
