@@ -4,6 +4,8 @@ import { JwtAuthService } from "../../src/common/auth/jwt-auth.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import type { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
 import type { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
+import { TenantsService } from "../../src/modules/platform-admin/tenants.service";
+import { ReportingFilingService } from "../../src/modules/reporting-filing/reporting-filing.service";
 import type {
   IdentityContext,
   TenantIntegrationReadinessItem,
@@ -11,6 +13,10 @@ import type {
 import { ApiRequestError } from "../../src/common/api-envelope";
 import { TenantPartnerController } from "../../src/modules/tenant-partner/tenant-partner.controller";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
+
+function flushBackgroundWork() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 /**
  * Q-TEN10: `/api/tenant/integration-governance/readiness` previously had no
@@ -244,5 +250,123 @@ describe("GET /api/tenant/integration-governance/readiness", () => {
     } catch (error) {
       expect(error).toBeInstanceOf(ApiRequestError);
     }
+  });
+
+  it("wires the real ReportingFilingModule.onModuleInit report-jobs registration so 'reports' reflects genuine report-job state instead of always being omitted", async () => {
+    const { controller, tenantPartnerService } = createController();
+    const tenantId = "tenant-readiness-reports-001";
+
+    const reportingFilingService = new ReportingFilingService(
+      new AuditNotificationService(),
+    );
+    // Mirrors reporting-filing.module.ts's onModuleInit registration
+    // verbatim (same provider call, same system identity shape) without
+    // importing the `.module.ts` file itself: importing it pulls in the
+    // full Nest `@Module({ imports: [...] })` graph, which transitively
+    // reaches notification-delivery's `nodemailer` import -- a package not
+    // installed in this sandboxed VM (pre-existing, unrelated to this fix;
+    // apps/api/tests/unit/reporting-filing.service.test.ts avoids the same
+    // trap by also only importing the service, not the module).
+    const reportJobsReadinessIdentity: IdentityContext = {
+      actorType: "system",
+      actorId: "tenant-integration-readiness",
+      realm: "system",
+      authMode: "bootstrap_headers",
+      roleFamilies: [],
+      roles: ["system_observability"],
+      scopes: ["reports:read"],
+      tenantId: null,
+      partnerId: null,
+      partnerProgramId: null,
+      partnerEntrySlug: null,
+      supportedExecutionModes: [
+        "discussion_planning",
+        "supervisor_managed_execution",
+      ],
+    };
+    tenantPartnerService.registerReportJobsProvider((readinessTenantId) =>
+      reportingFilingService.listReportJobs(
+        undefined,
+        reportJobsReadinessIdentity,
+        readinessTenantId,
+      ),
+    );
+
+    const before = await controller.getTenantIntegrationReadiness(
+      null,
+      tenantId,
+      "req-readiness-reports-before",
+    );
+    expect(findItem(before.data.items, "reports")).toMatchObject({
+      status: "not_provisioned",
+      nextAction: expect.objectContaining({ action: "create_report_job" }),
+    });
+
+    reportingFilingService.createReportJob(
+      { jobType: "revenue_summary", format: "csv" },
+      "req-readiness-reports-create",
+      tenantId,
+    );
+    await flushBackgroundWork();
+
+    const after = await controller.getTenantIntegrationReadiness(
+      null,
+      tenantId,
+      "req-readiness-reports-after",
+    );
+    expect(findItem(after.data.items, "reports")).toMatchObject({
+      status: "ready",
+    });
+
+    // A different tenant with no report jobs of its own must stay
+    // not_provisioned: the provider is tenant-scoped, not global.
+    const otherTenant = await controller.getTenantIntegrationReadiness(
+      null,
+      "tenant-readiness-reports-002",
+      "req-readiness-reports-other-tenant",
+    );
+    expect(findItem(otherTenant.data.items, "reports")).toMatchObject({
+      status: "not_provisioned",
+    });
+  });
+
+  it("wires the real PlatformAdminModule.onModuleInit tenant-modules registration so 'modules' reflects the real tenant's enabledModules instead of always being omitted", async () => {
+    const { controller, tenantPartnerService } = createController();
+
+    const tenantsService = new TenantsService(new AuditNotificationService());
+    // Mirrors platform-admin.module.ts's onModuleInit registration verbatim
+    // without importing the `.module.ts` file itself, for the same
+    // nodemailer-import-chain reason documented in the "reports" test above.
+    tenantPartnerService.registerTenantModulesProvider(
+      (readinessTenantId) =>
+        tenantsService.list().find((tenant) => tenant.id === readinessTenantId)
+          ?.enabledModules ?? [],
+    );
+
+    const created = await tenantsService.create({
+      name: "Readiness Modules Tenant",
+      code: "readiness-modules-001",
+      enabledModules: ["billing", "reporting"],
+    });
+
+    const response = await controller.getTenantIntegrationReadiness(
+      null,
+      created.id,
+      "req-readiness-modules-001",
+    );
+    expect(findItem(response.data.items, "modules")).toMatchObject({
+      status: "ready",
+    });
+
+    // A tenant platform-admin never registered (unknown to TenantsService)
+    // must report not_provisioned, not throw and not silently report ready.
+    const unknownTenant = await controller.getTenantIntegrationReadiness(
+      null,
+      "tenant-readiness-modules-unknown-001",
+      "req-readiness-modules-unknown",
+    );
+    expect(findItem(unknownTenant.data.items, "modules")).toMatchObject({
+      status: "not_provisioned",
+    });
   });
 });

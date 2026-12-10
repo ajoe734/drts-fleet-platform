@@ -2405,33 +2405,48 @@ export class TenantPartnerController {
   ) {
     const resolvedTenantId = this.requireTenantId(tenantId, identity);
 
-    const [apiKeys, webhookEndpoints, notificationPreferences, slaView, partnerEntries] =
-      await Promise.all([
-        Promise.resolve(
-          this.tenantPartnerService.listApiKeys(resolvedTenantId, identity),
+    const [
+      apiKeys,
+      webhookEndpoints,
+      notificationPreferences,
+      slaView,
+      reportJobs,
+      tenantModules,
+      partnerEntries,
+    ] = await Promise.all([
+      Promise.resolve(
+        this.tenantPartnerService.listApiKeys(resolvedTenantId, identity),
+      ),
+      Promise.resolve(
+        this.tenantPartnerService.listWebhookEndpoints(
+          resolvedTenantId,
+          identity,
         ),
-        Promise.resolve(
-          this.tenantPartnerService.listWebhookEndpoints(
-            resolvedTenantId,
-            identity,
-          ),
-        ),
-        Promise.resolve(
-          this.tenantPartnerService.getNotificationPreferences(
-            resolvedTenantId,
-          ),
-        ),
-        this.tenantPartnerService.getSlaProfileViewFromPersistence(
+      ),
+      Promise.resolve(
+        this.tenantPartnerService.getNotificationPreferences(resolvedTenantId),
+      ),
+      this.tenantPartnerService.getSlaProfileViewFromPersistence(
+        resolvedTenantId,
+      ),
+      Promise.resolve(
+        this.tenantPartnerService.listReportJobsForReadiness(resolvedTenantId),
+      ),
+      Promise.resolve(
+        this.tenantPartnerService.listTenantModulesForReadiness(
           resolvedTenantId,
         ),
-        this.tenantPartnerService.listPlatformPartnerEntriesFromPersistence(),
-      ]);
+      ),
+      this.tenantPartnerService.listPlatformPartnerEntriesFromPersistence(),
+    ]);
 
     const items: TenantIntegrationReadinessItem[] = [
       this.buildApiKeyReadinessItem(apiKeys),
       this.buildWebhookReadinessItem(webhookEndpoints),
       this.buildNotificationReadinessItem(notificationPreferences),
       this.buildSlaReadinessItem(slaView),
+      this.buildReportJobsReadinessItem(reportJobs),
+      this.buildTenantModulesReadinessItem(tenantModules),
       this.buildPartnerEntryReadinessItem(partnerEntries, resolvedTenantId),
     ];
 
@@ -2450,7 +2465,11 @@ export class TenantPartnerController {
       return {
         subSystem: "api_keys",
         status: "not_provisioned",
-        nextAction: { action: "issue_api_key", enabled: true, riskLevel: "medium" },
+        nextAction: {
+          action: "issue_api_key",
+          enabled: true,
+          riskLevel: "medium",
+        },
       };
     }
 
@@ -2464,7 +2483,11 @@ export class TenantPartnerController {
       return {
         subSystem: "api_keys",
         status: "blocked",
-        nextAction: { action: "issue_api_key", enabled: true, riskLevel: "medium" },
+        nextAction: {
+          action: "issue_api_key",
+          enabled: true,
+          riskLevel: "medium",
+        },
       };
     }
 
@@ -2525,9 +2548,7 @@ export class TenantPartnerController {
   }
 
   private buildNotificationReadinessItem(
-    preferences: ReturnType<
-      TenantPartnerService["getNotificationPreferences"]
-    >,
+    preferences: ReturnType<TenantPartnerService["getNotificationPreferences"]>,
   ): TenantIntegrationReadinessItem {
     const subscriptions = preferences.subscriptions;
     if (subscriptions.length === 0) {
@@ -2579,6 +2600,52 @@ export class TenantPartnerController {
     }
 
     return { subSystem: "sla", status: "ready" };
+  }
+
+  private buildReportJobsReadinessItem(
+    reportJobs: ReturnType<TenantPartnerService["listReportJobsForReadiness"]>,
+  ): TenantIntegrationReadinessItem {
+    if (reportJobs.length === 0) {
+      return {
+        subSystem: "reports",
+        status: "not_provisioned",
+        nextAction: {
+          action: "create_report_job",
+          enabled: true,
+          riskLevel: "low",
+        },
+      };
+    }
+
+    const completed = reportJobs.filter((job) => job.status === "completed");
+    if (completed.length === 0) {
+      return {
+        subSystem: "reports",
+        status: "blocked",
+        nextAction: {
+          action: "create_report_job",
+          enabled: true,
+          riskLevel: "low",
+        },
+      };
+    }
+
+    const degraded = reportJobs.some(
+      (job) => job.status === "failed" || job.status === "expired",
+    );
+    return { subSystem: "reports", status: degraded ? "partial" : "ready" };
+  }
+
+  private buildTenantModulesReadinessItem(
+    tenantModules: ReturnType<
+      TenantPartnerService["listTenantModulesForReadiness"]
+    >,
+  ): TenantIntegrationReadinessItem {
+    if (tenantModules.length === 0) {
+      return { subSystem: "modules", status: "not_provisioned" };
+    }
+
+    return { subSystem: "modules", status: "ready" };
   }
 
   private buildPartnerEntryReadinessItem(

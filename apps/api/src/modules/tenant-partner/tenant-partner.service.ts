@@ -146,6 +146,8 @@ import type {
   PartnerNotificationFailureReason,
   PartnerPassengerNotificationTestWirePayload,
   PartnerPassengerNotificationWirePayload,
+  PlatformTenantModule,
+  ReportJobRecord,
 } from "@drts/contracts";
 import {
   PLATFORM_CURRENCY,
@@ -452,6 +454,12 @@ type PartnerEligibilityExecutionResult = {
 };
 
 type OrderFeedProvider = () => OwnedOrderRecord[];
+
+type ReportJobsReadinessProvider = (tenantId: string) => ReportJobRecord[];
+
+type TenantModulesReadinessProvider = (
+  tenantId: string,
+) => PlatformTenantModule[];
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -1426,6 +1434,11 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
 
   private orderFeedProvider: OrderFeedProvider = () => [];
 
+  private reportJobsReadinessProvider: ReportJobsReadinessProvider = () => [];
+
+  private tenantModulesReadinessProvider: TenantModulesReadinessProvider =
+    () => [];
+
   private userRoles = USER_ROLE_SEED.map((userRole) =>
     this.cloneUserRole(userRole),
   );
@@ -1857,6 +1870,22 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
 
   registerOrderFeedProvider(provider: OrderFeedProvider) {
     this.orderFeedProvider = provider;
+  }
+
+  registerReportJobsProvider(provider: ReportJobsReadinessProvider) {
+    this.reportJobsReadinessProvider = provider;
+  }
+
+  registerTenantModulesProvider(provider: TenantModulesReadinessProvider) {
+    this.tenantModulesReadinessProvider = provider;
+  }
+
+  listReportJobsForReadiness(tenantId: string): ReportJobRecord[] {
+    return this.reportJobsReadinessProvider(tenantId);
+  }
+
+  listTenantModulesForReadiness(tenantId: string): PlatformTenantModule[] {
+    return this.tenantModulesReadinessProvider(tenantId);
   }
 
   isPersistenceEnabled() {
