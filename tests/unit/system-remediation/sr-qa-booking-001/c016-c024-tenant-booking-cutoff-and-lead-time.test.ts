@@ -6,6 +6,10 @@ import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // SR-QA-BOOKING-001 / C016 + C024: 企業／租戶通道的建單時窗（過去日期／最短提前
 // 時間）與修改／取消 cutoff 驗收。
@@ -55,6 +59,11 @@ function createBookingCutoffHarness() {
     tenantPartnerService,
     undefined,
     serviceProductService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   return { service, tenantPartnerService, serviceProductService };
 }

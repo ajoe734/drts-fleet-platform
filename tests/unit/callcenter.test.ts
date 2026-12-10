@@ -28,7 +28,9 @@ function createFakeVoiceBookingRepository(fixture: FakeVoiceFixture) {
   return {
     isEnabled: () => true,
     findSessionByCallId: vi.fn(async () => fixture.session ?? null),
-    findActiveCreateIntent: vi.fn(async () => fixture.intent ?? null),
+    listSessionIntents: vi.fn(async () =>
+      fixture.intent ? [fixture.intent] : [],
+    ),
     findResourceScopeById: vi.fn(async () => fixture.resourceScope ?? null),
     findReceiptByActionKey: vi.fn(async () => fixture.receipt ?? null),
   } as unknown as VoiceBookingRepository;

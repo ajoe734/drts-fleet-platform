@@ -13,6 +13,13 @@ export interface VoiceCallbackIntent {
 
 export const CALLBACK_INTENT_STORAGE_KEY = "drts-voice-callback-pending-action";
 
+export function canDispatchCallbackAction(
+  liveHandoffActive: boolean,
+  action: VoiceCallbackOperation,
+): boolean {
+  return !liveHandoffActive || action === "cancel";
+}
+
 export function newVoiceCallbackIntent(
   taskId: string,
   action: VoiceCallbackOperation,

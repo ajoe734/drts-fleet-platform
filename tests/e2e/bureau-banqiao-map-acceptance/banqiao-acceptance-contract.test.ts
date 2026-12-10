@@ -1106,4 +1106,44 @@ describe("BUREAU-BANQIAO-HOSTED-MOCK-TILE-ACCEPTANCE-20261203 contract", () => {
     expect(acceptanceSpec).toContain('process.env.GITHUB_ACTIONS !== "true"');
     expect(sharedDevScript).toContain('env.GITHUB_ACTIONS !== "true"');
   });
+
+  it("avoids networkidle on SSE/auto-refresh Ops Console routes, refreshes driver heartbeat within 90s freshness window, and waits for pan center RSC commit", () => {
+    const acceptanceSpec = readFileSync(ACCEPTANCE_SPEC_PATH, "utf8");
+
+    // OpsShell opens persistent SSE (/control-plane-proxy/ops/dispatch-events) and
+    // /dispatch + /callcenter run 5s auto-refresh, so networkidle never settles
+    // (reproduced in hosted run 48001625599 job 147257883918).
+    expect(acceptanceSpec.match(/networkidle/g) ?? []).toEqual([]);
+
+    // Candidate location freshness window is 90s in RuntimeEligibilityEvaluator;
+    // the harness must refresh the Banqiao driver heartbeat before/during /dispatch zoom+pan.
+    expect(acceptanceSpec).toContain(
+      "async function refreshBanqiaoDriverHeartbeat",
+    );
+    const refreshCalls =
+      acceptanceSpec.match(/await refreshBanqiaoDriverHeartbeat\(/g) ?? [];
+    expect(refreshCalls.length).toBeGreaterThanOrEqual(4);
+
+    // Pan loop must explicitly wait for Next.js App Router RSC commit to update
+    // data-ops-map-center-lat/lng before reading afterLat/afterLng & tiles.
+    const panSectionStart = acceptanceSpec.indexOf(
+      "// 4-direction pan via real UI controls at zoom 8 and zoom 16",
+    );
+    const resetSectionStart = acceptanceSpec.indexOf(
+      "// Verify Reset Map UI link",
+    );
+    expect(panSectionStart).toBeGreaterThan(-1);
+    expect(resetSectionStart).toBeGreaterThan(panSectionStart);
+    const panSection = acceptanceSpec.slice(panSectionStart, resetSectionStart);
+    const waitForUrlIdx = panSection.indexOf("page.waitForURL(");
+    const centerPollIdx = panSection.search(/expect\s*\.poll\(/);
+    const afterLatIdx = panSection.indexOf("const afterLat =");
+    const waitForTilesIdx = panSection.indexOf("waitForMapTilesLoaded(");
+    expect(waitForUrlIdx).toBeGreaterThan(-1);
+    expect(centerPollIdx).toBeGreaterThan(waitForUrlIdx);
+    expect(afterLatIdx).toBeGreaterThan(centerPollIdx);
+    expect(waitForTilesIdx).toBeGreaterThan(afterLatIdx);
+    expect(panSection).toContain("data-ops-map-center-lat");
+    expect(panSection).toContain("data-ops-map-center-lng");
+  });
 });

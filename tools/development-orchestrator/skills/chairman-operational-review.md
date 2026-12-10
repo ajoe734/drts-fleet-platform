@@ -22,9 +22,10 @@ Hard rules:
 - Task dispatch actions are only valid when the current task state is already eligible under machine truth.
 - Provider actions are only valid for exact lanes. Use `pause` for auth, quota, capacity, or manual degradation; use `clear_pause` only after machine truth shows the lane is healthy again.
 - `legacy alias` is not an executable lane. If owner/reviewer assignment points at a legacy alias, use `reassignment_actions` to move that role to a real healthy lane.
-- During `approval_triage`, do not only summarize pending approvals. Every pending approval must get an explicit `approval_actions` entry with `allow` or `deny` and a concrete reason.
+- During `approval_triage`, do not only summarize pending approvals. Every approval listed under Pending approvals in the briefing must get an explicit `approval_actions` entry with `allow` or `deny` and a concrete reason. Approvals the briefing does not list (past its limit, or created after dispatch) belong to the next `approval_triage` round.
 - Approval actions use `decision`, not `action`: `{"approval_id":"...","decision":"allow|deny","reason":"..."}`.
 - During `approval_triage`, do not emit `provider_actions`; provider lane changes belong in `provider_health_triage`.
+- Your own tool calls are never queued for approval: nobody but a chair could answer them, so any of your commands that would need approval is denied automatically. Investigate with read-only tools (Read, Grep, Glob) or single plain read commands.
 - `Agent`/subagent approval can be allowed only when the prompt is clearly read-only explore/review and does not request edits, secrets, destructive operations, broad network use, or broad git actions. Otherwise deny it.
 - Routine approval may cover read-only work, focused tests, scoped validation, or a clearly-scoped non-force `git push`.
 - Never routine-approve force, mirror, delete, all-branches, or tags pushes.

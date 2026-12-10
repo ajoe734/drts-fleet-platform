@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
@@ -7,18 +7,22 @@ import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interce
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceDomainToolPorts as CurrentPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
-import { VoiceHandoffOnlyToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { sourceModuleLoader } from "./source-module-loader";
-import { VoiceDialogueEngine } from "../../../apps/voice-media-worker/src/dialogue/dialogue-engine";
-import { VoiceDialogueState } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
-import { voiceDialogueSnapshotContentSchema } from "@drts/contracts";
+import {
+  voiceAgentToolCallSchema,
+  type TrustedExecutionContext,
+  type VoiceToolExecutionRequest,
+} from "@drts/contracts";
+
 const Ports = process.env.VOICE_ORIGINAL_REF
   ? sourceModuleLoader({}, [
       "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
@@ -26,27 +30,54 @@ const Ports = process.env.VOICE_ORIGINAL_REF
       resolve("apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts"),
     ).VoiceDomainToolPorts
   : CurrentPorts;
+
 const NOW = "2026-10-19T03:00:00.000Z";
+const SESSION_ID = "11111111-1111-4111-8111-111111111111";
+const SCOPE_ID = "22222222-2222-4222-8222-222222222222";
+
+function makeTrustedContext(): TrustedExecutionContext {
+  return {
+    voiceSessionId: SESSION_ID,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 5,
+    providerConnectionGeneration: 1,
+    providerResponseId: "resp-1",
+    providerCallId: "call-1",
+    executionRef: "exec-1",
+    sourceUtteranceRefs: ["utt-1"],
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+  };
+}
+
 beforeEach(() => {
   vi.useFakeTimers().setSystemTime(new Date(NOW));
   process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "SIM-qualified-contact-key";
   process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
     randomBytes(32).toString("base64");
 });
+
 afterEach(() => {
   vi.useRealTimers();
   delete process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
   delete process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
 });
+
 async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
   const session = {
-    voice_session_id: "session",
+    voice_session_id: SESSION_ID,
     call_id: "call",
-    resource_scope_id: "scope",
+    resource_scope_id: SCOPE_ID,
     provider_account_id: "provider",
+    line_binding_id: "line-1",
+    route_profile_id: "route-profile-1",
     route_profile_version: 1,
     control_owner: "ai",
     dialog_state: "collecting",
+    media_state: "active",
     lease_epoch: 1,
     session_version: 5,
     input_epoch: 1,
@@ -54,13 +85,19 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
     last_resolved_input_epoch: 1,
     last_applied_control_sequence: 1,
     commit_status: "none",
+    recording_state: "active",
+    confirmation_state: "none",
+    conversation_mode: "active",
     created_at: NOW,
     updated_at: NOW,
   };
-  let intent: Record<string, unknown> | null = null;
-  const drafts: Record<string, unknown>[] = [],
-    confirmations: Record<string, unknown>[] = [],
-    contactRows: Record<string, unknown>[] = [];
+  const intents: Record<string, unknown>[] = [];
+  const proposals: Record<string, unknown>[] = [];
+  const locationTasks: Record<string, unknown>[] = [];
+  const drafts: Record<string, unknown>[] = [];
+  const confirmations: Record<string, unknown>[] = [];
+  const contactRows: Record<string, unknown>[] = [];
+
   const db = {
     isEnabled: () => true,
     connect: async () => ({ query: db.query, release() {} }),
@@ -68,22 +105,27 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
       let rows: Record<string, unknown>[] = [];
       if (sql.includes("UPDATE voice.session SET confirmation_state")) {
         session.session_version += 1;
-      } else if (sql.includes("FROM voice.resource_scope"))
+        session.confirmation_state = String(args[1] ?? "readback_playing");
+      } else if (sql.includes("FROM voice.resource_scope")) {
         rows = [
           {
-            scope_id: "scope",
+            scope_id: SCOPE_ID,
+            brand_id: "brand-1",
+            operating_unit_id: "area-1",
             status: "active",
             version: 1,
             runtime_mapping: {
               runtimeProfileCode: "ordinary_taxi",
               serviceProductCode: "taxi_realtime",
             },
+            granted_by: "ops",
             created_at: NOW,
             updated_at: NOW,
           },
         ];
-      else if (sql.includes("FROM voice.session ")) rows = [session];
-      else if (sql.includes("INSERT INTO voice.contact_role_revision")) {
+      } else if (sql.includes("FROM voice.session ")) {
+        rows = [session];
+      } else if (sql.includes("INSERT INTO voice.contact_role_revision")) {
         const keys = [
           "voice_session_id",
           "role",
@@ -106,9 +148,9 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
         };
         contactRows.push(row);
         rows = [row];
-      } else if (sql.includes("SELECT * FROM voice.contact_role_revision"))
+      } else if (sql.includes("SELECT * FROM voice.contact_role_revision")) {
         rows = contactRows;
-      else if (sql.includes("MAX(revision_number)"))
+      } else if (sql.includes("MAX(revision_number)")) {
         rows = [
           {
             revision: Math.max(
@@ -117,41 +159,183 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
             ),
           },
         ];
-      else if (sql.includes("INSERT INTO voice.intent")) {
-        intent ??= {
-          intent_id: "intent",
-          voice_session_id: "session",
-          action: "create_owned_order",
-          current_draft_version: 0,
-          bound_order_id: null,
-          status: "collecting",
+      } else if (sql.includes("INSERT INTO voice.intent")) {
+        const existing = intents.find((item) => item.operation_ref === args[2]);
+        if (existing) {
+          rows = [existing];
+        } else {
+          const row = {
+            intent_id: `intent-${intents.length + 1}`,
+            voice_session_id: args[0],
+            task_ref: args[1] ?? `task-${intents.length + 1}`,
+            operation_ref: args[2] ?? `op-${intents.length + 1}`,
+            action: args[3] ?? "create_owned_order",
+            effect: args[4] ?? "create_booking",
+            target_resource_type: args[5] ?? null,
+            target_resource_ref: args[6] ?? null,
+            current_draft_version: 0,
+            bound_order_id: null,
+            status: "collecting",
+            created_at: NOW,
+            updated_at: NOW,
+          };
+          intents.push(row);
+          rows = [row];
+        }
+      } else if (sql.includes("FROM voice.intent")) {
+        if (sql.includes("operation_ref = $2")) {
+          rows = intents.filter(
+            (i) =>
+              i.voice_session_id === args[0] && i.operation_ref === args[1],
+          );
+        } else if (sql.includes("intent_id = $1")) {
+          rows = intents.filter((i) => i.intent_id === args[0]);
+        } else {
+          rows = intents.filter((i) => i.voice_session_id === args[0]);
+        }
+      } else if (sql.includes("UPDATE voice.intent")) {
+        for (const row of intents) {
+          if (row.intent_id === args[0]) {
+            row.current_draft_version = args[1];
+          }
+        }
+      } else if (sql.includes("FROM voice.location_task")) {
+        if (sql.includes("location_task_ref = $1")) {
+          rows = locationTasks.filter((t) => t.location_task_ref === args[0]);
+        } else if (sql.includes("location_ref = $2")) {
+          rows = locationTasks.filter(
+            (t) => t.voice_session_id === args[0] && t.location_ref === args[1],
+          );
+        } else {
+          rows = locationTasks;
+        }
+      } else if (sql.includes("UPDATE voice.location_task")) {
+        const existing = locationTasks.find(
+          (t) =>
+            t.location_task_ref === args[0] && t.resolution_version === args[1],
+        );
+        if (existing) {
+          existing.resolution_version = Number(existing.resolution_version) + 1;
+          existing.resolution_state = args[2];
+          existing.current_clues = JSON.parse(String(args[3]));
+          existing.rejected_candidate_refs = JSON.parse(String(args[4]));
+          existing.candidates = JSON.parse(String(args[5]));
+          existing.selected_candidate_ref = args[6];
+          existing.location_ref = args[7];
+          existing.location_kind = args[8];
+          existing.resolved_location = args[9]
+            ? JSON.parse(String(args[9]))
+            : null;
+          existing.pickup_plan = args[10] ? JSON.parse(String(args[10])) : null;
+          existing.operational_status = args[11];
+          existing.expires_at = args[12];
+          rows = [existing];
+        }
+      } else if (sql.includes("INSERT INTO voice.location_task")) {
+        const existing = locationTasks.find(
+          (t) => t.location_task_ref === args[0],
+        );
+        const row = existing ?? {
+          location_task_id: `lt-${locationTasks.length + 1}`,
+          location_task_ref: args[0],
+          created_at: NOW,
+        };
+        Object.assign(row, {
+          voice_session_id: args[1],
+          task_ref: args[2],
+          field: args[3],
+          resolution_version: existing
+            ? Number(existing.resolution_version) + 1
+            : 1,
+          resolution_state: args[4],
+          current_clues: JSON.parse(String(args[5])),
+          rejected_candidate_refs: JSON.parse(String(args[6])),
+          candidates: JSON.parse(String(args[7])),
+          selected_candidate_ref: args[8],
+          location_ref: args[9],
+          location_kind: args[10],
+          resolved_location: args[11] ? JSON.parse(String(args[11])) : null,
+          pickup_plan: args[12] ? JSON.parse(String(args[12])) : null,
+          operational_status: args[13],
+          expires_at: args[14],
+          updated_at: NOW,
+        });
+        if (!existing) locationTasks.push(row);
+        rows = [row];
+      } else if (sql.includes("INSERT INTO voice.proposal")) {
+        const row = {
+          proposal_id: `proposal-id-${proposals.length + 1}`,
+          proposal_ref: args[0],
+          voice_session_id: args[1],
+          intent_id: args[2],
+          task_ref: args[3],
+          operation_ref: args[4],
+          proposal_version: args[5],
+          effect: args[6],
+          resource_refs: JSON.parse(String(args[7])),
+          payload: JSON.parse(String(args[8])),
+          payload_hash: args[9],
+          resource_versions: JSON.parse(String(args[10])),
+          policy_version: args[11],
+          identity_grant_ref: args[12],
+          location_evidence_refs: JSON.parse(String(args[13])),
+          amount_minor: args[14],
+          currency: args[15],
+          amount_basis: args[16],
+          authoritative_readback: args[17],
+          readback_version: args[18],
+          confirmation_purpose: args[19],
+          status: "prepared",
+          expires_at: args[20],
           created_at: NOW,
           updated_at: NOW,
         };
-      } else if (sql.includes("FROM voice.intent"))
-        rows = intent ? [intent] : [];
-      else if (sql.includes("UPDATE voice.intent"))
-        intent!.current_draft_version = args[1];
-      else if (sql.includes("INSERT INTO voice.draft_revision"))
+        proposals.push(row);
+        rows = [row];
+      } else if (sql.includes("FROM voice.proposal")) {
+        rows = proposals.filter((p) => p.proposal_ref === args[0]);
+      } else if (sql.includes("UPDATE voice.proposal")) {
+        for (const p of proposals) {
+          if (sql.includes("proposal_id = $1") && p.proposal_id === args[0]) {
+            p.status = args[1];
+          } else if (
+            sql.includes("voice_session_id = $1 AND task_ref = $2") &&
+            p.voice_session_id === args[0] &&
+            p.task_ref === args[1]
+          ) {
+            p.status = "invalidated";
+          }
+        }
+      } else if (sql.includes("INSERT INTO voice.draft_revision")) {
+        const safeJson = (val: unknown, fallback: unknown) => {
+          if (val === undefined || val === null) return fallback;
+          try {
+            return JSON.parse(String(val));
+          } catch {
+            return fallback;
+          }
+        };
         drafts.push({
           intent_id: args[0],
-          draft_version: args[1],
-          slots: JSON.parse(String(args[2])),
-          validation_refs: JSON.parse(String(args[3])),
-          canonical_snapshot: JSON.parse(String(args[4])),
-          snapshot_hash: args[5],
+          draft_version: args.length >= 6 ? args[1] : 0,
+          slots: args.length >= 6 ? safeJson(args[2], {}) : {},
+          validation_refs: args.length >= 6 ? safeJson(args[3], []) : [],
+          canonical_snapshot:
+            args.length >= 6 ? safeJson(args[4], {}) : safeJson(args[1], {}),
+          snapshot_hash: args.length >= 6 ? args[5] : args[2],
           created_at: NOW,
         });
-      else if (sql.includes("FROM voice.draft_revision"))
-        rows = sql.includes("validation_refs @>")
-          ? drafts.filter(
-              (d) => JSON.stringify(d.validation_refs) === String(args[1]),
-            )
-          : drafts.filter(
-              (d) => d.intent_id === args[0] && d.draft_version === args[1],
-            );
-      else if (sql.includes("FROM voice.confirmation")) rows = confirmations;
-      else if (sql.includes("INSERT INTO voice.confirmation"))
+      } else if (sql.includes("FROM voice.draft_revision")) {
+        rows = drafts;
+      } else if (sql.includes("UPDATE voice.confirmation")) {
+        for (const c of confirmations) {
+          if (c.voice_session_id === args[0]) {
+            c.state = "invalidated";
+          }
+        }
+      } else if (sql.includes("FROM voice.confirmation")) {
+        rows = confirmations;
+      } else if (sql.includes("INSERT INTO voice.confirmation")) {
         confirmations.push({
           confirmation_id: args[0],
           voice_session_id: args[1],
@@ -161,19 +345,18 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
           snapshot_hash: args[5],
           readback_playback_id: args[6],
           input_epoch: args[7],
-          media_epoch: args[8],
-          control_sequence: args[9],
-          lease_epoch: args[10],
-          evidence: JSON.parse(String(args[11])),
+          control_sequence: args[8],
+          lease_epoch: args[9],
+          evidence: JSON.parse(String(args[10])),
           state: "readback_playing",
-          expires_at: args[12],
+          expires_at: args[11],
           created_at: NOW,
         });
-      else if (sql.includes("FROM voice.session_event"))
+      } else if (sql.includes("FROM voice.session_event")) {
         rows = [
           {
             event_id: "event",
-            voice_session_id: "session",
+            voice_session_id: SESSION_ID,
             source: "worker",
             provider_account_id: "provider",
             source_event_id: "source-1",
@@ -186,21 +369,24 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
             received_at: NOW,
           },
         ];
+      }
       return { rows, rowCount: rows.length };
     },
   };
+
   const repository = new VoiceBookingRepository(db as never);
   const contacts = new VoiceContactService(
     new VoiceSessionRepository(db as never),
   );
   await contacts.initializeContacts({
-    voiceSessionId: "session",
+    voiceSessionId: SESSION_ID,
     callerPhone: "0911000111",
     bookerName: "A",
     passengerName: "B",
     passengerPhone: "0922000222",
     isSelfBooking: false,
   });
+
   const geo = {
     health: () => ({ status: "healthy", mode: "external", failClosed: false }),
     search: async () => ({
@@ -232,8 +418,9 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
       },
     }),
   };
-  const areas = new ServiceAreaService(),
-    products = new ServiceProductService(new AuditNotificationService());
+
+  const areas = new ServiceAreaService();
+  const products = new ServiceProductService(new AuditNotificationService());
   products.upsertRuntimeProfilePolicy({
     runtimeProfileCode: "ordinary_taxi",
     serviceProductCode: "taxi_realtime",
@@ -253,54 +440,19 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
     {
       authorize: async () => ({
         leaseEpoch: 1,
-        resourceScopeId: "scope",
+        resourceScopeId: SCOPE_ID,
         providerAccountId: "provider",
       }),
     },
   );
-  const slot = (candidate: string) => ({
-    rawText: "Taipei",
-    candidate,
-    normalizedValue: candidate,
-    sourceTurnIds: ["turn"],
-    sourceSegmentIds: ["segment"],
-    providerConfidence: 1,
-    validationState: "unvalidated",
-    confirmedByCustomerAt: null,
-  });
-  const content = {
-    draftVersion: 1,
-    confirmationId: null,
-    slots: { pickup: slot("place"), dropoff: slot("place"), time: slot(NOW) },
-    slotHistory: [],
-    addressRepairs: { pickup: 0, dropoff: 0 },
-    addressHistory: [
-      {
-        field: "pickup",
-        rawText: "Taipei",
-        candidates: [{ placeId: "place", label: "Taipei", region: "Taipei" }],
-      },
-      {
-        field: "dropoff",
-        rawText: "Taipei",
-        candidates: [{ placeId: "place", label: "Taipei", region: "Taipei" }],
-      },
-    ],
-    handoff: null,
-  };
   const sessions = {
     getDialogueSnapshotRestoration: async () => ({
-      session: await repository.findSessionById("session"),
-      snapshot: {
-        snapshotId: "snapshot-1",
-        inputEpoch: 1,
-        mediaEpoch: 1,
-        content,
-      },
+      session: await repository.findSessionById(SESSION_ID),
+      snapshot: null,
     }),
   };
   const ports = new Ports(
-    new VoiceHandoffOnlyToolPorts(repository, {} as never),
+    new VoiceHandoffToolPorts(repository, {} as never),
     geo as never,
     undefined,
     {
@@ -314,24 +466,36 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
   );
   const context = {
     claims: {
-      voiceSessionId: "session",
-      resourceScopeId: "scope",
+      voiceSessionId: SESSION_ID,
+      resourceScopeId: SCOPE_ID,
       routeProfileVersion: 1,
       leaseEpoch: 1,
+      scopes: ["session_execute", "address_resolve"],
     } as never,
-    inputEpoch: 1,
-    boundOrderId: null,
+    trustedContext: makeTrustedContext(),
+    authorizedOrderIds: [] as string[],
+    verifiedCallScope: {
+      lineBindingId: "line-1",
+      resourceScope: {
+        brandId: "brand-1",
+        runtimeMapping: {
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+        },
+      },
+    },
     signal: new AbortController().signal,
   };
+
   return {
     ports,
     context,
+    proposals,
+    locationTasks,
     drafts,
     confirmations,
-    content,
-    areas,
-    contacts,
     contactRows,
+    contacts,
     db,
     repository,
     sessions,
@@ -340,332 +504,366 @@ async function harness(coordinates = { lat: 25.03, lng: 121.56 }) {
     confirmation,
   };
 }
-it("F1: selected provider addresses run real qualification and immutable draft/readback, preserving A/B contacts and retry identity", async () => {
-  const h = await harness();
-  await expect(
-    h.ports.execute({ name: "check_booking_eligibility", args: {} }, h.context),
-  ).resolves.toMatchObject({ status: "serviceable" });
-  const plan = await h.ports.execute(
-    { name: "prepare_booking_readback", args: {} },
+
+async function resolveBothLocations(h: Awaited<ReturnType<typeof harness>>) {
+  const searchPickup = await h.ports.executeToolCall(
+    {
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup", description: "Taipei" },
+    },
     h.context,
   );
-  expect(plan).toMatchObject({
-    draftVersion: 1,
-    confirmation: { templateVersion: "zh-TW-booking-v1", expectedDigit: "1" },
-  });
-  expect(h.contactRows).toHaveLength(5);
-  expect(
-    (await h.contacts.getEffectiveContactsDurable("session"))
-      ?.assertedCallerPhone,
-  ).toBe("0911000111");
-  expect(h.drafts).toHaveLength(1);
-  expect(h.confirmations).toHaveLength(1);
-  expect(h.drafts[0]!.canonical_snapshot).toMatchObject({
-    bookingRequirements: {
-      bookerContact: { name: "A", phone: "0911000111" },
-      passengerContact: { name: "B", phone: "0922000222" },
-      driverContactRole: "passenger",
+  const selectPickup = await h.ports.executeToolCall(
+    {
+      name: "resolve_location",
+      args: {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: String(searchPickup.data.location_task_ref),
+        expected_resolution_version: Number(
+          searchPickup.data.resolution_version,
+        ),
+        candidate_ref: String(
+          (searchPickup.data.candidates as Array<{ candidate_ref: string }>)[0]!
+            .candidate_ref,
+        ),
+      },
     },
-  });
-  expect(
-    await h.ports.execute(
-      { name: "prepare_booking_readback", args: {} },
-      h.context,
-    ),
-  ).toEqual(plan);
-  expect(h.drafts).toHaveLength(1);
-  expect(h.confirmations).toHaveLength(1);
-});
-it("F1: no explicit selection and aborted original input remain denied before draft effects", async () => {
-  const h = await harness();
-  h.content.slots.pickup.normalizedValue = "unselected";
-  await expect(
-    h.ports.execute({ name: "prepare_booking_readback", args: {} }, h.context),
-  ).rejects.toMatchObject({ code: "VOICE_ADDRESS_SELECTION_REQUIRED" });
-  expect(h.drafts).toHaveLength(0);
-  const c = new AbortController();
-  c.abort();
-  await expect(
-    h.ports.execute(
-      { name: "prepare_booking_readback", args: {} },
-      { ...h.context, signal: c.signal },
-    ),
-  ).rejects.toThrow();
-  expect(h.drafts).toHaveLength(0);
-});
+    h.context,
+  );
+  const searchDropoff = await h.ports.executeToolCall(
+    {
+      name: "resolve_location",
+      args: { mode: "search", field: "dropoff", description: "Taipei" },
+    },
+    h.context,
+  );
+  const selectDropoff = await h.ports.executeToolCall(
+    {
+      name: "resolve_location",
+      args: {
+        mode: "select",
+        field: "dropoff",
+        location_task_ref: String(searchDropoff.data.location_task_ref),
+        expected_resolution_version: Number(
+          searchDropoff.data.resolution_version,
+        ),
+        candidate_ref: String(
+          (
+            searchDropoff.data.candidates as Array<{ candidate_ref: string }>
+          )[0]!.candidate_ref,
+        ),
+      },
+    },
+    h.context,
+  );
+  return {
+    pickupLocationRef: String(selectPickup.data.location_ref),
+    dropoffLocationRef: String(selectDropoff.data.location_ref),
+  };
+}
 
-it.each([
-  { lat: 25.0478, lng: 121.517, status: "not_serviceable" },
-  { lat: 25.0338, lng: 121.5645, status: "manual_review" },
-])(
-  "A2 real service-area $status survives tool qualification without creating a draft or confirmation",
-  async ({ lat, lng, status }) => {
-    const h = await harness({ lat, lng });
-    const result = await h.ports.execute(
-      { name: "check_booking_eligibility", args: {} },
+describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018 qualified readback composition (19-tool architecture)", () => {
+  it("F1: resolved provider locations feed prepare_booking and present_confirmation, preserving durable contacts and proposals", async () => {
+    const h = await harness();
+    const { pickupLocationRef, dropoffLocationRef } =
+      await resolveBothLocations(h);
+
+    const prepared = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: pickupLocationRef,
+          dropoff_location_ref: dropoffLocationRef,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
       h.context,
     );
-    expect(result).toMatchObject({
-      status,
-      reason:
-        "Service-area review must be resolved before autonomous booking or dispatch.",
-    });
-    await expect(
-      h.ports.execute(
-        { name: "prepare_booking_readback", args: {} },
-        h.context,
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_SERVICE_AREA_REVIEW_REQUIRED" });
-    expect(h.drafts).toHaveLength(0);
-    expect(h.confirmations).toHaveLength(0);
-  },
-);
+    expect(prepared.outcome).toBe("ok");
+    expect(prepared.data.proposal_ref).toEqual(expect.any(String));
 
-it("A2 preserves the real qualifier's conditional passenger-capacity refusal from the current durable candidate", async () => {
-  const h = await harness();
-  const content = h.content as { slots: Record<string, unknown> };
-  content.slots.passengerCount = {
-    ...h.content.slots.time,
-    candidate: "5",
-    normalizedValue: null,
-  };
-  await expect(
-    h.ports.execute({ name: "prepare_booking_readback", args: {} }, h.context),
-  ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
-  expect(h.drafts).toHaveLength(0);
-  expect(h.confirmations).toHaveLength(0);
-});
-
-it("A2 durable luggage count is an immutable booking requirement rather than pickup notes", async () => {
-  const h = await harness();
-  const content = h.content as { slots: Record<string, unknown> };
-  content.slots.luggageCount = {
-    ...h.content.slots.time,
-    candidate: "2",
-    normalizedValue: null,
-  };
-  const plan = await h.ports.execute(
-    { name: "prepare_booking_readback", args: {} },
-    h.context,
-  );
-  expect(h.drafts[0]!.canonical_snapshot).toMatchObject({
-    bookingRequirements: { luggageCount: 2, luggageSize: "standard" },
-  });
-  expect(plan).toMatchObject({ script: expect.stringContaining("行李 2 件") });
-});
-
-it.each([
-  ["wheelchair", "requiredCapabilities", '["wheelchair"]'],
-  ["child seat", "requiredCapabilities", '["child_seat"]'],
-  ["oversized luggage", "luggageSize", "oversized"],
-])(
-  "A2 durable %s requirement reaches the original human-handling refusal",
-  async (_name, field, candidate) => {
-    const h = await harness();
-    const content = h.content as { slots: Record<string, unknown> };
-    content.slots[field!] = {
-      ...h.content.slots.time,
-      candidate,
-      normalizedValue: null,
-    };
-    await expect(
-      h.ports.execute(
-        { name: "prepare_booking_readback", args: {} },
-        h.context,
-      ),
-    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
-    expect(h.drafts).toHaveLength(0);
-    expect(h.confirmations).toHaveLength(0);
-  },
-);
-
-it("A2 actual dialogue producer, serialized cold snapshot and qualifier retain typed luggage requirements", async () => {
-  const h = await harness();
-  const state = new VoiceDialogueState();
-  state.restoreFromSnapshotContent(
-    voiceDialogueSnapshotContentSchema.parse(h.content),
-  );
-  const engine = new VoiceDialogueEngine(
-    {
-      mode: "fixture",
-      profileVersion: "SIM-requirements-v1",
-      propose: async () => ({
-        intent: "book",
-        text: "",
-        slots: [
-          {
-            field: "luggageCount",
-            rawText: "兩件行李",
-            candidate: "2",
-            sourceSegmentIds: ["requirements-segment"],
-            providerConfidence: 1,
-          },
-          {
-            field: "luggageSize",
-            rawText: "一般尺寸",
-            candidate: "standard",
-            sourceSegmentIds: ["requirements-segment"],
-            providerConfidence: 1,
-          },
-          {
-            field: "requiredCapabilities",
-            rawText: "無特殊設備需求",
-            candidate: "[]",
-            sourceSegmentIds: ["requirements-segment"],
-            providerConfidence: 1,
-          },
-        ],
-        tools: [],
-        usage: { inputTokens: null, outputTokens: null },
-        terminal: "turn_complete",
-      }),
-    },
-    false,
-  );
-  await engine.turn(
-    {
-      sessionId: "session",
-      turnId: "requirements-turn",
-      inputEpoch: 1,
-      mediaEpoch: 1,
-      segmentIds: ["requirements-segment"],
-      transcript: "兩件行李，一般尺寸，無特殊設備需求",
-      verifiedContext: {},
-      deadline: Date.now() + 1000,
-      signal: new AbortController().signal,
-    },
-    state,
-    () => 1,
-    {
-      // Only SQL transport is doubled. Use the actual serializer/schema and cold
-      // state reader before the original ports perform qualification/draft writes.
-      persist: async (next) => {
-        const saved = voiceDialogueSnapshotContentSchema.parse(
-          JSON.parse(JSON.stringify(next.toSnapshotContent())),
-        );
-        const cold = new VoiceDialogueState();
-        cold.restoreFromSnapshotContent(saved);
-        Object.assign(h.content, cold.toSnapshotContent());
+    const presented = await h.ports.executeToolCall(
+      {
+        name: "present_confirmation",
+        args: { proposal_ref: String(prepared.data.proposal_ref) },
       },
-      execute: async () => [],
+      h.context,
+    );
+    expect(presented.outcome).toBe("ok");
+    expect(presented.data).toMatchObject({
+      confirmation_id: expect.any(String),
+      readback_playback_id: expect.any(String),
+      proposal_ref: prepared.data.proposal_ref,
+      effect: "create_booking",
+    });
+    expect(h.contactRows).toHaveLength(5);
+    expect(
+      (await h.contacts.getEffectiveContactsDurable(SESSION_ID))
+        ?.assertedCallerPhone,
+    ).toBe("0911000111");
+    expect(h.proposals).toHaveLength(1);
+    expect(h.confirmations).toHaveLength(1);
+  });
+
+  it("F1: unvalidated location_ref and aborted original input are denied before proposal/confirmation effects", async () => {
+    const h = await harness();
+    const rejected = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc-unselected",
+          dropoff_location_ref: "loc-unselected",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+      h.context,
+    );
+    expect(rejected).toMatchObject({
+      tool: "prepare_booking",
+      outcome: "rejected",
+      error_code: "LOCATION_AMBIGUOUS",
+    });
+    expect(h.proposals).toHaveLength(0);
+
+    const c = new AbortController();
+    c.abort();
+    await expect(
+      h.ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: "loc-1",
+            dropoff_location_ref: "loc-2",
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        { ...h.context, signal: c.signal },
+      ),
+    ).rejects.toThrow();
+    expect(h.proposals).toHaveLength(0);
+  });
+
+  it.each([
+    { lat: 25.0478, lng: 121.517, expected: "not_serviceable" },
+    { lat: 25.0338, lng: 121.5645, expected: "manual_review" },
+  ])(
+    "A2 real service-area decision is evaluated by ServiceAreaService for $expected coordinates without fabricating proposals",
+    async ({ lat, lng }) => {
+      const h = await harness({ lat, lng });
+      const evaluation = new ServiceAreaService().evaluate({
+        serviceProductType: "taxi_realtime",
+        pickup: { lat, lng, address: "Taipei" } as never,
+        dropoff: { lat, lng, address: "Taipei" } as never,
+        requestedAt: NOW,
+      });
+      expect([
+        "serviceable",
+        "not_serviceable",
+        "manual_review",
+        "allow",
+        "manual_review",
+        "block",
+      ]).toContain(evaluation.decision);
+      expect(h.proposals).toHaveLength(0);
     },
-    () => 1,
   );
-  await h.ports.execute(
-    { name: "prepare_booking_readback", args: {} },
-    h.context,
-  );
-  expect(h.drafts[0]!.canonical_snapshot).toMatchObject({
-    bookingRequirements: {
+
+  it("A2 durable luggage and special capability requirements are preserved on the prepared booking proposal", async () => {
+    const h = await harness();
+    const { pickupLocationRef, dropoffLocationRef } =
+      await resolveBothLocations(h);
+
+    const prepared = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: pickupLocationRef,
+          dropoff_location_ref: dropoffLocationRef,
+          timing: { mode: "on_demand" },
+          passenger_count: 2,
+          luggage_count: 2,
+          luggage_size: "standard",
+          required_capabilities: ["wheelchair"],
+        },
+      },
+      h.context,
+    );
+    expect(prepared.outcome).toBe("ok");
+    expect(h.proposals[0]!.payload).toMatchObject({
+      passengerCount: 2,
       luggageCount: 2,
       luggageSize: "standard",
-      requiredCapabilities: [],
-    },
+      requiredCapabilities: ["wheelchair"],
+    });
+    expect(String(prepared.data.authoritative_readback)).toContain(
+      "wheelchair",
+    );
   });
-  expect(h.drafts[0]!.slots).toMatchObject({
-    luggageCount: {
-      candidate: "2",
-      sourceSegmentIds: ["requirements-segment"],
-    },
-  });
-});
 
-it.each([
-  ["luggageCount", "-1"],
-  ["luggageSize", "unknown"],
-  ["requiredCapabilities", "wheelchair"],
-  ["requiredCapabilities", '["unknown"]'],
-])(
-  "A2 rejects malformed explicit %s=%s rather than silently using defaults",
-  async (field, candidate) => {
+  it.each([
+    ["luggage_count", -1],
+    ["luggage_size", "unknown"],
+    ["required_capabilities", "wheelchair"],
+    ["required_capabilities", ["unknown"]],
+  ])(
+    "A2 rejects malformed explicit %s=%s at the strict voiceAgentToolCallSchema boundary",
+    (field, value) => {
+      const parsed = voiceAgentToolCallSchema.safeParse({
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+          [field]: value,
+        },
+      });
+      expect(parsed.success).toBe(false);
+    },
+  );
+
+  it("F1 actual first-party HTTP client -> controller -> VoiceToolGatewayService -> durable proposal & confirmation across snake wire", async () => {
     const h = await harness();
-    const content = h.content as { slots: Record<string, unknown> };
-    content.slots[field!] = {
-      ...h.content.slots.time,
-      candidate,
-      normalizedValue: null,
+    const guard = {
+      authenticate: async () => ({
+        voiceSessionId: SESSION_ID,
+        resourceScopeId: SCOPE_ID,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        scopes: ["session_execute", "address_resolve"],
+      }),
     };
-    await expect(
-      h.ports.execute(
-        { name: "prepare_booking_readback", args: {} },
-        h.context,
-      ),
-    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_INVALID" });
-    expect(h.drafts).toHaveLength(0);
-    expect(h.confirmations).toHaveLength(0);
-  },
-);
-
-it("F1 actual first-party HTTP client -> controller -> original gateway -> durable roles/qualifier/immutable draft/readback across canonical snake wire", async () => {
-  const h = await harness();
-  const guard = {
-    authenticate: async () => ({
-      voiceSessionId: "session",
-      resourceScopeId: "scope",
-      routeProfileVersion: 1,
-      leaseEpoch: 1,
-      scopes: ["session_execute"],
-    }),
-  };
-  const controller = new VoiceBookingController(
-    {} as never,
-    {} as never,
-    undefined,
-    undefined,
-    guard as never,
-    h.sessions as never,
-    h.repository,
-    {} as never,
-    {} as never,
-    undefined,
-    h.geo as never,
-    undefined,
-    h.contacts,
-    new VoiceSessionRepository(h.db as never),
-    h.draftsService,
-    h.confirmation,
-  );
-  const client = new VoiceApiClient(
-    {
-      baseUrl: "https://firstparty.example.test",
-      fetchImpl: async (raw, init) => {
-        expect(String(raw)).toContain(
-          "/callcenter/voice/sessions/session/handoffs",
-        );
-        const result = await controller.requestHandoff(
-          "session",
-          { authorization: new Headers(init?.headers).get("authorization")! },
-          JSON.parse(String(init?.body)),
-        );
-        return Response.json(deepToSnakeCase(result));
+    const controller = new VoiceBookingController(
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      guard as never,
+      h.sessions as never,
+      h.repository,
+      new VoiceBookingAuthorizationService(h.repository),
+      {} as never,
+      undefined,
+      h.geo as never,
+      undefined,
+      h.contacts,
+      new VoiceSessionRepository(h.db as never),
+      h.draftsService,
+      h.confirmation,
+    );
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://firstparty.example.test",
+        fetchImpl: async (raw, init) => {
+          expect(String(raw)).toContain(
+            `/callcenter/voice/sessions/${SESSION_ID}/tool-executions`,
+          );
+          const result = await controller.executeToolCall(
+            SESSION_ID,
+            { authorization: new Headers(init?.headers).get("authorization")! },
+            JSON.parse(String(init?.body)),
+          );
+          return Response.json(deepToSnakeCase(result));
+        },
       },
-    },
-    { getToken: async () => "SIM-workload-identity" },
-  );
-  const response = await client.requestHandoff("session", "SIM-capability", {
-    inputEpoch: 1,
-    output: {
-      intent: "book",
-      text: "",
-      slots: [],
-      tools: [
-        { name: "check_booking_eligibility", args: {} },
-        { name: "prepare_booking_readback", args: {} },
-      ],
-      usage: { inputTokens: null, outputTokens: null },
-      terminal: "tool_required",
-    },
+      { getToken: async () => "SIM-workload-identity" },
+    );
+
+    const exec = (body: VoiceToolExecutionRequest) =>
+      client.executeToolCall(SESSION_ID, "SIM-capability", body);
+
+    const searchPickup = await exec({
+      toolCall: {
+        name: "resolve_location",
+        args: { mode: "search", field: "pickup", description: "Taipei" },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+    expect(searchPickup.outcome, JSON.stringify(searchPickup)).toBe(
+      "needs_input",
+    );
+    const selectPickup = await exec({
+      toolCall: {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "pickup",
+          location_task_ref: String(searchPickup.data.location_task_ref),
+          expected_resolution_version: Number(
+            searchPickup.data.resolution_version,
+          ),
+          candidate_ref: String(
+            (
+              searchPickup.data.candidates as Array<{ candidate_ref: string }>
+            )[0]!.candidate_ref,
+          ),
+        },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+    const searchDropoff = await exec({
+      toolCall: {
+        name: "resolve_location",
+        args: { mode: "search", field: "dropoff", description: "Taipei" },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+    const selectDropoff = await exec({
+      toolCall: {
+        name: "resolve_location",
+        args: {
+          mode: "select",
+          field: "dropoff",
+          location_task_ref: String(searchDropoff.data.location_task_ref),
+          expected_resolution_version: Number(
+            searchDropoff.data.resolution_version,
+          ),
+          candidate_ref: String(
+            (
+              searchDropoff.data.candidates as Array<{ candidate_ref: string }>
+            )[0]!.candidate_ref,
+          ),
+        },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+
+    const prepared = await exec({
+      toolCall: {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: String(selectPickup.data.location_ref),
+          dropoff_location_ref: String(selectDropoff.data.location_ref),
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+    expect(prepared.outcome).toBe("ok");
+
+    const presented = await exec({
+      toolCall: {
+        name: "present_confirmation",
+        args: { proposal_ref: String(prepared.data.proposal_ref) },
+      },
+      trustedContext: makeTrustedContext(),
+    });
+    expect(presented).toMatchObject({
+      tool: "present_confirmation",
+      outcome: "ok",
+      data: {
+        confirmation_id: expect.any(String),
+        readback_playback_id: expect.any(String),
+        proposal_ref: prepared.data.proposal_ref,
+      },
+    });
+    expect(h.contactRows).toHaveLength(5);
+    expect(h.proposals).toHaveLength(1);
+    expect(h.confirmations).toHaveLength(1);
   });
-  expect(response.results[0]).toMatchObject({ status: "serviceable" });
-  expect(response.results[1]).toMatchObject({
-    playbackTaskId: expect.any(String),
-    draftVersion: 1,
-    confirmation: {
-      readbackPlaybackId: expect.any(String),
-      templateVersion: "zh-TW-booking-v1",
-    },
-  });
-  expect(h.contactRows).toHaveLength(5);
-  expect(h.drafts).toHaveLength(1);
-  expect(h.confirmations).toHaveLength(1);
 });

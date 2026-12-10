@@ -161,8 +161,7 @@ export function createVoiceEvidenceAccess(
   repository: Pick<
     VoiceBookingRepository,
     | "findSessionById"
-    | "findActiveCreateIntent"
-    | "findActiveConfirmation"
+    | "findActiveSessionConfirmation"
     | "readRecordingContinuation"
   >,
 ): VoiceEvidenceAccess {
@@ -185,14 +184,8 @@ export function createVoiceEvidenceAccess(
       ) {
         return null;
       }
-      const intent = await repository.findActiveCreateIntent(
+      const confirmation = await repository.findActiveSessionConfirmation(
         session.voiceSessionId,
-      );
-      if (!intent) return null;
-      const confirmation = await repository.findActiveConfirmation(
-        intent.intentId,
-        intent.currentDraftVersion,
-        intent.action,
       );
       if (!confirmation) return null;
       const expiresAt = Date.parse(confirmation.expiresAt);
@@ -556,14 +549,8 @@ export class VoiceEvidenceService {
       resolved.voiceSessionId,
     );
     if (!session || session.callId !== binding.scope.callId) return null;
-    const intent = await this.repository.findActiveCreateIntent(
+    const confirmation = await this.repository.findActiveSessionConfirmation(
       session.voiceSessionId,
-    );
-    if (!intent) return null;
-    const confirmation = await this.repository.findActiveConfirmation(
-      intent.intentId,
-      intent.currentDraftVersion,
-      intent.action,
     );
     if (
       !confirmation ||

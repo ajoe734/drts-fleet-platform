@@ -78,7 +78,8 @@ type QueueStore = {
 
 type QueueStoreFactory = () => QueueStore | Promise<QueueStore>;
 
-let storeFactory: QueueStoreFactory = () => new SQLiteDriverLocationQueueStore();
+let storeFactory: QueueStoreFactory = () =>
+  new SQLiteDriverLocationQueueStore();
 let storePromise: Promise<QueueStore> | null = null;
 let initializePromise: Promise<void> | null = null;
 let flushLoop: Promise<void> = Promise.resolve();
@@ -250,10 +251,7 @@ async function applyFlushResponse(
   }
 }
 
-async function failBatch(
-  rows: QueueEventRow[],
-  error: unknown,
-): Promise<void> {
+async function failBatch(rows: QueueEventRow[], error: unknown): Promise<void> {
   const store = await getStore();
   const nowIso = nowProvider().toISOString();
   const errorMessage = formatQueueError(error);

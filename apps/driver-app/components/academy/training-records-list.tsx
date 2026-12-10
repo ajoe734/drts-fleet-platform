@@ -1,5 +1,10 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Tokens } from "@/components/ui/tokens";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  getDriverLocaleTag,
+} from "@/lib/locale-presentation";
 import {
   formatTrainingStatusLabel,
   type DriverTrainingRecord,
@@ -51,13 +56,12 @@ export function TrainingRecordsList({
   records,
   onSelectCourse,
 }: TrainingRecordsListProps) {
+  useDriverLocale();
   if (records.length === 0) {
     return (
       <View style={styles.emptyContainer}>
-        <Text style={styles.emptyTitle}>尚無完訓紀錄</Text>
-        <Text style={styles.emptySubtitle}>
-          請前往「課程專區」研讀教材並完成線上測驗，通過後會列入完訓紀錄。
-        </Text>
+        <Text style={styles.emptyTitle}>{driverMessage("m0880")}</Text>
+        <Text style={styles.emptySubtitle}>{driverMessage("m1732")}</Text>
       </View>
     );
   }
@@ -97,7 +101,7 @@ export function TrainingRecordsList({
 
             <View style={styles.scoreRow}>
               <View style={styles.scoreItem}>
-                <Text style={styles.scoreLabel}>最高得分：</Text>
+                <Text style={styles.scoreLabel}>{driverMessage("m1267")}</Text>
                 <Text
                   style={[
                     styles.scoreValue,
@@ -109,38 +113,48 @@ export function TrainingRecordsList({
                     },
                   ]}
                 >
-                  {rec.highestScore !== null ? `${rec.highestScore} 分` : "—"}
+                  {rec.highestScore !== null
+                    ? driverMessage("m1788", [rec.highestScore])
+                    : "—"}
                 </Text>
               </View>
               <View style={styles.scoreItem}>
-                <Text style={styles.scoreLabel}>測驗次數：</Text>
-                <Text style={styles.scoreValue}>{rec.attemptsCount} 次</Text>
+                <Text style={styles.scoreLabel}>{driverMessage("m1287")}</Text>
+                <Text style={styles.scoreValue}>
+                  {driverMessage("m1733", [rec.attemptsCount])}
+                </Text>
               </View>
             </View>
 
             {rec.isOverdue && (
               <View style={styles.overdueBanner}>
                 <Text style={styles.overdueText}>
-                  ⚠️ 完訓已逾期，需重新測驗以維持派車服務資格
+                  {driverMessage("m0073")}
                 </Text>
               </View>
             )}
 
             <View style={styles.footerRow}>
               <Text style={styles.dateText}>
-                完訓：
+                {driverMessage("m0720")}
                 {rec.completedAt
-                  ? new Date(rec.completedAt).toLocaleDateString("zh-TW", {
-                      timeZone: "Asia/Taipei",
-                    })
-                  : "未完訓"}
+                  ? new Date(rec.completedAt).toLocaleDateString(
+                      getDriverLocaleTag(),
+                      {
+                        timeZone: "Asia/Taipei",
+                      },
+                    )
+                  : driverMessage("m0387")}
               </Text>
               {rec.expiresAt && (
                 <Text style={styles.dateText}>
-                  到期：
-                  {new Date(rec.expiresAt).toLocaleDateString("zh-TW", {
-                    timeZone: "Asia/Taipei",
-                  })}
+                  {driverMessage("m0836")}
+                  {new Date(rec.expiresAt).toLocaleDateString(
+                    getDriverLocaleTag(),
+                    {
+                      timeZone: "Asia/Taipei",
+                    },
+                  )}
                 </Text>
               )}
             </View>

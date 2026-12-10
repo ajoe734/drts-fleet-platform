@@ -1,6 +1,9 @@
 import {
-  voiceToolProposalSchema,
-  VOICE_SPOKEN_REPLY_RULES,
+  buildProviderToolCatalog,
+  voiceAgentToolCallSchema,
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  type DurableApplicationEvent,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
@@ -11,7 +14,6 @@ import type {
   NativeVoiceTransportFactory,
   NativeVoiceTransportLike,
 } from "./duplex-transport";
-import { DRTS_REALTIME_TOOLS } from "./shared-gate-bridge";
 import type { NativeVoiceTruncationRecord } from "./types";
 
 const INPUT_MIME = "audio/pcm;rate=16000";
@@ -37,6 +39,9 @@ export interface GeminiLiveSessionOptions {
   headers: Readonly<Record<string, string>>;
   model: string;
   voice: string;
+  /** Optional async OAuth access-token resolver (e.g. Cloud Run metadata server)
+   * invoked on every `connect()` / `reconnect()` to attach `Authorization`. */
+  getAccessToken?: (signal?: AbortSignal) => Promise<string>;
 }
 
 /**
@@ -52,6 +57,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   >();
   private readonly toolCalls = new Map<string, string | null>();
   private connection: Connection | null = null;
+  private pendingConnect: Promise<void> | null = null;
+  private connectAbort: AbortController | null = null;
   private terminated = false;
   private reconnects = 0;
   private nextConnection = 0;
@@ -73,9 +80,52 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated)
       return Promise.reject(new Error("Gemini Live session ended"));
     if (this.connection) return this.connection.ready;
+    if (this.pendingConnect) return this.pendingConnect;
+
+    if (!this.options.getAccessToken) {
+      return this.openConnection(this.options.headers);
+    }
+
+    const abortController = new AbortController();
+    this.connectAbort = abortController;
+    const pending = this.connectWithFreshToken(
+      this.options.getAccessToken,
+      abortController,
+    );
+    this.pendingConnect = pending;
+    return pending;
+  }
+
+  private async connectWithFreshToken(
+    getAccessToken: (signal?: AbortSignal) => Promise<string>,
+    abortController: AbortController,
+  ): Promise<void> {
+    try {
+      const token = (await getAccessToken(abortController.signal)).trim();
+      if (!token) {
+        throw new Error("Gemini Live access token must not be empty");
+      }
+      if (this.terminated || abortController.signal.aborted) {
+        throw new Error("Gemini Live session ended");
+      }
+      return await this.openConnection({
+        ...this.options.headers,
+        Authorization: `Bearer ${token}`,
+      });
+    } finally {
+      if (this.connectAbort === abortController) {
+        this.connectAbort = null;
+      }
+      if (this.pendingConnect) {
+        this.pendingConnect = null;
+      }
+    }
+  }
+
+  private openConnection(headers: Readonly<Record<string, string>>): Promise<void> {
     let transport: NativeVoiceTransportLike;
     try {
-      transport = this.createTransport(this.options.url, this.options.headers);
+      transport = this.createTransport(this.options.url, headers);
     } catch {
       return Promise.reject(new Error("Gemini Live transport could not open"));
     }
@@ -202,6 +252,29 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
+  submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
+    this.sendToolResponse(callId, result as unknown as JsonObject);
+  }
+
+  appendApplicationEvent(event: DurableApplicationEvent): void {
+    if (!this.connection?.sessionReady) return;
+    this.send({
+      clientContent: {
+        turns: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+              },
+            ],
+          },
+        ],
+        turnComplete: false,
+      },
+    });
+  }
+
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
@@ -216,7 +289,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.connection !== connection || connection.setupSent) return;
     connection.setupSent = true;
     try {
-      const functionDeclarations = DRTS_REALTIME_TOOLS.map(
+      const functionDeclarations = buildProviderToolCatalog().map(
         ({ name, description, parameters }) => ({
           name,
           description,
@@ -236,7 +309,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
               },
             },
             systemInstruction: {
-              parts: [{ text: VOICE_SPOKEN_REPLY_RULES.join("\n") }],
+              parts: [{ text: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n") }],
             },
             tools: [{ functionDeclarations }],
           },
@@ -321,7 +394,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
       const id = call?.id;
-      const result = voiceToolProposalSchema.safeParse({
+      const result = voiceAgentToolCallSchema.safeParse({
         name: call?.name,
         args: call?.args ?? {},
       });
@@ -455,6 +528,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const connection = this.connection;
     const oldResponse = this.responseId;
     const alreadyCancelled = this.mutedTurn;
+    const hadPendingConnect = this.pendingConnect !== null;
+    if (this.connectAbort) {
+      this.connectAbort.abort();
+      this.connectAbort = null;
+    }
+    this.pendingConnect = null;
     this.connection = null;
     this.resetTurn();
     this.previousInput = undefined;
@@ -473,7 +552,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     }
     if (oldResponse && !alreadyCancelled)
       this.emit({ kind: "cancelled", responseId: oldResponse });
-    if (reason && connection) this.emit({ kind: "ended", reason });
+    if (reason && (connection || hadPendingConnect))
+      this.emit({ kind: "ended", reason });
   }
 }
 

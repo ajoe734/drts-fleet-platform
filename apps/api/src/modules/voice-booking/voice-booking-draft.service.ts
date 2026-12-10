@@ -80,35 +80,52 @@ export class VoiceBookingDraftService {
         "VOICE_PRODUCT_HANDOFF_REQUIRED",
         "This runtime requires its dedicated operator.",
       );
-    if (command.timingMode !== "on_demand")
-      throw new ApiRequestError(
-        409,
-        "VOICE_RESERVATION_NOT_ENABLED",
-        "Reservation must retain its requested time and be handed off.",
-      );
     const parsedTime = voiceAbsoluteTimeSchema.safeParse(command.requestedAt);
     const requestedMs = parsedTime.success ? Date.parse(parsedTime.data) : NaN;
-    if (
-      !Number.isFinite(requestedMs) ||
-      command.timeZone !== "Asia/Taipei" ||
-      Math.abs(requestedMs - Date.now()) > 120_000
-    )
+    const now = Date.now();
+    if (!Number.isFinite(requestedMs) || command.timeZone !== "Asia/Taipei") {
+      throw new ApiRequestError(
+        409,
+        "VOICE_ABSOLUTE_TIME_REQUIRED",
+        "Confirm an absolute pickup time in Asia/Taipei.",
+      );
+    }
+
+    const isScheduled = command.timingMode === "scheduled";
+    if (!isScheduled && Math.abs(requestedMs - now) > 120_000) {
       throw new ApiRequestError(
         409,
         "VOICE_ABSOLUTE_TIME_REQUIRED",
         "Confirm an absolute immediate pickup time in the operating timezone.",
       );
+    }
+    if (
+      isScheduled &&
+      (requestedMs <= now + 5 * 60_000 ||
+        requestedMs > now + 30 * 24 * 60 * 60_000)
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_RESERVATION_WINDOW_INVALID",
+        "Scheduled pickup time must be between 5 minutes and 30 days in the future.",
+      );
+    }
+
+    const serviceProductCode = isScheduled
+      ? ("taxi_reservation" as const)
+      : ("taxi_realtime" as const);
+    const expectedTiming = isScheduled ? "reservation" : "realtime";
     const product =
-      this.products.getRuntimeServiceProductByType("taxi_realtime");
-    if (!product?.active || product.timing !== "realtime")
+      this.products.getRuntimeServiceProductByType(serviceProductCode);
+    if (!product?.active || product.timing !== expectedTiming)
       throw new ApiRequestError(
         409,
         "VOICE_PRODUCT_HANDOFF_REQUIRED",
-        "The immediate product is not active.",
+        `The ${serviceProductCode} product is not active.`,
       );
     const policy = this.products.assertRuntimeProfileServiceProductActive(
       "ordinary_taxi",
-      "taxi_realtime",
+      serviceProductCode,
     );
     const bookingRequirements = validateBookingRequirements({
       ...command.requirements,
@@ -119,7 +136,7 @@ export class VoiceBookingDraftService {
     const dropoff = await this.locations.resolve(command.dropoff);
     const requestedAt = new Date(requestedMs).toISOString();
     const serviceArea = this.areas.evaluate({
-      serviceProductType: "taxi_realtime",
+      serviceProductType: serviceProductCode,
       pickup: pickup.address,
       dropoff: dropoff.address,
       requestedAt,
@@ -129,7 +146,7 @@ export class VoiceBookingDraftService {
       Math.min(
         Date.parse(pickup.validUntil),
         Date.parse(dropoff.validUntil),
-        requestedMs + 120_000,
+        now + 120_000,
       ),
     ).toISOString();
     const currentSession =
@@ -158,8 +175,8 @@ export class VoiceBookingDraftService {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
         runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode: "taxi_realtime",
-        timingMode: "on_demand",
+        serviceProductCode,
+        timingMode: command.timingMode,
         requestedAt,
         timeZone: "Asia/Taipei",
         pickup,

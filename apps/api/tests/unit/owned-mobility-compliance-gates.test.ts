@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function createService(options?: {
   tenantPartnerService?: Record<string, unknown>;
@@ -62,6 +66,25 @@ function createService(options?: {
     undefined,
     undefined,
     tenantPartnerService as never,
+    undefined, // vehicleEligibilityService
+    undefined, // serviceProductService
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   __svc.registerCallRecordingListeners();
   return __svc;
@@ -264,7 +287,7 @@ describe("OwnedMobilityService compliance gates", () => {
     });
   });
 
-  it("surfaces approved partner eligibility as a clear gate", () => {
+  it("surfaces approved partner eligibility as a clear gate", async () => {
     const tenantPartnerService = {
       getPartnerEntry: vi.fn(() => ({
         tenantId: "tenant-demo-001",
@@ -322,7 +345,7 @@ describe("OwnedMobilityService compliance gates", () => {
     };
     const service = createService({ tenantPartnerService });
 
-    service.createTenantBooking(
+    await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
         partnerEntrySlug: "bank-airport-alpha",
@@ -348,10 +371,10 @@ describe("OwnedMobilityService compliance gates", () => {
     });
   });
 
-  it("shows proof-required trips as pending until driver submits evidence", () => {
+  it("shows proof-required trips as pending until driver submits evidence", async () => {
     const service = createService();
 
-    service.createTenantBooking(
+    await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         pickup: { address: "Pickup" },
@@ -395,7 +418,7 @@ describe("OwnedMobilityService compliance gates", () => {
   it("shows partial proof bundles as submitted while remaining proof stays blocked", async () => {
     const service = createService();
 
-    service.createTenantBooking(
+    await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         pickup: { address: "Pickup" },

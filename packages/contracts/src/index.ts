@@ -4985,6 +4985,7 @@ export interface QuoteCallEtaCommand {
 
 export interface LinkCallOrderCommand {
   orderId: string;
+  allowAdditionalOrder?: boolean;
 }
 
 export interface CreateCallbackTaskCommand {
@@ -5003,7 +5004,26 @@ export interface CallbackTaskRecord {
   callerPhone: string;
   agentId: string | null;
   linkedOrderId: string | null;
+  linkedOrderIds?: string[];
   linkedCaseNo: string | null;
+  linkedCaseNos?: string[];
+  voiceSessionId?: string | null;
+  conversationMode?:
+    | "active"
+    | "handoff_wait"
+    | "connecting"
+    | "human"
+    | "closing"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  voiceTaskReceipts?: Array<{
+    taskRef: string;
+    operationRef: string;
+    effect: string;
+    status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
+    resourceType: string | null;
+    resourceRef: string | null;
+  }>;
   dueAt: string;
   note: string | null;
   status: CallbackTaskStatus;
@@ -5039,7 +5059,26 @@ export interface CallSessionRecord {
   providerRecordingRef: string | null;
   recordingUrl: string | null;
   linkedOrderId: string | null;
+  linkedOrderIds?: string[];
   linkedCaseNo: string | null;
+  linkedCaseNos?: string[];
+  voiceSessionId?: string | null;
+  conversationMode?:
+    | "active"
+    | "handoff_wait"
+    | "connecting"
+    | "human"
+    | "closing"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  voiceTaskReceipts?: Array<{
+    taskRef: string;
+    operationRef: string;
+    effect: string;
+    status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
+    resourceType: string | null;
+    resourceRef: string | null;
+  }>;
   lastEtaQuotedMinutes: number | null;
   lastEtaQuotedAt: string | null;
   callbackTask: CallbackTaskRecord | null;
@@ -8054,6 +8093,7 @@ export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";
 export * from "./p5-fare-anomaly-admin";
 export * from "./unattended-voice";
+export * from "./voice-agent-tools";
 export * from "./voice-dialogue";
 export * from "./voice-callback-operations";
 export * from "./system-remediation";

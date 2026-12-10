@@ -1,3 +1,4 @@
+import { driverMessage } from "./locale-presentation";
 import {
   PLATFORM_CODE_REGISTRY,
   type DriverTaskAction,
@@ -98,9 +99,7 @@ export function buildFallbackUnifiedDriverTaskView(
     driverPayoutAuthority: forwarded ? "external_platform" : "drts",
     requiresManualFallback: forwarded,
     requiresReauth: false,
-    syncIssueSummary: forwarded
-      ? "來源平台原生狀態暫不可用，目前先以本地鏡像資料呈現；若內容異常請聯繫派車台。"
-      : null,
+    syncIssueSummary: forwarded ? driverMessage("m0813") : null,
     blockingReason: null,
     pickupSummary: null,
     dropoffSummary: null,

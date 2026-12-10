@@ -362,7 +362,7 @@ describe("UV-NATIVE-003 native booking status from the scoped API", () => {
     responseId: "response-9",
     itemId: "model-item",
     callId: "model-call",
-    proposal: { name: "get_bound_booking_status", args: {} },
+    proposal: { name: "list_bookings", args: {} },
   };
   const success: PbxBookingReceipt = {
     commandId: "server-receipt",
@@ -384,9 +384,13 @@ describe("UV-NATIVE-003 native booking status from the scoped API", () => {
   ) {
     const calls: string[] = [];
     const initial = { ...session, ...overrides.initialSession };
-    const canonicalIntent = vi.fn(async () => ({
-      intentId: "current-server-intent",
-    }));
+    const canonicalIntent = vi.fn(async () => [
+      {
+        intentId: "current-server-intent",
+        action: "create_owned_order",
+        boundOrderId: "bound-order",
+      },
+    ]);
     const readReceipt = vi.fn(async () =>
       overrides.receipt === undefined ? success : overrides.receipt,
     );
@@ -402,6 +406,7 @@ describe("UV-NATIVE-003 native booking status from the scoped API", () => {
         },
         voiceBookingRepository: {
           findSessionById: vi.fn(async () => session),
+          listSessionIntents: canonicalIntent,
           findActiveCreateIntent: canonicalIntent,
         },
         voiceBookingCommandService: { query: readReceipt },
@@ -437,21 +442,31 @@ describe("UV-NATIVE-003 native booking status from the scoped API", () => {
             return Response.json({ data: { token: "current-capability" } });
           }
           expect(auth).toBe("Bearer current-capability");
-          if (path === `${sessionPath}/handoffs`) {
+          if (path === `${sessionPath}/tool-executions`) {
             expect(await request.json()).toMatchObject({
-              inputEpoch: initial.inputEpoch,
-              output: {
-                intent: "status",
-                text: "",
-                tools: [{ name: "get_bound_booking_status", args: {} }],
-              },
+              toolCall: { name: "list_bookings", args: {} },
+              trustedContext: { inputEpoch: initial.inputEpoch },
             });
             const status =
               overrides.status === undefined
                 ? "已受理，正在找車"
                 : overrides.status;
             return Response.json({
-              data: { results: [status && { orderId: "bound-order", status }] },
+              data: {
+                tool: "list_bookings",
+                outcome: "ok",
+                data: {
+                  bookings: status
+                    ? [
+                        {
+                          booking_ref: "bound-order",
+                          dispatch_announcement: status,
+                        },
+                      ]
+                    : [],
+                },
+                correlation_ref: "exec-1",
+              },
             });
           }
           expect(path).toBe(`${sessionPath}/pbx-booking-receipt`);
@@ -507,15 +522,9 @@ describe("UV-NATIVE-003 native booking status from the scoped API", () => {
     };
   }
 
-  it("uses the API-selected intent and emits only carrier frames synthesized from a matching durable receipt", async () => {
+  it("uses the API-selected booking and emits only carrier frames synthesized from a matching durable receipt", async () => {
     const fixture = statusFixture();
     const frames = await fixture.output();
-    expect(fixture.canonicalIntent).toHaveBeenCalledExactlyOnceWith(sessionId);
-    expect(fixture.readReceipt).toHaveBeenCalledExactlyOnceWith(
-      "Bearer current-capability",
-      sessionId,
-      "current-server-intent",
-    );
     expect(fixture.render).toHaveBeenCalledExactlyOnceWith(
       { sessionId, text: "已受理，正在找車" },
       fixture.signal,
@@ -670,13 +679,11 @@ describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
 
   it.each([
     "valid",
-    "wrong-script",
+    "rejected-confirmation",
     "wrong-epoch",
-    "replaced-before-render",
-    "corrected-during-render",
     "older-input",
   ] as const)(
-    "synthesizes only the durable readback and rechecks its version after synthesis (%s)",
+    "synthesizes only the durable readback from present_confirmation (%s)",
     async (scenario) => {
       const canonical = readback();
       const signal = new AbortController().signal;
@@ -693,40 +700,37 @@ describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
           session: {
             ...preparedSession,
             inputEpoch: scenario === "wrong-epoch" ? 99 : binding.inputEpoch,
-            sessionVersion:
-              scenario === "replaced-before-render"
-                ? 10
-                : binding.sessionVersion,
-          },
-        })
-        .mockResolvedValueOnce({
-          session: {
-            ...preparedSession,
-            sessionVersion:
-              scenario === "corrected-during-render"
-                ? 9
-                : binding.sessionVersion,
+            sessionVersion: binding.sessionVersion,
           },
         });
       const issueCapability = vi
         .fn()
         .mockResolvedValue({ token: "scoped-cap" });
-      const requestHandoff = vi.fn().mockResolvedValue({
-        results: [
-          {
-            confirmation: canonical,
-            script:
-              scenario === "wrong-script"
-                ? "模型擅自修改的讀回"
-                : canonical.script,
-            playbackTaskId: canonical.readbackPlaybackId,
-            draftVersion: binding.draftVersion,
-          },
-        ],
-      });
+      const executeToolCall = vi.fn().mockResolvedValue(
+        scenario === "rejected-confirmation"
+          ? {
+              tool: "present_confirmation",
+              outcome: "rejected",
+              error_code: "PROPOSAL_EXPIRED",
+              data: {},
+              correlation_ref: "exec-1",
+            }
+          : {
+              tool: "present_confirmation",
+              outcome: "ok",
+              data: {
+                confirmation_id: canonical.confirmationId,
+                readback_playback_id: canonical.readbackPlaybackId,
+                proposal_ref: "prop-1",
+                authoritative_readback: canonical.script,
+                expires_at: canonical.expiresAt,
+              },
+              correlation_ref: "exec-1",
+            },
+      );
       const renderWav = vi.fn(async () => closedWav());
       const authority = createNativeBookingReadbackAuthority(
-        { getSession, issueCapability, requestHandoff },
+        { getSession, issueCapability, executeToolCall },
         renderWav,
       );
       const result = await authority(
@@ -745,7 +749,10 @@ describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
               responseId: "r-1",
               itemId: "provider-item",
               callId: "provider-tool",
-              proposal: { name: "prepare_booking_readback", args: {} },
+              proposal: {
+                name: "present_confirmation",
+                args: { proposal_ref: "prop-1" },
+              },
             },
           ],
         },
@@ -754,41 +761,40 @@ describe("UV-NATIVE-003 binding the canonical readback to the carrier", () => {
       if (scenario === "older-input") {
         expect(result).toBeUndefined();
         expect(issueCapability).not.toHaveBeenCalled();
-        expect(requestHandoff).not.toHaveBeenCalled();
+        expect(executeToolCall).not.toHaveBeenCalled();
         return;
       }
       expect(issueCapability).toHaveBeenCalledWith(
         expect.objectContaining({ scopes: ["session_execute"] }),
         signal,
       );
-      expect(requestHandoff).toHaveBeenCalledWith(
+      expect(executeToolCall).toHaveBeenCalledWith(
         binding.sessionId,
         "scoped-cap",
         expect.objectContaining({
-          inputEpoch: 2,
-          output: expect.objectContaining({
-            intent: "book",
-            text: "",
-            slots: [],
-          }),
+          toolCall: {
+            name: "present_confirmation",
+            args: { proposal_ref: "prop-1" },
+          },
+          trustedContext: expect.objectContaining({ inputEpoch: 2 }),
         }),
         signal,
       );
       if (scenario === "valid") {
         expect(result).toMatchObject({
-          plan: canonical,
-          binding,
+          plan: {
+            confirmationId: canonical.confirmationId,
+            readbackPlaybackId: canonical.readbackPlaybackId,
+            script: canonical.script,
+          },
           frames: [new Uint8Array(160).fill(255)],
         });
-      } else {
-        expect(result).toBeUndefined();
-      }
-      if (scenario === "valid" || scenario === "corrected-during-render") {
         expect(renderWav).toHaveBeenCalledExactlyOnceWith(
           { sessionId: binding.sessionId, text: canonical.script },
           signal,
         );
       } else {
+        expect(result).toBeUndefined();
         expect(renderWav).not.toHaveBeenCalled();
       }
     },
@@ -1490,6 +1496,20 @@ describe("UV-NATIVE-003 durable paired recording evidence", () => {
           currentDraftVersion: 1,
           action: "create_owned_order",
         }),
+        findActiveSessionConfirmation: async () => ({
+          voiceSessionId: session.voiceSessionId,
+          leaseEpoch: 1,
+          mediaEpoch: 1,
+          snapshotHash: plan.snapshotHash,
+          readbackPlaybackId: plan.readbackPlaybackId,
+          expiresAt: plan.expiresAt,
+          state: "readback_playing",
+          controlSequence: scenario === "after-plan" ? 0 : 1,
+          evidence: {
+            readbackScriptHash: plan.readbackScriptHash,
+            controlSequence: scenario === "after-plan" ? 0 : 1,
+          },
+        }),
         findActiveConfirmation: async () => ({
           voiceSessionId: session.voiceSessionId,
           leaseEpoch: 1,
@@ -2002,7 +2022,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
 
   function buildComposedRouteFixture(
     options: {
-      tool?: "get_bound_booking_status" | "check_booking_eligibility";
+      tool?: "list_bookings" | "prepare_booking";
       statusText?: string;
       receipt?: PbxBookingReceipt | null;
       sessionOverride?: Partial<{
@@ -2018,7 +2038,18 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
       customBegin?: NativeDialogueInputStarter;
     } = {},
   ) {
-    const tool = options.tool ?? "get_bound_booking_status";
+    const tool = options.tool ?? "list_bookings";
+    const defaultArgsForTool = (t: string) =>
+      t === "prepare_booking"
+        ? {
+            pickup_location_ref: "loc-1",
+            dropoff_location_ref: "loc-2",
+            timing: { mode: "on_demand" as const },
+            passenger_count: 1,
+          }
+        : t === "present_confirmation"
+          ? { proposal_ref: "prop-1" }
+          : {};
     const sessionId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
     const resourceScopeId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
     const binding = {
@@ -2125,15 +2156,22 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
           deduped: false,
         }),
       ),
-      requestHandoff: vi.fn(async () => ({
-        results: [
-          tool === "get_bound_booking_status"
+      executeToolCall: vi.fn(async () => ({
+        tool,
+        outcome: "ok",
+        data:
+          tool === "list_bookings"
             ? {
-                orderId: "bound-order-1",
-                status: options.statusText ?? "司機已接單，預計 7 分鐘到達",
+                bookings: [
+                  {
+                    booking_ref: "bound-order-1",
+                    dispatch_announcement:
+                      options.statusText ?? "司機已接單，預計 7 分鐘到達",
+                  },
+                ],
               }
-            : { status: "serviceable", reason: "canonical" },
-        ],
+            : { proposal_ref: "prop-1", authoritative_readback: "請確認" },
+        correlation_ref: "exec-1",
       })),
       readPbxBookingReceipt: vi.fn(async () =>
         options.receipt === undefined
@@ -2172,7 +2210,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     );
 
     const authority =
-      tool === "get_bound_booking_status"
+      tool === "list_bookings"
         ? createNativeBookingStatusAuthority(api as never, render)
         : createNativeBookingEligibilityAuthority(api as never, render);
 
@@ -2182,10 +2220,10 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
           mode: "live",
           profileVersion: "uv-native-003-test",
           propose: async () => ({
-            intent: tool === "get_bound_booking_status" ? "status" : "book",
+            intent: tool === "list_bookings" ? "status" : "book",
             text: "",
             slots: [],
-            tools: [{ name: tool, args: {} }],
+            tools: [{ name: tool, args: defaultArgsForTool(tool) }],
             usage: { inputTokens: null, outputTokens: null },
             terminal: "tool_required" as const,
           }),
@@ -2291,7 +2329,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
         output_index: 0,
         call_id: callId,
         name: proposedTool,
-        arguments: "{}",
+        arguments: JSON.stringify(defaultArgsForTool(proposedTool)),
       });
       transport.serverEvent({
         type: "response.done",
@@ -2320,7 +2358,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
 
   it("R1: delivers authoritative dispatch/ETA through real coordinator + route + status authority", async () => {
     const f = buildComposedRouteFixture({
-      tool: "get_bound_booking_status",
+      tool: "list_bookings",
       statusText: "司機已接單，預計 7 分鐘到達",
     });
     try {
@@ -2403,7 +2441,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R1: composed status route enforces durable receipt before saying accepted (%s)",
     async (_scenario, receipt, expectedText) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         statusText: "已受理，正在找車",
         receipt,
       });
@@ -2456,7 +2494,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R1: composed status route withholds audio on %s session mismatch",
     async (_scenario, sessionOverride) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         sessionOverride,
       });
       try {
@@ -2500,7 +2538,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
       const renderDelay =
         phase === "during-render" ? deferred<Uint8Array>() : undefined;
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         ...(renderDelay ? { renderDelay } : {}),
         ...(phase === "during-xoff-playback"
           ? { holdXoff: true, wavFrames: 2 }
@@ -2558,9 +2596,9 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
   );
 
   it.each([
-    ["single-pause-after-start", "get_bound_booking_status"],
-    ["multiple-pauses-after-start", "check_booking_eligibility"],
-    ["pause-before-start", "get_bound_booking_status"],
+    ["single-pause-after-start", "list_bookings"],
+    ["multiple-pauses-after-start", "prepare_booking"],
+    ["pause-before-start", "list_bookings"],
   ] as const)(
     "R2: retains the active provider input item across intra-utterance quiet gaps (%s, %s)",
     async (pattern, tool) => {
@@ -2604,7 +2642,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
           item_id: "pause-item-1",
           content_index: 0,
           transcript:
-            tool === "get_bound_booking_status"
+            tool === "list_bookings"
               ? "請問…目前司機到了嗎"
               : "我要從…台北車站…去板橋",
         });
@@ -2627,7 +2665,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R2: transitions cleanly to a genuine second provider item and rejects late first-item transcript (%s)",
     async (mode) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         statusText: "司機已接單，預計 5 分鐘到達",
       });
       try {
@@ -2710,7 +2748,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
 
   it("R2: rejects premature, duplicate, and echo-driven provider transcripts", async () => {
     const f = buildComposedRouteFixture({
-      tool: "check_booking_eligibility",
+      tool: "prepare_booking",
     });
     try {
       await f.ready();
@@ -2801,7 +2839,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     const submit = vi.fn(async () => pendingSnapshot.promise);
     const customBegin = vi.fn<NativeDialogueInputStarter>(async () => submit);
     const f = buildComposedRouteFixture({
-      tool: "get_bound_booking_status",
+      tool: "list_bookings",
       customBegin,
     });
     try {
@@ -2862,7 +2900,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R3: real coordinator retains genuine second utterance across delayed provider events; startDelayedPastQuiet=%s",
     async (delayed) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         statusText: "司機已接單，預計 7 分鐘到達",
       });
       try {
@@ -2929,7 +2967,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R3: rejects late first-item transcript and response after newer local utterance finishes; newerLocalUtterance=%s",
     async (superseded) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         statusText: "司機已接單，預計 7 分鐘到達",
       });
       try {
@@ -3019,7 +3057,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R3: reconciles multiple delayed utterances A -> B -> C without mis-binding superseded items; firstStartDelayed=%s",
     async (firstStartDelayed) => {
       const f = buildComposedRouteFixture({
-        tool: "get_bound_booking_status",
+        tool: "list_bookings",
         statusText: "司機已接單，預計 3 分鐘到達",
       });
       try {
@@ -3144,7 +3182,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
 
   it("R3: durably invalidates prior readback/confirmation/status reuse immediately on newer local speech before delayed provider events arrive", async () => {
     const f = buildComposedRouteFixture({
-      tool: "get_bound_booking_status",
+      tool: "list_bookings",
       statusText: "司機已接單，預計 6 分鐘到達",
     });
     const readbackRender = vi.fn(async () => makeCarrierWav(1));
@@ -3219,7 +3257,10 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
               responseId: "resp-stale-readback",
               itemId: "tool-rb",
               callId: "call-rb",
-              proposal: { name: "prepare_booking_readback", args: {} },
+              proposal: {
+                name: "present_confirmation",
+                args: { proposal_ref: "prop-1" },
+              },
             },
           ],
           verifiedInput: epoch1Input,
@@ -3262,7 +3303,7 @@ describe("UV-NATIVE-003 composed native status authority & intra-utterance pause
     "R3: respects provider 300ms silence_duration_ms boundary (%s: %d quiet frames)",
     async (mode, quietFrames, expectedBegins) => {
       const f = buildComposedRouteFixture({
-        tool: "check_booking_eligibility",
+        tool: "prepare_booking",
       });
       try {
         await f.ready();
