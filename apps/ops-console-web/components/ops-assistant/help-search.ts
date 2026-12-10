@@ -4,8 +4,8 @@ import type { ResourceActionDescriptor } from "@drts/contracts";
 import {
   formatOpsActionLabel,
   formatOpsCodeLabel,
-} from "@/lib/localized-labels";
-import { t, type Locale } from "@/lib/translations";
+} from "../../lib/localized-labels";
+import { t, type Locale } from "../../lib/translations";
 import type {
   AssistantActionBridge,
   OpsAssistantContext,

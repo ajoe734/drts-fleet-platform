@@ -32,7 +32,7 @@ import {
   buildCanvasTheme,
 } from "@drts/ui-web";
 import { getTenantClient } from "@/lib/api-client";
-import { TENANT_CONSOLE_ENV } from "@/lib/navigation";
+import { getServerRuntimeEnv } from "@/lib/runtime-config";
 import { getRefreshTierDefinition } from "@/lib/ui-runtime";
 import { getServerLocale } from "@/lib/server-locale";
 import { type Locale, t } from "@/lib/translations";
@@ -1374,7 +1374,7 @@ export default async function SettingsPage() {
           })
         : t("settings.notifications.noEvents", locale);
   const quotaSummary = data.quotaSummary.item;
-  const currentStageValue = TENANT_CONSOLE_ENV;
+  const currentStageValue = getServerRuntimeEnv();
   const consentValue = getConsentValue(data.preferences.item, locale);
   const settingsModuleRoutes = [
     "/settings",

@@ -12,6 +12,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { DEFAULT_GEMINI_LIVE_VERTEX_MODEL_ID } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
 import { DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import { createRuntimeHostedNativeVoiceAccess } from "../../../apps/voice-media-worker/src/server";
 
@@ -136,12 +137,15 @@ describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring",
     expect(workflow).toContain("Enforce no public access — voice-media-worker");
     expect(workflow).toContain("Mint identity token — voice media worker");
     expect(workflow).toContain("Verify voice media worker health");
+    expect(workflow).toContain("gemini-live-2.5-flash-native-audio");
+    expect(workflow).toContain("VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN");
+    expect(workflow).toContain("VOICE_NATIVE_PROVIDER");
     expect(workflow).toContain(
       'if [[ "$voice_media_worker_service" != "drts-dev-voice-media-worker" ]]; then',
     );
   });
 
-  it("keeps runtime hosted native voice access fail-closed unless both route flags and credentials are set", () => {
+  it("keeps runtime hosted native voice access fail-closed unless both route flags and credentials are set, and supports dual providers", () => {
     const controller = new AbortController();
     expect(
       createRuntimeHostedNativeVoiceAccess(
@@ -167,7 +171,11 @@ describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring",
       {
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+        VOICE_NATIVE_PROVIDER: "auto",
         OPENAI_API_KEY: "sk-test",
+        VOICE_NATIVE_GEMINI_PROJECT: "drts-dev-devcc-20260825",
+        VOICE_NATIVE_GEMINI_LOCATION: "us-central1",
+        VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
       },
       controller.signal,
     );
@@ -177,6 +185,15 @@ describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring",
       access!.allowsTarget({
         provider: "openai",
         modelId: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
+      }),
+    ).toBe(true);
+    expect(
+      access!.allowsTarget({
+        provider: "gemini_vertex",
+        project: "drts-dev-devcc-20260825",
+        location: "us-central1",
+        modelId: DEFAULT_GEMINI_LIVE_VERTEX_MODEL_ID,
+        apiVersion: "v1beta1",
       }),
     ).toBe(true);
     expect(
