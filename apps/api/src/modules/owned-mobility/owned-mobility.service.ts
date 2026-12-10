@@ -2162,6 +2162,17 @@ export class OwnedMobilityService
       "defaultBillingMode" in bookingServiceProduct &&
       bookingServiceProduct.defaultBillingMode === "partner_settlement";
 
+    if (isPartnerSettledBilling) {
+      // These bookings are never platform-priced, so the shared placeholder
+      // above (a 0-amount quote stamped "platform_pricing_rule") would
+      // misrepresent an unpriced, partner-settled booking as a real
+      // platform-rule price. Record that it genuinely has none; billing
+      // falls back to the driver task's recorded fare for settlement.
+      order.quotedFare = null;
+      order.quotedFareSource = null;
+      order.quotedFareRuleVersion = null;
+    }
+
     // Non-referral tenant/partner bookings have no pre-verified server quote:
     // price them from the currently published tariff instead of a hardcoded
     // platform default. This can be async (tariff/route lookups), so the rest
