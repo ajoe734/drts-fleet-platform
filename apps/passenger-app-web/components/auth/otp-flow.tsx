@@ -66,7 +66,7 @@ export function OtpFlow({
   const isRehearsalPhoneLogin =
     provider === "phone" &&
     purpose === "login" &&
-    /^09000000[0-9]{2}$/.test(reviewTarget);
+    /^0900000[0-9]{3}$/.test(reviewTarget);
   const waitingForSmsRoute = isRehearsalPhoneLogin && reviewPending;
   const current =
     record?.target === normalized &&
