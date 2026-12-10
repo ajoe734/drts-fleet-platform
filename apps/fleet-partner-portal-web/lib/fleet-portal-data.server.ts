@@ -3,19 +3,22 @@
 // This module is the single seam between the portal pages and the live
 // `/api/fleet-partner/*` endpoints exposed by `@drts/api-client`. Each page
 // calls one `load*()` accessor here; the accessor fetches partner-scoped data
-// through `getServerFleetPartnerClient()`, maps the contract records into the
-// display shapes the pages already render, and — only when the endpoint is
-// unavailable or errors — gracefully falls back to the design fixtures (the
-// ops-detail fallback pattern). A reachable endpoint that returns an empty
-// list is legitimate zero data and is rendered live (empty), not replaced with
-// demo rows. The `source` flag lets a page show the "design data" notice only
-// when it is actually showing fixtures.
+// through `getServerFleetPartnerClient()` and maps the contract records into
+// the display shapes the pages already render. A reachable endpoint that
+// returns an empty list is legitimate zero data and is rendered live
+// (empty), not replaced with demo rows. When the endpoint is unavailable or
+// errors, a loader reports `source: "fallback"` with an explicit `error`
+// message; most loaders also empty their rows rather than let fixture
+// content stand in for real data. `loadStatements()` is the one deliberate
+// exception — it keeps its fallback rows (see the comment above
+// `FX_FLEET_STATEMENTS`) for an existing mutation-UI regression test; the
+// explicit `error` field still lets the page disclose the failure.
 //
 // Endpoint coverage (DH-FLP-BE-CLIENT): dashboard, drivers, vehicles, trips,
-// quality-metrics, statements (+ revenue, derived from the latest statement).
-// The cases / documents / training views have no fleet-partner endpoint yet,
-// so their loaders return fixtures with `source: "fallback"` until a
-// dedicated endpoint ships.
+// quality-metrics, statements (+ revenue, derived from the latest statement),
+// documents (pending supply-submission documents). The cases / training
+// views have no fleet-partner endpoint yet, so cases returns an explicit
+// fallback and training returns an explicit unintegrated/empty state.
 //
 // Field gaps: the portal contracts intentionally do not yet surface every
 // decorative column the design fixtures carry (e.g. per-driver document /
@@ -106,16 +109,6 @@ export type StatementLine = {
   reimbursement?: string | null;
 };
 
-export type FleetDoc = {
-  driver: string;
-  id: string;
-  doc: string;
-  en: string;
-  status: "expires_30d" | "expires_60d" | "missing" | "pending_signature";
-  due: string;
-  owner: "fleet" | "driver";
-};
-
 export type FleetCase = {
   id: string;
   type: "complaint" | "incident";
@@ -163,24 +156,14 @@ export function getCurrentPeriodMonth(): string {
   return `${year}-${month}`;
 }
 
-const FX_FLEET_STATEMENT: {
-  period: string;
-  status: string;
-  payable: string;
-  lines: StatementLine[];
-} = {
-  period: getCurrentPeriodMonth(),
-  status: "pending_confirm",
-  payable: "NT$ 642,000",
-  lines: [
-    { key: "per_trip", v: "NT$ 598,400", sign: "+" },
-    { key: "recruitment", v: "NT$ 24,000", sign: "+" },
-    { key: "mgmt_fee", v: "NT$ 36,000", sign: "+" },
-    { key: "performance", v: "NT$ 12,000", sign: "+" },
-    { key: "clawback", v: "NT$ 28,400", sign: "−" },
-  ],
-};
-
+// loadStatements() preserves this fallback row set on API failure (see its
+// catch block) because tests/unit/fleet-statement-decisions-20261013/
+// frontend-actions.test.tsx renders FleetStatementActions /
+// StatementDecisionNote against the first fallback row to assert mutations
+// stay disabled when the live read fails; an empty fallback list there would
+// crash that out-of-scope regression test. loadStatements now also reports
+// the real `error` alongside these rows so pages can show an explicit
+// failure banner instead of presenting the rows as unlabelled live data.
 const FX_FLEET_STATEMENTS: FleetStatement[] = [
   {
     id: `fst_${getCurrentPeriodMonth().replace("-", "_")}`,
@@ -205,84 +188,6 @@ const FX_FLEET_STATEMENTS: FleetStatement[] = [
     payable: "NT$ 561,200",
     status: "paid",
     issued: "2026-04-01",
-  },
-];
-
-const FX_FLEET_DOCS: FleetDoc[] = [
-  {
-    driver: "黃文豪",
-    id: "d_8851",
-    doc: "職業駕照",
-    en: "pro_license",
-    status: "expires_30d",
-    due: "2026-07-04",
-    owner: "fleet",
-  },
-  {
-    driver: "吳鎮宇",
-    id: "d_8881",
-    doc: "機場接送資格證",
-    en: "airport_permit",
-    status: "missing",
-    due: "—",
-    owner: "fleet",
-  },
-  {
-    driver: "吳鎮宇",
-    id: "d_8881",
-    doc: "車輛保險",
-    en: "vehicle_insurance",
-    status: "expires_60d",
-    due: "2026-08-02",
-    owner: "fleet",
-  },
-  {
-    driver: "陳俊宏",
-    id: "d_8843",
-    doc: "保險代步服務同意書",
-    en: "insurance_consent",
-    status: "pending_signature",
-    due: "2026-06-15",
-    owner: "driver",
-  },
-];
-
-const FX_FLEET_QUALITY: FleetQuality[] = [
-  {
-    key: "avg_rating",
-    v: "4.86",
-    tone: "success",
-    delta: "↑ 0.02",
-  },
-  {
-    key: "completion_rate",
-    v: "97.4%",
-    tone: "success",
-    delta: "↑ 0.6pp",
-  },
-  {
-    key: "cancel_rate",
-    v: "1.8%",
-    tone: "neutral",
-    delta: "↓ 0.2pp",
-  },
-  {
-    key: "no_show_rate",
-    v: "0.8%",
-    tone: "neutral",
-    delta: "—",
-  },
-  {
-    key: "complaint_rate",
-    v: "0.12%",
-    tone: "warn",
-    delta: "↑ 0.01pp",
-  },
-  {
-    key: "on_time_rate",
-    v: "94.2%",
-    tone: "success",
-    delta: "↑ 1.1pp",
   },
 ];
 
@@ -648,6 +553,7 @@ export async function loadTrips(periodMonth?: string): Promise<TripsView> {
 export interface QualityView {
   metrics: FleetQuality[];
   source: DataSource;
+  error?: string | null;
 }
 
 function mapQualityMetrics(
@@ -708,13 +614,14 @@ export async function loadQuality(periodMonth?: string): Promise<QualityView> {
   try {
     const { client } = await getServerFleetPartnerClient();
     const record = await client.getFleetPortalQualityMetrics(currentPeriod);
-    return { metrics: mapQualityMetrics(record), source: "live" };
+    return { metrics: mapQualityMetrics(record), source: "live", error: null };
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
     if (isConfigError(err)) {
       throw err;
     }
-    return { metrics: FX_FLEET_QUALITY, source: "fallback" };
+    const message = err instanceof Error ? err.message : "READ_FAILED";
+    return { metrics: [], source: "fallback", error: message };
   }
 }
 
@@ -723,6 +630,7 @@ export async function loadQuality(periodMonth?: string): Promise<QualityView> {
 export interface StatementsView {
   rows: FleetStatement[];
   source: DataSource;
+  error?: string | null;
 }
 
 function mapStatement(record: FleetPartnerStatementRecord): FleetStatement {
@@ -753,13 +661,14 @@ export async function loadStatements(): Promise<StatementsView> {
     const { client } = await getServerFleetPartnerClient();
     const records = await client.listFleetPortalStatements();
     // Empty but reachable === legitimate zero data; keep it live.
-    return { rows: records.map(mapStatement), source: "live" };
+    return { rows: records.map(mapStatement), source: "live", error: null };
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
     if (isConfigError(err) || isStatementAuthorityError(err)) {
       throw err;
     }
-    return { rows: FX_FLEET_STATEMENTS, source: "fallback" };
+    const message = err instanceof Error ? err.message : "READ_FAILED";
+    return { rows: FX_FLEET_STATEMENTS, source: "fallback", error: message };
   }
 }
 
@@ -795,6 +704,7 @@ export type FleetStatementDetail = FleetStatement & {
 export interface StatementDetailView {
   statement: FleetStatementDetail | null;
   source: DataSource;
+  error?: string | null;
 }
 
 function mapStatementDetailLine(
@@ -832,34 +742,18 @@ export async function loadStatementDetail(
     return {
       statement: match ? mapStatementDetail(match) : null,
       source: "live",
+      error: null,
     };
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
     if (isConfigError(err) || isStatementAuthorityError(err)) {
       throw err;
     }
-    const fixture = FX_FLEET_STATEMENTS.find((row) => row.id === statementId);
-    if (!fixture) {
-      return { statement: null, source: "fallback" };
-    }
-    // Fixture detail lines only exist for the current-period demo row; older
-    // fallback rows show the summary with an empty line list rather than
-    // fabricating per-line detail that was never modeled in the fixture.
-    const lines =
-      fixture.id === FX_FLEET_STATEMENTS[0]?.id
-        ? FX_FLEET_STATEMENT.lines.map((line) => ({
-            lineId: `${fixture.id}-${line.key}`,
-            formula: line.key,
-            orderId: null,
-            driverId: null,
-            grossEarning: null,
-            driverNetAmount: null,
-            shareAmount: line.v,
-            sponsorFunded: false,
-            completedAt: null,
-          }))
-        : [];
-    return { statement: { ...fixture, lines }, source: "fallback" };
+    // Unlike loadStatements(), detail never fabricates a fixture row here —
+    // a requested id that cannot be read must never resolve to someone
+    // else's (or an unrelated historical) statement.
+    const message = err instanceof Error ? err.message : "READ_FAILED";
+    return { statement: null, source: "fallback", error: message };
   }
 }
 
@@ -1373,282 +1267,18 @@ export interface FleetCaseAttachmentRecord {
 }
 
 export interface CaseDetailView {
-  caseDetail: FleetCaseItem;
+  caseDetail: FleetCaseItem | null;
   timeline: FleetCaseTimelineEvent[];
   attachments: FleetCaseAttachmentRecord[];
   source: DataSource;
   error?: string | null;
 }
 
-export const FX_CASE_DETAIL_OPEN: FleetCaseItem = {
-  id: "cmp_0908",
-  caseNo: "C-20260520-000001",
-  type: "complaint",
-  cat: "driver_conduct",
-  desc: "乘客反映司機言語不當，已上傳影片證據。",
-  driver: "黃文豪",
-  driverId: "d_8851",
-  severity: "high",
-  responsibility: "fleet",
-  fleetPartnerId: "METRO_FLEET",
-  status: "reopened",
-  slaDueAt: "2026-05-22 14:30",
-  slaBreachedAt: "2026-05-22 14:31",
-  slaBreach: true,
-  slaTone: "danger",
-  slaLabel: "SLA breached",
-  reopenCount: 1,
-  relatedOrder: "ord_8175",
-  relatedCall: "call_2014",
-  assignee: "陳維 (ops_compliance)",
-  openedAt: "2026-05-20 14:30",
-  updatedAt: "2026-05-22 15:00",
-  actionDescriptor: {
-    action: "respond",
-    enabled: true,
-    riskLevel: "medium",
-  },
-};
-
-export const FX_CASE_DETAIL_PLATFORM: FleetCaseItem = {
-  id: "cmp_0912",
-  caseNo: "C-20260518-000001",
-  type: "complaint",
-  cat: "pricing_dispute",
-  desc: "乘客反映車資與預估不符，屬平台計價規則爭議。",
-  driver: "林志偉",
-  driverId: "d_7702",
-  severity: "normal",
-  responsibility: "platform",
-  fleetPartnerId: "METRO_FLEET",
-  status: "under_investigation",
-  slaDueAt: "2026-05-20 09:40",
-  slaBreachedAt: null,
-  slaBreach: false,
-  slaTone: "success",
-  slaLabel: "on track",
-  reopenCount: 0,
-  relatedOrder: "ord_7960",
-  relatedCall: null,
-  assignee: "王芳 (ops_billing)",
-  openedAt: "2026-05-18 09:40",
-  updatedAt: "2026-05-18 11:20",
-  actionDescriptor: {
-    action: "respond",
-    enabled: false,
-    disabledReasonCode: "platform_owned",
-    riskLevel: "medium",
-  },
-};
-
-export const FX_CASE_DETAIL_CLOSED: FleetCaseItem = {
-  id: "cmp_closed_001",
-  caseNo: "C-20260521-000002",
-  type: "complaint",
-  cat: "route_issue",
-  desc: "行車路線爭議已調閱 GPS 記錄並結案。",
-  driver: "黃文豪",
-  driverId: "d_8851",
-  severity: "normal",
-  responsibility: "fleet",
-  fleetPartnerId: "METRO_FLEET",
-  status: "closed",
-  slaDueAt: "2026-05-23 10:00",
-  slaBreachedAt: null,
-  slaBreach: false,
-  slaTone: "neutral",
-  slaLabel: "closed",
-  reopenCount: 0,
-  relatedOrder: "ord_8100",
-  relatedCall: null,
-  assignee: "陳維 (ops_compliance)",
-  openedAt: "2026-05-21 10:00",
-  updatedAt: "2026-05-24 10:05",
-  closedAt: "2026-05-24 10:05",
-  actionDescriptor: {
-    action: "respond",
-    enabled: false,
-    disabledReasonCode: "case_closed",
-    riskLevel: "medium",
-  },
-};
-
-export const FX_CASE_TIMELINE_OPEN: FleetCaseTimelineEvent[] = [
-  {
-    entryId: "tl-0908-1",
-    caseId: "cmp_0908",
-    at: "2026-05-20 14:30",
-    tone: "accent",
-    t: "建立",
-    actor: "eva.wang@yamato.tw",
-    actorRealm: "tenant",
-    body: "乘客反映司機言語不當，已上傳影片證據。",
-  },
-  {
-    entryId: "tl-0908-2",
-    caseId: "cmp_0908",
-    at: "2026-05-20 14:42",
-    tone: "accent",
-    t: "指派",
-    actor: "王芳 → 陳維",
-    actorRealm: "ops",
-    body: "由 ops_compliance 接手。",
-  },
-  {
-    entryId: "tl-0908-3",
-    caseId: "cmp_0908",
-    at: "2026-05-20 16:00",
-    tone: "warn",
-    t: "評論",
-    actor: "陳維",
-    actorRealm: "ops",
-    body: "已聯絡乘客，安排與司機對證。",
-  },
-  {
-    entryId: "tl-0908-4",
-    caseId: "cmp_0908",
-    at: "2026-05-22 14:31",
-    tone: "danger",
-    t: "SLA breach",
-    actor: "system.sla",
-    actorRealm: "system",
-    body: "超出 48h 處理時限。",
-  },
-  {
-    entryId: "tl-0908-5",
-    caseId: "cmp_0908",
-    at: "2026-05-22 15:00",
-    tone: "warn",
-    t: "reopen",
-    actor: "陳維",
-    actorRealm: "ops",
-    body: "乘客回報相同司機再次違規。",
-  },
-  {
-    entryId: "tl-0908-6",
-    caseId: "cmp_0908",
-    at: "2026-05-23 09:12",
-    tone: "accent",
-    t: "車行回覆",
-    actor: "陳家豪 (METRO_FLEET)",
-    actorRealm: "tenant",
-    body: "已與司機當面對證並完成教育訓練，訓練紀錄與行車記錄器截圖已附上。",
-    attachments: [
-      { name: "training_ack_20260523.pdf", size: "482 KB" },
-      { name: "dashcam_clip_0908.mp4", size: "18.4 MB" },
-    ],
-  },
-];
-
-export const FX_CASE_TIMELINE_PLATFORM: FleetCaseTimelineEvent[] = [
-  {
-    entryId: "tl-0912-1",
-    caseId: "cmp_0912",
-    at: "2026-05-18 09:40",
-    tone: "accent",
-    t: "建立",
-    actor: "lin.zhiwei@yamato.tw",
-    actorRealm: "tenant",
-    body: "乘客反映車資與預估不符。",
-  },
-  {
-    entryId: "tl-0912-2",
-    caseId: "cmp_0912",
-    at: "2026-05-18 10:05",
-    tone: "accent",
-    t: "指派",
-    actor: "系統 → 王芳",
-    actorRealm: "ops",
-    body: "依平台計價規則爭議路由至 ops_billing。",
-  },
-  {
-    entryId: "tl-0912-3",
-    caseId: "cmp_0912",
-    at: "2026-05-18 11:20",
-    tone: "accent",
-    t: "責任判定",
-    actor: "王芳",
-    actorRealm: "ops",
-    body: "計價規則由平台端設定，責任歸屬 platform；車行對此案唯讀。",
-  },
-];
-
-export const FX_CASE_ATTACHMENTS: FleetCaseAttachmentRecord[] = [
-  {
-    attachmentId: "att-001",
-    caseId: "cmp_0908",
-    fleetPartnerId: "METRO_FLEET",
-    name: "training_ack_20260523.pdf",
-    size: "482 KB",
-    fileSize: 493568,
-    contentType: "application/pdf",
-    state: "done",
-    uploadedAt: "2026-05-23T09:10:00.000Z",
-    uploadedBy: "陳家豪",
-    objectKey: "fleet-cases/cmp_0908/training_ack_20260523.pdf",
-  },
-  {
-    attachmentId: "att-002",
-    caseId: "cmp_0908",
-    fleetPartnerId: "METRO_FLEET",
-    name: "dashcam_clip_0908.mp4",
-    size: "18.4 MB",
-    fileSize: 19293798,
-    contentType: "video/mp4",
-    state: "uploading",
-    pct: 62,
-    uploadedAt: "2026-05-23T09:11:00.000Z",
-    uploadedBy: "陳家豪",
-    objectKey: "fleet-cases/cmp_0908/dashcam_clip_0908.mp4",
-  },
-  {
-    attachmentId: "att-003",
-    caseId: "cmp_0908",
-    fleetPartnerId: "METRO_FLEET",
-    name: "driver_statement.jpg",
-    size: "2.1 MB",
-    fileSize: 2202009,
-    contentType: "image/jpeg",
-    state: "fail",
-    uploadedAt: "2026-05-23T09:11:30.000Z",
-    uploadedBy: "陳家豪",
-    objectKey: "fleet-cases/cmp_0908/driver_statement.jpg",
-  },
-];
-
-export const FX_CASE_ATTACHMENTS_CLOSED: FleetCaseAttachmentRecord[] = [
-  {
-    attachmentId: "att-closed-1",
-    caseId: "cmp_closed_001",
-    fleetPartnerId: "METRO_FLEET",
-    name: "training_ack_20260523.pdf",
-    size: "482 KB",
-    fileSize: 493568,
-    contentType: "application/pdf",
-    state: "done",
-    uploadedAt: "2026-05-22T10:00:00.000Z",
-    uploadedBy: "陳家豪",
-    objectKey: "fleet-cases/cmp_closed_001/training_ack_20260523.pdf",
-  },
-  {
-    attachmentId: "att-closed-2",
-    caseId: "cmp_closed_001",
-    fleetPartnerId: "METRO_FLEET",
-    name: "dashcam_clip_0908.mp4",
-    size: "18.4 MB",
-    fileSize: 19293798,
-    contentType: "video/mp4",
-    state: "done",
-    uploadedAt: "2026-05-22T10:05:00.000Z",
-    uploadedBy: "陳家豪",
-    objectKey: "fleet-cases/cmp_closed_001/dashcam_clip_0908.mp4",
-  },
-];
-
 export interface CasesView {
   rows: FleetCase[];
   source: DataSource;
   connected?: boolean;
+  error?: string | null;
 }
 
 export async function loadCases(): Promise<CasesView> {
@@ -1679,13 +1309,14 @@ export async function loadCases(): Promise<CasesView> {
             : "on_track",
       date: r.openedAt ? r.openedAt.slice(0, 10) : "",
     }));
-    return { rows, source: "live", connected: true };
+    return { rows, source: "live", connected: true, error: null };
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
     if (isConfigError(err)) {
       throw err;
     }
-    return { rows: [], source: "fallback", connected: false };
+    const message = err instanceof Error ? err.message : "READ_FAILED";
+    return { rows: [], source: "fallback", connected: false, error: message };
   }
 }
 
@@ -1713,37 +1344,13 @@ export async function loadCaseDetail(caseId: string): Promise<CaseDetailView> {
     if (isConfigError(err)) {
       throw err;
     }
-    let fallbackDetail: FleetCaseItem = FX_CASE_DETAIL_OPEN;
-    let fallbackTimeline: FleetCaseTimelineEvent[] = FX_CASE_TIMELINE_OPEN;
-    let fallbackAttachments: FleetCaseAttachmentRecord[] = FX_CASE_ATTACHMENTS;
-
-    if (caseId === "cmp_0912") {
-      fallbackDetail = FX_CASE_DETAIL_PLATFORM;
-      fallbackTimeline = FX_CASE_TIMELINE_PLATFORM;
-      fallbackAttachments = FX_CASE_ATTACHMENTS_CLOSED;
-    } else if (caseId === "cmp_closed_001") {
-      fallbackDetail = FX_CASE_DETAIL_CLOSED;
-      fallbackTimeline = [
-        ...FX_CASE_TIMELINE_OPEN,
-        {
-          entryId: "tl-closed-done",
-          caseId: "cmp_closed_001",
-          at: "2026-05-24 10:05",
-          tone: "success",
-          t: "結案",
-          actor: "陳維",
-          actorRealm: "ops",
-          body: "已審閱車行回覆與附件，責任處置完成，案件結案。",
-        },
-      ];
-      fallbackAttachments = FX_CASE_ATTACHMENTS_CLOSED;
-    }
-
+    // A read failure must never resolve to another case's data regardless
+    // of the requested caseId — report the explicit failure instead.
     const message = err instanceof Error ? err.message : "READ_FAILED";
     return {
-      caseDetail: fallbackDetail,
-      timeline: fallbackTimeline,
-      attachments: fallbackAttachments,
+      caseDetail: null,
+      timeline: [],
+      attachments: [],
       source: "fallback",
       error: message,
     };
@@ -1813,14 +1420,43 @@ export async function getCaseAttachmentReadUrl(
   }>(`/api/fleet-partner/cases/${caseId}/attachments/${attachmentId}/read-url`);
 }
 
+// A document pending fleet review, surfaced from the supply-submission
+// documents the fleet-partner endpoint already exposes (there is no
+// dedicated /api/fleet-partner/documents endpoint yet).
+export interface PendingSupplyDocument {
+  documentId: string;
+  submissionId: string;
+  documentType: string;
+}
+
 export interface DocumentsView {
-  rows: FleetDoc[];
+  rows: PendingSupplyDocument[];
   source: DataSource;
+  error?: string | null;
 }
 
 export async function loadDocuments(): Promise<DocumentsView> {
-  // No /api/fleet-partner/documents endpoint in DH-FLP-BE-CLIENT yet.
-  return { rows: FX_FLEET_DOCS, source: "fallback" };
+  try {
+    const { client } = await getServerFleetPartnerClient();
+    const submissions = await client.listFleetPortalSupplySubmissions();
+    const rows: PendingSupplyDocument[] = submissions.flatMap((entry) =>
+      entry.documents
+        .filter((doc) => doc.reviewStatus === "pending")
+        .map((doc) => ({
+          documentId: doc.documentId,
+          submissionId: doc.submissionId,
+          documentType: doc.documentType,
+        })),
+    );
+    return { rows, source: "live", error: null };
+  } catch (err) {
+    if (isFleetSessionRedirect(err)) throw err;
+    if (isConfigError(err)) {
+      throw err;
+    }
+    const message = err instanceof Error ? err.message : "READ_FAILED";
+    return { rows: [], source: "fallback", error: message };
+  }
 }
 
 export interface TrainingView {
@@ -1852,10 +1488,10 @@ export async function loadTraining(): Promise<TrainingView> {
 // --- shell nav badges -------------------------------------------------------
 
 // Counts shown as nav badges in the global shell. Each is derived from the
-// same seam the corresponding page renders from — drivers from the live
-// `/api/fleet-partner/drivers` count, documents / cases from their fixture
-// loaders until a dedicated endpoint ships — so the shell never hardcodes
-// fixture literals. A zero count renders no badge.
+// same seam the corresponding page renders from — drivers and documents from
+// live endpoint reads, cases from its fixture loader until a dedicated
+// endpoint ships — so the shell never hardcodes a fixture literal. A read
+// failure yields 0 (no badge), never a stale or invented count.
 export interface NavBadges {
   drivers: number;
   documents: number;

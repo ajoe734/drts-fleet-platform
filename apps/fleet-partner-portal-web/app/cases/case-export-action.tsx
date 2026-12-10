@@ -2,14 +2,22 @@
 
 import { useState } from "react";
 import { FleetActionButton } from "../../components/fleet-action-button";
-import type { CaseDetailView } from "../../lib/fleet-portal-data.server";
+import type {
+  FleetCaseAttachmentRecord,
+  FleetCaseItem,
+  FleetCaseTimelineEvent,
+} from "../../lib/fleet-portal-data.server";
 import { useTranslation } from "../../lib/i18n";
 
 export function CaseExportAction({
   caseDetail,
   timeline,
   attachments,
-}: Pick<CaseDetailView, "caseDetail" | "timeline" | "attachments">) {
+}: {
+  caseDetail: FleetCaseItem;
+  timeline: FleetCaseTimelineEvent[];
+  attachments: FleetCaseAttachmentRecord[];
+}) {
   const { t } = useTranslation();
   const [failed, setFailed] = useState(false);
 

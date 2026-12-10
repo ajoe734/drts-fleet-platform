@@ -1,5 +1,10 @@
 import Link from "next/link";
-import { CanvasCard, CanvasEmptyState, CanvasPageHeader } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  CanvasCard,
+  CanvasEmptyState,
+  CanvasPageHeader,
+} from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { getServerFleetPartnerClient } from "@/lib/api-client.server";
 import { loadStatements } from "@/lib/fleet-portal-data.server";
@@ -14,7 +19,7 @@ export const dynamic = "force-dynamic";
 export default async function FleetStatementsPage() {
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const [{ rows, source }, { fleetPartnerId }] = await Promise.all([
+  const [{ rows, source, error }, { fleetPartnerId }] = await Promise.all([
     loadStatements(),
     getServerFleetPartnerClient(),
   ]);
@@ -38,11 +43,22 @@ export default async function FleetStatementsPage() {
           gap: 12,
         }}
       >
-        <DataSourceNotice
-          theme={theme}
-          source={source}
-          body={t("data.fixtureNotice", locale)}
-        />
+        {error ? (
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("shell.api.down", locale)}
+            body={error}
+          />
+        ) : null}
+        {!error && source === "fallback" ? (
+          <DataSourceNotice
+            theme={theme}
+            source={source}
+            body={t("data.fixtureNotice", locale)}
+          />
+        ) : null}
         {isLegitimatelyEmpty ? (
           <CanvasCard theme={theme}>
             <CanvasEmptyState
