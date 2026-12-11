@@ -1100,18 +1100,27 @@ def _reveal_substitutions(command: str, *, _depth: int) -> tuple[str | None, str
 # `workflow run`, `variable set`, an `api` call with a method or fields -- acts
 # on GitHub.
 _GH_READ_VERBS = {
-    "pr": {"view", "checks", "list", "diff", "status"},
+    "pr": {"view", "checks", "list", "diff", "status", "checkout"},
     "run": {"view", "list", "watch", "download"},
     "workflow": {"view", "list"},
-    "repo": {"view", "list"},
+    "repo": {"view", "list", "clone"},
     "issue": {"view", "list", "status"},
-    "release": {"view", "list"},
+    "release": {"view", "list", "download"},
     "variable": {"list", "get"},
     "secret": {"list"},
     "auth": {"status", "token"},
     "label": {"list"},
     "cache": {"list"},
+    "ruleset": {"list", "view", "check"},
+    "gist": {"list", "view"},
+    "extension": {"list"},
+    "config": {"get", "list"},
     "search": None,
+    "status": None,
+    "browse": None,
+    "version": None,
+    "help": None,
+    "completion": None,
 }
 # Carry their text in `--body`/`--title`/`-m`; the old broker let these through
 # with a `"$(cat <<'EOF' ...)"` body, and they stay as they were.
@@ -1119,16 +1128,26 @@ _GH_MESSAGE_VERBS = {("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr",
                      ("issue", "create"), ("issue", "comment"), ("issue", "edit")}
 _GH_API_WRITE_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 _CURL_WRITE_FLAGS = ("-d", "--data", "-F", "--form", "-T", "--upload-file", "--json")
+_OUTWARD_PROGRAMS = frozenset({"gh", "curl"})
+# Programs that run a command given in their own arguments. `xargs gh pr merge`
+# merges as surely as `gh pr merge` does.
+_COMMAND_RUNNERS = frozenset({
+    "xargs", "parallel", "find", "nohup", "command", "exec", "builtin", "nice",
+    "ionice", "time", "watch", "sudo", "doas", "stdbuf", "setsid", "flock",
+    "env", "timeout", "unbuffer", "chronic", "retry",
+})
+_GRAPHQL_MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
 
 
 def _is_outward_action(segment: str) -> bool:
     """True when the segment changes something on GitHub or a remote server.
 
-    A line that used `$(...)`, a heredoc this module could not read, or a
-    second line, used to be deferred whole. Reading those lines must not turn
-    that into an unreviewed merge, rerun or deploy dispatch that happened to
-    share the line: on such a line these still go to review. What a plain
-    one-line command could already do is unchanged.
+    A merge, a workflow dispatch, a rerun, closing a PR or writing to the
+    GitHub API acts outside this checkout with the repository's credentials,
+    and cannot be taken back by resetting a worktree. On 2026-12-11 the user
+    decided these always go to review, however the line is written. Creating,
+    editing and commenting on a PR or issue stay allowed: that is how a worker
+    reports its work, and the broker allowed it before this rule.
     """
     try:
         tokens = shlex.split(_strip_invocation_prefixes(segment))
@@ -1136,25 +1155,58 @@ def _is_outward_action(segment: str) -> bool:
         return True
     if not tokens:
         return False
+    tokens[0] = tokens[0].lstrip("(")
+    if Path(tokens[0]).name in _COMMAND_RUNNERS:
+        # The runner's own options come first; the program it runs is the
+        # first token that names one of ours.
+        return any(
+            _invokes_outward_action(tokens[index:])
+            for index, token in enumerate(tokens[1:], start=1)
+            if Path(token).name in _OUTWARD_PROGRAMS
+        )
+    return _invokes_outward_action(tokens)
+
+
+def _option_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
+    """The last value given to an option, in any of `-X V`, `-XV`, `--long=V`."""
+    value = None
+    for index, token in enumerate(tokens):
+        for name in names:
+            if token == name and index + 1 < len(tokens):
+                value = tokens[index + 1]
+            elif name.startswith("--") and token.startswith(name + "="):
+                value = token[len(name) + 1 :]
+            elif not name.startswith("--") and token.startswith(name) and len(token) > len(name):
+                value = token[len(name) :]
+    return value
+
+
+def _invokes_outward_action(tokens: list[str]) -> bool:
     program = Path(tokens[0]).name
     if program == "gh":
         if len(tokens) < 2:
             return False
         group = tokens[1]
         verb = tokens[2] if len(tokens) > 2 else ""
+        if group in ("--version", "--help", "-h"):
+            return False
         if group == "api":
-            method = next(
-                (tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token in ("-X", "--method")),
-                None,
-            )
+            method = _option_value(tokens, ("-X", "--method"))
             if any(token == "--input" or token.startswith("--input=") for token in tokens):
                 return True
+            if verb == "graphql" and (method is None or method.upper() == "POST"):
+                # A GraphQL query goes out as a POST field but only reads. A
+                # mutation may write, and so may a query read from a file
+                # (`-F query=@file`) that nobody here has seen.
+                return any(_GRAPHQL_MUTATION_RE.search(token) or "=@" in token for token in tokens)
             if method is not None:
                 # With an explicit GET, gh sends fields as query parameters.
                 return method.upper() != "GET"
             # Without one, any field turns the call into a POST.
             return any(
-                token in _GH_API_WRITE_FLAGS or token.startswith(("--field=", "--raw-field="))
+                token in _GH_API_WRITE_FLAGS
+                or token.startswith(("--field=", "--raw-field="))
+                or re.match(r"^-[fF].", token)
                 for token in tokens
             )
         if (group, verb) in _GH_MESSAGE_VERBS:
@@ -1164,12 +1216,12 @@ def _is_outward_action(segment: str) -> bool:
             return verbs is not None and verb not in verbs
         return True
     if program == "curl":
+        method = _option_value(tokens, ("-X", "--request"))
+        if method is not None and method.upper() not in ("GET", "HEAD"):
+            return True
         # `-G` sends `-d`/`--data*` as the query string of a GET.
         as_query = any(token in ("-G", "--get") for token in tokens)
-        for index, token in enumerate(tokens):
-            if token in ("-X", "--request") and index + 1 < len(tokens):
-                if tokens[index + 1].upper() not in ("GET", "HEAD"):
-                    return True
+        for token in tokens:
             if as_query and (token in ("-d", "--data") or token.startswith("--data")):
                 continue
             if token in _CURL_WRITE_FLAGS or token.startswith(("--data", "--form", "--json", "--upload-file")):
@@ -1519,15 +1571,10 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     # checkout has to stay a refusal rather than soften into a prompt.
     if _moves_head_in_the_canonical_checkout(normalized):
         return "defer"
-    # Lines this module used to defer whole -- for a substitution, or for a
-    # heredoc or second line it could not read -- keep deferring the outward
-    # actions on them now that the rest of the line is judged.
-    newly_readable = (
-        _SUBSTITUTION_PLACEHOLDER in normalized
-        or "\n" in shell_command.strip()
-        or "<<" in shell_command
-    )
-    if newly_readable and any(_is_outward_action(s) for s in segments):
+    # A merge, a deploy dispatch, a rerun or a GitHub API write goes to review
+    # on every line, including a plain one-line `gh pr merge` that the broad
+    # `^gh` allow below would otherwise let through.
+    if any(_is_outward_action(s) for s in segments):
         return "defer"
     if len(segments) > 1:
         # Every part has to stand on its own, otherwise a safe prefix would
