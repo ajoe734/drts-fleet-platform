@@ -78,17 +78,7 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       expect(result.error).toContain("QUALITY_API_503");
     });
 
-    // loadStatements() is a deliberate, documented exception (see the comment
-    // above FX_FLEET_STATEMENTS in fleet-portal-data.server.ts): it keeps its
-    // fallback rows on failure because
-    // tests/unit/fleet-statement-decisions-20261013/frontend-actions.test.tsx
-    // renders FleetStatementActions / StatementDecisionNote against the first
-    // fallback row to prove mutations stay disabled when the live read
-    // fails — emptying the rows would crash that out-of-scope regression
-    // test. The explicit `error` field is the part of this gap that is
-    // fixed: pages can now show a real failure banner instead of silently
-    // presenting the fallback rows as live data.
-    it("loadStatements surfaces an explicit read error alongside its documented fallback rows on API failure", async () => {
+    it("returns the read error and no statements when the API fails", async () => {
       mockClient.listFleetPortalStatements.mockRejectedValue(
         new Error("STATEMENTS_API_503"),
       );
@@ -97,7 +87,7 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
 
       expect(result.source).toBe("fallback");
       expect(result.error).toContain("STATEMENTS_API_503");
-      expect(result.rows.length).toBeGreaterThan(0);
+      expect(result.rows).toEqual([]);
     });
 
     it("loadStatementDetail returns null statement and an explicit error on API failure even for historical fixture IDs", async () => {
@@ -195,7 +185,9 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
           documents: 1,
           cases: 0,
         });
-        expect(nav.find((item) => item.key === "document-demo")).toBeUndefined();
+        expect(
+          nav.find((item) => item.key === "document-demo"),
+        ).toBeUndefined();
         expect(nav.find((item) => item.href === "/demo")).toBeUndefined();
         expect(nav.find((item) => item.key === "documents")).toMatchObject({
           href: "/documents",
@@ -212,9 +204,9 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
           { drivers: 2, documents: 1, cases: 0 },
           { demoEnabled: true },
         );
-        expect(nav.find((item) => item.key === "document-demo")).toMatchObject(
-          { href: "/demo" },
-        );
+        expect(nav.find((item) => item.key === "document-demo")).toMatchObject({
+          href: "/demo",
+        });
       },
     );
   });

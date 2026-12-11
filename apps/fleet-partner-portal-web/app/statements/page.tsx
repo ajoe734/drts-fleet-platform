@@ -8,7 +8,6 @@ import {
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { getServerFleetPartnerClient } from "@/lib/api-client.server";
 import { loadStatements } from "@/lib/fleet-portal-data.server";
-import { DataSourceNotice } from "@/lib/fleet-portal-ui";
 import { StatementsTable } from "@/components/portal-tables";
 import { getServerLocale } from "@/lib/server-locale";
 import { t } from "@/lib/translations";
@@ -23,11 +22,6 @@ export default async function FleetStatementsPage() {
     loadStatements(),
     getServerFleetPartnerClient(),
   ]);
-  // A reachable endpoint returning zero rows is legitimate zero data, not a
-  // generation failure — render an honest empty state instead of an empty
-  // table with no explanation (SR-FLEET-SETTLE-001 / R13).
-  const isLegitimatelyEmpty = source === "live" && rows.length === 0;
-
   return (
     <>
       <CanvasPageHeader
@@ -43,7 +37,7 @@ export default async function FleetStatementsPage() {
           gap: 12,
         }}
       >
-        {error ? (
+        {source === "fallback" ? (
           <CanvasBanner
             theme={theme}
             tone="danger"
@@ -51,15 +45,7 @@ export default async function FleetStatementsPage() {
             title={t("shell.api.down", locale)}
             body={error}
           />
-        ) : null}
-        {!error && source === "fallback" ? (
-          <DataSourceNotice
-            theme={theme}
-            source={source}
-            body={t("data.fixtureNotice", locale)}
-          />
-        ) : null}
-        {isLegitimatelyEmpty ? (
+        ) : rows.length === 0 ? (
           <CanvasCard theme={theme}>
             <CanvasEmptyState
               theme={theme}

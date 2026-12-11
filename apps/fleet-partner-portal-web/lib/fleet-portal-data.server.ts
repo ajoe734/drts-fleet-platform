@@ -8,11 +8,7 @@
 // returns an empty list is legitimate zero data and is rendered live
 // (empty), not replaced with demo rows. When the endpoint is unavailable or
 // errors, a loader reports `source: "fallback"` with an explicit `error`
-// message; most loaders also empty their rows rather than let fixture
-// content stand in for real data. `loadStatements()` is the one deliberate
-// exception — it keeps its fallback rows (see the comment above
-// `FX_FLEET_STATEMENTS`) for an existing mutation-UI regression test; the
-// explicit `error` field still lets the page disclose the failure.
+// message. Failed statement reads return an empty row set.
 //
 // Endpoint coverage (DH-FLP-BE-CLIENT): dashboard, drivers, vehicles, trips,
 // quality-metrics, statements (+ revenue, derived from the latest statement),
@@ -155,41 +151,6 @@ export function getCurrentPeriodMonth(): string {
   const month = String(now.getUTCMonth() + 1).padStart(2, "0");
   return `${year}-${month}`;
 }
-
-// loadStatements() preserves this fallback row set on API failure (see its
-// catch block) because tests/unit/fleet-statement-decisions-20261013/
-// frontend-actions.test.tsx renders FleetStatementActions /
-// StatementDecisionNote against the first fallback row to assert mutations
-// stay disabled when the live read fails; an empty fallback list there would
-// crash that out-of-scope regression test. loadStatements now also reports
-// the real `error` alongside these rows so pages can show an explicit
-// failure banner instead of presenting the rows as unlabelled live data.
-const FX_FLEET_STATEMENTS: FleetStatement[] = [
-  {
-    id: `fst_${getCurrentPeriodMonth().replace("-", "_")}`,
-    period: getCurrentPeriodMonth(),
-    trips: 14280,
-    payable: "NT$ 642,000",
-    status: "pending_confirm",
-    issued: `${getCurrentPeriodMonth()}-01`,
-  },
-  {
-    id: "fst_2026_04",
-    period: "2026-04",
-    trips: 13120,
-    payable: "NT$ 588,400",
-    status: "paid",
-    issued: "2026-05-01",
-  },
-  {
-    id: "fst_2026_03",
-    period: "2026-03",
-    trips: 12740,
-    payable: "NT$ 561,200",
-    status: "paid",
-    issued: "2026-04-01",
-  },
-];
 
 export type DataSource = "live" | "fallback";
 
@@ -668,7 +629,7 @@ export async function loadStatements(): Promise<StatementsView> {
       throw err;
     }
     const message = err instanceof Error ? err.message : "READ_FAILED";
-    return { rows: FX_FLEET_STATEMENTS, source: "fallback", error: message };
+    return { rows: [], source: "fallback", error: message || "READ_FAILED" };
   }
 }
 
