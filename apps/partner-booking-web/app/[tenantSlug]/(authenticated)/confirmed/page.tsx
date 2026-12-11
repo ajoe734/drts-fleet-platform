@@ -2,15 +2,15 @@ import { notFound, redirect } from "next/navigation";
 import {
   PartnerAuthorityError,
   cancelPartnerBooking,
-  createPartnerIngressHandoff,
-  createPartnerSessionFromIngressHandoff,
+  createPartnerSessionFromAccessToken,
   getPartnerRouteContext,
 } from "@/lib/api-client";
 import {
-  loadPartnerBookingRecord,
+  loadPartnerEmbedBookingRecord,
   partnerReadValue,
+  writeEmbedSessionCookie,
   type PartnerReadSearch,
-} from "@/lib/partner-booking-read-model";
+} from "../_lib/partner-embed-session";
 import {
   PartnerBookingRecord,
   PartnerBookingReadError,
@@ -30,8 +30,25 @@ export default async function PartnerConfirmedPage({
   const query = (await searchParams) ?? {};
   const locale = await getServerLocale();
   const partnerUserRef = partnerReadValue(query.partnerUserRef);
-  const issuerSession = partnerReadValue(query.issuerSession);
   const cancelError = partnerReadValue(query.cancelError);
+
+  let record: Awaited<ReturnType<typeof loadPartnerEmbedBookingRecord>>;
+  try {
+    record = await loadPartnerEmbedBookingRecord(tenantSlug, query);
+  } catch (error) {
+    if (error instanceof PartnerAuthorityError) {
+      if (error.code === "PARTNER_ENTRY_NOT_FOUND") notFound();
+      if (error.code === "PARTNER_ENTRY_INACTIVE")
+        redirect("/" + encodeURIComponent(tenantSlug) + "/inactive");
+      return <PartnerBookingReadError locale={locale} code={error.code} />;
+    }
+    throw error;
+  }
+
+  // Captured by the server action below instead of re-minting a handoff
+  // from (and re-burning) the single-use bank-issuer-signed issuerSession
+  // the read above may have just consumed -- see partner-embed-session.ts.
+  const sessionToken = record.sessionToken;
 
   async function cancelBooking(formData: FormData) {
     "use server";
@@ -42,11 +59,11 @@ export default async function PartnerConfirmedPage({
     const selfHref =
       "/" + encodeURIComponent(tenantSlug) + "/confirmed?" + nextQuery;
     try {
-      if (!bookingId || !partnerUserRef) {
+      if (!bookingId) {
         throw new PartnerAuthorityError(
           400,
           "PARTNER_BOOKING_CANCEL_REFERENCE_REQUIRED",
-          "A booking reference and the original partner ingress identity are required.",
+          "A booking reference is required.",
         );
       }
       const { entry } = await getPartnerRouteContext(tenantSlug);
@@ -57,17 +74,19 @@ export default async function PartnerConfirmedPage({
           "Partner entry is unavailable.",
         );
       }
-      const handoff = await createPartnerIngressHandoff({
-        entrySlug: entry.entrySlug,
-        partnerUserRef,
-        ...(issuerSession ? { issuerSession } : {}),
-      });
-      const session = createPartnerSessionFromIngressHandoff(handoff, entry);
+      const session = createPartnerSessionFromAccessToken(
+        sessionToken,
+        entry,
+      );
+      // Persist the already-verified session this request read with, so a
+      // reload/retry of this same page reuses it instead of needing
+      // another single-use issuerSession it no longer has.
+      await writeEmbedSessionCookie(entry.entrySlug, sessionToken);
       await cancelPartnerBooking(
         session,
         bookingId,
         { reason: "partner_requested_cancel" },
-        `partner-cancel:${entry.entrySlug}:${bookingId}:${partnerUserRef}`,
+        `partner-cancel:${entry.entrySlug}:${bookingId}:${partnerUserRef ?? ""}`,
       );
     } catch {
       redirect(selfHref + "&cancelError=1");
@@ -75,28 +94,17 @@ export default async function PartnerConfirmedPage({
     redirect(selfHref);
   }
 
-  try {
-    const record = await loadPartnerBookingRecord(tenantSlug, query);
-    return (
-      <PartnerBookingRecord
-        booking={record.booking}
-        principal={record.principal}
-        order={record.order}
-        entrySlug={record.entry.entrySlug}
-        partnerUserRef={record.partnerUserRef}
-        locale={locale}
-        screen="confirmed"
-        cancelAction={cancelBooking}
-        cancelError={cancelError}
-      />
-    );
-  } catch (error) {
-    if (error instanceof PartnerAuthorityError) {
-      if (error.code === "PARTNER_ENTRY_NOT_FOUND") notFound();
-      if (error.code === "PARTNER_ENTRY_INACTIVE")
-        redirect("/" + encodeURIComponent(tenantSlug) + "/inactive");
-      return <PartnerBookingReadError locale={locale} code={error.code} />;
-    }
-    throw error;
-  }
+  return (
+    <PartnerBookingRecord
+      booking={record.booking}
+      principal={record.principal}
+      order={record.order}
+      entrySlug={record.entry.entrySlug}
+      partnerUserRef={record.partnerUserRef}
+      locale={locale}
+      screen="confirmed"
+      cancelAction={cancelBooking}
+      cancelError={cancelError}
+    />
+  );
 }

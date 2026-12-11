@@ -9,9 +9,27 @@ const localeControl = vi.hoisted(() => ({ locale: "en" as "en" | "zh" }));
 vi.mock("@/lib/server-locale", () => ({
   getServerLocale: async () => localeControl.locale,
 }));
+
+// Stands in for the real next/headers-backed cookie jar (which has no
+// request context to attach to when calling these page functions directly
+// in a unit test) with a plain in-memory map, keyed the same way the real
+// module scopes it: one slot per partner entrySlug.
+const embedSessionCookieJar = vi.hoisted(() => new Map<string, string>());
+vi.mock(
+  "@/app/[tenantSlug]/(authenticated)/_lib/partner-embed-session-cookie",
+  () => ({
+    readEmbedSessionCookie: async (entrySlug: string) =>
+      embedSessionCookieJar.get(entrySlug) ?? null,
+    writeEmbedSessionCookie: async (entrySlug: string, accessToken: string) => {
+      embedSessionCookieJar.set(entrySlug, accessToken);
+    },
+  }),
+);
+
 afterEach(() => {
   clearPartnerEntryAuthorityCacheForTests();
   localeControl.locale = "en";
+  embedSessionCookieJar.clear();
   vi.unstubAllGlobals();
 });
 
@@ -313,65 +331,88 @@ describe("partner booking confirmed/receipt cancel action", () => {
   });
 
   /**
-   * PARTNER-BOOKING-CANCEL-20261209 R1 (reopen review): the cancel action's
-   * handoff call carried only entrySlug+partnerUserRef, which strict
-   * (production/staging) environments reject with
-   * PARTNER_ISSUER_SESSION_REQUIRED once PARTNER-EMBED-SIGNED-SESSION-REQUIRED
-   * is enforced (verified separately against the real TenantPartnerService in
-   * apps/api/tests/unit/partner-booking-cancel.service.test.ts -- this unit
-   * BFF transport only proves the wiring: does the page forward whatever
-   * issuerSession the caller supplies, and otherwise fall back to today's
-   * bare-ref behavior unchanged). The strict-mode signature/expiry/jti
-   * verification itself lives in apps/api and is intentionally mocked at this
-   * BFF boundary, not re-derived here.
+   * PARTNER-BOOKING-CANCEL-20261209 R1 (second reopen): the page used to
+   * read with a bare handoff (no issuerSession at all) and then mint a
+   * *second*, separate handoff for the cancel action using the same
+   * issuerSession query value. In a strict environment a bank-issuer-signed
+   * issuerSession is single-use (verified against the real
+   * TenantPartnerService in apps/api/tests/unit/partner-booking-cancel.
+   * service.test.ts), so the read's own handoff would already have to carry
+   * issuerSession too -- and burn it -- leaving the action's second mint
+   * attempt to fail with PARTNER_ISSUER_SESSION_REPLAYED. There was also no
+   * way for a *reload* after a successful cancel to get a working session
+   * at all, since the one-time issuerSession was already spent on the
+   * original read.
+   *
+   * The fix: read mints the handoff *once* per bank-issued issuerSession,
+   * and persists its resulting accessToken into an HttpOnly cookie this app
+   * controls (never a query string/href -- see
+   * partner-embed-session-cookie.ts) the moment the cancel action runs.
+   * Read, the cancel action, and a later reload all prefer that cookie over
+   * minting a new handoff, so the single-use issuerSession is presented
+   * (and burned) at most once per visit. This unit BFF transport mocks the
+   * cookie jar itself (next/headers has no request context outside a real
+   * server) but exercises the real page functions and the real
+   * resolvePartnerEmbedSession/cancelPartnerBooking wiring around it.
    */
-  it("forwards an issuerSession from the page query into the cancel handoff when the caller supplies one", async () => {
+  it("mints the embed handoff once during read (forwarding issuerSession when present) when no session cookie exists yet", async () => {
     const api = transport();
-    const page: any = await ConfirmedPage(
+    await ConfirmedPage(
       args({ issuerSession: "SIM-bank-signed-session-token" }),
     );
-    const cancelAction = page.props.cancelAction as (
-      formData: FormData,
-    ) => Promise<void>;
-    const formData = new FormData();
-    formData.set("bookingId", "booking-SIM-cancel");
-    const handoffsBeforeCancel = api.handoffRequests.length;
 
-    try {
-      await cancelAction(formData);
-    } catch {
-      // NEXT_REDIRECT is expected; the handoff capture below is what this
-      // test verifies.
-    }
-
-    expect(api.handoffRequests).toHaveLength(handoffsBeforeCancel + 1);
-    expect(api.handoffRequests.at(-1)!.body).toMatchObject({
+    expect(api.handoffRequests).toHaveLength(1);
+    expect(api.handoffRequests[0]!.body).toMatchObject({
       entrySlug: "sim-cancel",
       partnerUserRef: "SIM-cancel-ref",
       issuerSession: "SIM-bank-signed-session-token",
     });
   });
 
-  it("omits issuerSession from the cancel handoff when the page query carries none, matching today's bare-ref behavior", async () => {
+  it("omits issuerSession from read's handoff when the page query carries none, matching today's bare-ref behavior", async () => {
     const api = transport();
-    const page: any = await ConfirmedPage(args());
+    await ConfirmedPage(args());
+
+    expect(api.handoffRequests).toHaveLength(1);
+    expect(api.handoffRequests[0]!.body).not.toHaveProperty("issuerSession");
+  });
+
+  it("reuses the read's session for the cancel action instead of minting a second handoff, persists it to the embed-session cookie, and a reload reuses the cookie instead of needing another issuerSession", async () => {
+    const api = transport();
+    const page: any = await ConfirmedPage(
+      args({ issuerSession: "SIM-bank-signed-session-token" }),
+    );
+    expect(api.handoffRequests).toHaveLength(1);
+    expect(embedSessionCookieJar.get("sim-cancel")).toBeUndefined();
+
     const cancelAction = page.props.cancelAction as (
       formData: FormData,
     ) => Promise<void>;
     const formData = new FormData();
     formData.set("bookingId", "booking-SIM-cancel");
-    const handoffsBeforeCancel = api.handoffRequests.length;
 
     try {
       await cancelAction(formData);
     } catch {
-      // NEXT_REDIRECT is expected; the handoff capture below is what this
-      // test verifies.
+      // NEXT_REDIRECT is expected; the handoff/cancel/cookie capture below
+      // is what this test verifies.
     }
 
-    expect(api.handoffRequests).toHaveLength(handoffsBeforeCancel + 1);
-    expect(api.handoffRequests.at(-1)!.body).not.toHaveProperty(
-      "issuerSession",
+    // No second handoff: the action reused the session read() established,
+    // instead of re-presenting (and re-burning) the single-use issuerSession.
+    expect(api.handoffRequests).toHaveLength(1);
+    expect(api.cancelRequests).toHaveLength(1);
+    expect(api.cancelRequests[0]!.authorization).toBe(
+      "Bearer SIM-cancel-session",
     );
+    expect(embedSessionCookieJar.get("sim-cancel")).toBe(
+      "SIM-cancel-session",
+    );
+
+    // The bank's one-time issuerSession was already spent on the read
+    // above; this reload carries none at all and must rely on the cookie.
+    const reloaded = renderToStaticMarkup(await ConfirmedPage(args()));
+    expect(reloaded).toContain('data-testid="partner-booking-cancelled"');
+    expect(api.handoffRequests).toHaveLength(1);
   });
 });

@@ -174,6 +174,50 @@ export function createPartnerSessionFromIngressHandoff(
   };
 }
 
+/**
+ * PARTNER-BOOKING-CANCEL-20261209 (R1): rebuilds a session around an
+ * already-issued handoff accessToken instead of minting a new one. The
+ * accessToken is a server-signed Bearer JWT the API re-verifies on every
+ * call; nothing here is trusted locally. The identity fields below are not
+ * read back from the token -- callers never send anything but
+ * `Authorization` and `x-tenant-id` (a resource selector, not proof of
+ * identity; see apps/api/src/common/auth/auth.extractor.ts:37) built from
+ * this object, and `tenantId` must match `partnerEntry.tenantId` for this to
+ * route correctly, so no decoding is needed. This lets read, the cancel
+ * action, and a reload/retry of the same page reuse one real session
+ * instead of each re-presenting the bank's single-use `issuerSession` and
+ * racing its replay guard.
+ */
+export function createPartnerSessionFromAccessToken(
+  accessToken: string,
+  partnerEntry: PartnerChannelEntryRecord,
+): PartnerSessionRecord {
+  return {
+    accessToken,
+    expiresIn: "15m",
+    partnerEntry,
+    identity: {
+      actorType: "referral_passenger",
+      actorId: null,
+      realm: "partner",
+      authMode: "jwt_bearer",
+      roleFamilies: ["partner"],
+      roles: ["referral_passenger"],
+      scopes: [
+        "partner:handoff",
+        "partner:eligibility:read",
+        "partner:eligibility:write",
+        "partner:book",
+      ],
+      tenantId: partnerEntry.tenantId,
+      partnerId: partnerEntry.partnerId || null,
+      partnerProgramId: partnerEntry.programId || null,
+      partnerEntrySlug: partnerEntry.entrySlug,
+      supportedExecutionModes: [...SUPERVISOR_EXECUTION_MODES],
+    },
+  };
+}
+
 export type PartnerRouteProvenance = {
   source: "authority" | "authority_cache" | "local_fallback";
   requestId: string | null;

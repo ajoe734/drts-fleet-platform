@@ -481,28 +481,21 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
   });
 
   /**
-   * NOTE (out of this task's write_scope -- reported to Supervisor, not fixed
-   * here): a session validly signed for a *different* partnerUserRef within
-   * the *same* bank entry/program is not rejected by cancelPartnerBooking's
-   * ownership check today. assertPartnerOrderIdentityAsync
-   * (owned-mobility.service.ts:17923-17971) only compares
-   * order.passenger.passengerId against the identity's passengerId when
-   * order.passenger.passengerId is already set, but the real booking-create
-   * path the BFF uses, submitPartnerProgramBooking
+   * R4 fix: a signed session for a *different* partnerUserRef within the
+   * *same* bank entry/program used to cancel the first user's booking,
+   * because the real booking-create path the BFF uses,
+   * submitPartnerProgramBooking
    * (apps/partner-booking-web/lib/submit-partner-booking.ts:269-272), never
-   * sets passenger.passengerId when assembling CreateTenantBookingCommand --
-   * so for bookings created the way production actually creates them, that
-   * comparison is always skipped and only the partner/program/entry-level
-   * fields are checked (still correctly enforced; see the two tests above
-   * this describe block). This test pins down and documents that current
-   * behavior with a real, unmocked call chain; it is not a claim that this
-   * task fixes it. Fixing it means changing booking-create command assembly
-   * (lib/submit-partner-booking.ts, owned-mobility.controller.ts's
-   * createPartnerBooking, or both), which is outside PARTNER-BOOKING-CANCEL-
-   * 20261209's write_scopes and is a booking-creation identity-binding gap,
-   * not a cancel-specific one.
+   * sets passenger.passengerId when assembling CreateTenantBookingCommand,
+   * and assertPartnerOrderIdentityAsync only compared the subject when both
+   * sides already had one. createTenantBooking now stamps the verified
+   * identity's drtsPassengerId onto passenger.passengerId whenever it is a
+   * referral_passenger partner identity and the command left it blank, and
+   * cancelPartnerBooking's new assertPartnerCancelOwnership requires that
+   * stamped owner to match (failing closed, not open, when it is still
+   * missing on an older order) before a referral_passenger can cancel.
    */
-  it("documents a known out-of-scope gap: a signed session for a different same-entry partner user is not rejected because passenger.passengerId is never set at booking-create time", async () => {
+  it("rejects a signed session for a different same-entry partner user, leaving the first user's booking uncancelled", async () => {
     const tenantPartnerService = buildTenantPartnerService();
     const service = createOwnedMobilityService(tenantPartnerService);
     const created = await bookViaHandoff(
@@ -512,7 +505,7 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
     );
     expect(
       service.getOrder(created.orderId).passenger?.passengerId,
-    ).toBeFalsy();
+    ).toBeTruthy();
 
     process.env[ISSUER_KEY_ENV] = ISSUER_SECRET;
     process.env.DRTS_ENV = "production";
@@ -530,13 +523,60 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
         { allowInternalBootstrap: true },
       );
 
-    const cancelled = await service.cancelPartnerBooking(
+    const attempt = service.cancelPartnerBooking(
       "tenant-demo-001",
       created.bookingId,
       {},
       attackerResolution.identity as BootstrapRequestIdentity,
     );
-    expect(cancelled.status).toBe("cancelled");
+    await expect(attempt).rejects.toMatchObject({
+      status: 403,
+      code: "PARTNER_SCOPE_MISMATCH",
+    } satisfies Partial<ApiRequestError>);
+    expect(service.getOrder(created.orderId).status).not.toBe("cancelled");
+  });
+
+  it("rejects cancellation of a legacy order with no recorded owner, even from a same-entry referral passenger (fail closed, not open)", async () => {
+    const tenantPartnerService = buildTenantPartnerService();
+    const service = createOwnedMobilityService(tenantPartnerService);
+    const created = await bookViaHandoff(
+      tenantPartnerService,
+      service,
+      "cardholder-legit-001",
+    );
+    // Simulate an order persisted before this fix shipped: no durable owner.
+    (service as any).orders = (service as any).orders.map((order: any) =>
+      order.orderId === created.orderId
+        ? { ...order, passenger: { ...order.passenger, passengerId: null } }
+        : order,
+    );
+
+    process.env[ISSUER_KEY_ENV] = ISSUER_SECRET;
+    process.env.DRTS_ENV = "production";
+    const sameUserSession = signCancelIssuerSession({
+      partnerUserRef: "cardholder-legit-001",
+    });
+    const resolution = await tenantPartnerService.issuePartnerIngressHandoff(
+      {
+        entrySlug: ENTRY_SLUG,
+        partnerUserRef: "ignored-raw-ref",
+        issuerSession: sameUserSession,
+      },
+      "req-cancel-legacy-owner",
+      { allowInternalBootstrap: true },
+    );
+
+    const attempt = service.cancelPartnerBooking(
+      "tenant-demo-001",
+      created.bookingId,
+      {},
+      resolution.identity as BootstrapRequestIdentity,
+    );
+    await expect(attempt).rejects.toMatchObject({
+      status: 403,
+      code: "PARTNER_SCOPE_MISMATCH",
+    } satisfies Partial<ApiRequestError>);
+    expect(service.getOrder(created.orderId).status).not.toBe("cancelled");
   });
 
   it("rejects a forged issuer session signature for the cancel handoff, leaving the booking uncancelled", async () => {
