@@ -49,12 +49,18 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       ["cases", () => loadCases()],
       ["case detail", () => loadCaseDetail("case-real-missing-999")],
       ["documents", () => loadDocuments()],
-    ] as const)("%s keeps empty-message failures explicit", async (_name, load) => {
-      for (const method of Object.values(mockClient)) {
-        method.mockRejectedValue(new Error(""));
-      }
-      expect(await load()).toMatchObject({ source: "fallback", error: "READ_FAILED" });
-    });
+    ] as const)(
+      "%s keeps empty-message failures explicit",
+      async (_name, load) => {
+        for (const method of Object.values(mockClient)) {
+          method.mockRejectedValue(new Error(""));
+        }
+        expect(await load()).toMatchObject({
+          source: "fallback",
+          error: "READ_FAILED",
+        });
+      },
+    );
 
     it("loadCaseDetail returns null caseDetail and error on API failure instead of the cmp_0908 fixture, for any requested caseId", async () => {
       mockClient.get.mockRejectedValue(new Error("CASE_SERVICE_DOWN"));
@@ -145,7 +151,9 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
         { key: "share_amount", v: "NT$ 12,345", tone: "neutral", delta: "—" },
       ],
     });
-    expect(mockClient.getFleetPortalQualityMetrics).toHaveBeenCalledWith("2026-12");
+    expect(mockClient.getFleetPortalQualityMetrics).toHaveBeenCalledWith(
+      "2026-12",
+    );
   });
 
   describe("Document nav badge comes from real pending supply documents, not hardcoded 4", () => {

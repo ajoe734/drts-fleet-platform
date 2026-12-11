@@ -12,9 +12,9 @@
 //
 // Endpoint coverage (DH-FLP-BE-CLIENT): dashboard, drivers, vehicles, trips,
 // quality-metrics, statements (+ revenue, derived from the latest statement),
-// documents (pending supply-submission documents). The cases / training
-// views have no fleet-partner endpoint yet, so cases returns an explicit
-// fallback and training returns an explicit unintegrated/empty state.
+// documents (pending supply-submission documents), and cases (+ detail and
+// timeline). Training has no fleet-partner endpoint yet, so it returns an
+// explicit unintegrated/empty state.
 //
 // Field gaps: the portal contracts intentionally do not yet surface every
 // decorative column the design fixtures carry (e.g. per-driver document /
@@ -582,7 +582,7 @@ export async function loadQuality(periodMonth?: string): Promise<QualityView> {
       throw err;
     }
     const message = err instanceof Error ? err.message : "READ_FAILED";
-    return { metrics: [], source: "fallback", error: message };
+    return { metrics: [], source: "fallback", error: message || "READ_FAILED" };
   }
 }
 
@@ -710,11 +710,15 @@ export async function loadStatementDetail(
     if (isConfigError(err) || isStatementAuthorityError(err)) {
       throw err;
     }
-    // Unlike loadStatements(), detail never fabricates a fixture row here —
+    // Like the list view, detail reports read failures without fixture data —
     // a requested id that cannot be read must never resolve to someone
     // else's (or an unrelated historical) statement.
     const message = err instanceof Error ? err.message : "READ_FAILED";
-    return { statement: null, source: "fallback", error: message };
+    return {
+      statement: null,
+      source: "fallback",
+      error: message || "READ_FAILED",
+    };
   }
 }
 
@@ -1277,7 +1281,12 @@ export async function loadCases(): Promise<CasesView> {
       throw err;
     }
     const message = err instanceof Error ? err.message : "READ_FAILED";
-    return { rows: [], source: "fallback", connected: false, error: message };
+    return {
+      rows: [],
+      source: "fallback",
+      connected: false,
+      error: message || "READ_FAILED",
+    };
   }
 }
 
@@ -1313,7 +1322,7 @@ export async function loadCaseDetail(caseId: string): Promise<CaseDetailView> {
       timeline: [],
       attachments: [],
       source: "fallback",
-      error: message,
+      error: message || "READ_FAILED",
     };
   }
 }
@@ -1416,7 +1425,7 @@ export async function loadDocuments(): Promise<DocumentsView> {
       throw err;
     }
     const message = err instanceof Error ? err.message : "READ_FAILED";
-    return { rows: [], source: "fallback", error: message };
+    return { rows: [], source: "fallback", error: message || "READ_FAILED" };
   }
 }
 
@@ -1449,9 +1458,8 @@ export async function loadTraining(): Promise<TrainingView> {
 // --- shell nav badges -------------------------------------------------------
 
 // Counts shown as nav badges in the global shell. Each is derived from the
-// same seam the corresponding page renders from — drivers and documents from
-// live endpoint reads, cases from its fixture loader until a dedicated
-// endpoint ships — so the shell never hardcodes a fixture literal. A read
+// same live endpoint seam the corresponding page renders from — drivers,
+// pending supply documents, and cases. The shell never hardcodes a count. A read
 // failure yields 0 (no badge), never a stale or invented count.
 export interface NavBadges {
   drivers: number;
