@@ -3,7 +3,6 @@ import {
   VoiceBookingDraftService,
   type QualifyResolvedVoiceBookingCommand,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
-import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 
 const SID = "33333333-3333-4333-8333-333333333333";
 const SCOPE_ID = "44444444-4444-4444-8444-444444444444";
@@ -238,7 +237,56 @@ describe("VoiceBookingDraftService.qualify/qualifyResolved (VOICE-R03-QUALIFICAT
     ).rejects.toMatchObject({ code: "VOICE_PRODUCT_HANDOFF_REQUIRED" });
   });
 
-  it("sanity: ApiRequestError import resolves (guards against a broken test harness silently passing)", () => {
-    expect(new ApiRequestError(409, "X", "y")).toBeInstanceOf(Error);
+  it("rejects incomplete resolved location evidence before issuing a qualification", async () => {
+    const { service } = makeDeps();
+    const pickup = makeResolvedLocation();
+    pickup.address.lat = NaN;
+    await expect(
+      service.qualifyResolved(SID, {
+        pickup,
+        dropoff: makeResolvedLocation(),
+        timingMode: "on_demand",
+        requestedAt: new Date().toISOString(),
+        timeZone: "Asia/Taipei",
+        requirements: baseRequirements,
+      }),
+    ).rejects.toMatchObject({ code: "LOCATION_AMBIGUOUS" });
   });
+
+  it("rejects expired resolved evidence instead of issuing a stale snapshot", async () => {
+    const { service } = makeDeps();
+    await expect(
+      service.qualifyResolved(SID, {
+        pickup: makeResolvedLocation({
+          validUntil: new Date(Date.now() - 1000).toISOString(),
+        }),
+        dropoff: makeResolvedLocation(),
+        timingMode: "on_demand",
+        requestedAt: new Date().toISOString(),
+        timeZone: "Asia/Taipei",
+        requirements: baseRequirements,
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_QUALIFICATION_STALE" });
+  });
+
+  it.each(["sessionVersion", "inputEpoch"] as const)(
+    "rejects a concurrent session %s change during qualification",
+    async (field) => {
+      const { service, repository } = makeDeps();
+      const session = await repository.findSessionById();
+      repository.findSessionById
+        .mockResolvedValueOnce(session)
+        .mockResolvedValueOnce({ ...session, [field]: session[field] + 1 });
+      await expect(
+        service.qualifyResolved(SID, {
+          pickup: makeResolvedLocation(),
+          dropoff: makeResolvedLocation(),
+          timingMode: "on_demand",
+          requestedAt: new Date().toISOString(),
+          timeZone: "Asia/Taipei",
+          requirements: baseRequirements,
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_QUALIFICATION_STALE" });
+    },
+  );
 });

@@ -494,20 +494,21 @@ describe.skipIf(!connectionString)(
       });
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
-    it.each([
-      { active: false },
-      { timing: "reservation" as const },
-    ])("rechecks the current product at confirmation: %j", async (patch) => {
-      const session = await normalSession();
-      const { ports, products } = makePorts();
-      const ref = await prepare(ports, session);
-      const product = products.getRuntimeServiceProductByType("taxi_realtime")!;
-      products.updateServiceProduct(product.serviceProductId, patch);
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-      });
-      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
-    });
+    it.each([{ active: false }, { timing: "reservation" as const }])(
+      "rechecks the current product at confirmation: %j",
+      async (patch) => {
+        const session = await normalSession();
+        const { ports, products } = makePorts();
+        const ref = await prepare(ports, session);
+        const product =
+          products.getRuntimeServiceProductByType("taxi_realtime")!;
+        products.updateServiceProduct(product.serviceProductId, patch);
+        await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+          code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
+        });
+        expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+      },
+    );
     it("rechecks the runtime policy window at confirmation", async () => {
       const session = await normalSession();
       const { ports, products } = makePorts();
