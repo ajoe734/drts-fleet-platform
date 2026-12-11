@@ -25,7 +25,8 @@
  * instead of driving `prepare_booking`/`present_confirmation` (those belong
  * to VoiceBookingDraftService/geo qualification, a different task's
  * surface). The dispatch case supplies a test media-adapter receipt to the
- * real recording finalizer. The service-area evaluator qualifies the stops. Real
+ * real recording finalizer. The external supply registry returns zero candidates.
+ * The service-area evaluator qualifies the stops. Real
  * `VoiceConfirmationService`, `VoiceBookingRepository`, `OwnedMobilityService`
  * /`OwnedMobilityRepository`, and `VoiceBookingCommandService` run unmocked
  * against real schema through `VoiceDomainToolPorts.executeToolCall`.
@@ -114,6 +115,17 @@ async function applyBaseSchemasAndMigrations(
       runtimeColumns.indexOf("CREATE INDEX"),
     ),
   );
+  // Dispatch hydrates the order and its latest disclosure before matching.
+  await targetPool.query(
+    runtimeColumns.slice(
+      runtimeColumns.indexOf(
+        "CREATE TABLE IF NOT EXISTS ops.passenger_dispatch_disclosure_snapshots",
+      ),
+      runtimeColumns.indexOf(
+        "CREATE TABLE IF NOT EXISTS ops.passenger_ride_access_tokens",
+      ),
+    ),
+  );
   for (const name of migrations) {
     await targetPool.query(migration(name));
   }
@@ -178,7 +190,7 @@ describe.skipIf(!connectionString)(
     // quota or candidate-selection paths, only confirm-time tx atomicity and
     // that a committed order enters the dispatch work-item pipeline.
     const service = new OwnedMobilityService(
-      { listVehicles: () => [] } as never,
+      { listVehicles: () => [], getEligibleCandidates: () => [] } as never,
       auditService,
       {
         registerRecordingAttachmentListener: () => undefined,
@@ -586,27 +598,17 @@ describe.skipIf(!connectionString)(
         ].sort(),
       );
 
-      // Drain just the request_dispatch item. Zero seeded vehicle supply
-      // means the dispatch *matching* outcome is expected to come back
-      // unsuccessful here (covered by the dispatch-specific suites); what
-      // this proves is that the work item correctly resolves
-      // commandId -> receipt -> orderId and reaches the real dispatch
-      // executor, instead of the order silently never being picked up at
-      // all (the original bug).
+      // A genuine zero-supply dispatch completes the work item and records
+      // the attempted match. Any unrelated executor failure fails this case.
       const drained = await runner.runOnce({
         supportedTypes: ["request_dispatch"],
       });
-      expect(drained?.workType).toBe("request_dispatch");
-      expect(drained?.commandId).toBe(commandId);
-      if (drained?.success === false) {
-        expect(drained.error).not.toMatch(/Missing commandId/);
-        expect(drained.error).not.toMatch(
-          /Committed booking order unavailable/,
-        );
-        expect(drained.error).not.toMatch(
-          /Automatic dispatch executor is unavailable/,
-        );
-      }
+      expect(drained, drained?.error).toMatchObject({
+        workType: "request_dispatch",
+        commandId,
+        success: true,
+        result: { status: "no_supply", orderId: bookingRef, candidateCount: 0 },
+      });
 
       const dispatchJob = await pool.query(
         "SELECT count(*)::int AS n FROM ops.phase1_dispatch_jobs WHERE order_id = $1",
