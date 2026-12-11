@@ -163,5 +163,19 @@ dev server 或部署，沒有新增鏡像測試。
 
 ### 本輪文件驗證
 
-提交前執行格式及 staged-file guard，提交後執行 diff／canonical consistency／
-trailers；結果記於本輪 closeout（若有失敗則在此原 artifact 續記，不另開摘要）。
+Anchor `6f59b5c99` 已普通 push。該版本下列檢查全部結束並讀取結果；closeout
+更新本驗證紀錄後，對最後 HEAD 重跑相同適用檢查。完整命令及輸出保存於
+`/home/lupin/workspace/drts-fleet-platform/.local/airport-direction-planning-20261211/document-checks.log`，
+最後 SHA／遠端／草稿 PR head 的比對另由本 helper 的 machine-truth next 記錄。
+
+| 檢查                   | 命令                                                                                                 | anchor 結果                                       |
+| ---------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 格式                   | `timeout 45s pnpm exec prettier --check <本 artifact>`                                               | exit 0，All matched files use Prettier code style |
+| Canonical 引用／一致性 | `timeout 60s python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD` | exit 0，四類檢查皆 0 finding                      |
+| Commit trailers        | `timeout 30s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`            | exit 0，1 commit OK                               |
+| Whitespace             | `git diff --check origin/dev...HEAD`                                                                 | exit 0                                            |
+| Runtime mirror guard   | `timeout 30s python3 tools/ci/git/check_staged_generated_files.py --staged`                          | exit 0；只 stage 本 artifact                      |
+| 範圍核對               | `git diff --name-only origin/dev...HEAD`                                                             | 只有指定 artifact，無產品碼變更                   |
+
+未執行產品回歸（本 helper 無產品修改）、PG、E2E 或部署；上表只有文件驗證。
+父 note 的 exit 1 是未滿足的狀態寫入項，不混入上述 pass。
