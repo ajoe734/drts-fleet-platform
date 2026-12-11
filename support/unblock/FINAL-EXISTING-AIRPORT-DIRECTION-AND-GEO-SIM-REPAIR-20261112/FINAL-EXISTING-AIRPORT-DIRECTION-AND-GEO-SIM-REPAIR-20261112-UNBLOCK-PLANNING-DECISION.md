@@ -128,7 +128,7 @@ trunk 前進本身不構成改寫候選理由；如確需解衝突，普通 merg
 {
   "resolved_parent_status": "blocked",
   "resolved_parent_next": "保留 direction 必填契約。Supervisor 核對衝突後擴 scope 納入 INT-ELIG-002 與 E2E-015，並將 acceptance 的 16 檔限制更新為原16+fixture2。Claude 再在 PR #3765 原分支補 pickup+flightNo 及 wrong-subtype 的顯式方向，保留原拒絕/成功斷言，重跑原回歸與同新SHA完整CI後正式handoff Claude2。詳見 helper artifact。",
-  "resolved_parent_waiting_for": "Supervisor"
+  "resolved_parent_waiting_for": "Claude2"
 }
 ```
 
@@ -140,8 +140,14 @@ Supervisor 使用 `TASK_METADATA_JSON` 傳上面的 JSON，執行
 父任務以 `assign <parent-id> Claude Claude2` 合併新增兩個 write_scopes（原
 16 個保留）、同步更新 acceptance 範圍敘述，再 `note <parent-id> <next>` 明列
 授權結果及 artifact。本 helper 所提 18 檔目前**尚未寫入父 task**。
-若未擴 scope，父任務保持 blocked、等待 Supervisor；不是等待使用者重新授權
+若未擴 scope，父任務保持 blocked、由 Claude2 轉 Supervisor；不是等待使用者重新授權
 一般 fixture 相容性修復。
+
+本輪也實際確認 `blocker <helper-id> <message> Supervisor` 會 exit 1：
+`Unknown agent: Supervisor`。Supervisor 是控制角色，不是可放入 waiting_for 的
+註冊 agent；上述 metadata 及本 helper 的 blocker 都使用指定 reviewer `Claude2`
+作為合法路由入口，由其代轉 Supervisor 權限操作，並非請 reviewer 擴 scope
+或代寫產品碼。兩次拒絕都未成功更動父任務。
 
 Supervisor 授權並落盤後才以既有 `resume-blocked` 恢復父 owner 的實作；helper
 完成不代表 F1/F2 修好或父 acceptance 通過。此 artifact 沒有提議調降驗收的選項。
