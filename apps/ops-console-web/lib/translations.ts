@@ -4765,6 +4765,13 @@ const en = {
     "Online reports reach the duty console within p95 ≤ 5 seconds · Critical events remain visible · The first acknowledgement determines the duty owner",
   "sos.queue.tableTitle": "SOS queue",
   "sos.common.loading": "Loading...",
+  "sos.common.retry": "Retry",
+  "sos.board.loadError":
+    "The dispatch board could not be loaded. Check the backend connection and retry.",
+  "sos.records.loadError":
+    "The audit records could not be loaded. Check the backend connection and retry.",
+  "sos.trips.loadError":
+    "The trips could not be loaded. Check the backend connection and retry.",
   "sos.notice.acknowledged": "Duty acknowledged",
   "sos.notice.acknowledgedBody":
     "{actor} has acknowledged duty for this SOS incident.",
@@ -9334,6 +9341,10 @@ const zh: Record<keyof typeof en, string> = {
     "線上通報 p95 ≤ 5 秒送達值班端 · 重大事件以持續警示顯示 · 先確認者取得處理權",
   "sos.queue.tableTitle": "SOS 佇列",
   "sos.common.loading": "載入中...",
+  "sos.common.retry": "重試",
+  "sos.board.loadError": "無法載入派車看板，請檢查後端連線並重試。",
+  "sos.records.loadError": "無法載入營運紀錄，請檢查後端連線並重試。",
+  "sos.trips.loadError": "無法載入行程，請檢查後端連線並重試。",
   "sos.notice.acknowledged": "已確認接手",
   "sos.notice.acknowledgedBody": "{actor} 已取得此 SOS 事件的處理權。",
   "sos.notice.alreadyOwnedTitle": "First-writer-wins",

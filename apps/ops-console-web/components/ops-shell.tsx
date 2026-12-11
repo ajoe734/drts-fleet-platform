@@ -13,6 +13,7 @@ import { getOpsClient, createOpsDispatchEventSource } from "../lib/api-client";
 import { isSosIncident, unwrapListItems } from "../lib/sos-view-model";
 import { resolvePlatformAdminHref } from "../lib/ops-cross-app-links";
 import { useTranslation } from "../lib/i18n";
+import { buildOpsSosNav } from "../lib/ops-shell-nav";
 
 type OpsShellProps = {
   nav: CanvasShellNavItem[];
@@ -35,15 +36,21 @@ function deriveBreadcrumb(
   nav: CanvasShellNavItem[],
   pathname: string,
 ): ReactNode[] {
-  const matched = nav.find((item) => {
-    if (!item.href) {
-      return false;
-    }
+  let matched: CanvasShellNavItem | undefined;
+  let longestMatch = -1;
+  for (const item of nav) {
+    if (!item.href) continue;
     const candidates = [item.href, ...(item.matchPaths ?? [])];
-    return candidates.some(
-      (match) => pathname === match || pathname.startsWith(`${match}/`),
-    );
-  });
+    for (const match of candidates) {
+      if (
+        (pathname === match || pathname.startsWith(`${match}/`)) &&
+        match.length > longestMatch
+      ) {
+        matched = item;
+        longestMatch = match.length;
+      }
+    }
+  }
 
   return matched?.label ? [matched.label] : [];
 }
@@ -58,7 +65,7 @@ export function OpsShell({
   env,
   children,
 }: OpsShellProps) {
-  const { t } = useTranslation();
+  const { locale } = useTranslation();
   const pathname = usePathname() ?? "";
   const [sosBadgeCount, setSosBadgeCount] = useState<number>(0);
 
@@ -128,38 +135,26 @@ export function OpsShell({
     };
   }, []);
 
-  let currentNav = nav;
-  if (pathname.startsWith("/sos")) {
-    currentNav = [
-      { divider: t("sos.nav.duty", { appName: t("app.name") }) },
-      {
-        key: "board",
-        href: "/sos/board",
-        icon: "dispatch",
-        label: t("sos.nav.board"),
-      },
-      {
-        key: "sos",
-        href: "/sos",
-        icon: "incidents",
-        label: t("sos.nav.sos"),
-        badge: sosBadgeCount > 0 ? String(sosBadgeCount) : undefined,
-        badgeTone: "danger",
-      },
-      {
-        key: "trips",
-        href: "/sos/trips",
-        icon: "reports",
-        label: t("sos.nav.trips"),
-      },
-      {
-        key: "records",
-        href: "/sos/records",
-        icon: "audit",
-        label: t("sos.nav.records"),
-      },
-    ];
-  }
+  const sosNav = buildOpsSosNav(locale);
+  const sosByKey = new Map(
+    sosNav.filter((item) => item.key).map((item) => [item.key, item]),
+  );
+  // Keep the main Ops routes available inside SOS, and localize SOS entries
+  // in place when the language changes without restarting its live badge.
+  const baseNav = nav.some((item) => item.key === "sos")
+    ? nav
+    : [...nav, ...sosNav];
+  const currentNav = baseNav.map((item) => {
+    const localized = item.key ? sosByKey.get(item.key) : undefined;
+    const next = localized ?? item;
+    return next.key === "sos"
+      ? {
+          ...next,
+          badge: sosBadgeCount > 0 ? String(sosBadgeCount) : undefined,
+          badgeTone: "danger" as const,
+        }
+      : next;
+  });
 
   const breadcrumb = deriveBreadcrumb(currentNav, pathname);
 
