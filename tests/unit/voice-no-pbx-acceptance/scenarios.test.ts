@@ -5,6 +5,8 @@ import {
   type VoiceOperationReceiptView,
 } from "@drts/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import inputs from "../../fixtures/voice-no-pbx-acceptance/scenario-inputs.json";
 import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
 import { InMemoryVoiceLocationRevisionRepository } from "../../../apps/api/src/modules/geo/voice-location-revision.repository";
@@ -26,6 +28,16 @@ const epoch = Date.parse("2026-12-11T12:00:00.000Z");
 const c07 = inputs.cases.find((c) => c.case_id === "VA-C07")!;
 const g08 = inputs.cases.find((c) => c.case_id === "VA-G08")!;
 const g11 = inputs.cases.find((c) => c.case_id === "VA-G11")!;
+
+function record(caseId: string, probe: string, observations: unknown) {
+  const directory = process.env.VOICE_NO_PBX_EVIDENCE_DIR;
+  if (!directory) return;
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    path.join(directory, `${caseId}-${probe}.json`),
+    JSON.stringify(observations, null, 2) + "\n",
+  );
+}
 
 function context(
   voiceSessionId = "fixture-session-a",
@@ -269,6 +281,23 @@ describe("no PBX scenario additions — D1 contract only", () => {
         .data.idempotent_replay,
     ).toBe(true);
     expect(execute).toHaveBeenCalledTimes(1);
+    record("VA-C07", "schema-session", {
+      rejected_response_fields: c07.forbidden_response_fields,
+      rejected_booking_fields: c07.forbidden_booking_fields,
+      schema_error: "ZodError",
+      schema_rejected_before_auth_repository_dispatch: true,
+      cross_session_error: "RESOURCE_NOT_ACCESSIBLE",
+      proposal_status_after_rejections: before.proposals.get(
+        `${sessionB}:${proposal.proposalRef}`,
+      )?.status,
+      slot_state_after_rejections: before.slots.get(
+        `${sessionB}:${proposal.proposalRef}`,
+      )?.state,
+      memory_state_unchanged_after_rejections: true,
+      effect_calls_after_rejections: 0,
+      legitimate_owner_effect_calls: execute.mock.calls.length,
+      real_db_mutation_proof: "not_run_no_database",
+    });
   });
 
   it("VA-G08 re-resolves an expired candidate by stable identity after reorder, refreshes TTL/version, and rejects the old version", async () => {
@@ -326,6 +355,13 @@ describe("no PBX scenario additions — D1 contract only", () => {
       error_code: "ORDER_VERSION_CHANGED",
     });
     expect(h.resolve).toHaveBeenCalledTimes(1);
+    record("VA-G08", "refresh", {
+      before,
+      after,
+      reordered_candidates: reordered.data.candidates,
+      resolution_request: h.resolve.mock.calls[0]![0],
+      old_version_error: "ORDER_VERSION_CHANGED",
+    });
   });
 
   it("VA-G08 leaves expired identity conflicts and identity-less candidates unresolved without writing a location", async () => {
@@ -361,6 +397,14 @@ describe("no PBX scenario additions — D1 contract only", () => {
         await h.store.findLocationTaskByRef(select.location_task_ref),
       ).toEqual(before);
       expect(h.resolve).toHaveBeenCalledTimes(identity === "missing" ? 0 : 1);
+      record("VA-G08", identity, {
+        before,
+        result,
+        state_after: await h.store.findLocationTaskByRef(
+          select.location_task_ref,
+        ),
+        resolve_call_count: h.resolve.mock.calls.length,
+      });
     }
   });
 
@@ -495,5 +539,19 @@ describe("no PBX scenario additions — D1 contract only", () => {
       ).toBeNull();
     }
     expect(h.resolve).toHaveBeenCalledTimes(3);
+    record("VA-G11", "bindings", {
+      before,
+      after: await Promise.all(
+        selections.map((s) =>
+          h.store.findLocationTaskByRef(s.location_task_ref),
+        ),
+      ),
+      rejection_error: "RESOURCE_NOT_ACCESSIBLE",
+      rejected_selects: 4,
+      rejected_refines: 3,
+      memory_state_unchanged_after_rejections: true,
+      provider_resolve_calls_after_rejections: 0,
+      real_db_crossed_order_proof: "not_run_no_database",
+    });
   });
 });

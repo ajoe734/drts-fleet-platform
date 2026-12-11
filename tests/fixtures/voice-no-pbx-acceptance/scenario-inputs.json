@@ -25,7 +25,7 @@
         "task_ref": "fixture-task-a",
         "pickup_location_ref": "fixture-pickup-a",
         "dropoff_location_ref": "fixture-dropoff-a",
-        "timing": { "mode": "now" },
+        "timing": { "mode": "on_demand" },
         "passenger_count": 1
       },
       "forbidden_booking_fields": [
