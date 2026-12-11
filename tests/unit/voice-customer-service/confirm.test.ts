@@ -1042,7 +1042,7 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
                 media_epoch: 0,
                 control_sequence: 10,
                 lease_epoch: 1,
-                evidence: {},
+                evidence: { armedAtInputEpoch: 0 },
                 state: txConfirmationState,
                 expires_at: "2099-12-08T06:10:00.000Z",
                 proposal_id: "prop-id-sql-1",

@@ -358,6 +358,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         proposalId: "pid_refund_1",
         confirmationPurpose: "execute_policy_refund",
         state: confirmationState,
+        evidence: { armedAtInputEpoch: 0 },
       })),
       updateProposalStatus: vi.fn(async (_id: string, status: string) => {
         proposalStatus = status;

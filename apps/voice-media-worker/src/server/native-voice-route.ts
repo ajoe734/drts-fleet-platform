@@ -676,7 +676,17 @@ export class NativeVoiceCallRoute {
         this.flushPendingInboundAudio();
         return;
       case "input_speech_started":
-        if (event.itemId.trim()) {
+        // R03 F02: unlike `handleInboundAudio`'s own local-VAD onset check
+        // (`!assessment.likelyEcho`), the provider's own `input_speech_started`
+        // carries no echo signal at all -- while this route's own confirmation
+        // readback audio is playing (`suppressProviderAudioForReadback`), a
+        // leaked/acoustic echo of that exact audio reaching the provider could
+        // otherwise be recorded as if it were trustworthy caller evidence.
+        // Never record (never treat as confirmation evidence) a provider
+        // speech event during that window; the turn-tracking below still runs
+        // unconditionally, since barge-in/transcript correlation is unrelated
+        // to whether this instant can arm a confirmation.
+        if (event.itemId.trim() && !this.suppressProviderAudioForReadback) {
           this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
         }
         this.beginProviderInputItem(event.itemId);
@@ -686,7 +696,11 @@ export class NativeVoiceCallRoute {
           this.nativeInput.stopped = true;
         return;
       case "input_transcript":
-        if (event.itemId.trim() && event.transcript.trim()) {
+        if (
+          event.itemId.trim() &&
+          event.transcript.trim() &&
+          !this.suppressProviderAudioForReadback
+        ) {
           this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
         }
         this.receiveNativeTranscript(event.itemId, event.transcript);
@@ -908,6 +922,15 @@ export class NativeVoiceCallRoute {
       ) {
         this.suppressProviderAudioForReadback = true;
         this.fence.localClear();
+        // R03 F02: this confirmation's readback is about to play -- any
+        // utterance ref recorded before now (e.g. an unrelated earlier "好"
+        // still sitting in the last-8 cache) must never be forwarded as this
+        // confirmation's evidence once it arms. A genuine local-VAD barge-in
+        // during playback re-populates this list via `handleBargeIn`'s own
+        // `recordCallerUtteranceRef` call and always cancels this exact
+        // readback (see below), so clearing here never discards evidence a
+        // later, still-live proposal would need.
+        this.recentCallerUtteranceRefs.length = 0;
         const readbackSequence = ++this.readbackPlaybackSeq;
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
@@ -938,6 +961,17 @@ export class NativeVoiceCallRoute {
             this.activeReadbackCancel = undefined;
           }
           this.suppressProviderAudioForReadback = false;
+        }
+        if (completed) {
+          // R03 F02: drop any ref that might have raced in right at the
+          // tail of playback (e.g. a late, unfiltered provider transcript
+          // event arriving the instant `suppressProviderAudioForReadback`
+          // cleared above) -- only genuinely post-readback caller speech may
+          // ever arm this confirmation's evidence. A playback that was
+          // instead interrupted by a real barge-in never reaches here: that
+          // branch's own fresh utterance ref must survive for the next
+          // proposal to use.
+          this.recentCallerUtteranceRefs.length = 0;
         }
         try {
           this.duplexSession.appendApplicationEvent?.({
