@@ -1219,6 +1219,8 @@ const en = {
     "Reservation window start and end must be valid date-time values.",
   "newBooking.validation.reservationWindowOrder":
     "Reservation window end must be after the reservation window start.",
+  "newBooking.validation.directionRequired":
+    "Choose pickup or dropoff for airport transfer bookings.",
   "newBooking.validation.flightNoRequired":
     "Flight number is required for airport pickup bookings.",
   "newBooking.validation.bookedByPairRequired":
@@ -5475,6 +5477,7 @@ const zh: Record<keyof typeof en, string> = {
     "預約時窗開始與結束必須是有效日期時間。",
   "newBooking.validation.reservationWindowOrder":
     "預約時窗結束必須晚於開始時間。",
+  "newBooking.validation.directionRequired": "機場接送訂單請選擇接機或送機。",
   "newBooking.validation.flightNoRequired": "機場接機訂單需要填寫航班號碼。",
   "newBooking.validation.bookedByPairRequired":
     "代訂人姓名與 Email 需同時填寫，或兩者都留空。",
