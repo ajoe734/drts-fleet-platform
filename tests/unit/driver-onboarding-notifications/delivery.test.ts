@@ -179,6 +179,42 @@ describe("driver onboarding delivery", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("records SMS as skipped without storing its credentials in email-only mode", async () => {
+    vi.stubEnv("DRIVER_ONBOARDING_CHANNELS", "email");
+    const f = deliveryFixture();
+    await f.service.enqueue({} as never, input);
+    expect(f.outbox.enqueue.mock.calls.map(([, row]) => row)).toMatchObject([
+      { channel: "email", encryptedPayload: expect.stringMatching(/^v1\./) },
+      {
+        channel: "sms",
+        reasonCode: "channel_disabled",
+        maskedRecipient: null,
+        encryptedPayload: null,
+      },
+    ]);
+  });
+
+  it("does not send a previously queued SMS after switching to email only", async () => {
+    const f = deliveryFixture();
+    await f.enqueue();
+    vi.stubEnv("DRIVER_ONBOARDING_CHANNELS", "email");
+    await expect(f.service.drain()).resolves.toMatchObject({
+      counts: { accepted: 1, skipped: 1 },
+    });
+    expect(f.send.mock.calls.map(([channel]) => channel)).toEqual(["email"]);
+  });
+
+  it("rejects an unknown channel configuration before issuing or claiming", async () => {
+    vi.stubEnv("DRIVER_ONBOARDING_CHANNELS", "invalid");
+    const f = deliveryFixture();
+    await expect(f.service.enqueue({} as never, input)).rejects.toBeInstanceOf(
+      ApiRequestError,
+    );
+    await expect(f.service.drain()).rejects.toBeInstanceOf(ApiRequestError);
+    expect(f.authority.issueOnboardingInvitation).not.toHaveBeenCalled();
+    expect(f.outbox.claimDue).not.toHaveBeenCalled();
+  });
+
   it("does not send either channel if the invitation expires during the eligibility lookup", async () => {
     const f = deliveryFixture();
     await f.enqueue();

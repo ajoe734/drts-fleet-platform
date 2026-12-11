@@ -304,7 +304,7 @@ SMS):
      `drts-dev-smtp-port`, `drts-dev-smtp-username`, `drts-dev-smtp-password`,
      `drts-dev-smtp-from-email`, `drts-dev-smtp-recipient-allowlist`) mounted
      as `REMOTE_SMTP_*` and `NOTIFICATION_FROM_EMAIL`.
-  4. Complete existing Twilio SMS secret group
+  4. In the default `dual` mode: complete existing Twilio SMS secret group
      (`${DEV_SECRET_PREFIX:-drts-dev}-twilio-account-sid`,
      `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-sid`,
      `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-secret`,
@@ -324,6 +324,20 @@ SMS):
      alphanumeric Apple Team ID + bundle identifier) published by
      `GET https://api.smarttransport.tw/.well-known/apple-app-site-association`
      for `/driver-activate`.
+
+For a shared-dev **email-only** acceptance window, use repository variable
+`DEV_DRIVER_ONBOARDING_CHANNELS=email` alongside the enable flag. This is an
+opt-in for dev only; it still requires both onboarding keys, the complete
+Remote SMTP group and both signing associations. Scheduler identity and drain
+provisioning in §5.2–5.3 are unchanged. The onboarding secret resolver does
+not require SMS credentials in this mode; passenger SMS configuration is
+independent. New driver approvals queue email only and record SMS as `skipped`
+(`channel_disabled`), without an SMS payload. On this revision any already
+queued SMS is also skipped when drained; do not start acceptance until traffic
+has moved off dual-mode revisions. There is no automatic SMS backfill. To
+resume dual delivery, configure all four SMS secrets, set the variable to
+`dual` (or unset it), redeploy, then use a **new** submission. No other
+release tier or default is changed by the dev variable.
 
 The API formats the activation link in both Email and SMS notifications as
 `https://api.smarttransport.tw/driver-activate#token=<token>` so the one-time
