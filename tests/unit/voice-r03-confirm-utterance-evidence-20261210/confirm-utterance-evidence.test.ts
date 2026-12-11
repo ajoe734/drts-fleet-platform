@@ -450,6 +450,45 @@ function createRealConfirmationStack() {
         inputEpoch: sessionState.inputEpoch + 1,
       };
     },
+    /** Directly injects an `awaiting_answer` confirmation row whose
+     * `evidence` never went through `markProposalReadbackCompleted`'s own
+     * `armedAtInputEpoch` write -- standing in for a pre-rollout/legacy row
+     * (or any other malformed write) that reached this state under code
+     * that predates this task's watermark. Bypasses the normal
+     * present/markCompleted flow entirely, on purpose: the fail-closed gate
+     * must reject this regardless of how such a row came to exist. */
+    seedLegacyAwaitingAnswerConfirmation: (
+      ref: string,
+      evidence: Record<string, unknown>,
+    ): string => {
+      const proposal = proposals.get(ref);
+      if (!proposal) throw new Error(`Unknown proposal ref ${ref}`);
+      proposal.status = "awaiting_confirmation";
+      const confirmationId = `conf-legacy-${ref}`;
+      confirmations.push({
+        confirmationId,
+        voiceSessionId: SESSION_ID,
+        intentId: proposal.intentId,
+        draftVersion: 1,
+        action: proposal.effect,
+        proposalId: proposal.proposalId,
+        confirmationPurpose: proposal.confirmationPurpose,
+        state: "awaiting_answer",
+        armedAfterPlaybackSeq: 1,
+        playbackGeneration: 1,
+        decision: null,
+        sourceUtteranceRefs: [],
+        confirmedAt: null,
+        expiresAt: "2030-01-01T00:00:00.000Z",
+        evidence,
+      });
+      sessionState = {
+        ...sessionState,
+        confirmationState: "awaiting_answer",
+        activeConfirmationId: confirmationId,
+      };
+      return confirmationId;
+    },
   };
 }
 
@@ -863,6 +902,62 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
     route.close();
+  });
+
+  it("rejects a confirm decision against an awaiting_answer slot whose evidence.armedAtInputEpoch is missing or malformed (pre-rollout/legacy row), without consuming the proposal, even though sourceUtteranceRefs is non-empty and the session has no newer pending input", async () => {
+    const legacyCases: Array<{
+      label: string;
+      evidence: Record<string, unknown>;
+    }> = [
+      { label: "key entirely absent", evidence: {} },
+      { label: "value is null", evidence: { armedAtInputEpoch: null } },
+      {
+        label: "value is a non-numeric string",
+        evidence: { armedAtInputEpoch: "not-a-number" },
+      },
+    ];
+
+    for (const { evidence } of legacyCases) {
+      const stack = createRealConfirmationStack();
+      stack.seedLegacyAwaitingAnswerConfirmation("prop_r03_1", evidence);
+
+      const result = await stack.confirmationService.respondToProposalConfirmation(
+        {
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: {
+            voiceSessionId: SESSION_ID,
+            resourceScopeId: SCOPE_ID,
+            routeProfileVersion: 1,
+            controlOwner: "ai",
+            leaseEpoch: 1,
+            sessionVersion: stack.getSessionState().sessionVersion,
+            providerConnectionGeneration: 1,
+            providerResponseId: "resp_legacy",
+            providerCallId: "call_legacy",
+            executionRef: "exec_legacy",
+            // Non-empty and at/after the session's own current input epoch,
+            // so this exercises the watermark gate specifically -- not the
+            // earlier "empty refs" or "newer input pending" checks.
+            sourceUtteranceRefs: ["item:item_caller_legacy"],
+            inputEpoch: stack.getSessionState().inputEpoch,
+            lastProcessedInputSequence: 0,
+          },
+        },
+      );
+
+      expect(result).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
+      expect(stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+      expect(stack.getSessionState().confirmationState).toBe(
+        "awaiting_answer",
+      );
+    }
   });
 
   it("wires the same confirmation flow through the real attachNativeVoiceCallBridge production entry point (fake PBX source + fake duplex session), not just a direct NativeVoiceCallRoute construction", async () => {
