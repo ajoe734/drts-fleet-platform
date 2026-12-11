@@ -90,7 +90,7 @@ export class ReviewDemoController {
     const purpose = fields?.purpose ?? "login";
     if (
       typeof target !== "string" ||
-      !/^09000000[0-9]{2}$/.test(target) ||
+      !/^0900000[0-9]{3}$/.test(target) ||
       (purpose !== "login" && purpose !== "verify_contact_phone") ||
       Object.keys(body as object).some(
         (key) => key !== "target" && key !== "purpose",

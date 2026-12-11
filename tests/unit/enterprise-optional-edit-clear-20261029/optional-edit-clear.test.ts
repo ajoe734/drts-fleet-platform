@@ -32,6 +32,10 @@ import {
   IdempotencyService,
   IdempotencyRepository,
 } from "../../../apps/api/src/common/idempotency";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const tenantId = "tenant-enterprise-clear-sim";
 const services: TenantPartnerService[] = [];
@@ -168,6 +172,11 @@ async function replica(db: SqlTransport) {
     ops,
     ownedRepository,
     tenant,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const controller = new TenantPartnerController(
     tenant,

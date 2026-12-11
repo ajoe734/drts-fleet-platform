@@ -41,8 +41,13 @@ def main():
     phones = json.loads(os.environ.get("PAX_BUREAU_PHONES", "{}"))
     keys = {"consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching"}
     require(isinstance(phones, dict) and set(phones) == keys, "Allocate all eight case identities")
-    require(all(isinstance(value, str) and re.fullmatch(r"09000000\d{2}", value)
-                for value in phones.values()), "Only the existing synthetic phone pool is allowed")
+    # Bureau-shared-run-reserved block 0900000100-0900000999 (PAX-BUREAU-
+    # SYNTHETIC-POOL-20261209), disjoint from the deploy-dev rehearsal block
+    # 0900000000-0900000099, so a bureau run can never collide with a
+    # concurrent rehearsal drawing from that block.
+    require(all(isinstance(value, str) and re.fullmatch(r"0900000[1-9][0-9]{2}", value)
+                for value in phones.values()),
+            "Only the bureau-reserved 0900000100-0900000999 synthetic phone block is allowed")
     require(len(set(phones.values())) == len(keys), "Case identities must be distinct")
     snapshot = {"definitionSha": definition, "runtimeSha": runtime, "phase": args.phase,
                 "services": {}, "phoneAllocationKeys": sorted(phones)}

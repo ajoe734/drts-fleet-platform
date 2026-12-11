@@ -30,6 +30,10 @@ import {
 } from "../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { WebhookDispatchService } from "../../apps/api/src/modules/tenant-partner/webhook-dispatch.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "./enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function defaultReservationWindowStart(offsetHours = 2): string {
   return new Date(Date.now() + offsetHours * 3600_000).toISOString();
@@ -59,6 +63,25 @@ function createService(
     new OpsDispatchEventsService(new EventEmitter() as never),
     repository,
     tenantPartnerService,
+    undefined, // vehicleEligibilityService
+    undefined, // serviceProductService
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   if (partnerNotificationNavigationRepository) {
     (ownedMobilityService as any).partnerNotificationNavigationRepository =
@@ -574,13 +597,19 @@ describe("owned mobility service", () => {
     }
 
     try {
+      // The immutability check only compares amountMinor, not currency; use
+      // the booking's own tariff-computed quotedFare so this proves "the
+      // contracted fare passes, proof still blocks completion" regardless of
+      // what the published tariff/route stub happens to price this trip at.
+      const quotedAmountMinor = ownedMobilityService.getOrder(booking.orderId)
+        .quotedFare!.amountMinor;
       await ownedMobilityService.completeDriverTask(assignment.taskId, {
         completedAt: "2026-04-10T09:45:00Z",
         actualDistanceKm: 22.4,
         actualDurationSec: 2100,
         fare: {
           currency: "NTD",
-          amountMinor: 150000,
+          amountMinor: quotedAmountMinor,
         },
         proof: {
           photos: [SAMPLE_PROOF_PHOTO],
@@ -2953,6 +2982,23 @@ describe("driver owned travel trip route revision, history, lock order, and read
       undefined,
       vehicleEligibilityService,
       serviceProductService,
+      undefined, // eventEmitter
+      undefined, // runtimeEligibilityEvaluator
+      undefined, // sandboxFallbackCostPolicyResolver
+      undefined, // sandboxDispatchGateService
+      undefined, // serviceAreaService
+      undefined, // fareAnomalyService
+      undefined, // idempotencyService
+      undefined, // voiceBookingRepository
+      undefined, // autonomousDispatchExecutor
+      undefined, // platformPresenceService
+      undefined, // partnerUserIdentityLinkRepository
+      undefined, // receiptFleetRepository
+      undefined, // receiptRegistryRepository
+      undefined, // receiptPaymentMethods
+      undefined, // tenantMaskedCallPort
+      createEnterpriseGeoServiceStub(),
+      createEnterpriseFareRepositoryStub(),
     );
     const controller = new OwnedMobilityController(service, {} as never);
 
