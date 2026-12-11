@@ -685,7 +685,11 @@ for (const locale of ["zh", "en"] as const) {
       const host = mount(
         <LanguageProvider defaultLocale={locale}>
           <PassengerEmbed
-            context={{ ...context, screen: "trip" } as never}
+            // demoTrip off: this block asserts the real trip card against
+            // controlled liveData and that no network call happens on mount;
+            // the demo trip heartbeat/controls (gated by demoTrip) are a
+            // separate concern covered elsewhere and would call fetch().
+            context={{ ...context, screen: "trip", demoTrip: false } as never}
             liveData={{
               activeTrip: { active: true, trip },
               selectedOrderId: trip.orderId,
