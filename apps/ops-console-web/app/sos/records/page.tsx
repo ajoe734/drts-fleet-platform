@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
+  CanvasBanner as Banner,
   CanvasCard as Card,
   CanvasPageHeader as PageHeader,
   CanvasPill as Pill,
@@ -34,6 +35,7 @@ export default function SosRecordsPage() {
   const { locale, t } = useTranslation();
   const [records, setRecords] = useState<AuditLogRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadError, setHasLoadError] = useState<boolean>(false);
   const intlLocale = (locale ?? "zh") === "en" ? "en-US" : "zh-TW";
 
   const fetchRecords = async () => {
@@ -57,8 +59,10 @@ export default function SosRecordsPage() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
       setRecords(mapped);
+      setHasLoadError(false);
     } catch (err) {
       console.error("Failed to fetch audit logs:", err);
+      setHasLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -103,7 +107,16 @@ export default function SosRecordsPage() {
         subtitle={t("sos.records.subtitle")}
       />
 
-      <div style={{ padding: 24 }}>
+      <div style={{ padding: 24, display: "flex", flexDirection: "column", gap: 14 }}>
+        {hasLoadError ? (
+          <Banner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("sos.queue.systemErrorTitle")}
+            body={t("sos.records.loadError")}
+          />
+        ) : null}
         <Card
           theme={theme}
           padding={0}

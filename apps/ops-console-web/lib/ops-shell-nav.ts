@@ -1,4 +1,4 @@
-import type { CanvasShellNavItem } from "@drts/ui-web";
+import { normalizeServerRuntimeEnv, type CanvasShellNavItem } from "@drts/ui-web";
 import { t, type Locale } from "@/lib/translations";
 
 const APPROVAL_QUEUE_ALLOWED_ROLES = new Set([
@@ -6,6 +6,17 @@ const APPROVAL_QUEUE_ALLOWED_ROLES = new Set([
   "ops_manager",
   "ops_compliance",
 ]);
+
+/**
+ * The External Service Demo page is a local-only, no-network simulation
+ * sandbox (see `app/demo/demo-state.ts`). It must never surface as a
+ * navigable workspace in staging/production — only dev/test runtime tiers
+ * per `normalizeServerRuntimeEnv(DRTS_ENV)`.
+ */
+export function isExternalServiceDemoNavVisible(): boolean {
+  const tier = normalizeServerRuntimeEnv(process.env.DRTS_ENV);
+  return tier === "development" || tier === "test";
+}
 
 function compactNav(nav: CanvasShellNavItem[]): CanvasShellNavItem[] {
   const compacted: CanvasShellNavItem[] = [];
@@ -43,13 +54,17 @@ export function buildOpsShellNav(
       icon: "dashboard",
       label: t("nav.dashboard", locale),
     },
-    {
-      key: "external-service-demo",
-      href: "/demo",
-      icon: "reports",
-      label: t("nav.externalServiceDemo", locale),
-      matchPaths: ["/demo"],
-    },
+    ...(isExternalServiceDemoNavVisible()
+      ? [
+          {
+            key: "external-service-demo",
+            href: "/demo",
+            icon: "reports",
+            label: t("nav.externalServiceDemo", locale),
+            matchPaths: ["/demo"],
+          } satisfies CanvasShellNavItem,
+        ]
+      : []),
     { divider: t("nav.group.liveOps", locale) },
     {
       key: "dispatch",
@@ -63,6 +78,13 @@ export function buildOpsShellNav(
       href: "/callcenter",
       icon: "callcenter",
       label: t("nav.callcenter", locale),
+    },
+    {
+      key: "sos",
+      href: "/sos",
+      icon: "warn",
+      label: t("nav.sos", locale),
+      matchPaths: ["/sos"],
     },
     {
       key: "av-fallback",

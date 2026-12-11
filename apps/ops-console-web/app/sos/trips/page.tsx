@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
+  CanvasBanner as Banner,
   CanvasCard as Card,
   CanvasPageHeader as PageHeader,
   CanvasPill as Pill,
@@ -34,6 +35,7 @@ export default function SosTripsPage() {
   const { locale, t } = useTranslation();
   const [trips, setTrips] = useState<TripRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadError, setHasLoadError] = useState<boolean>(false);
   const intlLocale = (locale ?? "zh") === "en" ? "en-US" : "zh-TW";
 
   const fetchTrips = async () => {
@@ -57,8 +59,10 @@ export default function SosTripsPage() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
       setTrips(mapped);
+      setHasLoadError(false);
     } catch (err) {
       console.error("Failed to fetch trips:", err);
+      setHasLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -105,7 +109,16 @@ export default function SosTripsPage() {
         subtitle={t("sos.trips.subtitle", { appName: t("app.name") })}
       />
 
-      <div style={{ padding: 24 }}>
+      <div style={{ padding: 24, display: "flex", flexDirection: "column", gap: 14 }}>
+        {hasLoadError ? (
+          <Banner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("sos.queue.systemErrorTitle")}
+            body={t("sos.trips.loadError")}
+          />
+        ) : null}
         <Card
           theme={theme}
           padding={0}

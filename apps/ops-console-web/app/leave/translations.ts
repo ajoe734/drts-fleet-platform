@@ -3,7 +3,9 @@
  * Kept in translations.ts to comply with repository i18n-guard and modular architecture.
  */
 
-export const LEAVE_OPS_COPY = {
+import type { Locale } from "@/lib/translations";
+
+const LEAVE_OPS_COPY_ZH = {
   // Page titles & headers
   pageTitle: "請假審核 · Leave Requests",
   emptyRequestsTitle: "查無請假申請",
@@ -61,8 +63,86 @@ export const LEAVE_OPS_COPY = {
   autoSyncNotice: "即時連動 · 無需人工同步",
 } as const;
 
-export type LeaveOpsCopyKey = keyof typeof LEAVE_OPS_COPY;
+const LEAVE_OPS_COPY_EN: Record<keyof typeof LEAVE_OPS_COPY_ZH, string> = {
+  // Page titles & headers
+  pageTitle: "Leave Requests",
+  emptyRequestsTitle: "No leave requests found",
+  emptyRequestsSubtitle:
+    "There are no pending leave records under the selected filters.",
+  loadingTitle: "Loading",
+  errorTitle: "Temporarily unavailable",
+  loadError: "Could not load leave data. Please reload.",
+  reviewError: "Review did not complete. Reload the latest state and retry.",
+  eligibilityNotEvaluated: "Checked live at dispatch time",
+  leavePeriod: "Leave period",
+  loadingSubtitle: "Loading leave data…",
+  unitRecords: "record(s)",
+  detailsAction: "Details",
 
-export function tLeave(key: LeaveOpsCopyKey): string {
-  return LEAVE_OPS_COPY[key];
+  // Filters
+  filterTypeAll: "Type: All",
+  filterTypeAnnual: "Type: Annual",
+  filterTypeSick: "Type: Sick",
+  filterTypePersonal: "Type: Personal",
+  filterTypeFuneral: "Type: Bereavement",
+  filterTypeEmergency: "Type: Emergency personal",
+  searchPlaceholder: "Driver name / driverId",
+
+  // Detail View
+  requestContentTitle: "Request details",
+  reviewNotesPlaceholder: "Enter approval/rejection reason (optional)…",
+  shiftOverlapTitle: "Shift overlap preview",
+  noShiftOverlapTitle: "No overlapping shifts",
+  reassignNotice: "Will be marked for reassignment",
+  backToQueue: "Back to queue",
+
+  // Conflict View
+  conflictTitle: "Server Conflict",
+  reloadLatestState: "Reload latest state",
+
+  // History View
+  historyTitle: "Leave review history",
+  noHistoryTitle: "No history records",
+  withdrawnByDriver: "— (withdrawn by driver)",
+  timeRangeAll: "Range: All",
+  timeRangeMonth: "Range: This month",
+  timeRangeWeek: "Range: This week",
+  decisionAll: "Decision: All",
+  decisionApproved: "Decision: Approved",
+  decisionRejected: "Decision: Rejected",
+  decisionWithdrawn: "Decision: Withdrawn",
+
+  // Shift Impact View
+  shiftReassigned: "Leave reassigned",
+  pendingReview: "Pending review",
+  regularShift: "Regular shift",
+  ineligibleStatus: "Ineligible",
+  eligibleStatus: "Eligible",
+  shiftSuppressionTitle: "Shift linkage & dispatch eligibility suppression",
+  autoSyncNotice: "Live-linked · No manual sync required",
+};
+
+export const LEAVE_OPS_TRANSLATIONS: Record<
+  Locale,
+  Record<keyof typeof LEAVE_OPS_COPY_ZH, string>
+> = {
+  zh: LEAVE_OPS_COPY_ZH,
+  en: LEAVE_OPS_COPY_EN,
+};
+
+/**
+ * Backward-compatible default locale. Existing call sites in this module
+ * (page.tsx, leave-detail-view.tsx, leave-history-view.tsx,
+ * leave-conflict-view.tsx, leave-shift-impact-view.tsx) call `tLeave(key)`
+ * / read `LEAVE_OPS_COPY.*` without a locale argument and are not in this
+ * task's write_scopes, so the default must keep producing the existing
+ * Traditional-Chinese copy until those call sites are updated to pass the
+ * active `locale` from `useTranslation()`.
+ */
+export const LEAVE_OPS_COPY = LEAVE_OPS_COPY_ZH;
+
+export type LeaveOpsCopyKey = keyof typeof LEAVE_OPS_COPY_ZH;
+
+export function tLeave(key: LeaveOpsCopyKey, locale: Locale = "zh"): string {
+  return LEAVE_OPS_TRANSLATIONS[locale][key];
 }
