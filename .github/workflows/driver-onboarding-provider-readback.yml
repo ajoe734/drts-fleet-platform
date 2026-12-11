@@ -1,0 +1,148 @@
+name: Driver onboarding provider readback
+
+on:
+  push:
+    branches: [codex/driver-provider-readback-20261211]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  readback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PROJECT: ${{ vars.DEV_GCP_PROJECT_ID }}
+      REGION: ${{ vars.DEV_GCP_REGION }}
+    steps:
+      - name: Restrict the readback to shared dev
+        run: test "$PROJECT/$REGION" = drts-dev-devcc-20260825/us-central1
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Read the serving revision and count Twilio receipts
+        run: |
+          python3 - <<'PY'
+          from base64 import b64encode
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+          import json
+          import os
+          import re
+          import subprocess
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urljoin, urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def cloud(*args):
+              result = subprocess.run(
+                  ['gcloud', '--quiet', '--project', os.environ['PROJECT'], *args],
+                  capture_output=True, text=True, timeout=20,
+              )
+              return result.stdout.strip() if result.returncode == 0 else None
+
+          region = os.environ['REGION']
+          service = json.loads(cloud('run', 'services', 'describe', 'drts-dev-api', '--region', region, '--format=json') or '{}')
+          traffic = [row for row in service.get('status', {}).get('traffic', []) if row.get('percent', 0) > 0]
+          if len(traffic) != 1 or traffic[0].get('percent') != 100:
+              raise SystemExit('A single serving Cloud Run revision could not be confirmed.')
+          revision = traffic[0]['revisionName']
+          deployed = json.loads(cloud('run', 'revisions', 'describe', revision, '--region', region, '--format=json') or '{}')
+          env = {row['name']: row for container in deployed.get('spec', {}).get('containers', []) for row in container.get('env', [])}
+          if not env:
+              raise SystemExit('Unable to read serving revision configuration.')
+
+          def configured(name):
+              return bool(name in env and ('valueFrom' in env[name] or env[name].get('value','').strip()))
+
+          def secret(name):
+              row = env.get(name, {})
+              ref = row.get('valueFrom', {}).get('secretKeyRef')
+              if ref:
+                  return cloud('secrets', 'versions', 'access', str(ref['key']), '--secret', ref['name'])
+              return row.get('value')
+
+          mitake_mount = any(configured(name) for name in ('MITAKE_USERNAME', 'MITAKE_PASSWORD'))
+          names = ('TWILIO_ACCOUNT_SID','TWILIO_API_KEY_SID','TWILIO_API_KEY_SECRET','TWILIO_FROM_NUMBER')
+          report = {
+              'checked_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+              'revision': revision,
+              'release': env.get('DRTS_CANDIDATE_SHA', {}).get('value'),
+              'driver_notifications_enabled': env.get('DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED', {}).get('value') == 'true',
+              'mitake_credentials_configured': mitake_mount,
+              'twilio_credentials_configured': all(configured(name) for name in names),
+              'selected_provider_by_configuration': 'mitake' if mitake_mount else 'twilio',
+          }
+          account, key, credential, sender = [secret(name) for name in names]
+          if not all((account, key, credential, sender)) or not re.fullmatch(r'AC[a-fA-F0-9]{32}', account):
+              report['twilio_readback'] = 'configured_credentials_unavailable'
+              print('provider_readback='+json.dumps(report,sort_keys=True))
+              raise SystemExit(0)
+
+          headers = {'Authorization':'Basic '+b64encode(f'{key}:{credential}'.encode()).decode()}
+          origin = 'https://api.twilio.com'
+          base = f'{origin}/2010-04-01/Accounts/{account}'
+          opener = build_opener(NoRedirect)
+
+          def get(url):
+              parsed = urlsplit(url)
+              if (parsed.scheme, parsed.netloc) != ('https', 'api.twilio.com'):
+                  return None, {}
+              try:
+                  with opener.open(Request(url,headers=headers),timeout=12) as response:
+                      return response.status,json.load(response)
+              except HTTPError as error:
+                  return error.code, {}
+              except URLError:
+                  return None, {}
+
+          status, inventory = get(base+'/IncomingPhoneNumbers.json?PageSize=100')
+          report['twilio_sender_lookup_http'] = status
+          report['configured_sender_has_sms_capability'] = any(
+              item.get('phone_number') == sender and item.get('capabilities',{}).get('sms') is True
+              for item in inventory.get('incoming_phone_numbers',[])
+          ) if status == 200 else None
+
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+          params = {'From':sender, 'DateSent>':(cutoff.date()-timedelta(days=1)).isoformat(), 'PageSize':100}
+          url = base+'/Messages.json?'+urlencode(params)
+          counts = Counter()
+          for _ in range(12):
+              if not url:
+                  break
+              status, page = get(url)
+              if status != 200:
+                  break
+              for row in page.get('messages',[]):
+                  stamp = row.get('date_sent')
+                  destination = row.get('to','') or ''
+                  if not stamp or not destination.startswith('+886') or parsedate_to_datetime(stamp) < cutoff:
+                      continue
+                  body = row.get('body','') or ''
+                  category = ('driver_invitation' if 'api.smarttransport.tw/driver-activate' in body else 'other_message') if body else 'body_unavailable'
+                  recipient = 'synthetic' if re.fullmatch(r'\+8869000000[0-9]{2}',destination) else 'non_synthetic'
+                  delivery = row.get('status')
+                  if delivery not in ('sent','delivered','undelivered','accepted','failed','queued','sending','canceled'):
+                      delivery = 'other'
+                  error = row.get('error_code')
+                  counts[(category,recipient,delivery,error if isinstance(error,int) else 0)] += 1
+              next_page = page.get('next_page_uri')
+              url = urljoin(origin,next_page) if next_page else None
+
+          report['twilio_messages_http'] = status
+          report['twilio_last_48h_date_sent_pages_complete'] = url is None and status == 200
+          report['taiwan_delivery_summary'] = [
+              {'message_type':kind, 'recipient_type':recipient, 'status':delivery, 'error_code':error or None, 'count':count}
+              for (kind,recipient,delivery,error),count in sorted(counts.items())
+          ]
+          print('provider_readback='+json.dumps(report,sort_keys=True))
+          PY
