@@ -1,6 +1,19 @@
 import "server-only";
 
 import type { ApiListData, ApiSuccessEnvelope } from "@drts/contracts";
+import {
+  getBankConsoleApiRoleCode,
+  getBankConsoleApiScopes,
+  type BankConsoleRole,
+} from "./session";
+
+// Callers that have not yet been updated to pass the actual signed-in bank
+// role (see verifyAuthenticatedIdentityAndRole in ./session) must not fall
+// back to the broadest tenant_admin scope set -- that was this module's old
+// unconditional default. bank_ops_viewer has no write scopes at all, so
+// defaulting to it here can only make an unmigrated call stricter than
+// before, never looser.
+const DEFAULT_BANK_API_ROLE: BankConsoleRole = "bank_ops_viewer";
 
 const DEFAULT_API_BASE_URL = "http://localhost:3001";
 const METADATA_IDENTITY_TOKEN_URL =
@@ -31,12 +44,18 @@ async function mintMetadataIdentityToken(
   }
 }
 
-async function buildDefaultHeaders(tenantId: string, actorId: string) {
+async function buildDefaultHeaders(
+  tenantId: string,
+  actorId: string,
+  role: BankConsoleRole,
+) {
   const headers: Record<string, string> = {
     "x-actor-type": "tenant_admin",
     "x-actor-id": actorId,
     "x-realm": "tenant",
     "x-tenant-id": tenantId,
+    "x-roles": getBankConsoleApiRoleCode(role),
+    "x-scopes": getBankConsoleApiScopes(role).join(","),
   };
   const apiUrl = resolveServerApiBaseUrl();
   const protectedAudience = process.env.DRTS_API_AUTH_AUDIENCE?.trim();
@@ -80,10 +99,11 @@ export async function bankApiGet<T>(
   path: string,
   tenantId: string,
   actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
 ): Promise<T> {
   const timeoutMs =
     Number(process.env.BANK_API_TIMEOUT_MS) || DEFAULT_API_TIMEOUT_MS;
-  const headers = await buildDefaultHeaders(tenantId, actorId);
+  const headers = await buildDefaultHeaders(tenantId, actorId, role);
   const response = await fetch(new URL(path, `${resolveServerApiBaseUrl()}/`), {
     cache: "no-store",
     headers,
@@ -96,8 +116,14 @@ export async function bankApiGetList<T>(
   path: string,
   tenantId: string,
   actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
 ): Promise<T[]> {
-  const data = await bankApiGet<ApiListData<T> | T[]>(path, tenantId, actorId);
+  const data = await bankApiGet<ApiListData<T> | T[]>(
+    path,
+    tenantId,
+    actorId,
+    role,
+  );
   if (Array.isArray(data)) {
     return data;
   }
