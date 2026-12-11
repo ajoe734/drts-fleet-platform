@@ -105,7 +105,7 @@ describe("R03 F13 formal conversational bridge with real Google mapping", () => 
       relation: "at_entrance",
       location: { lat: 25.00002, lng: 121.00002 },
     });
-    expect(candidate.verified_features).toEqual([]);
+    expect(candidate.verified_features).toBeUndefined();
     const selection = {
       mode: "select" as const,
       field: "pickup" as const,
