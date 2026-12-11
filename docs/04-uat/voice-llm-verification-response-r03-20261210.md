@@ -20,7 +20,7 @@
 | F09 改單未再資格 | 接受並修正 | 成立 | VOICE-R03-QUALIFICATION-REQUALIFY-20261210 |
 | F09 取消鎖內版本／費用 | 接受並修正 | 版本比對缺口成立；費用目前沒有 production 寫入者（恆為 unknown），屬潛在 | VOICE-R03-CONFIRM-TX-DISPATCH-20261210（P0） |
 | 自然錄音同意 | 接受並修正 | 成立（DTMF 路徑已接，口頭同意無 production caller） | VOICE-R03-NATURAL-RECORDING-CONSENT-20261210 |
-| F13 位置 metadata | 部分：資料來源屬產品決策 | producer 缺口成立；另發現 `needs_input` 的 `location_ref` 仍可建單（程式 bug，已納入修正） | fail-open 子項併入 VOICE-R03-QUALIFICATION-REQUALIFY-20261210；資料來源待專案負責人決定 |
+| F13 位置 metadata | 接受並修正（2026-12-11 補充） | producer 缺口成立；另發現 `needs_input` 的 `location_ref` 仍可建單，且程式比設計嚴格；台灣實測見第 3.8 節 | fail-open 併入 VOICE-R03-QUALIFICATION-REQUALIFY-20261210；VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211；VOICE-R03-GEO-GOOGLE-DESTINATIONS-20261211 |
 | F01／F03／F07／F10／F11／F12 | 無異議 | R03 給的修復信用與剩餘驗收範圍照單接受，本輪未發現新程式缺口 | 依原 W7 任務驗收 |
 | F14 國台語混語 | 無異議 | 真人音檔仍為 0；屬 VCS-LANGGEOQA-001 驗收層級 | VCS-LANGGEOQA-001 |
 
@@ -99,7 +99,23 @@
 
 - producer：`verifiedRelations`、`verifiedFeatures`、`pickupPointOptions`、`curbsideStopAllowed`、`accessiblePickup`、`pickupZoneId` 只出現在 `voice-location.service.ts`（consumer）。Google producer 只輸出 [`{types, partialMatch}`](https://github.com/ajoe734/drts-fleet-platform/blob/2cbc33560966871bcdb1e38f904ef737bb4f55c7/apps/api/src/modules/geo/google-geo.provider.ts#L342-L345)，mock provider 只輸出 `{fixture, serviceArea}`；沒有任何 migration 建立上車點或可停靠資料表，`pickupHints` 是客人存過的地址，只用於排序。
 - consumer 行為：一般街道地址可判為 eligible；POI、醫院／大學／機場類型、客人指定相對位置、入口描述或行動需求一律進 `needs_input`，而且永遠無法轉成 eligible；自駕產品因為沒有 `pickupZoneId` producer，永遠 ineligible。
-- 判讀：Google Geocoding 本身提供不了可停靠與無障礙資訊，需要營運維護的上車點資料，或放寬規則，這是產品／資料來源決策，不是單純補程式碼。開發團隊已把這個問題交給專案負責人決定。程式面的 fail-open（第 3.3 節）不必等這個決策，已納入修正。
+- 判讀：Google Geocoding 本身提供不了可停靠與無障礙資訊，需要營運維護的上車點資料，或放寬規則，這是產品／資料來源決策，不是單純補程式碼。程式面的 fail-open（第 3.3 節）不必等這個決策，已納入修正。
+
+**2026-12-11 補充：替代資料來源調查、台灣實測與專案負責人決定**
+
+- 公開文件調查：台灣沒有任何地圖產品提供「可合法停靠」或「無障礙上車點」欄位；全國性的禁停紅黃線資料也不存在（台北市有自己的分布圖，台南有計程車招呼站）。Google 的地標相對位置（address descriptors）只有印度正式上線；HERE 官方把台灣搜尋品質列為 Intermediate；TomTom 的入口資料在台灣的覆蓋率不明；勤崴國際是台灣主要圖資商，是否提供入口或停靠屬性需要另外詢價。
+- 程式比設計嚴格：[地理設計 §3.1](../02-architecture/target-voice-multilingual-and-conversational-geo.md) 已規定一般計程車只要能定位、符合產品政策，就不因缺少預建路邊上車點而被擋，只有自駕產品必須使用核准接送點；§3.2–3.3 也把乘客描述列為有效的消歧來源。consumer 卻把醫院、POI、相對位置、入口描述、輪椅需求一律標成 `needs_input`。所以一般計程車的主要問題是程式沒有照設計，不是缺地圖資料。
+- 台灣實測（2026-12-11 08:35 Taipei，dev 伺服器金鑰，Google Geocoding v4 `POST /v4/geocode/destinations`，22 個地點，結果存於受控位置 `.local/voice-geo-entrances-probe-20261211/`，不含金鑰）：
+  - 22/22 回 HTTP 200，現有 geocoding 金鑰即可呼叫。
+  - 入口資料：3/22，只有桃園機場第一航廈（12 個 PREFERRED 入口）、松山機場、台北 101；**10 家醫院都是 0**，急診、正門也沒有。
+  - 標示 PICKUP／DROPOFF 的路邊點：9/22。高雄機場直接回「國際線入境／出境」「國內線入境／出境」；醫院大多只有停車場。
+  - 6/22 沒有結果，原因是**現有舊版 Geocoding 把「全聯 永康中華店」「家樂福 板橋店」「國立成功大學」「國立臺灣大學」解析成行政區**，台北車站、板橋車站只比對到部分名稱。舊版 Geocoding 不是店家搜尋，目前的 provider 查不到「便當店」這類地標。
+  - Places API（New）Text Search 回 403：專案沒有啟用 `places.googleapis.com`，伺服器金鑰也只限 geocoding-backend。
+- 專案負責人決定（2026-12-11）：
+  1. 一般計程車依設計放行：乘客確認過的入口與方位記為接送備註，帶給司機，不再擋住建單；自駕產品規則不變。對應任務 VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211。
+  2. 接上 Google v4 的入口與 PICKUP／DROPOFF 點，作為大型場所的選項；同時修正店家名稱被解析成行政區、被當成上車點的問題。對應任務 VOICE-R03-GEO-GOOGLE-DESTINATIONS-20261211。
+  3. 長期由司機實際接客位置累積自有上車點資料，經營運審核；自駕產品的核准接送點也由此維護。這一項尚未登錄任務。
+  4. 是否啟用 Places API（店家搜尋，會產生費用）仍待決定；在那之前，「便當店旁邊」這類只有店名的地標仍需追問地址或路口。
 
 ## 4. 修正順序與平行化
 
@@ -111,6 +127,8 @@
 | 3 | VOICE-R03-HISTORY-ORDER-AUTH-20261210 | Claude／Claude2 | QUALIFICATION | 同改 ports 與 owned-mobility.repository |
 | 4 | VOICE-R03-CALLBACK-RECIPIENT-BINDING-20261210 | Claude／Claude2 | HISTORY-ORDER-AUTH | 同改 ports |
 | 2 | VOICE-R03-NATURAL-RECORDING-CONSENT-20261210 | Claude2／Claude | UTTERANCE-EVIDENCE | 同改 native-voice-route 並沿用其證據規則 |
+| 1 | VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211（2026-12-11 新增） | Codex／Claude2 | — | 只改 voice-location.service，與 ports 鏈不重疊 |
+| 1 | VOICE-R03-GEO-GOOGLE-DESTINATIONS-20261211（2026-12-11 新增） | Codex／Claude | — | 只改 Google provider 與 geo 設定，與上列都不重疊 |
 
 R03 §9 建議盡量平行，但四個 domain 修正都要改 `voice-domain-tool-ports.ts` 的 effect 與交易邊界，平行開發會互相覆蓋，所以依序進行。worker 端與 domain 端則平行。登錄時 Gemini／Gemini2／Codex2 lane 都因額度暫停，所以先排在 Claude／Claude2；owner 與 reviewer 一律不同 lane。真 PG 回歸都放在 `tests/integration/voice-customer-service/` 下各任務專屬的新檔，由 hosted CI 的 integration job 實跑，不修改 dbqa-v0147 本身。
 
