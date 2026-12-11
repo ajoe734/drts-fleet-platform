@@ -2055,6 +2055,8 @@ const en = {
   "webhooks.metric.readiness": "Readiness",
   "webhooks.readiness.unavailable":
     "Integration readiness summary is not currently available.",
+  "webhooks.readiness.noDetail":
+    "No additional detail reported for this subsystem.",
   "webhooks.card.policyTitle": "Governance policy",
   "webhooks.card.policySubtitle":
     "Retry / verification policy comes from the governance package.",
@@ -6257,6 +6259,7 @@ const zh: Record<keyof typeof en, string> = {
   "webhooks.metric.scopeAllEndpoints": "所有 endpoint + delivery 可視性",
   "webhooks.metric.readiness": "就緒度",
   "webhooks.readiness.unavailable": "目前無法取得整合就緒度摘要。",
+  "webhooks.readiness.noDetail": "此子系統目前沒有其他詳細說明。",
   "webhooks.card.policyTitle": "治理政策",
   "webhooks.card.policySubtitle": "重試／驗證政策來自治理套件。",
   "webhooks.policy.testEvent": "測試事件",

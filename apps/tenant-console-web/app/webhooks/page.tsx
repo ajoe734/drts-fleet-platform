@@ -1245,6 +1245,15 @@ function getReadinessBannerTone(
   return tone === "neutral" ? "info" : tone;
 }
 
+function getReadinessDetailCopy(
+  readiness: TenantIntegrationReadinessItem | null,
+  locale: Locale,
+): string {
+  return readiness
+    ? readiness.detail ?? t("webhooks.readiness.noDetail", locale)
+    : t("webhooks.readiness.unavailable", locale);
+}
+
 function EventChecklist({
   baselineEvents,
   selectedEvents,
@@ -2320,8 +2329,7 @@ export default async function WebhooksPage({
                   </CanvasPill>
                 </div>
                 <p style={mutedStyle}>
-                  {webhookReadiness?.detail ??
-                    t("webhooks.readiness.unavailable", locale)}
+                  {getReadinessDetailCopy(webhookReadiness, locale)}
                 </p>
               </div>
             </div>

@@ -24,6 +24,7 @@ type PageProps = {
     cardholderName?: string | string[];
     eligibilityVerificationId?: string | string[];
     flightNo?: string | string[];
+    issuerSession?: string | string[];
     partnerUserRef?: string | string[];
     referenceToken?: string | string[];
   }>;
@@ -50,6 +51,8 @@ export default async function ProgramEmbedFlowPage({
 
   const partnerUserRef =
     getSingleValue(resolvedSearchParams.partnerUserRef)?.trim() ?? null;
+  const issuerSession =
+    getSingleValue(resolvedSearchParams.issuerSession)?.trim() ?? null;
   const referenceToken =
     getSingleValue(resolvedSearchParams.referenceToken)?.trim() ?? null;
   const cardLast4 =
@@ -63,7 +66,7 @@ export default async function ProgramEmbedFlowPage({
   const existingEligibilityVerificationId =
     getSingleValue(resolvedSearchParams.eligibilityVerificationId)?.trim() ??
     null;
-  const embedSessionReady = Boolean(partnerUserRef);
+  const embedSessionReady = Boolean(partnerUserRef) || Boolean(issuerSession);
 
   if (!entry || inactive) {
     notFound();
@@ -93,6 +96,7 @@ export default async function ProgramEmbedFlowPage({
           tenantSlug,
           partnerEntry: entry,
           partnerUserRef,
+          issuerSession,
           referenceToken,
           cardLast4,
           cardholderName,
