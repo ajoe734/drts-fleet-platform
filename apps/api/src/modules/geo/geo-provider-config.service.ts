@@ -233,6 +233,12 @@ export class GeoProviderConfigService {
         ) ?? 3,
         3,
       ),
+      maxRequestsPerCall: Math.min(
+        this.positiveInteger(
+          "GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_CALL",
+        ) ?? 3,
+        3,
+      ),
     };
   }
 

@@ -15,7 +15,11 @@ import type {
   SearchGeoQuery,
 } from "@drts/contracts";
 
-import { GeoProviderError, type GeoProvider } from "./geo.provider";
+import {
+  GeoProviderError,
+  reserveGoogleDestinationRequests,
+  type GeoProvider,
+} from "./geo.provider";
 import { GeoProviderConfigService } from "./geo-provider-config.service";
 
 export const GOOGLE_GEO_FETCH = "GOOGLE_GEO_FETCH";
@@ -312,9 +316,13 @@ export class GoogleGeoProvider implements GeoProvider {
           ),
       )
       .slice(0, config.maxRequestsPerSearch);
+    const reserved = reserveGoogleDestinationRequests(
+      eligible.length,
+      config.maxRequestsPerCall,
+    );
     // Concurrent optional lookups add at most one timeout window to a search.
     await Promise.all(
-      eligible.map(async (candidate) => {
+      eligible.slice(0, reserved).map(async (candidate) => {
         const controller = new AbortController();
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {

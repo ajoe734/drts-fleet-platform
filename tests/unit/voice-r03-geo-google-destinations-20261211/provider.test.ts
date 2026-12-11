@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { GoogleGeoProvider } from "../../../apps/api/src/modules/geo/google-geo.provider";
 import { GeoProviderConfigService } from "../../../apps/api/src/modules/geo/geo-provider-config.service";
+import {
+  GeoCallScope,
+  withGeoCallScope,
+} from "../../../apps/api/src/modules/geo/geo.provider";
 import partialAdministrative from "./partial-administrative.json";
 import terminal from "./taoyuan-terminal-one.json";
 import airport from "./kaohsiung-airport.json";
@@ -269,7 +273,7 @@ describe("R03 F13 Google boundary regressions", () => {
     },
   );
 
-  it("caps enrichment fan-out at three requests per search", async () => {
+  it("caps enrichment at one request without a trusted call scope", async () => {
     const { provider, fetcher } = harness(
       terminal,
       { GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_SEARCH: "20" },
@@ -278,6 +282,84 @@ describe("R03 F13 Google boundary regressions", () => {
     expect(
       (await provider.search({ q: "建築", limit: 10 })).candidates,
     ).toHaveLength(10);
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.includes("/v4/")),
+    ).toHaveLength(1);
+  });
+
+  it("shares a three-attempt budget across searches, resolves, concurrent calls and scope re-entry", async () => {
+    const { provider, fetcher } = harness();
+    const scope = new GeoCallScope();
+    await withGeoCallScope(scope, () =>
+      Promise.all([
+        provider.search({ q: "第一航廈" }),
+        provider.resolve({ addressText: "第一航廈", surface: "callcenter" }),
+      ]),
+    );
+    await withGeoCallScope(scope, () => provider.search({ q: "第一航廈" }));
+    const exhausted = await withGeoCallScope(scope, () =>
+      // A nested fresh scope must not reset the active call's budget.
+      withGeoCallScope(new GeoCallScope(), () =>
+        provider.search({ q: "第一航廈" }),
+      ),
+    );
+    expect(exhausted.candidates).toHaveLength(1);
+    expect(
+      exhausted.candidates[0]?.metadata?.pickupPointOptions,
+    ).toBeUndefined();
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.includes("/v4/")),
+    ).toHaveLength(3);
+    // A distinct phone call gets its own budget; leaving a scope restores the
+    // single-request fallback rather than retaining another call's context.
+    await withGeoCallScope(new GeoCallScope(), () =>
+      provider.search({ q: "第一航廈" }),
+    );
+    await provider.search({ q: "第一航廈" });
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.includes("/v4/")),
+    ).toHaveLength(5);
+  });
+
+  it("reserves failed requests before concurrent fan-out and honors the lower call cap", async () => {
+    const fetcher = vi.fn(async (url: string) =>
+      url.includes("/v4/")
+        ? json({}, 500)
+        : json({
+            status: "OK",
+            results: Array.from({ length: 10 }, (_, i) =>
+              geocode(`place-${i}`),
+            ),
+          }),
+    );
+    const provider = new GoogleGeoProvider(fetcher as typeof fetch, {
+      ...env,
+      GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_CALL: "2",
+    });
+    await withGeoCallScope(new GeoCallScope(), () =>
+      Promise.all(
+        Array.from({ length: 5 }, () =>
+          provider.search({ q: "建築", limit: 10 }),
+        ),
+      ),
+    );
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.includes("/v4/")),
+    ).toHaveLength(2);
+  });
+
+  it("caps scoped fan-out at three, including oversized configuration", async () => {
+    const { provider, fetcher } = harness(
+      terminal,
+      {
+        GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_SEARCH: "20",
+        GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_CALL: "20",
+      },
+      Array.from({ length: 10 }, (_, i) => geocode(`place-${i}`)),
+    );
+    await withGeoCallScope(new GeoCallScope(), () =>
+      provider.search({ q: "建築", limit: 10 }),
+    );
     expect(
       fetcher.mock.calls.filter(([url]) => url.includes("/v4/")),
     ).toHaveLength(3);
@@ -326,6 +408,11 @@ describe("destinations configuration", () => {
         GOOGLE_MAPS_DESTINATIONS_TIMEOUT_MS: "9999",
         GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_SEARCH: "99",
       }).googleDestinations(),
-    ).toEqual({ enabled: true, timeoutMs: 1500, maxRequestsPerSearch: 3 });
+    ).toEqual({
+      enabled: true,
+      timeoutMs: 1500,
+      maxRequestsPerSearch: 3,
+      maxRequestsPerCall: 3,
+    });
   });
 });
