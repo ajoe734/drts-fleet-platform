@@ -30,6 +30,8 @@ FROM deps AS build
 ARG DRTS_CANDIDATE_SHA
 ENV DRTS_CANDIDATE_SHA=$DRTS_CANDIDATE_SHA
 COPY apps/platform-admin-web/ apps/platform-admin-web/
+# Next type-checks the admin unit tests along with the application.
+COPY tests/unit/system-remediation/sr-wire-001/ui-module-loader.ts tests/unit/system-remediation/sr-wire-001/
 COPY runtime/web/control-plane-web-proxy.mjs runtime/web/
 COPY tsconfig.base.json .
 
