@@ -228,7 +228,7 @@ describe("partner booking confirmed/receipt cancel action", () => {
       body: { reason: "partner_requested_cancel" },
       authorization: "Bearer SIM-cancel-session",
     });
-    expect(api.cancelRequests[0].idempotencyKey).toBeTruthy();
+    expect(api.cancelRequests[0]!.idempotencyKey).toBeTruthy();
     expect(api.getStatus()).toBe("cancelled");
 
     const reloaded = renderToStaticMarkup(await ConfirmedPage(args()));
@@ -306,9 +306,9 @@ describe("partner booking confirmed/receipt cancel action", () => {
     }
 
     expect(api.cancelRequests).toHaveLength(2);
-    expect(api.cancelRequests[0].idempotencyKey).toBeTruthy();
-    expect(api.cancelRequests[1].idempotencyKey).toBe(
-      api.cancelRequests[0].idempotencyKey,
+    expect(api.cancelRequests[0]!.idempotencyKey).toBeTruthy();
+    expect(api.cancelRequests[1]!.idempotencyKey).toBe(
+      api.cancelRequests[0]!.idempotencyKey,
     );
   });
 
