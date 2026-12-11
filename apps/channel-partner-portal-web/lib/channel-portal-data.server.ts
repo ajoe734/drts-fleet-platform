@@ -1,6 +1,9 @@
 import "server-only";
 
-import type { MoneyAmount } from "@drts/contracts";
+import type {
+  MoneyAmount,
+  PartnerChannelEntryRecord,
+} from "@drts/contracts";
 
 import { getServerReferralPartnerClient } from "./api-client.server";
 import {
@@ -574,6 +577,38 @@ export async function loadReferralStatementDetail(
       source: "fallback",
       error: describeApiError(error),
       demoMode: false,
+      evidence: { ...requestEvidence, source: "fallback" },
+    };
+  }
+}
+
+export interface ReferralEntryConfigView {
+  entry: PartnerChannelEntryRecord | null;
+  source: DataSource;
+  error: string | null;
+  evidence: ReferralPortalEvidence;
+}
+
+// Read-only preview of the partner's formal channel entry binding. The entry
+// record comes from the public `/api/partner/entries/:entrySlug` endpoint
+// (the same canonical registry the referral embed resolves at booking time),
+// so this view never needs a demo fixture of its own.
+export async function loadReferralEntryConfig(): Promise<ReferralEntryConfigView> {
+  const { client, partnerEntrySlug, requestEvidence } =
+    await getServerReferralPartnerClient();
+  try {
+    const entry = await client.getPartnerEntry(partnerEntrySlug);
+    return {
+      entry,
+      source: "live",
+      error: null,
+      evidence: { ...requestEvidence, source: "live" },
+    };
+  } catch (error) {
+    return {
+      entry: null,
+      source: "fallback",
+      error: describeApiError(error),
       evidence: { ...requestEvidence, source: "fallback" },
     };
   }
