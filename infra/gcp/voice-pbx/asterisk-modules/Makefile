@@ -9,6 +9,7 @@
 # "latest" checkout.
 
 ASTERISK_SRC ?= /usr/src/asterisk-22.12.0
+.DEFAULT_GOAL := all
 ASTERISK_MODDIR ?= /usr/lib/asterisk/modules
 CC ?= gcc
 CFLAGS = -std=gnu11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
