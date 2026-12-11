@@ -355,47 +355,52 @@ export default function ShiftScreen() {
     return () => subscription.remove();
   }, []);
 
-  const captureDeviceLocationIfNeeded = async () => {
-    if (locationIsManualRef.current) {
-      return;
-    }
-
-    const result = await captureDeviceLocationText();
-    if (locationIsManualRef.current) {
-      // The driver started typing while the device reading was in flight.
-      return;
-    }
-
-    if (result.status === "captured") {
-      setLocationPermissionDenied(false);
-      setLocation(result.text);
-    } else if (result.status === "denied") {
-      setLocationPermissionDenied(true);
-    }
-  };
-
   const hasActiveShift = Boolean(activeShift);
+  const canCaptureLocation =
+    isProvisioned && shiftEnabled === true && !loading && !screenError;
 
-  // Re-arm the capture for each new punch (off-shift clock-in vs. on-shift
-  // clock-out use the same field) and retry it whenever the app returns to
-  // the foreground, so a driver who grants permission in OS settings sees the
-  // field fill in without leaving this screen.
+  // Capture for the displayed punch, and retry if the driver returns from OS
+  // settings. A reading can finish after the driver types or changes punches.
   useEffect(() => {
-    if (!isProvisioned) {
+    if (!canCaptureLocation) {
       return;
     }
 
+    let currentPunch = true;
+    let capturePending = false;
     locationIsManualRef.current = false;
-    void captureDeviceLocationIfNeeded();
+    setLocationPermissionDenied(false);
 
+    const captureLocation = async () => {
+      if (capturePending || locationIsManualRef.current) {
+        return;
+      }
+      capturePending = true;
+      const result = await captureDeviceLocationText();
+      capturePending = false;
+      if (!currentPunch || locationIsManualRef.current) {
+        return;
+      }
+      if (result.status === "captured") {
+        setLocationPermissionDenied(false);
+        setLocation(result.text);
+      } else if (result.status === "denied") {
+        setLocationPermissionDenied(true);
+      }
+    };
+
+    void captureLocation();
     const subscription = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
-        void captureDeviceLocationIfNeeded();
+        void captureLocation();
       }
     });
 
-    return () => subscription.remove();
-  }, [isProvisioned, hasActiveShift]);
+    return () => {
+      currentPunch = false;
+      subscription.remove();
+    };
+  }, [canCaptureLocation, hasActiveShift]);
 
   const handleGateResolution = async (reason: DriverOnlineGateReason) => {
     if (reason.resolution === "onboarding") {
@@ -576,6 +581,9 @@ export default function ShiftScreen() {
         location: location.trim() || undefined,
         odometer: trimmedOdometer ? Number(trimmedOdometer) : undefined,
       });
+      setVehicleId("");
+      setLocation("");
+      setOdometer("");
       setActiveShift(result);
       setScreenError(null);
       setNow(Date.now());
@@ -588,9 +596,6 @@ export default function ShiftScreen() {
       } else {
         Alert.alert(driverMessage("m0615"), driverMessage("m0131"));
       }
-      setVehicleId("");
-      setLocation("");
-      setOdometer("");
     } catch (error: unknown) {
       setSubmissionError(() => () =>
         getErrorMessage(error, driverMessage("m0090")),
@@ -617,12 +622,12 @@ export default function ShiftScreen() {
         location: location.trim() || undefined,
         odometer: trimmedOdometer ? Number(trimmedOdometer) : undefined,
       });
+      setLocation("");
+      setOdometer("");
       setActiveShift(null);
       setScreenError(null);
       await syncShiftAvailabilityTracking(null);
       Alert.alert(driverMessage("m0615"), driverMessage("m0132"));
-      setLocation("");
-      setOdometer("");
     } catch (error: unknown) {
       setSubmissionError(() => () =>
         getErrorMessage(error, driverMessage("m0103")),

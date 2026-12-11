@@ -21,6 +21,9 @@ const mocks = vi.hoisted(() => ({
   getPlatformPresence: vi.fn(),
   clockIn: vi.fn(),
   clockOut: vi.fn(),
+  getActiveDriverHeartbeatWorkState: vi.fn(),
+  stopDriverLocationHeartbeat: vi.fn(),
+  syncDriverOnlineAvailableHeartbeat: vi.fn(),
   assessPlatformHealth: vi.fn(),
   isDriverIdentityProvisioned: vi.fn(),
   getDriverIdentityIssue: vi.fn(),
@@ -83,9 +86,9 @@ vi.mock("@/lib/api-client", () => ({
 }));
 
 vi.mock("@/lib/driver-location-heartbeat", () => ({
-  getActiveDriverHeartbeatWorkState: () => null,
-  stopDriverLocationHeartbeat: vi.fn(),
-  syncDriverOnlineAvailableHeartbeat: vi.fn().mockResolvedValue(null),
+  getActiveDriverHeartbeatWorkState: mocks.getActiveDriverHeartbeatWorkState,
+  stopDriverLocationHeartbeat: mocks.stopDriverLocationHeartbeat,
+  syncDriverOnlineAvailableHeartbeat: mocks.syncDriverOnlineAvailableHeartbeat,
 }));
 
 vi.mock("@/lib/strings", async (importOriginal) => ({
@@ -150,6 +153,14 @@ async function flushEffects() {
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 async function renderShift() {
   let renderer: any;
   await act(async () => {
@@ -196,6 +207,116 @@ describe("ShiftScreen clock-in/out location uses device GPS", () => {
     mocks.assessPlatformHealth.mockReturnValue({});
     mocks.clockIn.mockResolvedValue({ ...ACTIVE_SHIFT });
     mocks.clockOut.mockResolvedValue(undefined);
+    mocks.getActiveDriverHeartbeatWorkState.mockReturnValue(null);
+    mocks.stopDriverLocationHeartbeat.mockResolvedValue(undefined);
+    mocks.syncDriverOnlineAvailableHeartbeat.mockResolvedValue(null);
+  });
+
+  it("does not request a GPS fix or foreground permission for a disabled shift feature", async () => {
+    mocks.isFeatureEnabled.mockResolvedValue(false);
+    mocks.getForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    mocks.requestForegroundPermissionsAsync.mockResolvedValue({
+      granted: true,
+    });
+
+    await renderShift();
+
+    expect(mocks.requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(mocks.getCurrentPositionAsync).not.toHaveBeenCalled();
+  });
+
+  it("waits for the current shift before capturing a single clock-out location", async () => {
+    const shifts = deferred<(typeof ACTIVE_SHIFT)[]>();
+    mocks.listShifts.mockReturnValue(shifts.promise);
+    mocks.getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    mocks.getCurrentPositionAsync.mockResolvedValue({
+      coords: { latitude: 24, longitude: 121 },
+    });
+
+    const renderer = await renderShift();
+    expect(mocks.getCurrentPositionAsync).not.toHaveBeenCalled();
+
+    await act(async () => {
+      shifts.resolve([ACTIVE_SHIFT]);
+      await flushEffects();
+    });
+
+    expect(mocks.getCurrentPositionAsync).toHaveBeenCalledTimes(1);
+    expect(findFormFieldByLabel(renderer, "目前位置（選填）").props.value).toBe(
+      "24.000000, 121.000000",
+    );
+  });
+
+  it.each([false, true])(
+    "preserves the next punch's fresh fix when heartbeat synchronization finishes later (starts active = %s)",
+    async (startsActive) => {
+      const heartbeat = deferred<void>();
+      mocks.listShifts.mockResolvedValue(startsActive ? [ACTIVE_SHIFT] : []);
+      mocks.getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+      mocks.getBackgroundPermissionsAsync.mockResolvedValue({ granted: true });
+      mocks.getCurrentPositionAsync
+        .mockResolvedValueOnce({ coords: { latitude: 24, longitude: 121 } })
+        .mockResolvedValue({ coords: { latitude: 25, longitude: 122 } });
+
+      const renderer = await renderShift();
+      if (startsActive) {
+        mocks.getActiveDriverHeartbeatWorkState.mockReturnValue("available");
+        mocks.stopDriverLocationHeartbeat.mockReturnValueOnce(
+          heartbeat.promise,
+        );
+      } else {
+        mocks.syncDriverOnlineAvailableHeartbeat.mockReturnValueOnce(
+          heartbeat.promise,
+        );
+      }
+      const first = startsActive ? "下線打卡" : "上線打卡";
+      const next = startsActive ? "上線打卡" : "下線打卡";
+      await act(async () => {
+        void findActionButtonByTitle(renderer, first).props.onPress();
+        await flushEffects();
+      });
+      const nextField = startsActive ? "位置（選填）" : "目前位置（選填）";
+      expect(findFormFieldByLabel(renderer, nextField).props.value).toBe(
+        "25.000000, 122.000000",
+      );
+
+      await act(async () => {
+        heartbeat.resolve();
+        await flushEffects();
+      });
+      await act(async () => {
+        await findActionButtonByTitle(renderer, next).props.onPress();
+      });
+      expect(
+        startsActive ? mocks.clockIn : mocks.clockOut,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ location: "25.000000, 122.000000" }),
+      );
+    },
+  );
+
+  it("ignores a late GPS response from the previous punch", async () => {
+    const previous = deferred<{
+      coords: { latitude: number; longitude: number };
+    }>();
+    mocks.listShifts.mockResolvedValue([]);
+    mocks.getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    mocks.getBackgroundPermissionsAsync.mockResolvedValue({ granted: true });
+    mocks.getCurrentPositionAsync
+      .mockReturnValueOnce(previous.promise)
+      .mockResolvedValue({ coords: { latitude: 25, longitude: 122 } });
+
+    const renderer = await renderShift();
+    await act(async () => {
+      await findActionButtonByTitle(renderer, "上線打卡").props.onPress();
+    });
+    await act(async () => {
+      previous.resolve({ coords: { latitude: 24, longitude: 121 } });
+      await flushEffects();
+    });
+    expect(findFormFieldByLabel(renderer, "目前位置（選填）").props.value).toBe(
+      "25.000000, 122.000000",
+    );
   });
 
   it("off-shift + permission granted: auto-fills the clock-in location field from the device and sends it", async () => {
