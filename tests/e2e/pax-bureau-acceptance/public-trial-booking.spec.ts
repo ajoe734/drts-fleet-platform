@@ -7,6 +7,10 @@ import {
   sharedDev,
 } from "../pax-review-shared-order/additional-journey";
 import { verifyOriginalPassengerReceiptInBrowser } from "../pax-review-shared-order/passenger-ride-and-receipt";
+import {
+  needsContactPhoneVerification,
+  verifyRehearsalContactPhone,
+} from "../pax-review-shared-order/rehearsal-passenger";
 import { acceptConsent } from "./otp-consent-journey";
 
 const api = "/api/passenger-app";
@@ -67,6 +71,10 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     name: "我已閱讀並同意",
     exact: true,
   });
+  const phoneGate = page.getByRole("link", {
+    name: "前往帳號管理",
+    exact: true,
+  });
   const pickers = page.locator("[data-address-map-picker]");
   await test.step("Read the public trial terms and enter with a test account", async () => {
     const entry = await page.goto(PAX + "/trial");
@@ -85,13 +93,38 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     const consent = page
       .getByRole("checkbox", { name: /我已閱讀並同意/ })
       .and(page.locator(":enabled"));
-    // A returning trial account already has current consent. Its start takes it directly to booking.
+    // A returning trial account already has current consent. Its start takes it
+    // directly to booking (feeNotice, phoneGate when REQUIRE_SMS_VERIFICATION
+    // is enabled for an unverified account, or the address pickers).
     await expect(
-      consent.or(feeNotice).or(pickers.first()).first(),
+      consent.or(feeNotice).or(phoneGate).or(pickers.first()).first(),
     ).toBeVisible();
     if (await consent.isVisible()) await acceptConsent(page);
     await expect(page).toHaveURL(PAX + "/");
     await expect(page.getByLabel("線上試用")).toBeVisible();
+
+    // Shared runs set REQUIRE_SMS_VERIFICATION=true; TrialEntry only signs in
+    // with purpose="login", so verify the trial account's contact phone through
+    // the real verify_contact_phone OTP path before asserting booking pickers.
+    const me = await page.request.get(PAX + api + "/me");
+    expect(me.status(), "Trial account profile").toBe(200);
+    const { account } = camel(await me.json()).data;
+    const verifiedPhone: unknown = account?.verifiedPhone;
+    expect(
+      typeof verifiedPhone === "string" &&
+        /^\+886900000[0-9]{3}$/.test(verifiedPhone),
+      `Unexpected trial account verifiedPhone: ${String(verifiedPhone)}`,
+    ).toBe(true);
+    const canonicalPhone = verifiedPhone as string;
+    const localPhone = `0${canonicalPhone.slice(4)}`;
+    const needsVerify = needsContactPhoneVerification(account, canonicalPhone);
+    await verifyRehearsalContactPhone(page, localPhone);
+    if (needsVerify) {
+      await page.reload();
+      await expect(page).toHaveURL(PAX + "/");
+      await expect(page.getByLabel("線上試用")).toBeVisible();
+    }
+
     await expect(feeNotice.or(pickers.first()).first()).toBeVisible();
     if (await feeNotice.isVisible()) await feeNotice.click();
     await expect(pickers).toHaveCount(2);

@@ -18,6 +18,10 @@ import { ServiceAreaService } from "../../src/modules/service-area/service-area.
 import { ServiceProductService } from "../../src/modules/service-product/service-product.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const ARTIFACT_RELATIVE_PATH =
   "support/sidecars/MAP-REL-001/artifacts/map-fleets-closeout-cross-surface-proof-20260711T023829Z.json";
@@ -119,6 +123,18 @@ function createOwnedMobilityService(
     undefined,
     undefined,
     serviceAreaService,
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   return {
