@@ -7,10 +7,11 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
 import type { ResourceActionDescriptor } from "@drts/contracts";
 import { ApiClientError } from "@drts/api-client";
 import { OwnedOrderWriteActions } from "../../app/dispatch/[dispatchId]/owned-order-write-actions";
-import DispatchOrderDeepLinkPage from "../../app/dispatch/orders/[orderId]/page";
+import { GET as dispatchOrderDeepLink } from "../../app/dispatch/orders/[orderId]/route";
 
 const state = vi.hoisted(() => ({
   client: {
@@ -343,25 +344,31 @@ describe("OPS-DISPATCH-BOARD-WRITE-ACTIONS-20261209 OwnedOrderWriteActions", () 
 
 describe("OPS-DISPATCH-BOARD-WRITE-ACTIONS-20261209 /dispatch/orders/{id} deep link", () => {
   it("resolves the packages/contracts ui-runtime deep link shape to the real detail route, preserving the query string", async () => {
-    await expect(
-      DispatchOrderDeepLinkPage({
-        params: Promise.resolve({ orderId: "order-deep-link-001" }),
-        searchParams: Promise.resolve({ action: "cancel" }),
-      }),
-    ).rejects.toMatchObject({
-      digest: expect.stringContaining(
-        "/dispatch/order-deep-link-001?action=cancel",
+    const response = await dispatchOrderDeepLink(
+      new NextRequest(
+        "https://ops.example.test/dispatch/orders/order-deep-link-001?action=cancel",
       ),
-    });
+      { params: Promise.resolve({ orderId: "order-deep-link-001" }) },
+    );
+    expect(response.status).toBe(307);
+    expect(new URL(response.headers.get("location")!).pathname).toBe(
+      "/dispatch/order-deep-link-001",
+    );
+    expect(new URL(response.headers.get("location")!).search).toBe(
+      "?action=cancel",
+    );
   });
 
   it("redirects to the bare detail route when no query string is present", async () => {
-    await expect(
-      DispatchOrderDeepLinkPage({
-        params: Promise.resolve({ orderId: "order-deep-link-002" }),
-      }),
-    ).rejects.toMatchObject({
-      digest: expect.stringContaining("/dispatch/order-deep-link-002"),
-    });
+    const response = await dispatchOrderDeepLink(
+      new NextRequest(
+        "https://ops.example.test/dispatch/orders/order-deep-link-002",
+      ),
+      { params: Promise.resolve({ orderId: "order-deep-link-002" }) },
+    );
+    expect(response.status).toBe(307);
+    const location = new URL(response.headers.get("location")!);
+    expect(location.pathname).toBe("/dispatch/order-deep-link-002");
+    expect(location.search).toBe("");
   });
 });
