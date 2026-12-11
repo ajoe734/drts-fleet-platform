@@ -200,6 +200,7 @@ function createRealConfirmationStack() {
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: { armedAtInputEpoch?: number };
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -240,6 +241,7 @@ function createRealConfirmationStack() {
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: {},
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -265,6 +267,7 @@ function createRealConfirmationStack() {
         );
         if (!found) return { rows: [], rowCount: 0 };
         found.state = "awaiting_answer";
+        found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
@@ -395,6 +398,9 @@ function createRealConfirmationStack() {
     controller,
     confirmationService,
     getSessionState: () => sessionState,
+    recordCallerSpeech: () => {
+      sessionState = { ...sessionState, inputEpoch: sessionState.inputEpoch + 1 };
+    },
     getProposal: () => proposal,
     getConfirmations: () => confirmations,
   };
@@ -633,6 +639,7 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
     // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records local utterance ref + provider item ref -> respond_to_confirmation succeeds!
+    stack.recordCallerSpeech();
     route.handleInboundAudio(makeSpeechMuLawFrame());
     duplex.emit({
       kind: "input_speech_started",

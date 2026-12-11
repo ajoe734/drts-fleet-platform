@@ -298,6 +298,7 @@ function createRealConfirmationApiClient(
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: { armedAtInputEpoch?: number };
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -337,6 +338,7 @@ function createRealConfirmationApiClient(
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: {},
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -362,6 +364,7 @@ function createRealConfirmationApiClient(
         );
         if (!found) return { rows: [], rowCount: 0 };
         found.state = "awaiting_answer";
+        found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
@@ -589,6 +592,9 @@ function createRealConfirmationApiClient(
   return {
     client,
     getSessionState: () => sessionState,
+    recordCallerSpeech: () => {
+      sessionState = { ...sessionState, inputEpoch: sessionState.inputEpoch + 1 };
+    },
     getConfirmations: () => confirmations,
     executedToolCalls,
     markReadbackCalls,
@@ -869,6 +875,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
+    api.recordCallerSpeech();
 
     callTransport.emitServerEvent({
       type: "response.created",
@@ -1017,6 +1024,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         sessionId: SESSION_ID,
         chunk: makeSpeechMuLawFrame(),
       });
+      api.recordCallerSpeech();
 
       callTransport.emitServerEvent({
         type: "response.created",
@@ -1164,6 +1172,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
+    api.recordCallerSpeech();
 
     gemini.emitMessage({
       toolCall: {
