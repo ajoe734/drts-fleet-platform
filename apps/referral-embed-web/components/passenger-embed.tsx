@@ -1041,6 +1041,7 @@ function AppShell({
   footer?: ReactNode;
 }) {
   const theme = buildEmbedTheme(context.accent);
+  const { t } = useTranslation();
   const dot =
     badgeTone === "warn"
       ? theme.warnFg
@@ -1127,7 +1128,7 @@ function AppShell({
             <Icon name="chevL" size={16} />
           </span>
           <div style={{ flex: 1, lineHeight: 1.2 }}>
-            <div style={{ fontSize: 14.5, fontWeight: 700 }}>社區叫車</div>
+            <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("embed.chrome.title")}</div>
             <div style={{ fontSize: 10, opacity: 0.78 }}>
               {context.strings.appName} · {context.strings.displayName}
             </div>
@@ -1666,7 +1667,7 @@ async function bootstrapDemoSession(context: EmbedContext) {
     (payload.session?.identityActive !== true &&
       typeof payload.nextPath !== "string")
   )
-    throw new Error("無法建立安全叫車工作階段，請重新從合作入口進入。");
+    throw new Error("DEMO_SESSION_UNAVAILABLE");
   return {
     nextPath: typeof payload.nextPath === "string" ? payload.nextPath : null,
     ready: payload.session?.identityActive === true,
@@ -1714,7 +1715,7 @@ function ReferralBookingForm({
     context.session?.identityActive ? scope : null,
   );
   const bootstrapped = readyScope === scope;
-  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [bootstrapError, setBootstrapError] = useState(false);
   const [isPending, startTransition] = useTransition();
   const inFlightForScope = useRef(false);
   const mountedUi = useRef(false);
@@ -1727,7 +1728,7 @@ function ReferralBookingForm({
   >("idle");
   const [refreshQuote, setRefreshQuote] = useState(0);
   const [feeStatus, setFeeStatus] = useState<ReferralFeeStatus | null>(null);
-  const [feeError, setFeeError] = useState<string | null>(null);
+  const [feeError, setFeeError] = useState<TranslationKey | null>(null);
   const [feeBusy, setFeeBusy] = useState(false);
   const [feeRefresh, setFeeRefresh] = useState(0);
   const [confirmedQuoteId, setConfirmedQuoteId] = useState<string | null>(null);
@@ -1804,11 +1805,8 @@ function ReferralBookingForm({
           );
         }
       })
-      .catch((cause) => {
-        if (active)
-          setBootstrapError(
-            cause instanceof Error ? cause.message : "無法建立工作階段",
-          );
+      .catch(() => {
+        if (active) setBootstrapError(true);
       });
     return () => {
       active = false;
@@ -1836,14 +1834,14 @@ function ReferralBookingForm({
               Number.isFinite(Date.parse(status.acknowledgedAt)))
           )
         )
-          throw new Error("無法讀取目前費用同意紀錄，請重新讀取。");
+          throw new Error("INVALID_FEE_STATUS");
         if (current) {
           setFeeStatus(status);
           setFeeError(null);
         }
       })
       .catch(() => {
-        if (current) setFeeError("無法讀取目前費用同意紀錄，請重新讀取。");
+        if (current) setFeeError("fees.readError");
       });
     return () => {
       current = false;
@@ -1900,6 +1898,7 @@ function ReferralBookingForm({
     if (!feeStatus || feeBusy) return;
     setFeeBusy(true);
     setFeeError(null);
+    let errorKey: TranslationKey = "fees.agreementError";
     try {
       const response = await fetch("/api/referral/fees", {
         method: "POST",
@@ -1917,7 +1916,8 @@ function ReferralBookingForm({
         ack.data?.contentHash !== PASSENGER_FEE_CONTENT_HASH ||
         !Number.isFinite(Date.parse(ack.data?.acknowledgedAt))
       )
-        throw new Error("費用同意尚未確認，請以原版本重新確認。");
+        throw new Error("INVALID_FEE_ACKNOWLEDGEMENT");
+      errorKey = "fees.readbackError";
       const read = await fetch("/api/referral/fees", { cache: "no-store" });
       const body = await read.json();
       if (
@@ -1927,13 +1927,10 @@ function ReferralBookingForm({
         body.data?.contentHash !== ack.data.contentHash ||
         body.data?.acknowledgedAt !== ack.data.acknowledgedAt
       )
-        throw new Error("費用同意回讀尚未確認，請重新讀取。");
+        throw new Error("INVALID_FEE_READBACK");
       if (mountedUi.current) setFeeStatus(body.data);
-    } catch (cause) {
-      if (mountedUi.current)
-        setFeeError(
-          cause instanceof Error ? cause.message : "費用同意尚未確認。",
-        );
+    } catch {
+      if (mountedUi.current) setFeeError(errorKey);
     } finally {
       if (mountedUi.current) setFeeBusy(false);
     }
@@ -2187,12 +2184,12 @@ function ReferralBookingForm({
         quotedScope.current !== scope));
   const estimateLabel =
     quote && quoteState === "quoted"
-      ? `約 NT$ ${quote.estimatedMin}–${quote.estimatedMax}（試算，非保證價）`
+      ? t("book.fareQuoted", { min: quote.estimatedMin, max: quote.estimatedMax })
       : quoteState === "loading"
-        ? "車資試算中"
+        ? t("book.fareLoading")
         : quoteState === "expired"
-          ? "試算已過期，請重新試算"
-          : "車資尚未確認";
+          ? t("book.fareExpired")
+          : t("book.farePending");
   return (
     <AppShell
       context={context}
@@ -2207,7 +2204,7 @@ function ReferralBookingForm({
               fontSize: 12,
             }}
           >
-            <span style={{ color: theme.muted }}>預估車資</span>
+            <span style={{ color: theme.muted }}>{t("common.estimatedFare")}</span>
             <span
               style={{
                 fontSize: 16,
@@ -2222,22 +2219,22 @@ function ReferralBookingForm({
           {!pendingCommand &&
           (quoteState === "error" || quoteState === "expired") ? (
             <ActionButton
-              label="重新試算"
+              label={t("book.recalculate")}
               theme={theme}
               onClick={() => setRefreshQuote((n) => n + 1)}
             />
           ) : null}
           {pendingCommand ? (
             <p role="status">
-              尚未確認叫車結果；重送將保留原要求，避免重複叫車。
+              {t("book.unconfirmedRequest")}
             </p>
           ) : null}
           <ActionButton
             label={
               isPending
-                ? "送出中…"
+                ? t("book.submitting")
                 : pendingCommand
-                  ? "重送原叫車要求"
+                  ? t("book.resend")
                   : t("embed.field.confirmRide")
             }
             theme={theme}
@@ -2256,14 +2253,14 @@ function ReferralBookingForm({
             theme={theme}
             status={feeStatus}
             busy={feeBusy}
-            error={feeError}
+            error={feeError ? t(feeError) : null}
             onAgree={() => {
               void agreeFees();
             }}
           />
           {feeError ? (
             <ActionButton
-              label="重新讀取費用同意紀錄"
+              label={t("fees.reload")}
               theme={theme}
               variant="ghost"
               onClick={() => setFeeRefresh((n) => n + 1)}
@@ -2325,19 +2322,19 @@ function ReferralBookingForm({
           size={34}
         />
         <div style={{ flex: 1, lineHeight: 1.25 }}>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>乘客資料</div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t("book.passengerDetails")}</div>
           <div style={{ fontSize: 11, color: theme.muted }}>
             {context.strings.displayName}
           </div>
         </div>
         <Pill theme={theme} tone={bootstrapped ? "success" : "neutral"} dot>
-          {bootstrapped ? "已驗證" : "待驗證"}
+          {t(bootstrapped ? "embed.handoff.identityVerified" : "book.pendingVerification")}
         </Pill>
       </div>
 
       {bootstrapError ? (
         <Banner theme={theme} tone="warn" icon="clock">
-          Demo 身分工作階段尚未建立完成。{bootstrapError}
+          {t("book.bootstrapError")}
         </Banner>
       ) : null}
       {error ? (
@@ -2346,7 +2343,7 @@ function ReferralBookingForm({
         </Banner>
       ) : null}
 
-      <Card theme={theme} title="行程" subtitle="上車 · 下車 · 時間">
+      <Card theme={theme} title={t("book.tripDetails")} subtitle={t("book.tripFields")}>
         <div style={{ display: "grid", gap: 10 }}>
           <ReferralPlaceField
             theme={theme}
@@ -2468,7 +2465,7 @@ function ReferralBookingForm({
                 <input
                   type="radio"
                   name="vehicleType"
-                  aria-label={vehicle.name}
+                  aria-label={t(`embed.vehicle.${vehicle.code}.name`)}
                   checked={selected}
                   disabled={bookingControlsDisabled}
                   onChange={() =>
@@ -2490,10 +2487,10 @@ function ReferralBookingForm({
                 </span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 700 }}>
-                    {vehicle.name}
+                    {t(`embed.vehicle.${vehicle.code}.name`)}
                   </div>
                   <div style={{ fontSize: 11, color: theme.muted }}>
-                    {vehicle.sub}
+                    {t(`embed.vehicle.${vehicle.code}.note`)}
                   </div>
                 </div>
                 {selected ? (

@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import {
+  PASSENGER_FEE_CONTENT_HASH,
+  PASSENGER_FEE_DISCLOSURE_VERSION,
+} from "@drts/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -89,8 +93,30 @@ describe("referral embed identity screens render full English, not hardcoded Chi
         <PassengerEmbed context={baseContext() as never} liveData={null} />,
       ),
     );
+    expect(host.textContent).toContain("Community ride booking");
     expect(host.textContent).toContain("Start booking");
     expect(host.textContent).not.toContain("開始叫車");
+    const detail = host.querySelector<HTMLDetailsElement>(
+      'details[data-drt-operation="referral-fee-read"]',
+    )!;
+    await act(async () => {
+      detail.querySelector("summary")!.click();
+    });
+    expect(detail.open).toBe(true);
+    const rows = Array.from(detail.querySelectorAll("dl > div"), (row) => [
+      row.querySelector("dt")?.textContent,
+      row.querySelector("dd")?.textContent,
+    ]);
+    expect(rows).toHaveLength(8);
+    expect(rows).toContainEqual(["Cancellation fee", "No charge"]);
+    expect(rows).toContainEqual([
+      "Freeway tolls",
+      "Actual tolls, with your consent",
+    ]);
+    expect(detail.textContent).toMatch(
+      /Cancellation is free.*after driver assignment.*Once the trip starts/,
+    );
+    expect(detail.querySelector("dl")?.textContent).not.toMatch(/[㐀-鿿]/u);
   });
 
   it("reauth screen: English locale shows the English re-verification title, not the old 登入狀態已逾時 literal", async () => {
@@ -102,6 +128,7 @@ describe("referral embed identity screens render full English, not hardcoded Chi
         />,
       ),
     );
+    expect(host.textContent).toContain("Community ride booking");
     expect(host.textContent).toContain("Sign-in state expired");
     expect(host.textContent).not.toContain("登入狀態已逾時");
   });
@@ -115,6 +142,7 @@ describe("referral embed identity screens render full English, not hardcoded Chi
         />,
       ),
     );
+    expect(host.textContent).toContain("Community ride booking");
     expect(host.textContent).toContain("Unsupported source");
     expect(host.textContent).not.toContain("不支援的來源");
   });
@@ -128,6 +156,7 @@ describe("referral embed identity screens render full English, not hardcoded Chi
         />,
       ),
     );
+    expect(host.textContent).toContain("Community ride booking");
     expect(host.textContent).toContain("Authorize ride-booking access");
     expect(host.textContent).not.toContain("授權使用叫車服務");
   });
@@ -234,4 +263,83 @@ describe("the booking form's saved places are real, clickable, and hidden when t
     expect(host.textContent).not.toContain("常用地點");
     expect(host.textContent).not.toContain("Saved places");
   });
+});
+
+describe("English fee agreement recovery", () => {
+  const unsigned = {
+    disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+    contentHash: PASSENGER_FEE_CONTENT_HASH,
+    acknowledgedAt: null,
+  };
+  const signed = { ...unsigned, acknowledgedAt: "2026-10-21T02:00:00Z" };
+
+  it.each([
+    [
+      "rejected acknowledgement",
+      false,
+      "Your agreement has not been confirmed.",
+    ],
+    ["mismatched readback", true, "Your fee agreement could not be verified."],
+  ] as const)(
+    "keeps booking gated after a %s",
+    async (_case, ackOk, message) => {
+      const fees = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ ok: false }, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({ ok: true, data: unsigned }))
+        .mockResolvedValueOnce(
+          Response.json(
+            { ok: ackOk, data: signed },
+            { status: ackOk ? 200 : 409 },
+          ),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            data: { ...signed, contentHash: "outdated" },
+          }),
+        );
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+        url === "/api/referral/fees"
+          ? fees(url, init)
+          : Promise.resolve(Response.json({ ok: true, data: { items: [] } })),
+      );
+      const host = await mount(
+        withEnglish(
+          <BookScreen context={baseContext() as never} liveData={null} />,
+        ),
+      );
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+        "We could not load your current fee agreement",
+      );
+      const reload = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent === "Reload fee agreement",
+      )!;
+      await act(async () => {
+        reload.click();
+      });
+      const agree = host.querySelector<HTMLButtonElement>(
+        '[data-drt-operation="referral-fee-agree"]',
+      )!;
+      expect(agree.disabled).toBe(false);
+      await act(async () => {
+        agree.click();
+      });
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+        message,
+      );
+      const posted = fees.mock.calls[2]?.[1];
+      expect(posted?.method).toBe("POST");
+      expect(JSON.parse(String(posted?.body))).toEqual({
+        disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+        acknowledged: true,
+      });
+      expect(fees).toHaveBeenCalledTimes(ackOk ? 4 : 3);
+      expect(
+        host.querySelector<HTMLButtonElement>(
+          '[data-drt-operation="referral-create"]',
+        )!.disabled,
+      ).toBe(true);
+    },
+  );
 });

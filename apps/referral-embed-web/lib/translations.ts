@@ -1,8 +1,36 @@
+import type {
+  PASSENGER_CONFIRMATION_ROWS,
+  PASSENGER_FEE_ROWS,
+  PASSENGER_FREE_CANCELLATION_NOTICE,
+} from "@drts/contracts";
+
 export type Locale = "en" | "zh";
 
 type Params = Record<string, string | number>;
 
 const en = {
+  "fees.readError":
+    "We could not load your current fee agreement. Please reload it.",
+  "fees.agreementError":
+    "Your agreement has not been confirmed. Please confirm the original version again.",
+  "fees.readbackError":
+    "Your fee agreement could not be verified. Please reload it.",
+  "fees.reload": "Reload fee agreement",
+  "book.fareQuoted": "About NT$ {min}–{max} (estimate only)",
+  "book.fareLoading": "Calculating fare",
+  "book.fareExpired": "Fare quote expired. Please recalculate.",
+  "book.farePending": "Fare not yet confirmed",
+  "book.recalculate": "Recalculate fare",
+  "book.unconfirmedRequest":
+    "Your booking is unconfirmed. Resending keeps the original request to prevent a duplicate ride.",
+  "book.submitting": "Submitting…",
+  "book.resend": "Resend original ride request",
+  "book.passengerDetails": "Passenger details",
+  "book.pendingVerification": "Pending verification",
+  "book.bootstrapError":
+    "The demo session could not be verified. Please return to the partner entry and try again.",
+  "book.tripDetails": "Trip",
+  "book.tripFields": "Pickup · Drop-off · Time",
   "fees.first": "First-use fee disclosure",
   "fees.title": "Fee disclosure",
   "fees.support": "Customer service: {phone}",
@@ -1029,6 +1057,25 @@ const en = {
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
+  "fees.readError": "無法讀取目前費用同意紀錄，請重新讀取。",
+  "fees.agreementError": "費用同意尚未確認，請以原版本重新確認。",
+  "fees.readbackError": "費用同意回讀尚未確認，請重新讀取。",
+  "fees.reload": "重新讀取費用同意紀錄",
+  "book.fareQuoted": "約 NT$ {min}–{max}（試算，非保證價）",
+  "book.fareLoading": "車資試算中",
+  "book.fareExpired": "試算已過期，請重新試算",
+  "book.farePending": "車資尚未確認",
+  "book.recalculate": "重新試算",
+  "book.unconfirmedRequest":
+    "尚未確認叫車結果；重送將保留原要求，避免重複叫車。",
+  "book.submitting": "送出中…",
+  "book.resend": "重送原叫車要求",
+  "book.passengerDetails": "乘客資料",
+  "book.pendingVerification": "待驗證",
+  "book.bootstrapError":
+    "Demo 身分工作階段尚未建立完成。無法建立安全叫車工作階段，請重新從合作入口進入。",
+  "book.tripDetails": "行程",
+  "book.tripFields": "上車 · 下車 · 時間",
   "fees.first": "首次費用告知",
   "fees.title": "費用告知",
   "fees.support": "客服 {phone}",
@@ -1987,4 +2034,45 @@ export function t(
     result = result.replaceAll(`{${name}}`, String(value));
   }
   return result;
+}
+
+type FeeDisclosureText =
+  | (typeof PASSENGER_FEE_ROWS)[number][number]
+  | (typeof PASSENGER_CONFIRMATION_ROWS)[number]
+  | typeof PASSENGER_FREE_CANCELLATION_NOTICE;
+
+// Key translations by the canonical text so contract changes require a corresponding translation.
+const englishFeeDisclosure: Record<FeeDisclosureText, string> = {
+  車資: "Fare",
+  依核定運價含延滯計時:
+    "Approved tariff, including time spent in traffic delays",
+  預約費: "Reservation fee",
+  不另收: "No additional charge",
+  取消費: "Cancellation fee",
+  不收: "No charge",
+  等待費: "Waiting fee",
+  遺失物補償金: "Lost property compensation",
+  汙損清潔費: "Cleaning fee for soiling",
+  實支實付: "Actual expenses",
+  國道通行費: "Freeway tolls",
+  經同意後實收: "Actual tolls, with your consent",
+  優惠活動: "Promotions",
+  目前無: "None currently",
+  "車資依核定運價計費（含延滯計時）":
+    "The approved tariff applies, including time spent in traffic delays.",
+  "預約費、取消費、等待費：不另收":
+    "No additional reservation, cancellation or waiting fees.",
+  國道通行費經您同意行駛後實收:
+    "You pay the actual freeway tolls if you agree to take that route.",
+  車內汙損清潔費實支實付:
+    "Cleaning charges for soiling the vehicle cover actual expenses.",
+  "任何允許取消的時間均不收取消費，包括指派司機後；行程開始後仍依既有取消限制。":
+    "Cancellation is free whenever cancellation is permitted, including after driver assignment. Once the trip starts, the existing cancellation restrictions still apply.",
+};
+
+export function referralFeeText(
+  text: FeeDisclosureText,
+  locale: Locale,
+): string {
+  return locale === "en" ? englishFeeDisclosure[text] : text;
 }
