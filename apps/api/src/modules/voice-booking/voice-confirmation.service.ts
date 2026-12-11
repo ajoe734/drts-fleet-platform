@@ -1261,8 +1261,8 @@ export class VoiceConfirmationService {
       // provider-reported "speech" during readback playback can never
       // satisfy this check either, without this service ever needing to
       // trust a caller-declared `echoFiltered` flag. This is FAIL-CLOSED by
-      // design: a slot whose `evidence.armedAtInputEpoch` is missing or not
-      // a finite number -- e.g. a confirmation that reached `awaiting_answer`
+      // design: a slot without a non-negative integer `armedAtInputEpoch`
+      // -- e.g. a confirmation that reached `awaiting_answer`
       // under pre-rollout code that never wrote this key, or any other
       // malformed/legacy row -- is rejected rather than falling back to the
       // weaker "non-empty `sourceUtteranceRefs`" check above; such a slot
@@ -1279,16 +1279,18 @@ export class VoiceConfirmationService {
       // at write time), a string, or the key being absent entirely are all
       // treated as malformed/missing rather than coerced via `Number(...)`,
       // which would otherwise turn `null` into a trusted `0`.
-      const armedAtInputEpoch =
-        typeof armedAtInputEpochRaw === "number" ? armedAtInputEpochRaw : NaN;
+      const hasValidWatermark =
+        typeof armedAtInputEpochRaw === "number" &&
+        Number.isSafeInteger(armedAtInputEpochRaw) &&
+        armedAtInputEpochRaw >= 0;
       if (
-        !Number.isFinite(armedAtInputEpoch) ||
-        input.trustedContext.inputEpoch <= armedAtInputEpoch
+        !hasValidWatermark ||
+        input.trustedContext.inputEpoch <= armedAtInputEpochRaw
       ) {
         return {
           ok: false,
           errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message: Number.isFinite(armedAtInputEpoch)
+          message: hasValidWatermark
             ? "Caller utterance started before authoritative readback completed."
             : "Readback-completion watermark is missing or invalid; replay the confirmation summary before accepting.",
         };

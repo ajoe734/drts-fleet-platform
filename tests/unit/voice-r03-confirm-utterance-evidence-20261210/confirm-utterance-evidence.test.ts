@@ -910,6 +910,8 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       evidence: Record<string, unknown>;
     }> = [
       { label: "key entirely absent", evidence: {} },
+      { label: "negative epoch", evidence: { armedAtInputEpoch: -1 } },
+      { label: "fractional epoch", evidence: { armedAtInputEpoch: 0.5 } },
       { label: "value is null", evidence: { armedAtInputEpoch: null } },
       {
         label: "value is a non-numeric string",
