@@ -22,7 +22,7 @@ describe("VOICE-R03-CONFIRM-TX-DISPATCH-20261210: OwnedMobilityRepository.withTr
     const calls: Array<{ sql: string; values?: readonly unknown[] }> = [];
     const executor: OwnedMobilityQueryExecutor = {
       query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
-        calls.push({ sql, values });
+        calls.push(values === undefined ? { sql } : { sql, values });
         return { rows: [], rowCount: 0 } as never;
       }),
     };
