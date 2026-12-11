@@ -322,8 +322,7 @@ const en = {
   "opsAssistant.header.aria":
     "Assistant widget header. Use arrow keys to move, Home or End to dock, Escape to close.",
   "opsAssistant.header.title": "Operations Assistant",
-  "opsAssistant.header.subtitle":
-    "Context-aware assistant · live API status",
+  "opsAssistant.header.subtitle": "Context-aware assistant · live API status",
   "opsAssistant.header.expand": "Expand assistant",
   "opsAssistant.header.minimize": "Minimize assistant",
   "opsAssistant.header.dockLeft": "Dock assistant to left edge",
@@ -345,8 +344,7 @@ const en = {
     "API health is degraded. Assistant responses may be delayed or limited.",
   "opsAssistant.session.downStatus":
     "API is currently unreachable. Assistant streaming is unavailable.",
-  "opsAssistant.session.streaming":
-    "Streaming response from assistant API...",
+  "opsAssistant.session.streaming": "Streaming response from assistant API...",
   "opsAssistant.session.runningTool": "Running tool: {tool}",
   "opsAssistant.session.cancelStream": "Stop",
   "opsAssistant.bridge.title": "Action bridge",
@@ -392,8 +390,7 @@ const en = {
   "opsAssistant.meta.toolsUsed": "Tools: {tools}",
   "opsAssistant.message.degradedFallback":
     "LLM degraded. Showing curated help-search fallback.\n\n{message}",
-  "opsAssistant.message.streamFailed":
-    "Assistant stream unavailable: {reason}",
+  "opsAssistant.message.streamFailed": "Assistant stream unavailable: {reason}",
   "opsAssistant.message.streamCancelled": "Assistant stream cancelled.",
   "opsAssistant.message.proposed":
     "Proposed {action} for {resourceKind} {resourceId}.",
@@ -1643,6 +1640,20 @@ const en = {
   "dispatch.action.inspectAdapter": "Inspect adapter ↗",
   "dispatch.action.open": "Open",
   "dispatch.action.unavailable": "Unavailable",
+  "dispatch.writeAction.sectionTitle": "Write actions",
+  "dispatch.writeAction.reason": "Reason",
+  "dispatch.writeAction.fareAmount": "Fare amount (minor units)",
+  "dispatch.writeAction.currency": "Currency",
+  "dispatch.writeAction.resolution": "Resolution",
+  "dispatch.writeAction.resolutionReleaseToDispatch": "Release to dispatch",
+  "dispatch.writeAction.resolutionRetryDispatch": "Retry dispatch",
+  "dispatch.writeAction.resolutionCancelWithNotification":
+    "Cancel with passenger notification",
+  "dispatch.writeAction.approvalNote": "Approval note",
+  "dispatch.writeAction.rejectionReason": "Rejection reason",
+  "dispatch.writeAction.submit": "Submit",
+  "dispatch.writeAction.success": "Action completed",
+  "dispatch.writeAction.validationError": "Fill in the required fields first",
   "dispatch.queue.overviewTitle": "Queue Overview & Mode",
   "dispatch.queue.mode": "Queue Mode",
   "dispatch.queue.site": "Site / Station",
@@ -5136,8 +5147,7 @@ const zh: Record<keyof typeof en, string> = {
   "opsAssistant.session.ready": "助理 API 已連線（可用工具 {count} 項）。",
   "opsAssistant.session.degradedStatus":
     "API 健康狀態降級，助理回應可能延遲或受限。",
-  "opsAssistant.session.downStatus":
-    "目前無法連線至 API，助理串流暫時不可用。",
+  "opsAssistant.session.downStatus": "目前無法連線至 API，助理串流暫時不可用。",
   "opsAssistant.session.streaming": "正在串流助理 API 回應…",
   "opsAssistant.session.runningTool": "執行工具中：{tool}",
   "opsAssistant.session.cancelStream": "停止",
@@ -6387,6 +6397,19 @@ const zh: Record<keyof typeof en, string> = {
   "dispatch.action.inspectAdapter": "查看 adapter ↗",
   "dispatch.action.open": "前往處理",
   "dispatch.action.unavailable": "目前不可用",
+  "dispatch.writeAction.sectionTitle": "寫入動作",
+  "dispatch.writeAction.reason": "原因",
+  "dispatch.writeAction.fareAmount": "車資金額（最小單位）",
+  "dispatch.writeAction.currency": "幣別",
+  "dispatch.writeAction.resolution": "處理方式",
+  "dispatch.writeAction.resolutionReleaseToDispatch": "釋放回派遣",
+  "dispatch.writeAction.resolutionRetryDispatch": "重試派遣",
+  "dispatch.writeAction.resolutionCancelWithNotification": "取消並通知乘客",
+  "dispatch.writeAction.approvalNote": "核准備註",
+  "dispatch.writeAction.rejectionReason": "拒絕原因",
+  "dispatch.writeAction.submit": "送出",
+  "dispatch.writeAction.success": "動作已完成",
+  "dispatch.writeAction.validationError": "請先填寫必要欄位",
   "dispatch.empty.noData.title": "目前沒有工作項目",
   "dispatch.empty.noData.description":
     "這個 board 目前沒有資料，等待新的 dispatch 狀態流入。",

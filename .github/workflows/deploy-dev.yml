@@ -1380,7 +1380,14 @@ jobs:
           env_vars="${env_vars}@REFERRAL_DEMO_TRIP_ENABLED=true"
           env_vars="${env_vars}@VOICE_BACKGROUND_RUNNER_ENABLED=true"
           if [[ "${DEV_PAX_REVIEW_DEMO_ENABLED:-false}" == "true" ]]; then
-            env_vars="${env_vars}@VOICE_BOOKING_RESULT_DELIVERY=simulation"
+            # VOICE-R03-SMS-BOOKING-RESULT-DELIVERY-20261211: dev-only real
+            # Twilio delivery (same drts-dev-twilio-* secrets already mounted
+            # above via the "sms" optional_group; no Mitake). Missing/partial
+            # secrets fail closed inside createVoiceBookingResultDelivery, so
+            # this deploy succeeds either way. Twilio trial accounts only
+            # deliver to pre-verified numbers, which bounds accidental SMS to
+            # real callers during this public-inspection demo mode.
+            env_vars="${env_vars}@VOICE_BOOKING_RESULT_DELIVERY=twilio"
             # A complete OTP group keeps its references (payment never mounts
             # in this mode). Absent groups receive the explicit PUBLIC
             # synthetic profile; never generate a

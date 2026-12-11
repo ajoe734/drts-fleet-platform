@@ -3277,7 +3277,7 @@ const en = {
   "pricing.banner.publishUnsupported.title":
     "{action} is not wired to a mutation yet",
   "pricing.banner.publishUnsupported.body":
-    "The high-risk publish modal and atomic replace flow are wired only for passenger pricing right now; driver and subsidy keep parity structure and governance guidance only.",
+    "Passenger pricing rules and driver fee plans are wired to live publish mutations; subsidy rules still do not have a backend publish API endpoint.",
   "pricing.bucket.title": "Service bucket fee breakdown",
   "pricing.bucket.fallback.base": "Canonical backend rule",
   "pricing.bucket.fallback.continuation": "See pricing rule",
@@ -3389,7 +3389,7 @@ const en = {
   "pricing.empty.driver": "No driver fee plan versions are available.",
   "pricing.empty.publishedPlans": "No published driver fee plan is available.",
   "pricing.empty.driverDraft":
-    "The current backend only returns published fee plans; the draft comparison area remains reserved for governance parity.",
+    "No local driver plan draft staged yet. Create a driver plan draft to compare against the active plan, or publish a new immutable version directly.",
   "pricing.empty.tripFee": "No fee structure is available to display.",
   "pricing.empty.history": "No version history matches the current filter set.",
   "pricing.error.noDraft":
@@ -3402,6 +3402,27 @@ const en = {
     "{activeVersion} will be retired for scope {scope} when {draftVersion} publishes.",
   "pricing.publishReceipt":
     '{version} published with reason "{reason}" at {timestamp}',
+  "pricing.driverModal.draftTitle": "Stage driver fee plan draft",
+  "pricing.driverModal.draftBody":
+    "Stage candidate values locally to compare against the currently published driver fee plan before publishing an immutable version.",
+  "pricing.driverModal.stageAction": "Save draft candidate",
+  "pricing.driverModal.publishTitle": "Publish driver fee plan",
+  "pricing.driverModal.publishBody":
+    "Published driver fee plan versions are immutable and immediately become the latest active plan used for driver statements.",
+  "pricing.driverModal.duplicateWarningTitle": "Immutable version conflict",
+  "pricing.driverModal.duplicateWarningBody":
+    "Plan {planName} version {version} is already published. Submitting will be rejected with FEE_PLAN_IMMUTABLE.",
+  "pricing.driverModal.errorTitle": "Unable to publish driver fee plan",
+  "pricing.driverModal.draftErrorTitle": "Invalid driver fee plan draft",
+  "pricing.driverModal.validationRequired":
+    "Plan name and version are required.",
+  "pricing.driverModal.validationFeeBps":
+    "Service fee must be a whole number between 0 and 10000 bps.",
+  "pricing.driverPublishReceipt":
+    "Driver fee plan {planName} ({version}, {serviceFeeBps} bps, {reimbursementMode}) published at {timestamp}",
+  "pricing.driverDraft.clear": "Clear staged draft",
+  "pricing.driverDraft.localNote":
+    "Staged locally in this workspace (not persisted until published).",
   "pricing.reimbursement.mixed": "Manual + platform",
   "pricing.reimbursement.platformOnly": "Platform only",
   "pricing.scope.business": "business",
@@ -3649,6 +3670,7 @@ const en = {
   "payments.reconciliation.resolveSummaryRequired":
     "Resolution summary is required.",
   "payments.reconciliation.reopenReasonRequired": "Reopen reason is required.",
+  "payments.reconciliation.tenantUnspecified": "Unspecified tenant",
   "payments.reconciliation.col.issue": "Issue",
   "payments.reconciliation.col.source": "Source",
   "payments.reconciliation.col.type": "Type",
@@ -3692,6 +3714,7 @@ const en = {
   "payments.page.financeActorIdRequired": "Finance actor ID is required.",
   "payments.page.issueSummaryRequired": "Issue summary is required.",
   "payments.page.resolutionCodeRequired": "Resolution code is required.",
+  "payments.page.periodMonthRequired": "Period month is required.",
   "payments.page.issueLabel": "ISSUE",
   "payments.page.statusLabel": "STATUS",
   "payments.page.ownerLabel": "OWNER",
@@ -6740,7 +6763,7 @@ const zh: typeof en = {
   "pricing.banner.receipt.title": "稽核收據",
   "pricing.banner.publishUnsupported.title": "{action} 尚未接上變更操作",
   "pricing.banner.publishUnsupported.body":
-    "目前高風險發布視窗與原子替換流程只接在乘客定價；司機與補助分頁先保留一致的治理結構與提示。",
+    "目前乘客定價規則與司機費用方案已接上正式發布 API；補助規則尚無後端發布端點，暫僅保留治理參考。",
   "pricing.bucket.title": "服務級距費率拆解",
   "pricing.bucket.fallback.base": "以後端權威規則為準",
   "pricing.bucket.fallback.continuation": "請參考定價規則",
@@ -6845,7 +6868,7 @@ const zh: typeof en = {
   "pricing.empty.driver": "目前沒有司機費用方案版本。",
   "pricing.empty.publishedPlans": "目前沒有已發布的司機費用方案。",
   "pricing.empty.driverDraft":
-    "目前後端僅回傳已發布費用方案；草稿比對區暫時保留作為治理對位。",
+    "目前尚未暫存司機方案草稿。可先建立草稿比對現行方案，或直接發布新的不可變版本。",
   "pricing.empty.tripFee": "目前沒有可顯示的費率結構。",
   "pricing.empty.history": "目前篩選條件下沒有可顯示的版本歷史。",
   "pricing.error.noDraft": "目前沒有可發布的定價草稿。",
@@ -6855,6 +6878,26 @@ const zh: typeof en = {
   "pricing.publishConflict.activeRetire":
     "{draftVersion} 發布後，{activeVersion} 將自範圍 {scope} 退役。",
   "pricing.publishReceipt": "{version} 已於 {timestamp} 因「{reason}」完成發布",
+  "pricing.driverModal.draftTitle": "暫存司機費用方案草稿",
+  "pricing.driverModal.draftBody":
+    "先在本頁暫存候選費率以便與現行已發布方案比對；確認無誤後再透過正式 API 發布不可變版本。",
+  "pricing.driverModal.stageAction": "暫存候選草稿",
+  "pricing.driverModal.publishTitle": "發布司機費用方案",
+  "pricing.driverModal.publishBody":
+    "司機費用方案發布後即不可變更，並立即成為最新生效的司機結算費率方案。",
+  "pricing.driverModal.duplicateWarningTitle": "不可變版本衝突提示",
+  "pricing.driverModal.duplicateWarningBody":
+    "方案「{planName}」版本 {version} 已發布；若直接送出將被後端以版本不可變（FEE_PLAN_IMMUTABLE）拒絕。",
+  "pricing.driverModal.errorTitle": "無法發布司機費用方案",
+  "pricing.driverModal.draftErrorTitle": "司機費用方案草稿欄位有誤",
+  "pricing.driverModal.validationRequired": "方案名稱與版本為必填欄位。",
+  "pricing.driverModal.validationFeeBps":
+    "服務費率須為 0 至 10000 之間的整數 bps。",
+  "pricing.driverPublishReceipt":
+    "司機費用方案「{planName}」（{version}，{serviceFeeBps} bps，{reimbursementMode}）已於 {timestamp} 完成發布",
+  "pricing.driverDraft.clear": "清除暫存草稿",
+  "pricing.driverDraft.localNote":
+    "僅暫存於目前頁面，尚未寫入後端；點擊發布後才會送出正式 API。",
   "pricing.reimbursement.mixed": "人工 + 平台",
   "pricing.reimbursement.platformOnly": "僅平台",
   "pricing.scope.business": "商務方案",
@@ -7079,6 +7122,7 @@ const zh: typeof en = {
   "payments.reconciliation.commentRequired": "必須填寫留言。",
   "payments.reconciliation.resolveSummaryRequired": "必須填寫結案摘要。",
   "payments.reconciliation.reopenReasonRequired": "必須填寫重開原因。",
+  "payments.reconciliation.tenantUnspecified": "未指定租戶",
   "payments.reconciliation.col.issue": "問題",
   "payments.reconciliation.col.source": "來源",
   "payments.reconciliation.col.type": "類型",
@@ -7121,6 +7165,7 @@ const zh: typeof en = {
   "payments.page.financeActorIdRequired": "財務操作人 ID 為必填。",
   "payments.page.issueSummaryRequired": "問題摘要為必填。",
   "payments.page.resolutionCodeRequired": "結案代碼為必填。",
+  "payments.page.periodMonthRequired": "期間月份為必填。",
   "payments.page.issueLabel": "問題",
   "payments.page.statusLabel": "狀態",
   "payments.page.ownerLabel": "負責人",

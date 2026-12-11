@@ -797,17 +797,23 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     expect(order.reservationWindowEnd).toBe(
       new Date(Date.parse(futureIso) + 30 * 60_000).toISOString(),
     );
+    // VOICE-R03-CONFIRM-TX-DISPATCH-20261210: these now also receive the
+    // outer confirmation transaction executor as a second argument (so the
+    // writes land in the same commit as the voice.session lock); accept any
+    // value there rather than asserting its shape.
     expect(bindIntentResource).toHaveBeenCalledWith(
       expect.objectContaining({
         boundOrderId: ORDER_ID,
         status: "committed",
       }),
+      expect.anything(),
     );
     expect(upsertCallResourceLink).toHaveBeenCalledWith(
       expect.objectContaining({
         resourceType: "order",
         resourceRef: ORDER_ID,
       }),
+      expect.anything(),
     );
 
     // F11: refund fails closed when current runtimeMapping omits voiceAutoRefundMaxMinor

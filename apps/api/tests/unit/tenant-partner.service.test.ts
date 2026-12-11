@@ -1677,7 +1677,7 @@ describe("TenantPartnerService sensitive-data governance", () => {
       expect.objectContaining({
         attempt: 1,
         status: "eligible",
-        reasonCode: "REFERENCE_ACCEPTED",
+        reasonCode: "DEMO_REFERENCE_ACCEPTED",
       }),
     ]);
   });
@@ -3768,7 +3768,7 @@ describe("TenantPartnerService sensitive-data governance", () => {
     expect(queue[1]).toMatchObject({
       partnerEntrySlug: "bank-demo-alpha-airport",
       verificationStatus: "ineligible",
-      verificationReasonCode: "CARD_PROGRAM_NOT_ELIGIBLE",
+      verificationReasonCode: "DEMO_CARD_PROGRAM_NOT_ELIGIBLE",
       manualFallback: expect.objectContaining({
         required: false,
       }),
@@ -3778,7 +3778,7 @@ describe("TenantPartnerService sensitive-data governance", () => {
       }),
       attemptCount: 1,
       latestAttemptStatus: "ineligible",
-      latestAttemptReasonCode: "CARD_PROGRAM_NOT_ELIGIBLE",
+      latestAttemptReasonCode: "DEMO_CARD_PROGRAM_NOT_ELIGIBLE",
     });
 
     expect(auditNotificationService.listAuditLogs()).toEqual(

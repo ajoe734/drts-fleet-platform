@@ -161,6 +161,25 @@ export class OwnedMobilityController {
     );
   }
 
+  // The generic "orders" route policy admits platform/ops/tenant realms
+  // (and cancelOwnedOrder performs no tenant-ownership check), so a tenant
+  // caller must be rejected here explicitly rather than relying on the
+  // route-level allow-list alone.
+  private assertOpsOrPlatformIdentity(
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    const realm = identity?.realm;
+    if (realm === "ops" || realm === "platform" || realm === "system") {
+      return;
+    }
+    throw new ApiRequestError(
+      HttpStatus.FORBIDDEN,
+      "ORDER_CANCEL_REALM_FORBIDDEN",
+      "Only ops or platform identities may cancel an order through this route.",
+      { realm: realm ?? null },
+    );
+  }
+
   private requireTenantId(tenantId?: string) {
     const normalizedTenantId = tenantId?.trim();
     if (!normalizedTenantId) {
@@ -813,6 +832,24 @@ export class OwnedMobilityController {
     @Body() command: CancelOwnedOrderCommand,
     @Headers("x-request-id") requestId?: string,
   ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelOwnedOrder(
+        orderId,
+        command,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
+  @Post("orders/:orderId/cancel")
+  async cancelOrder(
+    @Param("orderId") orderId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    this.assertOpsOrPlatformIdentity(identity);
     return toApiSuccessEnvelope(
       await this.ownedMobilityService.cancelOwnedOrder(
         orderId,

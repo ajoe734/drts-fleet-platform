@@ -35,9 +35,11 @@ import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   VoiceBookingRepository,
   type VoiceProposalRecord,
+  type VoiceQueryExecutor,
 } from "./voice-booking.repository";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
+import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceConfirmationService } from "./voice-confirmation.service";
 import { VoiceContactService } from "./voice-contact.service";
@@ -2224,6 +2226,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         executed.data,
       );
     }
+    // `respondToProposalConfirmation` above has already returned, which
+    // means the transaction wrapping `onConfirmed` (including this effect)
+    // has durably committed -- only now is it safe to run work that must
+    // never apply on a rolled-back attempt (in-memory projection, quota
+    // release; see `cancelOwnedOrder`'s `finalize`).
+    if (typeof executed.finalize === "function") {
+      await executed.finalize();
+    }
     await repo.appendApplicationEvent({
       eventRef: `evt_${randomUUID().slice(0, 12)}`,
       voiceSessionId: context.claims.voiceSessionId,
@@ -2244,9 +2254,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     brandId: string,
     callId: string,
-    tx?: unknown,
+    tx?: VoiceQueryExecutor,
   ): Promise<
-    | { ok: true; data: Record<string, unknown>; resourceVersion?: string }
+    | {
+        ok: true;
+        data: Record<string, unknown>;
+        resourceVersion?: string;
+        /**
+         * Work that must not run until the transaction this effect ran in
+         * (the `voice.session FOR UPDATE` lock in `onConfirmed`) has
+         * actually committed -- e.g. `cancelOwnedOrder`'s in-memory
+         * projection and quota release. The caller runs this only after
+         * `respondToProposalConfirmation` has returned successfully.
+         */
+        finalize?: () => Promise<void>;
+      }
     | {
         ok: false;
         errorCode: VoiceToolErrorCode;
@@ -2379,55 +2401,148 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         validatedAt: nowIso,
         validUntil: proposal.expiresAt,
       };
-      const created = await this.domain.ownedMobility.createVoiceOrder(
+      let created: OwnedOrderRecord;
+      try {
+        created = await this.domain.ownedMobility.createVoiceOrder(
+          {
+            orderId,
+            orderNo: `VOICE-${orderId}`,
+            orderDomain: "owned",
+            orderSource: "phone",
+            serviceBucket: "standard_taxi",
+            dispatchSemantics: isScheduled ? "reservation" : "realtime",
+            businessDispatchSubtype: null,
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: qualification.serviceProductCode,
+            timingMode: timing.mode,
+            reservationWindowStart,
+            reservationWindowEnd,
+            operatingAuthorizationId: null,
+            brandId,
+            callId,
+            voiceIntentId: proposal.intentId,
+            customerConfirmationId: confirmationId,
+            bookingActor: {
+              type: "voice_agent",
+              voiceSessionId: sid,
+              principalId: context.claims.servicePrincipalId,
+            },
+            pickup: pickupLoc.address,
+            dropoff: dropoffLoc.address,
+            passenger: requirements.passengerContact,
+            luggageCount: requirements.luggageCount,
+            bookingQualification: qualification,
+            bookingRequirements: requirements,
+            status: "created",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          } as unknown as OwnedOrderRecord,
+          "voice-domain-tool-ports:create_booking",
+          tx,
+        );
+      } catch (err) {
+        // Another writer already committed an order for this exact
+        // voiceIntentId/callId (SD §7.2/§7.5 unique constraints) -- most
+        // often this same confirmation retried after an earlier attempt's
+        // order commit outraced a later step in the same transaction.
+        // Recover that order instead of failing the retry permanently.
+        if (
+          err instanceof ApiRequestError &&
+          err.code === "VOICE_ORDER_DUPLICATE_LINK"
+        ) {
+          const existing =
+            await this.domain.ownedMobility.findOrderByVoiceIntentOrCallId(
+              proposal.intentId,
+              callId,
+              tx,
+            );
+          if (!existing) throw err;
+          created = existing;
+        } else {
+          throw err;
+        }
+      }
+      await repo.bindIntentResource(
         {
-          orderId,
-          orderNo: `VOICE-${orderId}`,
-          orderDomain: "owned",
-          orderSource: "phone",
-          serviceBucket: "standard_taxi",
-          dispatchSemantics: isScheduled ? "reservation" : "realtime",
-          businessDispatchSubtype: null,
-          runtimeProfileCode: "ordinary_taxi",
-          serviceProductCode: qualification.serviceProductCode,
-          timingMode: timing.mode,
-          reservationWindowStart,
-          reservationWindowEnd,
-          operatingAuthorizationId: null,
-          brandId,
-          callId,
-          voiceIntentId: proposal.intentId,
-          customerConfirmationId: confirmationId,
-          bookingActor: {
-            type: "voice_agent",
-            voiceSessionId: sid,
-            principalId: context.claims.servicePrincipalId,
-          },
-          pickup: pickupLoc.address,
-          dropoff: dropoffLoc.address,
-          passenger: requirements.passengerContact,
-          luggageCount: requirements.luggageCount,
-          bookingQualification: qualification,
-          bookingRequirements: requirements,
-          status: "created",
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        } as unknown as OwnedOrderRecord,
-        "voice-domain-tool-ports:create_booking",
+          intentId: proposal.intentId,
+          boundOrderId: created.orderId,
+          targetResourceRef: created.orderId,
+          status: "committed",
+        },
+        tx,
       );
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        boundOrderId: created.orderId,
-        targetResourceRef: created.orderId,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "order",
-        resourceRef: created.orderId,
-      });
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "order",
+          resourceRef: created.orderId,
+        },
+        tx,
+      );
+      // Record the succeeded command receipt and booking audit intent, and
+      // enqueue dispatch/notify/audit follow-up work in the same
+      // transaction as the order commit above (SD §7.2;
+      // VOICE-R03-CONFIRM-TX-DISPATCH-20261210) -- without this, a
+      // voice-confirmed order was never picked up for dispatch. Skips
+      // gracefully (not a hard failure) when `tx` or `commands` is
+      // unavailable, matching mocked/legacy test harnesses that do not wire
+      // the full confirmation transaction.
+      if (tx && this.booking?.commands) {
+        const commandId = randomUUID();
+        const payloadHash = createHash("sha256")
+          .update(
+            JSON.stringify({
+              proposalRef: proposal.proposalRef,
+              operationRef: proposal.operationRef,
+              intentId: proposal.intentId,
+            }),
+          )
+          .digest("hex");
+        const inserted = await tx.query<{ command_id: string }>(
+          `INSERT INTO voice.command_receipt
+             (command_id, intent_id, brand_id, call_id, action, payload_hash, status, order_id)
+           VALUES ($1,$2,$3,$4,'create_owned_order',$5,'succeeded',$6)
+           ON CONFLICT (brand_id, call_id, intent_id, action) DO NOTHING
+           RETURNING command_id`,
+          [
+            commandId,
+            proposal.intentId,
+            brandId,
+            callId,
+            payloadHash,
+            created.orderId,
+          ],
+        );
+        let resolvedCommandId = inserted.rows[0]?.command_id;
+        if (!resolvedCommandId) {
+          const existingReceipt = await tx.query<{ command_id: string }>(
+            `SELECT command_id FROM voice.command_receipt
+             WHERE brand_id = $1 AND call_id = $2 AND intent_id = $3 AND action = 'create_owned_order'`,
+            [brandId, callId, proposal.intentId],
+          );
+          resolvedCommandId = existingReceipt.rows[0]?.command_id ?? commandId;
+        }
+        await recordBookingAuditAndEnqueueFollowUp(
+          this.booking.commands,
+          tx,
+          resolvedCommandId,
+          created.orderId,
+          sid,
+          {
+            action: "voice.booking.created",
+            actorType: "voice_agent",
+            actorId: context.claims.servicePrincipalId,
+            brandId,
+            resourceScopeId: context.claims.resourceScopeId,
+            callId,
+            intentId: proposal.intentId,
+            confirmationId,
+            operationRef: proposal.operationRef,
+          },
+        );
+      }
       return {
         ok: true,
         resourceVersion: String(created.aggregateVersion ?? 1),
@@ -2624,6 +2739,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             };
             return { order: nextOrder, result: nextOrder };
           },
+          tx,
         );
       } catch (err) {
         if (err instanceof ApiRequestError) {
@@ -2638,19 +2754,25 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         }
         throw err;
       }
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        boundOrderId: bookingRef,
-        targetResourceRef: bookingRef,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "order",
-        resourceRef: bookingRef,
-      });
+      await repo.bindIntentResource(
+        {
+          intentId: proposal.intentId,
+          boundOrderId: bookingRef,
+          targetResourceRef: bookingRef,
+          status: "committed",
+        },
+        tx,
+      );
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "order",
+          resourceRef: bookingRef,
+        },
+        tx,
+      );
       return {
         ok: true,
         resourceVersion: String(
@@ -2757,35 +2879,113 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             "Cancellation fee or policy changed after preview; please re-confirm.",
         };
       }
-      const cancelled = await this.domain.ownedMobility.cancelOwnedOrder(
-        bookingRef,
-        { reason },
+      // The checks above ran against `currentOrder`, read before this call
+      // took the `FOR UPDATE` lock -- a stale-read race, not a guarantee.
+      // `verifyAggregatePrecondition` re-runs the same comparison against
+      // the row `cancelOwnedOrder` just locked, inside the same transaction
+      // as the voice.session lock, so a real concurrent change is always
+      // caught even when the fast check above happened to pass.
+      const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
+        if (
+          expectedVersion !== null &&
+          (lockedOrder.aggregateVersion ?? 1) !== expectedVersion
+        ) {
+          throw new ApiRequestError(
+            409,
+            "ORDER_VERSION_CHANGED",
+            "Order version changed after cancellation preview; please re-confirm.",
+          );
+        }
+        const lockedReEvaluated = isOrderCancelableWindow(lockedOrder);
+        if (!lockedReEvaluated.cancelable) {
+          throw new ApiRequestError(
+            409,
+            "ORDER_VERSION_CHANGED",
+            lockedReEvaluated.policyNote,
+          );
+        }
+        if (
+          lockedReEvaluated.feeKnown !== expectedFeeKnown ||
+          lockedReEvaluated.feeMinor !== expectedFeeMinor
+        ) {
+          throw new ApiRequestError(
+            409,
+            "ORDER_VERSION_CHANGED",
+            "Cancellation fee or policy changed after preview; please re-confirm.",
+          );
+        }
+      };
+      let cancelled: OwnedOrderRecord;
+      let finalizeCancellation: (() => Promise<void>) | undefined;
+      try {
+        if (tx) {
+          const result = await this.domain.ownedMobility.cancelOwnedOrder(
+            bookingRef,
+            { reason },
+            undefined,
+            { executor: tx, verifyAggregatePrecondition },
+          );
+          // Mocked `OwnedMobilityService` test doubles that predate this
+          // overload (and ignore the extra `executor` argument) resolve
+          // with a bare `OwnedOrderRecord` rather than `{ order, finalize }`.
+          // Tolerate both shapes instead of assuming the new one just
+          // because `tx` was truthy.
+          if (result && typeof result === "object" && "order" in result) {
+            cancelled = (result as { order: OwnedOrderRecord }).order;
+            finalizeCancellation = (
+              result as { finalize?: () => Promise<void> }
+            ).finalize;
+          } else {
+            cancelled = result as unknown as OwnedOrderRecord;
+          }
+        } else {
+          cancelled = await this.domain.ownedMobility.cancelOwnedOrder(
+            bookingRef,
+            { reason },
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiRequestError) {
+          return {
+            ok: false,
+            errorCode:
+              err.code === "OWNED_ORDER_NOT_FOUND"
+                ? "RESOURCE_NOT_ACCESSIBLE"
+                : "ORDER_VERSION_CHANGED",
+            message: err.message,
+          };
+        }
+        throw err;
+      }
+      await repo.bindIntentResource(
+        {
+          intentId: proposal.intentId,
+          boundOrderId: bookingRef,
+          targetResourceRef: bookingRef,
+          status: "committed",
+        },
+        tx,
       );
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        boundOrderId: bookingRef,
-        targetResourceRef: bookingRef,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "order",
-        resourceRef: bookingRef,
-      });
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "order",
+          resourceRef: bookingRef,
+        },
+        tx,
+      );
       return {
         ok: true,
         resourceVersion: String(
-          (cancelled as { aggregateVersion?: number })?.aggregateVersion ??
-            currentOrder.aggregateVersion ??
-            1,
+          cancelled.aggregateVersion ?? currentOrder.aggregateVersion ?? 1,
         ),
         data: {
           effect: "cancel_booking",
           booking_ref: bookingRef,
           operation_ref: proposal.operationRef,
-          status: (cancelled as { status?: string })?.status ?? "cancelled",
+          status: cancelled.status ?? "cancelled",
           fee_minor: proposal.amountMinor ?? null,
           fee_known: Boolean(
             proposal.payload.feeKnown ??
@@ -2793,6 +2993,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ),
           receipt_status: "succeeded",
         },
+        ...(finalizeCancellation ? { finalize: finalizeCancellation } : {}),
       };
     }
 
@@ -2840,18 +3041,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ),
         );
         const updatedCase = unwrapComplaintCaseResult(updatedCaseRaw);
-        await repo.bindIntentResource({
-          intentId: proposal.intentId,
-          targetResourceRef: updatedCase.caseNo,
-          status: "committed",
-        });
-        await repo.upsertCallResourceLink({
-          voiceSessionId: sid,
-          callId,
-          intentId: proposal.intentId,
-          resourceType: "customer_case",
-          resourceRef: updatedCase.caseNo,
-        });
+        await repo.bindIntentResource(
+          {
+            intentId: proposal.intentId,
+            targetResourceRef: updatedCase.caseNo,
+            status: "committed",
+          },
+          tx,
+        );
+        await repo.upsertCallResourceLink(
+          {
+            voiceSessionId: sid,
+            callId,
+            intentId: proposal.intentId,
+            resourceType: "customer_case",
+            resourceRef: updatedCase.caseNo,
+          },
+          tx,
+        );
         return {
           ok: true,
           data: {
@@ -2893,18 +3100,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ),
       );
       const created = unwrapComplaintCaseResult(createdRaw);
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        targetResourceRef: created.caseNo,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "customer_case",
-        resourceRef: created.caseNo,
-      });
+      await repo.bindIntentResource(
+        {
+          intentId: proposal.intentId,
+          targetResourceRef: created.caseNo,
+          status: "committed",
+        },
+        tx,
+      );
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "customer_case",
+          resourceRef: created.caseNo,
+        },
+        tx,
+      );
       return {
         ok: true,
         data: {
@@ -2974,18 +3187,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           policyAutoMaxMinor: authoritativePolicyMax,
         },
       );
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        targetResourceRef: refunded.refundId,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "refund",
-        resourceRef: refunded.refundId,
-      });
+      await repo.bindIntentResource(
+        {
+          intentId: proposal.intentId,
+          targetResourceRef: refunded.refundId,
+          status: "committed",
+        },
+        tx,
+      );
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "refund",
+          resourceRef: refunded.refundId,
+        },
+        tx,
+      );
       return {
         ok: true,
         data: {
@@ -3027,18 +3246,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ),
       );
       const reviewCase = unwrapComplaintCaseResult(reviewCaseRaw);
-      await repo.bindIntentResource({
-        intentId: proposal.intentId,
-        targetResourceRef: reviewCase.caseNo,
-        status: "committed",
-      });
-      await repo.upsertCallResourceLink({
-        voiceSessionId: sid,
-        callId,
-        intentId: proposal.intentId,
-        resourceType: "customer_case",
-        resourceRef: reviewCase.caseNo,
-      });
+      await repo.bindIntentResource(
+        {
+          intentId: proposal.intentId,
+          targetResourceRef: reviewCase.caseNo,
+          status: "committed",
+        },
+        tx,
+      );
+      await repo.upsertCallResourceLink(
+        {
+          voiceSessionId: sid,
+          callId,
+          intentId: proposal.intentId,
+          resourceType: "customer_case",
+          resourceRef: reviewCase.caseNo,
+        },
+        tx,
+      );
       return {
         ok: true,
         data: {
@@ -3187,18 +3412,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       throw err;
     }
-    await repo.bindIntentResource({
-      intentId: proposal.intentId,
-      targetResourceRef: createdCallback.task.taskId,
-      status: "committed",
-    });
-    await repo.upsertCallResourceLink({
-      voiceSessionId: sid,
-      callId,
-      intentId: proposal.intentId,
-      resourceType: "callback",
-      resourceRef: createdCallback.task.taskId,
-    });
+    await repo.bindIntentResource(
+      {
+        intentId: proposal.intentId,
+        targetResourceRef: createdCallback.task.taskId,
+        status: "committed",
+      },
+      tx,
+    );
+    await repo.upsertCallResourceLink(
+      {
+        voiceSessionId: sid,
+        callId,
+        intentId: proposal.intentId,
+        resourceType: "callback",
+        resourceRef: createdCallback.task.taskId,
+      },
+      tx,
+    );
     return {
       ok: true,
       data: {

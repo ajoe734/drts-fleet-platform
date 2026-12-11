@@ -8059,6 +8059,30 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "偵測到定位中斷約 {0} 秒（App 重啟前車跡未上傳）。系統不會補造這段連續車跡，已如實標記為缺漏，恢復後將從目前位置重新記錄。",
     en: "Detected a location tracking gap of about {0} sec (trail not uploaded before app restart). The system will not fabricate a continuous trail; this gap is marked honestly and recording resumes from your current position.",
   },
+  m2016: {
+    zhTW: "目前離線，顯示最後任務資料（{0}）",
+    en: "Offline now — showing last task data ({0})",
+  },
+  m2017: {
+    zhTW: "恢復連線或重新整理後會自動更新。",
+    en: "It will update automatically once you reconnect or refresh.",
+  },
+  m2018: {
+    zhTW: "快取已逾期（超過 5 分鐘），資料時間 {0}",
+    en: "Cached data has expired (over 5 minutes), data time {0}",
+  },
+  m2019: {
+    zhTW: "資料可能已過期，接單與拒單已暫停，請連線後重新整理再操作。",
+    en: "Data may be outdated; accepting and rejecting offers is paused until you reconnect and refresh.",
+  },
+  m2020: {
+    zhTW: "資料已過期，請先重新整理再接單或拒單。",
+    en: "Data has expired. Please refresh before accepting or rejecting.",
+  },
+  m2021: {
+    zhTW: "已過期，暫停接單",
+    en: "Expired — offer actions paused",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;
