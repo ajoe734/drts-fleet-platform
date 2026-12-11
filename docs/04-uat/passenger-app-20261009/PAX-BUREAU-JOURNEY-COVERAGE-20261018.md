@@ -450,16 +450,23 @@ Reviewer Gemini2 先核准候選 `86df25c6abb885418457ad46955f2cace95e85b1`（`r
 ### bureau-reserved 門號分配規則
 
 - `0900000000`–`0900000099`：保留給 deploy-dev rehearsal 專用（`rehearsal-passenger.ts` 的 `rehearsalPhones`），bureau 不得分配。`shared-runtime-check.py`、`review-runtime.ts` 的 `bureauPhone` 均唯讀檢查並拒絕此區段用於 `PAX_BUREAU_PHONES`。
-- `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching 八個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
+- `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching，以及 PR #3786 新增的 crossAccount，共九個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
 - review-demo OTP 入口（`review-demo.config.ts` 的 `isSyntheticReviewMobile`、`review-demo.controller.ts` 的 OTP 路由）放寬為同時接受上述兩區段的聯集 `0900000000`–`0900000999`；`reviewDemoEnabled` 的正式環境拒絕與既有非正式環境放行不變，故此聯集僅在 review demo 啟用且非 production 時才生效。
-- 已耗用區段（bureau 專用池內，依實際觸發的 shared run 記錄；尚未有任何 run 使用新區段觸發，故目前為空）：
-
-  | 日期 | run ID | 分配（consent/wrong/resend/expiry/returning/trip/reliability/matching） |
-  | ---- | ------ | ------------------------------------------------------------------------ |
-  | （尚無） | — | — |
-
-  觸發新的 `shared_bureau=true` 前，先在此表新增一列記錄本輪選用的八個號碼與對應 run ID，避免與其他尚未結束或未來的 run 重複分配同一帳戶；不得回收仍可能被其他 in-flight run 引用的號碼。
 
 其他必要檢查：`pnpm --filter @drts/api exec vitest run tests/unit/passenger-review-demo-otp.test.ts tests/unit/passenger-review-demo-synthetic-pool.test.ts` exit0（2 檔／14 pass）；`pnpm exec vitest run tests/unit/pax-bureau-journey-coverage-20261018/review-runtime.test.ts` exit0（4 pass）；`python3 -B -m unittest discover -s tests/unit/pax-bureau-journey-coverage-20261018 -p test_shared_runtime_check.py` exit0（8 pass）；`pnpm exec eslint --max-warnings=0` 針對本輪改動檔案 exit0；`pnpm --filter @drts/contracts run build` 後 `pnpm --filter @drts/api run typecheck` 僅餘與本輪無關的既有 VM 環境缺口（`express`／`otplib`／`nodemailer`／`@drts/control-plane-auth` 型別於本機 node_modules 缺失、`voice-booking` 對 `@drts/contracts` 舊型別名稱的既有落差），皆與 `review-demo`／bureau 測試檔案無關，非本輪改動引入。
 
 未執行／需人處理：Playwright／E2E 與 hosted `shared-bureau-acceptance` job 本輪僅改 source／單元測試／本文件，尚未在任何不可變候選上觸發；merge 後的 CI、reviewer 核准與 deploy-dev 綠燈皆待走 candidate lifecycle。
+
+### 2026-12-11 共享開發環境驗收門號紀錄
+
+下表依 consent、wrong、resend、expiry、returning、trip、reliability、matching 順序分配。每輪開始執行旅程後，整段門號均視為已用，以免下一輪碰到既有 OTP 冷卻或同意狀態。新一輪派送前先登記保留區段，派送後補上 run ID。
+
+| UTC | 共享驗收工作 | 分配區段 | 實際結果 |
+| --- | --- | --- | --- |
+| 00:45 | [48684355224](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48684355224/job/149646008393) | `0900000100`–`0900000107` | 版本檢查在認證前失敗，旅程步驟跳過。本次保留的區段在下一次執行時耗用。 |
+| 02:20 | [48697385775](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48697385775/job/149697585008) | `0900000100`–`0900000107` | 已耗用。媒合逾時案例通過，旅程執行中因 dev 有新推送而取消。 |
+| 08:51 | [48748650488](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488/job/149858592849) | `0900000108`–`0900000115` | 已耗用。發佈與執行版本均為 `2e8270f6c`，三個服務前後版本一致。九個案例中三個通過、三個失敗、三個未執行。 |
+
+08:51 的三個失敗案例是跨帳號重送訂單、錯誤 OTP 鎖定、離線讀取乘車證明。重送 OTP、過期 OTP 及回訪登入三個序列案例未執行。修正已合併入 dev。[PR #3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786)
+
+下一輪已保留 `0900000116`–`0900000124`，前八個沿用上表順序，`0900000124` 配給 crossAccount。截至 2026-12-11 23:11 UTC，這九個門號尚未派送。含修正的發佈快照 `publish/v2026.12.11.1`（`1c775f8c9`）建置失敗，部署步驟跳過。待含修正的版本成功部署後，再從相同快照執行共享驗收。[部署紀錄](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48855357451)
