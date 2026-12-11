@@ -42,6 +42,20 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
   });
 
   describe("API failures return explicit error state without fixture data", () => {
+    it.each([
+      ["quality", () => loadQuality("2026-12")],
+      ["statements", () => loadStatements()],
+      ["statement detail", () => loadStatementDetail("fst_2026_04")],
+      ["cases", () => loadCases()],
+      ["case detail", () => loadCaseDetail("case-real-missing-999")],
+      ["documents", () => loadDocuments()],
+    ] as const)("%s keeps empty-message failures explicit", async (_name, load) => {
+      for (const method of Object.values(mockClient)) {
+        method.mockRejectedValue(new Error(""));
+      }
+      expect(await load()).toMatchObject({ source: "fallback", error: "READ_FAILED" });
+    });
+
     it("loadCaseDetail returns null caseDetail and error on API failure instead of the cmp_0908 fixture, for any requested caseId", async () => {
       mockClient.get.mockRejectedValue(new Error("CASE_SERVICE_DOWN"));
       mockClient.getList.mockRejectedValue(new Error("CASE_SERVICE_DOWN"));
@@ -101,6 +115,37 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       expect(result.statement).toBeNull();
       expect(result.error).toContain("STATEMENTS_API_503");
     });
+  });
+
+  it("maps live quality KPIs from the requested period without an error", async () => {
+    mockClient.getFleetPortalQualityMetrics.mockResolvedValue({
+      fleetPartnerId: "fleet-unit-test",
+      periodMonth: "2026-12",
+      totalCompletedTrips: 1080,
+      proofPendingTripCount: 8,
+      cancelledTripCount: 120,
+      activeDriverCount: 20,
+      offlineDriverCount: 6,
+      licenseInvalidDriverCount: 2,
+      nonDispatchableVehicleCount: 3,
+      expiredInsuranceVehicleCount: 1,
+      pendingStatementCount: 1,
+      shareAmount: { currency: "TWD", amountMinor: 1234500 },
+    });
+
+    expect(await loadQuality("2026-12")).toEqual({
+      source: "live",
+      error: null,
+      metrics: [
+        { key: "completed_trips", v: "1,080", tone: "success", delta: "—" },
+        { key: "cancel_rate", v: "10.0%", tone: "warn", delta: "—" },
+        { key: "proof_pending", v: "8", tone: "warn", delta: "—" },
+        { key: "online_drivers", v: "14", tone: "neutral", delta: "—" },
+        { key: "license_invalid_drivers", v: "2", tone: "warn", delta: "—" },
+        { key: "share_amount", v: "NT$ 12,345", tone: "neutral", delta: "—" },
+      ],
+    });
+    expect(mockClient.getFleetPortalQualityMetrics).toHaveBeenCalledWith("2026-12");
   });
 
   describe("Document nav badge comes from real pending supply documents, not hardcoded 4", () => {

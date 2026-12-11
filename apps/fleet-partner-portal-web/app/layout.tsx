@@ -49,12 +49,15 @@ export default async function RootLayout({
     );
   const env = normalizeServerRuntimeEnv(process.env.DRTS_ENV);
   // The document demo ("文件示範 · SIMULATION") is a scoped, clearly-labelled
-  // local simulation (see app/demo) that must never appear in the production
-  // nav; it stays available in non-production tiers for engineers to exercise.
+  // local simulation (see app/demo). Require an explicit opt-in in a known
+  // non-production tier; absent or invalid deployment configuration hides it.
   const fleetNav = hostOnly
     ? []
     : buildFleetPortalNav(locale, await loadNavBadges(), {
-        demoEnabled: env !== "production",
+        demoEnabled:
+          process.env.FLEET_DOCUMENT_DEMO_ENABLED === "true" &&
+          env !== "production" &&
+          env !== "unknown",
       });
 
   return (
