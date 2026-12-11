@@ -14,45 +14,37 @@
 ## 1. Single Candidate Selection Record (`single_candidate_selection_record`)
 
 ### 1.1 Candidate Selection & Rationale
-
 In strict compliance with System Design (SD) §14.1 and the task brief instructions ("依 SD §14 從已列 OpenAI Realtime/Gemini Live 等原生語音候選挑一個具可查文件接口的最小對照 adapter。以同一工具/proof/transaction gate 跑 fixture；不擴張成全供應商/全部編排框架同時實作，正式帳號門檻在027/028"), **OpenAI Realtime** was selected as the sole candidate adapter for this fair comparison:
 
-| Attribute            | Specification                                           | Justification & Architectural Alignment                                                             |
-| :------------------- | :------------------------------------------------------ | :-------------------------------------------------------------------------------------------------- |
-| **Candidate ID**     | `openai_realtime`                                       | Pinned candidate key in `models-profiles.json` and evaluation harness.                              |
-| **Provider**         | `openai`                                                | Primary commercial native speech-to-speech provider candidate.                                      |
-| **Model ID**         | `gpt-4o-realtime-preview-2024-12-17`                    | Documented OpenAI Realtime model snapshot with stable function calling.                             |
-| **Protocol Version** | `v1`                                                    | Bidirectional WebSocket `/v1/realtime` client/server wire protocol.                                 |
-| **Telephony Codec**  | G.711u (`g711_ulaw`, 8,000 Hz, 1 channel, 20ms framing) | Natively matches carrier CTI / SIP trunk audio format, eliminating multi-stage transcoding bridges. |
-| **Voice Persona**    | `shimmer`                                               | Documented female voice profile for Mandarin telephony service.                                     |
-| **Turn Detection**   | `server_vad` (threshold: 0.5, silence: 300ms)           | Low-latency server-side voice activity detection.                                                   |
+| Attribute | Specification | Justification & Architectural Alignment |
+| :--- | :--- | :--- |
+| **Candidate ID** | `openai_realtime` | Pinned candidate key in `models-profiles.json` and evaluation harness. |
+| **Provider** | `openai` | Primary commercial native speech-to-speech provider candidate. |
+| **Model ID** | `gpt-4o-realtime-preview-2024-12-17` | Documented OpenAI Realtime model snapshot with stable function calling. |
+| **Protocol Version** | `v1` | Bidirectional WebSocket `/v1/realtime` client/server wire protocol. |
+| **Telephony Codec** | G.711u (`g711_ulaw`, 8,000 Hz, 1 channel, 20ms framing) | Natively matches carrier CTI / SIP trunk audio format, eliminating multi-stage transcoding bridges. |
+| **Voice Persona** | `shimmer` | Documented female voice profile for Mandarin telephony service. |
+| **Turn Detection** | `server_vad` (threshold: 0.5, silence: 300ms) | Low-latency server-side voice activity detection. |
 
 ### 1.2 Comparison Against Alternative Candidates
-
 While Gemini Live (`gemini-2.0-flash-exp`) is also listed in SD §14 as an alternative candidate, OpenAI Realtime was selected for this minimal fair comparison adapter because:
-
 1. **Direct Telephony Protocol Alignment**: OpenAI explicitly documents native SIP trunk integration (`realtime-sip`) and native G.711u/a codecs at 8 kHz, whereas Gemini Live requires PCM16 (16/24 kHz), necessitating real-time up/down-sampling bridges in telephony worker pipelines.
 2. **Deterministic Wire-Level Truncation**: OpenAI Realtime specifies explicit client/server events for `conversation.item.truncate` with exact millisecond offsets (`audio_end_ms`) and `response.cancel`, directly satisfying SD §9 and §11 requirements for local audio timing fences upon caller barge-in.
 3. **Strict Function Calling Schema**: Realtime tool definitions map 1:1 to `@drts/contracts` JSON schemas without needing external third-party agent orchestration frameworks (such as LiveKit or Pipecat).
 
 ### 1.3 Official Documentation References
-
 - **OpenAI Realtime API Guide**: [https://developers.openai.com/api/docs/guides/realtime](https://developers.openai.com/api/docs/guides/realtime)
 - **OpenAI Realtime SIP Telephony Guide**: [https://developers.openai.com/api/docs/guides/realtime-sip](https://developers.openai.com/api/docs/guides/realtime-sip)
 - **OpenAI Realtime Pricing & Usage Guide**: [https://developers.openai.com/api/docs/guides/realtime-costs](https://developers.openai.com/api/docs/guides/realtime-costs)
 
 ### 1.4 Hermetic Fixture Discipline & Production Guard
-
 Neither OpenAI API keys nor commercial carrier SIP trunks are provisioned in this development environment. In accordance with SD acceptance rules:
-
 - The adapter is implemented as an unforgeable hermetic fixture adapter (`OpenAiRealtimeFixtureAdapter`) with `isProductionCapable = false` and `mode = "fixture"`.
 - Invoking `connect()` with `production: true` or unverified production credentials immediately throws `VoiceMediaProviderError("voice_fixture_forbidden")`, preventing unauthorized execution or simulated production capabilities.
 - Live billing accounts and carrier network credentials remain strictly gated at `UV-EXEC-027` (vendor audit) and `UV-EXEC-028` (live PSTN validation).
 
 ### 1.5 Explicit Retention of Unknowns
-
 The following parameters are formally classified as `unknown_pending_live`:
-
 - **Taiwanese Hokkien (`nan-TW`) and Hakka (`hak-TW`) Dialect Quality**: While OpenAI documents Mandarin (`zh-TW`), native Taiwanese regional dialects are not officially benchmarked or guaranteed by the provider.
 - **Carrier PSTN Network Telephony Characteristics**: Jitter buffer dynamics, packet loss under carrier network load, and re-INVITE timing remain unknown without live PSTN trunks.
 - **Exact Production Telephony Billing**: Actual provider metering reconciliation vs. theoretical token formulas.
@@ -105,16 +97,12 @@ A central requirement of `UV-EXEC-026` is that the candidate model **does not in
 ```
 
 ### 2.1 Shared Tool Gateway Integration
-
 All function calling events from the Realtime model are parsed by `parseRealtimeFunctionCall()` and validated against the Zod schema `voiceToolProposalSchema` from `@drts/contracts`:
-
 - Validated tools: `resolve_location`, `check_booking_eligibility`, `prepare_booking_readback`, `get_bound_booking_status`, `request_handoff`.
 - Mutation protection: Any model proposal attempting to invoke `create_booking_receipt` directly is rejected by `validateNoBypassedMutations()`. Direct database mutations cannot be triggered from dialogue output.
 
 ### 2.2 Cancellation, Truncation & Output Timing Fence
-
 When the caller interrupts assistant speech:
-
 1. Server VAD emits `input_audio_buffer.speech_started`.
 2. `RealtimeSharedGateBridge.handleBargeIn(audioEndMs)` is triggered:
    - Invokes `VoiceMediaOutputFence.localClear()` synchronously: CTI audio sink is flushed, playback status is set to `cleared`, and playback generation is incremented.
@@ -123,7 +111,6 @@ When the caller interrupts assistant speech:
 4. Any uncommitted confirmation state is invalidated; caller proof cannot be accepted for truncated readbacks.
 
 ### 2.3 Single Source of Truth for Bookings
-
 Orders are created strictly through `VoiceConfirmationService` with an unexpired `confirmation_token` and verified snapshot hash after full deterministic readback. The native voice adapter cannot mint booking receipts independently.
 
 ---
@@ -134,41 +121,41 @@ The fair comparison was executed using the identical 120-scenario exploration be
 
 ### 3.1 Head-to-Head Benchmark Metrics (Load Multiplier: 1.0x)
 
-| Metric                             | Modular Pipeline Baseline (`twm_llm_twm`) | Native Voice Candidate (`openai_realtime`) | Difference / Architectural Trade-off                    |
-| :--------------------------------- | :---------------------------------------: | :----------------------------------------: | :------------------------------------------------------ |
-| **Unattended Completion Rate**     |             90.83% (109/120)              |              90.83% (109/120)              | Parity (identical conversation policy & edge handling). |
-| **Booking Success Rate**           |             89.17% (107/120)              |              89.17% (107/120)              | Parity on ground-truth serviceability.                  |
-| **Handoff Rate**                   |              9.17% (11/120)               |               9.17% (11/120)               | Parity on ambiguity / safety handoff thresholds.        |
-| **Error Booking Rate**             |                 **0.00%**                 |                 **0.00%**                  | Strict confirmation gate prevents unverified orders.    |
-| **In-Flight Correction Retention** |                **100.00%**                |                **100.00%**                 | Truncation & draft invalidation fully effective.        |
-| **Avg Clarifications / Call**      |                   0.88                    |                    0.88                    | Identical multi-turn clarification policy.              |
-| **First Audio Latency (p50)**      |                 1,200 ms                  |                 **850 ms**                 | **-350 ms (-29.2%)** faster time-to-first-sound.        |
-| **First Audio Latency (p95)**      |                 1,224 ms                  |                 **874 ms**                 | **-350 ms (-28.6%)** faster worst-case onset.           |
-| **Turn Response Wait (p50)**       |                 1,450 ms                  |                 **980 ms**                 | **-470 ms (-32.4%)** faster conversational turn.        |
-| **Turn Response Wait (p95)**       |                 1,474 ms                  |                **1,004 ms**                | **-470 ms (-31.9%)** conversational fluidity advantage. |
-| **Tool Wait Latency (p95)**        |                  674 ms                   |                   674 ms                   | Parity (shared DRTS tool gateway).                      |
-| **Barge-In Cutoff Latency (p95)**  |                  124 ms                   |                   124 ms                   | Parity (local CTI OutputFence clear < 300 ms SLA).      |
+| Metric | Modular Pipeline Baseline (`twm_llm_twm`) | Native Voice Candidate (`openai_realtime`) | Difference / Architectural Trade-off |
+| :--- | :---: | :---: | :--- |
+| **Unattended Completion Rate** | 90.83% (109/120) | 90.83% (109/120) | Parity (identical conversation policy & edge handling). |
+| **Booking Success Rate** | 89.17% (107/120) | 89.17% (107/120) | Parity on ground-truth serviceability. |
+| **Handoff Rate** | 9.17% (11/120) | 9.17% (11/120) | Parity on ambiguity / safety handoff thresholds. |
+| **Error Booking Rate** | **0.00%** | **0.00%** | Strict confirmation gate prevents unverified orders. |
+| **In-Flight Correction Retention** | **100.00%** | **100.00%** | Truncation & draft invalidation fully effective. |
+| **Avg Clarifications / Call** | 0.88 | 0.88 | Identical multi-turn clarification policy. |
+| **First Audio Latency (p50)** | 1,200 ms | **850 ms** | **-350 ms (-29.2%)** faster time-to-first-sound. |
+| **First Audio Latency (p95)** | 1,224 ms | **874 ms** | **-350 ms (-28.6%)** faster worst-case onset. |
+| **Turn Response Wait (p50)** | 1,450 ms | **980 ms** | **-470 ms (-32.4%)** faster conversational turn. |
+| **Turn Response Wait (p95)** | 1,474 ms | **1,004 ms** | **-470 ms (-31.9%)** conversational fluidity advantage. |
+| **Tool Wait Latency (p95)** | 674 ms | 674 ms | Parity (shared DRTS tool gateway). |
+| **Barge-In Cutoff Latency (p95)**| 124 ms | 124 ms | Parity (local CTI OutputFence clear < 300 ms SLA). |
 
 ### 3.2 Full Cost Ledger Breakdown (NTD per Call, Avg 2.5 min duration)
 
-| Cost Component (NTD)          | Baseline (`twm_llm_twm`) | Native Candidate (`openai_realtime`) | Cost Analysis & Unit Economics                                           |
-| :---------------------------- | :----------------------: | :----------------------------------: | :----------------------------------------------------------------------- |
-| **Telephony Leg Cost**        |        NT$ 1.500         |              NT$ 1.500               | Inbound carrier rate (NT$ 0.60/min × 2.5 min).                           |
-| **Speech Layer Cost**         |        NT$ 1.850         |              NT$ 11.652              | TWM ASR (NT$ 0.74/min) vs Realtime Audio Tokens ($100/M in, $200/M out). |
-| **LLM Reasoning Cost**        |        NT$ 0.158         |          Included in Audio           | Text LLM (Claude 3.7 Sonnet) vs Native multi-modal token stream.         |
-| **Storage & Checkpoint**      |        NT$ 0.150         |              NT$ 0.150               | Dual-channel audio recording & immutable checkpoints.                    |
-| **Amortized Human Labor**     |        NT$ 0.638         |              NT$ 0.638               | 9.17% handoff rate × 2 min × NT$ 3.48/min labor cost.                    |
-| **Total Cost Per Call**       |      **NT$ 4.297**       |            **NT$ 13.942**            | **Native Realtime is 3.24x more expensive** than modular pipeline.       |
-| **Cost / Successful Booking** |      **NT$ 4.819**       |            **NT$ 15.635**            | Financial trade-off: 470ms latency saving costs +NT$ 10.816 per booking. |
+| Cost Component (NTD) | Baseline (`twm_llm_twm`) | Native Candidate (`openai_realtime`) | Cost Analysis & Unit Economics |
+| :--- | :---: | :---: | :--- |
+| **Telephony Leg Cost** | NT$ 1.500 | NT$ 1.500 | Inbound carrier rate (NT$ 0.60/min × 2.5 min). |
+| **Speech Layer Cost** | NT$ 1.850 | NT$ 11.652 | TWM ASR (NT$ 0.74/min) vs Realtime Audio Tokens ($100/M in, $200/M out). |
+| **LLM Reasoning Cost** | NT$ 0.158 | Included in Audio | Text LLM (Claude 3.7 Sonnet) vs Native multi-modal token stream. |
+| **Storage & Checkpoint** | NT$ 0.150 | NT$ 0.150 | Dual-channel audio recording & immutable checkpoints. |
+| **Amortized Human Labor** | NT$ 0.638 | NT$ 0.638 | 9.17% handoff rate × 2 min × NT$ 3.48/min labor cost. |
+| **Total Cost Per Call** | **NT$ 4.297** | **NT$ 13.942** | **Native Realtime is 3.24x more expensive** than modular pipeline. |
+| **Cost / Successful Booking** | **NT$ 4.819** | **NT$ 15.635** | Financial trade-off: 470ms latency saving costs +NT$ 10.816 per booking. |
 
 ### 3.3 Per-Language Breakdown
 
-| Language Code                | Total Scenarios | Completed Rate | Booked Rate | Avg Clarifications | Live Validation Status                  |
-| :--------------------------- | :-------------: | :------------: | :---------: | :----------------: | :-------------------------------------- |
-| `zh-TW` (Mandarin)           |       48        |     91.7%      |    89.6%    |        0.85        | Documented native support.              |
-| `nan-TW` (Taiwanese Hokkien) |       36        |     88.9%      |    88.9%    |        0.92        | **Unknown pending live (UV-EXEC-028)**. |
-| `hak-TW` (Taiwanese Hakka)   |       24        |     91.7%      |    87.5%    |        0.92        | **Unknown pending live (UV-EXEC-028)**. |
-| `en-mixed` (Code-switching)  |       12        |     91.7%      |    91.7%    |        0.83        | Documented multi-lingual support.       |
+| Language Code | Total Scenarios | Completed Rate | Booked Rate | Avg Clarifications | Live Validation Status |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `zh-TW` (Mandarin) | 48 | 91.7% | 89.6% | 0.85 | Documented native support. |
+| `nan-TW` (Taiwanese Hokkien) | 36 | 88.9% | 88.9% | 0.92 | **Unknown pending live (UV-EXEC-028)**. |
+| `hak-TW` (Taiwanese Hakka) | 24 | 91.7% | 87.5% | 0.92 | **Unknown pending live (UV-EXEC-028)**. |
+| `en-mixed` (Code-switching) | 12 | 91.7% | 91.7% | 0.83 | Documented multi-lingual support. |
 
 > [!IMPORTANT]
 > **Notice on Fixture Mode vs. Production Telephony Quality**:
@@ -178,12 +165,12 @@ The fair comparison was executed using the identical 120-scenario exploration be
 
 ## 4. Verification & Acceptance Traceability
 
-| Verification Step              | Command                                                                 |        Result        | Evidence                                                                                                                                               |
-| :----------------------------- | :---------------------------------------------------------------------- | :------------------: | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Unit Test Suite**         | `pnpm exec vitest run tests/unit/uv-exec-026.test.ts`                   |   **PASS (11/11)**   | Verified candidate profile, wire protocol trace, barge-in truncation, tool schemas, mutation containment, in-flight correction, and unknown retention. |
-| **2. TypeScript Strict Check** | `pnpm --filter @drts/voice-media-worker typecheck`                      | **PASS (0 errors)**  | Zero compilation or typing errors across media worker and native voice provider.                                                                       |
-| **3. Evaluation Harness**      | `node operations/verification/unattended-voice-eval.mjs --mode fixture` |  **PASS (code 0)**   | Evaluates all candidates across 120 exploration scenarios with latency and cost ledgers.                                                               |
-| **4. Coverage & Traceability** | `python3 operations/verification/check-unattended-voice-coverage.py`    | **PASS (48/48 ACs)** | All 32 FRs and 48 ACs traceable; no monolithic dumping into 025.                                                                                       |
+| Verification Step | Command | Result | Evidence |
+| :--- | :--- | :---: | :--- |
+| **1. Unit Test Suite** | `pnpm exec vitest run tests/unit/uv-exec-026.test.ts` | **PASS (11/11)** | Verified candidate profile, wire protocol trace, barge-in truncation, tool schemas, mutation containment, in-flight correction, and unknown retention. |
+| **2. TypeScript Strict Check** | `pnpm --filter @drts/voice-media-worker typecheck` | **PASS (0 errors)** | Zero compilation or typing errors across media worker and native voice provider. |
+| **3. Evaluation Harness** | `node operations/verification/unattended-voice-eval.mjs --mode fixture` | **PASS (code 0)** | Evaluates all candidates across 120 exploration scenarios with latency and cost ledgers. |
+| **4. Coverage & Traceability**| `python3 operations/verification/check-unattended-voice-coverage.py` | **PASS (48/48 ACs)**| All 32 FRs and 48 ACs traceable; no monolithic dumping into 025. |
 
 ---
 
@@ -249,7 +236,7 @@ it (see below). Its measurements must fall within the signed approval window.
   and `billing.carrier` are themselves independently signed Ed25519 envelopes
   (Base64URL `payload`/`signature`), never plain self-reported numbers inside
   the hosted executor's own signed measurement payload. `--mode live
---hosted-evidence` verifies each against its own trusted public key --
+  --hosted-evidence` verifies each against its own trusted public key --
   `UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY` and
   `UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY` -- and requires all four
   signers (approval authority, hosted executor, provider ledger, carrier
@@ -299,7 +286,7 @@ it (see below). Its measurements must fall within the signed approval window.
   `mode: "live"` / `evidence_class: "live_pstn"` or any aggregate score
   (matching outcomes, timings, `actual_cost`) from this path. It instead
   returns `mode: "evidence_verification"`, `evidence_class:
-"verified_hosted_envelope"`, `scoring_status: "pending_source_verification"`,
+  "verified_hosted_envelope"`, `scoring_status: "pending_source_verification"`,
   and `verified_profile_ids`: the approved profiles whose signed measurement
   passed every check. A separate, genuinely authorized live task -- with its
   own independent source-record channel (for example a verified GitHub OIDC
@@ -507,6 +494,16 @@ git diff --check
 
 | Finding／驗收項                                           | 原始碼依據與修改位置                                                                                    | 舊版重現 → 修正版結果                                                                                      | 命令、版本與證據                                                     | 未驗項與限制                                                         |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `receipt_reconciliation_cli_regression`：缺獨立原始四來源 | `unattended-voice-eval.mjs`: `runHostedEvaluation`／`runEvaluation`；新 `reconcileSourceReceipts`       | 基線 `2ae74ce39` 無 reconcile CLI；本候選以正式 CLI 測完整四項、零人工、兩項小計、無法分攤、竄改與信任負例 | 上述 timeout 命令；結果見下方交付紀錄與 `.local` logs                | 全為合成離線驗收；真實 CDR／帳單與組織控制權由 UV-EXEC-028／029 提供 |
+| `receipt_reconciliation_cli_regression`：缺獨立原始四來源 | `unattended-voice-eval.mjs`: `runHostedEvaluation`／`runEvaluation`；新 `reconcileSourceReceipts`       | 基線 `2ae74ce396874c9a9fb5306faddda313fc585a8c` 拒絕 reconcile（exit 1）；新增 49 個 CLI 正負案例加原 75 項，共 124 pass（exit 0） | 上述 timeout 命令；結果見下方交付紀錄與 `.local` logs                | 全為合成離線驗收；真實 CDR／帳單與組織控制權由 UV-EXEC-028／029 提供 |
 | UV-NATIVE-004 原 hosted 邊界回歸                          | 原 `validateHostedApproval`、`verifyHostedMeasurements`、`validateBilledUsage`、`assertHostedExecution` | 原測試同跑，既有 live 路徑仍不能從自簽 fixture 取得 live 分數                                              | 同上 `tests/unit/voice-native-sip-gcp/uv-native-004.test.ts`         | 未宣稱真 PSTN、效能或真實成功率                                      |
 | `same_sha_review_ci_and_dev_merge`                        | 原 candidate lifecycle；reviewer `Claude2`                                                              | pending：以最終 handoff SHA 核對獨立 review、CI、dev merge                                                 | PR head／candidate SHA 由 handoff 和 GitHub bus 記錄，merge SHA 另記 | 本機測試不是 CI／review／merge 通過證據                              |
+
+
+交付檢查紀錄（2026-12-11，Node v22.23.2、pnpm 10.33.0、Vitest 4.1.4）：
+
+- 程式／測試版本 `c25fcf3820357910aea9913533f1474cd5fb2541`：上述 scoped Vitest 命令 exit 0，2 files、124 tests pass；`.local/uv-eval-receipts-20261211-final-tests.log`。最後 candidate 的機器狀態另記完整 SHA，後續 closeout commit 僅整理本驗收文件。
+- `timeout 90s pnpm exec eslint tests/contract/unattended-voice-source-receipts.test.ts --max-warnings=0` exit 0；`.local/uv-eval-receipts-20261211-lint.log`。
+- `git diff --check`、兩個 `.mjs` 的 `node --check` exit 0。
+- 舊版最小重現：`git show 2ae74ce396874c9a9fb5306faddda313fc585a8c:operations/verification/unattended-voice-eval.mjs | node --input-type=module - --mode reconcile`，exit 1、`INVALID MODE REJECTED`；`.local/uv-eval-receipts-20261211-baseline.log`。這是新增 CLI 能力的基線重現，並非舊程式漏洞宣稱。
+- 首次本機測試 110 pass／5 fail 的紀錄保留於 `.local/uv-eval-receipts-20261211-tests.log`：fixture 原本沒有安排 handoff，且 `it.each` 參數展開錯誤；已補一通實際處理情境並修正參數，隨後 115 pass，最後補強邊界至 124 pass。不是把 fixture 錯誤當作產品缺陷重現。
+- `same_sha_review_ci_and_dev_merge` 尚待 Claude2 依 handoff 的 candidate SHA 獨立核對與 GitHub bus 收錄；未呼叫 done、未部署、未宣稱真實外部驗收通過。
