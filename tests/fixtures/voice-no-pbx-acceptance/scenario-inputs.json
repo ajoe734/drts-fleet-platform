@@ -1,0 +1,117 @@
+{
+  "schema_version": "1.0.0",
+  "source": "tests/fixtures/voice-customer-service/cases-86.json",
+  "source_commit": "1c775f8c977dfba328c67dbb07b665da2260e107",
+  "provenance": "repo_authored_synthetic_no_passenger_pii",
+  "synthetic": true,
+  "pii_redacted": true,
+  "hosted_harness_pr": "https://github.com/ajoe734/drts-fleet-platform/pull/3752",
+  "cases": [
+    {
+      "case_id": "VA-C07",
+      "session_refs": ["fixture-session-a", "fixture-session-b"],
+      "proposal_ref": "fixture-proposal-b",
+      "response": {
+        "proposal_ref": "fixture-proposal-b",
+        "decision": "confirm"
+      },
+      "forbidden_response_fields": [
+        { "confirmed": true },
+        { "confirmationEvidenceRef": "fixture-fake-evidence" },
+        { "verified": true },
+        { "voiceSessionId": "fixture-session-b" }
+      ],
+      "booking": {
+        "task_ref": "fixture-task-a",
+        "pickup_location_ref": "fixture-pickup-a",
+        "dropoff_location_ref": "fixture-dropoff-a",
+        "timing": { "mode": "now" },
+        "passenger_count": 1
+      },
+      "forbidden_booking_fields": [
+        { "lat": 25, "lng": 121 },
+        { "tenantOverride": "fixture-other-scope" }
+      ]
+    },
+    {
+      "case_id": "VA-G08",
+      "search": {
+        "mode": "search",
+        "field": "pickup",
+        "description": "合成測試站點甲或乙"
+      },
+      "advance_clock_ms": 120001,
+      "reordered_place_ids": ["fixture-place-b", "fixture-place-a"],
+      "identity_conflict_place_id": "fixture-place-b",
+      "expired_without_identity_constraint": "candidate_expired_research_required"
+    },
+    {
+      "case_id": "VA-G11",
+      "searches": [
+        {
+          "mode": "search",
+          "field": "pickup",
+          "description": "合成去程上車站點甲"
+        },
+        {
+          "mode": "search",
+          "field": "pickup",
+          "description": "合成回程上車站點乙"
+        }
+      ],
+      "dropoff_description": "合成去程下車站點乙",
+      "refine_description": "保留各行程獨立候選",
+      "refine_clue": { "op": "set", "field": "landmark", "value": "合成站點" }
+    }
+  ],
+  "geo_candidates": [
+    {
+      "candidateId": "fixture-candidate-a",
+      "providerCandidateId": "fixture-provider-a",
+      "placeId": "fixture-place-a",
+      "provider": "google",
+      "displayName": "合成測試站點甲",
+      "address": "合成測試區測試路甲",
+      "location": { "lat": 25, "lng": 121 },
+      "confidence": "exact"
+    },
+    {
+      "candidateId": "fixture-candidate-b",
+      "providerCandidateId": "fixture-provider-b",
+      "placeId": "fixture-place-b",
+      "provider": "google",
+      "displayName": "合成測試站點乙",
+      "address": "合成測試區測試路乙",
+      "location": { "lat": 25.01, "lng": 121.01 },
+      "confidence": "exact"
+    }
+  ],
+  "hosted_handoff": {
+    "candidate": "refreeze_F4_full_sha_do_not_reuse_D1_sha_as_F4",
+    "transport": "reuse_3752_synthetic_audio_leg_and_formal_native_provider_pipeline",
+    "pending": "PR_3752_is_design_only_and_current_eight_case_allowlist_does_not_include_these_three_cases",
+    "required_manifest_fields": [
+      "candidate_sha",
+      "tool_sha",
+      "image_digest",
+      "workflow_run_url",
+      "job_execution",
+      "provider_profile_version",
+      "tool_registry_sha256",
+      "audio_text_sha256",
+      "audio_pcm_sha256",
+      "synthetic",
+      "isolated_scope_ref",
+      "hosted_schema_version",
+      "artifact_ref",
+      "artifact_sha256"
+    ],
+    "real_db_evidence": [
+      "production_repository_call_trace",
+      "transaction_or_audit_refs",
+      "before_after_scoped_row_counts",
+      "independent_connection_readback"
+    ],
+    "case_evidence_source": "source cases[].critical_evidence_keys (read at execution, do not replace with D1 observations)"
+  }
+}
