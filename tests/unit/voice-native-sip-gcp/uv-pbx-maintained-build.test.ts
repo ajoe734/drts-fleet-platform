@@ -16,6 +16,19 @@ const scratch: string[] = [];
 const sha = (data: string | Buffer) =>
   createHash("sha256").update(data).digest("hex");
 const read = (name: string) => readFileSync(join(modules, name), "utf8");
+function checksums(manifest: string) {
+  return read(manifest)
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const hash = line.slice(0, 64);
+      const name = line.slice(66);
+      if (!/^[a-f0-9]{64}  /.test(line) || !name) {
+        throw new Error(`Invalid checksum entry in ${manifest}`);
+      }
+      return { hash, name };
+    });
+}
 const pin = Object.fromEntries(
   read("pinned-source.sh")
     .split("\n")
@@ -143,10 +156,8 @@ describe("UV-PBX maintained source gate", () => {
       expect(result.status, result.output).toBe(0);
       const source = join(extracted, "asterisk-22.12.0");
       expect(prepare(source, "verify").status).not.toBe(0);
-      for (const line of read("asterisk-22.12.0-original.sha256")
-        .trim()
-        .split("\n")) {
-        const file = join(source, line.split(/\s+/)[1]);
+      for (const { name } of checksums("asterisk-22.12.0-original.sha256")) {
+        const file = join(source, name);
         const bytes = readFileSync(file);
         writeFileSync(
           file,
@@ -160,10 +171,9 @@ describe("UV-PBX maintained source gate", () => {
       expect(prepare(source, "verify").status).toBe(0);
       const stamp = join(source, ".drts-paired-pilot.sha256");
       const knownStamp = readFileSync(stamp, "utf8");
-      for (const line of read("asterisk-22.12.0-patched.sha256")
-        .trim()
-        .split("\n")) {
-        const [hash, name] = line.split(/\s+/);
+      for (const { hash, name } of checksums(
+        "asterisk-22.12.0-patched.sha256",
+      )) {
         const file = join(source, name);
         const bytes = readFileSync(file);
         const altered = Buffer.concat([
