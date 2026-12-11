@@ -3272,15 +3272,6 @@ const en = {
   "audit.filters.auditIdLabel": "Audit receipt",
   "audit.filters.auditIdHint": "Supports action receipt deep links.",
   "audit.filters.auditIdPlaceholder": "audit_...",
-  "audit.filters.emptyReasonLabel": "Empty state demo",
-  "audit.filters.emptyReasonHint": "Validate all 6 distinct states.",
-  "audit.filters.emptyReason.live": "Live data",
-  "audit.filters.emptyReason.noData": "No data",
-  "audit.filters.emptyReason.notProvisioned": "Not provisioned",
-  "audit.filters.emptyReason.fetchFailed": "Fetch failed",
-  "audit.filters.emptyReason.permissionDenied": "Permission denied",
-  "audit.filters.emptyReason.externalUnavailable": "External unavailable",
-  "audit.filters.emptyReason.filteredEmpty": "Filtered empty",
   "audit.filters.apply": "Apply filters",
   "audit.filters.refresh": "Manual refresh",
   "audit.filters.export": "Export filtered results",
@@ -4344,6 +4335,47 @@ const en = {
 
   // ── formatters (i18n-fullsweep 20260614 finish) ──
   "formatters.notAvailable": "Not available",
+
+  // ── approval-requests detail (TENANT-NAV-MODULE-GATING-AND-APPROVAL-DETAIL-20261209) ──
+  "approvalRequestDetail.header.title": "Approval request {id}",
+  "approvalRequestDetail.header.subtitle":
+    "Status, approvers, decision history, and available actions from the tenant approval-request API.",
+  "approvalRequestDetail.error.title": "Could not load this approval request",
+  "approvalRequestDetail.error.body":
+    "The tenant approval-request API returned an error. Try again later.",
+  "approvalRequestDetail.timeout.breached": "Timeout breached",
+  "approvalRequestDetail.summary.title": "Summary",
+  "approvalRequestDetail.summary.booking": "Booking",
+  "approvalRequestDetail.summary.order": "Order",
+  "approvalRequestDetail.summary.created": "Created",
+  "approvalRequestDetail.summary.timeout": "Timeout at",
+  "approvalRequestDetail.summary.escalatedAt": "Escalated at",
+  "approvalRequestDetail.summary.resolved": "Resolved at",
+  "approvalRequestDetail.summary.escalationTarget": "Escalation target",
+  "approvalRequestDetail.summary.ruleIds": "Matched rule IDs",
+  "approvalRequestDetail.approvers.title": "Approvers",
+  "approvalRequestDetail.approvers.resolved": "resolved",
+  "approvalRequestDetail.approvers.empty": "No approvers are assigned.",
+  "approvalRequestDetail.decisions.title": "Decision history",
+  "approvalRequestDetail.decisions.empty": "No decisions recorded yet.",
+  "approvalRequestDetail.actions.title": "Actions",
+  "approvalRequestDetail.actions.none":
+    "No actions are available while the request is {status}.",
+  "approvalRequestDetail.action.approve": "Approve",
+  "approvalRequestDetail.action.reject": "Reject",
+  "approvalRequestDetail.action.escalate": "Escalate",
+  "approvalRequestDetail.action.unsupported": "Unsupported action: {action}",
+  "approvalRequestDetail.action.highRisk": "This action is high risk",
+  "approvalRequestDetail.action.reasonRequiredHint":
+    "A reason note is required and is recorded on the audit trail.",
+  "approvalRequestDetail.action.optionalNote": "Optional note",
+  "approvalRequestDetail.action.optionalNoteHint":
+    "The reason note is optional and is recorded on the audit trail.",
+  "approvalRequestDetail.action.reasonLabel": "Reason note",
+  "approvalRequestDetail.action.cancel": "Cancel",
+  "approvalRequestDetail.action.working": "Working…",
+  "approvalRequestDetail.action.confirm": "Confirm",
+  "approvalRequestDetail.action.failed": "Action failed: {message}",
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
@@ -7397,15 +7429,6 @@ const zh: Record<keyof typeof en, string> = {
   "audit.filters.auditIdLabel": "稽核回執",
   "audit.filters.auditIdHint": "支援 action receipt deep link。",
   "audit.filters.auditIdPlaceholder": "audit_...",
-  "audit.filters.emptyReasonLabel": "空狀態示範",
-  "audit.filters.emptyReasonHint": "驗證全部 6 種 distinct states。",
-  "audit.filters.emptyReason.live": "即時資料",
-  "audit.filters.emptyReason.noData": "無資料",
-  "audit.filters.emptyReason.notProvisioned": "尚未啟用",
-  "audit.filters.emptyReason.fetchFailed": "讀取失敗",
-  "audit.filters.emptyReason.permissionDenied": "權限不足",
-  "audit.filters.emptyReason.externalUnavailable": "外部不可用",
-  "audit.filters.emptyReason.filteredEmpty": "篩選為空",
   "audit.filters.apply": "套用篩選",
   "audit.filters.refresh": "手動刷新",
   "audit.filters.export": "匯出篩選結果",
@@ -8399,6 +8422,46 @@ const zh: Record<keyof typeof en, string> = {
 
   // ── formatters (i18n-fullsweep 20260614 finish) ──
   "formatters.notAvailable": "無資料",
+
+  // ── approval-requests detail (TENANT-NAV-MODULE-GATING-AND-APPROVAL-DETAIL-20261209) ──
+  "approvalRequestDetail.header.title": "簽核單 {id}",
+  "approvalRequestDetail.header.subtitle":
+    "狀態、簽核人、決議紀錄與租戶 approval-request API 提供的可用動作。",
+  "approvalRequestDetail.error.title": "無法載入此簽核單",
+  "approvalRequestDetail.error.body":
+    "租戶 approval-request API 回應錯誤，請稍後再試。",
+  "approvalRequestDetail.timeout.breached": "已逾時",
+  "approvalRequestDetail.summary.title": "摘要",
+  "approvalRequestDetail.summary.booking": "訂單（Booking）",
+  "approvalRequestDetail.summary.order": "訂單（Order）",
+  "approvalRequestDetail.summary.created": "建立時間",
+  "approvalRequestDetail.summary.timeout": "逾時時間",
+  "approvalRequestDetail.summary.escalatedAt": "升級時間",
+  "approvalRequestDetail.summary.resolved": "結案時間",
+  "approvalRequestDetail.summary.escalationTarget": "升級對象",
+  "approvalRequestDetail.summary.ruleIds": "命中規則 ID",
+  "approvalRequestDetail.approvers.title": "簽核人",
+  "approvalRequestDetail.approvers.resolved": "已解析",
+  "approvalRequestDetail.approvers.empty": "尚未指派簽核人。",
+  "approvalRequestDetail.decisions.title": "決議紀錄",
+  "approvalRequestDetail.decisions.empty": "尚無決議紀錄。",
+  "approvalRequestDetail.actions.title": "可用動作",
+  "approvalRequestDetail.actions.none": "此簽核單目前狀態為 {status}，沒有可用動作。",
+  "approvalRequestDetail.action.approve": "核准",
+  "approvalRequestDetail.action.reject": "拒絕",
+  "approvalRequestDetail.action.escalate": "升級",
+  "approvalRequestDetail.action.unsupported": "不支援的動作：{action}",
+  "approvalRequestDetail.action.highRisk": "此動作風險等級較高",
+  "approvalRequestDetail.action.reasonRequiredHint":
+    "必須填寫原因說明，將記錄於稽核紀錄。",
+  "approvalRequestDetail.action.optionalNote": "選填備註",
+  "approvalRequestDetail.action.optionalNoteHint":
+    "原因說明為選填，仍會記錄於稽核紀錄。",
+  "approvalRequestDetail.action.reasonLabel": "原因說明",
+  "approvalRequestDetail.action.cancel": "取消",
+  "approvalRequestDetail.action.working": "處理中…",
+  "approvalRequestDetail.action.confirm": "確認",
+  "approvalRequestDetail.action.failed": "動作失敗：{message}",
 };
 
 export const translations = { en, zh } as const;
