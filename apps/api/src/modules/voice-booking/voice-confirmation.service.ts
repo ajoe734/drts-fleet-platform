@@ -1260,29 +1260,37 @@ export class VoiceConfirmationService {
       // worker's local-VAD-gated `beginDialogueInput` path does), so a
       // provider-reported "speech" during readback playback can never
       // satisfy this check either, without this service ever needing to
-      // trust a caller-declared `echoFiltered` flag. Absent only for a slot
-      // that never went through that transition (impossible in production:
-      // it is the only writer of `state = 'awaiting_answer'`), in which case
-      // this additional check is skipped rather than failing a slot this
-      // service itself never had the chance to arm correctly.
+      // trust a caller-declared `echoFiltered` flag. This is FAIL-CLOSED by
+      // design: a slot whose `evidence.armedAtInputEpoch` is missing or not
+      // a finite number -- e.g. a confirmation that reached `awaiting_answer`
+      // under pre-rollout code that never wrote this key, or any other
+      // malformed/legacy row -- is rejected rather than falling back to the
+      // weaker "non-empty `sourceUtteranceRefs`" check above; such a slot
+      // cannot be trusted to have a post-readback watermark at all, and the
+      // caller must obtain a fresh, properly-armed confirmation (a new
+      // `present_confirmation` readback) before a `confirm` decision can be
+      // accepted.
+      const armedAtInputEpochRaw =
+        active.evidence && typeof active.evidence === "object"
+          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+          : undefined;
+      // Only a genuine JSON number (how a real jsonb-written watermark always
+      // decodes) is accepted -- `null` (e.g. a NULL `voice.session.input_epoch`
+      // at write time), a string, or the key being absent entirely are all
+      // treated as malformed/missing rather than coerced via `Number(...)`,
+      // which would otherwise turn `null` into a trusted `0`.
       const armedAtInputEpoch =
-        active.evidence &&
-        typeof active.evidence === "object" &&
-        "armedAtInputEpoch" in (active.evidence as Record<string, unknown>)
-          ? Number(
-              (active.evidence as Record<string, unknown>).armedAtInputEpoch,
-            )
-          : null;
+        typeof armedAtInputEpochRaw === "number" ? armedAtInputEpochRaw : NaN;
       if (
-        armedAtInputEpoch !== null &&
-        Number.isFinite(armedAtInputEpoch) &&
+        !Number.isFinite(armedAtInputEpoch) ||
         input.trustedContext.inputEpoch <= armedAtInputEpoch
       ) {
         return {
           ok: false,
           errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message:
-            "Caller utterance started before authoritative readback completed.",
+          message: Number.isFinite(armedAtInputEpoch)
+            ? "Caller utterance started before authoritative readback completed."
+            : "Readback-completion watermark is missing or invalid; replay the confirmation summary before accepting.",
         };
       }
 
