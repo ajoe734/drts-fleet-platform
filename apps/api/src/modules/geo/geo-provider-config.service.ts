@@ -218,6 +218,24 @@ export class GeoProviderConfigService {
     );
   }
 
+  googleDestinations() {
+    return {
+      enabled:
+        this.booleanValue("GOOGLE_MAPS_DESTINATIONS_ENABLED") ??
+        ["dev", "development"].includes(this.environment()),
+      timeoutMs: Math.min(
+        this.positiveInteger("GOOGLE_MAPS_DESTINATIONS_TIMEOUT_MS") ?? 1_500,
+        1_500,
+      ),
+      maxRequestsPerSearch: Math.min(
+        this.positiveInteger(
+          "GOOGLE_MAPS_DESTINATIONS_MAX_REQUESTS_PER_SEARCH",
+        ) ?? 3,
+        3,
+      ),
+    };
+  }
+
   private hasValue(name: string) {
     return this.text(name, "").trim().length > 0;
   }

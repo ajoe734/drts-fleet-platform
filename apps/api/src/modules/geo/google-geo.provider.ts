@@ -16,6 +16,7 @@ import type {
 } from "@drts/contracts";
 
 import { GeoProviderError, type GeoProvider } from "./geo.provider";
+import { GeoProviderConfigService } from "./geo-provider-config.service";
 
 export const GOOGLE_GEO_FETCH = "GOOGLE_GEO_FETCH";
 export const GOOGLE_GEO_ENV = "GOOGLE_GEO_ENV";
@@ -23,6 +24,8 @@ export const GOOGLE_GEO_ENV = "GOOGLE_GEO_ENV";
 const PROVIDER_ID = "google";
 const GEOCODING_URL = "https://maps.googleapis.com/maps/api/geocode/json";
 const ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
+const DESTINATIONS_URL =
+  "https://geocode.googleapis.com/v4/geocode/destinations";
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 type Env = Record<string, string | undefined>;
@@ -92,11 +95,19 @@ export class GoogleGeoProvider implements GeoProvider {
     }
     const results = await this.requestGeocode(params);
     const limit = Math.max(1, Math.min(command.limit ?? 8, 20));
+    const usable = results.filter(
+      (result) => !this.isPartialAdministrative(result),
+    );
+    const candidates = usable
+      .slice(0, limit)
+      .map((result) => this.toCandidate(result));
+    await this.enrichDestinations(candidates);
 
     return {
-      candidates: results
-        .slice(0, limit)
-        .map((result) => this.toCandidate(result)),
+      candidates,
+      ...(results.length > 0 && usable.length === 0
+        ? { reasonCode: "GEO_MORE_SPECIFIC_LOCATION_REQUIRED" }
+        : {}),
       provider: this.providerId,
       generatedAt: new Date().toISOString(),
     };
@@ -129,8 +140,18 @@ export class GoogleGeoProvider implements GeoProvider {
       );
     }
 
+    if (this.isPartialAdministrative(result)) {
+      throw new GeoProviderError(
+        422,
+        "GEO_MORE_SPECIFIC_LOCATION_REQUIRED",
+        "請提供更具體的地址或地標；目前僅比對到行政區。",
+        { provider: this.providerId },
+      );
+    }
+
     const resolvedAt = new Date().toISOString();
     const candidate = this.toCandidate(result);
+    await this.enrichDestinations([candidate]);
     return {
       address: this.toResolvedAddress(
         result,
@@ -257,6 +278,184 @@ export class GoogleGeoProvider implements GeoProvider {
     return (Array.isArray(payload.results) ? payload.results : [])
       .map((item) => this.record(item))
       .filter((item): item is GoogleGeocodeResult => item !== null);
+  }
+
+  private isPartialAdministrative(result: GoogleGeocodeResult) {
+    const types = Array.isArray(result.types) ? result.types : [];
+    return (
+      result.partial_match === true &&
+      types.length > 0 &&
+      types.every(
+        (type) =>
+          typeof type === "string" &&
+          (type === "political" ||
+            type.startsWith("administrative_area_level_")),
+      )
+    );
+  }
+
+  private async enrichDestinations(candidates: GeocodeCandidate[]) {
+    const config = new GeoProviderConfigService(this.env).googleDestinations();
+    if (!config.enabled) return;
+    const eligible = candidates
+      .filter(
+        (candidate) =>
+          candidate.placeId &&
+          Array.isArray(candidate.metadata?.types) &&
+          candidate.metadata.types.some((type) =>
+            [
+              "point_of_interest",
+              "establishment",
+              "premise",
+              "subpremise",
+            ].includes(String(type)),
+          ),
+      )
+      .slice(0, config.maxRequestsPerSearch);
+    // Concurrent optional lookups add at most one timeout window to a search.
+    await Promise.all(
+      eligible.map(async (candidate) => {
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(new Error("destinations_timeout"));
+            }, config.timeoutMs);
+          });
+          const payload = await Promise.race([
+            (async () => {
+              const response = await this.fetcher(DESTINATIONS_URL, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Goog-Api-Key": this.requiredKey(
+                    "GOOGLE_MAPS_GEOCODING_API_KEY",
+                  ),
+                  "X-Goog-FieldMask":
+                    "destinations.primary,destinations.entrances,destinations.navigationPoints",
+                },
+                body: JSON.stringify({
+                  place: `places/${candidate.placeId}`,
+                  languageCode: "zh-TW",
+                  regionCode: "TW",
+                }),
+                signal: controller.signal,
+              });
+              if (!response.ok) throw new Error("destinations_http_error");
+              return this.record(await response.json());
+            })(),
+            timeout,
+          ]);
+          const destinations = Array.isArray(payload?.destinations)
+            ? payload.destinations
+            : [];
+          const destination = destinations
+            .map((item) => this.record(item))
+            .find((item) => {
+              const primary = this.record(item?.primary);
+              return (
+                primary?.placeId === candidate.placeId ||
+                primary?.place === `places/${candidate.placeId}`
+              );
+            });
+          if (!destination) return;
+          const options = this.destinationOptions(
+            destination,
+            candidate.placeId!,
+          );
+          if (options.length === 0) return;
+          candidate.metadata = {
+            ...candidate.metadata,
+            pickupPointOptions: options,
+            // Only Google-provided descriptions verify a passenger's description.
+            verifiedFeatures: options.flatMap((option) =>
+              option.displayName ? [option.displayName] : [],
+            ),
+          };
+        } catch {
+          // Enrichment availability never changes the underlying geocode result.
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }),
+    );
+  }
+
+  private destinationOptions(
+    destination: Record<string, unknown>,
+    placeId: string,
+  ) {
+    const options: Array<{
+      pickup_point_ref: string;
+      entrance_id?: string;
+      label: string;
+      displayName: string | null;
+      location: GeoPoint;
+      preferred?: boolean;
+      relation?: "at_entrance";
+      usages?: string[];
+    }> = [];
+    const entrances = Array.isArray(destination.entrances)
+      ? destination.entrances
+      : [];
+    entrances.forEach((value, index) => {
+      const entrance = this.record(value);
+      const location = this.destinationLocation(entrance?.location);
+      if (!entrance || !location) return;
+      const displayName = this.text(this.record(entrance.displayName)?.text);
+      const entranceId = `google:${placeId}:entrance:${index}`;
+      options.push({
+        pickup_point_ref: `pp_${entranceId}`,
+        entrance_id: entranceId,
+        label: displayName ?? `入口 ${index + 1}`,
+        displayName,
+        location,
+        preferred:
+          Array.isArray(entrance.tags) && entrance.tags.includes("PREFERRED"),
+        relation: "at_entrance",
+      });
+    });
+    const points = Array.isArray(destination.navigationPoints)
+      ? destination.navigationPoints
+      : [];
+    points.forEach((value, index) => {
+      const point = this.record(value);
+      const location = this.destinationLocation(point?.location);
+      const displayName = this.text(this.record(point?.displayName)?.text);
+      const usages = Array.isArray(point?.usages)
+        ? point.usages.filter(
+            (usage): usage is string => typeof usage === "string",
+          )
+        : [];
+      if (
+        !location ||
+        !displayName ||
+        !usages.some((usage) => usage === "PICKUP" || usage === "DROPOFF")
+      )
+        return;
+      options.push({
+        pickup_point_ref: `pp_google:${placeId}:navigation:${index}`,
+        label: displayName,
+        displayName,
+        location,
+        usages,
+      });
+    });
+    return options;
+  }
+
+  private destinationLocation(value: unknown): GeoPoint | null {
+    const location = this.record(value);
+    const lat = this.finiteNumber(location?.latitude);
+    const lng = this.finiteNumber(location?.longitude);
+    return lat !== null &&
+      lng !== null &&
+      Math.abs(lat) <= 90 &&
+      Math.abs(lng) <= 180
+      ? { lat, lng }
+      : null;
   }
 
   private async request(
