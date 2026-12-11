@@ -174,12 +174,15 @@ function validRecovery(saved: any, scope: string, entrySlug: string) {
   );
 }
 
-function createInitialBookingForm(): BookingFormState {
+// Demo mode only: outside it there is no verified-session source of
+// passenger name/phone/address, so the form must start blank rather than
+// show the same fixture resident for every visitor.
+function createInitialBookingForm(demo: boolean): BookingFormState {
   return {
-    passengerName: embedResident.name,
-    passengerPhone: DEMO_PASSENGER_PHONE,
-    pickupAddress: "新北市板橋區縣民大道二段7號",
-    dropoffAddress: "臺北市信義區市府路1號",
+    passengerName: demo ? embedResident.name : "",
+    passengerPhone: demo ? DEMO_PASSENGER_PHONE : "",
+    pickupAddress: demo ? "新北市板橋區縣民大道二段7號" : "",
+    dropoffAddress: demo ? "臺北市信義區市府路1號" : "",
     scheduledAt: "現在出發",
     vehicleType: embedVehicles[1]?.code ?? embedVehicles[0]?.code ?? "standard",
   };
@@ -1665,11 +1668,13 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
     context.session?.recoveryScope ??
     context.session?.handoffId ??
     `unverified:${context.entry.entrySlug}`;
-  const [storedForm, setForm] = useState<BookingFormState>(
-    createInitialBookingForm,
+  const demo = Boolean(context.demoTrip);
+  const [storedForm, setForm] = useState<BookingFormState>(() =>
+    createInitialBookingForm(demo),
   );
   const [formScope, setFormScope] = useState(scope);
-  const form = formScope === scope ? storedForm : createInitialBookingForm();
+  const form =
+    formScope === scope ? storedForm : createInitialBookingForm(demo);
   const [error, setError] = useState<string | null>(null);
   const [readyScope, setReadyScope] = useState(
     context.session?.identityActive ? scope : null,
@@ -1735,15 +1740,15 @@ function ReferralBookingForm({ context }: { context: EmbedContext }) {
         setForm(saved.form);
       } else {
         setRecovery(null);
-        setForm(createInitialBookingForm());
+        setForm(createInitialBookingForm(demo));
       }
     } catch {
       setRecovery(null);
-      setForm(createInitialBookingForm());
+      setForm(createInitialBookingForm(demo));
     }
     setFormScope(scope);
     setRecoveryReady(true);
-  }, [storageKey, scope, context.entry.entrySlug]);
+  }, [storageKey, scope, context.entry.entrySlug, demo]);
   useEffect(() => {
     if (context.session?.identityActive) {
       setReadyScope(scope);
