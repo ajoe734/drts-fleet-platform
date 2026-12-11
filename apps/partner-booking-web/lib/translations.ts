@@ -191,7 +191,6 @@ const en = {
   "read.status": "Order status",
   "read.details": "Program details",
   "read.cancel": "Cancel this booking",
-  "read.cancelConfirm": "Cancel booking",
   "read.cancelled": "This booking has been cancelled.",
   "read.cancelError":
     "The booking could not be cancelled. It may already be cancelled, completed, or past its cancellation window.",
@@ -873,7 +872,6 @@ const zh = {
   "read.status": "訂單狀態",
   "read.details": "方案資料",
   "read.cancel": "取消此預約",
-  "read.cancelConfirm": "確認取消預約",
   "read.cancelled": "此預約已取消。",
   "read.cancelError": "無法取消此預約，可能已取消、已完成，或已超過可取消時間。",
   "app.title": "合作預約",
