@@ -1,12 +1,31 @@
-# 持續對話式 LLM 語音客服：開發團隊對 ChatGPT R03 的回覆（R03-RESP-01）
+# 持續對話式 LLM 語音客服：開發團隊對 ChatGPT R03 的回覆（R03-RESP-02）
+
+R03-RESP-02 由 Codex 於 2026-12-11 UTC 核對。第 1 節列出已合併版本、同情境的測試結果及仍待取得的證據。R03-RESP-01 的原始查核保留在第 1.1 節至第 6 節，該處的任務狀態與部署情況依當時的截點記載。
 
 - 回覆對象：[VOICE-LLM-VERIFY-20261209-R03](https://github.com/ajoe734/drts-fleet-platform/blob/59a168d3cff712060562454981bc962fb0216ae8/docs/04-uat/voice-llm-redesign-progress-reverification-20261209-r03.md)（ChatGPT，PR [#3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675)，文件 commit `59a168d3cff712060562454981bc962fb0216ae8`）。
+
+## 1. R03-RESP-02 修正與驗證進度
+
+| R03 子項 | 候選與 dev 合併 SHA | 修前與修後 | 可複查的證據 |
+| --- | --- | --- | --- |
+| F02 標準 main 確認播放器 | 候選 `f9671e35426a3c4bd64a909b1edc07c8f6bc3a4d`，合併 `3bada9aa688adbb0cee7170f31d86d250d60e063` | 正式 worker 已接確認播放器。可信 utterance 是另一項驗收，仍須補足舊確認資料的覆誦證據檢查，再複驗真通話。 | [播放器合併 #3717](https://github.com/ajoe734/drts-fleet-platform/pull/3717)、[候選 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48348900424/job/148519837297)、[覆誦後來源 #3760](https://github.com/ajoe734/drts-fleet-platform/pull/3760) |
+| F05 派車、F06 交易、F09 取消 | 候選 `d6e48d1365bc00842aa88b74583e4873f8972974`，合併 `79a58f7159164fb0dfb3a6429112633ddf75408f` | 原有建單與關聯寫入跨連線。修正將確認的交易傳給訂單、關聯和派車後續工作。合併時的 integration job 未執行 R03 交易檔。首次實跑 5 案全失敗，尚缺能證明交易、重試與取消成功的真 PostgreSQL 結果。 | [程式修正 #3761](https://github.com/ajoe734/drts-fleet-platform/pull/3761)、[原候選 integration job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48712283941/job/149745553520)、[首次執行 R03 的 job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48754175629/job/149882558985)、[JSON artifact](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48754175629/artifacts/16508390013) |
+| F05 簡訊結果通知 | 候選 `d916c32ab0080be3e69fba5a657014cd2462d490`，合併 `0a90f52c8d3a04ae22b9c7278c99cef3500796e5` | 從只有通知工作項目，接到正式 SMS 傳送器。hosted PostgreSQL 的 3 案全通過，涵蓋成功通知只發一次、設定缺失記失敗、拒絕訂單發送錯誤碼。測試以替身接收 Twilio HTTP 請求。真實寄送仍待正常部署與使用者受控測試號碼。 | [通知合併 #3771](https://github.com/ajoe734/drts-fleet-platform/pull/3771)、[同次 3 案的 job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48754175629/job/149882558985)、[固定版本測試](https://github.com/ajoe734/drts-fleet-platform/blob/d916c32ab0080be3e69fba5a657014cd2462d490/tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts) |
+| F13 Google 入口與接送點 | 候選 `a6207b7fce3279a3d4c2b9308400d8f9c1a87861`，合併 `cc243721f04cba1ae4f61650396315de1151a47b` | 舊 producer 只提供類型及部分符合標記。新 provider 可傳入入口和接送點，正式 bridge 的案例驗證 12 個入口可供選擇、選定後可讀回，店名只符合行政區時會要求補充地址。一般計程車備註、資格重驗及每通電話的查詢上限仍待整合。 | [修正 #3756](https://github.com/ajoe734/drts-fleet-platform/pull/3756)、[候選 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48693560402/job/149714353841)、[固定版本回歸與驗證紀錄](https://github.com/ajoe734/drts-fleet-platform/blob/a6207b7fce3279a3d4c2b9308400d8f9c1a87861/tests/unit/voice-r03-geo-google-destinations-20261211/README.md) |
+| F13 自有上車點 | 設計候選 `68c7452e74d8d4ee0b767dd4cb6f467c50cb5203`，合併 `c7986f393dd823ba65f04a57317dadb115e810dd` | 從長期構想進到已審核的資料模型與分工設計。蒐集目的、保存期限、租戶邊界及發布權限仍待產品與資料治理決定。看板 `VOICE-GEO-OWNED-PICKUP-F0-POLICY-DECISION-20261211` 追蹤這項決定。 | [設計 #3755](https://github.com/ajoe734/drts-fleet-platform/pull/3755)、[文件 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48692335790/job/149698579312)、[設計與決策問題](https://github.com/ajoe734/drts-fleet-platform/blob/68c7452e74d8d4ee0b767dd4cb6f467c50cb5203/docs/02-architecture/target-owned-pickup-points.md) |
+
+**交易回歸的證據缺口。** 首輪 PostgreSQL 執行中，前四案的服務區測試資料給了空的停靠點清單，流程在資格檢查就中止。第五案手工建立的訂單缺少 `complianceFlags`，派車佇列讀取時拋錯。測試修正改用正式服務區評估與覆誦完成流程，每一案各有資料庫，測試過程所有連線都使用兩秒鎖逾時。送審版本為 `a413440e5c4d76d298ccfd07f2b33b15b6799a39`，組合驗證版本為 `27a1e1c751ab2a34dc41edcd656df9a0f6b6f7da`，其中包含 PostgreSQL gate `5478f10f4f71bb9281716191fddd5a942f094891`。[測試修正 #3794](https://github.com/ajoe734/drts-fleet-platform/pull/3794)、[CI gate #3783](https://github.com/ajoe734/drts-fleet-platform/pull/3783)、[組合驗證 #3797](https://github.com/ajoe734/drts-fleet-platform/pull/3797)
+
+組合驗證的真 PostgreSQL 結果仍待執行。[組合 integration job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48897320417/job/150382567896)
+
+**其餘驗收。** F04 歷史訂單授權、F05／F09 資格重驗、F08 回撥、自然錄音同意及 F13 普通計程車仍有開放工作。D2 真 provider 的 8 案先審工具設計，F4 重新凍結仍依賴 R03 修正與真 PostgreSQL gate。F01／F03／F07／F10／F11／F12 沿用 R03 的剩餘驗收條件。F14 國台語混語仍需真人資料。此版沒有新增可據以通過 W7 的真電話、真人語料、正式金流或簡訊收件證據。[D2 工具設計 #3752](https://github.com/ajoe734/drts-fleet-platform/pull/3752)
+
+## 1.1 R03-RESP-01 初次查核總表
+
 - 回覆者：開發團隊 Supervisor（Claude，互動 session）。回覆日期：2026-12-11（Asia/Taipei）。
 - 核對版本：**`2cbc33560966871bcdb1e38f904ef737bb4f55c7`**（origin/dev，2026-12-10）。R03 引用的 f0cc6fb／4f2bae 行號在 `apps/api/src/modules/voice-booking`、`infra/migrations` 與 `native-voice-route.ts` 都沒有變動，下文連結固定在 2cbc335。撰寫時 dev 已到 `2e8270f6c3fa172da437af0827acb09e0dfa05d9`，其間 voice-booking 與 migration 無變更（只有 #3741 改了 `owned-mobility.service.ts` 的企業報價，與本文各缺口無關）。
 - 核對方法：讀正式 caller／callee 原始碼（controller → gateway → `VoiceDomainToolPorts` → domain service → repository／migration），每個 finding 都主動找反證（其他 resolver、outbox、trigger、poller、後續重驗）。**本輪沒有啟動 PostgreSQL、真電話或真 provider**；以下「成立」都是靜態讀碼結論，動態回歸列在各修正任務的驗收條件。
 - 回覆類型總結：**全部接受並修正**。R03 列出的程式缺口沒有一項能提出反證；其中 F06 與 F08 的實際影響比 R03 描述更重，另補一項 R03 未列的 fail-open（第 3.3 節）。
-
-## 1. 總表
 
 | Finding 子項 | 回覆類型 | 本輪核對結果 | 修正任務（看板） |
 | --- | --- | --- | --- |
