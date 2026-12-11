@@ -117,7 +117,13 @@ function geoHarness() {
     resolve,
     reorder: () => {
       candidates = g08.reordered_place_ids!.map(
-        (id) => candidates.find((c) => c.placeId === id)!,
+        (id) =>
+          candidates.find(
+            (c) =>
+              c.candidateId ===
+              inputs.geo_candidates.find((original) => original.placeId === id)!
+                .candidateId,
+          )!,
       );
     },
     conflict: () => {
