@@ -383,7 +383,7 @@ describe.skipIf(!connectionString)(
           snapshot_hash,readback_playback_id,input_epoch,media_epoch,control_sequence,lease_epoch,
           evidence,state,expires_at,proposal_id,confirmation_purpose,source_utterance_refs
          ) VALUES ($1,$2,$3,1,'create_owned_order','speech_llm','hash-r03',$4,0,0,1,1,
-          '{}'::jsonb,'awaiting_answer',$5,$6,$7,$8::jsonb)`,
+          '{}'::jsonb,'readback_playing',$5,$6,$7,$8::jsonb)`,
         [
           confirmationId,
           session.sid,
@@ -395,6 +395,14 @@ describe.skipIf(!connectionString)(
           JSON.stringify(["utt_1"]),
         ],
       );
+      expect(
+        await confirmation.markProposalReadbackCompleted({
+          voiceSessionId: session.sid,
+          confirmationId,
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
       return { intentId, taskRef, operationRef, proposalRef, confirmationId };
     }
 
@@ -572,7 +580,7 @@ describe.skipIf(!connectionString)(
           },
           makeCtx(session, "r03_b_fault"),
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow("injected response loss after write");
       fault = undefined;
 
       const afterFault = await counts(proposal.intentId);
@@ -619,7 +627,7 @@ describe.skipIf(!connectionString)(
           },
           makeCtx(session, "r03_b_commit_fault"),
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow("injected connection loss before write");
       fault = undefined;
 
       const afterFault = await counts(proposal.intentId);
