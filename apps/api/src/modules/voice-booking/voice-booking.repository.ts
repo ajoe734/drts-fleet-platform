@@ -1831,6 +1831,15 @@ export class VoiceBookingRepository {
     return res.rows[0] ? mapLocationTaskRow(res.rows[0]) : null;
   }
 
+  /** Returns the resolved location evidence for `locationRef`, enriched with
+   * the server's own `pickup_plan`/`operational_status` columns so callers
+   * (VOICE-R03-QUALIFICATION-REQUALIFY-20261210) can refuse a `needs_input`/
+   * `ineligible` location before it reaches `prepare_booking`/
+   * `prepare_booking_change`, and can validate a caller-stated
+   * `pickup_point_ref` against the server's own pickup-plan selection
+   * instead of trusting the caller's ref blind. `operationalStatus`/
+   * `pickupPlan` are additive fields alongside the existing resolved
+   * address payload; callers that only read `.address` are unaffected. */
   async findResolvedLocationByRef(
     voiceSessionId: string,
     locationRef: string,
@@ -1839,9 +1848,11 @@ export class VoiceBookingRepository {
     if (!this.isEnabled()) return null;
     const res = await (executor ?? this.requireDatabase()).query<{
       resolved_location: Record<string, unknown> | null;
+      pickup_plan: Record<string, unknown> | null;
+      operational_status: string | null;
       expires_at: string | Date | null;
     }>(
-      `SELECT resolved_location, expires_at
+      `SELECT resolved_location, pickup_plan, operational_status, expires_at
        FROM voice.location_task
        WHERE voice_session_id = $1 AND location_ref = $2
        LIMIT 1`,
@@ -1852,7 +1863,11 @@ export class VoiceBookingRepository {
     if (row.expires_at && Date.parse(String(row.expires_at)) <= Date.now()) {
       return null;
     }
-    return row.resolved_location;
+    return {
+      ...row.resolved_location,
+      pickupPlan: row.pickup_plan ?? null,
+      operationalStatus: row.operational_status ?? null,
+    };
   }
 
   async bindIntentResource(

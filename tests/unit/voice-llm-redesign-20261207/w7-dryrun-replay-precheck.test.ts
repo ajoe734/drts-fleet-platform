@@ -32,6 +32,7 @@ import {
   VoiceConfirmationService,
   createVoiceConfirmationPort,
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import {
@@ -247,11 +248,17 @@ function makeStatefulDomainStack(options?: {
     [
       "loc_pickup_taipei_station",
       {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北車站東三門",
           normalizedAddress: "台北市中正區北平西路3號東三門",
           lat: 25.0478,
           lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -260,11 +267,17 @@ function makeStatefulDomainStack(options?: {
     [
       "loc_dropoff_city_hall",
       {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北市信義區市府路1號",
           normalizedAddress: "台北市信義區市府路1號",
           lat: 25.0375,
           lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -366,6 +379,15 @@ function makeStatefulDomainStack(options?: {
     findSessionById: vi.fn(async (id: string) =>
       id === sessionRow.voiceSessionId ? { ...sessionRow } : null,
     ),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      status: "active",
+      version: 1,
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
+    })),
     findIntentById: vi.fn(async (intentId: string) => {
       for (const i of intents.values()) {
         if (i.intentId === intentId) return i;
@@ -584,8 +606,10 @@ function makeStatefulDomainStack(options?: {
       } as never,
       contacts: {} as never,
       repository: repository as unknown as VoiceBookingRepository,
-      drafts: {
-        areas: {
+      drafts: new VoiceBookingDraftService(
+        repository as never,
+        { resolve: vi.fn() } as never,
+        {
           evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
             decision: "serviceable" as const,
             serviceProductType: cmd.serviceProductType,
@@ -612,16 +636,26 @@ function makeStatefulDomainStack(options?: {
                 reasonMessages: [],
               },
             ],
+            serviceAreaCodes: ["taipei-metro"],
+            geometryVersionRefs: ["runtime-scope-default"],
             reasonCodes: [],
             reasonMessages: [],
-            policyVersions: {},
-            geometryVersionRefs: {},
-            serviceable: true,
           })),
-        },
-      } as never,
+        } as never,
+        {
+          getRuntimeServiceProductByType: vi.fn((type: string) => ({
+            active: true,
+            timing: type === "taxi_reservation" ? "reservation" : "realtime",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+          assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+        } as never,
+      ),
       confirmation: confirmationService,
       credential: "test-cred",
+      commands: { enqueue: vi.fn(async () => undefined) } as never,
     },
     undefined,
     undefined,
