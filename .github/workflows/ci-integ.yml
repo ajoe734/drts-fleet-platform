@@ -1594,6 +1594,99 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-r03-postgres
+          shopt -s nullglob
+          files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts)
+          shopt -u nullglob
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "VOICE-R03 PostgreSQL gate: no tests/integration/voice-customer-service/*r03-*.integration.test.ts files found" >&2
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+          printf '%s\n' "${files[@]}" > .artifacts/voice-r03-postgres/expected-files.txt
+          pnpm exec vitest run "${files[@]}" \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+
+          expected = [
+              line.strip()
+              for line in Path(".artifacts/voice-r03-postgres/expected-files.txt").read_text().splitlines()
+              if line.strip()
+          ]
+          if not expected:
+              raise SystemExit("VOICE-R03 PostgreSQL gate: expected file list is empty")
+
+          report = json.loads(Path(".artifacts/voice-r03-postgres/postgres-results.json").read_text())
+          total = report.get("numTotalTests", 0)
+          pending = report.get("numPendingTests", 0)
+          if total <= 0 or pending or not report.get("success"):
+              raise SystemExit(
+                  f'VOICE-R03 PostgreSQL gate: total={total}, pending={pending}, success={report.get("success")}'
+              )
+
+          test_results = report.get("testResults")
+          if not isinstance(test_results, list):
+              raise SystemExit("VOICE-R03 PostgreSQL gate: missing testResults array")
+
+          def normalize(name):
+              return name.replace("\\", "/") if isinstance(name, str) else name
+
+          actual_by_file = {}
+          for suite in test_results:
+              if not isinstance(suite, dict):
+                  raise SystemExit("VOICE-R03 PostgreSQL gate: malformed testResults entry")
+              name = normalize(suite.get("name"))
+              matched = [
+                  path for path in expected
+                  if isinstance(name, str) and (name == path or name.endswith("/" + path))
+              ]
+              if len(matched) != 1:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: unexpected or ambiguous suite name {name!r}")
+              if matched[0] in actual_by_file:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: duplicate suite for {matched[0]!r}")
+              actual_by_file[matched[0]] = suite
+
+          missing = sorted(set(expected) - set(actual_by_file))
+          extra = sorted(set(actual_by_file) - set(expected))
+          if missing or extra:
+              raise SystemExit(f"VOICE-R03 PostgreSQL gate: file list mismatch, missing={missing}, extra={extra}")
+
+          for path in expected:
+              suite = actual_by_file[path]
+              cases = suite.get("assertionResults")
+              if not isinstance(cases, list) or not cases:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} ran zero tests")
+              non_passed = [
+                  case.get("status") if isinstance(case, dict) else case
+                  for case in cases
+                  if not isinstance(case, dict) or case.get("status") != "passed"
+              ]
+              if non_passed:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} has non-passed case status {non_passed}")
+
+          summary = ", ".join(
+              f'{path}: {len(actual_by_file[path]["assertionResults"])} passed' for path in expected
+          )
+          print(f"VOICE-R03 PostgreSQL gate: {len(expected)} file(s) executed, zero skipped/pending -- {summary}")
+          PY_GATE
+      - name: Upload VOICE-R03 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-r03-postgres-${{ github.sha }}
+          path: .artifacts/voice-r03-postgres
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
       - name: Run integration tests
