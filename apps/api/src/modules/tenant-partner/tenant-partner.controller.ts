@@ -58,6 +58,7 @@ import type {
   PartnerEligibilityReviewResolution,
   PartnerEligibilityVerificationRecord,
   PartnerIngressHandoffSession,
+  PlatformTenantModule,
   RecordReferralEmbedConsentCommand,
   ReferralEmbedHandoffArtifact,
   ReferralEmbedSession,
@@ -2456,6 +2457,81 @@ export class TenantPartnerController {
       computedAt: new Date().toISOString(),
     };
     return toApiSuccessEnvelope(summary, requestId);
+  }
+
+  @Get("tenant/modules")
+  @RequireRealms("tenant")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantModules(
+    @CurrentIdentity() identity: IdentityContext | null,
+    @Headers("x-tenant-id") headerTenantId?: string,
+    @Query("tenantId") queryTenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ): Promise<
+    ApiSuccessEnvelope<{
+      tenantId: string;
+      enabledModules: PlatformTenantModule[];
+    }>
+  > {
+    if (!identity || !identity.actorId?.trim()) {
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "AUTHENTICATION_REQUIRED",
+        "Authenticated tenant session is required to read enabled modules.",
+      );
+    }
+
+    const sessionTenantId = identity.tenantId?.trim() ?? "";
+    if (identity.realm !== "tenant" || !sessionTenantId) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "TENANT_SCOPE_MISMATCH",
+        "A verified own-tenant session is required to read enabled modules.",
+      );
+    }
+
+    const normalizedHeaderTenantId = headerTenantId?.trim();
+    const normalizedQueryTenantId = queryTenantId?.trim();
+    if (
+      (normalizedHeaderTenantId &&
+        normalizedHeaderTenantId !== sessionTenantId) ||
+      (normalizedQueryTenantId && normalizedQueryTenantId !== sessionTenantId)
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "TENANT_SCOPE_MISMATCH",
+        "Cross-tenant module access is forbidden. Principal tenantId does not match requested tenantId.",
+        {
+          targetTenantId:
+            normalizedHeaderTenantId &&
+            normalizedHeaderTenantId !== sessionTenantId
+              ? normalizedHeaderTenantId
+              : normalizedQueryTenantId,
+          principalTenantId: sessionTenantId,
+        },
+      );
+    }
+
+    this.tenantPartnerService.assertTenantAccessScope(
+      sessionTenantId,
+      identity,
+      "read",
+    );
+
+    const tenantModules = await Promise.resolve(
+      this.tenantPartnerService.listTenantModulesForReadiness(sessionTenantId),
+    );
+    const enabledModules = Array.from(
+      new Set<PlatformTenantModule>(tenantModules),
+    );
+
+    return toApiSuccessEnvelope(
+      {
+        tenantId: sessionTenantId,
+        enabledModules,
+      },
+      requestId,
+    );
   }
 
   private buildApiKeyReadinessItem(

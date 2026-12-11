@@ -1,3 +1,4 @@
+import type { PlatformTenantModule } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web";
 import { t as defaultTranslate } from "@/lib/translations";
 
@@ -35,13 +36,25 @@ export type TenantNavItem = {
   badge?: string;
   badgeTone?: CanvasTone;
   matchPaths?: string[];
+  requiredModule?: PlatformTenantModule;
 };
 
 export type TenantNavEntry = TenantNavDivider | TenantNavItem;
 
 export type TenantNavOptions = {
   pendingBookingsCount?: number | null | undefined;
+  enabledModules?: readonly PlatformTenantModule[] | null | undefined;
 };
+
+export function isNavItemEnabledForModules(
+  item: TenantNavItem,
+  enabledModules: readonly PlatformTenantModule[] | null | undefined,
+): boolean {
+  if (!item.requiredModule || enabledModules == null) {
+    return true;
+  }
+  return enabledModules.includes(item.requiredModule);
+}
 
 function formatPendingBookingsBadge(
   count: number | null | undefined,
@@ -60,134 +73,186 @@ export function createTenantNavEntries(
   const bookingsBadge = formatPendingBookingsBadge(
     options?.pendingBookingsCount,
   );
-  return [
-    { divider: t("shell.nav.workspace") },
-    { key: "home", href: "/", icon: "home", label: t("nav.home") },
+  const enabledModules = options?.enabledModules;
+  const sections: Array<{ divider: string; items: TenantNavItem[] }> = [
     {
-      key: "bookings",
-      href: "/bookings",
-      icon: "bookings",
-      label: t("nav.bookings"),
-      ...(bookingsBadge
-        ? { badge: bookingsBadge, badgeTone: "accent" as const }
-        : {}),
-      matchPaths: ["/bookings"],
+      divider: t("shell.nav.workspace"),
+      items: [
+        { key: "home", href: "/", icon: "home", label: t("nav.home") },
+        {
+          key: "bookings",
+          href: "/bookings",
+          icon: "bookings",
+          label: t("nav.bookings"),
+          ...(bookingsBadge
+            ? { badge: bookingsBadge, badgeTone: "accent" as const }
+            : {}),
+          matchPaths: ["/bookings"],
+          requiredModule: "enterprise_dispatch",
+        },
+        {
+          key: "newbooking",
+          href: "/bookings/new",
+          icon: "plus",
+          label: t("nav.newBooking"),
+          requiredModule: "enterprise_dispatch",
+        },
+      ],
     },
     {
-      key: "newbooking",
-      href: "/bookings/new",
-      icon: "plus",
-      label: t("nav.newBooking"),
-    },
-    { divider: t("shell.nav.directory") },
-    {
-      key: "passengers",
-      href: "/passengers",
-      icon: "passengers",
-      label: t("nav.passengers"),
-    },
-    {
-      key: "addresses",
-      href: "/addresses",
-      icon: "addresses",
-      label: t("nav.addresses"),
-    },
-    {
-      key: "costcenter",
-      href: "/cost-centers",
-      icon: "billing",
-      label: t("nav.costCenters"),
-    },
-    {
-      key: "rules",
-      href: "/rules",
-      icon: "flags",
-      label: t("nav.rules"),
-    },
-    { divider: t("shell.nav.access") },
-    {
-      key: "users",
-      href: "/users",
-      icon: "users",
-      label: t("nav.users"),
+      divider: t("shell.nav.directory"),
+      items: [
+        {
+          key: "passengers",
+          href: "/passengers",
+          icon: "passengers",
+          label: t("nav.passengers"),
+          requiredModule: "enterprise_dispatch",
+        },
+        {
+          key: "addresses",
+          href: "/addresses",
+          icon: "addresses",
+          label: t("nav.addresses"),
+          requiredModule: "enterprise_dispatch",
+        },
+        {
+          key: "costcenter",
+          href: "/cost-centers",
+          icon: "billing",
+          label: t("nav.costCenters"),
+          requiredModule: "enterprise_dispatch",
+        },
+        {
+          key: "rules",
+          href: "/rules",
+          icon: "flags",
+          label: t("nav.rules"),
+          matchPaths: ["/approval-requests"],
+          requiredModule: "enterprise_dispatch",
+        },
+      ],
     },
     {
-      key: "sessions",
-      href: "/sessions",
-      icon: "users",
-      label: t("nav.sessions"),
-    },
-    { divider: t("shell.nav.notifications") },
-    {
-      key: "notifications",
-      href: "/notifications",
-      icon: "bell",
-      label: t("nav.notifications"),
-    },
-    {
-      key: "sla",
-      href: "/sla",
-      icon: "sla",
-      label: t("nav.sla"),
-    },
-    { divider: t("shell.nav.finance") },
-    {
-      key: "billing",
-      href: "/billing",
-      icon: "billing",
-      label: t("nav.billing"),
+      divider: t("shell.nav.access"),
+      items: [
+        {
+          key: "users",
+          href: "/users",
+          icon: "users",
+          label: t("nav.users"),
+        },
+        {
+          key: "sessions",
+          href: "/sessions",
+          icon: "users",
+          label: t("nav.sessions"),
+        },
+      ],
     },
     {
-      key: "invoices",
-      href: "/invoices",
-      icon: "billing",
-      label: t("nav.invoices"),
+      divider: t("shell.nav.notifications"),
+      items: [
+        {
+          key: "notifications",
+          href: "/notifications",
+          icon: "bell",
+          label: t("nav.notifications"),
+        },
+        {
+          key: "sla",
+          href: "/sla",
+          icon: "sla",
+          label: t("nav.sla"),
+        },
+      ],
     },
     {
-      key: "reports",
-      href: "/reports",
-      icon: "reports",
-      label: t("nav.reports"),
-    },
-    { divider: t("shell.nav.integration") },
-    {
-      key: "apikeys",
-      href: "/api-keys",
-      icon: "apiKeys",
-      label: t("nav.apiKeys"),
-    },
-    {
-      key: "webhooks",
-      href: "/webhooks",
-      icon: "webhooks",
-      label: t("nav.webhooks"),
-    },
-    {
-      key: "integration-governance",
-      href: "/integration-governance",
-      icon: "integrationGov",
-      label: t("nav.integrationGovernance"),
-    },
-    { divider: t("shell.nav.system") },
-    {
-      key: "featureflags",
-      href: "/feature-flags",
-      icon: "flags",
-      label: t("nav.featureFlags"),
+      divider: t("shell.nav.finance"),
+      items: [
+        {
+          key: "billing",
+          href: "/billing",
+          icon: "billing",
+          label: t("nav.billing"),
+          requiredModule: "billing",
+        },
+        {
+          key: "invoices",
+          href: "/invoices",
+          icon: "billing",
+          label: t("nav.invoices"),
+          requiredModule: "billing",
+        },
+        {
+          key: "reports",
+          href: "/reports",
+          icon: "reports",
+          label: t("nav.reports"),
+          requiredModule: "reporting",
+        },
+      ],
     },
     {
-      key: "settings",
-      href: "/settings",
-      icon: "flags",
-      label: t("nav.settings"),
+      divider: t("shell.nav.integration"),
+      items: [
+        {
+          key: "apikeys",
+          href: "/api-keys",
+          icon: "apiKeys",
+          label: t("nav.apiKeys"),
+        },
+        {
+          key: "webhooks",
+          href: "/webhooks",
+          icon: "webhooks",
+          label: t("nav.webhooks"),
+          requiredModule: "webhooks",
+        },
+        {
+          key: "integration-governance",
+          href: "/integration-governance",
+          icon: "integrationGov",
+          label: t("nav.integrationGovernance"),
+        },
+      ],
     },
     {
-      key: "audit",
-      href: "/audit",
-      icon: "audit",
-      label: t("nav.audit"),
+      divider: t("shell.nav.system"),
+      items: [
+        {
+          key: "featureflags",
+          href: "/feature-flags",
+          icon: "flags",
+          label: t("nav.featureFlags"),
+        },
+        {
+          key: "settings",
+          href: "/settings",
+          icon: "flags",
+          label: t("nav.settings"),
+        },
+        {
+          key: "audit",
+          href: "/audit",
+          icon: "audit",
+          label: t("nav.audit"),
+        },
+      ],
     },
   ];
+
+  const entries: TenantNavEntry[] = [];
+  for (const section of sections) {
+    const visibleItems = section.items.filter((item) =>
+      isNavItemEnabledForModules(item, enabledModules),
+    );
+    if (visibleItems.length === 0) {
+      continue;
+    }
+    entries.push({ divider: section.divider }, ...visibleItems);
+  }
+  return entries;
 }
 
 export const tenantNavEntries = createTenantNavEntries(defaultTranslate);
