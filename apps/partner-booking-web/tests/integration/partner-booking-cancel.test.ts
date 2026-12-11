@@ -57,6 +57,7 @@ function transport() {
     authorization: string | null;
     idempotencyKey: string | null;
   }[] = [];
+  const handoffRequests: { body: unknown }[] = [];
   const record = () => ({
     bookingId: "booking-SIM-cancel",
     orderId: "SIM-cancel-order",
@@ -90,6 +91,9 @@ function transport() {
       if (url.pathname === "/api/partner/entries/" + entry.entrySlug)
         return envelope(entry);
       if (url.pathname === "/api/partner/ingress/handoff") {
+        handoffRequests.push({
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
         return envelope({
           accessToken: "SIM-cancel-session",
           tokenType: "Bearer",
@@ -172,6 +176,7 @@ function transport() {
   );
   return {
     cancelRequests,
+    handoffRequests,
     failNextCancel: () => {
       cancelShouldFail = true;
     },
@@ -304,6 +309,69 @@ describe("partner booking confirmed/receipt cancel action", () => {
     expect(api.cancelRequests[0].idempotencyKey).toBeTruthy();
     expect(api.cancelRequests[1].idempotencyKey).toBe(
       api.cancelRequests[0].idempotencyKey,
+    );
+  });
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209 R1 (reopen review): the cancel action's
+   * handoff call carried only entrySlug+partnerUserRef, which strict
+   * (production/staging) environments reject with
+   * PARTNER_ISSUER_SESSION_REQUIRED once PARTNER-EMBED-SIGNED-SESSION-REQUIRED
+   * is enforced (verified separately against the real TenantPartnerService in
+   * apps/api/tests/unit/partner-booking-cancel.service.test.ts -- this unit
+   * BFF transport only proves the wiring: does the page forward whatever
+   * issuerSession the caller supplies, and otherwise fall back to today's
+   * bare-ref behavior unchanged). The strict-mode signature/expiry/jti
+   * verification itself lives in apps/api and is intentionally mocked at this
+   * BFF boundary, not re-derived here.
+   */
+  it("forwards an issuerSession from the page query into the cancel handoff when the caller supplies one", async () => {
+    const api = transport();
+    const page: any = await ConfirmedPage(
+      args({ issuerSession: "SIM-bank-signed-session-token" }),
+    );
+    const cancelAction = page.props.cancelAction as (
+      formData: FormData,
+    ) => Promise<void>;
+    const formData = new FormData();
+    formData.set("bookingId", "booking-SIM-cancel");
+    const handoffsBeforeCancel = api.handoffRequests.length;
+
+    try {
+      await cancelAction(formData);
+    } catch {
+      // NEXT_REDIRECT is expected; the handoff capture below is what this
+      // test verifies.
+    }
+
+    expect(api.handoffRequests).toHaveLength(handoffsBeforeCancel + 1);
+    expect(api.handoffRequests.at(-1)!.body).toMatchObject({
+      entrySlug: "sim-cancel",
+      partnerUserRef: "SIM-cancel-ref",
+      issuerSession: "SIM-bank-signed-session-token",
+    });
+  });
+
+  it("omits issuerSession from the cancel handoff when the page query carries none, matching today's bare-ref behavior", async () => {
+    const api = transport();
+    const page: any = await ConfirmedPage(args());
+    const cancelAction = page.props.cancelAction as (
+      formData: FormData,
+    ) => Promise<void>;
+    const formData = new FormData();
+    formData.set("bookingId", "booking-SIM-cancel");
+    const handoffsBeforeCancel = api.handoffRequests.length;
+
+    try {
+      await cancelAction(formData);
+    } catch {
+      // NEXT_REDIRECT is expected; the handoff capture below is what this
+      // test verifies.
+    }
+
+    expect(api.handoffRequests).toHaveLength(handoffsBeforeCancel + 1);
+    expect(api.handoffRequests.at(-1)!.body).not.toHaveProperty(
+      "issuerSession",
     );
   });
 });

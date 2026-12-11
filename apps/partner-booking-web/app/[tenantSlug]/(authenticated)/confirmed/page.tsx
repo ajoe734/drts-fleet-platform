@@ -30,6 +30,7 @@ export default async function PartnerConfirmedPage({
   const query = (await searchParams) ?? {};
   const locale = await getServerLocale();
   const partnerUserRef = partnerReadValue(query.partnerUserRef);
+  const issuerSession = partnerReadValue(query.issuerSession);
   const cancelError = partnerReadValue(query.cancelError);
 
   async function cancelBooking(formData: FormData) {
@@ -59,6 +60,7 @@ export default async function PartnerConfirmedPage({
       const handoff = await createPartnerIngressHandoff({
         entrySlug: entry.entrySlug,
         partnerUserRef,
+        ...(issuerSession ? { issuerSession } : {}),
       });
       const session = createPartnerSessionFromIngressHandoff(handoff, entry);
       await cancelPartnerBooking(
