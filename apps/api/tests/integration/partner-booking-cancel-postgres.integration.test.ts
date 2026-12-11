@@ -15,6 +15,7 @@ import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mob
 import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { ServiceProductService } from "../../src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
+import { TenantPartnerRepository } from "../../src/modules/tenant-partner/tenant-partner.repository";
 
 // R3: selected by the existing hosted integration job, after `pnpm db:migrate`.
 // No DDL, replacement schema, or mocked cancellation/ownership/idempotency logic.
@@ -163,7 +164,17 @@ describe.runIf(Boolean(process.env.DATABASE_URL))(
         tenantId,
         owner,
         created,
-        cold: () => instance(connection(), partners),
+        cold: () => {
+          const database = connection();
+          // Cancellation's quota-release collaborator also uses the formal
+          // repository. This fixture has no consumption, so it releases none.
+          const durablePartners = new TenantPartnerService(
+            new AuditNotificationService(),
+            new TenantPartnerRepository(database),
+          );
+          partnersToClose.push(durablePartners);
+          return instance(database, durablePartners);
+        },
       };
     }
 
