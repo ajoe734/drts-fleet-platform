@@ -1,3 +1,4 @@
+import { setDriverLocaleOwner } from "./driver-locale";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -140,6 +141,7 @@ function applySession(session: DriverDeviceProvisioningSession | null) {
     : DEV_DRIVER_ID
       ? createDriverClient(API_URL, DEV_DRIVER_ID)
       : null;
+  setDriverLocaleOwner(session?.driverId ?? DEV_DRIVER_ID ?? null);
 }
 
 function setDriverIdentityIssue(message: string | null) {

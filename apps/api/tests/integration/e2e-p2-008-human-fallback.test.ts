@@ -18,6 +18,10 @@ import {
   buildReadyDispatchGateInput,
   createPublicFleetHarness,
 } from "./e2e-p2-test-helpers";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const TENANT_ID = "tenant-demo-001";
 const AV_VEHICLE_ID = "veh-av-demo-001";
@@ -337,6 +341,19 @@ function createOwnedMobilityDispatchHarness() {
     undefined,
     undefined,
     sandboxDispatchGateService,
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   return {

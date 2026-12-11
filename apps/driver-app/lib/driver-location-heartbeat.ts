@@ -1,3 +1,4 @@
+import { getDriverLocale } from "./driver-locale";
 import type {
   DriverLocationHeartbeatEnvelope,
   DriverTaskRecord,
@@ -696,12 +697,22 @@ async function applyHeartbeatTracking(
           showsBackgroundLocationIndicator: true,
           timeInterval: cadence.intervalMs,
           foregroundService: {
-            notificationTitle: isAvailability
-              ? "On duty — available for dispatch"
-              : "Trip tracking active",
-            notificationBody: isAvailability
-              ? "DRTS is sharing your location so dispatch can offer you nearby jobs."
-              : "DRTS is sending driver location heartbeats for the active trip.",
+            notificationTitle:
+              getDriverLocale() === "en"
+                ? isAvailability
+                  ? "On duty — available for dispatch"
+                  : "Trip tracking active"
+                : isAvailability
+                  ? "值勤中，可接受派遣"
+                  : "行程位置追蹤中",
+            notificationBody:
+              getDriverLocale() === "en"
+                ? isAvailability
+                  ? "DRTS is sharing your location so dispatch can offer you nearby jobs."
+                  : "DRTS is sending driver location heartbeats for the active trip."
+                : isAvailability
+                  ? "DRTS 正在分享你的位置，以便調度提供附近任務。"
+                  : "DRTS 正在回報目前行程的司機位置。",
             killServiceOnDestroy: false,
           },
         });

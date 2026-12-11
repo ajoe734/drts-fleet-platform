@@ -18,6 +18,8 @@ export function prepareVoiceOrder(input: {
   snapshot: QualifiedVoiceBookingSnapshot & { pickupNotes?: string };
 }) {
   const now = new Date().toISOString();
+  const qualification = input.snapshot.bookingQualification;
+  const isScheduledReservation = qualification.timingMode === "scheduled";
   const order: OwnedOrderRecord = {
     orderId: `voice-${input.commandId}`,
     orderNo: `VOICE-${input.commandId}`,
@@ -31,11 +33,17 @@ export function prepareVoiceOrder(input: {
     issuerAuthorizationRef: null,
     passengerDisclosure: null,
     serviceBucket: "standard_taxi",
-    dispatchSemantics: "realtime",
+    // Mirrors the `isScheduled` branch in voice-domain-tool-ports.ts's
+    // create_booking effect: dispatchSemantics/timingMode must agree with
+    // the server-confirmed qualification snapshot, not be hardcoded to
+    // realtime, or every scheduled reservation fails
+    // applyVoiceBookingQualification below with VOICE_PRODUCT_HANDOFF_REQUIRED.
+    dispatchSemantics: isScheduledReservation ? "reservation" : "realtime",
+    timingMode: qualification.timingMode,
     businessDispatchSubtype: null,
     status: "ready_for_dispatch",
-    pickup: input.snapshot.bookingQualification.pickup.address,
-    dropoff: input.snapshot.bookingQualification.dropoff.address,
+    pickup: qualification.pickup.address,
+    dropoff: qualification.dropoff.address,
     passenger: input.snapshot.bookingRequirements.passengerContact,
     bookingId: null,
     bookingType: null,

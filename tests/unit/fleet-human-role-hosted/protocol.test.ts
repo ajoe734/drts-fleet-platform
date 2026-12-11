@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  call,
   deactivateMember,
   getSession,
   getSessionExpectRejected,
@@ -1239,6 +1240,61 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
     vi.unstubAllGlobals();
   });
 
+  describe("call() invoker header placement", () => {
+    // FLEET-HOSTED-OPEN-ROUTE-INVOKER-HEADER-20261208: hosted run
+    // ci-integ 47945891921 got HTTP 401 JWT_INVALID from
+    // accept-with-password. BootstrapAuthGuard.populateOpenRouteIdentity's
+    // extractBearerToken falls back from x-drts-authorization to
+    // authorization (apps/api/src/common/auth/bootstrap-auth.guard.ts); on
+    // an OpenRoute call with no appToken, whatever call() puts in
+    // `authorization` gets verified as an app JWT. The prior implementation
+    // put the Cloud Run invoker id_token there unconditionally.
+    function oldCallHeaders(invokerToken: string, appToken?: string): Record<string, string> {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        authorization: `Bearer ${invokerToken}`,
+      };
+      if (appToken) headers["x-drts-authorization"] = `Bearer ${appToken}`;
+      return headers;
+    }
+
+    it("old red: the prior header construction puts the invoker id_token in `authorization` even with no appToken", () => {
+      const headers = oldCallHeaders("invoker-id-token");
+      // This is exactly what a real OpenRoute guard's extractBearerToken
+      // would read and try to verify as an app JWT, producing the hosted
+      // run's 401 JWT_INVALID.
+      expect(headers.authorization).toBe("Bearer invoker-id-token");
+      expect(headers["x-drts-authorization"]).toBeUndefined();
+    });
+
+    it("new green: call() sends the invoker id_token only in x-serverless-authorization, never in authorization, with or without an appToken", async () => {
+      const seenHeaders: Array<Record<string, string>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_input: URL | RequestInfo, init?: RequestInit) => {
+          seenHeaders.push({ ...(init?.headers as Record<string, string>) });
+          return jsonResponse(200, { data: {} });
+        }),
+      );
+
+      await call(synthConfig, synthConfig.apiOrigin, synthConfig.apiIdToken, "open route probe", "/api/auth/partner/password-login", {
+        method: "POST",
+        body: { probe: true },
+      });
+      await call(synthConfig, synthConfig.apiOrigin, synthConfig.apiIdToken, "app-token route probe", "/api/fleet-partner/drivers", {
+        appToken: synthAdminToken,
+      });
+
+      expect(seenHeaders).toHaveLength(2);
+      for (const headers of seenHeaders) {
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
+      }
+      expect(seenHeaders[0]!["x-drts-authorization"]).toBeUndefined();
+      expect(seenHeaders[1]!["x-drts-authorization"]).toBe(`Bearer ${synthAdminToken}`);
+    });
+  });
+
   it("preserves positive passwordLogin + getSession prior evidence with version header and snake_case normalization", async () => {
     const requests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
     vi.stubGlobal(
@@ -1425,7 +1481,8 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         expect(url).toBe("https://api.synthetic.invalid/api/auth/session");
         expect(init?.method).toBe("GET");
-        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
         expect(headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
         return jsonResponse(401, {
           error: {
@@ -1577,7 +1634,13 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         expect(url).toBe("https://api.synthetic.invalid/api/auth/partner/password-login");
         expect(init?.method).toBe("POST");
-        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        // This is an OpenRoute with no appToken: the invoker id_token must
+        // travel only in x-serverless-authorization, never in `authorization`
+        // -- FLEET-HOSTED-OPEN-ROUTE-INVOKER-HEADER-20261208, reproducing
+        // hosted run ci-integ 47945891921's 401 JWT_INVALID on this exact call.
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(headers["x-drts-authorization"]).toBeUndefined();
         expect(JSON.parse(String(init?.body))).toEqual(loginInput);
         return jsonResponse(401, {
           error: {

@@ -15,10 +15,18 @@
  *   This is the same mechanism tests/e2e/operational-document-upload.ts
  *   already uses in deploy-dev.yml's operational acceptance job.
  * - Every call to a Cloud Run service's own origin also needs that
- *   service's Cloud Run invoker id_token in `Authorization`; the
- *   *application* bearer (admin or persona session) travels in
- *   `x-drts-authorization` instead, exactly like
- *   `operationalRoleRequestHeaders()` in operational-document-upload.ts.
+ *   service's Cloud Run invoker id_token, sent in `X-Serverless-Authorization`
+ *   (Cloud Run's own alternate IAM-invoker header; see `call()` below) so it
+ *   never collides with the *application* bearer (admin or persona session),
+ *   which travels in `x-drts-authorization` instead -- or is simply absent
+ *   on the few routes (accept-with-password, password-login) that take no
+ *   app token at all. This is the same separation
+ *   `operationalRoleRequestHeaders()` in operational-document-upload.ts and
+ *   every `apps/*\/app/control-plane-proxy/[...path]/route.ts` BFF already
+ *   use; putting the invoker token in plain `authorization` instead would
+ *   make `BootstrapAuthGuard.populateOpenRouteIdentity`'s `authorization`
+ *   fallback (`extractBearerToken`) verify it as an app JWT and reject it
+ *   with 401 JWT_INVALID on any open route with no app token.
  * - Fleet staff invitations are real email (FleetInvitationDeliveryService),
  *   sent through the same NotificationDeliveryService/SMTP transport and
  *   recipient allowlist as the existing SR-LIVE-MAIL-001 tenant harness, so
@@ -29,7 +37,14 @@
  *   find the candidate mail and then binding it to this run's own just-
  *   issued invitation by its exact expiresAt (requireMatchingInvitationExpiry)
  *   so a stale, already-expired mail left over from an earlier aborted run
- *   is never silently accepted as this run's own.
+ *   is never silently accepted as this run's own. Because the mailbox is
+ *   shared across runs, the first persona's poll would otherwise return
+ *   the oldest unconsumed mail in the mailbox (possibly left over from an
+ *   earlier aborted run), not this run's own newest invitation; this
+ *   script therefore resolves a baseline UID (resolveBaselineUid) before
+ *   issuing any invitation, and the mailbox helper also skips (rather
+ *   than fails on) any candidate whose expiry does not match, so it keeps
+ *   walking forward instead of refusing and failing the run.
  * - `manageFleetHumanRole` (PUT .../human-roles) only works for a principal
  *   already linked through the Google-OIDC partner callback
  *   (`partner_user_identity_links`); invite+accept-with-password staff have
@@ -157,9 +172,21 @@ export async function call(
     fleetPartnerIdHeader?: string;
   } = {},
 ): Promise<{ status: number; body: unknown }> {
+  // The Cloud Run invoker id_token must never travel in `authorization`:
+  // BootstrapAuthGuard.populateOpenRouteIdentity falls back to `authorization`
+  // when `x-drts-authorization` is absent (see extractBearerToken in
+  // apps/api/src/common/auth/bootstrap-auth.guard.ts), so on an OpenRoute
+  // call with no appToken (accept-with-password, password-login) a Google
+  // id_token placed there gets verified as an app JWT and rejected with 401
+  // JWT_INVALID before the controller ever runs. `X-Serverless-Authorization`
+  // is Cloud Run's own alternate IAM-invoker header -- already the
+  // convention this repo's BFF proxies use for exactly this reason (see
+  // apps/*/app/control-plane-proxy/[...path]/route.ts) -- so it carries the
+  // invoker proof while leaving `authorization`/`x-drts-authorization` free
+  // for the application-level credential.
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    authorization: `Bearer ${invokerToken}`,
+    "x-serverless-authorization": `Bearer ${invokerToken}`,
   };
   if (init.appToken) headers["x-drts-authorization"] = `Bearer ${init.appToken}`;
   if (init.stepUpReference)
@@ -593,11 +620,33 @@ function resolveRecipientEmail(): string {
   return parsed.recipient;
 }
 
-/** Polls for the mail IMAP UID order already identifies, then binds it to
- * `expectedExpiresAt` (this run's own just-issued invitation) before ever
- * returning its token -- a stale mail left over from an earlier aborted
- * run would carry a different, already-past expiresAt and is rejected
- * here instead of silently accepted (see requireMatchingInvitationExpiry). */
+/** Reads the shared mailbox's current highest UID before this run issues
+ * its own first invitation, so `min_uid` already excludes any invitation
+ * mail an earlier (e.g. aborted) run left unconsumed -- otherwise the
+ * first persona's poll would return that oldest leftover mail instead of
+ * this run's own. */
+function resolveBaselineUid(): number {
+  const result = spawnSync(
+    "python3",
+    [mailboxHelperPath],
+    { input: JSON.stringify({ mode: "baseline" }), encoding: "utf-8", timeout: 30_000 },
+  );
+  if (result.status !== 0 || !result.stdout.trim())
+    throw new Error(`Resolving the invite mailbox baseline failed: ${result.stdout.trim() || result.stderr.trim()}`);
+  const parsed = JSON.parse(result.stdout.trim()) as { baseline_uid?: number };
+  if (typeof parsed.baseline_uid !== "number" || parsed.baseline_uid < 0)
+    throw new Error("Resolving the invite mailbox baseline returned an invalid shape");
+  return parsed.baseline_uid;
+}
+
+/** Polls for the mail IMAP UID order already identifies, skipping any
+ * candidate whose parsed expiry does not match `expectedExpiresAt` (this
+ * run's own just-issued invitation) instead of accepting it -- the
+ * baseline UID above should already exclude mail left over from an
+ * earlier aborted run, but this is a second line of defense against
+ * exactly that. `requireMatchingInvitationExpiry` re-checks the same
+ * binding here as well, so a mismatch can never slip through even if the
+ * helper's own skip logic has a defect. */
 function pollInvitationMailbox(
   minUid: number,
   expectedExpiresAt: string,
@@ -606,7 +655,7 @@ function pollInvitationMailbox(
     "python3",
     [mailboxHelperPath],
     {
-      input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90 }),
+      input: JSON.stringify({ min_uid: minUid, timeout_seconds: 90, expected_expires_at: expectedExpiresAt }),
       encoding: "utf-8",
       timeout: 120_000,
     },
@@ -972,7 +1021,7 @@ async function main(): Promise<void> {
       return handle;
     }
 
-    let minUid = 0;
+    let minUid = resolveBaselineUid();
     async function inviteAcceptLogin(
       targetFleetPartnerId: string,
       entrySlug: string,

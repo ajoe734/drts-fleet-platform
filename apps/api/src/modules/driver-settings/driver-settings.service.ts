@@ -48,7 +48,7 @@ export class DriverSettingsService implements OnModuleInit {
     // Return defaults
     const defaults: DriverSettings = {
       driverId,
-      language: "en",
+      language: "zh-TW",
       notificationsEnabled: true,
       autoAcceptEnabled: false,
       maxAcceptRadius: null,

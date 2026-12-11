@@ -24,6 +24,10 @@ import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const SAMPLE_PROOF_PHOTO = "cHJvb2YtcGhvdG8tMDAx";
 
@@ -76,19 +80,40 @@ function createService() {
     callcenterService as never,
     taskEventsService,
     opsDispatchEventsService,
+    undefined, // ownedMobilityRepository
+    undefined, // tenantPartnerService
+    undefined, // vehicleEligibilityService
+    undefined, // serviceProductService
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   return { service, auditNotificationService };
 }
 
-function bookAndAssign(
+async function bookAndAssign(
   service: OwnedMobilityService,
   overrides: {
     minPhotoCount?: number;
     signoffRequired?: boolean;
   } = {},
 ) {
-  const booking = service.createTenantBooking(
+  const booking = (await service.createTenantBooking(
     {
       businessDispatchSubtype: "enterprise_dispatch",
       reservationWindowStart: "2026-05-01T09:00:00.000Z",
@@ -99,7 +124,7 @@ function bookAndAssign(
       ...overrides,
     },
     "tenant-demo-001",
-  ) as { orderId: string; bookingId: string };
+  )) as { orderId: string; bookingId: string };
 
   const dispatchResult = service.dispatchOrder(booking.orderId, {
     mode: "auto",
@@ -126,7 +151,7 @@ afterEach(() => {
 describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
   it("accepts a dispatched task and the acceptance is durably readable back through order status, task status, and the dispatch trace", async () => {
     const { service } = createService();
-    const { booking, assignment } = bookAndAssign(service);
+    const { booking, assignment } = await bookAndAssign(service);
 
     const accepted = await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",
@@ -150,7 +175,7 @@ describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
 
   it("rejects a task with no reason code (REJECT_REASON_REQUIRED) and leaves the assignment untouched", async () => {
     const { service } = createService();
-    const { booking, assignment } = bookAndAssign(service);
+    const { booking, assignment } = await bookAndAssign(service);
 
     await expect(
       service.rejectDriverTask(assignment.taskId, { reasonCode: "" } as never),
@@ -166,7 +191,7 @@ describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
 
   it("rejects a task with a reason code and records the rejection in the dispatch trace", async () => {
     const { service } = createService();
-    const { assignment } = bookAndAssign(service);
+    const { assignment } = await bookAndAssign(service);
 
     const rejected = await service.rejectDriverTask(assignment.taskId, {
       reasonCode: "too_far",
@@ -186,7 +211,7 @@ describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
 
   it("times out an unmatched order into the redispatch priority queue (covers the 過期任務 acceptance gap) and the requeue is readable back on the order", async () => {
     const { service } = createService();
-    const booking = service.createTenantBooking(
+    const booking = (await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-05-01T09:00:00.000Z",
@@ -196,7 +221,7 @@ describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
         passenger: { name: "QA Rider", phone: "0911222333" },
       },
       "tenant-demo-001",
-    ) as { orderId: string };
+    )) as { orderId: string };
 
     service.dispatchOrder(booking.orderId, { mode: "auto" });
 
@@ -216,7 +241,7 @@ describe("SR-QA-DRIVER-001 C053: driver accept / reject / timeout", () => {
 describe("SR-QA-DRIVER-001 C054: trip state machine (illegal jumps, idempotent re-press)", () => {
   it("runs the full depart->arrive->start->complete flow and each step is readable back on the order and driver task", async () => {
     const { service } = createService();
-    const { booking, assignment } = bookAndAssign(service);
+    const { booking, assignment } = await bookAndAssign(service);
 
     await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",
@@ -250,7 +275,7 @@ describe("SR-QA-DRIVER-001 C054: trip state machine (illegal jumps, idempotent r
 
   it("rejects starting a trip before the driver has arrived at pickup (illegal skip of enroute/arrived)", async () => {
     const { service } = createService();
-    const { assignment } = bookAndAssign(service);
+    const { assignment } = await bookAndAssign(service);
 
     await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",
@@ -274,7 +299,7 @@ describe("SR-QA-DRIVER-001 C054: trip state machine (illegal jumps, idempotent r
 
   it("rejects an illegal backward/duplicate-skip transition (accept -> complete) with DRIVER_TASK_TRANSITION_INVALID", async () => {
     const { service } = createService();
-    const { assignment } = bookAndAssign(service);
+    const { assignment } = await bookAndAssign(service);
 
     await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",
@@ -292,7 +317,7 @@ describe("SR-QA-DRIVER-001 C054: trip state machine (illegal jumps, idempotent r
 
   it("is idempotent for a re-pressed depart action from the same status (重按/失聯恢復 recovery case)", async () => {
     const { service } = createService();
-    const { assignment } = bookAndAssign(service);
+    const { assignment } = await bookAndAssign(service);
 
     await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",
@@ -317,7 +342,7 @@ describe("SR-QA-DRIVER-001 C055: completion proof (missing-photo gate, signoff)"
     // createTenantBooking defaults minPhotoCount to 1 for business-dispatch
     // orders (apps/api/src/modules/owned-mobility/owned-mobility.service.ts
     // proofRequirements default), so submitting zero photos must fail closed.
-    const { booking, assignment } = bookAndAssign(service, {
+    const { booking, assignment } = await bookAndAssign(service, {
       minPhotoCount: 2,
     });
 
@@ -367,7 +392,7 @@ describe("SR-QA-DRIVER-001 C055: completion proof (missing-photo gate, signoff)"
 
   it("rejects a completion proof photo that is not valid base64 payload (malformed offline-queued upload)", async () => {
     const { service } = createService();
-    const { assignment } = bookAndAssign(service);
+    const { assignment } = await bookAndAssign(service);
 
     await service.acceptDriverTask(assignment.taskId, {
       acceptedAt: "2026-05-01T09:05:00.000Z",

@@ -23,6 +23,41 @@ export interface AddressCandidate {
   region: string;
 }
 
+export type VoiceDialogueTaskKind =
+  | "booking"
+  | "booking_change"
+  | "booking_cancel"
+  | "customer_case"
+  | "refund"
+  | "callback"
+  | "inquiry";
+
+export type VoiceDialogueTaskStatus =
+  | "collecting"
+  | "prepared"
+  | "awaiting_confirmation"
+  | "accepted"
+  | "pending"
+  | "succeeded"
+  | "failed"
+  | "abandoned";
+
+export interface VoiceDialogueTaskState {
+  taskRef: string;
+  kind: VoiceDialogueTaskKind;
+  status: VoiceDialogueTaskStatus;
+  paused: boolean;
+  activeProposalRef: string | null;
+  operationRef: string | null;
+  resourceRefs: string[];
+  locationRevisions: Array<{
+    field: "pickup" | "dropoff";
+    revision: number;
+    candidates: AddressCandidate[];
+  }>;
+  missingFields: string[];
+}
+
 /** Session-owned state. Persist snapshots with the session's existing CAS/epoch
  * repository before further action; model proposals never constitute proof. */
 export class VoiceDialogueState {
@@ -45,6 +80,8 @@ export class VoiceDialogueState {
     candidates: AddressCandidate[];
   }> = [];
   handoff: { reason: string; intent: string } | null = null;
+  focusedTaskRef: string | null = null;
+  readonly tasks: Record<string, VoiceDialogueTaskState> = {};
   /** CALLCENTER-AI-ASSIST-20261111: consecutive turns in which nothing was
    * understood (no intent, no slot, no tool). Reaching
    * `MAX_UNCLEAR_TURNS` hands the caller to a human instead of asking a
@@ -105,41 +142,31 @@ export class VoiceDialogueState {
 
   apply(output: VoiceDialogueOutput, turnId: string): void {
     if (this.handoff) return;
-    const reasons: Record<string, string> = {
-      human: "customer_requested",
-      complaint: "customer_requested",
-      lost_property: "customer_requested",
-      emergency: "urgent_safety",
-      cancel: "service_unsupported",
-      amend: "service_unsupported",
-      reservation: "service_unsupported",
-    };
-    const reason = reasons[output.intent];
     const requestedHandoff = output.tools.find(
       (tool) => tool.name === "request_handoff",
     );
-    if (reason || requestedHandoff || output.terminal === "handoff") {
+    if (requestedHandoff || output.terminal === "handoff") {
       this.handoff = {
-        reason: reason ?? requestedHandoff?.args.reason ?? "customer_requested",
-        intent: output.intent,
+        reason:
+          requestedHandoff?.name === "request_handoff"
+            ? requestedHandoff.args.reason_summary
+            : "customer_requested",
+        intent: output.intent ?? "unknown",
       };
-      this.confirmationId = null;
       return;
     }
+    const slots = output.slots ?? [];
     if (
-      output.intent === "unknown" &&
-      output.slots.length === 0 &&
+      (!output.intent || output.intent === "unknown") &&
+      slots.length === 0 &&
       output.tools.length === 0
     ) {
+      // Track unclear turns as telemetry only; never force a hard 2-turn handoff cliff.
       this.unclearTurns++;
-      if (this.unclearTurns >= MAX_UNCLEAR_TURNS) {
-        this.handoff = { reason: "speech_not_understood", intent: "unknown" };
-        this.confirmationId = null;
-      }
       return;
     }
     this.unclearTurns = 0;
-    for (const slot of output.slots) {
+    for (const slot of slots) {
       const old = this.slots[slot.field];
       if (old?.candidate === slot.candidate && old.rawText === slot.rawText)
         continue;
@@ -182,6 +209,79 @@ export class VoiceDialogueState {
     }
   }
 
+  focusTask(taskRef: string, kind: VoiceDialogueTaskKind): VoiceDialogueTaskState {
+    if (this.focusedTaskRef && this.focusedTaskRef !== taskRef) {
+      const prior = this.tasks[this.focusedTaskRef];
+      if (prior) {
+        prior.paused = true;
+      }
+    }
+    const existing = this.tasks[taskRef];
+    if (existing) {
+      existing.paused = false;
+      this.focusedTaskRef = taskRef;
+      return existing;
+    }
+    const created: VoiceDialogueTaskState = {
+      taskRef,
+      kind,
+      status: "collecting",
+      paused: false,
+      activeProposalRef: null,
+      operationRef: null,
+      resourceRefs: [],
+      locationRevisions: [],
+      missingFields: [],
+    };
+    this.tasks[taskRef] = created;
+    this.focusedTaskRef = taskRef;
+    return created;
+  }
+
+  pauseFocusedTask(): void {
+    if (!this.focusedTaskRef) return;
+    const current = this.tasks[this.focusedTaskRef];
+    if (current) current.paused = true;
+    this.focusedTaskRef = null;
+  }
+
+  resumeTask(taskRef: string): VoiceDialogueTaskState {
+    const existing = this.tasks[taskRef];
+    if (!existing) {
+      throw new Error(`Unknown dialogue task: ${taskRef}`);
+    }
+    return this.focusTask(taskRef, existing.kind);
+  }
+
+  /** Continuous conversational location revisions never impose a 2-turn handoff cliff. */
+  recordLocationRevision(
+    taskRef: string,
+    field: "pickup" | "dropoff",
+    revision: number,
+    candidates: AddressCandidate[],
+  ): void {
+    const task = this.tasks[taskRef] ?? this.focusTask(taskRef, "booking");
+    task.locationRevisions.push({
+      field,
+      revision,
+      candidates: candidates.map((c) => ({ ...c })),
+    });
+  }
+
+  recordOperationReceipt(
+    taskRef: string,
+    operationRef: string,
+    resourceRef: string | null,
+    status: VoiceDialogueTaskStatus = "succeeded",
+  ): void {
+    const task = this.tasks[taskRef] ?? this.focusTask(taskRef, "booking");
+    task.operationRef = operationRef;
+    task.status = status;
+    if (resourceRef && !task.resourceRefs.includes(resourceRef)) {
+      task.resourceRefs.push(resourceRef);
+    }
+  }
+
   /** AUDIT-VOICE-APPLICATION-WIRING-20261003 R4: the plain, JSON-serializable
    * projection persisted via `VoiceApiClient.persistDialogueSnapshot`
    * (encrypted at rest by apps/api, see
@@ -191,7 +291,9 @@ export class VoiceDialogueState {
     return {
       draftVersion: this.draftVersion,
       confirmationId: this.confirmationId,
-      slots: structuredClone(this.slots) as VoiceDialogueSnapshotContent["slots"],
+      slots: structuredClone(
+        this.slots,
+      ) as VoiceDialogueSnapshotContent["slots"],
       slotHistory: structuredClone(
         this.slotHistory,
       ) as VoiceDialogueSnapshotContent["slotHistory"],
@@ -203,6 +305,30 @@ export class VoiceDialogueState {
       // Omitted at zero so snapshots written before this field existed and
       // ones with nothing to carry over stay byte-identical.
       ...(this.unclearTurns > 0 ? { unclearTurns: this.unclearTurns } : {}),
+      ...(this.focusedTaskRef !== null
+        ? { activeTaskRef: this.focusedTaskRef }
+        : {}),
+      ...(Object.keys(this.tasks).length > 0
+        ? {
+            tasks: Object.values(this.tasks).map((task) => ({
+              taskRef: task.taskRef,
+              kind: task.kind,
+              status: task.status,
+              ...(task.activeProposalRef !== null
+                ? { activeProposalRef: task.activeProposalRef }
+                : {}),
+              ...(task.operationRef !== null
+                ? { operationRef: task.operationRef }
+                : {}),
+              ...(task.resourceRefs.length > 0
+                ? { resourceRefs: [...task.resourceRefs] }
+                : {}),
+              ...(task.missingFields.length > 0
+                ? { missingFields: [...task.missingFields] }
+                : {}),
+            })),
+          }
+        : {}),
     };
   }
 
@@ -221,18 +347,40 @@ export class VoiceDialogueState {
       delete this.slots[field];
     }
     for (const [field, evidence] of Object.entries(content.slots)) {
-      (this.slots as Record<string, unknown>)[field] = structuredClone(evidence);
+      (this.slots as Record<string, unknown>)[field] =
+        structuredClone(evidence);
     }
     this.slotHistory.length = 0;
-    this.slotHistory.push(...(structuredClone(content.slotHistory) as typeof this.slotHistory));
+    this.slotHistory.push(
+      ...(structuredClone(content.slotHistory) as typeof this.slotHistory),
+    );
     this.addressRepairs.pickup = content.addressRepairs.pickup;
     this.addressRepairs.dropoff = content.addressRepairs.dropoff;
     this.addressHistory.length = 0;
     this.addressHistory.push(
-      ...(structuredClone(content.addressHistory) as typeof this.addressHistory),
+      ...(structuredClone(
+        content.addressHistory,
+      ) as typeof this.addressHistory),
     );
     this.handoff = content.handoff ? { ...content.handoff } : null;
     this.unclearTurns = content.unclearTurns ?? 0;
+    this.focusedTaskRef = content.activeTaskRef ?? null;
+    for (const key of Object.keys(this.tasks)) {
+      delete this.tasks[key];
+    }
+    for (const task of content.tasks ?? []) {
+      this.tasks[task.taskRef] = {
+        taskRef: task.taskRef,
+        kind: task.kind,
+        status: task.status,
+        paused: task.taskRef !== this.focusedTaskRef,
+        activeProposalRef: task.activeProposalRef ?? null,
+        operationRef: task.operationRef ?? null,
+        resourceRefs: [...(task.resourceRefs ?? [])],
+        locationRevisions: [],
+        missingFields: [...(task.missingFields ?? [])],
+      };
+    }
   }
 
   /**

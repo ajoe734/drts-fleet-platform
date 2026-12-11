@@ -436,7 +436,7 @@ describe("UV-NATIVE-002: NativeVoiceCallRoute real entry point", () => {
       item_id: "item_tool_1",
       output_index: 0,
       call_id: "call_1",
-      name: "check_booking_eligibility",
+      name: "list_bookings",
       arguments: "{}",
     });
     expect(toolEvents).toHaveLength(1);
@@ -1028,9 +1028,11 @@ it.each([
         output_index: 0,
         call_id: "guard-readback",
         name: scenario.startsWith("readback")
-          ? "prepare_booking_readback"
-          : "get_bound_booking_status",
-        arguments: "{}",
+          ? "present_confirmation"
+          : "list_bookings",
+        arguments: scenario.startsWith("readback")
+          ? JSON.stringify({ proposal_ref: "prop-1" })
+          : "{}",
       });
       deliverAudio(
         transport,
@@ -1201,7 +1203,7 @@ it.each(["match", "old-item", "superseded-snapshot"] as const)(
         item_id: "tool-item",
         output_index: 0,
         call_id: "qualify",
-        name: "check_booking_eligibility",
+        name: "list_bookings",
         arguments: "{}",
       });
       transport.serverEvent({
@@ -1327,7 +1329,7 @@ describe("UV-NATIVE-002: attachNativeVoiceCallBridge (the real worker execution 
       item_id: "item_tool_1",
       output_index: 0,
       call_id: "call_1",
-      name: "check_booking_eligibility",
+      name: "list_bookings",
       arguments: "{}",
     });
     expect(toolEvents).toHaveLength(1);

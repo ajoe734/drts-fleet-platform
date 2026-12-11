@@ -723,11 +723,14 @@ export function NativeBookingScreen({
           {fees}
           <Button
             id="booking-acknowledge-fees"
-            label="我已閱讀費用說明"
+            label="我已閱讀並同意"
             primary
             disabled={busy}
             onPress={acknowledge}
           />
+          <Text testID="booking-disclosure-footer" style={styles.note}>
+            下單前將再次顯示費用摘要供您確認
+          </Text>
         </>
       ) : !phoneReady && !recovering ? (
         <>
@@ -939,6 +942,9 @@ export function NativeBookingScreen({
                 <Text style={styles.note}>
                   試算版本 {quote.fareVersion} · 到期 {quote.expiresAt}
                 </Text>
+                <Text testID="booking-fee-rules-heading" style={styles.text}>
+                  費用規則
+                </Text>
                 {PASSENGER_CONFIRMATION_ROWS.map((row) => (
                   <Text key={row} style={styles.note}>
                     {row}
@@ -949,7 +955,7 @@ export function NativeBookingScreen({
                 </Text>
                 <Button
                   id="booking-confirm-fees"
-                  label="展開完整費用說明"
+                  label="查看完整費用與優惠說明"
                   onPress={() => setFeeExpanded((value) => !value)}
                 />
                 {feeExpanded && fees}
@@ -982,15 +988,14 @@ export function NativeBookingScreen({
                 <Pressable
                   testID="booking-confirm-checkbox"
                   accessibilityRole="checkbox"
+                  accessibilityLabel="我已確認費用與優惠說明"
                   accessibilityState={{ checked, disabled }}
                   disabled={disabled}
                   onPress={() => {
                     if (editable()) setChecked((value) => !value);
                   }}
                 >
-                  <Text style={styles.text}>
-                    我已確認地址、時間及費用規則。
-                  </Text>
+                  <Text style={styles.text}>我已確認費用與優惠說明</Text>
                 </Pressable>
                 <Button
                   id="booking-submit"
@@ -1009,6 +1014,9 @@ export function NativeBookingScreen({
                     }
                   }}
                 />
+                <Text testID="booking-confirmation-footer" style={styles.note}>
+                  系統將記錄您的確認時間，作為爭議處理依據
+                </Text>
               </View>
             </Modal>
           )}

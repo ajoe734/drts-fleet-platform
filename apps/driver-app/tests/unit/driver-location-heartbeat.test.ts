@@ -552,3 +552,91 @@ describe("driver heartbeat task and vehicle context", () => {
     );
   });
 });
+
+describe("normal foreground-service notification language", () => {
+  it.each([
+    {
+      workState: "available",
+      locale: "zh-TW",
+      title: "值勤中，可接受派遣",
+      body: "DRTS 正在分享你的位置，以便調度提供附近任務。",
+      interval: 30000,
+      distance: 100,
+    },
+    {
+      workState: "available",
+      locale: "en",
+      title: "On duty — available for dispatch",
+      body: "DRTS is sharing your location so dispatch can offer you nearby jobs.",
+      interval: 30000,
+      distance: 100,
+    },
+    {
+      workState: "on_trip",
+      locale: "zh-TW",
+      title: "行程位置追蹤中",
+      body: "DRTS 正在回報目前行程的司機位置。",
+      interval: 15000,
+      distance: 25,
+    },
+    {
+      workState: "on_trip",
+      locale: "en",
+      title: "Trip tracking active",
+      body: "DRTS is sending driver location heartbeats for the active trip.",
+      interval: 15000,
+      distance: 25,
+    },
+  ] as const)(
+    "uses the committed $locale preference for a normal $workState start without restarting on a later preference change",
+    async ({ workState, locale, title, body, interval, distance }) => {
+      const preference = await import("../../lib/driver-locale");
+      preference.commitDriverLocale(locale, "driver-notification-001");
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      if (workState === "available")
+        await heartbeat.syncDriverOnlineAvailableHeartbeat();
+      else
+        await heartbeat.syncDriverLocationHeartbeat({
+          taskId: "same-notification-task-001",
+          driverId: "driver-notification-001",
+          status: "on_trip",
+        });
+      expect(startLocationUpdatesAsync).toHaveBeenCalledExactlyOnceWith(
+        "drts-driver-location-heartbeat",
+        expect.objectContaining({
+          accuracy: "balanced",
+          activityType: "automotive-navigation",
+          deferredUpdatesInterval: interval,
+          distanceInterval: distance,
+          pausesUpdatesAutomatically: false,
+          showsBackgroundLocationIndicator: true,
+          timeInterval: interval,
+          foregroundService: {
+            notificationTitle: title,
+            notificationBody: body,
+            killServiceOnDestroy: false,
+          },
+        }),
+      );
+      const originalStart = startLocationUpdatesAsync.mock.calls[0];
+      const starts = startLocationUpdatesAsync.mock.calls.length;
+      const stops = stopLocationUpdatesAsync.mock.calls.length;
+      const watches = watchPositionAsync.mock.calls.length;
+      const queue = enqueueDriverLocationEvent.mock.calls.length;
+      preference.commitDriverLocale(
+        locale === "en" ? "zh-TW" : "en",
+        "driver-notification-001",
+      );
+      await flushHeartbeatQueue();
+      expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(starts);
+      expect(stopLocationUpdatesAsync).toHaveBeenCalledTimes(stops);
+      expect(watchPositionAsync).toHaveBeenCalledTimes(watches);
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(queue);
+      expect(startLocationUpdatesAsync.mock.calls[0]).toEqual(originalStart);
+      expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe(workState);
+      expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
+        workState === "available" ? null : "same-notification-task-001",
+      );
+    },
+  );
+});

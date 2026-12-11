@@ -241,6 +241,12 @@
       "scope": "Append only V0146__voice_pbx_admission_stop.sql to voice_callback_allocations and this amendment; preserve all existing reservations, boundary invariants and both schema-allocation guards untouched.",
       "detail_ref": ".local/uv-pbx-004-admission-kill-switch-20261204/supervisor-v0146-scope.json",
       "reason": "Registers V0146__voice_pbx_admission_stop.sql atomically in PR #3581 on top of reviewed candidate e3e18948535a8a1b6e5b1d2bd9962bcdf18c7e13 (base origin/dev 508f7f9d70e29b69e2dd2d92ea9e038c657c55a3, where dev ends at V0145 and the supervisor audit of all 174 open dev-based PR heads confirmed V0146 is used exclusively by PR #3581). Appended to existing voice_callback_allocations rather than voice_application_allocations because push-channel-sd-20261006.test.ts pins voice_application_allocations length to 3, whereas voice_callback_allocations is already included in all three unchanged guard suites for version uniqueness, exact on-disk filename match, and maximum reserved version."
+    },
+    {
+      "amended_by_task_id": "VOICE-LLM-REDESIGN-20261207",
+      "amended_at": "2026-12-08",
+      "scope": "Append V0147__voice_continuous_llm_multi_task.sql to voice_callback_allocations and this amendment; preserve all prior allocations, amendments, and push-channel-sd-20261006 length pin.",
+      "reason": "Registers V0147__voice_continuous_llm_multi_task.sql for PR #3625 (VOICE-LLM-REDESIGN-20261207) on top of V0146 so schema-allocation guards account for V0147."
     }
   ],
   "voice_application_allocations": [
@@ -352,6 +358,41 @@
       ],
       "description": "Seeds the shared fail-closed global PBX admission kill-switch flag (voice.admissionStopped) in admin.feature_flags without adding new tables or altering existing columns.",
       "downstream_tasks": []
+    },
+    {
+      "task_id": "VOICE-LLM-REDESIGN-20261207",
+      "version": "V0147",
+      "migration_filename": "V0147__voice_continuous_llm_multi_task.sql",
+      "domain": "voice_continuous_llm_multi_task",
+      "target_schema": "voice",
+      "primary_tables": [
+        "voice.call_resource_link",
+        "voice.proposal",
+        "voice.identity_grant",
+        "voice.location_task",
+        "voice.application_event"
+      ],
+      "modifies_existing_tables": [
+        "voice.session",
+        "voice.intent",
+        "voice.confirmation",
+        "voice.handoff",
+        "ops.phase1_owned_orders",
+        "crm.phase1_call_sessions"
+      ],
+      "referenced_tables": [
+        "voice.session",
+        "voice.intent",
+        "voice.command_receipt",
+        "voice.callback_task",
+        "crm.phase1_call_sessions"
+      ],
+      "table_invariants": [
+        "Replaces single-order-per-call unique indexes on ops.orders, ops.phase1_owned_orders, and crm.phase1_call_sessions with lookup indexes while retaining per-action/per-intent deduplication (uq_phase1_owned_orders_voice_intent, uq_voice_intent_session_operation_ref) and multi-resource voice.call_resource_link.",
+        "Extends voice.session with conversation_mode, active_confirmation_id, and reply_language_preference; enforces at most one active confirmation slot per session via uq_voice_confirmation_session_active_slot.",
+        "Creates voice.proposal, voice.identity_grant, voice.location_task, and append-only voice.application_event; extends voice.handoff with waiting-mode statuses, rebound_lease_epoch, and media_ack columns."
+      ],
+      "description": "Continuous conversational voice LLM multi-task, location resolution, single active confirmation slot, and handoff media-ack schema."
     }
   ],
   "additional_allocations": [

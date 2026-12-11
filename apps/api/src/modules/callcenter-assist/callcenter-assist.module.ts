@@ -4,6 +4,7 @@ import { DatabaseModule } from "../../common/db";
 import { LlmGatewayModule } from "../../common/llm-gateway";
 import { VoiceHandoffQueueRepository } from "../callcenter/voice-handoff-queue.repository";
 import { VoiceHandoffQueueService } from "../callcenter/voice-handoff-queue.service";
+import { VoiceBookingRepository } from "../voice-booking/voice-booking.repository";
 import { CallcenterAssistRepository } from "./callcenter-assist.repository";
 import { CallcenterAssistService } from "./callcenter-assist.service";
 import { CallcenterFrequentPlacesService } from "./frequent-places.service";
@@ -19,6 +20,7 @@ import { CallcenterFrequentPlacesService } from "./frequent-places.service";
   providers: [
     VoiceHandoffQueueRepository,
     VoiceHandoffQueueService,
+    VoiceBookingRepository,
     CallcenterAssistRepository,
     CallcenterAssistService,
     CallcenterFrequentPlacesService,

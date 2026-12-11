@@ -7,8 +7,12 @@ import {
   voiceToolResultSchemas,
 } from "@drts/contracts";
 import type {
+  TrustedExecutionContext,
+  VoiceAgentToolCall,
   VoiceCapabilityTokenClaims,
   VoiceDialogueOutput,
+  VoiceToolExecutionRequest,
+  VoiceToolExecutionResult,
 } from "@drts/contracts";
 
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth/auth.types";
@@ -22,7 +26,7 @@ import type {
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
-import { VoiceHandoffOnlyToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
@@ -157,10 +161,15 @@ describe("UV-RAG-002 sanitizePassengerKnowledgeToolResult / sourceVersionsOf", (
       conflictingDocumentIds: ["fixture-oversized", "fixture-short"],
       evidence: [
         evidence({ documentId: "fixture-oversized", version: 2, text: long }),
-        evidence({ documentId: "fixture-short", version: 2, text: "導盲犬可同行。" }),
+        evidence({
+          documentId: "fixture-short",
+          version: 2,
+          text: "導盲犬可同行。",
+        }),
       ],
     };
-    const sanitizedConflict = sanitizePassengerKnowledgeToolResult(conflictResult);
+    const sanitizedConflict =
+      sanitizePassengerKnowledgeToolResult(conflictResult);
     // The passenger-facing evidence drops the oversized source...
     expect(sanitizedConflict.evidence.map((item) => item.documentId)).toEqual([
       "fixture-short",
@@ -177,7 +186,8 @@ describe("UV-RAG-002 sanitizePassengerKnowledgeToolResult / sourceVersionsOf", (
         evidence({ documentId: "fixture-oversized", version: 2, text: long }),
       ],
     };
-    const sanitizedGrounded = sanitizePassengerKnowledgeToolResult(groundedResult);
+    const sanitizedGrounded =
+      sanitizePassengerKnowledgeToolResult(groundedResult);
     // Narrowed to no_answer for the passenger (no citable fact left)...
     expect(sanitizedGrounded).toEqual({
       status: "no_answer",
@@ -257,10 +267,15 @@ describe("UV-RAG-002 bounded corpus facts (V0145 body is unrestricted TEXT)", ()
 
   function sanitizedFor(candidates: readonly PassengerKnowledgeCandidate[]) {
     const retrieved = retrievePassengerKnowledge(query, candidates, scope);
-    return { retrieved, sanitized: sanitizePassengerKnowledgeToolResult(retrieved) };
+    return {
+      retrieved,
+      sanitized: sanitizePassengerKnowledgeToolResult(retrieved),
+    };
   }
 
-  function validate(sanitized: ReturnType<typeof sanitizePassengerKnowledgeToolResult>) {
+  function validate(
+    sanitized: ReturnType<typeof sanitizePassengerKnowledgeToolResult>,
+  ) {
     return voiceToolResultSchemas.search_service_knowledge.safeParse({
       ...sanitized,
       correlationId: "fixture-correlation",
@@ -424,14 +439,32 @@ describe("UV-RAG-002 deriveTrustedPassengerKnowledgeScope", () => {
   );
 });
 
-describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () => {
-  function buildFallback(): VoiceHandoffOnlyToolPorts {
-    return new VoiceHandoffOnlyToolPorts(
+describe("UV-RAG-002 VoiceDomainToolPorts.executeToolCall search_service_knowledge", () => {
+  function buildFallback(): VoiceHandoffToolPorts {
+    return new VoiceHandoffToolPorts(
       {
         findSessionById: vi.fn(async () => null),
       } as unknown as VoiceBookingRepository,
-      { initiateHandoff: vi.fn() } as never,
+      { enqueueWaitingHandoff: vi.fn() } as never,
     );
+  }
+
+  function makeTrustedContext(): TrustedExecutionContext {
+    return {
+      voiceSessionId: "22222222-2222-2222-2222-222222222222",
+      resourceScopeId: "33333333-3333-3333-3333-333333333333",
+      routeProfileVersion: 1,
+      controlOwner: "ai",
+      leaseEpoch: 1,
+      sessionVersion: 5,
+      providerConnectionGeneration: 1,
+      providerResponseId: "resp-1",
+      providerCallId: "call-1",
+      executionRef: "exec-1",
+      sourceUtteranceRefs: ["utt-1"],
+      inputEpoch: 1,
+      lastProcessedInputSequence: 1,
+    };
   }
 
   function toolContext(
@@ -460,8 +493,8 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
         leaseEpoch: 1,
         scopes: ["session_execute", "knowledge_search"] as const,
       } as VoiceCapabilityTokenClaims,
-      inputEpoch: 1,
-      boundOrderId: null,
+      trustedContext: makeTrustedContext(),
+      authorizedOrderIds: [] as string[],
       verifiedCallScope:
         overrides.verifiedCallScope === undefined
           ? {
@@ -477,19 +510,20 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
    * to reuse it, not reimplement masking. */
   const policy = new VoicePolicyService();
 
-  it("fails closed with VOICE_APPLICATION_DEPENDENCY_UNAVAILABLE when no knowledge dependency is wired", async () => {
+  it("fails closed with unavailable CAPABILITY_UNAVAILABLE when no knowledge dependency is wired", async () => {
     const ports = new VoiceDomainToolPorts(
       buildFallback(),
       undefined,
       undefined,
     );
-    await expect(
-      ports.execute(
-        { name: "search_service_knowledge", args: { query: "寵物政策" } },
-        toolContext(),
-      ),
-    ).rejects.toMatchObject({
-      code: "VOICE_APPLICATION_DEPENDENCY_UNAVAILABLE",
+    const result = await ports.executeToolCall(
+      { name: "search_service_knowledge", args: { query: "寵物政策" } },
+      toolContext(),
+    );
+    expect(result).toMatchObject({
+      tool: "search_service_knowledge",
+      outcome: "unavailable",
+      error_code: "CAPABILITY_UNAVAILABLE",
     });
   });
 
@@ -512,7 +546,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    const result = await ports.execute(
+    const result = await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "寵物政策" } },
       toolContext(),
     );
@@ -527,17 +561,18 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
         language: "zh-TW",
       }),
     );
-    expect(result).toMatchObject({
+    expect(result.outcome).toBe("ok");
+    expect(result.data).toMatchObject({
       status: "grounded",
       evidence: [
         expect.objectContaining({ documentId: "doc-pet-policy", version: 3 }),
       ],
     });
-    expect(typeof (result as { correlationId: string }).correlationId).toBe(
-      "string",
-    );
     expect(
-      (result as { correlationId: string }).correlationId.length,
+      typeof (result.data as { correlationId: string }).correlationId,
+    ).toBe("string");
+    expect(
+      (result.data as { correlationId: string }).correlationId.length,
     ).toBeGreaterThan(0);
 
     expect(audit).toHaveBeenCalledTimes(1);
@@ -549,7 +584,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     ]);
     expect(entry.voiceSessionId).toBe("22222222-2222-2222-2222-222222222222");
     expect(entry.correlationId).toBe(
-      (result as { correlationId: string }).correlationId,
+      (result.data as { correlationId: string }).correlationId,
     );
   });
 
@@ -581,14 +616,14 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    const result = await ports.execute(
+    const result = await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "導盲犬" } },
       toolContext(),
     );
 
-    expect(result).toMatchObject({ status: "conflict" });
+    expect(result.data).toMatchObject({ status: "conflict" });
     expect(
-      (result as { evidence: Array<{ documentId: string }> }).evidence.map(
+      (result.data as { evidence: Array<{ documentId: string }> }).evidence.map(
         (item) => item.documentId,
       ),
     ).toEqual(["fixture-short"]);
@@ -604,7 +639,9 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     const long = "導盲犬同行政策補充說明。".repeat(200);
     const search = vi.fn(async () => ({
       status: "grounded" as const,
-      evidence: [evidence({ documentId: "fixture-oversized", version: 2, text: long })],
+      evidence: [
+        evidence({ documentId: "fixture-oversized", version: 2, text: long }),
+      ],
     }));
     const audit = vi.fn();
     const ports = new VoiceDomainToolPorts(
@@ -620,12 +657,12 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    const result = await ports.execute(
+    const result = await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "導盲犬" } },
       toolContext(),
     );
 
-    expect(result).toMatchObject({
+    expect(result.data).toMatchObject({
       status: "no_answer",
       evidence: [],
       reason: "no_bounded_evidence",
@@ -661,13 +698,15 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
         undefined,
         undefined,
         {
-          retrieval: { search } as unknown as PassengerKnowledgeRetrievalService,
+          retrieval: {
+            search,
+          } as unknown as PassengerKnowledgeRetrievalService,
           policy,
           audit,
         },
       );
 
-      await ports.execute(
+      await ports.executeToolCall(
         { name: "search_service_knowledge", args: { query } },
         toolContext(),
       );
@@ -697,13 +736,13 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    const result = await ports.execute(
+    const result = await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "寵物政策" } },
       toolContext({ verifiedCallScope: null }),
     );
 
     expect(search).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ status: "out_of_scope", evidence: [] });
+    expect(result.data).toMatchObject({ status: "out_of_scope", evidence: [] });
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({ decision: "out_of_scope", sourceVersions: [] }),
     );
@@ -723,7 +762,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    const result = await ports.execute(
+    const result = await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "寵物政策" } },
       toolContext({
         verifiedCallScope: {
@@ -734,7 +773,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     );
 
     expect(search).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ status: "out_of_scope" });
+    expect(result.data).toMatchObject({ status: "out_of_scope" });
   });
 
   it("masks spoken secrets in the audit query for both a normal decision and an out_of_scope decision, never the raw spoken text", async () => {
@@ -757,7 +796,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    await ports.execute(
+    await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: rawQuery } },
       toolContext(),
     );
@@ -769,7 +808,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
     expect(normalEntry.query).toContain("****-****-****-1111");
 
     audit.mockClear();
-    await ports.execute(
+    await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: rawQuery } },
       toolContext({ verifiedCallScope: null }),
     );
@@ -798,7 +837,7 @@ describe("UV-RAG-002 VoiceDomainToolPorts.execute search_service_knowledge", () 
       },
     );
 
-    await ports.execute(
+    await ports.executeToolCall(
       { name: "search_service_knowledge", args: { query: "有車嗎" } },
       toolContext(),
     );
@@ -818,6 +857,34 @@ function output(
     usage: { inputTokens: null, outputTokens: null },
     terminal: "tool_required",
     ...overrides,
+  };
+}
+
+function toolExecutionRequest(
+  toolCall: VoiceAgentToolCall = {
+    name: "search_service_knowledge",
+    args: { query: "寵物政策" },
+  },
+  contextOverrides: Partial<TrustedExecutionContext> = {},
+): VoiceToolExecutionRequest {
+  return {
+    toolCall,
+    trustedContext: {
+      voiceSessionId: "22222222-2222-2222-2222-222222222222",
+      resourceScopeId: "33333333-3333-3333-3333-333333333333",
+      routeProfileVersion: 1,
+      controlOwner: "ai",
+      leaseEpoch: 1,
+      sessionVersion: 5,
+      providerConnectionGeneration: 1,
+      providerResponseId: "resp-1",
+      providerCallId: "call-1",
+      executionRef: "exec-1",
+      sourceUtteranceRefs: ["utt-1"],
+      inputEpoch: 1,
+      lastProcessedInputSequence: 1,
+      ...contextOverrides,
+    },
   };
 }
 
@@ -889,6 +956,7 @@ function buildGateway(opts: {
   const repository = {
     findSessionById: vi.fn(async () => session),
     findResourceScopeById: vi.fn(async () => resourceScope),
+    listSessionIntents: vi.fn(async () => []),
   } as unknown as VoiceBookingRepository;
   const authorization = new VoiceBookingAuthorizationService(repository);
   const search =
@@ -898,8 +966,8 @@ function buildGateway(opts: {
       evidence: [evidence()],
     }));
   const ports = new VoiceDomainToolPorts(
-    new VoiceHandoffOnlyToolPorts(repository, {
-      initiateHandoff: vi.fn(),
+    new VoiceHandoffToolPorts(repository, {
+      enqueueWaitingHandoff: vi.fn(),
     } as never),
     undefined,
     undefined,
@@ -918,7 +986,6 @@ function buildGateway(opts: {
     ports,
     {
       headers: opts.headers ?? { authorization: "Bearer test" },
-      inputEpoch: session.inputEpoch,
       deadline: Date.now() + 5_000,
       signal: new AbortController().signal,
     },
@@ -943,21 +1010,21 @@ function gatewayClaims(
   } as VoiceCapabilityTokenClaims;
 }
 
-describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_service_knowledge", () => {
+describe("UV-RAG-002 VoiceToolGatewayService.executeToolCall end to end for search_service_knowledge", () => {
   it("executes the full admitted turn: schema validation, scope re-check, trusted-scope derivation, sanitized grounded response", async () => {
     const authenticate = vi.fn(async () => gatewayClaims());
     const audit = vi.fn();
     const { service, search } = buildGateway({ authenticate, audit });
 
-    const results = await service.execute(output());
+    const result = await service.executeToolCall(toolExecutionRequest());
 
     expect(search).toHaveBeenCalledWith(
       "寵物政策",
       expect.objectContaining({ tenantId: "brand-1", lineId: "line-1" }),
     );
-    expect(results).toHaveLength(1);
+    expect(result.outcome).toBe("ok");
     const parsed = voiceToolResultSchemas.search_service_knowledge.parse(
-      results[0],
+      result.data,
     );
     expect(parsed.status).toBe("grounded");
     expect(parsed.evidence).toEqual([
@@ -978,14 +1045,10 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
     const { service, search } = buildGateway({ authenticate });
 
     await expect(
-      service.execute(
-        output({
-          tools: [
-            {
-              name: "search_service_knowledge",
-              args: { query: "寵物政策", tenantId: "attacker-tenant" },
-            },
-          ] as never,
+      service.executeToolCall(
+        toolExecutionRequest({
+          name: "search_service_knowledge",
+          args: { query: "寵物政策", tenantId: "attacker-tenant" } as never,
         }),
       ),
     ).rejects.toThrow();
@@ -999,14 +1062,10 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
       const authenticate = vi.fn(async () => gatewayClaims());
       const { service, search } = buildGateway({ authenticate });
       await expect(
-        service.execute(
-          output({
-            tools: [
-              {
-                name: "search_service_knowledge",
-                args: { query: "寵物政策", [field]: "injected" } as never,
-              },
-            ],
+        service.executeToolCall(
+          toolExecutionRequest({
+            name: "search_service_knowledge",
+            args: { query: "寵物政策", [field]: "injected" } as never,
           }),
         ),
       ).rejects.toThrow();
@@ -1020,7 +1079,9 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
     );
     const { service, search } = buildGateway({ authenticate });
 
-    await expect(service.execute(output())).rejects.toMatchObject({
+    await expect(
+      service.executeToolCall(toolExecutionRequest()),
+    ).rejects.toMatchObject({
       code: "VOICE_UNAUTHORIZED_SCOPE",
     });
     expect(search).not.toHaveBeenCalled();
@@ -1065,7 +1126,9 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
       headers: { authorization: `Bearer ${expired.token}` },
     });
 
-    await expect(service.execute(output())).rejects.toMatchObject({
+    await expect(
+      service.executeToolCall(toolExecutionRequest()),
+    ).rejects.toMatchObject({
       code: "VOICE_PROOF_EXPIRED",
     });
     expect(search).not.toHaveBeenCalled();
@@ -1081,10 +1144,10 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
       session: gatewaySession({ lineBindingId: "" }),
     });
 
-    const results = await service.execute(output());
+    const result = await service.executeToolCall(toolExecutionRequest());
     expect(search).not.toHaveBeenCalled();
     const parsed = voiceToolResultSchemas.search_service_knowledge.parse(
-      results[0],
+      result.data,
     );
     expect(parsed.status).toBe("out_of_scope");
   });
@@ -1096,8 +1159,15 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
     const { repository, session, resourceScope } = buildGateway({
       authenticate,
     });
-    const execute = vi.fn(async () => ({ candidates: [] }));
-    const ports = { execute };
+    const executeToolCall = vi.fn(
+      async (): Promise<VoiceToolExecutionResult> => ({
+        tool: "resolve_location",
+        outcome: "ok",
+        data: { candidates: [] },
+        correlation_ref: "exec-1",
+      }),
+    );
+    const ports = { executeToolCall };
     const service = new VoiceToolGatewayService(
       { authenticate } as unknown as VoiceCapabilityGuard,
       repository,
@@ -1105,20 +1175,19 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
       ports,
       {
         headers: {},
-        inputEpoch: session.inputEpoch,
         deadline: Date.now() + 5_000,
         signal: new AbortController().signal,
       },
     );
 
-    await service.execute(
-      output({
-        tools: [{ name: "resolve_location", args: { query: "台北車站" } }],
-      }),
-    );
+    const resolveCall: VoiceAgentToolCall = {
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup", description: "台北車站" },
+    };
+    await service.executeToolCall(toolExecutionRequest(resolveCall));
 
-    expect(execute).toHaveBeenCalledWith(
-      { name: "resolve_location", args: { query: "台北車站" } },
+    expect(executeToolCall).toHaveBeenCalledWith(
+      resolveCall,
       expect.objectContaining({
         verifiedCallScope: {
           lineBindingId: session.lineBindingId,
@@ -1133,20 +1202,12 @@ describe("UV-RAG-002 VoiceToolGatewayService.execute end to end for search_servi
 });
 
 /**
- * UV-RAG-002 (execution scope clarified after accepted PBX merge
- * fe1d5fd851af): the normal authenticated voice-tool route,
- * `VoiceBookingController.requestHandoff`, previously constructed
- * `VoiceDomainToolPorts` without ever forwarding
- * `PassengerKnowledgeRetrievalService` -- a genuinely issued, correctly
- * scoped capability would still have left the tool unreachable in
- * production (`.local/supervisor-monitor-20261202/0913-rag-inflight-
- * scope-and-audit-contract.json`:
- * `existing_authenticated_route_forwards_knowledge_retrieval: false`).
- * This exercises the real controller method with a real, signed
- * `VoiceCapabilityService`-issued token (not a mocked claims object) to
- * prove the production composition now actually reaches the tool.
+ * UV-RAG-002 production wiring at the unified `/tool-executions` route:
+ * proves `VoiceBookingController.executeToolCall` forwards
+ * `PassengerKnowledgeRetrievalService` to `VoiceDomainToolPorts` for a
+ * genuinely issued, scoped capability token.
  */
-describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", () => {
+describe("UV-RAG-002 VoiceBookingController.executeToolCall production wiring", () => {
   const VOICE_SESSION_ID = "22222222-2222-2222-2222-222222222222";
   const RESOURCE_SCOPE_ID = "33333333-3333-3333-3333-333333333333";
 
@@ -1192,7 +1253,7 @@ describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", (
     const guard = new VoiceCapabilityGuard(capabilityService);
     const authorization = new VoiceBookingAuthorizationService(repository);
     const handoffService = {
-      initiateHandoff: vi.fn(),
+      enqueueWaitingHandoff: vi.fn(),
     } as unknown as VoiceHandoffService;
     const knowledgeRepository = {
       findApprovedCandidates: vi.fn(async () => [knowledgeCandidate()]),
@@ -1244,6 +1305,7 @@ describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", (
     return {
       findSessionById: vi.fn(async () => session),
       findResourceScopeById: vi.fn(async () => resourceScope),
+      listSessionIntents: vi.fn(async () => []),
     } as unknown as VoiceBookingRepository;
   }
 
@@ -1271,16 +1333,16 @@ describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", (
       scopes: ["session_execute", "knowledge_search"],
     });
 
-    const response = await controller.requestHandoff(
+    const response = await controller.executeToolCall(
       VOICE_SESSION_ID,
       { authorization: `Bearer ${issued.token}` },
-      { inputEpoch: 1, output: output() },
+      toolExecutionRequest(),
     );
 
-    const results = (response.data as { results: unknown[] }).results;
-    expect(results).toHaveLength(1);
+    const execResult = response.data as VoiceToolExecutionResult;
+    expect(execResult.outcome).toBe("ok");
     const parsed = voiceToolResultSchemas.search_service_knowledge.parse(
-      results[0],
+      execResult.data,
     );
     expect(parsed.status).toBe("grounded");
     expect(parsed.evidence[0]).toMatchObject({ documentId: "doc-pets-policy" });
@@ -1312,15 +1374,15 @@ describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", (
       },
     );
 
-    const response = await controller.requestHandoff(
+    const response = await controller.executeToolCall(
       VOICE_SESSION_ID,
       { authorization: `Bearer ${issued.token}` },
-      { inputEpoch: 1, output: output() },
+      toolExecutionRequest(),
     );
 
-    const results = (response.data as { results: unknown[] }).results;
+    const execResult = response.data as VoiceToolExecutionResult;
     const parsed = voiceToolResultSchemas.search_service_knowledge.parse(
-      results[0],
+      execResult.data,
     );
     expect(parsed.status).toBe("out_of_scope");
   });
@@ -1353,10 +1415,10 @@ describe("UV-RAG-002 VoiceBookingController.requestHandoff production wiring", (
     );
 
     await expect(
-      controller.requestHandoff(
+      controller.executeToolCall(
         VOICE_SESSION_ID,
         { authorization: `Bearer ${issued.token}` },
-        { inputEpoch: 1, output: output() },
+        toolExecutionRequest(),
       ),
     ).rejects.toMatchObject({ code: "VOICE_UNAUTHORIZED_SCOPE" });
   });

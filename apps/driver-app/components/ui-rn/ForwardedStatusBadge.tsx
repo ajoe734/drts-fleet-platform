@@ -1,3 +1,4 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import React from "react";
 import { type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 
@@ -17,8 +18,15 @@ type ForwardedStatusBadgeProps = {
 
 export function ForwardedStatusBadge({
   status,
-  locale = "zhTW",
+  locale,
   ...props
 }: ForwardedStatusBadgeProps) {
-  return <Badge forwardedStatus={status} locale={locale} {...props} />;
+  const selectedLocale = useDriverLocale();
+  return (
+    <Badge
+      forwardedStatus={status}
+      locale={locale ?? (selectedLocale === "en" ? "en" : "zhTW")}
+      {...props}
+    />
+  );
 }

@@ -36,14 +36,8 @@ export function createNativeDialogueInputStarter(
       { currentMediaEpoch, speak: async () => {} },
     );
 
-    return async (itemId, transcript, narration) => {
+    return async (itemId, transcript) => {
       signal.throwIfAborted();
-      const previous = narration?.previousPolicyFailure;
-      const matchingFailure =
-        previous?.sessionId === sessionId &&
-        previous.resourceScopeId === binding.resourceScopeId &&
-        previous.routeProfileVersion === binding.routeProfileVersion &&
-        previous.leaseEpoch === binding.leaseEpoch;
       return coordinator.persistNativeTranscript(
         attachment,
         {
@@ -61,7 +55,6 @@ export function createNativeDialogueInputStarter(
           },
         },
         currentMediaEpoch,
-        narration ? { previousPolicyUnavailable: matchingFailure } : undefined,
       );
     };
   };

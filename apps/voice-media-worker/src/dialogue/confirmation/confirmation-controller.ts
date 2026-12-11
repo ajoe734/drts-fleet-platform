@@ -84,6 +84,17 @@ export class VoiceConfirmationController {
     );
   }
 
+  /** True once authoritative readback completed cleanly and we are waiting for
+   * the caller's spoken confirmation/rejection (VAD onset must NOT disarm it). */
+  isAwaitingAnswer(): boolean {
+    return Boolean(
+      this.plan &&
+      this.completed &&
+      !this.abort?.signal.aborted &&
+      Date.parse(this.plan.expiresAt) > Date.now(),
+    );
+  }
+
   private isEvidenceCurrent(playbackId: string, replay: boolean): boolean {
     return (
       !!this.plan &&

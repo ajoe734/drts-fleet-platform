@@ -13,17 +13,82 @@ function createService() {
 }
 
 describe("driver settings service", () => {
-  it("returns default settings for a new driver", () => {
+  it("returns default settings with zh-TW language for a new driver with no persisted row", () => {
     const { service } = createService();
 
     const settings = service.getSettings("driver-new-001");
 
     expect(settings.driverId).toBe("driver-new-001");
-    expect(settings.language).toBe("en");
+    expect(settings.language).toBe("zh-TW");
     expect(settings.notificationsEnabled).toBe(true);
     expect(settings.autoAcceptEnabled).toBe(false);
     expect(settings.maxAcceptRadius).toBeNull();
     expect(settings.preferredAreas).toEqual([]);
+    expect(service.listAll()).toEqual([]);
+  });
+
+  it("preserves an explicitly saved en preference across reads, partial updates, and reload while unpersisted drivers default to zh-TW", async () => {
+    const persistedRows = new Map<
+      string,
+      { updatedAt: string; record: string }
+    >();
+    const fakeDb = {
+      isEnabled: () => true,
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO ops.phase1_driver_settings")) {
+          const [driverId, updatedAt, record] = params as [
+            string,
+            string,
+            string,
+          ];
+          persistedRows.set(driverId, { updatedAt, record });
+          return { rows: [] };
+        }
+        if (sql.includes("FROM ops.phase1_driver_settings")) {
+          const rows = [...persistedRows.values()]
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+            .map((row) => ({ record: row.record }));
+          return { rows };
+        }
+        throw new Error(`Unexpected SQL: ${sql}`);
+      },
+    };
+
+    const repository = new DriverSettingsRepository(fakeDb as never);
+    const service = new DriverSettingsService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await service.onModuleInit();
+
+    expect(service.getSettings("driver-en-001").language).toBe("zh-TW");
+
+    const saved = await service.updateSettings("driver-en-001", {
+      language: "en",
+    });
+    expect(saved.language).toBe("en");
+    expect(service.getSettings("driver-en-001").language).toBe("en");
+
+    const partiallyUpdated = await service.updateSettings("driver-en-001", {
+      maxAcceptRadius: 12,
+    });
+    expect(partiallyUpdated.language).toBe("en");
+    expect(partiallyUpdated.maxAcceptRadius).toBe(12);
+
+    const reloaded = new DriverSettingsService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await reloaded.onModuleInit();
+
+    expect(reloaded.getSettings("driver-en-001")).toMatchObject({
+      driverId: "driver-en-001",
+      language: "en",
+      maxAcceptRadius: 12,
+    });
+    expect(reloaded.getSettings("driver-unpersisted-002").language).toBe(
+      "zh-TW",
+    );
   });
 
   it("updates driver settings", async () => {

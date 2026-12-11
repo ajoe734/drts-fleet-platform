@@ -96,14 +96,14 @@ export function createVoiceRecordingAdapter(
   );
 }
 
-/** Shares the approved immutable GCS/S3 conventions with the existing
- * adapter. Missing upstream fork/closure authority is explicit; ASR/TTS
- * never supplies synthetic recording tracks or a fabricated call-close
- * event. `source` is the trusted PBX recording-fork/closure feed -- still
- * only ever supplied by a test today (UV-REC-002: the real ARI/Stasis
- * surface exposes no recording port or event yet, see
- * `../pbx/pbx-gateway.ts`'s own doc; wiring a genuine one in is tracked
- * separately, not fabricated here). */
+/**
+ * Shares the approved immutable GCS/S3 conventions with `MediaRecordingAdapter`.
+ * In production entrypoints (`../server.ts`), `source` is wired to
+ * `createPbxRecordingContinuationSource(pbxGateway, journal)`; ASR/TTS streams
+ * never supply synthetic recording tracks or a call-close event. Fails closed
+ * (`undefined`) when object-store config, continuation source, or journal is
+ * absent.
+ */
 export function createVoiceRecordingContinuation(
   env: NodeJS.ProcessEnv,
   source: RecordingContinuationSource | undefined,

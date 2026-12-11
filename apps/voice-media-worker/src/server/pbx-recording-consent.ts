@@ -3,6 +3,10 @@ import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+import {
+  voiceUtteranceEvidenceSchema,
+  type VoiceUtteranceEvidence,
+} from "@drts/contracts";
 import { AriHttpError } from "../pbx/ari-http-client";
 import { matchPbxRecordedAudio } from "../recording/pbx-recorded-playback";
 
@@ -528,4 +532,77 @@ async function playRecordedDisclosure(
       gateway.flush(sessionId);
     }
   }
+}
+
+export const RECORDING_CONSENT_PURPOSES = [
+  "recording_disclosure",
+  "callback_contact",
+] as const;
+export type RecordingConsentPurpose =
+  (typeof RECORDING_CONSENT_PURPOSES)[number];
+
+/** Recording/callback consent never grants order or mutation confirmation. */
+export function assertRecordingConsentPurpose(
+  purpose: string,
+): asserts purpose is RecordingConsentPurpose {
+  if (
+    !RECORDING_CONSENT_PURPOSES.includes(purpose as RecordingConsentPurpose)
+  ) {
+    throw new Error(`recording_consent_purpose_disallowed:${purpose}`);
+  }
+}
+
+export interface NaturalRecordingConsentInput {
+  voiceSessionId: string;
+  capabilityToken: string;
+  purpose: RecordingConsentPurpose;
+  noticeSourceEventId: string;
+  granted: boolean;
+  sequence: number;
+  mediaEpoch: number;
+  utterance: VoiceUtteranceEvidence;
+}
+
+export function createNaturalRecordingConsentRecorder(
+  api: Pick<VoiceApiClient, "recordPbxRecordingEvidence">,
+) {
+  return async function recordNaturalConsent(
+    input: NaturalRecordingConsentInput,
+    signal: AbortSignal = AbortSignal.timeout(ACTIVATION_TIMEOUT_MS),
+  ) {
+    assertRecordingConsentPurpose(input.purpose);
+    const utterance = voiceUtteranceEvidenceSchema.parse(input.utterance);
+    if (!utterance.echoFiltered) {
+      throw new Error("recording_consent_utterance_not_echo_filtered");
+    }
+    if (utterance.voiceSessionId !== input.voiceSessionId) {
+      throw new Error("recording_consent_session_mismatch");
+    }
+    return api.recordPbxRecordingEvidence(
+      input.voiceSessionId,
+      input.capabilityToken,
+      {
+        sourceEventId: `speech-consent:${utterance.evidenceRef}`,
+        occurredAt: utterance.capturedAt,
+        sequence: input.sequence,
+        mediaEpoch: input.mediaEpoch,
+        eventType: "recording_consent_received",
+        payload: {
+          noticeSourceEventId: input.noticeSourceEventId,
+          method: "speech_llm",
+          consentPurpose: input.purpose,
+          granted: input.granted,
+          sourceUtteranceRef: utterance.evidenceRef,
+          inputItemId: utterance.inputItemId,
+          callerLegId: utterance.callerLegId,
+          inputSequence: utterance.inputSequence,
+          startedAfterPlaybackSeq: utterance.startedAfterPlaybackSeq,
+          echoFiltered: utterance.echoFiltered,
+          timingSource: "speech_utterance",
+          replay: false,
+        },
+      },
+      signal,
+    );
+  };
 }

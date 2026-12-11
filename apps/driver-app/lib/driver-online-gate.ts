@@ -1,3 +1,4 @@
+import { driverMessage } from "./locale-presentation";
 /**
  * Driver pre-online permission gate (SD §6.4 "Permission Gate" / SA §6.3).
  *
@@ -98,41 +99,39 @@ function buildReason(
       return {
         code,
         check: "identity",
-        title: "司機身分需重新驗證",
-        description:
-          identityIssueMessage ??
-          "司機身分已失效，請重新綁定裝置或聯絡平台管理員。",
+        title: driverMessage("m0278"),
+        description: identityIssueMessage ?? driverMessage("m0277"),
         resolution: "onboarding",
-        actionLabel: "重新綁定裝置",
+        actionLabel: driverMessage("m1024"),
       };
     case "DEVICE_NOT_BOUND":
       return {
         code,
         check: "device",
-        title: "尚未綁定裝置",
+        title: driverMessage("m0873"),
         description: "此裝置尚未完成車隊綁定，請先完成裝置配置才能上線。",
         resolution: "onboarding",
-        actionLabel: "前往配置裝置",
+        actionLabel: driverMessage("m0940"),
       };
     case "LOCATION_PERMISSION_DENIED":
       return {
         code,
         check: "foregroundLocation",
-        title: "需要定位權限",
+        title: driverMessage("m1503"),
         description:
           "上線需要前景定位權限。請於系統設定開啟此 App 的定位權限後再試。",
         resolution: "settings",
-        actionLabel: "前往設定",
+        actionLabel: driverMessage("m0942"),
       };
     case "BACKGROUND_LOCATION_REQUIRED":
       return {
         code,
         check: "backgroundLocation",
-        title: "需要背景定位",
+        title: driverMessage("m1506"),
         description:
           "只允許前景定位時，App 進入背景後位置會中斷，無法穩定派遣。請於系統設定將定位改為「永遠允許」後才能上線。",
         resolution: "settings",
-        actionLabel: "前往設定",
+        actionLabel: driverMessage("m0942"),
       };
   }
 }
@@ -155,32 +154,40 @@ export function evaluateDriverOnlineGate(
       key: "device",
       label: CHECK_LABELS.device,
       satisfied: snapshot.deviceBound,
-      detail: snapshot.deviceBound ? "已綁定" : "未綁定",
+      detail: snapshot.deviceBound
+        ? driverMessage("m0180")
+        : driverMessage("m0400"),
     },
     {
       key: "identity",
       label: CHECK_LABELS.identity,
       satisfied: identityValid,
-      detail: identityValid ? "正常" : "需重新驗證",
+      detail: identityValid ? driverMessage("m0442") : driverMessage("m1515"),
     },
     {
       key: "foregroundLocation",
       label: CHECK_LABELS.foregroundLocation,
       satisfied: snapshot.foregroundGranted,
-      detail: snapshot.foregroundGranted ? "已允許" : "未允許",
+      detail: snapshot.foregroundGranted
+        ? driverMessage("m0121")
+        : driverMessage("m0384"),
     },
     {
       key: "backgroundLocation",
       label: CHECK_LABELS.backgroundLocation,
       satisfied: snapshot.backgroundGranted,
-      detail: snapshot.backgroundGranted ? "永遠允許" : "未允許",
+      detail: snapshot.backgroundGranted
+        ? driverMessage("m0445")
+        : driverMessage("m0384"),
     },
   ];
 
   const reasons: DriverOnlineGateReason[] = [];
 
   if (!identityValid) {
-    reasons.push(buildReason("IDENTITY_INVALID", snapshot.identityIssueMessage));
+    reasons.push(
+      buildReason("IDENTITY_INVALID", snapshot.identityIssueMessage),
+    );
   } else if (!snapshot.deviceBound) {
     reasons.push(buildReason("DEVICE_NOT_BOUND", null));
   }

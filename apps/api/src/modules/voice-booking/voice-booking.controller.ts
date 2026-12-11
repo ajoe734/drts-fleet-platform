@@ -75,10 +75,11 @@ import {
   type PbxHandoffBridgeProof,
 } from "./voice-handoff.service";
 import { VoiceToolGatewayService } from "./voice-tool-gateway.service";
-import { VoiceHandoffOnlyToolPorts } from "./voice-handoff-tool-ports";
+import { VoiceHandoffToolPorts } from "./voice-handoff-tool-ports";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceConfirmationService } from "./voice-confirmation.service";
 import { VoiceContactService } from "./voice-contact.service";
+import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import {
   VoiceDomainToolPorts,
@@ -86,6 +87,11 @@ import {
 } from "./voice-domain-tool-ports";
 import { CallcenterFrequentPlacesService } from "../callcenter-assist/frequent-places.service";
 import { GeoService } from "../geo/geo.service";
+import { VoiceLocationService } from "../geo/voice-location.service";
+import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import { ComplaintService } from "../complaint/complaint.service";
+import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
+import { PassengerOtpService } from "../passenger-app/otp/passenger-otp.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
 import { PassengerKnowledgeRetrievalService } from "../voice-passenger-knowledge/passenger-knowledge-retrieval.service";
 import { VoicePolicyService } from "./voice-policy.service";
@@ -253,29 +259,72 @@ function requirePbxCompletion(body: PbxCompletionBody): PbxCompletionBody {
   return { ...body, proof };
 }
 
-type PbxCallbackCommandBody = { agentId: string; carrierChannelId: string; expectedBridgeAttempt: number };
+type PbxCallbackCommandBody = {
+  agentId: string;
+  carrierChannelId: string;
+  expectedBridgeAttempt: number;
+};
 
-function readPbxCallbackEvidence(raw: PbxCallbackConsentEvidence | undefined): PbxCallbackConsentEvidence | undefined {
-  const readEvent = (event: PbxCallbackConsentEvidence["playback"] | PbxCallbackConsentEvidence["input"] | undefined) => {
-    if (!event || typeof event.sessionId !== "string" || typeof event.carrierChannelId !== "string" ||
-        typeof event.carrierLegId !== "string" || typeof event.asteriskId !== "string" ||
-        !event.asteriskId.trim() || event.asteriskId.length > 128 || typeof event.occurredAt !== "string" ||
-        !Number.isFinite(Date.parse(event.occurredAt))) return;
-    return { sessionId: event.sessionId, carrierChannelId: event.carrierChannelId, carrierLegId: event.carrierLegId,
-      asteriskId: event.asteriskId, occurredAt: new Date(event.occurredAt).toISOString() };
+function readPbxCallbackEvidence(
+  raw: PbxCallbackConsentEvidence | undefined,
+): PbxCallbackConsentEvidence | undefined {
+  const readEvent = (
+    event:
+      | PbxCallbackConsentEvidence["playback"]
+      | PbxCallbackConsentEvidence["input"]
+      | undefined,
+  ) => {
+    if (
+      !event ||
+      typeof event.sessionId !== "string" ||
+      typeof event.carrierChannelId !== "string" ||
+      typeof event.carrierLegId !== "string" ||
+      typeof event.asteriskId !== "string" ||
+      !event.asteriskId.trim() ||
+      event.asteriskId.length > 128 ||
+      typeof event.occurredAt !== "string" ||
+      !Number.isFinite(Date.parse(event.occurredAt))
+    )
+      return;
+    return {
+      sessionId: event.sessionId,
+      carrierChannelId: event.carrierChannelId,
+      carrierLegId: event.carrierLegId,
+      asteriskId: event.asteriskId,
+      occurredAt: new Date(event.occurredAt).toISOString(),
+    };
   };
   const playback = readEvent(raw?.playback);
   const input = readEvent(raw?.input);
-  if (!raw || !playback || !input || typeof raw.offerId !== "string" || !PBX_CREATED_ID.test(raw.offerId) ||
-      typeof raw.audioSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.audioSha256) ||
-      typeof raw.playback.markerId !== "string" || !PBX_CREATED_ID.test(raw.playback.markerId) ||
-      raw.input.digit !== "1" || typeof raw.input.durationMs !== "number" ||
-      !Number.isSafeInteger(raw.input.durationMs) || raw.input.durationMs < 1 || raw.input.durationMs > 10_000 ||
-      typeof raw.input.sourceEventId !== "string" || !/^asterisk-dtmf:[a-f0-9]{64}$/.test(raw.input.sourceEventId)) return;
+  if (
+    !raw ||
+    !playback ||
+    !input ||
+    typeof raw.offerId !== "string" ||
+    !PBX_CREATED_ID.test(raw.offerId) ||
+    typeof raw.audioSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(raw.audioSha256) ||
+    typeof raw.playback.markerId !== "string" ||
+    !PBX_CREATED_ID.test(raw.playback.markerId) ||
+    raw.input.digit !== "1" ||
+    typeof raw.input.durationMs !== "number" ||
+    !Number.isSafeInteger(raw.input.durationMs) ||
+    raw.input.durationMs < 1 ||
+    raw.input.durationMs > 10_000 ||
+    typeof raw.input.sourceEventId !== "string" ||
+    !/^asterisk-dtmf:[a-f0-9]{64}$/.test(raw.input.sourceEventId)
+  )
+    return;
   return {
-    offerId: raw.offerId, audioSha256: raw.audioSha256,
+    offerId: raw.offerId,
+    audioSha256: raw.audioSha256,
     playback: { ...playback, markerId: raw.playback.markerId },
-    input: { ...input, digit: "1", sourceEventId: raw.input.sourceEventId, durationMs: raw.input.durationMs },
+    input: {
+      ...input,
+      digit: "1",
+      sourceEventId: raw.input.sourceEventId,
+      durationMs: raw.input.durationMs,
+    },
   };
 }
 
@@ -327,6 +376,18 @@ export class VoiceBookingController {
     private readonly voiceEvidenceService?: VoiceEvidenceService,
     @Optional()
     private readonly voiceBookingCommandService?: VoiceBookingCommandService,
+    @Optional()
+    private readonly voiceLocationService?: VoiceLocationService,
+    @Optional()
+    private readonly ownedMobilityService?: OwnedMobilityService,
+    @Optional()
+    private readonly complaintService?: ComplaintService,
+    @Optional()
+    private readonly paymentRefundService?: PaymentRefundService,
+    @Optional()
+    private readonly passengerOtpService?: PassengerOtpService,
+    @Optional()
+    private readonly voiceCallbackService?: VoiceCallbackService,
   ) {}
 
   /** CALLCENTER-AI-ASSIST-20261111: frequent pickups of the call's asserted
@@ -1350,9 +1411,21 @@ export class VoiceBookingController {
     @Body() body: PbxCallbackCommandBody,
     @Headers("x-request-id") requestId?: string,
   ) {
-    const binding = await this.authorisePbxCallback(sessionId, handoffId, identity, sessionCapability, body);
-    const service = this.requireVoiceApplicationDependency(this.voiceHandoffService, "voiceHandoffService");
-    return toApiSuccessEnvelope({ offer: await service.offerPbxCallback(binding) }, requestId);
+    const binding = await this.authorisePbxCallback(
+      sessionId,
+      handoffId,
+      identity,
+      sessionCapability,
+      body,
+    );
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    return toApiSuccessEnvelope(
+      { offer: await service.offerPbxCallback(binding) },
+      requestId,
+    );
   }
 
   @Post("sessions/:sessionId/handoffs/:handoffId/pbx-callback-consent")
@@ -1363,29 +1436,71 @@ export class VoiceBookingController {
     @Param("handoffId") handoffId: string,
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Headers("x-drts-voice-capability") sessionCapability: string,
-    @Body() body: PbxCallbackCommandBody & { evidence: PbxCallbackConsentEvidence },
+    @Body()
+    body: PbxCallbackCommandBody & { evidence: PbxCallbackConsentEvidence },
     @Headers("x-request-id") requestId?: string,
   ) {
-    const binding = await this.authorisePbxCallback(sessionId, handoffId, identity, sessionCapability, body);
+    const binding = await this.authorisePbxCallback(
+      sessionId,
+      handoffId,
+      identity,
+      sessionCapability,
+      body,
+    );
     const evidence = readPbxCallbackEvidence(body.evidence);
-    if (!evidence) throw new ApiRequestError(400, "CALLBACK_CONSENT_REQUIRED", "Invalid PBX callback consent proof.");
-    const service = this.requireVoiceApplicationDependency(this.voiceHandoffService, "voiceHandoffService");
-    return toApiSuccessEnvelope(await service.acceptPbxCallback(binding, evidence), requestId);
+    if (!evidence)
+      throw new ApiRequestError(
+        400,
+        "CALLBACK_CONSENT_REQUIRED",
+        "Invalid PBX callback consent proof.",
+      );
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    return toApiSuccessEnvelope(
+      await service.acceptPbxCallback(binding, evidence),
+      requestId,
+    );
   }
 
   private async authorisePbxCallback(
-    sessionId: string, handoffId: string, identity: BootstrapRequestIdentity | null,
-    sessionCapability: string, body: PbxCallbackCommandBody,
+    sessionId: string,
+    handoffId: string,
+    identity: BootstrapRequestIdentity | null,
+    sessionCapability: string,
+    body: PbxCallbackCommandBody,
   ) {
-    const claims = await this.authenticatePbxHandoffWorkload(sessionId, identity, sessionCapability);
-    if (typeof body?.agentId !== "string" || !body.agentId.trim() ||
-        typeof body.carrierChannelId !== "string" || !body.carrierChannelId.trim() ||
-        !Number.isSafeInteger(body.expectedBridgeAttempt) || body.expectedBridgeAttempt < 1) {
-      throw new ApiRequestError(400, "VOICE_HANDOFF_IDENTITY_MISMATCH", "Invalid PBX callback attempt binding.");
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    if (
+      typeof body?.agentId !== "string" ||
+      !body.agentId.trim() ||
+      typeof body.carrierChannelId !== "string" ||
+      !body.carrierChannelId.trim() ||
+      !Number.isSafeInteger(body.expectedBridgeAttempt) ||
+      body.expectedBridgeAttempt < 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_IDENTITY_MISMATCH",
+        "Invalid PBX callback attempt binding.",
+      );
     }
-    return { voiceSessionId: sessionId, handoffId, resourceScopeId: claims.resourceScopeId,
-      routeProfileVersion: claims.routeProfileVersion, leaseEpoch: claims.leaseEpoch, servicePrincipalId: claims.servicePrincipalId,
-      agentId: body.agentId, carrierChannelId: body.carrierChannelId, expectedBridgeAttempt: body.expectedBridgeAttempt };
+    return {
+      voiceSessionId: sessionId,
+      handoffId,
+      resourceScopeId: claims.resourceScopeId,
+      routeProfileVersion: claims.routeProfileVersion,
+      leaseEpoch: claims.leaseEpoch,
+      servicePrincipalId: claims.servicePrincipalId,
+      agentId: body.agentId,
+      carrierChannelId: body.carrierChannelId,
+      expectedBridgeAttempt: body.expectedBridgeAttempt,
+    };
   }
 
   private requirePbxWorkloadPrincipal(
@@ -2384,11 +2499,21 @@ export class VoiceBookingController {
         this.voiceBookingCommandService,
         "voiceBookingCommandService",
       );
-      const intent = await repository.findActiveCreateIntent(sessionId);
-      const receipt = intent
-        ? await commands.query(credential, sessionId, intent.intentId)
-        : null;
-      return toApiSuccessEnvelope({ receipt }, requestId);
+      const intents = await repository.listSessionIntents(sessionId);
+      const createIntents = intents.filter(
+        (item) => item.action === "create_owned_order",
+      );
+      const receipts = [];
+      for (const intent of createIntents) {
+        const found = await commands.query(
+          credential,
+          sessionId,
+          intent.intentId,
+        );
+        if (found) receipts.push(found);
+      }
+      const receipt = receipts.at(-1) ?? null;
+      return toApiSuccessEnvelope({ receipt, receipts }, requestId);
     }
     const confirmation = await repository.findConfirmationById(confirmationId);
     if (confirmation?.voiceSessionId !== sessionId) {
@@ -2540,22 +2665,20 @@ export class VoiceBookingController {
    * before and after calling the domain port -- this route performs no
    * authorization decision of its own.
    */
-  @Post("sessions/:sessionId/handoffs")
+  /**
+   * VOICE-LLM-REDESIGN-20261207: Single AI tool execution gateway for the 19-tool
+   * continuous voice agent contract. Replaces legacy `/handoffs` output dispatch;
+   * server synthesizes TrustedExecutionContext from capability token claims and
+   * verified session state.
+   */
+  @Post("sessions/:sessionId/tool-executions")
   @OpenRoute()
-  async requestHandoff(
+  async executeToolCall(
     @Param("sessionId") sessionId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
-    @Body()
-    body: {
-      inputEpoch: number;
-      deadlineMs?: number;
-      output: unknown;
-    },
+    @Body() body: unknown,
     @Headers("x-request-id") requestId?: string,
   ) {
-    // Defense in depth, same as `resolveInput` above: the gateway itself
-    // re-authenticates the capability per-proposal regardless, but a
-    // mismatched path/token pair is rejected before any proposal runs.
     const voiceCapabilityGuard = this.requireVoiceApplicationDependency(
       this.voiceCapabilityGuard,
       "voiceCapabilityGuard",
@@ -2582,7 +2705,7 @@ export class VoiceBookingController {
       );
     }
     const deadlineMs = Math.min(
-      body.deadlineMs ?? DEFAULT_TOOL_TURN_TIMEOUT_MS,
+      DEFAULT_TOOL_TURN_TIMEOUT_MS,
       MAX_TOOL_TURN_TIMEOUT_MS,
     );
     const signal = AbortSignal.timeout(deadlineMs + 1_000);
@@ -2591,10 +2714,7 @@ export class VoiceBookingController {
       voiceBookingRepository,
       voiceBookingAuthorizationService,
       new VoiceDomainToolPorts(
-        new VoiceHandoffOnlyToolPorts(
-          voiceBookingRepository,
-          voiceHandoffService,
-        ),
+        new VoiceHandoffToolPorts(voiceBookingRepository, voiceHandoffService),
         this.geoService,
         this.voiceDispatchProjectionService,
         this.voiceSessionService &&
@@ -2603,11 +2723,17 @@ export class VoiceBookingController {
           this.voiceConfirmationService
           ? {
               sessions: this.voiceSessionService,
+              ...(this.voiceSessionRepository
+                ? { sessionRepository: this.voiceSessionRepository }
+                : {}),
               contacts: this.voiceContactService,
               repository: voiceBookingRepository,
               drafts: this.voiceBookingDraftService,
               confirmation: this.voiceConfirmationService,
               credential: String(headers.authorization ?? ""),
+              ...(this.voiceBookingCommandService
+                ? { commands: this.voiceBookingCommandService }
+                : {}),
             }
           : undefined,
         this.pickupHints(),
@@ -2617,16 +2743,191 @@ export class VoiceBookingController {
               policy: this.voicePolicyService,
             }
           : undefined,
+        {
+          ...(this.voiceLocationService
+            ? { locationService: this.voiceLocationService }
+            : {}),
+          ...(this.ownedMobilityService
+            ? { ownedMobility: this.ownedMobilityService }
+            : {}),
+          ...(this.complaintService
+            ? { complaints: this.complaintService }
+            : {}),
+          ...(this.paymentRefundService
+            ? { paymentRefund: this.paymentRefundService }
+            : {}),
+          ...(this.passengerOtpService
+            ? { otp: this.passengerOtpService }
+            : {}),
+          ...(this.voiceCallbackService
+            ? { callbacks: this.voiceCallbackService }
+            : {}),
+          handoffService: voiceHandoffService,
+        },
       ),
       {
         headers,
-        inputEpoch: body.inputEpoch,
         deadline: Date.now() + deadlineMs,
         signal,
       },
     );
-    const results = await gateway.execute(body.output);
-    return toApiSuccessEnvelope({ results }, requestId);
+    const result = await gateway.executeToolCall(body);
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  /**
+   * Arms the active `readback_playing` confirmation slot once authoritative
+   * readback audio playback completes uninterrupted on the carrier/native leg.
+   */
+  @Post("sessions/:sessionId/confirmations/:confirmationId/readback-completed")
+  @OpenRoute()
+  async markConfirmationReadbackCompleted(
+    @Param("sessionId") sessionId: string,
+    @Param("confirmationId") confirmationId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body()
+    body: {
+      playbackSequence?: unknown;
+      playbackGeneration?: unknown;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const voiceCapabilityGuard = this.requireVoiceApplicationDependency(
+      this.voiceCapabilityGuard,
+      "voiceCapabilityGuard",
+    );
+    const confirmationService = this.requireVoiceApplicationDependency(
+      this.voiceConfirmationService,
+      "voiceConfirmationService",
+    );
+    const claims = await voiceCapabilityGuard.authenticate(headers);
+    if (claims.voiceSessionId !== sessionId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Voice capability is bound to a different session id.",
+      );
+    }
+    assertVoiceCapabilityScope(claims, "session_execute");
+
+    const trimmedConfirmationId = confirmationId?.trim();
+    const playbackSequence = body?.playbackSequence;
+    const playbackGeneration = body?.playbackGeneration;
+    if (
+      !trimmedConfirmationId ||
+      typeof playbackSequence !== "number" ||
+      !Number.isSafeInteger(playbackSequence) ||
+      playbackSequence < 0 ||
+      typeof playbackGeneration !== "number" ||
+      !Number.isSafeInteger(playbackGeneration) ||
+      playbackGeneration < 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_CONFIRMATION_READBACK_INVALID",
+        "confirmationId, non-negative playbackSequence, and positive playbackGeneration are required.",
+      );
+    }
+
+    const armed = await confirmationService.markProposalReadbackCompleted({
+      voiceSessionId: sessionId,
+      confirmationId: trimmedConfirmationId,
+      playbackSequence,
+      playbackGeneration,
+    });
+    return toApiSuccessEnvelope(
+      {
+        armed,
+        confirmationId: trimmedConfirmationId,
+        playbackSequence,
+        playbackGeneration,
+      },
+      requestId,
+    );
+  }
+
+  /**
+   * Transfers AI-session waiting handoff ownership to PBX coordinator right before
+   * physical bridge creation; fences further AI bookings/cancellations safely while
+   * keeping queue waiting state interruptible prior to this transition.
+   */
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-takeover")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async beginPbxHandoffTakeover(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { agentId: string },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    if (!body?.agentId?.trim()) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_AGENT_REQUIRED",
+        "agentId is required for PBX takeover.",
+      );
+    }
+    const receipt = await service.beginTakeover({
+      voiceSessionId: sessionId,
+      handoffRef: handoffId,
+      agentId: body.agentId.trim(),
+      expectedLeaseEpoch: claims.leaseEpoch,
+    });
+    return toApiSuccessEnvelope(receipt, requestId);
+  }
+
+  /**
+   * Records carrier-side two-way media activation acknowledgment before operator
+   * bridge status transitions to connected.
+   */
+  @Post("sessions/:sessionId/handoffs/:handoffId/pbx-media-ack")
+  @RequireRealms("system")
+  @RequireScopes("voice:capability:issue")
+  async recordPbxMediaAck(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-drts-voice-capability") sessionCapability: string,
+    @Body() body: { mediaAckVersion: number },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const claims = await this.authenticatePbxHandoffWorkload(
+      sessionId,
+      identity,
+      sessionCapability,
+    );
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    if (
+      !Number.isSafeInteger(body?.mediaAckVersion) ||
+      body.mediaAckVersion < 1
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_MEDIA_ACK_INVALID",
+        "mediaAckVersion must be a positive integer.",
+      );
+    }
+    const receipt = await service.recordMediaActivationAck({
+      voiceSessionId: sessionId,
+      handoffRef: handoffId,
+      expectedLeaseEpoch: claims.leaseEpoch,
+      mediaAckVersion: body.mediaAckVersion,
+    });
+    return toApiSuccessEnvelope(receipt, requestId);
   }
 
   /**

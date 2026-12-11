@@ -13,6 +13,7 @@ import {
 import { roleBrowser } from "./role-browser";
 import { bureauPhone, driverOrigin } from "./review-runtime";
 import { loginPassenger } from "./otp-consent-journey";
+import { verifyRehearsalContactPhone } from "../pax-review-shared-order/rehearsal-passenger";
 
 test("the existing ordinary realtime API and Ops workspace observe the unchanged real ninety-second matching deadline and recover the original order", async ({
   browser,
@@ -63,6 +64,10 @@ test("the existing ordinary realtime API and Ops workspace observe the unchanged
     await registerDriver(ops, driver, driverOrigin(), step);
     const phone = bureauPhone("matching");
     const passengerId = await loginPassenger(pax, phone);
+    // Shared runs set REQUIRE_SMS_VERIFICATION=true; verify the contact
+    // phone through the real OTP purpose, same as the other booking cases.
+    // Idempotent: a no-op once this account already holds it verified.
+    await verifyRehearsalContactPhone(pax, phone);
     const id = await step(
       "UC06 use the existing ordinary realtime API, without adding an instant Passenger product",
       async () => {

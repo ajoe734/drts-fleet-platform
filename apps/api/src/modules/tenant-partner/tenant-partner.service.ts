@@ -12688,11 +12688,46 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
     return changed;
   }
 
+  private canRenewEnvBootstrapPartnerIngressCredential(
+    credential: StoredPartnerIngressCredentialRecord,
+  ): boolean {
+    if (credential.source !== "env_bootstrap" || isStrictAuthEnvironment()) {
+      return false;
+    }
+    if (credential.revokedAt) {
+      return false;
+    }
+    const mountedSeed = this.partnerIngressCredentialSeeds.find(
+      (seed) =>
+        seed.entrySlug === credential.entrySlug &&
+        seed.keyId === credential.keyId,
+    );
+    return (
+      mountedSeed !== undefined &&
+      this.hashesMatch(mountedSeed.apiKeyHash, credential.keyHash)
+    );
+  }
+
   private reconcileStoredPartnerIngressCredential(
     credential: StoredPartnerIngressCredentialRecord,
     nowIso = new Date().toISOString(),
   ) {
     let changed = false;
+    if (this.canRenewEnvBootstrapPartnerIngressCredential(credential)) {
+      const expiresMs = credential.expiresAt
+        ? Date.parse(credential.expiresAt)
+        : Number.NaN;
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.parse(nowIso)) {
+        const renewedExpiresAt = this.addDaysToIso(
+          nowIso,
+          DEFAULT_PARTNER_INGRESS_CREDENTIAL_LIFETIME_DAYS,
+        );
+        if (credential.expiresAt !== renewedExpiresAt) {
+          credential.expiresAt = renewedExpiresAt;
+          changed = true;
+        }
+      }
+    }
     const owner = this.resolveCredentialOwner(credential, {
       ownerRef: null,
       ownerName:

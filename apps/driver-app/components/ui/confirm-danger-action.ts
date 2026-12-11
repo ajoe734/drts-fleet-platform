@@ -1,3 +1,5 @@
+import { localizeDriverText } from "@/lib/locale-presentation";
+import { driverMessage } from "@/lib/locale-presentation";
 import { Alert } from "react-native";
 
 interface ConfirmDangerActionOptions {
@@ -12,10 +14,10 @@ export function confirmDangerAction({
   title,
   message,
   confirmLabel,
-  cancelLabel = "取消",
+  cancelLabel = driverMessage("m0839"),
   onConfirm,
 }: ConfirmDangerActionOptions) {
-  Alert.alert(title, message, [
+  Alert.alert(localizeDriverText(title), localizeDriverText(message), [
     {
       text: cancelLabel,
       style: "cancel",

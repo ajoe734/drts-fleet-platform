@@ -15,6 +15,10 @@ import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { TenantPartnerRepository } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // SR-QA-BOOKING-001 / C025: 送審→核准／駁回／升級→訂單狀態一致性驗收。
 //
@@ -49,6 +53,11 @@ function createApprovalHarness(tenantId: string) {
     opsDispatchEventsService,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   tenantPartnerService.upsertTenantQuotaPolicy(tenantId, {
@@ -450,6 +459,11 @@ describe("SR-QA-BOOKING-001 / C025: 租戶送審與核准／駁回／升級的�
         new OpsDispatchEventsService(stubEmitter),
         new OwnedMobilityRepository(databaseBoundary as never),
         tenantPartnerService,
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined,
+        createEnterpriseGeoServiceStub(),
+        createEnterpriseFareRepositoryStub(),
       );
 
       const createBookingWithApproval = () =>
