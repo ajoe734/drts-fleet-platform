@@ -438,6 +438,8 @@ export class OwnedMobilityController {
   }
 
   @Post("partner/bookings/:bookingId/cancel")
+  @RequireRealms("partner")
+  @RequireScopes("partner:book")
   async cancelPartnerBooking(
     @Param("bookingId") bookingId: string,
     @Body() command: CancelOwnedOrderCommand,
