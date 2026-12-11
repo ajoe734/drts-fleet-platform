@@ -27,6 +27,10 @@ import { PlatformTenantGovernanceService } from "../../../../apps/api/src/module
 import { TenantsService } from "../../../../apps/api/src/modules/platform-admin/tenants.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { toTenantQuotaPeriodKey } from "../../../../apps/api/src/modules/tenant-partner/tenant-quota-ledger";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const TENANT_ID = "tenant-demo-001";
 
@@ -74,6 +78,11 @@ function createHarness() {
     } as never,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const platformTenantGovernanceService = new PlatformTenantGovernanceService(
     tenantsService,
