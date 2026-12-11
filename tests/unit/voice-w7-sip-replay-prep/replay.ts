@@ -1154,6 +1154,11 @@ export async function replayCase(
               args: { case_ref: "synthetic-owned-case" },
             });
             assert(
+              "passenger projection returns the authorized case",
+              visible.data.case_ref,
+              "synthetic-owned-case",
+            );
+            assert(
               "passenger projection strips internal note",
               JSON.stringify(visible.data).includes(
                 "SYNTHETIC_INTERNAL_SECRET",

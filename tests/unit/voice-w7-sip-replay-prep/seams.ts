@@ -283,7 +283,9 @@ export function domainSeam(verified: boolean) {
         },
       } as never,
       paymentRefund: payment,
-      complaints: { getComplaintCaseForOps: async () => null } as never,
+      complaints: {
+        getComplaintCaseForOps: async (ref: string) => cases.get(ref) ?? null,
+      } as never,
     },
   );
   function addOrder(ref: string, overrides: Partial<OwnedOrderRecord> = {}) {
