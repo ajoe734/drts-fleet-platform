@@ -5508,6 +5508,15 @@ export class OwnedMobilityService
    * create/list/get; this gives the partner ingress the same cancel path
    * `tenant/bookings` already has, plus the partner-ownership check so a
    * partner identity cannot cancel another partner's booking.
+   *
+   * The ownership check runs unconditionally, before the idempotency key is
+   * ever consulted, so an idempotency key cannot be used to replay a cancel
+   * against a booking the presented identity does not own. When an
+   * `Idempotency-Key` is presented, the same key/actor/path/payload (03
+   * API error contracts §3.2.6) replays the original result instead of
+   * re-running `cancelOwnedOrder`, so a lost-response retry does not hit the
+   * already-cancelled 409 for a booking the caller never actually heard
+   * back about.
    */
   async cancelPartnerBooking(
     tenantId: string,
@@ -5515,16 +5524,44 @@ export class OwnedMobilityService
     command: CancelOwnedOrderCommand,
     identity: BootstrapRequestIdentity | null | undefined,
     requestId?: string,
-  ) {
+    idempotencyKeyHeader?: string,
+  ): Promise<BookingRecord> {
     this.assertNonBlank(tenantId, "tenantId");
     await this.resolvePersistedTenantBooking(tenantId, bookingId, identity);
     const order = this.requireBookingOrder(bookingId, tenantId);
-    const cancelled = await this.cancelOwnedOrder(
-      order.orderId,
-      command,
-      requestId,
-    );
-    return this.mapOrderToBooking(cancelled);
+    const resolvedKey = idempotencyKeyHeader?.trim() || undefined;
+    if (!resolvedKey) {
+      const cancelled = await this.cancelOwnedOrder(
+        order.orderId,
+        command,
+        requestId,
+      );
+      return this.mapOrderToBooking(cancelled);
+    }
+
+    const idempotencyService = this.getIdempotencyService();
+    const result = await idempotencyService.execute<BookingRecord>({
+      scope: `partner_bookings:cancel:${order.orderId}`,
+      idempotencyKey: resolvedKey,
+      tenantId,
+      actorId: identity?.actorId ?? null,
+      requestPath: `/partner/bookings/${bookingId}/cancel`,
+      required: false,
+      payload: {
+        tenantId,
+        bookingId,
+        reason: command.reason ?? null,
+      },
+      execute: async () => {
+        const cancelled = await this.cancelOwnedOrder(
+          order.orderId,
+          command,
+          requestId,
+        );
+        return { data: this.mapOrderToBooking(cancelled), statusCode: 200 };
+      },
+    });
+    return result.data;
   }
 
   applyManualFareOverride(

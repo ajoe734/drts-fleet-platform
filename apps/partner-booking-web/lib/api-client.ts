@@ -807,12 +807,16 @@ export async function cancelPartnerBooking(
   session: PartnerSessionRecord,
   bookingId: string,
   command: CancelOwnedOrderCommand = {},
+  idempotencyKey?: string,
 ): Promise<BookingRecord> {
   return requestAuthority<BookingRecord>(
     `/api/partner/bookings/${encodeURIComponent(bookingId)}/cancel`,
     {
       method: "POST",
-      headers: buildPartnerHeaders(session),
+      headers: {
+        ...buildPartnerHeaders(session),
+        ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+      },
       body: JSON.stringify(command),
     },
   );

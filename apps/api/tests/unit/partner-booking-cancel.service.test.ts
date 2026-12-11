@@ -211,4 +211,124 @@ describe("OwnedMobilityService.cancelPartnerBooking", () => {
 
     expect(service.getOrder(created.orderId).status).not.toBe("cancelled");
   });
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209 R2 (reopen review): the cancel route had
+   * no `Idempotency-Key` support, so a lost-response retry of the same
+   * cancel request hit the already-cancelled `ORDER_NOT_CANCELABLE` 409
+   * instead of replaying the original success (03 API error contracts
+   * §3.2.6: same key + actor + path + payload must return the same result).
+   * These drive the real `cancelOwnedOrder` state machine the same way the
+   * tests above do, only now through the idempotency-key branch.
+   */
+  it("replays the original result for a repeated idempotency key with the same payload, cancelling only once", async () => {
+    const tenantPartnerService = new TenantPartnerService(
+      new AuditNotificationService(),
+    );
+    const service = createOwnedMobilityService(tenantPartnerService);
+    const { created, identity } = await createCancelablePartnerBooking(
+      service,
+      tenantPartnerService,
+    );
+    const cancelOwnedOrderSpy = vi.spyOn(service, "cancelOwnedOrder");
+
+    const first = await service.cancelPartnerBooking(
+      "tenant-demo-001",
+      created.bookingId,
+      { reason: "passenger_no_show" },
+      identity,
+      undefined,
+      "idem-partner-cancel-001",
+    );
+    expect(first.status).toBe("cancelled");
+    expect(cancelOwnedOrderSpy).toHaveBeenCalledTimes(1);
+
+    const replay = await service.cancelPartnerBooking(
+      "tenant-demo-001",
+      created.bookingId,
+      { reason: "passenger_no_show" },
+      identity,
+      undefined,
+      "idem-partner-cancel-001",
+    );
+    expect(replay).toEqual(first);
+    // The replay must not re-enter cancelOwnedOrder: a second real attempt
+    // would hit the already-cancelled 409 instead of returning the original
+    // success.
+    expect(cancelOwnedOrderSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects reuse of the same idempotency key with a different payload", async () => {
+    const tenantPartnerService = new TenantPartnerService(
+      new AuditNotificationService(),
+    );
+    const service = createOwnedMobilityService(tenantPartnerService);
+    const { created, identity } = await createCancelablePartnerBooking(
+      service,
+      tenantPartnerService,
+    );
+
+    await service.cancelPartnerBooking(
+      "tenant-demo-001",
+      created.bookingId,
+      { reason: "passenger_no_show" },
+      identity,
+      undefined,
+      "idem-partner-cancel-002",
+    );
+
+    await expect(
+      service.cancelPartnerBooking(
+        "tenant-demo-001",
+        created.bookingId,
+        { reason: "duplicate_booking" },
+        identity,
+        undefined,
+        "idem-partner-cancel-002",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "IDEMPOTENCY_KEY_REUSED",
+    } satisfies Partial<ApiRequestError>);
+  });
+
+  it("still rejects a non-owning partner identity when an idempotency key is presented, leaving the order uncancelled", async () => {
+    const tenantPartnerService = new TenantPartnerService(
+      new AuditNotificationService(),
+    );
+    const service = createOwnedMobilityService(tenantPartnerService);
+    const { created } = await createCancelablePartnerBooking(
+      service,
+      tenantPartnerService,
+    );
+
+    const otherPartnerIdentity: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "partner_api_key",
+      actorId: "partner-key-other-demo",
+      realm: "partner",
+      roleFamilies: ["partner"],
+      roles: ["partner"],
+      scopes: ["partner:book"],
+      partnerId: "partner-bank-demo-OTHER",
+      partnerProgramId: "program-airport-alpha",
+      partnerEntrySlug: "bank-demo-alpha-airport",
+    } as never;
+
+    await expect(
+      service.cancelPartnerBooking(
+        "tenant-demo-001",
+        created.bookingId,
+        {},
+        otherPartnerIdentity,
+        undefined,
+        "idem-partner-cancel-003",
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "PARTNER_SCOPE_MISMATCH",
+    } satisfies Partial<ApiRequestError>);
+
+    expect(service.getOrder(created.orderId).status).not.toBe("cancelled");
+  });
 });

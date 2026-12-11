@@ -62,9 +62,12 @@ export default async function PartnerReceiptPage({
         partnerUserRef,
       });
       const session = createPartnerSessionFromIngressHandoff(handoff, entry);
-      await cancelPartnerBooking(session, bookingId, {
-        reason: "partner_requested_cancel",
-      });
+      await cancelPartnerBooking(
+        session,
+        bookingId,
+        { reason: "partner_requested_cancel" },
+        `partner-cancel:${entry.entrySlug}:${bookingId}:${partnerUserRef}`,
+      );
     } catch {
       redirect(selfHref + "&cancelError=1");
     }

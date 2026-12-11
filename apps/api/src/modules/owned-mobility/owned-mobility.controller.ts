@@ -446,6 +446,7 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Headers("x-tenant-id") tenantId?: string,
     @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
   ) {
     return toApiSuccessEnvelope(
       await this.ownedMobilityService.cancelPartnerBooking(
@@ -454,6 +455,7 @@ export class OwnedMobilityController {
         command,
         identity,
         requestId,
+        idempotencyKey,
       ),
       requestId,
     );

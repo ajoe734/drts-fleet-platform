@@ -51,8 +51,12 @@ function transport() {
   };
   let status: "active" | "cancelled" = "active";
   let cancelShouldFail = false;
-  const cancelRequests: { path: string; body: unknown; authorization: string | null }[] =
-    [];
+  const cancelRequests: {
+    path: string;
+    body: unknown;
+    authorization: string | null;
+    idempotencyKey: string | null;
+  }[] = [];
   const record = () => ({
     bookingId: "booking-SIM-cancel",
     orderId: "SIM-cancel-order",
@@ -133,6 +137,7 @@ function transport() {
           path: url.pathname,
           body: init?.body ? JSON.parse(String(init.body)) : null,
           authorization: new Headers(init?.headers).get("Authorization"),
+          idempotencyKey: new Headers(init?.headers).get("idempotency-key"),
         });
         if (cancelShouldFail)
           return Response.json(
@@ -218,6 +223,7 @@ describe("partner booking confirmed/receipt cancel action", () => {
       body: { reason: "partner_requested_cancel" },
       authorization: "Bearer SIM-cancel-session",
     });
+    expect(api.cancelRequests[0].idempotencyKey).toBeTruthy();
     expect(api.getStatus()).toBe("cancelled");
 
     const reloaded = renderToStaticMarkup(await ConfirmedPage(args()));
@@ -274,5 +280,30 @@ describe("partner booking confirmed/receipt cancel action", () => {
     }
     expect(redirectDigest).toContain("/sim-cancel/receipt");
     expect(api.cancelRequests).toHaveLength(1);
+  });
+
+  it("sends the same idempotency key for repeated cancel clicks on the same booking, so a lost-response retry can replay instead of double-cancelling", async () => {
+    const api = transport();
+    const page: any = await ConfirmedPage(args());
+    const cancelAction = page.props.cancelAction as (
+      formData: FormData,
+    ) => Promise<void>;
+    const formData = new FormData();
+    formData.set("bookingId", "booking-SIM-cancel");
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await cancelAction(formData);
+      } catch {
+        // NEXT_REDIRECT is expected after every call; the request capture
+        // below is what this test actually verifies.
+      }
+    }
+
+    expect(api.cancelRequests).toHaveLength(2);
+    expect(api.cancelRequests[0].idempotencyKey).toBeTruthy();
+    expect(api.cancelRequests[1].idempotencyKey).toBe(
+      api.cancelRequests[0].idempotencyKey,
+    );
   });
 });
