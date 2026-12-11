@@ -1,0 +1,6 @@
+{
+  "extends": "../../../tsconfig.json",
+  "include": [
+    "../../integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts"
+  ]
+}
