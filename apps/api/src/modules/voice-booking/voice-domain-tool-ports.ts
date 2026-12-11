@@ -1206,6 +1206,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    if (
+      !this.isLocationOperationallyEligible(pickupLoc) ||
+      !this.isLocationOperationallyEligible(dropoffLoc)
+    ) {
+      return this.rejected(
+        "prepare_booking",
+        "LOCATION_AMBIGUOUS",
+        "Pickup or dropoff location still needs input or is ineligible; resolve_location must return an eligible location_ref before booking.",
+        corr,
+      );
+    }
 
     const taskRef =
       args.task_ref ??
@@ -2587,6 +2598,32 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               changes.dropoff_location_ref,
             )
           : null;
+      if (
+        (updatedPickup && !this.isLocationOperationallyEligible(updatedPickup)) ||
+        (updatedDropoff && !this.isLocationOperationallyEligible(updatedDropoff))
+      ) {
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "Updated pickup or dropoff location still needs input or is ineligible.",
+        };
+      }
+      if (
+        typeof changes.pickup_point_ref === "string" &&
+        updatedPickup &&
+        !this.isPickupPointRefConsistent(
+          updatedPickup,
+          changes.pickup_point_ref,
+        )
+      ) {
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "pickup_point_ref is not part of the resolved pickup location's pickup plan.",
+        };
+      }
       const changedTimingInput =
         changes.timing && typeof changes.timing === "object"
           ? (changes.timing as { mode?: string; pickup_at?: string })
@@ -3583,5 +3620,41 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const repo = this.booking?.repository;
     if (!repo) return null;
     return repo.findResolvedLocationByRef(voiceSessionId, locationRef);
+  }
+
+  /** VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 3: a `resolve_location`
+   * outcome of `needs_input`/`ineligible` must never be usable to build a
+   * booking proposal. `operationalStatus` is undefined for resolved-location
+   * test doubles/callers predating this field (never for a real
+   * `voice.location_task` row, which always carries a concrete status) --
+   * those are treated as eligible so this check only ever tightens behavior
+   * for the server's own real resolution evidence. */
+  private isLocationOperationallyEligible(
+    loc: Record<string, unknown> | null,
+  ): boolean {
+    if (!loc) return false;
+    const status = (loc as { operationalStatus?: unknown }).operationalStatus;
+    return status === undefined || status === null || status === "eligible";
+  }
+
+  /** VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 2 (partial): when a
+   * caller selects a `pickup_point_ref` for a location it is also
+   * (re-)resolving in the same change, that ref must be the server's own
+   * pickup-plan selection for that location_ref, not merely a string the
+   * caller supplied. `pickupPlan` is undefined for resolved-location
+   * evidence that predates this field; that case falls back to the
+   * pre-existing coordinate-only check at the call site instead of
+   * rejecting, so this only tightens behavior once the server reports a
+   * concrete pickup plan. */
+  private isPickupPointRefConsistent(
+    loc: Record<string, unknown> | null,
+    pickupPointRef: string,
+  ): boolean {
+    if (!loc) return false;
+    const pickupPlan = (loc as { pickupPlan?: unknown }).pickupPlan;
+    if (pickupPlan === undefined || pickupPlan === null) return true;
+    if (typeof pickupPlan !== "object") return false;
+    const ref = (pickupPlan as { pickupPointRef?: unknown }).pickupPointRef;
+    return ref === pickupPointRef;
   }
 }
