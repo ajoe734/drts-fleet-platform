@@ -19,6 +19,7 @@ import {
   type ConversationalLocationTaskState,
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
+import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -52,6 +53,7 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
+import { readFinalizedCallRecording } from "./voice-recording-context";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
@@ -2403,40 +2405,57 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       };
       let created: OwnedOrderRecord;
       try {
+        const recording = tx
+          ? await readFinalizedCallRecording(tx, callId)
+          : null;
+        const confirmationMetadata = {
+          brandId,
+          customerConfirmationId: confirmationId,
+          bookingActor: {
+            type: "voice_agent",
+            voiceSessionId: sid,
+            principalId: context.claims.servicePrincipalId,
+          },
+        };
+        const order = {
+          ...newVoiceOrderDefaults(),
+          ...confirmationMetadata,
+          aggregateVersion: 1,
+          notes: null,
+          recordingId: recording?.recordingId ?? null,
+          complianceFlags: [
+            recording ? "recording_bound" : "recording_pending",
+          ],
+          ...(recording
+            ? { recordingEvidenceRef: recording.recordingEvidenceRef }
+            : {}),
+          orderId,
+          orderNo: `VOICE-${orderId}`,
+          orderDomain: "owned",
+          orderSource: "phone",
+          serviceBucket: "standard_taxi",
+          dispatchSemantics: isScheduled ? "reservation" : "realtime",
+          businessDispatchSubtype: null,
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: qualification.serviceProductCode,
+          timingMode: timing.mode,
+          reservationWindowStart,
+          reservationWindowEnd,
+          operatingAuthorizationId: null,
+          callId,
+          voiceIntentId: proposal.intentId,
+          pickup: pickupLoc.address,
+          dropoff: dropoffLoc.address,
+          passenger: requirements.passengerContact,
+          luggageCount: requirements.luggageCount,
+          bookingQualification: qualification,
+          bookingRequirements: requirements,
+          status: "created",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        } satisfies OwnedOrderRecord;
         created = await this.domain.ownedMobility.createVoiceOrder(
-          {
-            orderId,
-            orderNo: `VOICE-${orderId}`,
-            orderDomain: "owned",
-            orderSource: "phone",
-            serviceBucket: "standard_taxi",
-            dispatchSemantics: isScheduled ? "reservation" : "realtime",
-            businessDispatchSubtype: null,
-            runtimeProfileCode: "ordinary_taxi",
-            serviceProductCode: qualification.serviceProductCode,
-            timingMode: timing.mode,
-            reservationWindowStart,
-            reservationWindowEnd,
-            operatingAuthorizationId: null,
-            brandId,
-            callId,
-            voiceIntentId: proposal.intentId,
-            customerConfirmationId: confirmationId,
-            bookingActor: {
-              type: "voice_agent",
-              voiceSessionId: sid,
-              principalId: context.claims.servicePrincipalId,
-            },
-            pickup: pickupLoc.address,
-            dropoff: dropoffLoc.address,
-            passenger: requirements.passengerContact,
-            luggageCount: requirements.luggageCount,
-            bookingQualification: qualification,
-            bookingRequirements: requirements,
-            status: "created",
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          } as unknown as OwnedOrderRecord,
+          order,
           "voice-domain-tool-ports:create_booking",
           tx,
         );
