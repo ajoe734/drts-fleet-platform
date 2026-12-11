@@ -78,6 +78,12 @@ The initial affected regression run completed **9 files / 75 tests passed**, exi
 candidate runner reruns these checks and records the authoritative same-SHA
 results in its manifest; earlier runs do not substitute for it. No product
 behavior was changed, so old-fails/new-passes product reproduction is not claimed.
+The bounded Node runner also completed at anchor
+`ce1a005069e07b9c2899f5bab81903db2efa7bef`: three D1 cases passed, full cases
+all `not_run`, and cohort schema validation exited 0. Scoped typecheck exited 0.
+The installed checkout lacked the optional `tsx` executable, so the actual
+rerunnable command uses the existing Node 22 type-stripping support without
+installing dependencies. This evidence is superseded by the final candidate run.
 The full root `tsc -p tsconfig.json --noEmit --incremental false` hit its
 180-second timeout (exit 124, no diagnostics); it is unverified locally and
 does not count as pass. Candidate CI remains required.
