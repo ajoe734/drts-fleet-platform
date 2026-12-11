@@ -691,8 +691,19 @@ export class VoiceLocationService {
       };
     }
 
+    const mobilityClue = existing.currentClues.find(
+      (clue) => clue.field === "mobility_constraints",
+    )?.value;
+    const needsAccessiblePickup =
+      Array.isArray(mobilityClue) && mobilityClue.length > 0;
     const pickupOptions = Array.isArray(candidate.pickup_point_options)
-      ? (candidate.pickup_point_options as Array<Record<string, unknown>>)
+      ? [
+          ...(candidate.pickup_point_options as Array<Record<string, unknown>>),
+        ].sort((a, b) =>
+          needsAccessiblePickup
+            ? Number(b.accessible === true) - Number(a.accessible === true)
+            : 0,
+        )
       : [];
     if (pickupOptions.length > 1 && !input.pickup_point_ref) {
       return {
@@ -829,11 +840,11 @@ export class VoiceLocationService {
     }
 
     // Product-differentiated operational pickup validation:
-    // - Ordinary taxi: serviceable when provider-resolved road/POI is valid,
-    //   curbside stopping is not prohibited, bare POI centroids are not treated
-    //   as pickup points, and any caller-stated relative position (including
-    //   at_entrance), entrance description, or mobility constraints are
-    //   verified (otherwise needs_input).
+    // - Ordinary taxi: the selected provider location anchors the rendezvous.
+    //   Passenger descriptions remain notes for readback and driver assessment;
+    //   missing provider entrance/curb/accessibility metadata alone cannot block
+    //   booking. Never turn those descriptions into provider entrance IDs or
+    //   invented coordinates. Explicit stopping prohibitions still fail closed.
     // - Autonomous: strictly requires an approved autonomous zone / pickup point.
     const clueByField = new Map(
       existing.currentClues.map((c) => [c.field, c.value]),
@@ -872,7 +883,7 @@ export class VoiceLocationService {
       unresolvedConstraints.push("curbside_stopping_prohibited");
     }
 
-    if (operationalStatus !== "ineligible") {
+    if (operationalStatus !== "ineligible" && productKind === "autonomous") {
       const verifiedRelations = Array.isArray(candidate.verifiedRelations)
         ? candidate.verifiedRelations.map((r) => String(r))
         : [];
@@ -921,7 +932,9 @@ export class VoiceLocationService {
           (relation === "at_entrance" && selectedEntranceId !== null) ||
           featureConfirmsRelative;
         if (!relationConfirmed) {
-          unresolvedConstraints.push(`relative_position_${relation}_unverified`);
+          unresolvedConstraints.push(
+            `relative_position_${relation}_unverified`,
+          );
         }
       }
 
@@ -966,6 +979,24 @@ export class VoiceLocationService {
       }
     }
 
+    const passengerDescription = [
+      typeof relation === "string" ? RELATION_QUERY_CUES[relation] : null,
+      typeof entranceDescription === "string"
+        ? entranceDescription.trim()
+        : null,
+      ...(Array.isArray(mobilityConstraints)
+        ? mobilityConstraints.map((item) => String(item).trim())
+        : []),
+    ].filter((part): part is string => Boolean(part));
+    const address = structuredClone(resolved.address);
+    if (productKind === "ordinary_taxi" && passengerDescription.length > 0) {
+      const note = `乘客描述：${passengerDescription.join("、")}`;
+      // Driver trip/route views render address; ops also uses addressName.
+      // Keep normalizedAddress, coordinates and provider identity untouched.
+      address.addressName = `${address.addressName || candidate.label}（${note}）`;
+      address.address = `${address.address}（${note}）`;
+    }
+
     const locationRef = `locref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 120_000).toISOString();
     const resolvedLocationPayload: Record<string, unknown> = {
@@ -977,7 +1008,7 @@ export class VoiceLocationService {
         typeof selectedPickupOption?.entrance_id === "string"
           ? selectedPickupOption.entrance_id
           : (candidate.entranceId ?? null),
-      address: resolved.address,
+      address,
       resolutionVersion: `${resolved.provider}:${resolved.resolvedAt}`,
       validUntil: expiresAt,
     };
@@ -991,6 +1022,14 @@ export class VoiceLocationService {
       mobilityConstraints: Array.isArray(mobilityConstraints)
         ? mobilityConstraints
         : [],
+      ...(productKind === "ordinary_taxi"
+        ? {
+            descriptionSource:
+              passengerDescription.length > 0 ? "passenger_statement" : null,
+            passengerDescription: passengerDescription.join("、"),
+            requiresDriverAssessment: true,
+          }
+        : {}),
       unresolvedConstraints,
       verifiedAt: new Date().toISOString(),
     };
@@ -1057,8 +1096,9 @@ export class VoiceLocationService {
           pickup_point_options: pickupOptions,
           operational_status: updated.operationalStatus,
           unresolved_constraints: unresolvedConstraints,
-          discriminating_questions:
-            buildUnresolvedConstraintQuestions(unresolvedConstraints),
+          discriminating_questions: buildUnresolvedConstraintQuestions(
+            unresolvedConstraints,
+          ),
           expires_at: updated.expiresAt,
         },
       };
