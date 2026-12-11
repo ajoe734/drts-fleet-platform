@@ -26,6 +26,14 @@ import {
 import { getTenantClient } from "@/lib/api-client";
 import { getServerLocale } from "@/lib/server-locale";
 import { type Locale, t } from "@/lib/translations";
+import {
+  isLastActiveTenantAdmin,
+  isSelfTenantUser,
+  normalizeTenantUserAction,
+  resolvePageAvailableActions,
+  resolveUserRowActions,
+} from "./user-actions";
+import { UserActionControl } from "./user-action-control";
 
 export const dynamic = "force-dynamic";
 
@@ -566,15 +574,14 @@ function buildQueryString(
 function buildUserRows(
   users: RuntimeTenantUserRecord[],
   roles: TenantRoleCatalogRecord[],
+  identity: IdentityContext | null,
   locale: Locale,
 ): UserRow[] {
   const roleLookup = new Map(roles.map((role) => [role.roleCode, role]));
 
   return users.map((user) => ({
     ...user,
-    availableActions: Array.isArray(user.availableActions)
-      ? user.availableActions
-      : [],
+    availableActions: resolveUserRowActions(user, identity),
     roleDisplayName:
       roleLookup.get(user.roleCode)?.displayName ??
       getRoleLabel(user.roleCode, locale),
@@ -875,6 +882,10 @@ function ActionDescriptorButton({
   href,
   size = "sm",
   locale,
+  user,
+  assignableRoles = [],
+  isLastActiveAdmin = false,
+  isSelf = false,
 }: {
   descriptor: ResourceActionDescriptor | undefined;
   label: string;
@@ -882,11 +893,35 @@ function ActionDescriptorButton({
   href?: string | undefined;
   size?: "xs" | "sm" | "md";
   locale: Locale;
+  user?: TenantUserRoleRecord | undefined;
+  assignableRoles?: TenantRoleCatalogRecord[] | undefined;
+  isLastActiveAdmin?: boolean | undefined;
+  isSelf?: boolean | undefined;
 }) {
   if (!descriptor) return null;
+  const title = getActionTitle(descriptor, locale);
+  const normalizedAction = normalizeTenantUserAction(descriptor.action);
+
+  if (normalizedAction && normalizedAction !== "refresh") {
+    return (
+      <UserActionControl
+        descriptor={descriptor}
+        actionKind={normalizedAction}
+        label={label}
+        title={title}
+        icon={icon}
+        size={size}
+        locale={locale}
+        user={user}
+        assignableRoles={assignableRoles}
+        isLastActiveAdmin={isLastActiveAdmin}
+        isSelf={isSelf}
+      />
+    );
+  }
+
   const danger = descriptor.riskLevel === "high";
   const variant = descriptor.riskLevel === "medium" ? "primary" : "secondary";
-  const title = getActionTitle(descriptor, locale);
 
   const button = (
     <span title={title}>
@@ -920,12 +955,20 @@ function ActionDescriptorList({
   excludeActions = [],
   resolveHref,
   locale,
+  user,
+  assignableRoles = [],
+  isLastActiveAdmin = false,
+  isSelf = false,
 }: {
   actions: ResourceActionDescriptor[];
   size?: "xs" | "sm" | "md";
   excludeActions?: string[];
   resolveHref?: (descriptor: ResourceActionDescriptor) => string | undefined;
   locale: Locale;
+  user?: TenantUserRoleRecord | undefined;
+  assignableRoles?: TenantRoleCatalogRecord[] | undefined;
+  isLastActiveAdmin?: boolean | undefined;
+  isSelf?: boolean | undefined;
 }) {
   const visibleActions = sortAvailableActions(actions).filter(
     (descriptor) => !excludeActions.includes(descriptor.action),
@@ -942,6 +985,10 @@ function ActionDescriptorList({
           size={size}
           href={resolveHref?.(descriptor)}
           locale={locale}
+          user={user}
+          assignableRoles={assignableRoles}
+          isLastActiveAdmin={isLastActiveAdmin}
+          isSelf={isSelf}
           {...(getActionIcon(descriptor.action)
             ? { icon: getActionIcon(descriptor.action) }
             : {})}
@@ -993,10 +1040,14 @@ function EmptyStateBlock({
   reason,
   config,
   locale,
+  assignableRoles,
+  refreshHref,
 }: {
   reason: EmptyReason;
   config: EmptyStateConfig;
   locale: Locale;
+  assignableRoles: TenantRoleCatalogRecord[];
+  refreshHref: string;
 }) {
   return (
     <div style={emptyStateStyle}>
@@ -1019,6 +1070,10 @@ function EmptyStateBlock({
           descriptor={config.nextAction}
           label={getActionLabel(config.nextAction.action, locale)}
           icon={config.nextAction.action === "refresh" ? "refresh" : "plus"}
+          href={
+            config.nextAction.action === "refresh" ? refreshHref : undefined
+          }
+          assignableRoles={assignableRoles}
           locale={locale}
         />
       ) : config.actionHref && config.actionLabel ? (
@@ -1104,12 +1159,16 @@ export default async function UsersPage({
   const roleFilter = normalizeRoleFilter(resolvedSearchParams.role, roles);
   const statusFilter = normalizeStatusFilter(resolvedSearchParams.status);
   const selfOnlyAdminRoster = hasOnlyTenantAdminRoster(users);
-  const inviteAction = pickAction(availableActions, [
+  const resolvedAvailableActions = resolvePageAvailableActions(
+    availableActions,
+    identity,
+  );
+  const inviteAction = pickAction(resolvedAvailableActions, [
     "invite",
     "create_user",
     "create_tenant_user",
   ]);
-  const refreshAction = pickAction(availableActions, ["refresh"]);
+  const refreshAction = pickAction(resolvedAvailableActions, ["refresh"]);
   const rowRoleActionNames = ["update_role", "role", "update_tenant_role"];
   const rowSuspendActionNames = ["suspend"];
   const rowResendActionNames = ["resend_invitation", "resend_invite"];
@@ -1120,7 +1179,7 @@ export default async function UsersPage({
     return true;
   });
 
-  const userRows = buildUserRows(filteredUsers, roles, locale);
+  const userRows = buildUserRows(filteredUsers, roles, identity, locale);
   const emptyReason = deriveEmptyReason({
     filteredUsersCount: filteredUsers.length,
     usersCount: users.length,
@@ -1230,6 +1289,10 @@ export default async function UsersPage({
               size="xs"
               excludeActions={["refresh"]}
               locale={locale}
+              user={row}
+              assignableRoles={assignableRoles}
+              isLastActiveAdmin={isLastActiveTenantAdmin(row, users)}
+              isSelf={isSelfTenantUser(row, identity)}
             />
           </div>
         </div>
@@ -1246,10 +1309,11 @@ export default async function UsersPage({
         actions={
           <>
             <ActionDescriptorList
-              actions={availableActions}
+              actions={resolvedAvailableActions}
               resolveHref={(descriptor) =>
                 descriptor.action === "refresh" ? refreshHref : undefined
               }
+              assignableRoles={assignableRoles}
               locale={locale}
             />
           </>
@@ -1469,7 +1533,7 @@ export default async function UsersPage({
                   {
                     k: t("users.meta.mustSupportActions", locale),
                     v:
-                      sortAvailableActions(availableActions)
+                      sortAvailableActions(resolvedAvailableActions)
                         .map((descriptor) => descriptor.action)
                         .join(" / ") || t("users.value.runtimeUnavailable", locale),
                     mono: true,
@@ -1522,6 +1586,8 @@ export default async function UsersPage({
               reason={emptyReason}
               config={emptyConfig}
               locale={locale}
+              assignableRoles={assignableRoles}
+              refreshHref={refreshHref}
             />
           ) : (
             <CanvasTable<UserRow>

@@ -130,6 +130,43 @@ describe("ReviewDemoController POST otp", () => {
     expect(otpRequest).not.toHaveBeenCalled();
   });
 
+  it("accepts the bureau-shared-run-reserved block 0900000100-0900000999 (PAX-BUREAU-SYNTHETIC-POOL-20261209)", async () => {
+    const otpRequest = vi
+      .fn()
+      .mockResolvedValue({ success: true, challenge: "c3", message: "ok" });
+    const { sut, sms } = controller(otpRequest);
+
+    await sut.requestOtp({ target: "0900000100" }, REQUEST, null);
+    await sut.requestOtp({ target: "0900000999" }, REQUEST, null);
+
+    expect(otpRequest).toHaveBeenNthCalledWith(
+      1,
+      { provider: "phone", purpose: "login", target: "0900000100" },
+      null,
+      "127.0.0.1",
+    );
+    expect(otpRequest).toHaveBeenNthCalledWith(
+      2,
+      { provider: "phone", purpose: "login", target: "0900000999" },
+      null,
+      "127.0.0.1",
+    );
+    expect(sms.collect).toHaveBeenCalledWith("+886900000100");
+    expect(sms.collect).toHaveBeenCalledWith("+886900000999");
+  });
+
+  it("rejects a fourth digit past the reserved block (0900001000) and other out-of-range lengths", async () => {
+    const otpRequest = vi.fn();
+    const { sut } = controller(otpRequest);
+
+    for (const target of ["0900001000", "090000099", "09000000"]) {
+      await expect(
+        sut.requestOtp({ target }, REQUEST, null),
+      ).rejects.toBeInstanceOf(ApiRequestError);
+    }
+    expect(otpRequest).not.toHaveBeenCalled();
+  });
+
   it("rejects stray body fields", async () => {
     const otpRequest = vi.fn();
     const { sut } = controller(otpRequest);

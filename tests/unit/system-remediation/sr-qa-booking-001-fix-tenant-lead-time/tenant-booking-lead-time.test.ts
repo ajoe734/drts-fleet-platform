@@ -8,6 +8,10 @@ import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 /**
  * SR-QA-BOOKING-001-FIX-TENANT-LEAD-TIME:
@@ -47,6 +51,11 @@ function createLeadTimeTestHarness() {
     tenantPartnerService,
     undefined,
     serviceProductService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   return { service, tenantPartnerService, serviceProductService };
 }

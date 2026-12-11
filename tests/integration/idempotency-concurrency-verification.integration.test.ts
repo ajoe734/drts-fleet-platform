@@ -36,6 +36,10 @@ import { ReportingFilingController } from "../../apps/api/src/modules/reporting-
 import { ReportingFilingService } from "../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import { TenantPartnerController } from "../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 /**
  * Creates mock passthrough HTTP response objects to inspect headers and status.
@@ -96,6 +100,10 @@ function createFullPlatformHarness() {
     undefined,
     undefined,
     idempotencyService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   ownedMobilityService.registerCallRecordingListeners();
 

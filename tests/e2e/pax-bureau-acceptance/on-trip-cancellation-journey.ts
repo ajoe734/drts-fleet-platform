@@ -16,6 +16,7 @@ import {
 } from "../pax-review-shared-order/additional-journey";
 import { recordOrderEvidence } from "../pax-review-shared-order/evidence";
 import { trackInterruptedRehearsal } from "../pax-review-shared-order/interrupted-rehearsal-finalizer";
+import { verifyRehearsalContactPhone } from "../pax-review-shared-order/rehearsal-passenger";
 import { loginPassenger } from "./otp-consent-journey";
 import { bureauPhone } from "./review-runtime";
 import {
@@ -127,8 +128,15 @@ export async function onTripCancellationRejectionJourney(
     });
     await registerDriver(ops, previousDriver, driverBase, step);
     await registerDriver(ops, driver, driverBase, step, "pax-review-driver-b");
+    const tripPhone = bureauPhone("trip");
     await step("Passenger ordinary OTP login and persisted first consent", () =>
-      loginPassenger(pax, bureauPhone("trip")),
+      loginPassenger(pax, tripPhone),
+    );
+    // Shared runs set REQUIRE_SMS_VERIFICATION=true; booking needs a verified
+    // contact phone, not just a logged-in session. verifyRehearsalContactPhone
+    // is a no-op once this account already holds it verified.
+    await step("Passenger verifies contact phone before booking", () =>
+      verifyRehearsalContactPhone(pax, tripPhone),
     );
 
     const paymentMethodId = await step(

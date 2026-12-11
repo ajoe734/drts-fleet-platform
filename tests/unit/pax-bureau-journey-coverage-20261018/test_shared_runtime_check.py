@@ -30,7 +30,7 @@ class SharedRuntimeBindingTest(unittest.TestCase):
             "GITHUB_OUTPUT": str(Path(self.temp.name) / "outputs"),
             "PAX_BUREAU_PHONES": json.dumps(dict(zip(
                 ("consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching"),
-                (f"09000000{value:02}" for value in range(10, 18)),
+                (f"0900000{value}" for value in range(110, 118)),
             ))),
         }
         self.services = {}
@@ -71,7 +71,7 @@ class SharedRuntimeBindingTest(unittest.TestCase):
         self.assertEqual(data["runtimeSha"], SHA)
         self.assertEqual(data["matchingTimeoutMs"], 90_000)
         self.assertNotIn("must-not-be-published", json.dumps(data))
-        self.assertNotIn("0900000010", json.dumps(data))
+        self.assertNotIn("0900000110", json.dumps(data))
 
     def test_live_matching_configuration_is_read_back_without_overriding_it(self):
         self.revisions["drts-dev-api-00001-abc"]["spec"]["containers"][0]["env"].append(
@@ -94,6 +94,17 @@ class SharedRuntimeBindingTest(unittest.TestCase):
     def test_public_ops_is_rejected(self):
         self.bindings["bindings"][0]["members"].append("allUsers")
         with self.assertRaisesRegex(RuntimeError, "Ops must remain private"):
+            self.run_phase()
+
+    def test_deploy_dev_rehearsal_block_phone_is_rejected_for_bureau(self):
+        phones = json.loads(self.env["PAX_BUREAU_PHONES"])
+        # 0900000000-0900000099 is the deploy-dev rehearsal block
+        # (rehearsal-passenger.ts's rehearsalPhones); bureau runs must be
+        # rejected if they draw from it, since that is how 11-28's shared
+        # run 46132725001 collided with a concurrent rehearsal.
+        phones["trip"] = "0900000016"
+        self.env["PAX_BUREAU_PHONES"] = json.dumps(phones)
+        with self.assertRaisesRegex(RuntimeError, "Only the bureau-reserved"):
             self.run_phase()
 
     def test_non_current_target_and_duplicate_phone_are_rejected(self):
