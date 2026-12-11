@@ -40,7 +40,7 @@ export function newVoiceOrderDefaults() {
       expenseProofRequired: false,
     },
     approvalState: "not_required",
-    approvalRequestIds: [],
+    approvalRequestIds: [] as string[],
     cancelledAt: null,
     cancelReason: null,
     reservationHoldStatus: "none",

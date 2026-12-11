@@ -2403,57 +2403,75 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         validatedAt: nowIso,
         validUntil: proposal.expiresAt,
       };
-      let created: OwnedOrderRecord;
-      try {
-        const recording = tx
+      const finalizedRecording =
+        tx && typeof tx.query === "function"
           ? await readFinalizedCallRecording(tx, callId)
           : null;
-        const confirmationMetadata = {
-          brandId,
-          customerConfirmationId: confirmationId,
-          bookingActor: {
-            type: "voice_agent",
-            voiceSessionId: sid,
-            principalId: context.claims.servicePrincipalId,
-          },
-        };
-        const order = {
-          ...newVoiceOrderDefaults(),
-          ...confirmationMetadata,
-          aggregateVersion: 1,
-          notes: null,
-          recordingId: recording?.recordingId ?? null,
-          complianceFlags: [
-            recording ? "recording_bound" : "recording_pending",
-          ],
-          ...(recording
-            ? { recordingEvidenceRef: recording.recordingEvidenceRef }
-            : {}),
-          orderId,
-          orderNo: `VOICE-${orderId}`,
-          orderDomain: "owned",
-          orderSource: "phone",
-          serviceBucket: "standard_taxi",
-          dispatchSemantics: isScheduled ? "reservation" : "realtime",
-          businessDispatchSubtype: null,
-          runtimeProfileCode: "ordinary_taxi",
-          serviceProductCode: qualification.serviceProductCode,
-          timingMode: timing.mode,
-          reservationWindowStart,
-          reservationWindowEnd,
-          operatingAuthorizationId: null,
-          callId,
-          voiceIntentId: proposal.intentId,
-          pickup: pickupLoc.address,
-          dropoff: dropoffLoc.address,
-          passenger: requirements.passengerContact,
-          luggageCount: requirements.luggageCount,
-          bookingQualification: qualification,
-          bookingRequirements: requirements,
-          status: "created",
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        } satisfies OwnedOrderRecord;
+      const boundRecording =
+        finalizedRecording &&
+        finalizedRecording.recordingId.trim().length > 0 &&
+        finalizedRecording.recordingEvidenceRef.trim().length > 0
+          ? {
+              recordingId: finalizedRecording.recordingId.trim(),
+              recordingEvidenceRef:
+                finalizedRecording.recordingEvidenceRef.trim(),
+            }
+          : null;
+      const confirmationMetadata = {
+        brandId,
+        resourceScopeId: context.claims.resourceScopeId,
+        customerConfirmationId: confirmationId,
+        bookingActor: {
+          type: "voice_agent" as const,
+          voiceSessionId: sid,
+          principalId: context.claims.servicePrincipalId,
+        },
+      };
+      const order: OwnedOrderRecord &
+        typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
+        ...newVoiceOrderDefaults(),
+        ...confirmationMetadata,
+        orderId,
+        orderNo: `VOICE-${orderId}`,
+        orderDomain: "owned",
+        orderSource: "phone",
+        serviceBucket: "standard_taxi",
+        dispatchSemantics: isScheduled ? "reservation" : "realtime",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: qualification.serviceProductCode,
+        timingMode: timing.mode,
+        reservationWindowStart,
+        reservationWindowEnd,
+        operatingAuthorizationId: null,
+        callId,
+        voiceIntentId: proposal.intentId,
+        aggregateVersion: 1,
+        recordingId: boundRecording?.recordingId ?? null,
+        ...(boundRecording
+          ? { recordingEvidenceRef: boundRecording.recordingEvidenceRef }
+          : {}),
+        pickup: pickupLoc.address,
+        dropoff: dropoffLoc.address,
+        passenger: requirements.passengerContact,
+        luggageCount: requirements.luggageCount,
+        notes:
+          typeof payload.passengerInstructions === "string"
+            ? payload.passengerInstructions
+            : typeof payload.pickupNotes === "string"
+              ? payload.pickupNotes
+              : null,
+        bookingQualification: qualification,
+        bookingRequirements: requirements,
+        complianceFlags: [
+          boundRecording ? "recording_bound" : "recording_pending",
+        ],
+        status: "created",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      let created: OwnedOrderRecord;
+      try {
         created = await this.domain.ownedMobility.createVoiceOrder(
           order,
           "voice-domain-tool-ports:create_booking",
