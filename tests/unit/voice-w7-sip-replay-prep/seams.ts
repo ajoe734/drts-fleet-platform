@@ -171,7 +171,9 @@ export function confirmationSeam() {
 
 export function domainSeam(verified: boolean) {
   const proposals: Record<string, unknown>[] = [];
+  const cases = new Map<string, Record<string, unknown>>();
   const orders = new Map<string, OwnedOrderRecord>();
+  const locations = new Map<string, Record<string, unknown>>();
   let sequence = 0;
   const grants: Record<string, unknown>[] = [];
   const reads: string[] = [];
@@ -212,18 +214,7 @@ export function domainSeam(verified: boolean) {
   const repository = {
     findSessionById: async () => ({ ...session }),
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
-      ref.startsWith("synthetic-location-")
-        ? {
-            address: {
-              address: ref,
-              normalizedAddress: ref,
-              lat: 25.04,
-              lng: 121.51,
-              coordinateSource: "provider_candidate",
-              geocodeConfidence: "exact",
-            },
-          }
-        : null,
+      locations.get(ref) ?? null,
     createOrGetTaskIntent: async (input: Record<string, unknown>) => {
       const intent = { ...input, intentId: `synthetic-intent-${++sequence}` };
       intents.set(String(input.operationRef), intent);
@@ -369,6 +360,8 @@ export function domainSeam(verified: boolean) {
     addOrder,
     seedOperation,
     receipts,
+    cases,
+    locations,
     orders,
     proposals,
     grants,

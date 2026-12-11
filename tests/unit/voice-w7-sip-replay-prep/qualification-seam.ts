@@ -49,7 +49,7 @@ export function qualifyPreparedBooking(payload: Record<string, unknown>) {
     validUntil,
     serviceArea: {
       decision: "serviceable",
-      serviceProductType: "taxi",
+      serviceProductType: scheduled ? "taxi_reservation" : "taxi_realtime",
       evaluatedAt: new Date().toISOString(),
       stops: [
         {
@@ -66,7 +66,7 @@ export function qualifyPreparedBooking(payload: Record<string, unknown>) {
       reasonCodes: [],
       reasonMessages: [],
       policyVersions: {},
-      geometryVersionRefs: {},
+      geometryVersionRefs: [],
       serviceable: true,
     },
   };

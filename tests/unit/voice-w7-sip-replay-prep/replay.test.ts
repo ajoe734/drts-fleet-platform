@@ -171,7 +171,7 @@ describe("runner failure detection against an originally passing C02 contract re
   it("tampered caller correction cannot submit the otherwise valid booking", async () => {
     const r = await replayCase(original, sha, {
       input: (c) => {
-        c.reproducible_inputs.turns_or_steps[2].content_or_event =
+        c.reproducible_inputs.turns_or_steps[2]!.content_or_event =
           "等等，改九點！";
       },
     });

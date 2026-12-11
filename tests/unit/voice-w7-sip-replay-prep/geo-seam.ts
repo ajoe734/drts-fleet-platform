@@ -104,11 +104,15 @@ export function geoSeam(
   });
   const call = (input: Parameters<typeof port.resolveLocation>[0]) =>
     port.resolveLocation(input, context());
-  const search = (description: string, clues?: VoiceLocationClues) =>
+  const search = (
+    description: string,
+    clues?: VoiceLocationClues,
+    field: "pickup" | "dropoff" = "pickup",
+  ) =>
     call({
       mode: "search",
       task_ref: "synthetic-task",
-      field: "pickup",
+      field,
       description,
       ...(clues ? { clues } : {}),
     });

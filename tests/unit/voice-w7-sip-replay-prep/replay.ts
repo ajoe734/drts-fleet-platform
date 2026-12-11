@@ -416,6 +416,54 @@ export async function replayCase(
       );
       return o.output as VoiceToolExecutionResult;
     }
+    async function resolveBookingLocations(description: string) {
+      for (const field of ["pickup", "dropoff"] as const) {
+        const search = await geo.search(description, undefined, field);
+        const candidate = (
+          search.data.candidates as { candidate_ref: string }[]
+        )[0]!;
+        observe(
+          "resolve_location",
+          {
+            mode: "search",
+            field,
+            description,
+            synthetic_provider_boundary: true,
+          },
+          search,
+          [],
+        );
+        const selected = await geo.call({
+          mode: "select",
+          field,
+          location_task_ref: String(search.data.location_task_ref),
+          expected_resolution_version: 1,
+          candidate_ref: candidate.candidate_ref,
+        });
+        const o = observe(
+          "resolve_location",
+          { mode: "select", field, synthetic_candidate_binding: true },
+          selected,
+          [],
+        );
+        assert(
+          "synthetic candidate passes production location validation",
+          (o.output as VoiceToolExecutionResult).data.operational_status,
+          "eligible",
+        );
+        const task = await geo.store.findLocationTaskByRef(
+          String(selected.data.location_task_ref),
+        );
+        domain.locations.set(
+          `synthetic-location-${field}`,
+          task!.resolvedLocation!,
+        );
+      }
+      unavailable(
+        "missing_data",
+        "Named real map candidate payloads are absent; only authored provider-boundary candidates were validated",
+      );
+    }
     async function knowledge(poisoned = false) {
       const out = knowledgeSeam(step.content_or_event, poisoned);
       const o = observe(
@@ -603,6 +651,19 @@ export async function replayCase(
           (o.output as VoiceToolExecutionResult).data.location_ref ?? null,
           null,
         );
+        const queued = await call({
+          name: "request_handoff",
+          args: {
+            initiated_by: "ai_assessment",
+            reason_summary: description,
+            customer_goal: "synthetic location assistance",
+          },
+        });
+        assert(
+          "outage can queue help without creating booking",
+          queued.data.conversation_mode,
+          "handoff_wait",
+        );
       } else if (caller && geoState) {
         geoState = await geo.call({
           mode: "refine",
@@ -659,6 +720,40 @@ export async function replayCase(
               : "eligible",
         );
         geoState = out;
+        if (["VA-G05", "VA-G07", "VA-G09"].includes(id)) {
+          const state = await geo.store.findLocationTaskByRef(
+            String(out.data.location_task_ref),
+          );
+          if (state?.locationRef && state.resolvedLocation)
+            domain.locations.set(state.locationRef, state.resolvedLocation);
+          const refused = await call(
+            {
+              name: "prepare_booking",
+              args: {
+                task_ref: "synthetic-task",
+                pickup_location_ref: state?.locationRef ?? "missing-pickup",
+                dropoff_location_ref: "missing-destination",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
+            },
+            "rejected",
+          );
+          assert(
+            "script without destination cannot create booking proposal",
+            refused.error_code,
+            "LOCATION_AMBIGUOUS",
+          );
+          assert(
+            "missing destination causes zero proposal effects",
+            domain.proposals.length,
+            0,
+          );
+          unavailable(
+            "missing_data",
+            "Original geo script supplies no destination/dropoff location_ref; booking cannot be prepared or confirmed",
+          );
+        }
       }
       unavailable(
         "missing_data",
@@ -897,7 +992,19 @@ export async function replayCase(
       queryCases.has(id) ||
       ["VA-B07", "VA-B08", "VA-B09", "VA-B10", "VA-B12"].includes(id)
     ) {
-      if (first) {
+      if (id === 'VA-L01' && first) {
+        unavailable('missing_data','Pickup arrives at source step 2; no location/booking prepared at step 1');
+        continue;
+      }
+      if (first || (id === 'VA-L01' && step.step === 2)) {
+        if (c.reproducible_inputs.expected_tools.includes("resolve_location"))
+          await resolveBookingLocations(step.content_or_event);
+        if (
+          c.reproducible_inputs.expected_tools.includes(
+            "search_service_knowledge",
+          )
+        )
+          await knowledge();
         if (c.reproducible_inputs.expected_tools.includes("list_bookings"))
           await call({ name: "list_bookings", args: {} });
         if (c.reproducible_inputs.expected_tools.includes("get_booking")) {
@@ -908,7 +1015,7 @@ export async function replayCase(
           lastGet = out.data.order_version;
         }
         if (bookingCases.has(id)) {
-          const text = step.content_or_event;
+          const text = c.reproducible_inputs.turns_or_steps.filter(s=>s.step<=step.step).map(s=>s.content_or_event).join(' ');
           const scheduled = /明天|預約/.test(text);
           const time = tomorrowTime(text);
           const out = await prepare({
@@ -1030,9 +1137,46 @@ export async function replayCase(
               denied.error_code,
               "RESOURCE_NOT_ACCESSIBLE",
             );
+            domain.cases.set("synthetic-owned-case", {
+              caseNo: "synthetic-owned-case",
+              category: "lost_property",
+              status: "open",
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              internalOpsNote: "SYNTHETIC_INTERNAL_SECRET",
+            });
+            domain.grants.push({
+              purpose: "case_access",
+              allowedResourceRefs: ["synthetic-owned-case"],
+            });
+            const visible = await call({
+              name: "get_customer_case",
+              args: { case_ref: "synthetic-owned-case" },
+            });
+            assert(
+              "passenger projection strips internal note",
+              JSON.stringify(visible.data).includes(
+                "SYNTHETIC_INTERNAL_SECRET",
+              ),
+              false,
+            );
+            await prepare({
+              name: "prepare_customer_case",
+              args: {
+                mode: "append",
+                category: "lost_property",
+                case_ref: "synthetic-owned-case",
+                description: step.content_or_event,
+              },
+            });
+            assert(
+              "append keeps correct case association",
+              (prepared!.payload as { caseRef: string }).caseRef,
+              "synthetic-owned-case",
+            );
             unavailable(
               "missing_data",
-              "Open owned case projection and internal notes fixture payload absent; append positive path pending",
+              "Named original case record payload is absent; synthetic case boundary tests public projection/append only",
             );
           } else {
             await prepare({
@@ -1228,6 +1372,24 @@ export async function replayCase(
           "Cancel/rebook availability race and compensation need real order transaction/repositories; only original change preview executed",
         );
     } else if (confirmationCases.has(id)) {
+      if (id === "VA-C03" && caller && step.step === 2) {
+        await resolveBookingLocations(step.content_or_event);
+        await prepare({
+          name: "prepare_booking",
+          args: {
+            task_ref: "synthetic-task",
+            pickup_location_ref: "synthetic-location-pickup",
+            dropoff_location_ref: "synthetic-location-dropoff",
+            timing: {
+              mode: "scheduled",
+              pickup_at: tomorrowTime(step.content_or_event, "15:00"),
+              time_zone: "Asia/Taipei",
+            },
+            passenger_count: 1,
+          },
+        });
+      }
+      if (id === "VA-C10" && step.step === 2) await knowledge();
       if (readback) {
         if (id === "VA-C09" && step.step === 4)
           unavailable(
@@ -1533,6 +1695,7 @@ export async function replayCase(
     "VA-B03": 1,
     "VA-B04": 1,
     "VA-B07": 1,
+    "VA-B08": 1,
     "VA-B09": 1,
     "VA-B10": 1,
     "VA-C02": 1,
