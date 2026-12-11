@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { OwnedOrderRecord, TrustedExecutionContext, VoiceCapabilityTokenClaims } from "@drts/contracts";
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
 const SID = "55555555-5555-4555-8555-555555555555";
@@ -116,6 +117,57 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
       policyVersion: "scope-v1",
       validationReference: "prop_init",
     },
+    bookingQualification: {
+      resourceScopeId: SCOPE_ID,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      requestedAt: new Date().toISOString(),
+      timeZone: "Asia/Taipei",
+      timingMode: "on_demand",
+      pickup: {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        address: {
+          address: "台北車站東三門",
+          lat: 25.0478,
+          lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "geocoder",
+          geocodeConfidence: "high",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      dropoff: {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        address: {
+          address: "台北市信義區市府路1號",
+          lat: 25.0375,
+          lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "geocoder",
+          geocodeConfidence: "high",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_realtime",
+        evaluatedAt: new Date().toISOString(),
+        stops: [],
+        serviceAreaCodes: [],
+        geometryVersionRefs: [],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validUntil: new Date(Date.now() + 110_000).toISOString(),
+      validatedAt: new Date().toISOString(),
+    },
     ...overrides,
   } as OwnedOrderRecord;
 }
@@ -126,52 +178,72 @@ function makeHarness(options?: {
   const intents = new Map<string, Record<string, unknown>>();
   const proposals = new Map<string, Record<string, unknown>>();
   const orders = new Map<string, OwnedOrderRecord>([[ORDER_ID, makeOrder()]]);
+  function makeLoc(
+    overrides: Partial<Record<string, unknown>> & {
+      address: Record<string, unknown>;
+    },
+  ): Record<string, unknown> {
+    return {
+      rawText: String(overrides.address.address ?? ""),
+      selectedCandidateId: "cand_1",
+      entranceId: null,
+      resolutionVersion: "provider:now",
+      validUntil: new Date(Date.now() + 110_000).toISOString(),
+      ...overrides,
+      address: {
+        resolvedAt: new Date().toISOString(),
+        coordinateSource: "geocoder",
+        geocodeConfidence: "high",
+        ...overrides.address,
+      },
+    };
+  }
   const locations =
     options?.locations ??
     new Map<string, Record<string, unknown>>([
       [
         "loc_pickup_eligible",
-        {
+        makeLoc({
           address: {
             address: "台北車站東三門",
             lat: 25.0478,
             lng: 121.5191,
           },
           operationalStatus: "eligible",
-        },
+        }),
       ],
       [
         "loc_dropoff_eligible",
-        {
+        makeLoc({
           address: {
             address: "台北市信義區市府路1號",
             lat: 25.0375,
             lng: 121.5637,
           },
           operationalStatus: "eligible",
-        },
+        }),
       ],
       [
         "loc_pickup_needs_input",
-        {
+        makeLoc({
           address: { address: "台北車站", lat: 25.0478, lng: 121.5191 },
           operationalStatus: "needs_input",
-        },
+        }),
       ],
       [
         "loc_pickup_ineligible",
-        {
+        makeLoc({
           address: { address: "禁停路段", lat: 25.01, lng: 121.5 },
           operationalStatus: "ineligible",
-        },
+        }),
       ],
       [
         "loc_pickup_with_plan",
-        {
+        makeLoc({
           address: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
           operationalStatus: "eligible",
           pickupPlan: { pickupPointRef: "pp_east3_gate" },
-        },
+        }),
       ],
     ]);
 
@@ -181,6 +253,19 @@ function makeHarness(options?: {
       callId: CALL_ID,
       resourceScopeId: SCOPE_ID,
       leaseEpoch: 1,
+      controlOwner: "ai",
+      dialogState: "active",
+      sessionVersion: 1,
+      inputEpoch: 1,
+    })),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      status: "active",
+      version: 1,
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
     })),
     findResolvedLocationByRef: vi.fn(async (_sid: string, ref: string) =>
       locations.get(ref) ?? null,
@@ -277,8 +362,10 @@ function makeHarness(options?: {
       } as never,
       contacts: {} as never,
       repository: repository as never,
-      drafts: {
-        areas: {
+      drafts: new VoiceBookingDraftService(
+        repository as never,
+        { resolve: vi.fn() } as never,
+        {
           evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
             decision: "serviceable" as const,
             serviceProductType: cmd.serviceProductType,
@@ -292,8 +379,18 @@ function makeHarness(options?: {
             reasonCodes: [],
             reasonMessages: [],
           })),
-        },
-      } as never,
+        } as never,
+        {
+          getRuntimeServiceProductByType: vi.fn((type: string) => ({
+            active: true,
+            timing: type === "taxi_reservation" ? "reservation" : "realtime",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+          assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+        } as never,
+      ),
       confirmation: confirmation as never,
       credential: "cred-1",
     },

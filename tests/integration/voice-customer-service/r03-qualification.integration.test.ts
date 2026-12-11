@@ -15,19 +15,21 @@
  * `VoiceBookingRepository.findResolvedLocationByRef` (VOICE-R03 fix: now
  * also returns `operationalStatus`/`pickupPlan` from real columns).
  *
- * Scope note: this file does not attempt the deeper R03 qualification-core
- * scenarios (live scope-version/runtime-mapping/product/policy
- * re-verification inside `create_booking`/`change_booking`, and
- * `product_preference` enforcement) -- those require `VoiceDomainToolPorts`'
- * `create_booking`/`change_booking` effects to call
- * `VoiceBookingDraftService.qualifyResolved` (added this task, see
- * `voice-booking-draft.service.ts`), which several frozen
- * `tests/unit/voice-llm-redesign-20261207/*` fixtures do not yet support
- * (missing `findResourceScopeById`/`controlOwner`/products mocks, and in one
- * case a `voiceOrdinaryRuntimeMappingSchema`-incompatible runtimeMapping
- * fixture). Wiring that in without updating those fixtures breaks them;
- * updating them is outside this task's `write_scopes`. Recorded as a
- * `blocker` for Supervisor write_scope review rather than guessed at here.
+ * Scope note: this file covers finding 3 only (location eligibility at
+ * `prepare_booking`/`prepare_booking_change`), which does not require the
+ * formal qualification core -- `prepare_booking` never calls
+ * `VoiceBookingDraftService.qualifyResolved`. Findings 1+2 (the
+ * `create_booking`/`change_booking` confirm effects now calling
+ * `qualifyResolved`, product-preference enforcement, and the fail-closed
+ * tx/commands behavior) are covered end-to-end against
+ * `VoiceDomainToolPorts.executeToolCall` with a real
+ * `VoiceBookingDraftService` in
+ * `tests/unit/voice-r03-qualification-20261210/create-change-booking-qualification-core.test.ts`
+ * (mocked repository/location/area/product boundaries, no real PG needed for
+ * those checks); the four previously-frozen
+ * `tests/unit/voice-llm-redesign-20261207/*` fixtures were updated in this
+ * task with the minimal `findResourceScopeById`/`controlOwner`/products/
+ * `commands` fixture capability the new qualification core requires.
  *
  * External boundaries mocked here (documented per AI_COLLABORATION_GUIDE.md
  * §0.7): `this.booking.drafts` is a passthrough `areas.evaluate` stub and
