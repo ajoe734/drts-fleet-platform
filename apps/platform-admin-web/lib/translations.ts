@@ -1833,6 +1833,123 @@ const en = {
   "partnerNotification.retest": "Retest",
   "partnerNotification.enableThreshold":
     "Enable threshold: The current endpoint fingerprint must have a successful test. Testing invalidates if the endpoint changes and requires retesting.",
+
+  // ADMIN-PARTNER-NOTIFICATION-DELIVERY-HISTORY-20261209: complete English
+  // for the delivery history / retry panel (previously hardcoded Chinese or
+  // referencing translation keys that did not exist in either locale, which
+  // made `t(key)` return the raw key string verbatim).
+  "partnerNotification.unknown": "Unknown",
+  "partnerNotification.deliverySummary": "Recent Delivery Summary (This Page)",
+  "partnerNotification.deliverySummarySubtitle":
+    "'Accepted' does not mean the device received it",
+  "partnerNotification.event.assignment_disclosure_ready":
+    "Assignment disclosure ready",
+  "partnerNotification.event.assignment_replaced": "Assignment replaced",
+  "partnerNotification.event.eta_changed": "ETA changed",
+  "partnerNotification.event.driver_arrived": "Driver arrived",
+  "partnerNotification.event.receipt_ready": "Receipt ready",
+  "partnerNotification.historical_unknown": "Historical Record (Device Unknown)",
+  "partnerNotification.scopeDeniedTitle":
+    "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED (incl. getBinding)",
+  "partnerNotification.scopeDeniedBody":
+    "You do not have access scope for this partner entry; the binding, delivery history, and all actions are hidden. This page provides no read-only fallback.",
+  "partnerNotification.secretHidden": "•••••••• (hidden on this page, not editable)",
+  "partnerNotification.webhookHelp":
+    "Manage in the existing /webhooks admin (requires tenant:webhooks:write)",
+  "partnerNotification.testStatus.passed_current": "Test Passed · Current Endpoint",
+  "partnerNotification.testStatus.passed_stale":
+    "Test Stale · Endpoint Fingerprint Changed",
+  "partnerNotification.testStatus.failed": "Test Failed",
+  "partnerNotification.testStatus.none": "Not Tested Yet",
+  "partnerNotification.retryDeny.terminal": "Already Terminal",
+  "partnerNotification.retryDeny.configuration_blocked": "Binding Not Ready",
+  "partnerNotification.retryDeny.none": "No Retry Mechanism",
+  "partnerNotification.retryDeny.exhausted": "Retry Budget Exhausted",
+  "partnerNotification.retryDeny.expired": "Lifecycle Expired",
+  "partnerNotification.retryDeny.no_write": "No Retry Permission",
+  "partnerNotification.retryDeny.active_lease":
+    "In Progress (Queued or Sending)",
+  "partnerNotification.resend": "Resend",
+  "partnerNotification.resending": "Resending...",
+  "partnerNotification.deliveries.subtitle":
+    "Delivery is based on verified ack, not HTTP status · one immutable delivery context per record · retries are controlled",
+  "partnerNotification.noDeliveriesBody":
+    "Records will appear here once the binding passes testing and is enabled.",
+  "partnerNotification.col.eventType": "Event (Internal)",
+  "partnerNotification.col.target": "Target (Masked)",
+  "partnerNotification.col.deliveryStatus": "Delivery Status",
+  "partnerNotification.col.explanation": "Explanation",
+  "partnerNotification.col.time": "Time",
+  "partnerNotification.col.attempts": "Attempts",
+  "partnerNotification.col.resend": "Resend",
+  "partnerNotification.kpi.accepted": "Endpoint Accepted",
+  "partnerNotification.kpi.ackMismatch": "Ack Mismatch",
+  "partnerNotification.kpi.failedExhausted": "Failed / Exhausted",
+  "partnerNotification.delivery.accepted": "Endpoint Accepted (Device Unknown)",
+  "partnerNotification.delivery.ack_invalid": "Response OK but Ack Invalid",
+  "partnerNotification.delivery.failed": "Failed",
+  "partnerNotification.delivery.queued": "Queued",
+  "partnerNotification.delivery.requeued": "Requeue Accepted",
+  "partnerNotification.delivery.superseded": "Superseded by New Notification",
+  "partnerNotification.delivery.ttl_expired": "Lifecycle Expired (TTL)",
+  "partnerNotification.delivery.budget_exhausted": "Retry Budget Exhausted",
+  "partnerNotification.delivery.sending": "Sending",
+  "partnerNotification.binding.subtitle":
+    "References an existing webhook · endpoint/secret managed in the existing /webhooks admin (shown per permission)",
+  "partnerNotification.dl.endpointUrl": "Endpoint (Read-only)",
+  "partnerNotification.dl.endpointFingerprint": "Endpoint Fingerprint",
+  "partnerNotification.dl.lastTest": "Last Test",
+  "partnerNotification.dl.testedAt": "Tested At",
+  "partnerNotification.dl.updatedAt": "Last Updated",
+  "partnerNotification.dl.secretKey": "Signing Secret",
+  "partnerNotification.lifecycleCtrl.permissionBody":
+    "You do not have write access to this entry's binding; lifecycle actions are unavailable (requires foundation:write).",
+  "partnerNotification.testRejectedBody":
+    "The partner endpoint returned an error status and rejected the test request; the binding cannot be enabled.",
+  "partnerNotification.enableFailedBody":
+    "Unable to enable the binding; confirm the test status is valid and retry.",
+  "partnerNotification.disableFailedBody":
+    "Unable to disable the binding; please retry.",
+  "partnerNotification.resumeFailedBody":
+    "Unable to resume the binding state; please retry.",
+  "partnerNotification.testFailedAckBody":
+    "The partner responded 200, but ack.delivery_id does not match what was sent (notification_id / partner_entry_slug must also match; status/receipt must be valid). Confirm the partner's implementation, then retest.",
+  "partnerNotification.testing": "Testing...",
+  "partnerNotification.sendTestEvent": "Send Test Event",
+  "partnerNotification.enabling": "Enabling...",
+  "partnerNotification.resuming": "Resuming...",
+  "partnerNotification.resumeNotification": "Resume Notifications",
+  "partnerNotification.resumeNotificationHint":
+    "Resume Notifications (requires a passing retest after resuming before it can be enabled)",
+  "partnerNotification.disabling": "Disabling...",
+  "partnerNotification.editView.permissionBody":
+    "You do not have write access to this entry's binding; cannot save (requires foundation/tenant write permission for this entry).",
+  "partnerNotification.saveFailedBody": "Check your connection or retry.",
+  "partnerNotification.versionConflictTitle":
+    "Binding was updated by someone else (expectedVersion {version})",
+  "partnerNotification.versionConflictBody":
+    "Your selections are preserved. Reload, then save again; nothing is silently overwritten.",
+  "partnerNotification.selectWebhookLabel": "webhookId · Select an existing webhook",
+  "partnerNotification.selectWebhookHint":
+    "Endpoint URL, secret, and timeout/retry remain managed by the existing webhook admin; not duplicated here",
+  "partnerNotification.webhookListForbidden":
+    "No permission to read the endpoint list (requires tenant:webhooks:read)",
+  "partnerNotification.webhookListFailed": "Failed to load endpoints: {error}",
+  "partnerNotification.eventTypesLabel": "eventTypes · Internal Events",
+  "partnerNotification.expectedVersionHint": "Optimistic lock · mismatch returns 409",
+  "partnerNotification.notSet": "Not set",
+  "partnerNotification.noneValue": "None",
+  "partnerNotification.versionTransition": "{from} → {to} after save",
+  "partnerNotification.saveNoteBody":
+    "After saving, the binding returns to test_pending; if the webhook endpoint fingerprint changes, the previous test becomes invalid and must be retested before enabling.",
+  "partnerNotification.saving": "Saving...",
+  "partnerNotification.notFoundBody": "Select an existing webhook and events to create one.",
+  "partnerNotification.unexpectedError": "An unexpected error occurred",
+  "partnerNotification.testUnexpectedError": "Unexpected error while testing",
+  "partnerNotification.testFailedPrefix": "Test failed: ",
+  "partnerNotification.resumeTestFailedPrefix": "Resume test failed: ",
+  "partnerNotification.retryFailedGeneric": "Retry Failed",
+  "partnerNotification.deliveriesForbidden": "No permission to read delivery records (Forbidden)",
   // ── App ──
   "app.name": "DRTS Fleet",
   "app.sub": "Platform Admin",
@@ -5397,6 +5514,109 @@ const zh: typeof en = {
   "partnerNotification.retest": "重測",
   "partnerNotification.enableThreshold":
     "啟用門檻：目前端點 fingerprint 必須有成功測試。端點變更後測試自動失效，需重測。",
+
+  "partnerNotification.unknown": "未知",
+  "partnerNotification.deliverySummary": "近期派送摘要（本頁）",
+  "partnerNotification.deliverySummarySubtitle": "「已接受」≠ 裝置已收到",
+  "partnerNotification.event.assignment_disclosure_ready": "派車揭露就緒",
+  "partnerNotification.event.assignment_replaced": "派車已更換",
+  "partnerNotification.event.eta_changed": "ETA 變更",
+  "partnerNotification.event.driver_arrived": "駕駛已抵達",
+  "partnerNotification.event.receipt_ready": "收據就緒",
+  "partnerNotification.historical_unknown": "歷史紀錄（裝置未知）",
+  "partnerNotification.scopeDeniedTitle":
+    "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED（含 getBinding）",
+  "partnerNotification.scopeDeniedBody":
+    "您無此夥伴 entry 的存取範圍；綁定、派送紀錄與所有動作皆不可見。此頁不提供唯讀降級。",
+  "partnerNotification.secretHidden": "••••••••（此頁不顯示、不編輯）",
+  "partnerNotification.webhookHelp": "既有 /webhooks 管理（需 tenant:webhooks:write）",
+  "partnerNotification.testStatus.passed_current": "測試通過 · 目前端點",
+  "partnerNotification.testStatus.passed_stale": "測試已失效 · 端點 fingerprint 已變",
+  "partnerNotification.testStatus.failed": "測試失敗",
+  "partnerNotification.testStatus.none": "尚未測試",
+  "partnerNotification.retryDeny.terminal": "已是終止狀態",
+  "partnerNotification.retryDeny.configuration_blocked": "綁定未就緒",
+  "partnerNotification.retryDeny.none": "無重試機制",
+  "partnerNotification.retryDeny.exhausted": "重試預算耗盡",
+  "partnerNotification.retryDeny.expired": "生命週期已過期",
+  "partnerNotification.retryDeny.no_write": "無權限重試",
+  "partnerNotification.retryDeny.active_lease": "處理中（排隊或發送中）",
+  "partnerNotification.resend": "重送",
+  "partnerNotification.resending": "重送中...",
+  "partnerNotification.deliveries.subtitle":
+    "送達以 ack 驗證為準，不憑 HTTP code · 目標為每筆 immutable delivery context · 重試受控",
+  "partnerNotification.noDeliveriesBody": "通過測試並啟用後，紀錄會顯示於此。",
+  "partnerNotification.col.eventType": "事件（內部）",
+  "partnerNotification.col.target": "目標（遮罩）",
+  "partnerNotification.col.deliveryStatus": "送達狀態",
+  "partnerNotification.col.explanation": "說明",
+  "partnerNotification.col.time": "時間",
+  "partnerNotification.col.attempts": "次",
+  "partnerNotification.col.resend": "重送",
+  "partnerNotification.kpi.accepted": "端點已接受",
+  "partnerNotification.kpi.ackMismatch": "ack 不符",
+  "partnerNotification.kpi.failedExhausted": "失敗/耗盡",
+  "partnerNotification.delivery.accepted": "端點已接受，裝置未知",
+  "partnerNotification.delivery.ack_invalid": "回應成功但 ack 驗證失敗",
+  "partnerNotification.delivery.failed": "失敗",
+  "partnerNotification.delivery.queued": "排隊中",
+  "partnerNotification.delivery.requeued": "已受理重新入列",
+  "partnerNotification.delivery.superseded": "已被新通知取代",
+  "partnerNotification.delivery.ttl_expired": "生命週期逾時（TTL）",
+  "partnerNotification.delivery.budget_exhausted": "重試次數耗盡（budget）",
+  "partnerNotification.delivery.sending": "發送中",
+  "partnerNotification.binding.subtitle":
+    "引用既有 webhook · 端點/密鑰於既有 /webhooks 管理（依權限顯示）",
+  "partnerNotification.dl.endpointUrl": "端點（唯讀）",
+  "partnerNotification.dl.endpointFingerprint": "端點 fingerprint",
+  "partnerNotification.dl.lastTest": "最近測試",
+  "partnerNotification.dl.testedAt": "測試時間",
+  "partnerNotification.dl.updatedAt": "最後更新",
+  "partnerNotification.dl.secretKey": "簽章密鑰",
+  "partnerNotification.lifecycleCtrl.permissionBody":
+    "您沒有本 entry 綁定的寫入權限，無法執行生命週期操作（需 foundation:write）。",
+  "partnerNotification.testRejectedBody":
+    "夥伴端點回傳錯誤狀態碼，拒絕了測試要求，無法啟用。",
+  "partnerNotification.enableFailedBody": "無法啟用綁定，請確認測試狀態有效後重試。",
+  "partnerNotification.disableFailedBody": "無法停用綁定，請重試。",
+  "partnerNotification.resumeFailedBody": "無法恢復綁定狀態，請重試。",
+  "partnerNotification.testFailedAckBody":
+    "夥伴回 200，但 ack.delivery_id 與送出不符（notification_id / partner_entry_slug 亦須一致，status/receipt 須合法）。請確認夥伴端實作後重測。",
+  "partnerNotification.testing": "測試中...",
+  "partnerNotification.sendTestEvent": "發送測試事件",
+  "partnerNotification.enabling": "啟用中...",
+  "partnerNotification.resuming": "恢復通知中...",
+  "partnerNotification.resumeNotification": "恢復通知",
+  "partnerNotification.resumeNotificationHint":
+    "恢復通知（恢復後需重新測試，通過後才能啟用）",
+  "partnerNotification.disabling": "停用中...",
+  "partnerNotification.editView.permissionBody":
+    "您沒有本 entry 綁定的寫入權限，無法儲存（需要 entry 對應之 foundation/tenant write 權限）。",
+  "partnerNotification.saveFailedBody": "請檢查連線或重試。",
+  "partnerNotification.versionConflictTitle":
+    "綁定已被他人更新（expectedVersion {version}）",
+  "partnerNotification.versionConflictBody":
+    "您的選擇已保留。請重新載入後再儲存；不會靜默覆寫。",
+  "partnerNotification.selectWebhookLabel": "webhookId · 選擇既有 webhook",
+  "partnerNotification.selectWebhookHint":
+    "端點 URL、密鑰、逾時/重試由既有 webhook 管理維護，本頁不重複 CRUD",
+  "partnerNotification.webhookListForbidden": "無權限讀取端點列表 (需 tenant:webhooks:read)",
+  "partnerNotification.webhookListFailed": "端點讀取失敗: {error}",
+  "partnerNotification.eventTypesLabel": "eventTypes · 內部事件",
+  "partnerNotification.expectedVersionHint": "樂觀鎖 · 不符將回 409",
+  "partnerNotification.notSet": "未設定",
+  "partnerNotification.noneValue": "無",
+  "partnerNotification.versionTransition": "{from} → 儲存後 {to}",
+  "partnerNotification.saveNoteBody":
+    "儲存後綁定回到 test_pending；若 webhook 端點 fingerprint 改變，先前測試失效，需重測方可啟用。",
+  "partnerNotification.saving": "儲存中...",
+  "partnerNotification.notFoundBody": "選擇既有 webhook 與事件即可建立。",
+  "partnerNotification.unexpectedError": "發生錯誤",
+  "partnerNotification.testUnexpectedError": "測試發生未預期錯誤",
+  "partnerNotification.testFailedPrefix": "測試失敗：",
+  "partnerNotification.resumeTestFailedPrefix": "復原測試失敗：",
+  "partnerNotification.retryFailedGeneric": "重試失敗",
+  "partnerNotification.deliveriesForbidden": "無權限讀取派送紀錄 (Forbidden)",
   // ── App ──
   "app.name": "DRTS 車隊",
   "app.sub": "平台管理",
