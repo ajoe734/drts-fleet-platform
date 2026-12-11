@@ -117,7 +117,16 @@ import {
     },
     {
       provide: VOICE_BOOKING_RESULT_DELIVERY,
-      useFactory: createVoiceBookingResultDelivery,
+      inject: [VoiceSessionRepository, OwnedMobilityRepository],
+      useFactory: (
+        sessions: VoiceSessionRepository,
+        orders: OwnedMobilityRepository,
+      ) =>
+        createVoiceBookingResultDelivery(process.env, {
+          findCallerPhone: (voiceSessionId) =>
+            sessions.findAssertedCallerPhone(voiceSessionId),
+          findOrderById: (orderId) => orders.findOrderById(orderId),
+        }),
     },
     VoiceBookingDraftService,
     VoiceConfirmationService,
