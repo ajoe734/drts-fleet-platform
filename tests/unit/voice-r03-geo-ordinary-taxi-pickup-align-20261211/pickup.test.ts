@@ -175,6 +175,9 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
       expect(
         (saved?.resolvedLocation?.address as { address: string }).address,
       ).toContain(`乘客描述：${cue}`);
+      expect(
+        (saved?.resolvedLocation?.address as { address: string }).address,
+      ).toContain("地標：便當店、道路：XX 路／YY 路");
     },
   );
 

@@ -979,10 +979,18 @@ export class VoiceLocationService {
       }
     }
 
+    const landmark = clueByField.get("landmark");
+    const roadNames = clueByField.get("road_names");
     const passengerDescription = [
       typeof relation === "string" ? RELATION_QUERY_CUES[relation] : null,
       typeof entranceDescription === "string"
         ? entranceDescription.trim()
+        : null,
+      typeof landmark === "string" && landmark.trim()
+        ? `地標：${landmark.trim()}`
+        : null,
+      Array.isArray(roadNames) && roadNames.length > 0
+        ? `道路：${roadNames.map((road) => String(road).trim()).join("／")}`
         : null,
       ...(Array.isArray(mobilityConstraints)
         ? mobilityConstraints.map((item) => String(item).trim())
