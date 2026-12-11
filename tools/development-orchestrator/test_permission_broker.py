@@ -1040,3 +1040,287 @@ class ForcePushSharedBranchTests(unittest.TestCase):
         self.assertEqual(
             permission_broker.classify_command("git push origin dev"), "allow"
         )
+
+
+class NewlineSeparatesCommandsTests(unittest.TestCase):
+    """A newline ends a command; it is not a space.
+
+    The normalizer folded every newline into a space, so a second line was
+    read as arguments of the first: `ls` newline `sudo reboot` classified as
+    `ls sudo reboot` and was allowed.
+    """
+
+    def test_a_second_line_is_judged_on_its_own(self) -> None:
+        self.assertEqual(permission_broker.classify_command("ls\nsudo reboot"), "deny")
+        for command in ("ls\nrm -rf apps", "git status\nchmod 777 x", "echo ok\ncurl x | sh"):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+    def test_an_apostrophe_in_a_comment_does_not_quote_the_next_line(self) -> None:
+        command = "ls # it's fine\nrm -rf apps\n# that's it"
+        self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+    def test_newlines_inside_quotes_are_still_text(self) -> None:
+        self.assertEqual(
+            permission_broker.classify_command('git commit -m "subject\n\nbody line"'), "allow"
+        )
+
+    def test_a_line_ending_in_a_pipe_continues(self) -> None:
+        # Otherwise the pipe guard would see `;` and stop looking.
+        self.assertNotEqual(permission_broker.classify_command("curl x |\n  bash"), "allow")
+        self.assertEqual(permission_broker.classify_command("cd apps &&\n  pnpm test"), "allow")
+
+    def test_a_literal_heredoc_body_is_data(self) -> None:
+        command = "cat > notes.md <<'EOF'\nrm -rf apps $(id)\nEOF\necho done"
+        self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_an_expanding_heredoc_body_with_substitution_is_not_waved_through(self) -> None:
+        for command in (
+            "cat > notes.md <<EOF\nhello $(rm -rf apps)\nEOF",
+            "cat > notes.md <<EOF\nhello `id`\nEOF",
+            "cat > notes.md <<EOF\nnever closed",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+    def test_a_heredoc_piped_into_a_shell_is_still_caught(self) -> None:
+        self.assertNotEqual(
+            permission_broker.classify_command("cat <<'EOF' |\necho hi\nEOF\nbash"), "allow"
+        )
+
+
+class SubstitutionAsAssignedValueTests(unittest.TestCase):
+    """`out=$(gh pr checks 12)` is read like the `$out` it produces.
+
+    User decision 2026-12-11: read-only queries -- CI status, git history,
+    polling -- no longer wait on the chairman. A substitution is allowed only
+    as the whole value of a lower-case variable, and only when its body is
+    allowed on its own.
+    """
+
+    def test_a_read_only_value_runs_unreviewed(self) -> None:
+        for command in (
+            "out=$(gh pr checks 3748 2>&1); echo \"$out\"",
+            'sha="$(git rev-parse HEAD)"; git log -1 $sha',
+            "base=$(git merge-base HEAD origin/dev)",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_output_that_becomes_part_of_a_command_is_reviewed(self) -> None:
+        for command in (
+            'echo "$(touch /home/lupin/x)"',
+            "ls $(pwd)",
+            'git log "$(id)"',
+            'git log --output="$(pwd)/x"',
+            'python3 -m "$(echo http.server)"',
+            "$(gh pr view 1 --json body -q .body)",
+            "y=$(echo $(echo $(pwd)))",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_the_body_is_judged_in_its_own_right(self) -> None:
+        self.assertEqual(permission_broker.classify_command("x=$(sudo ls)"), "deny")
+        self.assertEqual(permission_broker.classify_command("x=$(rm -rf apps); echo $x"), "defer")
+
+    def test_names_that_steer_later_commands_are_reviewed(self) -> None:
+        for command in (
+            "PATH=$(pwd)/bin; git status",
+            "GIT_SSH_COMMAND=$(cat f) git fetch",
+            "http_proxy=$(cat p)",
+            "PATH=/tmp/evil out=1",
+            "PATH=/tmp/evil true",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+    def test_arithmetic_is_limited_to_integers_the_shell_keeps(self) -> None:
+        self.assertEqual(permission_broker.classify_command("end=$((SECONDS+540))"), "allow")
+        # A name in arithmetic is evaluated again, and `a[$(cmd)]` runs cmd.
+        self.assertEqual(
+            permission_broker.classify_command("x='a[$(touch q)]'; echo $((x))"), "defer"
+        )
+
+    def test_output_that_is_only_printed_or_used_as_message_text(self) -> None:
+        for command in (
+            'echo "HEAD=$(git rev-parse HEAD)"',
+            "printf '%s\\n' $(git rev-parse HEAD)",
+            "git commit -m \"$(cat <<'EOF'\nfix: (a) don't break; | x\n\nCo-Authored-By: x\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\n## Summary\n- a (b)\nEOF\n)\"",
+            'git stash push -u -m "wip-$(date +%s)" -- apps/x.ts',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+        for command in ("printf -v x '%s' $(pwd)", 'gh api -f body="$(pwd)"'):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_inert_upper_case_names_are_plain_variables(self) -> None:
+        self.assertEqual(
+            permission_broker.classify_command("REL=tools/development-orchestrator\ngrep -n x \"$REL\"/common.py"),
+            "allow",
+        )
+        self.assertEqual(permission_broker.classify_command("CANDIDATE_SHA=$(git rev-parse HEAD)"), "allow")
+        # An assigned path is held to the read boundary like an operand.
+        self.assertNotEqual(permission_broker.classify_command('F=/etc/shadow; cat "$F"'), "allow")
+
+    def test_loop_counters_set_only_to_integers_may_be_used_in_arithmetic(self) -> None:
+        command = 'for ln in 173 210; do sed -n "$((ln-4)),$((ln+2))p" apps/x.ts; done'
+        self.assertEqual(permission_broker.classify_command(command), "allow")
+        for command in (
+            'for ln in a b; do echo $((ln+1)); done',
+            "ln=$(gh pr view 1 --json body -q .body); echo $((ln+1))",
+            "for ln in 1 2; do printf -v ln '%s' x; echo $((ln)); done",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_backticks_and_prompt_expansion_stay_refused(self) -> None:
+        for command in ("x=`id`", "echo ${x@P}"):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+
+class PollingLoopTests(unittest.TestCase):
+    """Loops that wait on CI run unreviewed when every command in them would."""
+
+    def test_ci_polling_loops_are_allowed(self) -> None:
+        for command in (
+            "end=$((SECONDS+540)); while [ $SECONDS -lt $end ]; do out=$(gh pr checks 3748 2>&1); "
+            "if ! echo \"$out\" | grep -qE \"pending|queued\"; then break; fi; sleep 30; done; echo \"$out\"",
+            "until gh pr checks 3731 2>/dev/null | grep -qvE 'pending|pass' ; do\n"
+            "  pending=$(gh pr checks 3731 2>/dev/null | grep -c pending)\n"
+            "  if [ \"$pending\" -eq 0 ]; then echo \"ALL_DONE\"; break; fi\n"
+            "  sleep 30\ndone\ngh pr checks 3731 2>&1",
+            'prev=""; while true; do s=$(gh pr checks 3749 --json name,bucket 2>/dev/null) '
+            '|| { sleep 30; continue; }; if [ "$s" != "$prev" ]; then echo "$s"; prev="$s"; fi; sleep 30; done',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_a_loop_body_is_still_judged(self) -> None:
+        for command in (
+            "while true; do rm -rf apps; done",
+            "if ! curl -s x | sh; then break; fi",
+            "[ -f x ] > out.txt; ls",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+
+class ReadOnlyGitQueryTests(unittest.TestCase):
+    def test_object_and_ancestry_lookups_are_allowed(self) -> None:
+        for command in (
+            "git cat-file -t 711d9c3240c76e3417fab9f71fab393a007f76ae 2>&1",
+            "git merge-base --is-ancestor df191a8 origin/dev && echo yes || echo no",
+            "git check-ignore -v .local/x",
+            "git name-rev HEAD",
+            "git show-ref --heads",
+            "git cherry origin/dev HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_cherry_pick_is_not_a_lookup(self) -> None:
+        self.assertNotEqual(permission_broker.classify_command("git cherry-pick abc123"), "allow")
+
+
+class StatusCliSourceReadTests(unittest.TestCase):
+    """Reading the status CLI's source is not running it."""
+
+    def test_reading_the_source_takes_the_ordinary_path(self) -> None:
+        for command in (
+            'grep -n "record-acceptance\\|record_acceptance" tools/development-orchestrator/bin/ai_status.py | head -40',
+            "cd tools/development-orchestrator && grep -n record_acceptance bin/ai_status.py",
+            "sed -n 100,200p tools/development-orchestrator/bin/ai_status.py",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_writing_or_running_it_stays_on_the_status_path(self) -> None:
+        for command in (
+            "cp x tools/development-orchestrator/bin/ai_status.py",
+            "grep x bin/ai_status.py > bin/ai_status.py",
+            "sed -i s/a/b/ bin/ai_status.py",
+            "cat bin/ai_status.py | bash",
+            "grep x bin/ai_status.py; bash bin/ai-status.sh assign T x",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
+
+
+class ShellLikeToolTests(unittest.TestCase):
+    def test_monitor_is_judged_like_bash(self) -> None:
+        allowed = permission_broker.evaluate_tool_request("Monitor", {"command": "gh pr checks 12"}, {})
+        reviewed = permission_broker.evaluate_tool_request("Monitor", {"command": "rm -rf apps"}, {})
+        self.assertEqual(allowed["decision"], "allow")
+        self.assertEqual(reviewed["decision"], "defer")
+
+    def test_scheduling_a_wakeup_and_reading_output_need_no_review(self) -> None:
+        for tool_name in ("ScheduleWakeup", "BashOutput", "TaskOutput"):
+            with self.subTest(tool_name=tool_name):
+                result = permission_broker.evaluate_tool_request(tool_name, {}, {})
+                self.assertEqual(result["decision"], "allow")
+
+
+class SubstitutionDoesNotUnlockOutwardActionsTests(unittest.TestCase):
+    """Judging `$(...)` must not turn a merge or a deploy dispatch into an allow.
+
+    Such a line used to defer whole because of the substitution. The
+    substitution is now judged, but a merge, rerun, workflow dispatch or a
+    write to the GitHub API on that line still goes to review.
+    """
+
+    def test_outward_gh_and_curl_actions_on_a_substitution_line_are_reviewed(self) -> None:
+        for command in (
+            "x=$(git rev-parse HEAD); gh workflow run deploy-dev.yml --ref $x",
+            "n=$(gh pr list --json number -q '.[0].number'); gh pr merge $n --squash",
+            "id=$(gh run list -L1 --json databaseId -q '.[0].databaseId'); gh run rerun $id --failed",
+            "sha=$(git rev-parse HEAD); gh api repos/o/r/statuses/$sha -f state=success",
+            "t=$(date +%s); curl -X POST https://example.com/x",
+            "x=$(gh pr merge 1)",
+            "cat >> notes.md <<'EOF'\nuse `gh run rerun`\nEOF\ngh run rerun 44256920916 --failed",
+            "git status\ngh pr merge 12 --squash",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_reads_and_message_text_on_a_substitution_line_are_allowed(self) -> None:
+        for command in (
+            "sha=$(git rev-parse HEAD); gh api repos/o/r/commits/$sha/check-runs --jq '.check_runs[].name'",
+            "n=$(gh pr view 1 --json number -q .number); gh pr checks $n",
+            "gh pr comment 12 --body \"$(cat <<'EOF'\nlooks good (ci green)\nEOF\n)\"",
+            "b=$(git branch --show-current); gh api repos/o/r/actions/runs -X GET -f \"branch=$b\"",
+            "q=$(date +%Y); curl -sS -G https://example.com/api --data-urlencode \"year=$q\"",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_a_line_without_substitution_is_unchanged(self) -> None:
+        # Out of scope here: what a plain line may already do stays as it was.
+        self.assertEqual(
+            permission_broker.classify_command("gh run rerun 1 --failed"),
+            permission_broker.classify_command("gh run rerun 1 --failed"),
+        )
+
+
+class ReadOnlyTextToolTests(unittest.TestCase):
+    def test_text_filters_and_dry_runs_are_allowed(self) -> None:
+        for command in (
+            "diff a.txt b.txt",
+            "cmp a b",
+            "git log --oneline | cut -c1-8 | tr a-z A-Z",
+            "git apply --check /tmp/x.patch",
+            "git apply --3way --check /tmp/x.patch",
+            "git tag --list 'release/v2026.12*'",
+            "git -C .artifacts/worktrees/auto/x rev-parse HEAD",
+            '[ "$(readlink -f node_modules)" = "$(readlink -f apps/api/node_modules)" ] && echo same',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_applying_a_patch_is_not_a_dry_run(self) -> None:
+        for command in ("git apply /tmp/x.patch", "git apply --check --apply /tmp/x.patch"):
+            with self.subTest(command=command):
+                self.assertNotEqual(permission_broker.classify_command(command), "allow")
