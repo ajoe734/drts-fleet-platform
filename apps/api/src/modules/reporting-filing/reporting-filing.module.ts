@@ -113,12 +113,17 @@ export class ReportingFilingModule implements OnModuleInit {
     this.reportingFilingService.registerMaintenanceFeedProvider(() =>
       this.maintenanceService.listMaintenanceLogs(),
     );
-    this.tenantPartnerService.registerReportJobsProvider((tenantId) =>
-      this.reportingFilingService.listReportJobs(
-        undefined,
-        REPORT_JOBS_READINESS_IDENTITY,
-        tenantId,
-      ),
-    );
+    if (
+      typeof this.tenantPartnerService.registerReportJobsProvider ===
+      "function"
+    ) {
+      this.tenantPartnerService.registerReportJobsProvider((tenantId) =>
+        this.reportingFilingService.listReportJobs(
+          undefined,
+          REPORT_JOBS_READINESS_IDENTITY,
+          tenantId,
+        ),
+      );
+    }
   }
 }
