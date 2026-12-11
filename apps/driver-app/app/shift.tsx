@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 import { useRouter } from "expo-router";
+import * as Location from "expo-location";
 import type { PlatformPresenceSummary, ShiftRecord } from "@drts/contracts";
 import {
   assessPlatformHealth,
@@ -219,6 +220,44 @@ function SectionCard({
   );
 }
 
+type DeviceLocationCaptureResult =
+  | { status: "captured"; text: string }
+  | { status: "denied" }
+  | { status: "unavailable" };
+
+function formatDeviceLocationText(latitude: number, longitude: number): string {
+  return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+}
+
+// Clock-in/out location (MOB-APP: DRIVER-SHIFT-GPS-LOCATION-20261209): reuses
+// the same foreground-permission flow as driver-online-gate/driver-location-
+// heartbeat instead of asking the driver to type the location by hand. A
+// denied or unavailable reading falls back to the existing free-text field.
+async function captureDeviceLocationText(): Promise<DeviceLocationCaptureResult> {
+  try {
+    const existing = await Location.getForegroundPermissionsAsync();
+    const granted = existing.granted
+      ? true
+      : (await Location.requestForegroundPermissionsAsync()).granted;
+    if (!granted) {
+      return { status: "denied" };
+    }
+
+    const position = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.Balanced,
+    });
+    return {
+      status: "captured",
+      text: formatDeviceLocationText(
+        position.coords.latitude,
+        position.coords.longitude,
+      ),
+    };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
 export default function ShiftScreen() {
   useDriverLocale();
   const { driverStrings } = useDriverStringResources();
@@ -231,6 +270,13 @@ export default function ShiftScreen() {
   const [activeShift, setActiveShift] = useState<ShiftRecord | null>(null);
   const [vehicleId, setVehicleId] = useState("");
   const [location, setLocation] = useState("");
+  const [locationPermissionDenied, setLocationPermissionDenied] =
+    useState(false);
+  // Tracks whether the driver has typed over the device-captured location, so
+  // a later capture (e.g. the app returning to the foreground) never clobbers
+  // a manual edit. A ref, not state, so the AppState listener (registered
+  // once) always reads the latest value.
+  const locationIsManualRef = useRef(false);
   const [odometer, setOdometer] = useState("");
   const [shiftEnabled, setShiftEnabled] = useState<boolean | null>(null);
   const [screenError, setScreenError] = useState<
@@ -308,6 +354,48 @@ export default function ShiftScreen() {
 
     return () => subscription.remove();
   }, []);
+
+  const captureDeviceLocationIfNeeded = async () => {
+    if (locationIsManualRef.current) {
+      return;
+    }
+
+    const result = await captureDeviceLocationText();
+    if (locationIsManualRef.current) {
+      // The driver started typing while the device reading was in flight.
+      return;
+    }
+
+    if (result.status === "captured") {
+      setLocationPermissionDenied(false);
+      setLocation(result.text);
+    } else if (result.status === "denied") {
+      setLocationPermissionDenied(true);
+    }
+  };
+
+  const hasActiveShift = Boolean(activeShift);
+
+  // Re-arm the capture for each new punch (off-shift clock-in vs. on-shift
+  // clock-out use the same field) and retry it whenever the app returns to
+  // the foreground, so a driver who grants permission in OS settings sees the
+  // field fill in without leaving this screen.
+  useEffect(() => {
+    if (!isProvisioned) {
+      return;
+    }
+
+    locationIsManualRef.current = false;
+    void captureDeviceLocationIfNeeded();
+
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        void captureDeviceLocationIfNeeded();
+      }
+    });
+
+    return () => subscription.remove();
+  }, [isProvisioned, hasActiveShift]);
 
   const handleGateResolution = async (reason: DriverOnlineGateReason) => {
     if (reason.resolution === "onboarding") {
@@ -451,6 +539,11 @@ export default function ShiftScreen() {
       </AppScreen>
     );
   }
+
+  const handleLocationChange = (text: string) => {
+    locationIsManualRef.current = true;
+    setLocation(text);
+  };
 
   const handleClockIn = async () => {
     if (odometerError) {
@@ -814,8 +907,11 @@ export default function ShiftScreen() {
               <FormField
                 label={driverMessage("m0469")}
                 value={location}
-                onChangeText={setLocation}
+                onChangeText={handleLocationChange}
                 placeholder={driverMessage("m0824")}
+                helpText={
+                  locationPermissionDenied ? driverMessage("m2022") : undefined
+                }
               />
             </View>
           ) : (
@@ -830,8 +926,11 @@ export default function ShiftScreen() {
               <FormField
                 label={driverMessage("m0703")}
                 value={location}
-                onChangeText={setLocation}
+                onChangeText={handleLocationChange}
                 placeholder={driverMessage("m0823")}
+                helpText={
+                  locationPermissionDenied ? driverMessage("m2022") : undefined
+                }
               />
 
               <FormField
