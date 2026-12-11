@@ -1,4 +1,5 @@
 import {
+  CanvasBanner,
   CanvasCard,
   CanvasKPI,
   CanvasPageHeader,
@@ -21,9 +22,42 @@ export const dynamic = "force-dynamic";
 export default async function ReferralUsagePage() {
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const usage = await loadReferralUsage();
+  const usage = await loadReferralUsage(locale);
   const evidenceMarker = formatReferralPortalEvidence(usage.evidence);
   const current = usage.periods[0] ?? null;
+
+  if (usage.error) {
+    return (
+      <>
+        <CanvasPageHeader
+          theme={theme}
+          title={t("referral.usage.title", locale)}
+          subtitle={t("referral.usage.subtitle", locale)}
+        />
+        <div
+          style={{
+            padding: 24,
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+          }}
+        >
+          <span hidden data-testid="drts-runtime-evidence">
+            {evidenceMarker}
+          </span>
+          <CanvasCard theme={theme}>
+            <CanvasBanner
+              theme={theme}
+              tone="danger"
+              icon="warn"
+              title={t("referral.error.usageTitle", locale)}
+              body={t("referral.error.usageBody", locale)}
+            />
+          </CanvasCard>
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -44,7 +78,11 @@ export default async function ReferralUsagePage() {
         <DataSourceNotice
           theme={theme}
           source={usage.source}
-          body={t("data.fixtureNotice", locale)}
+          body={
+            usage.demoMode
+              ? t("referral.demoNotice", locale)
+              : t("data.fixtureNotice", locale)
+          }
           evidenceMarker={evidenceMarker}
         />
         {current && (

@@ -4481,9 +4481,17 @@ export class OwnedMobilityService
    * `VOICE_ORDER_DUPLICATE_LINK` so the caller can replay/look up the
    * existing order instead of creating a second one for the same intent.
    */
+  /**
+   * `executor` lets this run as a `SAVEPOINT` on an outer transaction the
+   * caller already opened (SD §7.5/VOICE-R03-CONFIRM-TX-DISPATCH-20261210:
+   * voice confirmation commits the order, intent bind, resource link, and
+   * command receipt together) instead of opening a second DB connection
+   * that would wait on the outer connection's locks.
+   */
   async createVoiceOrder(
     order: OwnedOrderRecord,
     context: string,
+    executor?: OwnedMobilityQueryExecutor,
   ): Promise<OwnedOrderRecord> {
     if (order.bookingQualification) {
       if (!order.bookingRequirements)
@@ -4499,7 +4507,10 @@ export class OwnedMobilityService
     }
     const repository = this.requireVoiceCapableRepository(context);
     const aggregateVersion = await repository
-      .withTransaction((client) => repository.insertVoiceOrder(client, order))
+      .withTransaction(
+        (client) => repository.insertVoiceOrder(client, order),
+        executor,
+      )
       .catch((error) => {
         if (error instanceof OwnedOrderDuplicateVoiceLinkError) {
           throw new ApiRequestError(
@@ -4560,6 +4571,7 @@ export class OwnedMobilityService
       current: OwnedOrderRecord,
       currentVersion: number,
     ) => { order: OwnedOrderRecord; result: TResult },
+    executor?: OwnedMobilityQueryExecutor,
   ): Promise<TResult> {
     const repository = this.requireVoiceCapableRepository(context);
     const { order, result } = await repository
@@ -4583,7 +4595,7 @@ export class OwnedMobilityService
           ...prepared,
           order: { ...prepared.order, aggregateVersion },
         };
-      })
+      }, executor)
       .catch((error) => {
         if (error instanceof OwnedOrderVersionConflictError) {
           throw new ApiRequestError(
@@ -4597,6 +4609,26 @@ export class OwnedMobilityService
       });
     this.applyAuthoritativeOrder(order);
     return result;
+  }
+
+  /**
+   * Recovery lookup for `VOICE_ORDER_DUPLICATE_LINK` (see
+   * `createVoiceOrder`): finds the order that already holds this
+   * `voiceIntentId`/`callId` so a retried voice confirmation can bind to it
+   * instead of failing permanently.
+   */
+  async findOrderByVoiceIntentOrCallId(
+    voiceIntentId: string | null,
+    callId: string | null,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<OwnedOrderRecord | null> {
+    if (!this.ownedMobilityRepository?.isEnabled()) return null;
+    const order = await this.ownedMobilityRepository.findOrderByVoiceIntentOrCallId(
+      voiceIntentId,
+      callId,
+      executor,
+    );
+    return order ? this.cloneOrder(order) : null;
   }
 
   private requireVoiceCapableRepository(context: string) {
@@ -7733,8 +7765,46 @@ export class OwnedMobilityService
       cancellationPolicy?: "account_passenger";
       systemBypassCancelableCheck?: boolean;
     },
-  ) {
+  ): Promise<OwnedOrderRecord>;
+  /**
+   * Variant for a caller that already holds an outer transaction (SD
+   * §7.5/VOICE-R03-CONFIRM-TX-DISPATCH-20261210: voice confirmation's
+   * `voice.session FOR UPDATE` lock). `verifyAggregatePrecondition` runs
+   * against the row this call just locked `FOR UPDATE`, before any
+   * cancellation mutation is prepared -- not against a separate, unlocked
+   * read taken before the lock, which is a stale-read race (the order can
+   * change between that read and this lock). Side effects that must not run
+   * until the *outer* transaction durably commits (in-memory projection,
+   * quota release, draining `pendingWorkflowWrites`) are returned as
+   * `finalize` instead of being applied immediately -- this call only ever
+   * reaches a `SAVEPOINT`, never the real `COMMIT`.
+   */
+  async cancelOwnedOrder(
+    orderId: string,
+    command: CancelOwnedOrderCommand,
+    requestId: string | undefined,
+    options: {
+      cancellationPolicy?: "account_passenger";
+      systemBypassCancelableCheck?: boolean;
+      executor: OwnedMobilityQueryExecutor;
+      verifyAggregatePrecondition?: (order: OwnedOrderRecord) => void;
+    },
+  ): Promise<{ order: OwnedOrderRecord; finalize: () => Promise<void> }>;
+  async cancelOwnedOrder(
+    orderId: string,
+    command: CancelOwnedOrderCommand,
+    requestId?: string,
+    options?: {
+      cancellationPolicy?: "account_passenger";
+      systemBypassCancelableCheck?: boolean;
+      executor?: OwnedMobilityQueryExecutor;
+      verifyAggregatePrecondition?: (order: OwnedOrderRecord) => void;
+    },
+  ): Promise<
+    OwnedOrderRecord | { order: OwnedOrderRecord; finalize: () => Promise<void> }
+  > {
     const now = new Date().toISOString();
+    const executor = options?.executor;
     const prepare = (bundle: {
       order: OwnedOrderRecord;
       assignmentVersion?: number;
@@ -7744,6 +7814,7 @@ export class OwnedMobilityService
       dispatchJobs: DispatchJobRecord[];
     }) => {
       const order = this.cloneOrder(bundle.order);
+      options?.verifyAggregatePrecondition?.(order);
       if (order.status === "cancelled" || order.status === "completed") {
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
@@ -7862,10 +7933,16 @@ export class OwnedMobilityService
       };
     };
     const repository = this.ownedMobilityRepository;
-    if (repository?.isEnabled()) {
+    if (repository?.isEnabled() && !executor) {
       // Creation/matching can return while their workflow snapshots are still
       // being persisted. Drain them before reading and locking durable state,
       // so cancellation sees the order and no preceding upsert resurrects it.
+      // Skipped here when `executor` is set: that means the caller already
+      // holds an outer lock (voice.session FOR UPDATE), and awaiting
+      // unrelated pending writes while holding it would only hold that lock
+      // longer. `verifyAggregatePrecondition` plus the CAS version check
+      // below are the staleness guard for that path instead; the drain
+      // still happens, deferred into `finalize` after the outer commit.
       await Promise.all([...this.pendingWorkflowWrites]);
     }
     const committed = repository?.isEnabled()
@@ -7916,7 +7993,7 @@ export class OwnedMobilityService
             }
           }
           return { ...prepared, quotaRelease };
-        })
+        }, executor)
       : {
           ...prepare({
             order: this.requireOrder(orderId),
@@ -7940,105 +8017,131 @@ export class OwnedMobilityService
       traceLogs,
       consumerNotificationOutbox,
     } = committed;
-    if (
-      repository?.isEnabled() &&
-      committed.quotaRelease &&
-      this.tenantPartnerService
-    ) {
+    // Everything from here on is the "commit after" work (SD §7.5): applying
+    // the cancellation to in-memory projections, releasing tenant quota, and
+    // publishing audit/webhook/task events. When `executor` is set this call
+    // only reached a `SAVEPOINT`, not the real `COMMIT` -- the outer
+    // transaction (voice confirmation) can still fail and roll all of this
+    // back. Run it immediately only when this call owns its own commit;
+    // otherwise hand it back as `finalize` for the caller to run once it has
+    // confirmed the outer transaction actually committed.
+    const runPostCommitWork = async () => {
       if (
-        typeof this.tenantPartnerService.applyCommittedQuotaRelease ===
-        "function"
+        repository?.isEnabled() &&
+        committed.quotaRelease &&
+        this.tenantPartnerService
       ) {
-        this.tenantPartnerService.applyCommittedQuotaRelease(
-          committed.quotaRelease,
-        );
+        if (
+          typeof this.tenantPartnerService.applyCommittedQuotaRelease ===
+          "function"
+        ) {
+          this.tenantPartnerService.applyCommittedQuotaRelease(
+            committed.quotaRelease,
+          );
+        } else if (
+          typeof this.tenantPartnerService.applyCommittedQuotaConsumption ===
+          "function"
+        ) {
+          this.tenantPartnerService.applyCommittedQuotaConsumption(
+            committed.quotaRelease,
+          );
+        } else if (typeof applyCommittedQuotaRelease === "function") {
+          applyCommittedQuotaRelease(
+            this.tenantPartnerService,
+            committed.quotaRelease,
+          );
+        }
       } else if (
-        typeof this.tenantPartnerService.applyCommittedQuotaConsumption ===
-        "function"
+        !repository?.isEnabled() &&
+        this.tenantPartnerService &&
+        order.tenantId &&
+        order.bookingId
       ) {
-        this.tenantPartnerService.applyCommittedQuotaConsumption(
-          committed.quotaRelease,
-        );
-      } else if (typeof applyCommittedQuotaRelease === "function") {
-        applyCommittedQuotaRelease(
-          this.tenantPartnerService,
-          committed.quotaRelease,
-        );
+        if (
+          typeof this.tenantPartnerService.releaseTenantQuota === "function"
+        ) {
+          await this.tenantPartnerService.releaseTenantQuota({
+            tenantId: order.tenantId,
+            bookingId: order.bookingId,
+          });
+        } else if (typeof releaseTenantQuota === "function") {
+          await releaseTenantQuota(this.tenantPartnerService, {
+            tenantId: order.tenantId,
+            bookingId: order.bookingId,
+          });
+        }
       }
-    } else if (
-      !repository?.isEnabled() &&
-      this.tenantPartnerService &&
-      order.tenantId &&
-      order.bookingId
-    ) {
-      if (typeof this.tenantPartnerService.releaseTenantQuota === "function") {
-        await this.tenantPartnerService.releaseTenantQuota({
-          tenantId: order.tenantId,
-          bookingId: order.bookingId,
-        });
-      } else if (typeof releaseTenantQuota === "function") {
-        await releaseTenantQuota(this.tenantPartnerService, {
-          tenantId: order.tenantId,
-          bookingId: order.bookingId,
-        });
+      this.applyAuthoritativeOrder(order);
+      if (assignment)
+        this.dispatchAssignments = [
+          assignment,
+          ...this.dispatchAssignments.filter(
+            (item) => item.assignmentId !== assignment.assignmentId,
+          ),
+        ];
+      if (task)
+        this.driverTasks = [
+          task,
+          ...this.driverTasks.filter((item) => item.taskId !== task.taskId),
+        ];
+      for (const job of dispatchJobs)
+        this.dispatchJobs = [
+          job,
+          ...this.dispatchJobs.filter(
+            (item) => item.dispatchJobId !== job.dispatchJobId,
+          ),
+        ];
+      this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
+      if (consumerNotificationOutbox?.length) {
+        this.consumerNotificationOutbox = [
+          ...consumerNotificationOutbox,
+          ...this.consumerNotificationOutbox,
+        ];
       }
-    }
-    this.applyAuthoritativeOrder(order);
-    if (assignment)
-      this.dispatchAssignments = [
-        assignment,
-        ...this.dispatchAssignments.filter(
-          (item) => item.assignmentId !== assignment.assignmentId,
-        ),
-      ];
-    if (task)
-      this.driverTasks = [
-        task,
-        ...this.driverTasks.filter((item) => item.taskId !== task.taskId),
-      ];
-    for (const job of dispatchJobs)
-      this.dispatchJobs = [
-        job,
-        ...this.dispatchJobs.filter(
-          (item) => item.dispatchJobId !== job.dispatchJobId,
-        ),
-      ];
-    this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
-    if (consumerNotificationOutbox?.length) {
-      this.consumerNotificationOutbox = [
-        ...consumerNotificationOutbox,
-        ...this.consumerNotificationOutbox,
-      ];
-    }
-    this.recordAudit(
-      {
-        actorId: null,
-        actorType: "tenant_admin",
-        tenantId: order.tenantId,
-        moduleName: "order",
-        actionName: "cancel_owned_order",
-        resourceType: "order",
-        resourceId: orderId,
-        newValuesSummary: {
-          status: order.status,
-          reason: order.cancelReason,
+      this.recordAudit(
+        {
+          actorId: null,
+          actorType: "tenant_admin",
+          tenantId: order.tenantId,
+          moduleName: "order",
+          actionName: "cancel_owned_order",
+          resourceType: "order",
+          resourceId: orderId,
+          newValuesSummary: {
+            status: order.status,
+            reason: order.cancelReason,
+          },
         },
-      },
-      requestId,
-    );
-    void this.publishTenantOrderWebhook(order, "order.cancelled", now, {
-      cancelledAt: order.cancelledAt,
-      cancelReason: order.cancelReason,
-    });
-    if (task) {
-      void this.ownedMobilityTaskEventsService.publishTaskCancelled(
-        task,
-        order,
         requestId,
       );
+      void this.publishTenantOrderWebhook(order, "order.cancelled", now, {
+        cancelledAt: order.cancelledAt,
+        cancelReason: order.cancelReason,
+      });
+      if (task) {
+        void this.ownedMobilityTaskEventsService.publishTaskCancelled(
+          task,
+          order,
+          requestId,
+        );
+      }
+      void this.publishLatestDispatchJobUpdate(order.orderId, requestId);
+    };
+    if (!executor) {
+      await runPostCommitWork();
+      return this.cloneOrder(order);
     }
-    void this.publishLatestDispatchJobUpdate(order.orderId, requestId);
-    return this.cloneOrder(order);
+    return {
+      order: this.cloneOrder(order),
+      finalize: async () => {
+        // Deferred from the pre-transaction drain above for the same reason:
+        // it must not run while the caller's outer lock is still held.
+        await Promise.all([...this.pendingWorkflowWrites]).catch(
+          () => undefined,
+        );
+        await runPostCommitWork();
+      },
+    };
   }
 
   /**

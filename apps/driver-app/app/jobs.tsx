@@ -55,6 +55,12 @@ import {
 } from "@/lib/operational-labels";
 import { getDriverLocale } from "@/lib/driver-locale";
 import {
+  clearDriverJobsSnapshot,
+  getDriverJobsSnapshot,
+  isDriverJobsSnapshotStale,
+  saveDriverJobsSnapshot,
+} from "@/lib/driver-jobs-cache";
+import {
   useDriverLocale,
   useDriverStringResources,
 } from "@/lib/driver-locale-context";
@@ -467,17 +473,24 @@ function isEmphasizedStatus(task: UnifiedDriverTaskView) {
   );
 }
 
-function canSwipeForwardedTask(task: UnifiedDriverTaskView) {
+function canSwipeForwardedTask(
+  task: UnifiedDriverTaskView,
+  offlineLocked: boolean,
+) {
   return (
-    canAcceptForwardedTask(task) &&
-    canRejectForwardedTask(task) &&
+    canAcceptForwardedTask(task, offlineLocked) &&
+    canRejectForwardedTask(task, offlineLocked) &&
     task.allowedActions.includes("accept") &&
     task.allowedActions.includes("reject")
   );
 }
 
-function canAcceptForwardedTask(task: UnifiedDriverTaskView) {
+function canAcceptForwardedTask(
+  task: UnifiedDriverTaskView,
+  offlineLocked: boolean,
+) {
   return (
+    !offlineLocked &&
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
@@ -485,8 +498,12 @@ function canAcceptForwardedTask(task: UnifiedDriverTaskView) {
   );
 }
 
-function canRejectForwardedTask(task: UnifiedDriverTaskView) {
+function canRejectForwardedTask(
+  task: UnifiedDriverTaskView,
+  offlineLocked: boolean,
+) {
   return (
+    !offlineLocked &&
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
@@ -994,12 +1011,14 @@ function TaskCard({
   onOpen,
   onAccept,
   accepting,
+  offlineLocked,
 }: {
   task: UnifiedDriverTaskView;
   order: DriverTaskOrderSummary | null;
   onOpen: () => void;
   onAccept: () => void;
   accepting: boolean;
+  offlineLocked: boolean;
 }) {
   useDriverLocale();
   const { driverStrings } = useDriverStringResources();
@@ -1012,7 +1031,9 @@ function TaskCard({
   const fareLabel = order?.quotedFare ? formatMoney(order.quotedFare) : null;
   const deadlineLabel = formatRelativeDeadline(task.deadlineAt);
   const typeLabel = buildTypeLabel(order);
-  const showPrimaryAction = canAcceptForwardedTask(task);
+  const showPrimaryAction = canAcceptForwardedTask(task, offlineLocked);
+  const offlineActionLocked =
+    offlineLocked && canAcceptForwardedTask(task, false);
   const showOpenAction =
     !showPrimaryAction &&
     !syncIssue &&
@@ -1026,7 +1047,9 @@ function TaskCard({
       ? driverStrings.jobs.openCurrentTrip
       : null;
   const nextStepText = buildAllowedActionSummary(task);
-  const showFooter = Boolean(fareLabel || deadlineLabel || actionLabel);
+  const showFooter = Boolean(
+    fareLabel || deadlineLabel || actionLabel || offlineActionLocked,
+  );
   const shortReference = formatShortReference(task.orderId);
 
   return (
@@ -1135,7 +1158,9 @@ function TaskCard({
                 </View>
               ) : null}
             </View>
-            {actionLabel ? (
+            {offlineActionLocked ? (
+              <Pill tone="warn">{driverMessage("m2021")}</Pill>
+            ) : actionLabel ? (
               <Btn
                 variant="primary"
                 size="sm"
@@ -1159,6 +1184,7 @@ function DenseTaskRow({
   onOpen,
   onAccept,
   onReject,
+  offlineLocked,
 }: {
   task: UnifiedDriverTaskView;
   order: DriverTaskOrderSummary | null;
@@ -1166,9 +1192,12 @@ function DenseTaskRow({
   onOpen: () => void;
   onAccept: () => void;
   onReject: () => void;
+  offlineLocked: boolean;
 }) {
   useDriverLocale();
-  const actionable = canSwipeForwardedTask(task);
+  const actionable = canSwipeForwardedTask(task, offlineLocked);
+  const offlineActionLocked =
+    offlineLocked && canSwipeForwardedTask(task, false);
   const translateX = useRef(new Animated.Value(0)).current;
   const dimmed =
     task.driverActionState === "completed" || isPlatformClosed(task);
@@ -1319,7 +1348,11 @@ function DenseTaskRow({
                 {driverMessage("m1600")}
               </Text>
             ) : null}
-            {actionable && !busy ? (
+            {offlineActionLocked ? (
+              <Text style={styles.denseSwipeHint}>
+                {driverMessage("m2021")}
+              </Text>
+            ) : actionable && !busy ? (
               <Text style={styles.denseSwipeHint}>{driverMessage("m0271")}</Text>
             ) : null}
           </View>
@@ -1361,6 +1394,7 @@ export default function JobsScreen() {
   const [activeNotice, setActiveNotice] = useState<InlineNotice | null>(null);
   const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [usingCachedSnapshot, setUsingCachedSnapshot] = useState(false);
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1391,6 +1425,8 @@ export default function JobsScreen() {
     const unregister = registerProtectedCacheClearHandler(() => {
       setTasks([]);
       setOrderMap({});
+      setUsingCachedSnapshot(false);
+      clearDriverJobsSnapshot();
     });
     return () => unregister();
   }, []);
@@ -1424,13 +1460,32 @@ export default function JobsScreen() {
       const pendingCompletion = await pendingCompletionPromise;
       setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
 
-      setOrderMap(await loadDriverOrderSummaries(client, fetchedTasks));
+      const nextOrderMap = await loadDriverOrderSummaries(
+        client,
+        fetchedTasks,
+      );
+      setOrderMap(nextOrderMap);
       setError(null);
-      setLastSyncedAt(new Date().toISOString());
+      const fetchedAt = new Date().toISOString();
+      setLastSyncedAt(fetchedAt);
+      setUsingCachedSnapshot(false);
+      saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt);
     } catch (nextError: unknown) {
+      const cached = getDriverJobsSnapshot();
+      if (cached) {
+        setTasks(cached.tasks);
+        setOrderMap(cached.orderMap);
+        setFallbackMode(false);
+        setError(null);
+        setLastSyncedAt(cached.fetchedAt);
+        setUsingCachedSnapshot(true);
+        return;
+      }
+
       setTasks([]);
       setOrderMap({});
       setFallbackMode(false);
+      setUsingCachedSnapshot(false);
       setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
     }
   };
@@ -1470,12 +1525,21 @@ export default function JobsScreen() {
   const filteredTasks = [
     ...tasks.filter((task) => matchesFilter(task, selectedFilter)),
   ].sort(compareTasks);
+  const cacheStale =
+    usingCachedSnapshot && lastSyncedAt
+      ? isDriverJobsSnapshotStale(lastSyncedAt)
+      : false;
 
   async function handleSwipeAction(
     task: UnifiedDriverTaskView,
     action: SwipeActionDirection,
   ) {
     if (submittingTaskId) {
+      return;
+    }
+
+    if (cacheStale) {
+      setActiveNotice({ tone: "warn", title: driverMessage("m2020") });
       return;
     }
 
@@ -1564,6 +1628,41 @@ export default function JobsScreen() {
           }
           title={localizeDriverText(activeNotice.title)}
           body={noticeBody ?? undefined}
+        />
+      );
+    }
+
+    if (usingCachedSnapshot && lastSyncedAt) {
+      const dataTimeLabel = formatTimestamp(lastSyncedAt) ?? lastSyncedAt;
+      if (cacheStale) {
+        return (
+          <Banner
+            tone="danger"
+            icon={
+              <Ionicons
+                name="cloud-offline-outline"
+                size={15}
+                color={THEME.danger}
+              />
+            }
+            title={driverMessage("m2018", [dataTimeLabel])}
+            body={driverMessage("m2019")}
+          />
+        );
+      }
+
+      return (
+        <Banner
+          tone="warn"
+          icon={
+            <Ionicons
+              name="cloud-offline-outline"
+              size={15}
+              color={THEME.warn}
+            />
+          }
+          title={driverMessage("m2016", [dataTimeLabel])}
+          body={driverMessage("m2017")}
         />
       );
     }
@@ -1697,6 +1796,7 @@ export default function JobsScreen() {
                   task={task}
                   order={orderMap[task.orderId] ?? null}
                   accepting={submittingTaskId === task.taskId}
+                  offlineLocked={cacheStale}
                   onAccept={() => void handleSwipeAction(task, "accept")}
                   onOpen={() => openTripWorkspace(task.taskId)}
                 />
@@ -1735,6 +1835,7 @@ export default function JobsScreen() {
                 task={task}
                 order={orderMap[task.orderId] ?? null}
                 busy={submittingTaskId === task.taskId}
+                offlineLocked={cacheStale}
                 onOpen={() => openTripWorkspace(task.taskId)}
                 onAccept={() => void handleSwipeAction(task, "accept")}
                 onReject={() => void handleSwipeAction(task, "reject")}
