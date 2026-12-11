@@ -16,6 +16,12 @@ export function buildReferralPortalNav(locale: Locale): CanvasShellNavItem[] {
       icon: "reports",
       label: t("referral.nav.usage", locale),
     },
+    {
+      key: "ref-entry-preview",
+      href: "/entry-preview",
+      icon: "adapters",
+      label: t("referral.nav.entryPreview", locale),
+    },
     { divider: t("referral.nav.revenue", locale) },
     {
       key: "ref-statements",
