@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -56,6 +62,14 @@ function extractPyGate(run: string): string {
   return run.slice(bodyStart, end);
 }
 
+function extractGlobPattern(run: string): string {
+  const match = run.match(/files=\(([^)\n]+)\)/);
+  if (!match || !match[1]) {
+    throw new Error("files=(...) glob pattern not found in run script");
+  }
+  return match[1];
+}
+
 function runGate(
   report: unknown,
   expectedFiles: string[],
@@ -63,27 +77,31 @@ function runGate(
   const gateStep = integration.steps[gateIndex]!;
   const pyCode = extractPyGate(gateStep.run as string);
   const dir = mkdtempSync(path.join(tmpdir(), "voice-r03-gate-"));
-  const evidenceDir = path.join(dir, ".artifacts/voice-r03-postgres");
-  mkdirSync(evidenceDir, { recursive: true });
-  writeFileSync(path.join(dir, "gate.py"), pyCode);
-  writeFileSync(
-    path.join(evidenceDir, "expected-files.txt"),
-    expectedFiles.map((file) => `${file}\n`).join(""),
-  );
-  writeFileSync(
-    path.join(evidenceDir, "postgres-results.json"),
-    JSON.stringify(report),
-  );
-  const result = spawnSync("python3", ["gate.py"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  return {
-    status: result.status,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
-  };
+  try {
+    const evidenceDir = path.join(dir, ".artifacts/voice-r03-postgres");
+    mkdirSync(evidenceDir, { recursive: true });
+    writeFileSync(path.join(dir, "gate.py"), pyCode);
+    writeFileSync(
+      path.join(evidenceDir, "expected-files.txt"),
+      expectedFiles.map((file) => `${file}\n`).join(""),
+    );
+    writeFileSync(
+      path.join(evidenceDir, "postgres-results.json"),
+      JSON.stringify(report),
+    );
+    const result = spawnSync("python3", ["gate.py"], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 const FILE_A =
@@ -146,18 +164,70 @@ describe("VOICE-R03-PG-REGRESSION-CI-GATE-20261211: ci-integ.yml wiring", () => 
     });
   });
 
-  it("the glob pattern in the actual workflow matches today's real R03 regression files on disk", () => {
+  it("the glob pattern in the actual workflow includes the baseline R03 regression files on disk without blocking future R03 files", () => {
+    const globPattern = extractGlobPattern(
+      integration.steps[gateIndex]!.run as string,
+    );
     const result = spawnSync(
       "bash",
       [
         "-c",
-        "shopt -s nullglob; files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts); printf '%s\\n' \"${files[@]}\"",
+        `shopt -s nullglob; files=(${globPattern}); printf '%s\\n' "\${files[@]}"`,
       ],
       { cwd: repoRoot, encoding: "utf8" },
     );
     expect(result.status).toBe(0);
     const found = result.stdout.split("\n").filter(Boolean).sort();
-    expect(found).toEqual([FILE_A, FILE_B].sort());
+    expect(found).toEqual(expect.arrayContaining([FILE_A, FILE_B]));
+    for (const file of found) {
+      expect(file).toMatch(
+        /^tests\/integration\/voice-customer-service\/[^/]*r03-[^/]*\.integration\.test\.ts$/,
+      );
+    }
+    expect(found).not.toContain(
+      "tests/integration/voice-customer-service/compose.integration.test.ts",
+    );
+    expect(found).not.toContain(
+      "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+    );
+  });
+
+  it("the workflow glob collects both r03-* and voice-r03-* filenames while ignoring non-R03 suites", () => {
+    const globPattern = extractGlobPattern(
+      integration.steps[gateIndex]!.run as string,
+    );
+    const dir = mkdtempSync(path.join(tmpdir(), "voice-r03-glob-"));
+    try {
+      const suiteDir = path.join(
+        dir,
+        "tests/integration/voice-customer-service",
+      );
+      mkdirSync(suiteDir, { recursive: true });
+      const futureVoiceR03 =
+        "tests/integration/voice-customer-service/voice-r03-future-regression.integration.test.ts";
+      for (const rel of [
+        FILE_A,
+        FILE_B,
+        futureVoiceR03,
+        "tests/integration/voice-customer-service/compose.integration.test.ts",
+        "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+      ]) {
+        writeFileSync(path.join(dir, rel), "// fixture\n");
+      }
+      const result = spawnSync(
+        "bash",
+        [
+          "-c",
+          `shopt -s nullglob; files=(${globPattern}); printf '%s\\n' "\${files[@]}"`,
+        ],
+        { cwd: dir, encoding: "utf8" },
+      );
+      expect(result.status).toBe(0);
+      const found = result.stdout.split("\n").filter(Boolean).sort();
+      expect(found).toEqual([FILE_A, FILE_B, futureVoiceR03].sort());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -169,14 +239,8 @@ describe("VOICE-R03-PG-REGRESSION-CI-GATE-20261211: extracted no-skip gate scrip
         numPendingTests: 0,
         success: true,
         testResults: [
-          passedSuite(
-            `/home/runner/work/repo/repo/${FILE_A}`,
-            5,
-          ),
-          passedSuite(
-            `/home/runner/work/repo/repo/${FILE_B}`,
-            3,
-          ),
+          passedSuite(`/home/runner/work/repo/repo/${FILE_A}`, 5),
+          passedSuite(`/home/runner/work/repo/repo/${FILE_B}`, 3),
         ],
       },
       [FILE_A, FILE_B],
@@ -220,7 +284,10 @@ describe("VOICE-R03-PG-REGRESSION-CI-GATE-20261211: extracted no-skip gate scrip
         success: true,
         testResults: [
           passedSuite(`/home/runner/work/repo/repo/${FILE_A}`, 5),
-          { name: `/home/runner/work/repo/repo/${FILE_B}`, assertionResults: [] },
+          {
+            name: `/home/runner/work/repo/repo/${FILE_B}`,
+            assertionResults: [],
+          },
         ],
       },
       [FILE_A, FILE_B],
@@ -239,10 +306,7 @@ describe("VOICE-R03-PG-REGRESSION-CI-GATE-20261211: extracted no-skip gate scrip
           passedSuite(`/home/runner/work/repo/repo/${FILE_A}`, 5),
           {
             name: `/home/runner/work/repo/repo/${FILE_B}`,
-            assertionResults: [
-              { status: "passed" },
-              { status: "skipped" },
-            ],
+            assertionResults: [{ status: "passed" }, { status: "skipped" }],
           },
         ],
       },
