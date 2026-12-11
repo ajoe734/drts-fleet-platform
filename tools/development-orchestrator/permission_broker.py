@@ -145,6 +145,26 @@ SAFE_BASH_PATTERNS = [
     re.compile(r"^git shortlog(\s|$)"),
     re.compile(r"^git blame(\s|$)"),
     re.compile(r"^git tag -l(\s|$)"),
+    # Object and ancestry lookups. `cherry` needs the boundary: `cherry-pick`
+    # writes.
+    re.compile(r"^git cat-file(\s|$)"),
+    re.compile(r"^git merge-base(\s|$)"),
+    re.compile(r"^git check-ignore(\s|$)"),
+    re.compile(r"^git name-rev(\s|$)"),
+    re.compile(r"^git show-ref(\s|$)"),
+    re.compile(r"^git cherry(\s|$)"),
+    re.compile(r"^git tag --list(\s|$)"),
+    # `--check` reports whether a patch applies and writes nothing.
+    re.compile(r"^git apply(?!.*\s--apply(?:\s|$))(?:\s+--3way|\s+-3)?\s+--check(\s|$)"),
+    re.compile(
+        r"^git -C \S+ (rev-parse|ls-files|ls-tree|merge-base|cat-file|for-each-ref"
+        r"|show-ref|rev-list|describe|blame|grep|branch --show-current)(\s|$)"
+    ),
+    # Text filters that write only to stdout.
+    re.compile(r"^diff(\s|$)"),
+    re.compile(r"^cmp(\s|$)"),
+    re.compile(r"^cut(\s|$)"),
+    re.compile(r"^tr(\s|$)"),
     # `--get-all` and `--get-regexp` ask the same question of more than one
     # value; the `(\s|$)` boundary excluded them for no reason.
     re.compile(r"^git config --get"),
@@ -295,8 +315,14 @@ DENY_BASH_PATTERNS = [
     re.compile(r"^chmod 777(\s|$)"),
 ]
 
+# ScheduleWakeup only sets when this session resumes. BashOutput and
+# TaskOutput read output of a command or task that was itself already judged.
 SAFE_TOOLS = {"Read", "Grep", "Glob", "LS", "Task", "TodoRead", "TodoWrite", "ReadNotebook", "ToolSearch",
-              "ExitPlanMode", "EnterPlanMode", "AskUserQuestion", "ExitWorktree", "EnterWorktree"}
+              "ExitPlanMode", "EnterPlanMode", "AskUserQuestion", "ExitWorktree", "EnterWorktree",
+              "ScheduleWakeup", "BashOutput", "TaskOutput"}
+# Monitor runs its `command` in a shell exactly as Bash does, so it is judged
+# by the same rules rather than deferred by name.
+SHELL_TOOLS = {"Bash", "Monitor"}
 EDIT_TOOLS = {"Edit", "MultiEdit", "Write"}
 NETWORK_TOOLS = {"WebFetch", "WebSearch"}
 CLOUD_RELAY_TRIGGER_ACTIONS = {"create", "get", "list_runs", "get_run_log"}
@@ -366,8 +392,134 @@ def _normalize_shell_command(shell_command: str) -> str:
             continue
         lines.append(line)
     command = "\n".join(lines).replace("\\\n", " ")
-    command = re.sub(r"\s*\n\s*", " ", command)
+    command = _separate_lines(command)
     return command.strip()
+
+
+# `<<`, an optional `-`, then the delimiter word. Quoting any part of the
+# delimiter makes the body literal; a bare one lets the body expand.
+_HEREDOC_START_RE = re.compile(r"<<(-?)[ \t]*('[^'\n]*'|\"[^\"\n]*\"|\\?[^\s;&|<>()'\"]+)")
+# A line that ends in one of these continues on the next line.
+_LINE_CONTINUATION_TAILS = ("|", "&&", "||")
+# `${name@P}` expands its value as a prompt string, and a prompt string runs
+# `$(...)`. The other `@` operators are inert but not worth telling apart.
+_PARAMETER_TRANSFORM_RE = re.compile(r"\$\{[^}]*@")
+
+
+def _separate_lines(command: str) -> str:
+    """End a command at every newline the shell would end it at.
+
+    Folding every newline into a space let a second line ride along as the
+    arguments of the first: `ls` newline `sudo reboot` was read as `ls sudo
+    reboot` and allowed. An unquoted newline now becomes `;`. Newlines inside
+    quotes are text, such as a multi-line commit message, and still fold into
+    a space; so does a newline after `|`, `&&` or `||`, where the command
+    carries on.
+
+    `$(...)` starts a fresh command context even inside double quotes, so it
+    is scanned the same way, recursively: `git commit -m "$(cat <<'EOF' ...)"`
+    is a command with a heredoc, not a long string.
+
+    A heredoc body is data rather than commands and is dropped. With a bare
+    delimiter the shell expands `$(...)` and backticks in it, so such a body
+    leaves a backtick behind instead, which every splitter here refuses.
+    """
+    text, _, _ = _scan_lines(command, 0, nested=False)
+    return text
+
+
+def _scan_lines(command: str, index: int, *, nested: bool) -> tuple[str, int, bool]:
+    """Scan from `index`; when nested, stop after the `)` closing a `$(`.
+
+    Returns the rewritten text, the index after it, and whether a nested scan
+    found its `)`. An unclosed one is left unclosed, so that later checks see
+    an unbalanced substitution rather than one this scan invented.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    heredocs: list[tuple[str, bool, bool]] = []
+    depth = 0
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote == "'":
+            out.append(" " if char == "\n" else char)
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            out.append(command[index : index + 2])
+            index += 2
+            continue
+        if command.startswith("$(", index):
+            inner, index, closed = _scan_lines(command, index + 2, nested=True)
+            out.append("$(" + inner + (")" if closed else ""))
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+            out.append(" " if char == "\n" else char)
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+        if char == "#" and (index == 0 or command[index - 1] in " \t;&|()\n"):
+            # A comment runs to the end of the line. An apostrophe in it is
+            # not a quote, or `# it's` would swallow the next line as text.
+            newline = command.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if nested and char == "(":
+            depth += 1
+        elif nested and char == ")":
+            if depth == 0:
+                return "".join(out), index + 1, True
+            depth -= 1
+        if command.startswith("<<", index) and not command.startswith("<<<", index):
+            match = _HEREDOC_START_RE.match(command, index)
+            if match:
+                word = match.group(2)
+                literal = any(mark in word for mark in ("'", '"', "\\"))
+                delimiter = word.replace("\\", "").strip("'\"")
+                heredocs.append((delimiter, literal, match.group(1) == "-"))
+                out.append(command[index : match.end()])
+                index = match.end()
+                continue
+        if char != "\n":
+            out.append(char)
+            index += 1
+            continue
+        index += 1
+        # After a heredoc body too: `cat <<EOF | bash` pipes into the line
+        # that follows the body.
+        tail = "".join(out).rstrip()
+        out.append(" " if tail.endswith(_LINE_CONTINUATION_TAILS) else " ; ")
+        while index < length and command[index] in " \t":
+            index += 1
+        for delimiter, literal, strip_tabs in heredocs:
+            body: list[str] = []
+            closed = False
+            while index < length:
+                newline = command.find("\n", index)
+                end = length if newline < 0 else newline
+                line = command[index:end]
+                index = end + 1
+                if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                    closed = True
+                    break
+                body.append(line)
+            text = "\n".join(body)
+            if not closed or (
+                not literal
+                and ("$(" in text or "`" in text or _PARAMETER_TRANSFORM_RE.search(text))
+            ):
+                out.append(" ` ")
+        heredocs = []
+    return "".join(out), index, not nested
 
 
 def _matches_workspace_script(path_token: str, relative_path: str) -> bool:
@@ -539,6 +691,8 @@ def _segment_is_safe(segment: str, *, _depth: int = 0) -> bool:
     if _writes_outside_workspace(segment):
         return False
     if _cd_target_is_within_workspace(segment):
+        return True
+    if _is_shell_scaffolding(segment):
         return True
     # The stripped form only: a prefix must not carry an unrecognised command
     # past a pattern that would not have matched it.
@@ -738,6 +892,333 @@ def substitution_bodies(shell_command: str) -> list[str] | None:
     return bodies
 
 
+# Stands in for a judged `$(...)` once its body has passed.
+_SUBSTITUTION_PLACEHOLDER = "__orch_substituted__"
+_ASSIGNMENT_WORD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+_SUBSTITUTED_ASSIGNMENT_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(\"?)$")
+# Names that change what the shell itself, or a program started after it,
+# does: search paths, preloads, hooks, pagers, editors, credentials, locale.
+_SENSITIVE_VARIABLE_RE = re.compile(
+    r"^(?:PATH|IFS|PS\d|PROMPT_COMMAND|ENV|BASH\w*|SHELLOPTS|CDPATH|GLOBIGNORE|HOME|SHELL"
+    r"|TMPDIR|HIST\w*|MAIL\w*|OPT\w*|LD_\w*|DYLD_\w*|GIT_\w*|GH_\w*|GITHUB_\w*|PYTHON\w*"
+    r"|NODE_\w*|NPM_\w*|PERL\w*|RUBY\w*|JAVA_\w*|_JAVA_\w*|\w*PAGER|EDITOR|VISUAL|BROWSER"
+    r"|LESS\w*|SSH_\w*|ORCH_\w*|AI_STATUS\w*|CLAUDE\w*|ANTHROPIC\w*|CODEX\w*|OPENAI\w*"
+    r"|GOOGLE\w*|CLOUDSDK\w*|GCLOUD\w*|XDG_\w*|LANG|LC_\w*|TERM\w*|TZ)$"
+)
+
+
+def _assignment_name_is_inert(name: str) -> bool:
+    """True when assigning `name` cannot change what any command runs.
+
+    A plain assignment sets a shell variable; it reaches a program only when
+    the name is already exported, and the shell itself reacts only to its own
+    names. So: not in the environment, and not one of the names above.
+    """
+    lowered = name.lower()
+    if lowered.endswith("_proxy") or lowered.startswith("npm_config_"):
+        return False
+    return name not in os.environ and not _SENSITIVE_VARIABLE_RE.match(name)
+
+
+# Words that leave the next word in command position.
+_COMMAND_POSITION_KEYWORDS = frozenset({"do", "then", "else", "elif", "while", "until", "if", "!", "{"})
+# Flags whose value git and gh treat as message text. `git commit -m
+# "$(cat <<'EOF' ...)"` is how a multi-line message is written.
+_MESSAGE_VALUE_FLAGS = frozenset({"-m", "--message", "--body", "--title", "--notes", "--subject"})
+_MESSAGE_VALUE_PROGRAMS = frozenset({"git", "gh"})
+_MESSAGE_VALUE_PREFIX_RE = re.compile(r"^(?:--message|--body|--title|--notes|--subject)=\"")
+# Integers the shell keeps itself. Any other name in `$((...))` is evaluated
+# as an expression in turn, and a value such as `a[$(cmd)]` runs `cmd`.
+_SHELL_INTEGERS = ("SECONDS", "EPOCHSECONDS", "RANDOM", "LINENO")
+_INERT_ARITHMETIC_RE = re.compile(r"^[0-9\s+\-*/%<>=!&|^~?:(),]*$")
+_INTEGER_LITERAL_RE = re.compile(r"^-?[0-9]+$")
+_FOR_VARIABLE_RE = re.compile(r"(?:^|[\s;&|(])for\s+([A-Za-z_]\w*)")
+_FOR_INTEGER_LIST_RE = re.compile(r"(?:^|[\s;&|(])for\s+([A-Za-z_]\w*)\s+in\s+([^;&|]*?)\s*;")
+_ASSIGNMENT_ANYWHERE_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)(\+?)=(\S*)")
+_OTHER_ASSIGNER_RE = re.compile(
+    r"\b(?:printf\s+-v|read|mapfile|readarray|declare|typeset|local|export|let|getopts|select)"
+    r"(?:\s+-\S+)*\s+([A-Za-z_]\w*)"
+)
+_DEFAULT_ASSIGNMENT_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
+
+
+def _integer_only_names(command: str) -> set[str]:
+    """Names this command only ever sets to integers, such as a `for` over numbers.
+
+    Any other way of setting a name -- from command output, `printf -v`,
+    `read`, `${x:=...}`, a non-numeric value -- marks it untrusted, and that
+    wins over every integer assignment of the same name.
+    """
+    verdict: dict[str, bool] = {}
+
+    def mark(name: str, ok: bool) -> None:
+        verdict[name] = verdict.get(name, True) and ok
+
+    integer_loops = {match.start(1): match for match in _FOR_INTEGER_LIST_RE.finditer(command)}
+    for match in _FOR_VARIABLE_RE.finditer(command):
+        loop = integer_loops.get(match.start(1))
+        words = loop.group(2).split() if loop else []
+        mark(match.group(1), bool(words) and all(_INTEGER_LITERAL_RE.match(word) for word in words))
+    for match in _ASSIGNMENT_ANYWHERE_RE.finditer(command):
+        value = match.group(3)
+        mark(
+            match.group(1),
+            not match.group(2) and bool(_INTEGER_LITERAL_RE.match(value) or value.startswith("$((")),
+        )
+    for pattern in (_OTHER_ASSIGNER_RE, _DEFAULT_ASSIGNMENT_RE):
+        for match in pattern.finditer(command):
+            mark(match.group(1), False)
+    return {name for name, ok in verdict.items() if ok and name not in os.environ}
+
+
+def _arithmetic_is_inert(body: str, integer_names: set[str]) -> bool:
+    names = "|".join(re.escape(name) for name in (*_SHELL_INTEGERS, *sorted(integer_names)))
+    reduced = re.sub(rf"\$?\{{?\b(?:{names})\b\}}?", "0", body)
+    return bool(_INERT_ARITHMETIC_RE.match(reduced))
+
+
+def _reveal_substitutions(command: str, *, _depth: int) -> tuple[str | None, str]:
+    """Judge each `$(...)` and `$((...))`, and return the line without them.
+
+    A substitution is read the way `$VAR` already is, and no further. Its body
+    must classify as allow on its own, and its output may land only where it
+    cannot become a program or an option:
+
+    - the whole value of an assignment to an inert name: `out=$(gh pr checks 12)`;
+    - any argument of `echo`, or of `printf` without `-v`, which only print;
+    - quoted message text for git or gh: `git commit -m "$(cat <<'EOF' ...)"`.
+
+    Anywhere else -- the program itself, an argument such as `--output=` --
+    stays a reviewer's call. Double quotes do not hide one: `echo "$(touch
+    ~/x)"` runs `touch` all the same, and is judged by its body.
+
+    Returns (text, verdict). text is None when a substitution cannot be
+    judged, and verdict then says whether that is a deny or a defer.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    word_start = 0
+    command_position = True
+    program: str | None = None
+    words: list[str] = []
+    integer_names = _integer_only_names(command)
+    index = 0
+    length = len(command)
+
+    def close_word(end: int) -> None:
+        nonlocal command_position, program
+        word = command[word_start:end]
+        if not word:
+            return
+        if command_position:
+            if word in _COMMAND_POSITION_KEYWORDS or _ASSIGNMENT_WORD_RE.match(word):
+                return
+            command_position = False
+            program = Path(word.strip("'\"")).name
+            words.clear()
+            return
+        words.append(word)
+
+    def substitution_may_land_here(prefix: str) -> bool:
+        if command_position:
+            match = _SUBSTITUTED_ASSIGNMENT_PREFIX_RE.match(prefix)
+            return bool(
+                match
+                and _assignment_name_is_inert(match.group(1))
+                and (match.group(2) == '"') == (quote == '"')
+            )
+        if program in ("echo", "[", "test") or (program == "printf" and "-v" not in words):
+            return True
+        if program in _MESSAGE_VALUE_PROGRAMS and quote == '"':
+            if prefix.startswith('"') and words and words[-1] in _MESSAGE_VALUE_FLAGS:
+                return True
+            return bool(_MESSAGE_VALUE_PREFIX_RE.match(prefix))
+        return False
+
+    while index < length:
+        char = command[index]
+        if quote == "'":
+            out.append(char)
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            out.append(command[index : index + 2])
+            index += 2
+            continue
+        if char == "`":
+            return None, "defer"
+        if command.startswith("${", index):
+            close = command.find("}", index)
+            if close < 0 or "@" in command[index:close]:
+                return None, "defer"
+        if command.startswith("$((", index):
+            end = _matching_paren(command, index + 1)
+            if (
+                end is None
+                or command[end - 1] != ")"
+                or not _arithmetic_is_inert(command[index + 3 : end - 1], integer_names)
+            ):
+                return None, "defer"
+            out.append("0")
+            index = end + 1
+            continue
+        if command.startswith("$(", index):
+            end = _matching_paren(command, index + 1)
+            if end is None or _depth >= 2 or not substitution_may_land_here(command[word_start:index]):
+                return None, "defer"
+            body = command[index + 2 : end]
+            verdict = classify_command(body, _depth=_depth + 1)
+            if verdict != "allow":
+                return None, verdict
+            body_segments = _split_shell_segments(body, opaque_substitution=True) or [body]
+            if any(_is_outward_action(segment) for segment in body_segments):
+                return None, "defer"
+            out.append(_SUBSTITUTION_PLACEHOLDER)
+            index = end + 1
+            continue
+        if char == "'" and quote is None:
+            quote = "'"
+        elif char == '"':
+            quote = None if quote == '"' else '"'
+        elif quote is None and (char.isspace() or char in ";&|()<>"):
+            close_word(index)
+            word_start = index + 1
+            if char in ";&|(\n":
+                command_position = True
+                program = None
+                words.clear()
+        out.append(char)
+        index += 1
+    if quote:
+        return None, "defer"
+    return "".join(out), "allow"
+
+
+# gh subcommands that only read. Everything else -- merge, close, rerun,
+# `workflow run`, `variable set`, an `api` call with a method or fields -- acts
+# on GitHub.
+_GH_READ_VERBS = {
+    "pr": {"view", "checks", "list", "diff", "status"},
+    "run": {"view", "list", "watch", "download"},
+    "workflow": {"view", "list"},
+    "repo": {"view", "list"},
+    "issue": {"view", "list", "status"},
+    "release": {"view", "list"},
+    "variable": {"list", "get"},
+    "secret": {"list"},
+    "auth": {"status", "token"},
+    "label": {"list"},
+    "cache": {"list"},
+    "search": None,
+}
+# Carry their text in `--body`/`--title`/`-m`; the old broker let these through
+# with a `"$(cat <<'EOF' ...)"` body, and they stay as they were.
+_GH_MESSAGE_VERBS = {("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr", "review"),
+                     ("issue", "create"), ("issue", "comment"), ("issue", "edit")}
+_GH_API_WRITE_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+_CURL_WRITE_FLAGS = ("-d", "--data", "-F", "--form", "-T", "--upload-file", "--json")
+
+
+def _is_outward_action(segment: str) -> bool:
+    """True when the segment changes something on GitHub or a remote server.
+
+    A line that used `$(...)`, a heredoc this module could not read, or a
+    second line, used to be deferred whole. Reading those lines must not turn
+    that into an unreviewed merge, rerun or deploy dispatch that happened to
+    share the line: on such a line these still go to review. What a plain
+    one-line command could already do is unchanged.
+    """
+    try:
+        tokens = shlex.split(_strip_invocation_prefixes(segment))
+    except ValueError:
+        return True
+    if not tokens:
+        return False
+    program = Path(tokens[0]).name
+    if program == "gh":
+        if len(tokens) < 2:
+            return False
+        group = tokens[1]
+        verb = tokens[2] if len(tokens) > 2 else ""
+        if group == "api":
+            method = next(
+                (tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token in ("-X", "--method")),
+                None,
+            )
+            if any(token == "--input" or token.startswith("--input=") for token in tokens):
+                return True
+            if method is not None:
+                # With an explicit GET, gh sends fields as query parameters.
+                return method.upper() != "GET"
+            # Without one, any field turns the call into a POST.
+            return any(
+                token in _GH_API_WRITE_FLAGS or token.startswith(("--field=", "--raw-field="))
+                for token in tokens
+            )
+        if (group, verb) in _GH_MESSAGE_VERBS:
+            return False
+        if group in _GH_READ_VERBS:
+            verbs = _GH_READ_VERBS[group]
+            return verbs is not None and verb not in verbs
+        return True
+    if program == "curl":
+        # `-G` sends `-d`/`--data*` as the query string of a GET.
+        as_query = any(token in ("-G", "--get") for token in tokens)
+        for index, token in enumerate(tokens):
+            if token in ("-X", "--request") and index + 1 < len(tokens):
+                if tokens[index + 1].upper() not in ("GET", "HEAD"):
+                    return True
+            if as_query and (token in ("-d", "--data") or token.startswith("--data")):
+                continue
+            if token in _CURL_WRITE_FLAGS or token.startswith(("--data", "--form", "--json", "--upload-file")):
+                return True
+    return False
+
+
+_SCAFFOLDING_PATTERNS = (
+    re.compile(r"^(?:do|done|then|else|fi|esac|\{|\})$"),
+    re.compile(r"^(?:true|false|:)$"),
+    re.compile(r"^(?:break|continue)(?:\s+[0-9]+)?$"),
+    # The `[` builtin compares strings and numbers; it runs nothing. `<` and
+    # `>` are left out because unescaped they redirect.
+    re.compile(r"^\[\s[^<>]*\s\]$"),
+)
+
+
+def _is_shell_scaffolding(segment: str) -> bool:
+    """Control flow and plain assignments, which run no program of their own.
+
+    Read off the segment with only control keywords removed. Stripping an
+    environment prefix as well would let `PATH=/x true` pass as `true`. An
+    assigned path is held to the same read boundary as a path operand, or
+    `F=/etc/shadow; cat "$F"` would read around it.
+    """
+    text = segment.strip()
+    while True:
+        match = _CONTROL_KEYWORD_PREFIX_RE.match(text)
+        if not match:
+            break
+        text = text[match.end() :].lstrip()
+    if any(pattern.match(text) for pattern in _SCAFFOLDING_PATTERNS):
+        return True
+    if not text or "<" in text or ">" in text:
+        return False
+    try:
+        assignments = shlex.split(text)
+    except ValueError:
+        return False
+    for word in assignments:
+        match = _ASSIGNMENT_WORD_RE.match(word)
+        if not match or not _assignment_name_is_inert(match.group(1)):
+            return False
+        value = word[match.end() :]
+        if value.startswith(("/", "~")) and _reads_outside_workspace(f": {shlex.quote(value)}"):
+            return False
+    return bool(assignments)
+
+
 def command_hard_boundary_reason(shell_command: str) -> str | None:
     """Why no reviewer may wave this command through, or None if it is theirs to judge.
 
@@ -839,7 +1320,7 @@ def _force_pushes_a_shared_branch(shell_command: str) -> bool:
 
 _ENV_ASSIGNMENT_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)\s+")
 _TIMEOUT_PREFIX_RE = re.compile(r"^timeout\s+(?:-[A-Za-z-]+\s+|--[A-Za-z-]+(?:=\S+)?\s+)*[0-9]+[smhd]?\s+")
-_CONTROL_KEYWORD_PREFIX_RE = re.compile(r"^(?:do|then|else|elif|while|until|if)\s+")
+_CONTROL_KEYWORD_PREFIX_RE = re.compile(r"^(?:do|then|else|elif|while|until|if|!|\{)\s+")
 _INVOCATION_PREFIX_RES = (
     _ENV_ASSIGNMENT_PREFIX_RE,
     _TIMEOUT_PREFIX_RE,
@@ -999,8 +1480,17 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     # like, if a program arrives through a pipe then nothing here has seen it.
     if _pipes_program_into_interpreter(shell_command):
         return "defer"
-    if _mentions_status_cli(shell_command):
+    if _mentions_status_cli(shell_command) and not _only_reads_status_cli_source(shell_command):
         return _classify_status_command(shell_command, _depth=_depth)
+    # Before the shortcut allows below, which read the raw line and would wave
+    # `python3 -m pytest "$(touch ~/x)"` through on its first word.
+    normalized, revealed = _reveal_substitutions(
+        _normalize_shell_command(shell_command), _depth=_depth
+    )
+    if normalized is None:
+        # A substitution whose output becomes part of a command, or whose
+        # body is not itself allowed.
+        return revealed
     if _is_safe_python_one_liner(shell_command):
         return "allow"
     if _is_safe_test_dependency_install_command(shell_command):
@@ -1015,10 +1505,9 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
         return "allow"
     if _is_canonical_root_pnpm_install_command(shell_command):
         return "defer"
-    normalized = _normalize_shell_command(shell_command)
     segments = _split_shell_segments(normalized)
     if segments is None:
-        # Command/process substitution hides what actually runs.
+        # Backtick or process substitution hides what actually runs.
         return "defer"
     for segment in segments:
         # Both forms: a prefix must not hide a denied command.
@@ -1030,6 +1519,16 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     # checkout has to stay a refusal rather than soften into a prompt.
     if _moves_head_in_the_canonical_checkout(normalized):
         return "defer"
+    # Lines this module used to defer whole -- for a substitution, or for a
+    # heredoc or second line it could not read -- keep deferring the outward
+    # actions on them now that the rest of the line is judged.
+    newly_readable = (
+        _SUBSTITUTION_PLACEHOLDER in normalized
+        or "\n" in shell_command.strip()
+        or "<<" in shell_command
+    )
+    if newly_readable and any(_is_outward_action(s) for s in segments):
+        return "defer"
     if len(segments) > 1:
         # Every part has to stand on its own, otherwise a safe prefix would
         # carry the rest of the line past the gate.
@@ -1037,6 +1536,8 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     single = segments[0] if segments else normalized
     if _writes_outside_workspace(single):
         return "defer"
+    if _is_shell_scaffolding(single):
+        return "allow"
     inner = _inline_shell_program(single)
     if inner is not None:
         return classify_command(inner, _depth=_depth + 1) if _depth < 2 else "defer"
@@ -1120,6 +1621,55 @@ def _mentions_status_cli(command: str) -> bool:
         return any(Path(token).name in {"ai-status.sh", "ai_status.py"} for token in lexer)
     except ValueError:
         return False
+
+
+# Programs that only read the files they are given: no write flag, no hook
+# that runs another program. `rg --pre` and `sed`'s `w`/`e` commands are why
+# rg and general sed are not here.
+_STATUS_SOURCE_READERS = frozenset(
+    {"grep", "cat", "head", "tail", "wc", "nl", "stat", "ls", "file",
+     "sha256sum", "md5sum", "diff", "cmp", "readlink", "realpath"}
+)
+_SED_PRINT_RANGE_RE = re.compile(r"^(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?p$")
+
+
+def _reads_status_cli_source(segment: str) -> bool:
+    """True when the segment reads the status CLI's text and runs nothing."""
+    for target in _REDIRECT_TARGET_RE.findall(segment):
+        if target.strip("\"'") != "/dev/null":
+            return False
+    try:
+        tokens = shlex.split(_strip_invocation_prefixes(segment))
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    if tokens[0] == "sed":
+        options = [token for token in tokens[1:] if token.startswith("-")]
+        scripts = [token for token in tokens[1:] if _SED_PRINT_RANGE_RE.match(token)]
+        return options == ["-n"] and len(scripts) == 1
+    return tokens[0] in _STATUS_SOURCE_READERS
+
+
+def _only_reads_status_cli_source(command: str) -> bool:
+    """True when every mention of the status CLI is a file being read.
+
+    `grep -n record_acceptance bin/ai_status.py` names the CLI without running
+    it, but was routed to the status-invocation check, which grants only an
+    invocation, and so deferred. Such a line now takes the ordinary path, where
+    grep is judged like any other grep. A line that runs the CLI anywhere, or
+    reads it with something able to write, stays on the status path.
+    """
+    segments = _split_shell_segments(command, opaque_substitution=True)
+    if not segments:
+        return False
+    mentioned = False
+    for segment in segments:
+        if _mentions_status_cli(segment):
+            if not _reads_status_cli_source(segment):
+                return False
+            mentioned = True
+    return mentioned
 
 
 def _visible_status_shell(command: str) -> str | None:
@@ -1794,7 +2344,7 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
             decision = "deny"
             reason = f"{tool_name} targets a path outside {workspace_root()}."
             risk_class = "out_of_workspace"
-    elif tool_name == "Bash":
+    elif tool_name in SHELL_TOOLS:
         shell_command = tool_input.get("command") or tool_input.get("cmd") or tool_input.get("raw_command") or ""
         decision = classify_command(str(shell_command))
         risk_class = {
@@ -1802,8 +2352,8 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
             "deny": "destructive_bash",
             "defer": "needs_review",
         }[decision]
-        reason = f"Bash command classified as {decision}: {shell_command}"
-        suggested_rule = f"Bash({shell_command})" if shell_command else None
+        reason = f"{tool_name} command classified as {decision}: {shell_command}"
+        suggested_rule = f"{tool_name}({shell_command})" if shell_command else None
     elif tool_name in NETWORK_TOOLS:
         decision = "defer"
         reason = f"{tool_name} requires network approval."
