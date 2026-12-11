@@ -654,7 +654,7 @@ export async function replayCase(
         const queued = await call({
           name: "request_handoff",
           args: {
-            initiated_by: "ai_assessment",
+            initiated_by: "assistant_judgment",
             reason_summary: description,
             customer_goal: "synthetic location assistance",
           },

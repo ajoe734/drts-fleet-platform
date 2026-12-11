@@ -65,9 +65,8 @@ export function qualifyPreparedBooking(payload: Record<string, unknown>) {
       ],
       reasonCodes: [],
       reasonMessages: [],
-      policyVersions: {},
+      serviceAreaCodes: ["synthetic"],
       geometryVersionRefs: [],
-      serviceable: true,
     },
   };
   const order = {
