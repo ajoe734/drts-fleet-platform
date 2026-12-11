@@ -39,6 +39,9 @@ export interface EnterpriseBooking {
   availableActions: AvailableAction[];
 }
 
+// Test & demo-mode fixtures only. Live shell/home identity and quota must
+// come from verified session context and authoritative tenant APIs, never
+// from these static demo records.
 export const enterpriseTenant = {
   id: "10000000-0000-0000-0000-000000000201",
   name: "鴻碩科技",

@@ -12,12 +12,15 @@ import type {
   CrossAppResourceLink,
   DispatchOrderCommand,
   ReassignDispatchCommand,
+  TenantBillingProfile,
   TenantBookingListQuery,
   TenantBookingsPageRecord,
   TenantDashboardSummary,
   TenantPassengerRecord,
+  TenantQuotaSummary,
   TenantAddressRecord,
   TenantCostCenterRecord,
+  TenantUserRoleRecord,
   UpdateTenantBookingCommand,
 } from "@drts/contracts";
 import {
@@ -61,6 +64,35 @@ export interface EnterpriseBookingDirectory {
   passengers: TenantPassengerRecord[];
   addresses: TenantAddressRecord[];
   costCenters: TenantCostCenterRecord[];
+}
+
+export type EnterpriseShellIdentityStatus =
+  | "authenticated"
+  | "unauthenticated"
+  | "error";
+
+export type EnterpriseShellQuotaStatus = "ready" | "unavailable" | "error";
+
+export interface EnterpriseShellQuotaContext {
+  status: EnterpriseShellQuotaStatus;
+  usedRides: number | null;
+  limitRides: number | null;
+  periodKey: string | null;
+  enforcementMode?: "warn_only" | "require_approval" | "hard_block" | null;
+  costCenterWarningCount?: number | null;
+  source: "tenant_quota" | "dashboard_summary" | "none";
+}
+
+export interface EnterpriseShellSessionContext {
+  status: EnterpriseShellIdentityStatus;
+  tenantId: string | null;
+  tenantName: string | null;
+  userName: string | null;
+  userRole: string | null;
+  userEmail?: string | null;
+  actorId?: string | null;
+  supportEmail?: string | null;
+  quota: EnterpriseShellQuotaContext;
 }
 
 export class EnterpriseDispatchTenantClient {
@@ -109,6 +141,22 @@ export class EnterpriseDispatchTenantClient {
 
   async getDashboardSummary(): Promise<TenantDashboardSummary> {
     return this.client.getTenantDashboardSummary();
+  }
+
+  async getQuotaSummary(): Promise<TenantQuotaSummary> {
+    return this.client.getTenantQuotaSummary();
+  }
+
+  async getBillingProfile(): Promise<TenantBillingProfile> {
+    return this.client.getBillingProfile();
+  }
+
+  async listUsers(): Promise<TenantUserRoleRecord[]> {
+    const response = await this.client.listTenantUsers();
+    if (Array.isArray(response)) {
+      return response;
+    }
+    return Array.isArray(response?.items) ? response.items : [];
   }
 
   async listBookings(): Promise<BookingRecord[]> {
