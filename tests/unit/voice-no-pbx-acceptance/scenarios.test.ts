@@ -1,4 +1,6 @@
 import {
+  computeVoiceToolRegistryHash,
+  VOICE_TOOL_CONTRACT_VERSION,
   voiceAgentToolArgsSchemas,
   type GeocodeCandidate,
   type PreparedProposal,
@@ -38,6 +40,11 @@ function record(caseId: string, probe: string, observations: unknown) {
     JSON.stringify(observations, null, 2) + "\n",
   );
 }
+
+record("contract", "metadata", {
+  registryHash: computeVoiceToolRegistryHash(),
+  toolContractVersion: VOICE_TOOL_CONTRACT_VERSION,
+});
 
 function context(
   voiceSessionId = "fixture-session-a",

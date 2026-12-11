@@ -13,12 +13,13 @@ Python 3 and `jsonschema` (local check used 4.10.3):
 ```bash
 CANDIDATE_SHA=$(git rev-parse HEAD)
 export CANDIDATE_SHA
-timeout 150s pnpm exec tsx tests/unit/voice-no-pbx-acceptance/run.ts
+timeout 150s node --experimental-strip-types tests/unit/voice-no-pbx-acceptance/run.mjs
 timeout 90s pnpm exec eslint tests/unit/voice-no-pbx-acceptance --max-warnings=0
+timeout 120s pnpm exec tsc -p tests/unit/voice-no-pbx-acceptance/tsconfig.json --noEmit
 timeout 60s pnpm exec prettier --check tests/unit/voice-no-pbx-acceptance tests/fixtures/voice-no-pbx-acceptance
 ```
 
-The runner has its own 120-second test timeout, writes only this run's small delta
+The runner uses GNU timeout (120 seconds, kill-after 5 seconds for the test process group), writes only this run's small delta
 under `.local/voice-no-pbx-acceptance/<full-SHA>-<timestamp>/`, and prints that path.
 It rejects dirty checkouts and a `CANDIDATE_SHA` different from HEAD. It executes
 the four new scenario assertions, two report guard tests, and the existing
@@ -52,6 +53,9 @@ language strata are insufficient and Taiwanese output is unevaluated. Required
 integer incident fields are zero placeholders, not measured hosted safety claims.
 Missing/skipped/incomplete tests, regression failure, timeout or missing artifacts
 cannot create a full-case pass. No D2/real DB artifact ingestion is implemented.
+If test import fails before the real registry metadata is available, the runner
+emits all three cases as `not_run` and explains why no schema-valid cohort report
+can be produced; it never invents a registry hash.
 
 ## Scope and verification ledger (§0.7)
 
@@ -74,6 +78,9 @@ The initial affected regression run completed **9 files / 75 tests passed**, exi
 candidate runner reruns these checks and records the authoritative same-SHA
 results in its manifest; earlier runs do not substitute for it. No product
 behavior was changed, so old-fails/new-passes product reproduction is not claimed.
+The full root `tsc -p tsconfig.json --noEmit --incremental false` hit its
+180-second timeout (exit 124, no diagnostics); it is unverified locally and
+does not count as pass. Candidate CI remains required.
 
 ## F4 handoff to existing D2 harness (#3752)
 

@@ -3,18 +3,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  computeVoiceToolRegistryHash,
-  VOICE_TOOL_CONTRACT_VERSION,
-} from "@drts/contracts";
-import canonical from "../../fixtures/voice-customer-service/cases-86.json";
-import { buildReports, type VitestResult } from "./report";
+import canonical from "../../fixtures/voice-customer-service/cases-86.json" with { type: "json" };
+import { buildReports } from "./report.ts";
 
 // Repo checks only: never starts servers, DBs, browsers, or provider sessions.
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 process.chdir(root);
-const git = (...args: string[]) =>
-  execFileSync("git", args, { encoding: "utf8" }).trim();
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const candidateSha = git("rev-parse", "HEAD");
 if (process.env.CANDIDATE_SHA && process.env.CANDIDATE_SHA !== candidateSha) {
   throw new Error("candidate_sha_does_not_match_checkout");
@@ -42,9 +37,10 @@ const command = [
   "--reporter=json",
   `--outputFile=${jsonPath}`,
 ];
-const run = spawnSync("pnpm", command, {
+const boundedCommand = ["--kill-after=5s", "120s", "pnpm", ...command];
+const run = spawnSync("timeout", boundedCommand, {
   encoding: "utf8",
-  timeout: 120000,
+  timeout: 135000,
   killSignal: "SIGKILL",
   env: { ...process.env, VOICE_NO_PBX_EVIDENCE_DIR: observations },
   maxBuffer: 4 * 1024 * 1024,
@@ -53,13 +49,13 @@ writeFileSync(
   path.join(output, "vitest.log"),
   (run.stdout ?? "") + (run.stderr ?? ""),
 );
-let vitest: VitestResult | null = null;
+let vitest = null;
 try {
-  vitest = JSON.parse(readFileSync(jsonPath, "utf8")) as VitestResult;
+  vitest = JSON.parse(readFileSync(jsonPath, "utf8"));
 } catch {
   /* timeout/crash: no pass */
 }
-const artifact = (filename: string) => {
+const artifact = (filename) => {
   const bytes = readFileSync(filename);
   return {
     path: path.relative(root, filename),
@@ -78,11 +74,68 @@ const sources = [
   ...observationFiles,
 ];
 if (vitest) sources.push(jsonPath);
+let metadata;
+try {
+  metadata = JSON.parse(
+    readFileSync(path.join(observations, "contract-metadata.json"), "utf8"),
+  );
+} catch {
+  // Import failure/timeout before registry metadata: don't invent a registry
+  // hash just to satisfy the cohort schema. Still emit every case and reason.
+  const reason =
+    "not_run: registry_metadata_unavailable; no schema-valid cohort report can be attributed to the candidate";
+  writeFileSync(
+    path.join(output, "case-results.json"),
+    JSON.stringify(
+      canonical.cases
+        .filter((c) => ["VA-C07", "VA-G08", "VA-G11"].includes(c.case_id))
+        .map((c) => ({
+          ...c,
+          candidate_sha: candidateSha,
+          evidence_class: "contract_unit",
+          evidence_level: "D1_contract_unit",
+          contract_status: "not_run",
+          full_case_status: "not_run",
+          reason,
+          full_acceptance_pass_credit: false,
+          sources: sources.map(artifact),
+        })),
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFileSync(
+    path.join(output, "manifest.json"),
+    JSON.stringify(
+      {
+        candidate_sha: candidateSha,
+        executed_at: executedAt,
+        command: ["timeout", ...boundedCommand],
+        test_exit_code: run.status,
+        test_signal: run.signal,
+        test_error: run.error?.code ?? null,
+        cohort_report: null,
+        reason,
+        full_case_pass_count: 0,
+        hosted_run: null,
+        hosted_job: null,
+        hosted_artifact: null,
+        sources: sources.map(artifact),
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  console.log(
+    JSON.stringify({ candidate_sha: candidateSha, evidence: relative, reason }),
+  );
+  process.exit(1);
+}
 const reports = buildReports({
   candidateSha,
   executedAt,
-  registryHash: computeVoiceToolRegistryHash(),
-  toolContractVersion: VOICE_TOOL_CONTRACT_VERSION,
+  registryHash: metadata.registryHash,
+  toolContractVersion: metadata.toolContractVersion,
   exitCode: run.status,
   vitest,
   canonicalCases: canonical.cases,
@@ -91,7 +144,7 @@ const reports = buildReports({
 for (const [name, data] of [
   ["case-results.json", reports.cases],
   ["cohort-report.json", reports.cohort],
-] as const) {
+]) {
   writeFileSync(path.join(output, name), JSON.stringify(data, null, 2) + "\n");
 }
 // Use the existing strict schema unchanged, including date-time validation.
@@ -122,7 +175,7 @@ writeFileSync(
       synthetic: true,
       evidence_class: "contract_unit",
       timeout_ms: 120000,
-      command: ["pnpm", ...command],
+      command: ["timeout", ...boundedCommand],
       test_exit_code: run.status,
       test_signal: run.signal,
       test_error: run.error?.code ?? null,

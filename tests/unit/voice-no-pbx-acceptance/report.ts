@@ -1,4 +1,4 @@
-import cohortSchema from "../../fixtures/voice-customer-service/cohort-report.schema.json";
+import cohortSchema from "../../fixtures/voice-customer-service/cohort-report.schema.json" with { type: "json" };
 
 export const caseTestCounts = {
   "VA-C07": 1,
