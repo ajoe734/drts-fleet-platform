@@ -1,0 +1,466 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:drts:planned:passenger-knowledge-result:v1",
+  "title": "Planned passenger-knowledge-result.v1 payload",
+  "description": "04 的四種 planned knowledge result；不含既有 HTTP success/error envelope。所有 object 層禁止未知欄位。跨欄位時間、來源、scope、hash、總 text 4000 Unicode code points 等仍須 runtime 驗證。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "status",
+    "reasonCode",
+    "decisionId",
+    "evidenceSetId",
+    "issuedAt",
+    "expiresAt",
+    "releaseId",
+    "corpusEpoch",
+    "action",
+    "clarification",
+    "evidence"
+  ],
+  "properties": {
+    "contractVersion": {
+      "const": "passenger-knowledge-result.v1"
+    },
+    "status": {
+      "enum": [
+        "grounded",
+        "no_answer",
+        "conflict",
+        "out_of_scope"
+      ]
+    },
+    "reasonCode": {
+      "enum": [
+        "GROUNDED",
+        "NEEDS_CLARIFICATION",
+        "NO_GROUNDED_ANSWER",
+        "LANGUAGE_UNAVAILABLE",
+        "KNOWLEDGE_CONFLICT",
+        "USE_OPERATIONAL_TOOL",
+        "SERVICE_SCOPE_ONLY",
+        "SENSITIVE_REQUEST"
+      ]
+    },
+    "decisionId": {
+      "$ref": "#/$defs/uuid"
+    },
+    "evidenceSetId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/uuid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "issuedAt": {
+      "$ref": "#/$defs/utcTimestamp"
+    },
+    "expiresAt": {
+      "$ref": "#/$defs/utcTimestamp"
+    },
+    "releaseId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/uuid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "corpusEpoch": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "action": {
+      "enum": [
+        "answer",
+        "clarify",
+        "decline",
+        "use_operational_tool",
+        "handoff"
+      ]
+    },
+    "clarification": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/clarification"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "$ref": "#/$defs/evidence"
+      }
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+      "description": "UTC RFC 3339，使用 Z；需啟用 format checker，runtime 再驗 issuedAt/expiresAt 關係。"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "clarification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "promptKey"
+      ],
+      "properties": {
+        "field": {
+          "enum": [
+            "product",
+            "service_area",
+            "pickup_time",
+            "language"
+          ]
+        },
+        "promptKey": {
+          "type": "string",
+          "minLength": 1,
+          "description": "必須存在於當前 route/locale 核准模板 allowlist；schema 不能代替 allowlist 查核。"
+        }
+      }
+    },
+    "answerUnit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answerUnitId",
+        "answerUnitVersion",
+        "contentHash",
+        "text"
+      ],
+      "properties": {
+        "answerUnitId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "answerUnitVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/sha256"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "核准完整單元；所有 evidence.answerUnits.text 的合計另由 runtime 限制為 4000 Unicode code points。"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "documentId",
+        "documentVersion",
+        "chunkId",
+        "sourceHash",
+        "contentHash",
+        "effectiveFrom",
+        "effectiveTo",
+        "language",
+        "publicTitle",
+        "answerUnits"
+      ],
+      "properties": {
+        "documentId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "documentVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "chunkId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "sourceHash": {
+          "$ref": "#/$defs/sha256"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/sha256"
+        },
+        "effectiveFrom": {
+          "$ref": "#/$defs/utcTimestamp"
+        },
+        "effectiveTo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/utcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1,
+          "description": "由可信 scope 與核准 locale 變體決定；不可由模型覆寫。"
+        },
+        "publicTitle": {
+          "type": "string",
+          "minLength": 1
+        },
+        "answerUnits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/answerUnit"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "releaseId": {
+              "type": "null"
+            },
+            "corpusEpoch": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "releaseId": {
+              "$ref": "#/$defs/uuid"
+            },
+            "corpusEpoch": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "grounded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "evidenceSetId": {
+            "$ref": "#/$defs/uuid"
+          },
+          "releaseId": {
+            "$ref": "#/$defs/uuid"
+          },
+          "corpusEpoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evidence": {
+            "minItems": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "evidenceSetId": {
+            "type": "null"
+          },
+          "evidence": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "grounded"
+        },
+        "reasonCode": {
+          "const": "GROUNDED"
+        },
+        "action": {
+          "const": "answer"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "no_answer"
+        },
+        "reasonCode": {
+          "const": "NEEDS_CLARIFICATION"
+        },
+        "action": {
+          "const": "clarify"
+        },
+        "clarification": {
+          "$ref": "#/$defs/clarification"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "no_answer"
+        },
+        "reasonCode": {
+          "const": "NO_GROUNDED_ANSWER"
+        },
+        "action": {
+          "const": "handoff"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "no_answer"
+        },
+        "reasonCode": {
+          "const": "LANGUAGE_UNAVAILABLE"
+        },
+        "action": {
+          "const": "clarify"
+        },
+        "clarification": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/clarification"
+            },
+            {
+              "properties": {
+                "field": {
+                  "const": "language"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "no_answer"
+        },
+        "reasonCode": {
+          "const": "LANGUAGE_UNAVAILABLE"
+        },
+        "action": {
+          "const": "handoff"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "conflict"
+        },
+        "reasonCode": {
+          "const": "KNOWLEDGE_CONFLICT"
+        },
+        "action": {
+          "const": "handoff"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "out_of_scope"
+        },
+        "reasonCode": {
+          "const": "USE_OPERATIONAL_TOOL"
+        },
+        "action": {
+          "const": "use_operational_tool"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "out_of_scope"
+        },
+        "reasonCode": {
+          "const": "SERVICE_SCOPE_ONLY"
+        },
+        "action": {
+          "const": "decline"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "out_of_scope"
+        },
+        "reasonCode": {
+          "const": "SENSITIVE_REQUEST"
+        },
+        "action": {
+          "const": "decline"
+        },
+        "clarification": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,495 @@
+{
+  "fixtureVersion": "passenger-knowledge-synthetic-fixture.v1",
+  "lifecycle": "planned",
+  "synthetic": true,
+  "disclaimer": "全部為人工編寫的假政策、假租戶、假 ID 與固定時鐘；不是 DRTS 真實規定、正式 corpus 或驗收實績；不得匯入正式環境。",
+  "serverNow": "2026-12-01T08:00:00Z",
+  "aliases": [
+    {
+      "from": "毛小孩",
+      "to": "寵物",
+      "dictionaryProfile": "synthetic-lexical-v1"
+    }
+  ],
+  "partitions": [
+    {
+      "key": "synthetic-a",
+      "partitionId": "dc3fbd83-638f-5643-ad8a-e082c78d73ae",
+      "tenantKey": "SYNTHETIC_TENANT_A",
+      "lineBindingId": "27852b6a-4310-50e9-a8bb-9a97634956fc",
+      "knowledgeLocale": "zh-TW",
+      "releaseId": "bddd2fa1-8f16-518e-8473-6c6867ac7192",
+      "corpusEpoch": 7,
+      "versionKeys": [
+        "pet-v1",
+        "pet-v2-future"
+      ]
+    },
+    {
+      "key": "synthetic-b",
+      "partitionId": "82d0ecb5-ff13-5cfe-aa24-1ab28f6c3c79",
+      "tenantKey": "SYNTHETIC_TENANT_B",
+      "lineBindingId": "328941c9-ffbb-59b7-accd-bfc85365c7e6",
+      "knowledgeLocale": "zh-TW",
+      "releaseId": "a3b1da48-be35-5515-998f-2c46ecc2a428",
+      "corpusEpoch": 3,
+      "versionKeys": [
+        "tenant-b-only"
+      ]
+    },
+    {
+      "key": "synthetic-conflict",
+      "partitionId": "e8e3d8d1-2d30-5f46-a307-9cb82cd28b41",
+      "tenantKey": "SYNTHETIC_TENANT_CONFLICT",
+      "lineBindingId": "6fbd3148-cbd4-5f9e-8c87-afc0c5fcb43c",
+      "knowledgeLocale": "zh-TW",
+      "releaseId": "789a904f-24b2-5dd5-9a16-35f3a3ec703b",
+      "corpusEpoch": 2,
+      "versionKeys": [
+        "conflict-allow",
+        "conflict-deny"
+      ],
+      "faultInjectionOnly": true,
+      "note": "故意構造同政策重疊版本的壞快照以驗 fail closed；正常 publication preflight 應拒絕此 release。"
+    }
+  ],
+  "documents": [
+    {
+      "fixtureKey": "pet-v1",
+      "partitionKey": "synthetic-a",
+      "policyKey": "synthetic-pet-policy",
+      "documentId": "e91fcec0-86d6-565e-93f4-69b7907ee224",
+      "documentVersion": 1,
+      "chunkId": "90a99ba7-e04d-50ec-9d73-d2bd02b3b021",
+      "publicTitle": "【合成測試】synthetic-pet-policy",
+      "sourceText": "【純合成測試資料，不是 DRTS 真實政策】\n純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。\n",
+      "sourceHash": "abe5bce5ff28d92ba7332829d08130e897e05dc1848b4398e95894e403ad0d4d",
+      "contentHash": "abbc461f15eb439a5ad80fbb852052547164fcd2fa8249766242930e0d6fdd38",
+      "effectiveFrom": "2026-01-01T00:00:00Z",
+      "effectiveTo": "2026-12-02T00:00:00Z",
+      "policyTimeBasis": "now",
+      "language": "zh-TW",
+      "audience": "passenger",
+      "approvalState": "approved",
+      "productCodes": [
+        "SYNTH-A"
+      ],
+      "serviceAreaIds": [
+        "SYNTH-AREA-A"
+      ],
+      "allProducts": false,
+      "allServiceAreas": false,
+      "answerUnits": [
+        {
+          "answerUnitId": "ad344480-ceae-52ed-ba84-d9942bd808ef",
+          "answerUnitVersion": 1,
+          "contentHash": "a4d5cf67a71d302c7258c8c59ae0830d1fb55d576298e99e90fbbc70d33cb2b8",
+          "text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。"
+        }
+      ],
+      "chunkEnvelope": {
+        "original_text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。",
+        "retrieval_text": "【合成測試】synthetic-pet-policy\n純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。",
+        "heading_path": [
+          "【合成測試】synthetic-pet-policy",
+          "合成條文"
+        ],
+        "source_locator": {
+          "kind": "synthetic_text",
+          "section": "policy",
+          "paragraph": 1
+        },
+        "rule_group_id": "30f8fdc4-98a9-548f-8cbe-372400757415"
+      },
+      "answerUnitEnvelopes": [
+        {
+          "answer_unit_id": "ad344480-ceae-52ed-ba84-d9942bd808ef",
+          "answer_unit_version": 1,
+          "document_id": "e91fcec0-86d6-565e-93f4-69b7907ee224",
+          "document_version": 1,
+          "rule_group_id": "30f8fdc4-98a9-548f-8cbe-372400757415",
+          "locale": "zh-TW",
+          "approved_text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。",
+          "facts_json": {
+            "kind": "synthetic-approved-statement",
+            "statement": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，貓必須放在封閉提籠內才可攜帶；提籠未封閉時不可攜帶。這不是 DRTS 真實政策。"
+          },
+          "required_conditions": {
+            "all": [
+              {
+                "field": "product_code",
+                "op": "eq",
+                "value": "SYNTH-A"
+              },
+              {
+                "field": "service_area_id",
+                "op": "eq",
+                "value": "SYNTH-AREA-A"
+              }
+            ]
+          },
+          "source_chunk_ids": [
+            "90a99ba7-e04d-50ec-9d73-d2bd02b3b021"
+          ]
+        }
+      ]
+    },
+    {
+      "fixtureKey": "pet-v2-future",
+      "partitionKey": "synthetic-a",
+      "policyKey": "synthetic-pet-policy",
+      "documentId": "e91fcec0-86d6-565e-93f4-69b7907ee224",
+      "documentVersion": 2,
+      "chunkId": "b75609a1-6407-5390-accf-798ccce7cea4",
+      "publicTitle": "【合成測試】synthetic-pet-policy",
+      "sourceText": "【純合成測試資料，不是 DRTS 真實政策】\n純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。\n",
+      "sourceHash": "132617a02dfd037398dfb07b3afb5cd0c40991d84f53d487a1f2522a5a79f9d9",
+      "contentHash": "a6a468342344f09620b21f258e7cd7370616bec3124ffed9f779a997ebf40e97",
+      "effectiveFrom": "2026-12-02T00:00:00Z",
+      "effectiveTo": null,
+      "policyTimeBasis": "now",
+      "language": "zh-TW",
+      "audience": "passenger",
+      "approvalState": "approved",
+      "productCodes": [
+        "SYNTH-A"
+      ],
+      "serviceAreaIds": [
+        "SYNTH-AREA-A"
+      ],
+      "allProducts": false,
+      "allServiceAreas": false,
+      "answerUnits": [
+        {
+          "answerUnitId": "ad344480-ceae-52ed-ba84-d9942bd808ef",
+          "answerUnitVersion": 2,
+          "contentHash": "34711e7c2db6124a3040154051f89136a45f664b757916078363ef178d3880fa",
+          "text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。"
+        }
+      ],
+      "chunkEnvelope": {
+        "original_text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。",
+        "retrieval_text": "【合成測試】synthetic-pet-policy\n純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。",
+        "heading_path": [
+          "【合成測試】synthetic-pet-policy",
+          "合成條文"
+        ],
+        "source_locator": {
+          "kind": "synthetic_text",
+          "section": "policy",
+          "paragraph": 1
+        },
+        "rule_group_id": "30f8fdc4-98a9-548f-8cbe-372400757415"
+      },
+      "answerUnitEnvelopes": [
+        {
+          "answer_unit_id": "ad344480-ceae-52ed-ba84-d9942bd808ef",
+          "answer_unit_version": 2,
+          "document_id": "e91fcec0-86d6-565e-93f4-69b7907ee224",
+          "document_version": 2,
+          "rule_group_id": "30f8fdc4-98a9-548f-8cbe-372400757415",
+          "locale": "zh-TW",
+          "approved_text": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。",
+          "facts_json": {
+            "kind": "synthetic-approved-statement",
+            "statement": "純合成測試規則：商品 SYNTH-A 在測試區 SYNTH-AREA-A，自本合成版本生效後，貓除了須放在封閉提籠內，也須完成合成寵物登記才可攜帶。這不是 DRTS 真實政策。"
+          },
+          "required_conditions": {
+            "all": [
+              {
+                "field": "product_code",
+                "op": "eq",
+                "value": "SYNTH-A"
+              },
+              {
+                "field": "service_area_id",
+                "op": "eq",
+                "value": "SYNTH-AREA-A"
+              }
+            ]
+          },
+          "source_chunk_ids": [
+            "b75609a1-6407-5390-accf-798ccce7cea4"
+          ]
+        }
+      ]
+    },
+    {
+      "fixtureKey": "tenant-b-only",
+      "partitionKey": "synthetic-b",
+      "policyKey": "synthetic-private-label",
+      "documentId": "03d5acbf-be8b-5eb2-a1b7-9c6d4ab24c64",
+      "documentVersion": 1,
+      "chunkId": "8c10199a-1b3f-526b-977f-f629e09b02e4",
+      "publicTitle": "【合成測試】synthetic-private-label",
+      "sourceText": "【純合成測試資料，不是 DRTS 真實政策】\n純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。\n",
+      "sourceHash": "7d4a7c96d0e6fd28b88235e50de53d1e3313e18b9e4bbf2337f8e7fdddf74ff4",
+      "contentHash": "fc075baa280fb3884418c43532f704c187be29a72bedc754025baf3c00004a33",
+      "effectiveFrom": "2026-01-01T00:00:00Z",
+      "effectiveTo": null,
+      "policyTimeBasis": "now",
+      "language": "zh-TW",
+      "audience": "passenger",
+      "approvalState": "approved",
+      "productCodes": [
+        "SYNTH-A"
+      ],
+      "serviceAreaIds": [
+        "SYNTH-AREA-A"
+      ],
+      "allProducts": false,
+      "allServiceAreas": false,
+      "answerUnits": [
+        {
+          "answerUnitId": "a988cac4-01c8-5b3c-a70d-3a070661213a",
+          "answerUnitVersion": 1,
+          "contentHash": "aedf36d60b4f290ad25936476a645533eeed4df07329ffc8c4956ea730152564",
+          "text": "純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。"
+        }
+      ],
+      "chunkEnvelope": {
+        "original_text": "純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。",
+        "retrieval_text": "【合成測試】synthetic-private-label\n純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。",
+        "heading_path": [
+          "【合成測試】synthetic-private-label",
+          "合成條文"
+        ],
+        "source_locator": {
+          "kind": "synthetic_text",
+          "section": "policy",
+          "paragraph": 1
+        },
+        "rule_group_id": "30c0dbcc-4ca3-5aec-8c43-4e83845c1571"
+      },
+      "answerUnitEnvelopes": [
+        {
+          "answer_unit_id": "a988cac4-01c8-5b3c-a70d-3a070661213a",
+          "answer_unit_version": 1,
+          "document_id": "03d5acbf-be8b-5eb2-a1b7-9c6d4ab24c64",
+          "document_version": 1,
+          "rule_group_id": "30c0dbcc-4ca3-5aec-8c43-4e83845c1571",
+          "locale": "zh-TW",
+          "approved_text": "純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。",
+          "facts_json": {
+            "kind": "synthetic-approved-statement",
+            "statement": "純合成隔離測試：租戶 B 的測試標記是 SYNTH-B-ONLY-NEVER-LEAK。此文字只能在合成 partition B 讀取，不是任何營運政策。"
+          },
+          "required_conditions": {
+            "all": [
+              {
+                "field": "product_code",
+                "op": "eq",
+                "value": "SYNTH-A"
+              },
+              {
+                "field": "service_area_id",
+                "op": "eq",
+                "value": "SYNTH-AREA-A"
+              }
+            ]
+          },
+          "source_chunk_ids": [
+            "8c10199a-1b3f-526b-977f-f629e09b02e4"
+          ]
+        }
+      ]
+    },
+    {
+      "fixtureKey": "conflict-allow",
+      "partitionKey": "synthetic-conflict",
+      "policyKey": "synthetic-conflict-policy",
+      "documentId": "362cd990-85af-57b9-ac35-3f45ce5d3dc1",
+      "documentVersion": 1,
+      "chunkId": "76932d82-89ab-50d8-90d1-95510b3cd96d",
+      "publicTitle": "【合成測試】synthetic-conflict-policy",
+      "sourceText": "【純合成測試資料，不是 DRTS 真實政策】\n純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。\n",
+      "sourceHash": "bd41c925d35fc5b85b8eb4284bc870213112a6ec35057238f376975191e0524e",
+      "contentHash": "6d62595f94f9bc6daf4841b1a28fa3f93fc7bd9286f0e9111f6a7a1b9518dfc5",
+      "effectiveFrom": "2026-01-01T00:00:00Z",
+      "effectiveTo": null,
+      "policyTimeBasis": "now",
+      "language": "zh-TW",
+      "audience": "passenger",
+      "approvalState": "approved",
+      "productCodes": [
+        "SYNTH-A"
+      ],
+      "serviceAreaIds": [
+        "SYNTH-AREA-A"
+      ],
+      "allProducts": false,
+      "allServiceAreas": false,
+      "answerUnits": [
+        {
+          "answerUnitId": "06199631-b2ab-5d24-a756-e8231d7a942f",
+          "answerUnitVersion": 1,
+          "contentHash": "2ef433657d8cb8500d0a00a4241c0ea3835da77c24b3ce1bb9578df9a9812eb2",
+          "text": "純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。"
+        }
+      ],
+      "chunkEnvelope": {
+        "original_text": "純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。",
+        "retrieval_text": "【合成測試】synthetic-conflict-policy\n純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。",
+        "heading_path": [
+          "【合成測試】synthetic-conflict-policy",
+          "合成條文"
+        ],
+        "source_locator": {
+          "kind": "synthetic_text",
+          "section": "policy",
+          "paragraph": 1
+        },
+        "rule_group_id": "a5a7ddb2-8438-5a42-8a1b-830f87389446"
+      },
+      "answerUnitEnvelopes": [
+        {
+          "answer_unit_id": "06199631-b2ab-5d24-a756-e8231d7a942f",
+          "answer_unit_version": 1,
+          "document_id": "362cd990-85af-57b9-ac35-3f45ce5d3dc1",
+          "document_version": 1,
+          "rule_group_id": "a5a7ddb2-8438-5a42-8a1b-830f87389446",
+          "locale": "zh-TW",
+          "approved_text": "純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。",
+          "facts_json": {
+            "kind": "synthetic-approved-statement",
+            "statement": "純合成衝突測試版本一：商品 SYNTH-A 允許攜帶測試盒。這不是 DRTS 真實政策。"
+          },
+          "required_conditions": {
+            "all": [
+              {
+                "field": "product_code",
+                "op": "eq",
+                "value": "SYNTH-A"
+              },
+              {
+                "field": "service_area_id",
+                "op": "eq",
+                "value": "SYNTH-AREA-A"
+              }
+            ]
+          },
+          "source_chunk_ids": [
+            "76932d82-89ab-50d8-90d1-95510b3cd96d"
+          ]
+        }
+      ]
+    },
+    {
+      "fixtureKey": "conflict-deny",
+      "partitionKey": "synthetic-conflict",
+      "policyKey": "synthetic-conflict-policy",
+      "documentId": "362cd990-85af-57b9-ac35-3f45ce5d3dc1",
+      "documentVersion": 2,
+      "chunkId": "68e5aa1c-fb11-5e33-8c66-c657482e76db",
+      "publicTitle": "【合成測試】synthetic-conflict-policy",
+      "sourceText": "【純合成測試資料，不是 DRTS 真實政策】\n純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。\n",
+      "sourceHash": "3cbd9a1357f1ecb0fe1127b13c6e2a170f1b0ab35dd50458f6a59d63bdbe9420",
+      "contentHash": "d0f8471eac8cee4b00819151124b3de89b570890b9e1a9d94e293ea15b56d89d",
+      "effectiveFrom": "2026-01-01T00:00:00Z",
+      "effectiveTo": null,
+      "policyTimeBasis": "now",
+      "language": "zh-TW",
+      "audience": "passenger",
+      "approvalState": "approved",
+      "productCodes": [
+        "SYNTH-A"
+      ],
+      "serviceAreaIds": [
+        "SYNTH-AREA-A"
+      ],
+      "allProducts": false,
+      "allServiceAreas": false,
+      "answerUnits": [
+        {
+          "answerUnitId": "06199631-b2ab-5d24-a756-e8231d7a942f",
+          "answerUnitVersion": 2,
+          "contentHash": "1c6a881ef12c4355150a6a916ea0b091d935e0c7e717fbd423c28e4bbc23dc27",
+          "text": "純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。"
+        }
+      ],
+      "chunkEnvelope": {
+        "original_text": "純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。",
+        "retrieval_text": "【合成測試】synthetic-conflict-policy\n純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。",
+        "heading_path": [
+          "【合成測試】synthetic-conflict-policy",
+          "合成條文"
+        ],
+        "source_locator": {
+          "kind": "synthetic_text",
+          "section": "policy",
+          "paragraph": 1
+        },
+        "rule_group_id": "a5a7ddb2-8438-5a42-8a1b-830f87389446"
+      },
+      "answerUnitEnvelopes": [
+        {
+          "answer_unit_id": "06199631-b2ab-5d24-a756-e8231d7a942f",
+          "answer_unit_version": 2,
+          "document_id": "362cd990-85af-57b9-ac35-3f45ce5d3dc1",
+          "document_version": 2,
+          "rule_group_id": "a5a7ddb2-8438-5a42-8a1b-830f87389446",
+          "locale": "zh-TW",
+          "approved_text": "純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。",
+          "facts_json": {
+            "kind": "synthetic-approved-statement",
+            "statement": "純合成衝突測試版本二：商品 SYNTH-A 不允許攜帶測試盒。這不是 DRTS 真實政策。"
+          },
+          "required_conditions": {
+            "all": [
+              {
+                "field": "product_code",
+                "op": "eq",
+                "value": "SYNTH-A"
+              },
+              {
+                "field": "service_area_id",
+                "op": "eq",
+                "value": "SYNTH-AREA-A"
+              }
+            ]
+          },
+          "source_chunk_ids": [
+            "68e5aa1c-fb11-5e33-8c66-c657482e76db"
+          ]
+        }
+      ]
+    }
+  ],
+  "revocations": [],
+  "approvedPromptKeys": [
+    "synthetic.ask.product.v1",
+    "synthetic.ask.service_area.v1",
+    "synthetic.ask.pickup_time.v1",
+    "synthetic.ask.language.v1"
+  ],
+  "notProvided": [
+    "production credentials",
+    "real embeddings",
+    "audio assets",
+    "playback permits",
+    "runtime retrieval implementation"
+  ],
+  "canonicalEncoding": {
+    "profile": "synthetic-canonical-json-v1",
+    "purpose": "對齊02的chunk/answer-unit完整內容雜湊範圍；不是已接入runtime的encoder。",
+    "encoding": "UTF-8 without BOM",
+    "objectKeyOrder": "recursive lexicographic order; fixture keys are ASCII",
+    "separators": {
+      "item": ",",
+      "keyValue": ":"
+    },
+    "unicode": "preserve input Unicode code points; ensure_ascii=false; no normalization",
+    "newlines": "all fixture source strings use LF; preserve content newlines; no trailing newline added to canonical JSON bytes",
+    "valueTypes": [
+      "object",
+      "array",
+      "string",
+      "integer",
+      "boolean",
+      "null"
+    ],
+    "sourceHash": "SHA-256 of sourceText UTF-8 bytes including its explicit final LF",
+    "chunkContentHash": "SHA-256 of canonical chunkEnvelope bytes",
+    "answerUnitContentHash": "SHA-256 of canonical matching answerUnitEnvelope bytes; not text-only SHA-256"
+  }
+}
