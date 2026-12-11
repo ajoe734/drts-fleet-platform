@@ -26,7 +26,9 @@ Owner Codex；reviewer Claude2；2026-12-11。此為原 task 的首份 evidence�
 
 ## 本輪檢查
 
-只做文件與引用核對，不增加鏡像 unit tests，不啟動本 VM runtime。提交前執行 `git diff --check`，檢查只寫 allowlist 的兩份文件、八案集合／表格及相對 evidence link。結果及發布 checkpoint 由後續本節記錄。
+只做文件與引用核對，不增加鏡像 unit tests，不啟動本 VM runtime。`git diff --check HEAD^ HEAD` 退出0；Python 從 cases-86.json 選取 assigned owner 的集合，與設計表格八案比對，結果 `design case mapping: 8/8; evidence link resolves`，退出0。`git status --short` 為空。沒有啟動產品測試、CI、provider、Job 或背景檢查。
+
+首份設計 checkpoint `ad3b5117a` 已普通 non-force push 到同名 origin branch；本次補入檢查結果仍是設計 checkpoint，不是 final implementation candidate。PR 與最後 checkpoint 身分由 machine-truth blocker 訊息記錄。
 
 ## 設計審閱請求（不是 candidate handoff）
 
