@@ -47,7 +47,9 @@ function makeDeps(
 }
 
 function stubTwilioHttp(response: { status: number; json: unknown }) {
-  const fetchMock = vi.fn(async () => ({
+  const fetchMock = vi.fn<
+    (url: string, init?: RequestInit) => Promise<{ status: number; text: () => Promise<string> }>
+  >(async () => ({
     status: response.status,
     text: async () => JSON.stringify(response.json),
   }));
@@ -116,7 +118,7 @@ describe("createVoiceBookingResultDelivery (twilio mode)", () => {
     expect(url).toBe(
       `https://api.twilio.com/2010-04-01/Accounts/${VALID_ACCOUNT_SID}/Messages.json`,
     );
-    const form = new URLSearchParams(init.body as string);
+    const form = new URLSearchParams(init!.body as string);
     expect(form.get("To")).toBe("+886912345678");
     expect(form.get("From")).toBe(VALID_E164_FROM);
     const body = form.get("Body")!;
@@ -185,7 +187,7 @@ describe("createVoiceBookingResultDelivery (twilio mode)", () => {
     expect(result.status).toBe("delivered");
     expect(deps.findOrderById).not.toHaveBeenCalled();
     const [, init] = fetchMock.mock.calls[0]!;
-    const body = new URLSearchParams(init.body as string).get("Body")!;
+    const body = new URLSearchParams(init!.body as string).get("Body")!;
     expect(body).toContain("BOOKING_REQUIREMENTS_INVALID");
   });
 });
