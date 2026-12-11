@@ -24,7 +24,8 @@
  * §0.7): `voice.proposal`/`voice.confirmation` rows are hand-seeded via SQL
  * instead of driving `prepare_booking`/`present_confirmation` (those belong
  * to VoiceBookingDraftService/geo qualification, a different task's
- * surface). The real service-area evaluator qualifies the fixture stops. Real
+ * surface). The dispatch case supplies a test media-adapter receipt to the
+ * real recording finalizer. The service-area evaluator qualifies the stops. Real
  * `VoiceConfirmationService`, `VoiceBookingRepository`, `OwnedMobilityService`
  * /`OwnedMobilityRepository`, and `VoiceBookingCommandService` run unmocked
  * against real schema through `VoiceDomainToolPorts.executeToolCall`.
@@ -33,7 +34,7 @@
  * `UV_BOOKING_TEST_DATABASE_URL`. Skipped runs never constitute acceptance
  * evidence for this task.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
@@ -207,6 +208,34 @@ describe.skipIf(!connectionString)(
       commands,
       orders,
       dispatchExecutor,
+      undefined,
+      undefined,
+      {
+        async finalizeRecording({ scope }) {
+          if (!scope.legId) throw new Error("Missing test recorder leg");
+          const manifest = Buffer.from(JSON.stringify(scope));
+          const endedAt = new Date().toISOString();
+          return {
+            scope: { ...scope, legId: scope.legId },
+            recordingId: scope.recordingId,
+            manifestRef: {
+              objectKey: `test-recordings/${scope.recordingId}/manifest`,
+              objectVersion: "1",
+              checksum: createHash("sha256").update(manifest).digest("hex"),
+              byteLength: manifest.byteLength,
+              durableAt: endedAt,
+            },
+            coverage: {
+              startMs: 0,
+              endMs: 1000,
+              channels: ["inbound", "outbound"],
+              closedEventId: `test-closure-${scope.callId}`,
+              endedAt,
+            },
+            verifiedAt: endedAt,
+          };
+        },
+      },
     );
     const confirmation = new VoiceConfirmationService(
       repository,
@@ -483,6 +512,12 @@ describe.skipIf(!connectionString)(
       );
       expect(res.outcome).toBe("ok");
       expect(res.data.effect).toBe("create_booking");
+      const unrecorded = await service.getOrderForRead(
+        String(res.data.booking_ref),
+      );
+      expect(unrecorded?.recordingId).toBeNull();
+      expect(unrecorded?.complianceFlags).toContain("recording_pending");
+      expect(unrecorded?.complianceFlags).not.toContain("recording_bound");
       const c = await counts(proposal.intentId);
       expect(c.orders).toBe(1);
       expect(c.links).toBe(1);
@@ -492,6 +527,21 @@ describe.skipIf(!connectionString)(
 
     it("(c) create_booking writes a succeeded receipt and enqueues request_dispatch/notify_booking_result/publish_booking_audit in the same commit", async () => {
       const session = await seedSession();
+      const recordingId = `recording-${session.callId}`;
+      await repository.withTransaction((tx) =>
+        runner.enqueueWorkItem(tx, {
+          voiceSessionId: session.sid,
+          workType: "finalize_recording",
+          dedupeKey: `finalize_recording:ai:${session.callId}`,
+          payloadRef: JSON.stringify({ recordingId, legId: "test-caller-leg" }),
+        }),
+      );
+      expect(
+        await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
+      ).toMatchObject({
+        workType: "finalize_recording",
+        success: true,
+      });
       const proposal = await seedProposal(
         session,
         "create_booking",
@@ -506,6 +556,10 @@ describe.skipIf(!connectionString)(
       );
       expect(res.outcome).toBe("ok");
       const bookingRef = String(res.data.booking_ref);
+      const recorded = await service.getOrderForRead(bookingRef);
+      expect(recorded?.recordingId).toBe(recordingId);
+      expect(recorded?.complianceFlags).toContain("recording_bound");
+      expect(recorded?.complianceFlags).not.toContain("recording_pending");
 
       const receipt = await pool.query<{
         command_id: string;
