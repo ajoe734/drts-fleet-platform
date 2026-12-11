@@ -322,6 +322,7 @@ function makeStatefulDomainStack(options?: {
         );
         if (!hit) return { rows: [], rowCount: 0 };
         hit.state = "awaiting_answer";
+        hit.evidence = { armedAtInputEpoch: sessionRow.inputEpoch };
         hit.armedAfterPlaybackSeq = Number(params[2]);
         hit.playbackGeneration = Number(params[3]);
         return { rows: [{ confirmation_id: hit.confirmationId }], rowCount: 1 };
@@ -648,11 +649,15 @@ function makeStatefulDomainStack(options?: {
     events,
     paymentRefund,
     getSession: () => sessionRow,
+    recordCallerSpeech: () => {
+      sessionRow = { ...sessionRow, inputEpoch: sessionRow.inputEpoch + 1 };
+    },
     ctx: (executionRef: string, overrides?: Partial<TrustedExecutionContext>) => ({
       claims: makeClaims({ leaseEpoch: sessionRow.leaseEpoch }),
       trustedContext: makeTrustedCtx(executionRef, {
         leaseEpoch: sessionRow.leaseEpoch,
         sessionVersion: sessionRow.sessionVersion,
+        inputEpoch: sessionRow.inputEpoch,
         ...overrides,
       }),
       authorizedOrderIds: [...orders.keys()],
@@ -837,6 +842,7 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     });
     expect(armed).toBe(true);
 
+    h.recordCallerSpeech();
     const execConfirm1 = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
@@ -909,6 +915,7 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       playbackSequence: 2,
       playbackGeneration: 1,
     });
+    h.recordCallerSpeech();
     const execConfirm2b = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
@@ -984,6 +991,7 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       playbackSequence: 1,
       playbackGeneration: 1,
     });
+    overCeiling.recordCallerSpeech();
     const reviewConfirm = await overCeiling.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
@@ -1268,6 +1276,7 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       playbackSequence: 1,
       playbackGeneration: 1,
     });
+    h.recordCallerSpeech();
     const execCb = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
