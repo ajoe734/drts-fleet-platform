@@ -720,10 +720,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       upsertCallResourceLink,
       appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => ev),
     };
+    const confirmationTx = { query: vi.fn(async () => ({ rows: [] })) };
     const confirmation = {
       respondToProposalConfirmation: vi.fn(async (input) => {
         const p = proposals.get(input.proposalRef)!;
-        const out = await input.onConfirmed?.({}, p, "conf_1");
+        const out = await input.onConfirmed?.(confirmationTx, p, "conf_1");
         return {
           ok: true as const,
           status: "accepted" as const,

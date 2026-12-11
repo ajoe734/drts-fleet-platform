@@ -494,6 +494,50 @@ describe.skipIf(!connectionString)(
       });
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
+    it.each([
+      { active: false },
+      { timing: "reservation" as const },
+    ])("rechecks the current product at confirmation: %j", async (patch) => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const ref = await prepare(ports, session);
+      const product = products.getRuntimeServiceProductByType("taxi_realtime")!;
+      products.updateServiceProduct(product.serviceProductId, patch);
+      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
+      });
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("rechecks the runtime policy window at confirmation", async () => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const ref = await prepare(ports, session);
+      products.upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        active: true,
+        effectiveFrom: "2026-01-01T00:00:00.000Z",
+        effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+      });
+      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+        code: "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED",
+      });
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("rejects location evidence that expires after prepare", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session);
+      await pool.query(
+        `UPDATE voice.location_task SET expires_at=now()-interval '1 second'
+         WHERE voice_session_id=$1 AND location_ref=$2`,
+        [session.voiceSessionId, session.pickupRef],
+      );
+      const result = await confirm(ports, session, ref);
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("LOCATION_AMBIGUOUS");
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
     it("on_demand to scheduled plus an out-of-area pickup rejects and preserves the original qualification", async () => {
       const session = await normalSession();
       const { ports } = makePorts();
@@ -606,6 +650,23 @@ describe.skipIf(!connectionString)(
       expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
       expect(result.data.receipt_status).not.toBe("succeeded");
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+      const state = await pool.query<{
+        proposal_status: string;
+        confirmation_state: string;
+        confirmed_at: Date | null;
+      }>(
+        `SELECT p.status AS proposal_status, c.state AS confirmation_state, c.confirmed_at
+         FROM voice.proposal p JOIN voice.confirmation c USING(proposal_id)
+         WHERE p.voice_session_id=$1`,
+        [session.voiceSessionId],
+      );
+      expect(state.rows).toEqual([
+        {
+          proposal_status: "awaiting_confirmation",
+          confirmation_state: "awaiting_answer",
+          confirmed_at: null,
+        },
+      ]);
     });
 
     it("rejects prepare_booking with LOCATION_AMBIGUOUS when the real resolve_location row is needs_input", async () => {

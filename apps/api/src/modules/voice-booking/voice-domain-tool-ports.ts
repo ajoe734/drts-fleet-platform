@@ -2337,17 +2337,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
+      const [pickupRef, dropoffRef] = proposal.locationEvidenceRefs;
+      if (!pickupRef || !dropoffRef)
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message: "Pickup and dropoff location evidence is required.",
+        };
       const [pickupLoc, dropoffLoc] = await Promise.all([
-        repo.findResolvedLocationByRef(
-          sid,
-          proposal.locationEvidenceRefs[0],
-          tx,
-        ),
-        repo.findResolvedLocationByRef(
-          sid,
-          proposal.locationEvidenceRefs[1],
-          tx,
-        ),
+        repo.findResolvedLocationByRef(sid, pickupRef, tx),
+        repo.findResolvedLocationByRef(sid, dropoffRef, tx),
       ]);
       if (!pickupLoc || !dropoffLoc)
         return {
@@ -2450,7 +2449,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             serviceBucket: "standard_taxi",
             dispatchSemantics: isScheduled ? "reservation" : "realtime",
             businessDispatchSubtype: null,
-            runtimeProfileCode: "ordinary_taxi",
+            runtimeProfileCode: qualification.runtimeProfileCode,
             serviceProductCode: qualification.serviceProductCode,
             timingMode: timing.mode,
             reservationWindowStart,
@@ -2801,7 +2800,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const nextQualification = qualifyResult.bookingQualification;
       const nextRequirements = qualifyResult.bookingRequirements;
-      const nextPickupAddress: OwnedOrderRecord["pickup"] =
+      const nextPickupAddress: VoiceResolvedLocation["address"] =
         typeof changes.pickup_point_ref === "string"
           ? {
               ...nextQualification.pickup.address,
@@ -2834,7 +2833,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               pickup: nextPickupAddress,
               dropoff: nextQualification.dropoff.address,
               timingMode: nextQualification.timingMode,
-              requestedAt: nextQualification.requestedAt,
               dispatchSemantics:
                 nextQualification.timingMode === "scheduled"
                   ? "reservation"
@@ -3696,10 +3694,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   private async findLocationByLocationRef(
     voiceSessionId: string,
     locationRef: string,
+    executor?: VoiceQueryExecutor,
   ): Promise<Record<string, unknown> | null> {
     const repo = this.booking?.repository;
     if (!repo) return null;
-    return repo.findResolvedLocationByRef(voiceSessionId, locationRef);
+    return repo.findResolvedLocationByRef(
+      voiceSessionId,
+      locationRef,
+      executor,
+    );
   }
 
   /** The pickup point must be the selection stored in the server's location task. */
