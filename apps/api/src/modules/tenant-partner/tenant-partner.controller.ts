@@ -986,6 +986,7 @@ export class TenantPartnerController {
     @CurrentIdentity() identity: IdentityContext | null,
     @Param("period") period: string,
     @Headers("x-request-id") requestId?: string,
+    @Query("format") format = "csv",
   ) {
     const statement =
       await this.tenantPartnerService.getPartnerReferralStatement(
@@ -995,13 +996,46 @@ export class TenantPartnerController {
         requestId,
       );
 
-    return new StreamableFile(
-      Buffer.from(this.renderReferralStatementArtifact(statement), "utf8"),
-      {
-        type: "text/csv; charset=utf-8",
-        disposition: `attachment; filename="${statement.artifactRef.artifactId}.csv"`,
-      },
-    );
+    if (format !== "csv" && format !== "pdf") {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "VALIDATION_ERROR",
+        "Format must be csv or pdf.",
+      );
+    }
+
+    if (format === "pdf") {
+      const { columns, rows } = this.referralStatementArtifactRows(statement);
+      if (!rows.length) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "REFERRAL_STATEMENT_NOT_FOUND",
+          "No referral statement is available for this period.",
+        );
+      }
+      const { recordsToPdf } =
+        await import("../reporting-filing/report-renderers");
+      const bytes = await recordsToPdf(
+        rows.map((row) =>
+          Object.fromEntries(
+            columns.map((column, index) => [column, row[index]]),
+          ),
+        ),
+        [
+          `Referral settlement statement | ${statement.period} | ${statement.partnerEntrySlug}`,
+          `Trips: ${statement.totals.tripCount} | Total fare: ${this.referralStatementAmount(statement.totals.gmv)} | Partner share: ${this.referralStatementAmount(statement.totals.shareTotal)}`,
+        ].join("\n"),
+      );
+      return new StreamableFile(bytes, {
+        type: "application/pdf",
+        disposition: `attachment; filename="${statement.artifactRef.artifactId}.pdf"`,
+      });
+    }
+
+    return new StreamableFile(Buffer.from(this.renderReferralStatementArtifact(statement), "utf8"), {
+      type: "text/csv; charset=utf-8",
+      disposition: `attachment; filename="${statement.artifactRef.artifactId}.csv"`,
+    });
   }
 
   @Get("partner/referral/statements/:period")
@@ -1024,37 +1058,43 @@ export class TenantPartnerController {
   }
 
   private renderReferralStatementArtifact(statement: ReferralStatementRecord) {
-    const amount = (value: { amountMinor: number; currency: string }) =>
-      `${value.currency} ${(value.amountMinor / 100).toFixed(2)}`;
+    const { columns, rows } = this.referralStatementArtifactRows(statement);
+    return toCsv([columns, ...rows]);
+  }
 
-    const rows = [
-      [
-        "Statement ID",
-        "Period",
-        "Trip ID",
-        "Completed at",
-        "Partner entry",
-        "Fare",
-        "Share rate type",
-        "Share rate value",
-        "Share amount",
-        "Manifest SHA-256",
-      ],
-      ...statement.lines.map((line) => [
-        statement.statementId,
-        statement.period,
-        line.tripId,
-        line.completedAt,
-        line.partnerEntrySlug,
-        amount(line.fare),
-        line.rateType,
-        line.rateValue,
-        amount(line.shareAmount),
-        statement.artifactRef.manifestHash,
-      ]),
+  private referralStatementAmount(value: {
+    amountMinor: number;
+    currency: string;
+  }) {
+    return `${value.currency} ${(value.amountMinor / 100).toFixed(2)}`;
+  }
+
+  private referralStatementArtifactRows(statement: ReferralStatementRecord) {
+    const columns = [
+      "Statement ID",
+      "Period",
+      "Trip ID",
+      "Completed at",
+      "Partner entry",
+      "Fare",
+      "Share rate type",
+      "Share rate value",
+      "Share amount",
+      "Manifest SHA-256",
     ];
-
-    return toCsv(rows);
+    const rows = statement.lines.map((line) => [
+      statement.statementId,
+      statement.period,
+      line.tripId,
+      line.completedAt,
+      line.partnerEntrySlug,
+      this.referralStatementAmount(line.fare),
+      line.rateType,
+      line.rateValue,
+      this.referralStatementAmount(line.shareAmount),
+      statement.artifactRef.manifestHash,
+    ]);
+    return { columns, rows };
   }
 
   @Get("platform-admin/partner-entries")

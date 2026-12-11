@@ -299,7 +299,7 @@ describe("CHANNEL-PORTAL-STATEMENT-PDF-AND-ENTRY-PREVIEW-20261209", () => {
   });
 
   describe("statement page only advertises the artifact DRTS actually produces", () => {
-    it("offers CSV download and no inert PDF/confirm/dispute controls", async () => {
+    it("offers server CSV and PDF only for authoritative statement lines", async () => {
       const statement = {
         statementId: "referral-statement-yuhe-residence-2026-06",
         partnerEntrySlug: "yuhe-residence",
@@ -310,12 +310,22 @@ describe("CHANNEL-PORTAL-STATEMENT-PDF-AND-ENTRY-PREVIEW-20261209", () => {
         direction: "drts_pays_partner",
         currency: "TWD",
         status: "due" as const,
-        lines: [],
+        lines: [
+          {
+            tripId: "trip-scoped",
+            completedAt: "2026-06-15T01:00:00Z",
+            partnerEntrySlug: "yuhe-residence",
+            fare: { currency: "TWD", amountMinor: 12345 },
+            shareAmount: { currency: "TWD", amountMinor: 456 },
+            rateType: "per_trip",
+            rateValue: 456,
+          },
+        ],
         totals: {
-          tripCount: 0,
-          activeRiderCount: 0,
-          gmv: { currency: "TWD", amountMinor: 0 },
-          shareTotal: { currency: "TWD", amountMinor: 0 },
+          tripCount: 1,
+          activeRiderCount: 1,
+          gmv: { currency: "TWD", amountMinor: 12345 },
+          shareTotal: { currency: "TWD", amountMinor: 456 },
         },
         artifactRef: {
           artifactId: "referral-statement-yuhe-residence-2026-06",
@@ -341,7 +351,19 @@ describe("CHANNEL-PORTAL-STATEMENT-PDF-AND-ENTRY-PREVIEW-20261209", () => {
         `/control-plane-proxy/partner/referral/statements/2026-06/artifact`,
       );
       expect(html).toContain(t("referral.statements.downloadArtifact", "zh"));
-      expect(html).not.toContain("PDF");
+      expect(html).toContain(
+        "/control-plane-proxy/partner/referral/statements/2026-06/artifact?format=pdf",
+      );
+      expect(html).toContain(t("referral.statements.downloadPdf", "zh"));
+      statement.lines = [];
+      const empty = await renderStatementDetailPage();
+      expect(empty).not.toContain("channel-statement-download-pdf");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => jsonResponse({}, 403)),
+      );
+      const denied = await renderStatementDetailPage();
+      expect(denied).not.toContain("channel-statement-download");
       expect(html).not.toContain(t("referral.statements.confirmReceipt", "zh"));
       expect(html).not.toContain(t("revenue.dispute", "zh"));
     });
