@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       bureau_phones:
-        description: "JSON: eight distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching"
+        description: "JSON: nine distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount"
         required: false
         default: ""
         type: string

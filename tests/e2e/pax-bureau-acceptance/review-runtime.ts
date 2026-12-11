@@ -36,6 +36,7 @@ const disposablePhones = {
   trip: "0900000116",
   reliability: "0900000117",
   matching: "0900000118",
+  crossAccount: "0900000119",
 } as const;
 export type PhoneCase = keyof typeof disposablePhones;
 
