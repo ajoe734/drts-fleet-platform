@@ -13,6 +13,7 @@ import type {
   ReverseGeocodeCommand,
   ApiSuccessEnvelope,
   BookingRecord,
+  CancelOwnedOrderCommand,
   TenantBookingListQuery,
   TenantBookingsPageRecord,
   CreatePartnerIngressHandoffCommand,
@@ -798,6 +799,21 @@ export async function getPartnerConfirmation(
     {
       method: "GET",
       headers: buildPartnerHeaders(session),
+    },
+  );
+}
+
+export async function cancelPartnerBooking(
+  session: PartnerSessionRecord,
+  bookingId: string,
+  command: CancelOwnedOrderCommand = {},
+): Promise<BookingRecord> {
+  return requestAuthority<BookingRecord>(
+    `/api/partner/bookings/${encodeURIComponent(bookingId)}/cancel`,
+    {
+      method: "POST",
+      headers: buildPartnerHeaders(session),
+      body: JSON.stringify(command),
     },
   );
 }

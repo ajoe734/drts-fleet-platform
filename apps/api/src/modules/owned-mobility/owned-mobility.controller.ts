@@ -437,6 +437,26 @@ export class OwnedMobilityController {
     );
   }
 
+  @Post("partner/bookings/:bookingId/cancel")
+  async cancelPartnerBooking(
+    @Param("bookingId") bookingId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelPartnerBooking(
+        this.requireTenantId(tenantId),
+        bookingId,
+        command,
+        identity,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
   @Get("partner/orders/:orderId")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async getPartnerOrder(

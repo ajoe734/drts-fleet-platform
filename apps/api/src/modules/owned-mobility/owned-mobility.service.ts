@@ -5503,6 +5503,30 @@ export class OwnedMobilityService
     return this.mapOrderToBooking(cancelled);
   }
 
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209: `partner/bookings` only exposed
+   * create/list/get; this gives the partner ingress the same cancel path
+   * `tenant/bookings` already has, plus the partner-ownership check so a
+   * partner identity cannot cancel another partner's booking.
+   */
+  async cancelPartnerBooking(
+    tenantId: string,
+    bookingId: string,
+    command: CancelOwnedOrderCommand,
+    identity: BootstrapRequestIdentity | null | undefined,
+    requestId?: string,
+  ) {
+    this.assertNonBlank(tenantId, "tenantId");
+    await this.resolvePersistedTenantBooking(tenantId, bookingId, identity);
+    const order = this.requireBookingOrder(bookingId, tenantId);
+    const cancelled = await this.cancelOwnedOrder(
+      order.orderId,
+      command,
+      requestId,
+    );
+    return this.mapOrderToBooking(cancelled);
+  }
+
   applyManualFareOverride(
     orderId: string,
     command: ApplyManualFareOverrideCommand,
