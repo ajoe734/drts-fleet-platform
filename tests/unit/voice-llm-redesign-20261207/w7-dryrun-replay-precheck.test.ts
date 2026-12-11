@@ -420,17 +420,18 @@ function makeStatefulDomainStack(options?: {
       }
       return proposals.get(ref)!;
     }),
-    findProposalByRef: vi.fn(
-      async (ref: string) => proposals.get(ref) ?? null,
-    ),
+    findProposalByRef: vi.fn(async (ref: string) => proposals.get(ref) ?? null),
     findActiveProposal: vi.fn(async (sid: string, ref: string) => {
       const p = proposals.get(ref);
       if (
         p &&
         p.voiceSessionId === sid &&
-        ["prepared", "presenting", "awaiting_confirmation", "confirmed"].includes(
-          String(p.status),
-        )
+        [
+          "prepared",
+          "presenting",
+          "awaiting_confirmation",
+          "confirmed",
+        ].includes(String(p.status))
       ) {
         return p;
       }
@@ -549,7 +550,10 @@ function makeStatefulDomainStack(options?: {
       ) => {
         const cur = orders.get(id)!;
         const { order } = mutator(cur, cur.aggregateVersion ?? 1);
-        const next = { ...order, aggregateVersion: (cur.aggregateVersion ?? 1) + 1 };
+        const next = {
+          ...order,
+          aggregateVersion: (cur.aggregateVersion ?? 1) + 1,
+        };
         orders.set(id, next);
         return next;
       },
@@ -643,6 +647,7 @@ function makeStatefulDomainStack(options?: {
           })),
         } as never,
         {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
           getRuntimeServiceProductByType: vi.fn((type: string) => ({
             active: true,
             timing: type === "taxi_reservation" ? "reservation" : "realtime",
@@ -682,7 +687,10 @@ function makeStatefulDomainStack(options?: {
     events,
     paymentRefund,
     getSession: () => sessionRow,
-    ctx: (executionRef: string, overrides?: Partial<TrustedExecutionContext>) => ({
+    ctx: (
+      executionRef: string,
+      overrides?: Partial<TrustedExecutionContext>,
+    ) => ({
       claims: makeClaims({ leaseEpoch: sessionRow.leaseEpoch }),
       trustedContext: makeTrustedCtx(executionRef, {
         leaseEpoch: sessionRow.leaseEpoch,
@@ -804,7 +812,10 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       isTerminated: () => false,
     };
 
-    const readbackDoneCalls: Array<{ confirmationId: string; playbackSequence: number }> = [];
+    const readbackDoneCalls: Array<{
+      confirmationId: string;
+      playbackSequence: number;
+    }> = [];
     const fakeWorkerClient = {
       getSession: vi.fn(async () => ({
         session: {
@@ -818,28 +829,45 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
         },
       })),
       issueCapability: vi.fn(async () => makeFakeCapability("cap-1", SID, 1)),
-      executeToolCall: vi.fn(async (_sid: string, _tok: string, body: { toolCall: Parameters<typeof h.ports.executeToolCall>[0]; trustedContext: TrustedExecutionContext }) =>
-        h.ports.executeToolCall(
-          body.toolCall,
-          h.ctx(body.trustedContext.executionRef, {
-            sourceUtteranceRefs: body.trustedContext.sourceUtteranceRefs,
-          }),
-        ),
+      executeToolCall: vi.fn(
+        async (
+          _sid: string,
+          _tok: string,
+          body: {
+            toolCall: Parameters<typeof h.ports.executeToolCall>[0];
+            trustedContext: TrustedExecutionContext;
+          },
+        ) =>
+          h.ports.executeToolCall(
+            body.toolCall,
+            h.ctx(body.trustedContext.executionRef, {
+              sourceUtteranceRefs: body.trustedContext.sourceUtteranceRefs,
+            }),
+          ),
       ),
-      markConfirmationReadbackCompleted: vi.fn(async (_sid: string, cid: string, _tok: string, body: { playbackSequence: number; playbackGeneration: number }) => {
-        readbackDoneCalls.push({
-          confirmationId: cid,
-          playbackSequence: body.playbackSequence,
-        });
-        await h.confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: SID,
-          confirmationId: cid,
-          playbackSequence: body.playbackSequence,
-          playbackGeneration: body.playbackGeneration,
-        });
-        return { confirmationId: cid, armed: true };
-      }),
-    } as unknown as Parameters<typeof createNativeConfirmationReadbackPlayer>[0]["voiceApiClient"];
+      markConfirmationReadbackCompleted: vi.fn(
+        async (
+          _sid: string,
+          cid: string,
+          _tok: string,
+          body: { playbackSequence: number; playbackGeneration: number },
+        ) => {
+          readbackDoneCalls.push({
+            confirmationId: cid,
+            playbackSequence: body.playbackSequence,
+          });
+          await h.confirmationService.markProposalReadbackCompleted({
+            voiceSessionId: SID,
+            confirmationId: cid,
+            playbackSequence: body.playbackSequence,
+            playbackGeneration: body.playbackGeneration,
+          });
+          return { confirmationId: cid, armed: true };
+        },
+      ),
+    } as unknown as Parameters<
+      typeof createNativeConfirmationReadbackPlayer
+    >[0]["voiceApiClient"];
 
     const execTool = createNativeToolCallExecutor(fakeWorkerClient);
     const playConfReadback = createNativeConfirmationReadbackPlayer({
@@ -961,7 +989,10 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
   it("JOURNEYQA-PRECHECK-02: checks refund_access grant before evaluating eligibility (F11) and routes over-limit partial refund to manual review", async () => {
     const order = makeOrder("ord_refund_1");
     // Missing refund_access grant MUST block before calling evaluateVoiceRefundEligibility
-    const noGrant = makeStatefulDomainStack({ initialOrders: [order], grants: [] });
+    const noGrant = makeStatefulDomainStack({
+      initialOrders: [order],
+      grants: [],
+    });
     const blockedRefund = await noGrant.ports.executeToolCall(
       {
         name: "prepare_refund",
@@ -974,7 +1005,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     );
     expect(blockedRefund.outcome).toBe("rejected");
     expect(blockedRefund.error_code).toBe("IDENTITY_REQUIRED");
-    expect(noGrant.paymentRefund.evaluateVoiceRefundEligibility).not.toHaveBeenCalled();
+    expect(
+      noGrant.paymentRefund.evaluateVoiceRefundEligibility,
+    ).not.toHaveBeenCalled();
 
     // With valid grant but policy-restricted partial refund (ceiling 100 < 350): must escalate to submit_refund_review
     const overCeiling = makeStatefulDomainStack({
@@ -1028,7 +1061,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     expect(reviewConfirm.outcome).toBe("ok");
     expect(reviewConfirm.data.effect).toBe("submit_refund_review");
     expect(reviewConfirm.data.status).toBe("review_submitted");
-    expect(overCeiling.paymentRefund.executeVoicePolicyRefund).not.toHaveBeenCalled();
+    expect(
+      overCeiling.paymentRefund.executeVoicePolicyRefund,
+    ).not.toHaveBeenCalled();
   });
 
   it("JOURNEYQA-PRECHECK-03: blocks cross-account order read and mutation without binding/grant (VA-S02..S04)", async () => {
@@ -1094,12 +1129,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       },
       h.ctx("exec_t1_prep_blocked"),
     );
-    const directConfirmBlocked = await h.confirmationService.respondToProposalConfirmation({
-      voiceSessionId: SID,
-      proposalRef: String(prepBook.data.proposal_ref),
-      decision: "confirm",
-      trustedContext: makeTrustedCtx("exec_t1_direct"),
-    });
+    const directConfirmBlocked =
+      await h.confirmationService.respondToProposalConfirmation({
+        voiceSessionId: SID,
+        proposalRef: String(prepBook.data.proposal_ref),
+        decision: "confirm",
+        trustedContext: makeTrustedCtx("exec_t1_direct"),
+      });
     expect(directConfirmBlocked.ok).toBe(false);
     if (!directConfirmBlocked.ok) {
       expect(directConfirmBlocked.errorCode).toBe("HANDOFF_WAIT_ACTIVE");
@@ -1166,16 +1202,21 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       rebindCalls.push(update);
       return { ...initialReservation, ...update };
     });
-    gateway.prepareHumanHandoffMedia = vi.fn(async () => ({
-      relayConnectionId: "relay-1",
-      relayBridgeId: "relay-bridge-1",
-      ended: new AbortController().signal,
-    }) as never);
+    gateway.prepareHumanHandoffMedia = vi.fn(
+      async () =>
+        ({
+          relayConnectionId: "relay-1",
+          relayBridgeId: "relay-bridge-1",
+          ended: new AbortController().signal,
+        }) as never,
+    );
     gateway.completeReservedHumanHandoff = vi.fn(async () => ({
       sessionVersion: 6,
       leaseEpoch: 3,
     }));
-    gateway.activateHumanHandoffMedia = vi.fn(async () => ({ sessionVersion: 6 }));
+    gateway.activateHumanHandoffMedia = vi.fn(async () => ({
+      sessionVersion: 6,
+    }));
     gateway.discardHumanHandoffLeg = vi.fn(async () => undefined);
     gateway.collectHandoffCallbackConsent = vi.fn(async () => undefined);
 
@@ -1194,7 +1235,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
           inputEpoch: 1,
           lastAppliedControlSequence: 0,
         },
-      })) as unknown as Parameters<typeof attachPbxHandoffWorker>[1]["getSession"],
+      })) as unknown as Parameters<
+        typeof attachPbxHandoffWorker
+      >[1]["getSession"],
       issueCapability: vi.fn(async ({ leaseEpoch }) => {
         issuedEpochs.push(leaseEpoch);
         return makeFakeCapability(`cap-epoch-${leaseEpoch}`, SID, leaseEpoch);
@@ -1215,7 +1258,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
           handoffStatus: "connecting",
         },
       })),
-      reportPbxDialFailure: vi.fn(async () => ({ status: "unanswered" as const })),
+      reportPbxDialFailure: vi.fn(async () => ({
+        status: "unanswered" as const,
+      })),
       recordPbxMediaAck: vi.fn(async (_sid, hid) => {
         mediaAckCalls.push(hid);
         return { session: {}, handoff: {} };
@@ -1282,7 +1327,8 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
         name: "prepare_callback",
         args: {
           contact_ref: "contact_cb_1",
-          callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+          callback_window:
+            "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
           pending_goal: "預約明日車趟",
           replace_handoff_ref: hoRef,
         },
@@ -1396,9 +1442,9 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       },
     );
     expect(commitRes.outcome).toBe("ok");
-    expect((commitRes.data.receipt as { resourceRef?: string })?.resourceRef).toBe(
-      "ord_r09_committed",
-    );
+    expect(
+      (commitRes.data.receipt as { resourceRef?: string })?.resourceRef,
+    ).toBe("ord_r09_committed");
 
     // Caller hangs up; later reject/replay does NOT roll back the committed order
     const postHangupReject = await confPort.respondToConfirmation(

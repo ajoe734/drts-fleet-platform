@@ -18,7 +18,10 @@ import {
 import { ServiceAreaService } from "../service-area/service-area.service";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { validateBookingRequirements } from "../vehicle-eligibility/booking-requirements";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
 
 export interface QualifyVoiceBookingCommand {
   pickup: VoiceLocationSelection;
@@ -54,13 +57,8 @@ export interface QualifyResolvedVoiceBookingCommand {
     "policyVersion" | "validationReference"
   >;
   productPreference?: string | null;
+  expectedScope?: { resourceScopeId: string; scopeVersion: number };
 }
-
-const ORDINARY_PRODUCT_PREFERENCE_ALIASES = new Set([
-  "ordinary_taxi",
-  "taxi_realtime",
-  "taxi_reservation",
-]);
 
 /** Domain preparation only. The receipt/confirmation writer consumes this
  * snapshot and must re-run qualification at its commit boundary. No legacy
@@ -109,11 +107,15 @@ export class VoiceBookingDraftService {
   async qualifyResolved(
     voiceSessionId: string,
     command: QualifyResolvedVoiceBookingCommand,
+    executor?: VoiceQueryExecutor,
   ): Promise<{
     bookingRequirements: BookingRequirements;
     bookingQualification: BookingQualification;
   }> {
-    const session = await this.repository.findSessionById(voiceSessionId);
+    const session = await this.repository.findSessionById(
+      voiceSessionId,
+      executor,
+    );
     if (
       !session ||
       session.controlOwner !== "ai" ||
@@ -124,9 +126,27 @@ export class VoiceBookingDraftService {
         "VOICE_SESSION_NOT_OWNER",
         "An active AI session is required.",
       );
+    // Confirmation already owns the session lock. Keep its scope stable until
+    // the order and receipt commit on the same transaction.
+    if (executor)
+      await executor.query(
+        "SELECT scope_id FROM voice.resource_scope WHERE scope_id = $1 FOR SHARE",
+        [session.resourceScopeId],
+      );
     const scope = await this.repository.findResourceScopeById(
       session.resourceScopeId,
+      executor,
     );
+    if (
+      command.expectedScope &&
+      (command.expectedScope.resourceScopeId !== session.resourceScopeId ||
+        command.expectedScope.scopeVersion !== scope?.version)
+    )
+      throw new ApiRequestError(
+        409,
+        "VOICE_QUALIFICATION_STALE",
+        "Resource scope changed after preparation.",
+      );
     const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
       scope?.runtimeMapping,
     );
@@ -174,12 +194,13 @@ export class VoiceBookingDraftService {
       );
     }
 
-    const serviceProductCode: "taxi_realtime" | "taxi_reservation" =
-      isScheduled ? "taxi_reservation" : "taxi_realtime";
+    const serviceProductCode: "taxi_realtime" | "taxi_reservation" = isScheduled
+      ? "taxi_reservation"
+      : "taxi_realtime";
     const normalizedPreference = command.productPreference?.trim();
     if (
       normalizedPreference &&
-      !ORDINARY_PRODUCT_PREFERENCE_ALIASES.has(normalizedPreference) &&
+      normalizedPreference !== mapping.data.runtimeProfileCode &&
       normalizedPreference !== serviceProductCode
     ) {
       throw new ApiRequestError(
@@ -188,6 +209,10 @@ export class VoiceBookingDraftService {
         `The requested product preference "${normalizedPreference}" is not served by this runtime profile.`,
       );
     }
+    await this.products.prepareRuntimeProfileServiceProduct(
+      mapping.data.runtimeProfileCode,
+      serviceProductCode,
+    );
     const expectedTiming = isScheduled ? "reservation" : "realtime";
     const product =
       this.products.getRuntimeServiceProductByType(serviceProductCode);
@@ -198,7 +223,7 @@ export class VoiceBookingDraftService {
         `The ${serviceProductCode} product is not active.`,
       );
     const policy = this.products.assertRuntimeProfileServiceProductActive(
-      "ordinary_taxi",
+      mapping.data.runtimeProfileCode,
       serviceProductCode,
     );
     const bookingRequirements = validateBookingRequirements({
@@ -207,6 +232,20 @@ export class VoiceBookingDraftService {
       validationReference: randomUUID(),
     });
     const { pickup, dropoff } = command;
+    if (
+      [pickup, dropoff].some(
+        (location) =>
+          !location ||
+          !Number.isFinite(Date.parse(location.validUntil)) ||
+          !Number.isFinite(location.address?.lat) ||
+          !Number.isFinite(location.address?.lng),
+      )
+    )
+      throw new ApiRequestError(
+        409,
+        "LOCATION_AMBIGUOUS",
+        "Resolved location evidence is incomplete.",
+      );
     const requestedAt = new Date(requestedMs).toISOString();
     const serviceArea = this.areas.evaluate({
       serviceProductType: serviceProductCode,
@@ -222,16 +261,21 @@ export class VoiceBookingDraftService {
         now + 120_000,
       ),
     ).toISOString();
-    const currentSession =
-      await this.repository.findSessionById(voiceSessionId);
+    const currentSession = await this.repository.findSessionById(
+      voiceSessionId,
+      executor,
+    );
     const currentScope = await this.repository.findResourceScopeById(
       scope.scopeId,
+      executor,
     );
     if (
       !currentSession ||
       currentSession.sessionVersion !== session.sessionVersion ||
       currentSession.inputEpoch !== session.inputEpoch ||
       currentSession.controlOwner !== "ai" ||
+      currentSession.dialogState === "closed" ||
+      currentSession.resourceScopeId !== session.resourceScopeId ||
       !currentScope ||
       currentScope.status !== "active" ||
       currentScope.version !== scope.version ||
@@ -245,7 +289,7 @@ export class VoiceBookingDraftService {
     const bookingQualification: BookingQualification = {
       resourceScopeId: scope.scopeId,
       scopeVersion: scope.version,
-      runtimeProfileCode: "ordinary_taxi",
+      runtimeProfileCode: mapping.data.runtimeProfileCode,
       serviceProductCode,
       timingMode: command.timingMode as "on_demand" | "scheduled",
       requestedAt,

@@ -8,7 +8,9 @@ import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 const SID = "33333333-3333-4333-8333-333333333333";
 const SCOPE_ID = "44444444-4444-4444-8444-444444444444";
 
-function makeResolvedLocation(overrides: Partial<Record<string, unknown>> = {}) {
+function makeResolvedLocation(
+  overrides: Partial<Record<string, unknown>> = {},
+) {
   return {
     rawText: "台北車站",
     selectedCandidateId: "cand_1",
@@ -61,7 +63,7 @@ describe("VoiceBookingDraftService.qualify/qualifyResolved (VOICE-R03-QUALIFICAT
           version:
             isSecondCall && options?.secondScopeVersion !== undefined
               ? options.secondScopeVersion
-              : options?.scopeVersion ?? 5,
+              : (options?.scopeVersion ?? 5),
           runtimeMapping: {
             runtimeProfileCode: "ordinary_taxi",
             serviceProductCode: "taxi_realtime",
@@ -81,8 +83,26 @@ describe("VoiceBookingDraftService.qualify/qualifyResolved (VOICE-R03-QUALIFICAT
         serviceProductType: "taxi_realtime" as const,
         evaluatedAt: new Date().toISOString(),
         stops: [
-          { kind: "pickup" as const, location: { lat: 25.04, lng: 121.51 }, serviceAreaCodes: [], policyCodes: [], geometryVersionRefs: [], decision: "serviceable" as const, reasonCodes: [], reasonMessages: [] },
-          { kind: "dropoff" as const, location: { lat: 25.03, lng: 121.52 }, serviceAreaCodes: [], policyCodes: [], geometryVersionRefs: [], decision: "serviceable" as const, reasonCodes: [], reasonMessages: [] },
+          {
+            kind: "pickup" as const,
+            location: { lat: 25.04, lng: 121.51 },
+            serviceAreaCodes: [],
+            policyCodes: [],
+            geometryVersionRefs: [],
+            decision: "serviceable" as const,
+            reasonCodes: [],
+            reasonMessages: [],
+          },
+          {
+            kind: "dropoff" as const,
+            location: { lat: 25.03, lng: 121.52 },
+            serviceAreaCodes: [],
+            policyCodes: [],
+            geometryVersionRefs: [],
+            decision: "serviceable" as const,
+            reasonCodes: [],
+            reasonMessages: [],
+          },
         ],
         serviceAreaCodes: [],
         geometryVersionRefs: [],
@@ -91,6 +111,7 @@ describe("VoiceBookingDraftService.qualify/qualifyResolved (VOICE-R03-QUALIFICAT
       })),
     };
     const products = {
+      prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
       getRuntimeServiceProductByType: vi.fn((type: string) => ({
         active: true,
         timing: type === "taxi_reservation" ? "reservation" : "realtime",

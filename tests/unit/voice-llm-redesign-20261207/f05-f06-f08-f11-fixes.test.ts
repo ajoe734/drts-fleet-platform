@@ -276,6 +276,14 @@ function makeHarness(options?: {
     findResolvedLocationByRef: vi.fn(
       async (_sid: string, ref: string) => locations.get(ref) ?? null,
     ),
+    findResolvedPickupByPointRef: vi.fn(async (_sid: string, ref: string) =>
+      ref === "pp_east3_gate"
+        ? {
+            ...locations.get("loc_pickup_1"),
+            pickupPlan: { pickupPointRef: ref },
+          }
+        : null,
+    ),
     createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => {
       const key = `${input.voiceSessionId}:${input.operationRef}`;
       if (!intents.has(key)) {
@@ -484,6 +492,7 @@ function makeHarness(options?: {
           })),
         } as never,
         {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
           getRuntimeServiceProductByType: vi.fn((type: string) => ({
             active: true,
             timing: type === "taxi_reservation" ? "reservation" : "realtime",

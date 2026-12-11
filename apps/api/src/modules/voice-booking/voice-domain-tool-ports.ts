@@ -1208,17 +1208,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    if (
-      !this.isLocationOperationallyEligible(pickupLoc) ||
-      !this.isLocationOperationallyEligible(dropoffLoc)
-    ) {
-      return this.rejected(
+    const scope = await repo.findResourceScopeById(
+      context.claims.resourceScopeId,
+    );
+    if (!scope)
+      return this.unavailable(
         "prepare_booking",
-        "LOCATION_AMBIGUOUS",
-        "Pickup or dropoff location still needs input or is ineligible; resolve_location must return an eligible location_ref before booking.",
+        "Resource scope unavailable.",
         corr,
       );
-    }
 
     const taskRef =
       args.task_ref ??
@@ -1258,6 +1256,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     const payload = {
       taskRef,
+      qualificationScope: {
+        resourceScopeId: scope.scopeId,
+        scopeVersion: scope.version,
+      },
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
@@ -1291,7 +1293,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       payload,
       payloadHash,
       resourceVersions: {},
-      policyVersion: `scope-v${context.claims.routeProfileVersion}`,
+      policyVersion: `scope-v${scope.version}`,
       locationEvidenceRefs: [
         args.pickup_location_ref,
         args.dropoff_location_ref,
@@ -1362,6 +1364,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    const scope = await repo.findResourceScopeById(
+      context.claims.resourceScopeId,
+    );
+    if (!scope)
+      return this.unavailable(
+        "prepare_booking_change",
+        "Resource scope unavailable.",
+        corr,
+      );
+
     const taskRef =
       args.task_ref ??
       this.deterministicRef(
@@ -1417,6 +1429,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const payload = {
       bookingRef: args.booking_ref,
       changes: args.changes,
+      qualificationScope: {
+        resourceScopeId: scope.scopeId,
+        scopeVersion: scope.version,
+      },
       expectedAggregateVersion: order.aggregateVersion ?? 1,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
@@ -2321,10 +2337,25 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
-      const pickupLoc =
-        payload.pickupLocation as BookingQualification["pickup"];
-      const dropoffLoc =
-        payload.dropoffLocation as BookingQualification["dropoff"];
+      const [pickupLoc, dropoffLoc] = await Promise.all([
+        repo.findResolvedLocationByRef(
+          sid,
+          proposal.locationEvidenceRefs[0],
+          tx,
+        ),
+        repo.findResolvedLocationByRef(
+          sid,
+          proposal.locationEvidenceRefs[1],
+          tx,
+        ),
+      ]);
+      if (!pickupLoc || !dropoffLoc)
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "Resolve eligible pickup and dropoff locations again before confirmation.",
+        };
       const timing = payload.timing as
         | { mode: "on_demand" }
         | { mode: "scheduled"; pickup_at: string; time_zone: string };
@@ -2356,30 +2387,36 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         bookingQualification: BookingQualification;
       };
       try {
-        qualifyResult = await this.booking!.drafts.qualifyResolved(sid, {
-          pickup: pickupLoc,
-          dropoff: dropoffLoc,
-          timingMode: timing.mode,
-          requestedAt: requestedAtIso,
-          timeZone: "Asia/Taipei",
-          requirements: {
-            passengerCount: Number(payload.passengerCount ?? 1),
-            luggageCount: Number(payload.luggageCount ?? 0),
-            luggageSize:
-              (payload.luggageSize as "standard" | "oversized") ?? "standard",
-            requiredCapabilities:
-              (payload.requiredCapabilities as Array<
-                "wheelchair" | "child_seat"
-              >) ?? [],
-            bookerContact: { name: "Voice Caller", phone: dialPhone },
-            passengerContact: { name: "Voice Caller", phone: dialPhone },
-            driverContactRole: "passenger",
+        qualifyResult = await this.booking!.drafts.qualifyResolved(
+          sid,
+          {
+            pickup: pickupLoc as unknown as VoiceResolvedLocation,
+            dropoff: dropoffLoc as unknown as VoiceResolvedLocation,
+            expectedScope: payload.qualificationScope as {
+              resourceScopeId: string;
+              scopeVersion: number;
+            },
+            timingMode: timing.mode,
+            requestedAt: requestedAtIso,
+            timeZone: "Asia/Taipei",
+            requirements: {
+              passengerCount: Number(payload.passengerCount ?? 1),
+              luggageCount: Number(payload.luggageCount ?? 0),
+              luggageSize:
+                (payload.luggageSize as "standard" | "oversized") ?? "standard",
+              requiredCapabilities:
+                (payload.requiredCapabilities as Array<
+                  "wheelchair" | "child_seat"
+                >) ?? [],
+              bookerContact: { name: "Voice Caller", phone: dialPhone },
+              passengerContact: { name: "Voice Caller", phone: dialPhone },
+              driverContactRole: "passenger",
+            },
+            productPreference:
+              (payload.productPreference as string | null | undefined) ?? null,
           },
-          productPreference: (payload.productPreference as
-            | string
-            | null
-            | undefined) ?? null,
-        });
+          tx,
+        );
       } catch (err) {
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
@@ -2394,7 +2431,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // failure, not a quiet no-op that still reports `succeeded`. Checked
       // before `createVoiceOrder` so a missing `tx`/`commands` never leaves
       // behind an order with no dispatch follow-up.
-      if (!tx || !this.booking?.commands) {
+      if (!tx || typeof this.booking?.commands?.enqueue !== "function") {
         return {
           ok: false,
           errorCode: "CAPABILITY_UNAVAILABLE",
@@ -2428,8 +2465,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               voiceSessionId: sid,
               principalId: context.claims.servicePrincipalId,
             },
-            pickup: pickupLoc.address,
-            dropoff: dropoffLoc.address,
+            pickup: qualification.pickup.address,
+            dropoff: qualification.dropoff.address,
             passenger: requirements.passengerContact,
             luggageCount: requirements.luggageCount,
             bookingQualification: qualification,
@@ -2586,18 +2623,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ? await this.findLocationByLocationRef(
               sid,
               changes.pickup_location_ref,
+              tx,
             )
-          : null;
+          : typeof changes.pickup_point_ref === "string"
+            ? await repo.findResolvedPickupByPointRef(
+                sid,
+                changes.pickup_point_ref,
+                tx,
+              )
+            : null;
       const updatedDropoff =
         typeof changes.dropoff_location_ref === "string"
           ? await this.findLocationByLocationRef(
               sid,
               changes.dropoff_location_ref,
+              tx,
             )
           : null;
       if (
-        (updatedPickup && !this.isLocationOperationallyEligible(updatedPickup)) ||
-        (updatedDropoff && !this.isLocationOperationallyEligible(updatedDropoff))
+        ((typeof changes.pickup_location_ref === "string" ||
+          typeof changes.pickup_point_ref === "string") &&
+          !updatedPickup) ||
+        (typeof changes.dropoff_location_ref === "string" && !updatedDropoff)
       ) {
         return {
           ok: false,
@@ -2608,7 +2655,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (
         typeof changes.pickup_point_ref === "string" &&
-        updatedPickup &&
         !this.isPickupPointRefConsistent(
           updatedPickup,
           changes.pickup_point_ref,
@@ -2732,14 +2778,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         bookingQualification: BookingQualification;
       };
       try {
-        qualifyResult = await this.booking!.drafts.qualifyResolved(sid, {
-          pickup: mergedPickup,
-          dropoff: mergedDropoff,
-          timingMode: mergedTimingMode,
-          requestedAt: mergedRequestedAtIso,
-          timeZone: "Asia/Taipei",
-          requirements: mergedRequirementsInput,
-        });
+        qualifyResult = await this.booking!.drafts.qualifyResolved(
+          sid,
+          {
+            pickup: mergedPickup,
+            dropoff: mergedDropoff,
+            timingMode: mergedTimingMode,
+            requestedAt: mergedRequestedAtIso,
+            timeZone: "Asia/Taipei",
+            requirements: mergedRequirementsInput,
+            expectedScope: proposal.payload.qualificationScope as {
+              resourceScopeId: string;
+              scopeVersion: number;
+            },
+          },
+          tx,
+        );
       } catch (err) {
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
@@ -2754,6 +2808,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               addressId: changes.pickup_point_ref,
             }
           : nextQualification.pickup.address;
+      nextQualification.pickup = {
+        ...nextQualification.pickup,
+        address: nextPickupAddress,
+      };
 
       let updated: OwnedOrderRecord;
       try {
@@ -2776,6 +2834,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               pickup: nextPickupAddress,
               dropoff: nextQualification.dropoff.address,
               timingMode: nextQualification.timingMode,
+              requestedAt: nextQualification.requestedAt,
               dispatchSemantics:
                 nextQualification.timingMode === "scheduled"
                   ? "reservation"
@@ -3643,38 +3702,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return repo.findResolvedLocationByRef(voiceSessionId, locationRef);
   }
 
-  /** VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 3: a `resolve_location`
-   * outcome of `needs_input`/`ineligible` must never be usable to build a
-   * booking proposal. `operationalStatus` is undefined for resolved-location
-   * test doubles/callers predating this field (never for a real
-   * `voice.location_task` row, which always carries a concrete status) --
-   * those are treated as eligible so this check only ever tightens behavior
-   * for the server's own real resolution evidence. */
-  private isLocationOperationallyEligible(
-    loc: Record<string, unknown> | null,
-  ): boolean {
-    if (!loc) return false;
-    const status = (loc as { operationalStatus?: unknown }).operationalStatus;
-    return status === undefined || status === null || status === "eligible";
-  }
-
-  /** VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 2 (partial): when a
-   * caller selects a `pickup_point_ref` for a location it is also
-   * (re-)resolving in the same change, that ref must be the server's own
-   * pickup-plan selection for that location_ref, not merely a string the
-   * caller supplied. `pickupPlan` is undefined for resolved-location
-   * evidence that predates this field; that case falls back to the
-   * pre-existing coordinate-only check at the call site instead of
-   * rejecting, so this only tightens behavior once the server reports a
-   * concrete pickup plan. */
+  /** The pickup point must be the selection stored in the server's location task. */
   private isPickupPointRefConsistent(
     loc: Record<string, unknown> | null,
     pickupPointRef: string,
   ): boolean {
     if (!loc) return false;
     const pickupPlan = (loc as { pickupPlan?: unknown }).pickupPlan;
-    if (pickupPlan === undefined || pickupPlan === null) return true;
-    if (typeof pickupPlan !== "object") return false;
+    if (!pickupPlan || typeof pickupPlan !== "object") return false;
     const ref = (pickupPlan as { pickupPointRef?: unknown }).pickupPointRef;
     return ref === pickupPointRef;
   }
@@ -3695,7 +3730,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ): { ok: false; errorCode: VoiceToolErrorCode; message: string } | null {
     if (!(err instanceof ApiRequestError)) return null;
     if (err.code === "VOICE_SERVICE_AREA_REVIEW_REQUIRED") {
-      return { ok: false, errorCode: "PICKUP_NOT_SERVICEABLE", message: err.message };
+      return {
+        ok: false,
+        errorCode: "PICKUP_NOT_SERVICEABLE",
+        message: err.message,
+      };
     }
     const parsed = voiceToolErrorCodeSchema.safeParse(err.code);
     if (parsed.success) {

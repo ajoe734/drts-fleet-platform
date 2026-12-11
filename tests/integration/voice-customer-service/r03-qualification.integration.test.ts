@@ -1,46 +1,10 @@
 /**
- * VOICE-R03-QUALIFICATION-REQUALIFY-20261210: real PostgreSQL acceptance for
- * finding 3 (new, found 2026-12-10 re-verification, not in the original R03
- * list): `resolve_location` can return `needs_input`/`ineligible` for a
- * `location_ref`, but `prepare_booking` only ever checked that the ref's
- * resolved address had finite coordinates -- an unresolved pickup/dropoff
- * location could still reach a `create_booking` proposal.
- *
- * Reproduces and fixes this against real schema (not a mock of the logic
- * under test): seeds real `voice.location_task` rows -- one `eligible`, one
- * `needs_input`, one `ineligible` -- through the same table
- * `resolve_location`'s production write path (`upsertLocationTask`) uses,
- * then drives `prepare_booking` through the real production gateway
- * `VoiceDomainToolPorts.executeToolCall` against the real
- * `VoiceBookingRepository.findResolvedLocationByRef` (VOICE-R03 fix: now
- * also returns `operationalStatus`/`pickupPlan` from real columns).
- *
- * Scope note: this file covers finding 3 only (location eligibility at
- * `prepare_booking`/`prepare_booking_change`), which does not require the
- * formal qualification core -- `prepare_booking` never calls
- * `VoiceBookingDraftService.qualifyResolved`. Findings 1+2 (the
- * `create_booking`/`change_booking` confirm effects now calling
- * `qualifyResolved`, product-preference enforcement, and the fail-closed
- * tx/commands behavior) are covered end-to-end against
- * `VoiceDomainToolPorts.executeToolCall` with a real
- * `VoiceBookingDraftService` in
- * `tests/unit/voice-r03-qualification-20261210/create-change-booking-qualification-core.test.ts`
- * (mocked repository/location/area/product boundaries, no real PG needed for
- * those checks); the four previously-frozen
- * `tests/unit/voice-llm-redesign-20261207/*` fixtures were updated in this
- * task with the minimal `findResourceScopeById`/`controlOwner`/products/
- * `commands` fixture capability the new qualification core requires.
- *
- * External boundaries mocked here (documented per AI_COLLABORATION_GUIDE.md
- * §0.7): `this.booking.drafts` is a passthrough `areas.evaluate` stub and
- * `handoffService`/`ownedMobility` are not exercised by `prepare_booking`
- * (same precedent as `r03-confirm-tx-dispatch.integration.test.ts`); the
- * repository, session/scope/location_task schema and
- * `VoiceDomainToolPorts.executeToolCall` dispatch are real.
- *
- * Never falls back to generic `DATABASE_URL`; requires explicit
- * `UV_BOOKING_TEST_DATABASE_URL`. Skipped runs never constitute acceptance
- * evidence for this task.
+ * R03 acceptance through executeToolCall, real confirmation/qualification,
+ * repositories, command enqueue and OwnedMobilityService on the dbqa-v0147
+ * disposable PostgreSQL migration harness. Geo/provider results and completed
+ * readback playback are the external inputs; no successful confirmation,
+ * qualification, order or receipt is injected. Requires the explicit hosted
+ * UV_BOOKING_TEST_DATABASE_URL; skipped runs are not acceptance evidence.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -51,10 +15,29 @@ import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-book
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
+import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import type { VoiceAgentToolCall } from "@drts/contracts";
+
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
 const { Pool } = require("pg") as typeof import("pg");
+const { EventEmitter2 } = require("@nestjs/event-emitter") as {
+  EventEmitter2: new () => ConstructorParameters<
+    typeof OwnedMobilityTaskEventsService
+  >[0];
+};
 
 const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
 const migration = (name: string) =>
@@ -111,12 +94,13 @@ async function applyBaseSchemasAndMigrations(
 }
 
 describe.skipIf(!connectionString)(
-  "VOICE-R03-QUALIFICATION-REQUALIFY-20261210 real PostgreSQL acceptance (finding 3: location eligibility)",
+  "VOICE-R03-QUALIFICATION-REQUALIFY-20261210 real PostgreSQL acceptance",
   () => {
     const databaseName = `voice_r03_qual_${randomUUID().replaceAll("-", "")}`;
     const admin = new Pool({ connectionString });
     let pool: InstanceType<typeof Pool>;
     let created = false;
+    const scopeIds = new Map<string, string>();
 
     const database = {
       isEnabled: () => true,
@@ -125,6 +109,35 @@ describe.skipIf(!connectionString)(
     } as unknown as DatabaseService;
 
     const repository = new VoiceBookingRepository(database);
+    const confirmation = new VoiceConfirmationService(
+      repository,
+      {} as never,
+      {} as never,
+    );
+    const emitter = new EventEmitter2();
+    const audit = new AuditNotificationService(new AuditLogRepository());
+    const ownedRepository = new OwnedMobilityRepository(database);
+    const owned = new OwnedMobilityService(
+      { listVehicles: () => [] } as never,
+      audit,
+      {
+        registerRecordingAttachmentListener: () => undefined,
+        registerRecordingStateChangeListener: () => undefined,
+      } as never,
+      new OwnedMobilityTaskEventsService(emitter, database),
+      new OpsDispatchEventsService(emitter, database),
+      ownedRepository,
+      undefined,
+      undefined,
+      undefined,
+      emitter,
+    );
+    const commands = new VoiceBookingCommandService(
+      repository,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
 
     beforeAll(async () => {
       await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -143,46 +156,47 @@ describe.skipIf(!connectionString)(
       if (admin) await admin.end();
     });
 
-    function makePorts() {
-      const handoffService = { cancelHandoff: async () => ({ ok: true as const }) };
-      return new VoiceDomainToolPorts(
-        new VoiceHandoffToolPorts(repository, handoffService as never),
+    function makePorts(withCommands = true) {
+      const products = new ServiceProductService(audit);
+      for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
+        products.createServiceProduct({
+          serviceProductType: code,
+          displayName: code,
+          timing: code === "taxi_realtime" ? "realtime" : "reservation",
+          active: true,
+          defaultBillingMode: "meter",
+        });
+        products.upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: code,
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+        });
+      }
+      const ports = new VoiceDomainToolPorts(
+        new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
         undefined,
         {
           sessions: {} as never,
-          sessionRepository: {
-            findAssertedCallerPhone: async () => "0912345678",
-          } as never,
+          sessionRepository: new VoiceSessionRepository(database),
           contacts: {} as never,
           repository,
-          drafts: {
-            areas: {
-              evaluate: () => ({
-                decision: "serviceable" as const,
-                serviceProductType: "taxi_realtime" as const,
-                evaluatedAt: new Date().toISOString(),
-                stops: [],
-                serviceAreaCodes: [],
-                geometryVersionRefs: [],
-                reasonCodes: [],
-                reasonMessages: [],
-              }),
-            },
-          } as never,
-          confirmation: {} as never,
-          credential: "cred-r03-qual",
+          drafts: new VoiceBookingDraftService(
+            repository,
+            {} as never,
+            new ServiceAreaService(),
+            products,
+          ),
+          confirmation,
+          credential: "r03-qualification",
+          ...(withCommands ? { commands } : {}),
         },
         undefined,
         undefined,
-        {
-          ownedMobility: {} as never,
-          complaints: undefined as never,
-          paymentRefund: undefined as never,
-          callbacks: undefined as never,
-          handoffService: handoffService as never,
-        },
+        { ownedMobility: owned },
       );
+      return { ports, products };
     }
 
     async function seedSessionWithLocations(options: {
@@ -200,11 +214,11 @@ describe.skipIf(!connectionString)(
 
       await pool.query(
         "INSERT INTO crm.phase1_call_sessions VALUES ($1,'active',now(),now(),$2::jsonb)",
-        [callId, JSON.stringify({ callId })],
+        [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
       );
       await pool.query(
-        `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
-         VALUES ($1,'brand_test','test',$2::jsonb)`,
+        `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,version,runtime_mapping)
+         VALUES ($1,'brand_test','test',7,$2::jsonb)`,
         [
           scopeId,
           JSON.stringify({
@@ -247,13 +261,20 @@ describe.skipIf(!connectionString)(
             field,
             locationRef,
             JSON.stringify({
-              rawText: field === "pickup" ? "台北車站東三門" : "台北市信義區市府路1號",
+              rawText:
+                field === "pickup" ? "台北車站東三門" : "台北市信義區市府路1號",
               selectedCandidateId: "cand_1",
               entranceId: null,
               address: {
-                address: field === "pickup" ? "台北車站東三門" : "台北市信義區市府路1號",
+                address:
+                  field === "pickup"
+                    ? "台北車站東三門"
+                    : "台北市信義區市府路1號",
                 lat: field === "pickup" ? 25.0478 : 25.0375,
                 lng: field === "pickup" ? 121.5191 : 121.5637,
+                resolvedAt: new Date().toISOString(),
+                coordinateSource: "provider_candidate",
+                geocodeConfidence: "exact",
               },
               resolutionVersion: "provider:now",
               validUntil: new Date(Date.now() + 110_000).toISOString(),
@@ -268,14 +289,19 @@ describe.skipIf(!connectionString)(
         );
       }
 
-      return { voiceSessionId, pickupRef, dropoffRef };
+      scopeIds.set(voiceSessionId, scopeId);
+      return { voiceSessionId, scopeId, callId, pickupRef, dropoffRef };
     }
 
-    function ctxFor(voiceSessionId: string, executionRef: string) {
+    function ctxFor(
+      voiceSessionId: string,
+      executionRef: string,
+      authorizedOrderIds: string[] = [],
+    ) {
       return {
         claims: {
           voiceSessionId,
-          resourceScopeId: randomUUID(),
+          resourceScopeId: scopeIds.get(voiceSessionId)!,
           lineBindingId: "line_1",
           routeProfileId: "route_1",
           routeProfileVersion: 1,
@@ -293,8 +319,10 @@ describe.skipIf(!connectionString)(
           inputEpoch: 1,
           lastProcessedInputSequence: 1,
           sessionVersion: 1,
+          leaseEpoch: 1,
+          providerConnectionGeneration: 1,
         } as never,
-        authorizedOrderIds: [],
+        authorizedOrderIds,
         signal: new AbortController().signal,
         verifiedCallScope: {
           lineBindingId: "line_1",
@@ -303,13 +331,290 @@ describe.skipIf(!connectionString)(
       };
     }
 
+    type Session = Awaited<ReturnType<typeof seedSessionWithLocations>>;
+    async function prepare(
+      ports: VoiceDomainToolPorts,
+      session: Session,
+      args: Partial<
+        Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"]
+      > = {},
+    ) {
+      const result = await ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: session.pickupRef,
+            dropoff_location_ref: session.dropoffRef,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+            ...args,
+          },
+        },
+        ctxFor(session.voiceSessionId, `prepare_${randomUUID()}`),
+      );
+      expect(result.outcome).toBe("ok");
+      return String(result.data.proposal_ref);
+    }
+    async function confirm(
+      ports: VoiceDomainToolPorts,
+      session: Session,
+      proposalRef: string,
+      orderIds: string[] = [],
+    ) {
+      const presented = await ports.executeToolCall(
+        { name: "present_confirmation", args: { proposal_ref: proposalRef } },
+        ctxFor(session.voiceSessionId, `present_${randomUUID()}`, orderIds),
+      );
+      expect(presented.outcome).toBe("ok");
+      // The provider's playback completion is the external media boundary;
+      // arm the real slot through the production confirmation service.
+      expect(
+        await confirmation.markProposalReadbackCompleted({
+          voiceSessionId: session.voiceSessionId,
+          confirmationId: String(presented.data.confirmation_id),
+          playbackSequence: 2,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+      return ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "confirm" },
+        },
+        ctxFor(session.voiceSessionId, `confirm_${randomUUID()}`, orderIds),
+      );
+    }
+    async function counts(session: Session) {
+      const result = await pool.query<{
+        orders: number;
+        proposals: number;
+        receipts: number;
+      }>(
+        `SELECT
+        (SELECT count(*)::int FROM ops.phase1_owned_orders WHERE call_id=$1) AS orders,
+        (SELECT count(*)::int FROM voice.proposal WHERE voice_session_id=$2) AS proposals,
+        (SELECT count(*)::int FROM voice.command_receipt WHERE call_id=$1) AS receipts`,
+        [session.callId, session.voiceSessionId],
+      );
+      return result.rows[0]!;
+    }
+    async function normalSession() {
+      return seedSessionWithLocations({
+        pickupStatus: "eligible",
+        dropoffStatus: "eligible",
+      });
+    }
+    async function create(ports: VoiceDomainToolPorts, session: Session) {
+      const result = await confirm(
+        ports,
+        session,
+        await prepare(ports, session),
+      );
+      expect(result.outcome).toBe("ok");
+      expect(result.data.receipt_status).toBe("succeeded");
+      return String(result.data.booking_ref);
+    }
+    async function change(
+      ports: VoiceDomainToolPorts,
+      session: Session,
+      orderId: string,
+      changes: Extract<
+        VoiceAgentToolCall,
+        { name: "prepare_booking_change" }
+      >["args"]["changes"],
+    ) {
+      const prepared = await ports.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: { booking_ref: orderId, changes },
+        },
+        ctxFor(session.voiceSessionId, `change_${randomUUID()}`, [orderId]),
+      );
+      expect(prepared.outcome).toBe("ok");
+      return confirm(ports, session, String(prepared.data.proposal_ref), [
+        orderId,
+      ]);
+    }
+    it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
+      const session = await normalSession();
+      await pool.query(
+        "UPDATE voice.resource_scope SET runtime_mapping = runtime_mapping || $2::jsonb WHERE scope_id=$1",
+        [
+          session.scopeId,
+          JSON.stringify({ operatingAuthorizationId: "multi-fleet-test" }),
+        ],
+      );
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session);
+      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
+      });
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("scope version changed between prepare and confirm rejects stale qualification", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session);
+      await pool.query(
+        "UPDATE voice.resource_scope SET version=version+1 WHERE scope_id=$1",
+        [session.scopeId],
+      );
+      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+        code: "VOICE_QUALIFICATION_STALE",
+      });
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("normal scope persists its current version, policy and durable dispatch work", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const orderId = await create(ports, session);
+      const order = await owned.getOrderForRead(orderId);
+      expect(order.bookingQualification?.scopeVersion).toBe(7);
+      expect(order.bookingRequirements?.policyVersion).toMatch(/^voice-v1:7:/);
+      expect(await counts(session)).toMatchObject({ orders: 1, receipts: 1 });
+      const items = await pool.query<{ work_type: string }>(
+        `SELECT w.work_type FROM voice.work_item w
+        JOIN voice.command_receipt r USING(command_id) WHERE w.voice_session_id=$1`,
+        [session.voiceSessionId],
+      );
+      expect(items.rows.map((row) => row.work_type).sort()).toEqual([
+        "notify_booking_result",
+        "publish_booking_audit",
+        "request_dispatch",
+      ]);
+    });
+    it("product preference cannot silently fall back to ordinary taxi", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session, {
+        product_preference: "credit_card_airport_transfer",
+      });
+      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
+        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
+      });
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("on_demand to scheduled plus an out-of-area pickup rejects and preserves the original qualification", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const before = await owned.getOrderForRead(id);
+      // Move this session's already provider-resolved pickup outside Taipei.
+      await pool.query(
+        `UPDATE voice.location_task SET resolved_location=jsonb_set(resolved_location,'{address,lat}','23.0')
+        WHERE voice_session_id=$1 AND location_ref=$2`,
+        [session.voiceSessionId, session.pickupRef],
+      );
+      const result = await change(ports, session, id, {
+        pickup_location_ref: session.pickupRef,
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 3600000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      });
+      expect(result.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+      expect((await owned.getOrderForRead(id)).bookingQualification).toEqual(
+        before.bookingQualification,
+      );
+    });
+    it("valid schedule, time and passenger changes persist requalified snapshots", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const requestedAt = new Date(Date.now() + 3600000).toISOString();
+      expect(
+        (
+          await change(ports, session, id, {
+            passenger_count: 2,
+            timing: {
+              mode: "scheduled",
+              pickup_at: requestedAt,
+              time_zone: "Asia/Taipei",
+            },
+          })
+        ).outcome,
+      ).toBe("ok");
+      const scheduled = await owned.getOrderForRead(id);
+      expect(scheduled.bookingQualification).toMatchObject({
+        scopeVersion: 7,
+        timingMode: "scheduled",
+        requestedAt,
+        serviceProductCode: "taxi_reservation",
+      });
+      expect(scheduled.bookingRequirements?.passengerCount).toBe(2);
+      expect(scheduled.reservationWindowStart).toBe(requestedAt);
+      expect(
+        (await change(ports, session, id, { timing: { mode: "on_demand" } }))
+          .outcome,
+      ).toBe("ok");
+      const immediate = await owned.getOrderForRead(id);
+      expect(immediate.bookingQualification?.timingMode).toBe("on_demand");
+      expect(immediate.reservationWindowStart).toBeNull();
+    });
+    it("wheelchair requirement is revalidated during change and does not mutate the order", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const before = await owned.getOrderForRead(id);
+      await expect(
+        change(ports, session, id, { required_capabilities: ["wheelchair"] }),
+      ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
+      expect((await owned.getOrderForRead(id)).aggregateVersion).toBe(
+        before.aggregateVersion,
+      );
+    });
+    it("pickup_point_ref alone must belong to a live server pickup plan", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const before = await owned.getOrderForRead(id);
+      expect(
+        (await change(ports, session, id, { pickup_point_ref: "forged-point" }))
+          .error_code,
+      ).toBe("LOCATION_AMBIGUOUS");
+      expect((await owned.getOrderForRead(id)).aggregateVersion).toBe(
+        before.aggregateVersion,
+      );
+      await pool.query(
+        `UPDATE voice.location_task SET pickup_plan=$3::jsonb WHERE voice_session_id=$1 AND location_ref=$2`,
+        [
+          session.voiceSessionId,
+          session.pickupRef,
+          JSON.stringify({ pickupPointRef: "server-point" }),
+        ],
+      );
+      expect(
+        (await change(ports, session, id, { pickup_point_ref: "server-point" }))
+          .outcome,
+      ).toBe("ok");
+      const changed = await owned.getOrderForRead(id);
+      expect(changed.pickup.addressId).toBe("server-point");
+      expect(changed.bookingQualification?.pickup.address.addressId).toBe(
+        "server-point",
+      );
+    });
+    it("missing commands fails confirmation without an orphan order or succeeded receipt", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts(false);
+      const result = await confirm(
+        ports,
+        session,
+        await prepare(ports, session),
+      );
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(result.data.receipt_status).not.toBe("succeeded");
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+
     it("rejects prepare_booking with LOCATION_AMBIGUOUS when the real resolve_location row is needs_input", async () => {
       const { voiceSessionId, pickupRef, dropoffRef } =
         await seedSessionWithLocations({
           pickupStatus: "needs_input",
           dropoffStatus: "eligible",
         });
-      const ports = makePorts();
+      const { ports } = makePorts();
       const result = await ports.executeToolCall(
         {
           name: "prepare_booking",
@@ -324,6 +629,11 @@ describe.skipIf(!connectionString)(
       );
       expect(result.outcome).toBe("rejected");
       expect(result.error_code).toBe("LOCATION_AMBIGUOUS");
+      const proposals = await pool.query(
+        "SELECT proposal_id FROM voice.proposal WHERE voice_session_id=$1",
+        [voiceSessionId],
+      );
+      expect(proposals.rows).toHaveLength(0);
     });
 
     it("rejects prepare_booking with LOCATION_AMBIGUOUS when the real resolve_location row is ineligible", async () => {
@@ -332,7 +642,7 @@ describe.skipIf(!connectionString)(
           pickupStatus: "ineligible",
           dropoffStatus: "eligible",
         });
-      const ports = makePorts();
+      const { ports } = makePorts();
       const result = await ports.executeToolCall(
         {
           name: "prepare_booking",
@@ -347,6 +657,11 @@ describe.skipIf(!connectionString)(
       );
       expect(result.outcome).toBe("rejected");
       expect(result.error_code).toBe("LOCATION_AMBIGUOUS");
+      const proposals = await pool.query(
+        "SELECT proposal_id FROM voice.proposal WHERE voice_session_id=$1",
+        [voiceSessionId],
+      );
+      expect(proposals.rows).toHaveLength(0);
     });
 
     it("accepts prepare_booking and builds a proposal when both real resolve_location rows are eligible", async () => {
@@ -355,7 +670,7 @@ describe.skipIf(!connectionString)(
           pickupStatus: "eligible",
           dropoffStatus: "eligible",
         });
-      const ports = makePorts();
+      const { ports } = makePorts();
       const result = await ports.executeToolCall(
         {
           name: "prepare_booking",

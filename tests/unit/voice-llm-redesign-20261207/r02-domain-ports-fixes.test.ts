@@ -670,8 +670,18 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     );
     const proposals = new Map<string, Record<string, unknown>>();
     const repo = {
+      findResourceScopeById: vi.fn(async () => ({
+        scopeId: SCOPE_ID,
+        version: 1,
+        status: "active",
+        runtimeMapping: {
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+        },
+      })),
       findSessionById: vi.fn(async () => ({
         voiceSessionId: SID,
+        resourceScopeId: SCOPE_ID,
         callId: CALL_ID,
         controlOwner: "ai",
         dialogState: "active",
@@ -842,10 +852,10 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
             })),
           } as never,
           {
+            prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
             getRuntimeServiceProductByType: vi.fn((type: string) => ({
               active: true,
-              timing:
-                type === "taxi_reservation" ? "reservation" : "realtime",
+              timing: type === "taxi_reservation" ? "reservation" : "realtime",
               updatedAt: "2026-01-01T00:00:00.000Z",
             })),
             assertRuntimeProfileServiceProductActive: vi.fn(() => ({

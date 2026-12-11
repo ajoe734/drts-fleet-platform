@@ -249,6 +249,8 @@ function createConversationalHarness() {
     findResourceScopeById: vi.fn(async (id: string) =>
       id === SCOPE_ID
         ? {
+            scopeId: SCOPE_ID,
+            version: 1,
             resourceScopeId: SCOPE_ID,
             status: "active",
             brandId: "brand-taipei-taxi",
@@ -779,6 +781,7 @@ function createConversationalHarness() {
           })),
         } as never,
         {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
           getRuntimeServiceProductByType: vi.fn((type: string) => ({
             active: true,
             timing: type === "taxi_reservation" ? "reservation" : "realtime",
