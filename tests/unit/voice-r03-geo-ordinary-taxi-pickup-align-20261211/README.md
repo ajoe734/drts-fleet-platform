@@ -33,7 +33,7 @@ evidence was copied. The test command is
 | Driver / ops note visibility                                                                    | Ports passes `pickupLoc.address` directly to order at `voice-domain-tool-ports.ts:2406`; driver `trip.tsx:1243`, route-display.tsx:79 and ops `review/page.tsx:267` read `pickup.address`; ops dispatch board also reads `addressName` | Read-only trace confirms why both display fields carry notes                                     | Static source inspection, no App edits or browser/server run                                                                                                                                                  | PG order persistence and runtime UI verification not executed                                                        |
 | `voice_r03_geo_ordinary_taxi_pickup_align_20261211_merged_with_ci_and_review`                   | Whole task                                                                                                                                                                                                                             | Unsatisfied                                                                                      | No candidate / PR / hosted run yet                                                                                                                                                                            | Scope blockers below; no acceptance credit                                                                           |
 
-## Supervisor scope expansion required
+## Initial checkpoint scope blockers (historical; see resumed dispatch below)
 
 Local checks completed with timeouts: ESLint for the changed service/test
 passed (exit 0, `lint-final.log`); Prettier and `git diff --check` passed.
@@ -55,7 +55,7 @@ Source / log hashes for this checkpoint (before this README-only edit):
 - `after.log`: `0b23c1420739c441d767d7b8e63c416d660d049b8bbcd863fb4ae042795aab9b`
 - `scoped-final.log`: `b88401cceeb12fdc88b53a0285e7e6e41741e38843d0ceb94e18987fd39b49c9`
 
-Current write scopes permit only the service and this unit-test directory.
+At that checkpoint, write scopes permitted only the service and this unit-test directory.
 The following paths are necessary and have **not** been edited:
 
 1. `apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts`:
@@ -86,3 +86,66 @@ The following paths are necessary and have **not** been edited:
 After expansion, original owner continues these repairs and runs hosted checks,
 then creates the PR and hands the final pushed SHA to Claude2. No change to
 qualification gates or confirmation evidence is authorized by this checkpoint.
+
+## Resumed dispatch — 2026-12-11
+
+Supervisor authorized `tests/unit/voice-customer-service/geo.test.ts` at
+01:31:29Z. Its two ordinary-taxi metadata-gate cases now expect `eligible`
+after explicit candidate selection and verify the stored passenger notes,
+unchanged provider normalized address and entrance identity. Autonomous,
+prohibited stopping, CAS, cross-field, multiple provider-point selection and
+provider-identity checks remain in place. The production service and dedicated
+bridge suite remain unchanged from `aa324104a`.
+
+The ports readback repair is assigned to
+`VOICE-R03-GEO-PORTS-WIRING-20261211`; it is no longer a request to expand this
+task into ports. Read-only verification still finds `handlePrepareBooking`
+prefers `normalizedAddress` over `address`, so appending notes to the display
+address alone does not satisfy spoken confirmation. This task does not claim
+that confirmation, qualification, ownership or order persistence was tested by
+the bridge suite.
+
+Fresh base: `origin/dev=c50b7b211b4e60c0802cc550e4ce3e6726587b85`.
+Its service blob SHA256 is
+`bc49cd4de1218a4fc6e90598b3934fb221470476420e4d8ae88f7f2accdeffd1`,
+identical to the original base service. The defect is still present. The
+original checkpoint's local logs were absent from this dispatch workspace;
+the results below are fresh evidence rather than copies or assumed passes.
+
+| Finding / acceptance                                                                                 | Source / change                                                                                                            | Old → resumed result                                               | Command / evidence                                                                                                                                                                                                                               | Unverified limit                                                      |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| R03 F13 hospital emergency entrance, relative bento POI, bare POI, accessible-first provider choices | Real service via `createVoiceConversationalGeoPort`; only GeoService boundary replaced                                     | Current dev: 6 fail / 3 pass, exit 1; task service: all 9 pass     | `timeout 120s pnpm exec vitest run --config .local/voice-r03-geo-ordinary-taxi-pickup-align-20261211/origin-dev.config.ts tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211/pickup.test.ts`; `origin-dev-repro.log`                   | No spoken confirmation or PG claim                                    |
+| Authorized obsolete ordinary-taxi gate assertions                                                    | `geo.test.ts` two cases, including passenger note persistence in the production in-memory location repository              | Resume before: 2 fail / 13 pass, exit 1; after: 15 pass, exit 0    | `timeout 120s pnpm exec vitest run tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211/pickup.test.ts tests/unit/voice-customer-service/geo.test.ts`; `resume-before.log`, `resume-scoped-final.log`                                    | Not transactional order persistence                                   |
+| Broader voice unit regression                                                                        | Existing `tests/unit/voice-customer-service` plus dedicated bridge suite                                                   | 23 files / 262 tests pass; recording suite fails at import, exit 1 | `timeout 180s pnpm exec vitest run tests/unit/voice-customer-service tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211/pickup.test.ts`; `resume-regression.log`                                                                       | Missing `@aws-sdk/client-s3` from media worker; no install attempted  |
+| Scoped lint                                                                                          | Service, dedicated bridge test and existing geo test                                                                       | Exit 0                                                             | `timeout 120s pnpm exec eslint apps/api/src/modules/geo/voice-location.service.ts tests/unit/voice-customer-service/geo.test.ts tests/unit/voice-r03-geo-ordinary-taxi-pickup-align-20261211/pickup.test.ts --max-warnings=0`; `resume-lint.log` | No full-repository lint claim                                         |
+| Driver / ops display                                                                                 | Driver `trip.tsx:1243`, `route-display.tsx:79`, ops `review/page.tsx:267`; order creation uses `pickup: pickupLoc.address` | Read-only trace reconfirmed                                        | Source inspection at task HEAD                                                                                                                                                                                                                   | No browser or hosted order/UI execution                               |
+| `voice_r03_geo_ordinary_taxi_pickup_align_20261211_merged_with_ci_and_review`                        | Whole task                                                                                                                 | Unsatisfied                                                        | No frozen candidate, review, merge or acceptance credit                                                                                                                                                                                          | Dedicated hosted PG regression and scope coordination remain required |
+
+The dev reproduction uses `git show origin/dev:apps/api/src/modules/geo/voice-location.service.ts`
+saved under `.local/` with only three relative imports rewritten to their
+original absolute source paths. Its Vitest config merges the repository config
+and aliases only the service import to that snapshot. A symlink to the existing
+API `node_modules` makes the snapshot's dependencies resolve. No active source
+file was reset and no package installation or VM service was used. The first
+probe lacked that dependency path and collected no tests; only the subsequent
+6-failure execution above counts as reproduction.
+
+All new logs and probe files are under this assigned worktree's
+`.local/voice-r03-geo-ordinary-taxi-pickup-align-20261211/`.
+
+| Evidence file             | SHA256                                                             |
+| ------------------------- | ------------------------------------------------------------------ |
+| `origin-dev-repro.log`    | `cf7be44d9915c1176bb94b3ed2526f59822caa06e36af8c073bef71d91a0fd84` |
+| `resume-scoped-final.log` | `62076f27166e04139253e37a93bfb02bd562ee0ccf0330d047a3c678c80347ce` |
+| `resume-regression.log`   | `a02b8b0add8069ceef62c1626129a77ec6c00582df02789be56dad03bf5b874a` |
+| `resume-lint.log`         | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+
+Remaining scope request to Supervisor: authorize the dedicated
+`tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts`
+and the hosted PostgreSQL step in `.github/workflows/ci-integ.yml`, or explicitly
+assign that acceptance to the dependent ports task. Both paths remain outside
+the current write scopes. Existing generic CI does not pass
+`UV_BOOKING_TEST_DATABASE_URL` to this new suite, so a silently skipped PG test
+would not provide the required evidence. No local PG/server/browser/Compose
+can substitute. The published checkpoint is recoverable work, not a final
+candidate; do not merge it as full acceptance before resolving this gap.

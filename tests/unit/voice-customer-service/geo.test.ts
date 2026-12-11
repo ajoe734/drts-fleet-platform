@@ -199,7 +199,9 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
 
   it("enforces CAS, cross-field/session isolation, multi-entrance selection, and autonomous vs ordinary taxi eligibility (VA-G07..G11)", async () => {
     const repo = new InMemoryVoiceLocationRevisionRepository();
-    const locService = new VoiceLocationService(makeGeoServiceStub([candidateA]));
+    const locService = new VoiceLocationService(
+      makeGeoServiceStub([candidateA]),
+    );
     const port = createVoiceConversationalGeoPort({
       locationService: locService,
       store: repo,
@@ -302,7 +304,10 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
     expect(taxiOk.outcome).toBe("ok");
     expect(taxiOk.data.operational_status).toBe("eligible");
     const locRef = String(taxiOk.data.location_ref);
-    const snapshot = await taxiPort.getVerifiedLocationSnapshot("vs-av-1", locRef);
+    const snapshot = await taxiPort.getVerifiedLocationSnapshot(
+      "vs-av-1",
+      locRef,
+    );
     expect(snapshot?.operationalStatus).toBe("eligible");
     expect(snapshot?.resolutionState).toBe("operationally_validated");
   });
@@ -327,7 +332,7 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
     expect(res.outcome).toBe("unavailable");
   });
 
-  it("preserves description, relation, and mobility constraints in query and gates operational validation on unverified relative/accessible pickup (F13, VA-G01..G11)", async () => {
+  it("preserves ordinary taxi relation and mobility notes without requiring provider metadata, while rejecting prohibited stopping (F13, VA-G01..G11)", async () => {
     const capturedQueries: string[] = [];
     const anchorPoi: GeocodeCandidate = {
       candidateId: "cand-anchor-poi",
@@ -425,13 +430,14 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       candidates.find((c) => c.label === "幸福便當店")!.candidate_ref,
     );
     const verifiedRef = String(
-      candidates.find((c) => c.label === "對面公車站無障礙避車彎")!.candidate_ref,
+      candidates.find((c) => c.label === "對面公車站無障礙避車彎")!
+        .candidate_ref,
     );
     const redCurbRef = String(
       candidates.find((c) => c.label === "紅線禁停區")!.candidate_ref,
     );
 
-    // Selecting unverified anchor POI must stay unresolved (needs_input) rather than eligible.
+    // Ordinary taxi uses the selected anchor and retains passenger statements.
     const unverifiedSelect = await port.resolveLocation(
       {
         mode: "select",
@@ -442,13 +448,20 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       },
       ctx,
     );
-    expect(unverifiedSelect.outcome).toBe("needs_input");
-    expect(unverifiedSelect.data.resolution_state).toBe("resolved");
-    expect(unverifiedSelect.data.operational_status).toBe("needs_input");
-    expect(unverifiedSelect.data.unresolved_constraints).toEqual([
-      "relative_position_opposite_unverified",
-      "mobility_access_unverified",
-    ]);
+    expect(unverifiedSelect.outcome).toBe("ok");
+    expect(unverifiedSelect.data.resolution_state).toBe(
+      "operationally_validated",
+    );
+    expect(unverifiedSelect.data.operational_status).toBe("eligible");
+    expect(unverifiedSelect.data.unresolved_constraints).toEqual([]);
+    const anchorState = await repo.findLocationTaskByRef(locTaskRef);
+    const anchorAddress = anchorState?.resolvedLocation?.address as Record<
+      string,
+      unknown
+    >;
+    expect(anchorAddress.address).toContain("乘客描述：對面");
+    expect(anchorAddress.address).toContain("wheelchair");
+    expect(anchorAddress.normalizedAddress).toBe(anchorPoi.address);
 
     // Selecting verified opposite + wheelchair accessible pickup succeeds.
     const verifiedSelect = await port.resolveLocation(
@@ -462,7 +475,9 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       ctx,
     );
     expect(verifiedSelect.outcome).toBe("ok");
-    expect(verifiedSelect.data.resolution_state).toBe("operationally_validated");
+    expect(verifiedSelect.data.resolution_state).toBe(
+      "operationally_validated",
+    );
     expect(verifiedSelect.data.operational_status).toBe("eligible");
     expect(verifiedSelect.data.unresolved_constraints).toEqual([]);
 
@@ -484,7 +499,7 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
     ]);
   });
 
-  it("gates relation=at_entrance, entrance_description mismatches, and bare POI centers while accepting verified entrances (VA-G04, VA-G05)", async () => {
+  it("accepts ordinary taxi entrance descriptions and bare POIs as passenger notes while retaining provider entrance identity (VA-G04, VA-G05)", async () => {
     const bareHospitalPoi: GeocodeCandidate = {
       candidateId: "cand-bare-poi",
       providerCandidateId: "prov-bare-poi",
@@ -580,7 +595,7 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       candidates.find((c) => c.label === "台大醫院東址急診門口")!.candidate_ref,
     );
 
-    // Unverified hospital POI with relation=at_entrance must NOT bypass operational gate
+    // Missing hospital entrance metadata alone does not block ordinary taxi.
     const unverifiedHospital = await port.resolveLocation(
       {
         mode: "select",
@@ -591,17 +606,14 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       },
       ctx,
     );
-    expect(unverifiedHospital.outcome).toBe("needs_input");
-    expect(unverifiedHospital.data.resolution_state).toBe("resolved");
-    expect(unverifiedHospital.data.operational_status).toBe("needs_input");
-    expect(unverifiedHospital.data.unresolved_constraints).toContain(
-      "relative_position_at_entrance_unverified",
+    expect(unverifiedHospital.outcome).toBe("ok");
+    expect(unverifiedHospital.data.resolution_state).toBe(
+      "operationally_validated",
     );
-    expect(unverifiedHospital.data.unresolved_constraints).toContain(
-      "entrance_selection_required",
-    );
+    expect(unverifiedHospital.data.operational_status).toBe("eligible");
+    expect(unverifiedHospital.data.unresolved_constraints).toEqual([]);
 
-    // Non-hospital candidate without verified entrance also fails relation=at_entrance gate
+    // The same policy applies to a selected street location without entrance data.
     const unverifiedStreet = await port.resolveLocation(
       {
         mode: "select",
@@ -612,12 +624,12 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       },
       ctx,
     );
-    expect(unverifiedStreet.outcome).toBe("needs_input");
-    expect(unverifiedStreet.data.resolution_state).toBe("resolved");
-    expect(unverifiedStreet.data.operational_status).toBe("needs_input");
-    expect(unverifiedStreet.data.unresolved_constraints).toEqual([
-      "relative_position_at_entrance_unverified",
-    ]);
+    expect(unverifiedStreet.outcome).toBe("ok");
+    expect(unverifiedStreet.data.resolution_state).toBe(
+      "operationally_validated",
+    );
+    expect(unverifiedStreet.data.operational_status).toBe("eligible");
+    expect(unverifiedStreet.data.unresolved_constraints).toEqual([]);
 
     // Verified provider entrance satisfies relation=at_entrance
     const verifiedSelect = await port.resolveLocation(
@@ -632,11 +644,13 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       ctx,
     );
     expect(verifiedSelect.outcome).toBe("ok");
-    expect(verifiedSelect.data.resolution_state).toBe("operationally_validated");
+    expect(verifiedSelect.data.resolution_state).toBe(
+      "operationally_validated",
+    );
     expect(verifiedSelect.data.operational_status).toBe("eligible");
     expect(verifiedSelect.data.unresolved_constraints).toEqual([]);
 
-    // Mismatched entrance_description is still gated even when candidate has another entranceId
+    // A passenger description remains a note; it cannot rewrite provider entrance identity.
     const mismatchRefine = await port.resolveLocation(
       {
         mode: "refine",
@@ -666,12 +680,20 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       },
       ctx,
     );
-    expect(mismatchSelect.outcome).toBe("needs_input");
-    expect(mismatchSelect.data.unresolved_constraints).toContain(
-      "entrance_description_unverified",
-    );
+    expect(mismatchSelect.outcome).toBe("ok");
+    expect(mismatchSelect.data.operational_status).toBe("eligible");
+    expect(mismatchSelect.data.unresolved_constraints).toEqual([]);
+    const mismatchState = await repo.findLocationTaskByRef(locTaskRef);
+    const mismatchAddress = mismatchState?.resolvedLocation?.address as Record<
+      string,
+      unknown
+    >;
+    expect(mismatchAddress.address).toContain("後門");
+    expect(mismatchAddress.addressName).toContain("乘客描述");
+    expect(mismatchAddress.normalizedAddress).toBe(verifiedEntrance.address);
+    expect(mismatchState?.resolvedLocation?.entranceId).toBe("ntuh-east-er");
 
-    // Bare restaurant POI without relation clue is NOT treated as an eligible pickup point (VA-G04)
+    // Ordinary taxi does not require a prebuilt pickup point at a selected restaurant.
     const bareRestaurantPoi: GeocodeCandidate = {
       candidateId: "cand-bare-rest",
       providerCandidateId: "prov-bare-rest",
@@ -716,12 +738,10 @@ describe("VCS-GEO-001 conversational geo resolution, cross-turn rejection, CAS &
       },
       ctx,
     );
-    expect(poiSelect.outcome).toBe("needs_input");
-    expect(poiSelect.data.resolution_state).toBe("resolved");
-    expect(poiSelect.data.operational_status).toBe("needs_input");
-    expect(poiSelect.data.unresolved_constraints).toEqual([
-      "poi_pickup_point_unverified",
-    ]);
+    expect(poiSelect.outcome).toBe("ok");
+    expect(poiSelect.data.resolution_state).toBe("operationally_validated");
+    expect(poiSelect.data.operational_status).toBe("eligible");
+    expect(poiSelect.data.unresolved_constraints).toEqual([]);
   });
 
   it("rejects fabricated clue/candidate refs in refine, fails closed on degraded search, and detects stable placeId conflicts on select (VA-G03, VA-G08)", async () => {
