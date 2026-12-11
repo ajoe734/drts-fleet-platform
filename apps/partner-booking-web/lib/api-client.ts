@@ -181,7 +181,7 @@ export function createPartnerSessionFromIngressHandoff(
  * call; nothing here is trusted locally. The identity fields below are not
  * read back from the token -- callers never send anything but
  * `Authorization` and `x-tenant-id` (a resource selector, not proof of
- * identity; see apps/api/src/common/auth/auth.extractor.ts:37) built from
+ * identity -- the API's own auth extractor documents this) built from
  * this object, and `tenantId` must match `partnerEntry.tenantId` for this to
  * route correctly, so no decoding is needed. This lets read, the cancel
  * action, and a reload/retry of the same page reuse one real session
