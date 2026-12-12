@@ -150,6 +150,14 @@ export async function readHangup(
       }),
     "Expected one matching durable finalize_recording work item",
   );
+  // Check each snapshot independently. A worker may claim or finish this
+  // same job between reads, so its status is not part of the replay identity.
+  requireState(
+    item.status === "pending" ||
+      item.status === "leased" ||
+      item.status === "completed",
+    "Expected pending, leased or completed finalize_recording work",
+  );
   return {
     sessionVersion: session.sessionVersion,
     eventId: event.event_id,

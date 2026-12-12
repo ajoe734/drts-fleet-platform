@@ -213,6 +213,32 @@ describe("hangup readback (offline PG row boundary)", () => {
   });
 
   const closed = { ...replayFixture, callState: "closed", hangup };
+  async function replayWithStatus(status: string) {
+    const first = await read([event], [setup, work]);
+    const replayed = await read([event], [setup, { ...work, status }]);
+    assertHangupReplay(
+      replayFixture,
+      { ...closed, hangup: first },
+      { ...closed, hangup: replayed },
+    );
+  }
+  it.each(["pending", "leased", "completed"])(
+    "allows the same finalize_recording job to be %s on replay",
+    async (status) => {
+      await expect(replayWithStatus(status)).resolves.toBeUndefined();
+    },
+  );
+  it.each(["failed", "dead_letter"])(
+    "rejects a %s finalize_recording job on first close or same-ID replay",
+    async (status) => {
+      await expect(replayWithStatus(status)).rejects.toThrow(
+        "finalize_recording",
+      );
+      await expect(read([event], [setup, { ...work, status }])).rejects.toThrow(
+        "finalize_recording",
+      );
+    },
+  );
   it("accepts a closed session with the original durable business identities", () => {
     expect(() =>
       assertHangupReplay(replayFixture, closed, closed),

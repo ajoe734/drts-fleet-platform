@@ -1,21 +1,34 @@
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
+import { DatabaseService } from "../../../../apps/api/src/common/db";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import { bindVoiceAudioReadback } from "./readback";
 import type { VoiceAudioFixture } from "./run-fixture";
 
 describe("PBX handoff readback (offline PG row boundary)", () => {
-  const fixture = {
+  const tenantId = randomUUID();
+  const fixture: VoiceAudioFixture = {
     runId: "run",
-    scopeId: "scope",
+    tenantId,
+    scopeId: tenantId,
+    queueId: "queue",
+    serviceAreaId: "area",
+    areaCode: "area",
+    driverId: "driver",
+    vehicleId: "vehicle",
+    agentEndpoint: "endpoint",
+    pickup: { lat: 24.92, lng: 121.23 },
+    dropoff: { lat: 24.921, lng: 121.231 },
     providerAccountId: "provider",
     brandId: "brand",
     lineBindingId: "line",
-    routeProfileId: "route",
+    routeProfileId: randomUUID(),
     routeProfileVersion: 1,
     dnis: "700000",
     agentId: "agent",
     handoffQueueTarget: "ops-default-queue",
-  } as VoiceAudioFixture;
+  };
   const stamp = new Date("2026-12-12T00:00:00Z");
   const observed = {
     sessionId: "session",
@@ -64,53 +77,80 @@ describe("PBX handoff readback (offline PG row boundary)", () => {
       brand_id: fixture.brandId,
       status: "active",
     };
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce({ rows: [] }) // SET TRANSACTION
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            ...identity,
-            ...line,
-            created_at: stamp,
-            route_profile_id: fixture.routeProfileId,
-            route_profile_version: fixture.routeProfileVersion,
-            media_state: "active",
-            session_version: 5,
-            ...session,
-          },
-        ],
-      })
-      .mockResolvedValueOnce({ rows: [line] })
-      .mockResolvedValueOnce({ rows: [scope] })
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            ...identity,
-            handoff_id: observed.handoffId,
-            target_kind: "human_queue",
-            target: fixture.handoffQueueTarget,
-            agent_id: fixture.agentId,
-            enqueued_at: stamp,
-            queue_status: "connected",
-            handoff_status: "connected",
-            rebound_lease_epoch: 2,
-            media_ack_at: null,
-            media_ack_version: null,
-            ...item,
-          },
-        ],
-      });
-    const database = {
-      isEnabled: () => true,
-      query,
-      withTransaction: async (
-        work: (tx: { query: typeof query }) => Promise<unknown>,
-      ) => work({ query }),
+    const rows = {
+      session: {
+        ...identity,
+        line_binding_id: fixture.lineBindingId,
+        provider_account_id: fixture.providerAccountId,
+        created_at: stamp,
+        route_profile_id: fixture.routeProfileId,
+        route_profile_version: fixture.routeProfileVersion,
+        media_state: "active",
+        session_version: 5,
+        ...session,
+      },
+      line_binding: line,
+      resource_scope: scope,
+      handoff: {
+        ...identity,
+        handoff_id: observed.handoffId,
+        target_kind: "human_queue",
+        target: fixture.handoffQueueTarget,
+        agent_id: fixture.agentId,
+        enqueued_at: stamp,
+        queue_status: "connected",
+        handoff_status: "connected",
+        rebound_lease_epoch: 2,
+        media_ack_at: null,
+        media_ack_version: null,
+        ...item,
+      },
     };
-    const run = { runId: fixture.runId, database } as VoiceAudioDatabaseRun;
+    const query = async (sql: string) => {
+      if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql))
+        return { rows: [] };
+      const table = /FROM voice\.(\w+)/.exec(sql)?.[1];
+      if (!table || !Object.hasOwn(rows, table))
+        throw new Error("Unexpected readback query");
+      return { rows: [rows[table as keyof typeof rows]] };
+    };
+    const pool = {
+      connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+    } as unknown as Pool;
+    const run = {
+      runId: fixture.runId,
+      database: new DatabaseService(pool),
+    } as VoiceAudioDatabaseRun;
     return bindVoiceAudioReadback(run, fixture).handoff;
   }
+
+  it("preserves AI ownership and the original lease while queued", async () => {
+    const waiting = {
+      control_owner: "ai",
+      lease_epoch: observed.initialLease,
+      conversation_mode: "handoff_wait",
+      dialog_state: "handoff_wait",
+    };
+    const queued = {
+      queue_status: "queued",
+      handoff_status: "queued",
+      agent_id: null,
+      rebound_lease_epoch: null,
+    };
+    const input = {
+      ...observed,
+      phase: "queued",
+      lease: observed.initialLease,
+    } as const;
+    await expect(read(waiting, queued)(input)).resolves.toMatchObject({
+      owner: "ai",
+      publicStatus: "queued",
+      reboundLease: null,
+    });
+    await expect(read(waiting, { ...queued, ...ack })(input)).rejects.toThrow(
+      "Handoff",
+    );
+  });
 
   it("keeps coordinator takeover and the completed PBX bridge connecting until ACK", async () => {
     await expect(
@@ -173,6 +213,12 @@ describe("PBX handoff readback (offline PG row boundary)", () => {
     ).rejects.toThrow("media ACK");
     await expect(
       read(human, ack)({ ...acknowledged, mediaAckVersion: 2 }),
+    ).rejects.toThrow("media ACK");
+    await expect(
+      read({ ...human, control_owner: "coordinator" }, ack)(acknowledged),
+    ).rejects.toThrow("media ACK");
+    await expect(
+      read(human, { ...ack, rebound_lease_epoch: 3 })(acknowledged),
     ).rejects.toThrow("media ACK");
   });
 });
