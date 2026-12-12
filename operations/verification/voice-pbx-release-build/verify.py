@@ -218,8 +218,12 @@ def verify(stage, snapshot, library_dirs):
     if b"\0" + LOCK["pjproject"]["version"].encode() + b"\0" not in pj.data or "pj_get_version" not in pj.defined():
         raise Invalid("Linked pjproject version/export mismatch")
     res_pjproject = next(e for e in roots if e.path.name == "res_pjproject.so")
-    if "libasteriskpj.so.2" not in res_pjproject.needed or "pj_get_version" not in res_pjproject.required_symbols():
-        raise Invalid("res_pjproject is not linked to bundled pjproject")
+    res_pjsip = next(e for e in roots if e.path.name == "res_pjsip.so")
+    # Bundled PJ is a daemon DT_NEEDED dependency. Asterisk intentionally
+    # resolves module PJ imports through that global scope, not a per-module
+    # DT_NEEDED edge. Read the real imports instead of assuming another layout.
+    if "libasteriskpj.so.2" not in daemon.needed or "pj_init" not in res_pjproject.required_symbols() or "pj_get_version" not in res_pjsip.required_symbols():
+        raise Invalid("Daemon/PJSIP modules are not linked to bundled pjproject")
     srtp = Elf(prefix / "lib/libsrtp2.so.1")
     if b"libsrtp2 " + LOCK["libsrtp"]["version"].encode() + b"\0" not in srtp.data:
         raise Invalid("Linked SRTP version mismatch")
@@ -229,6 +233,16 @@ def verify(stage, snapshot, library_dirs):
     if "libsrtp2.so.1" not in res_srtp.needed or "srtp_init" not in res_srtp.required_symbols():
         raise Invalid("res_srtp is not dynamically linked to staged SRTP")
     roots.extend([srtp, pj])
+    key_linkage = []
+    for consumer, provider, symbols in (
+            (res_pjproject, pj, {"pj_init"}),
+            (res_pjsip, pj, {"pj_get_version", "pjsip_endpt_create"}),
+            (res_srtp, srtp, {"srtp_init", "srtp_protect"})):
+        for symbol in sorted(symbols):
+            if symbol not in consumer.required_symbols() or symbol not in provider.defined():
+                raise Invalid("Missing key linked symbol: " + symbol)
+            key_linkage.append({"consumer": consumer.path.name, "symbol": symbol,
+                                "provider": provider.path.name, "providerSha256": identity(provider.path)["sha256"]})
     search = [prefix / "lib", *map(Path, library_dirs)]
     closure = {str(e.path): e for e in roots}
     queue = list(roots)
@@ -276,6 +290,7 @@ def verify(stage, snapshot, library_dirs):
             "pjprojectVersionFromElf": LOCK["pjproject"]["version"],
             "srtpVersionFromElf": LOCK["libsrtp"]["version"], "buildoptSum": next(iter(sums)),
             "requiredCatalog": catalogs, "modules": modules, "builtinModules": builtin,
+            "keyLinkage": key_linkage,
             "dependencyClosure": [e.report() for _, e in sorted(closure.items())], "dependencyEdges": edges,
             "externalLibrarySearch": list(map(str, search[1:])),
             "limitations": ["No daemon execution, dlopen, live SIP/ARI/RTP or deployment check",

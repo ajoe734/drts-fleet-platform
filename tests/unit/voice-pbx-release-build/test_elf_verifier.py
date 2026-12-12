@@ -186,7 +186,19 @@ class RealStagedPackageTests(unittest.TestCase):
         self.reject_edit(self.stage / "opt/drts-pbx/lib/libsrtp2.so.1", b"libsrtp2 2.6.0\x00", b"libsrtp2 2.5.0\x00", "SRTP version")
 
     def test_unresolved_dynamic_dependency(self):
-        self.reject_edit(self.moddir / "chan_pjsip.so", b"libasteriskpj.so.2\x00", b"libNONEXISTpJ.so.2\x00", "DT_NEEDED unresolved")
+        self.reject_edit(self.moddir / "res_srtp.so", b"libsrtp2.so.1\x00", b"libFAIL2.so.1\x00", "not dynamically linked to staged SRTP")
+
+    def test_unresolved_transitive_dependency(self):
+        self.reject_edit(self.stage / "opt/drts-pbx/lib/libasteriskpj.so.2", b"libuuid.so.1\x00",
+                         b"libFAIL.so.1\x00", "DT_NEEDED unresolved")
+
+    def test_missing_pj_daemon_dependency(self):
+        self.reject_edit(self.stage / "opt/drts-pbx/sbin/asterisk", b"libasteriskpj.so.2\x00",
+                         b"libNONEXISTpJ.so.2\x00", "not linked to bundled pjproject")
+
+    def test_missing_paired_optional_api(self):
+        self.reject_edit(self.moddir / "func_drts_paired_recording.so", b"__ast_drts_paired_recording_is_armed\x00",
+                         b"__bad_drts_paired_recording_is_armed\x00", "Missing paired recorder optional API linkage")
 
     def test_unresolved_symbol_version(self):
         self.reject_edit(self.moddir / "chan_pjsip.so", b"GLIBC_2.2.5\x00", b"GLIBC_9.9.9\x00", "Symbol version unresolved")
