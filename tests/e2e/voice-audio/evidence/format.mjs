@@ -233,7 +233,10 @@ export const scopeShape = shape(
 );
 
 const outcome = oneOf("succeeded", "denied", "failed", "committed", "replayed");
-const plannedTool = shape({ name: toolName, outcome });
+const plannedTool = shape(
+  { name: toolName, outcome },
+  { delivery: oneOf("fenced_on_hangup") },
+);
 export const planShape = shape({
   version: oneOf(VERSION),
   cases: list(
@@ -286,7 +289,10 @@ const tool = shape(
     authorization: oneOf("allowed", "denied"),
     trace: controlledArtifact,
   },
-  { operationIdHash: hash },
+  {
+    operationIdHash: hash,
+    fencedOutput: shape({ atMs: nat, trace: controlledArtifact }),
+  },
 );
 const confirmation = shape({
   requestIdHash: hash,
@@ -302,6 +308,7 @@ const confirmation = shape({
   playbackStartedMs: nat,
   playbackEndedMs: positive,
   playbackCompletion: oneOf("caller_leg_audible"),
+  expiresMs: positive,
   utteranceIdHash: hash,
   utterancePlaybackGeneration: positive,
   utterancePlaybackSequence: positive,
@@ -429,16 +436,19 @@ export const observedShape = shape(
       unexpectedWrites: nat,
       readback: controlledArtifact,
     }),
-    dispatch: shape(
-      {
-        operationIdHash: hash,
-        receiptIdHash: hash,
-        orderIdHash: hash,
-        jobIdHash: hash,
-        source: oneOf("formal_dispatch"),
-        readback: controlledArtifact,
-      },
-      { driverTaskIdHash: hash, offerIdHash: hash, assignmentIdHash: hash },
+    dispatch: list(
+      shape(
+        {
+          operationIdHash: hash,
+          receiptIdHash: hash,
+          orderIdHash: hash,
+          jobIdHash: hash,
+          source: oneOf("formal_dispatch"),
+          readback: controlledArtifact,
+        },
+        { driverTaskIdHash: hash, offerIdHash: hash, assignmentIdHash: hash },
+      ),
+      1,
     ),
     geo: shape({
       source: oneOf("live_geo_sandbox"),
@@ -519,6 +529,11 @@ export const caseShape = shape(
       startedAt: timestamp,
       endedAt: timestamp,
       collectorIdHash: hash,
+      hostedExecution: controlledArtifact,
+      correlation: shape(
+        { attemptIdHash: hash },
+        { callIdHash: hash, channelIdHash: hash, workerSessionIdHash: hash },
+      ),
       observed: observedShape,
       checkpoints: list(checkpoint, 1),
     }),
