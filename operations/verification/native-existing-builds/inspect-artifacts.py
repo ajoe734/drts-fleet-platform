@@ -12,6 +12,7 @@ import hashlib
 import json
 import pathlib
 import plistlib
+import re
 import struct
 import subprocess
 import sys
@@ -704,6 +705,41 @@ def _extract_macho_slice(macho_bytes: bytes) -> bytes:
     return macho_bytes
 
 
+def is_associated_domain(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    service, _, domain = value.partition(":")
+    if service not in {"applinks", "webcredentials", "activitycontinuation", "appclips"}:
+        return False
+    host, query, mode = domain.partition("?mode=")
+    if query and mode not in {"developer", "managed", "developer+managed"}:
+        return False
+    if host.startswith("*.") and service != "appclips":
+        host = host[2:]
+    labels = host.split(".")
+    return len(labels) > 1 and len(host) <= 253 and all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in labels
+    )
+
+
+def profile_allows_entitlement(profile: dict[str, Any], key: str, claim: Any) -> bool:
+    if key not in profile:
+        return False
+    grant = profile[key]
+    if key != "com.apple.developer.associated-domains":
+        return type(grant) is type(claim) and grant == claim
+    if not isinstance(claim, list) or not claim or not all(is_associated_domain(v) for v in claim):
+        return False
+    # A provisioning profile is an allowlist (Apple TN3125). The whole-value
+    # wildcard grants this capability; individual service/domain entries stay literal.
+    if grant == "*":
+        return True
+    if not isinstance(grant, list) or not all(v == "*" or is_associated_domain(v) for v in grant):
+        return False
+    return "*" in grant or set(claim).issubset(grant)
+
+
 def inspect_ios(ipa_path: pathlib.Path) -> dict[str, Any]:
     ipa_bytes = ipa_path.read_bytes()
     file_sha256 = sha256_hex(ipa_bytes)
@@ -932,7 +968,8 @@ def inspect_ios(ipa_path: pathlib.Path) -> dict[str, Any]:
                 raise ValueError("Executable CMS signer certificate does not match provisioning profile")
 
             entitlement_matches = {
-                k: profile_entitlements.get(k) == v for k, v in signed_entitlements.items()
+                k: profile_allows_entitlement(profile_entitlements, k, v)
+                for k, v in signed_entitlements.items()
             }
             if not all(entitlement_matches.values()):
                 raise ValueError("Signed executable entitlements do not match provisioning profile")

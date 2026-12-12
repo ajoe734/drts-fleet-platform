@@ -59,6 +59,10 @@ function harness() {
     failing: false,
     duplicates: false,
   };
+  const scopedAuthority = {
+    failing: false,
+  };
+  const scopedFlags = new Map<string, unknown>();
   const route = { recordingPolicy: {} as unknown };
   const sessions = new Map<string, Record<string, unknown>>();
   const legs = new Map<
@@ -87,9 +91,44 @@ function harness() {
         rowCount: 1,
       };
     }
+    if (text.startsWith("INSERT INTO admin.feature_flags")) {
+      expect(text).toContain("WHERE tenant_id IS NULL");
+      const [key, enabled, description] = values as [string, unknown, string];
+      if (key === flagKey) {
+        authority.enabled = enabled;
+      } else {
+        scopedFlags.set(key, enabled);
+      }
+      return {
+        rows: [
+          {
+            flag_key: key,
+            enabled,
+            description: description ?? "fixture",
+            tenant_id: null,
+            updated_at: new Date(),
+          },
+        ],
+        rowCount: 1,
+      };
+    }
     if (text.includes("FROM admin.feature_flags")) {
-      expect(values).toEqual([flagKey]);
       expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      if (text.includes("flag_key = ANY($1::text[])")) {
+        expect(values).toHaveLength(1);
+        expect(Array.isArray(values[0])).toBe(true);
+        const keys = values[0] as string[];
+        for (const key of keys) {
+          expect(key.startsWith("voice.killSwitch.")).toBe(true);
+        }
+        if (authority.failing || scopedAuthority.failing)
+          throw new Error("secret-fixture-connection-string");
+        const rows = keys
+          .filter((key) => scopedFlags.has(key))
+          .map((key) => ({ flag_key: key, enabled: scopedFlags.get(key) }));
+        return { rows, rowCount: rows.length };
+      }
+      expect(values).toEqual([flagKey]);
       if (authority.failing)
         throw new Error("secret-fixture-connection-string");
       const rows = authority.missing ? [] : [{ enabled: authority.enabled }];
@@ -203,6 +242,8 @@ function harness() {
   };
   return {
     authority,
+    scopedAuthority,
+    scopedFlags,
     route,
     sessions,
     legs,
@@ -511,6 +552,68 @@ describe("UV-PBX-004 shared admission stop", () => {
     ).rejects.toMatchObject({ code: "VOICE_PBX_SESSION_LEDGER_MISMATCH" });
     expect(h.mutations.length).toBe(before);
   });
+
+  it.each(["brand", "line"] as const)(
+    "enforces independent durable %s kill switch deny and revocation across replicas with FOR SHARE reads",
+    async (scope) => {
+      const h = harness();
+      const writer = h.createReplica();
+      const reader = h.createReplica();
+      const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+      const scopeId =
+        scope === "brand" ? binding.brandId : binding.lineBindingId;
+
+      await writer.policy.setKillSwitchDurable(tx, {
+        scope,
+        scopeId,
+        active: true,
+        reason: "fixture-durable-scoped-stop",
+        actorId: "fixture-operator",
+      });
+
+      await expect(
+        reader.service.admitCall(identity, call(`durable-${scope}-denied`)),
+      ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
+      expect(reader.issue).not.toHaveBeenCalled();
+      expect(h.sessions.size).toBe(0);
+      expect(h.mutations).toEqual([]);
+
+      await writer.policy.setKillSwitchDurable(tx, {
+        scope,
+        scopeId,
+        active: false,
+        reason: "fixture-durable-scoped-revoke",
+        actorId: "fixture-operator",
+      });
+
+      await expect(
+        reader.service.admitCall(identity, call(`durable-${scope}-allowed`)),
+      ).resolves.toMatchObject({ brandId: binding.brandId });
+      expect(h.sessions.size).toBe(1);
+    },
+  );
+
+  it.each(["failing", "malformed"] as const)(
+    "fails closed when the scoped kill-switch query is %s without leaking secrets or mutating state",
+    async (kind) => {
+      const h = harness();
+      if (kind === "failing") {
+        h.scopedAuthority.failing = true;
+      } else {
+        h.scopedFlags.set(`voice.killSwitch.brand.${binding.brandId}`, "false");
+      }
+      const replica = h.createReplica();
+      const failure = await replica.service
+        .admitCall(identity, call(`scoped-${kind}`))
+        .catch((error: Error) => error);
+      expect(failure).toMatchObject({
+        code: "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+      });
+      expect(String(failure)).not.toContain("secret-fixture");
+      expect(h.mutations).toEqual([]);
+      expect(replica.issue).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("UV-PBX-004-BOOKING-COMMAND-STOP shared command-mutation stop", () => {
@@ -573,4 +676,46 @@ describe("UV-PBX-004-BOOKING-COMMAND-STOP shared command-mutation stop", () => {
       expect(h.mutations).toEqual([]);
     },
   );
+
+  it("enforces durable brand kill-switch deny, revocation, and fail-closed read on command mutations", async () => {
+    const h = harness();
+    const writer = new VoicePolicyService();
+    const reader = new VoicePolicyService();
+    const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+
+    await h.flags.updateFlag(flagKey, false);
+    await writer.setKillSwitchDurable(tx, {
+      scope: "brand",
+      scopeId: binding.brandId,
+      active: true,
+      reason: "fixture-brand-command-stop",
+      actorId: "fixture-operator",
+    });
+
+    await expect(
+      reader.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+
+    await writer.setKillSwitchDurable(tx, {
+      scope: "brand",
+      scopeId: binding.brandId,
+      active: false,
+      reason: "fixture-brand-command-revoke",
+      actorId: "fixture-operator",
+    });
+
+    await expect(
+      reader.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+    ).resolves.toBeUndefined();
+
+    h.scopedAuthority.failing = true;
+    const failure = await reader
+      .assertCommandMutationAllowed(tx, { brandId: binding.brandId })
+      .catch((error: Error) => error);
+    expect(failure).toMatchObject({
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+    });
+    expect(String(failure)).not.toContain("secret-fixture");
+  });
 });

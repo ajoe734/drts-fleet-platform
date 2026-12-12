@@ -21,11 +21,13 @@
  *    LLM provider WS, human semantic grading, D2/D3 pass, or F4 refreeze pass;
  *    those remain owned by `VCS-TELEPHONY-001` / `VCS-INTEGRATION-001`.
  */
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { OwnedOrderRecord } from "@drts/contracts";
 import {
+  buildW7BookingSnapshot,
   createW7PgHarness,
   W7_HANDOFF_RECOVERY_CASE_IDS,
   W7_MIGRATION_MANIFEST,
@@ -48,6 +50,9 @@ describe.skipIf(!connectionString)(
   () => {
     let h: W7PgHarness;
     const caseRecords: CaseReadbackRecord[] = [];
+    let databaseMetadata:
+      | { postgres_version: string; postgis_version: string }
+      | undefined;
 
     const recordCase = (
       caseId: W7CaseId,
@@ -58,33 +63,51 @@ describe.skipIf(!connectionString)(
 
     beforeAll(async () => {
       h = await createW7PgHarness(connectionString!);
+      const metadata = await h.pool.query<NonNullable<typeof databaseMetadata>>(
+        "SELECT current_setting('server_version') AS postgres_version, postgis_full_version() AS postgis_version",
+      );
+      databaseMetadata = metadata.rows[0];
+      expect(databaseMetadata?.postgres_version).toMatch(/^16\./);
+      expect(databaseMetadata?.postgis_version).toContain("POSTGIS=");
     }, 60_000);
 
     afterAll(async () => {
       if (h) {
         try {
+          const summary = JSON.stringify(
+            {
+              taskId: "VOICE-W7-HANDOFF-RECOVERY-PG-20261212",
+              databaseName: h.databaseName,
+              databaseMetadata,
+              sourceSha: execFileSync("git", ["rev-parse", "HEAD"], {
+                encoding: "utf8",
+              }).trim(),
+              runId: process.env.GITHUB_RUN_ID ?? null,
+              fullJourneyAcceptance: false,
+              migrations: W7_MIGRATION_MANIFEST,
+              caseCount: caseRecords.length,
+              cases: caseRecords,
+            },
+            null,
+            2,
+          );
+          // The existing R03 workflow publishes only voice-r03-postgres.
+          // Keep the original local summary and include the same evidence in CI.
+          mkdirSync(".artifacts/voice-r03-postgres", { recursive: true });
+          writeFileSync(
+            ".artifacts/voice-r03-postgres/w7-handoff-recovery-readbacks.json",
+            summary,
+          );
           mkdirSync(".artifacts/voice-w7-handoff-recovery", {
             recursive: true,
           });
           writeFileSync(
             ".artifacts/voice-w7-handoff-recovery/evidence-summary.json",
-            JSON.stringify(
-              {
-                taskId: "VOICE-W7-HANDOFF-RECOVERY-PG-20261212",
-                databaseName: h.databaseName,
-                migrations: W7_MIGRATION_MANIFEST,
-                caseCount: caseRecords.length,
-                cases: caseRecords,
-              },
-              null,
-              2,
-            ),
-            "utf8",
+            summary,
           );
-        } catch {
-          // Non-fatal in read-only test runners; Vitest JSON report remains authoritative.
+        } finally {
+          await h.close();
         }
-        await h.close();
       }
     }, 30_000);
 
@@ -178,7 +201,7 @@ describe.skipIf(!connectionString)(
 
       recordCase("VA-H01", {
         handoffId: handoffRef,
-        identityGrantCount: 0,
+        identityGrantCount: preGrants.rows[0]?.cnt,
         queueStatus: handoffRows.rows[0]?.queue_status,
         conversationMode: sessionRow.rows[0]?.conversation_mode,
       });
@@ -296,7 +319,8 @@ describe.skipIf(!connectionString)(
         handoffId: handoffRef,
         orderId,
         initiatedBy: handoffRow.rows[0]?.summary?.initiatedBy,
-        assistDraftSeeded: true,
+        assistDraftSeeded: assistDraftRow.rows[0]?.source === "voice_handoff",
+        orderReceipt: receiptJoin.rows[0],
       });
     });
 
@@ -376,6 +400,21 @@ describe.skipIf(!connectionString)(
       expect(changeBlocked.outcome).toBe("rejected");
       expect(changeBlocked.error_code).toBe("HANDOFF_WAIT_ACTIVE");
 
+      const createBlocked = await gw.executeToolCall({
+        toolCall: {
+          name: "prepare_booking",
+          args: {
+            pickup_location_ref: "pickup_h04",
+            dropoff_location_ref: "dropoff_h04",
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          },
+        },
+        trustedContext: h.makeTrustedContext(session),
+      });
+      expect(createBlocked.outcome).toBe("rejected");
+      expect(createBlocked.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+
       const caseBlocked = await gw.executeToolCall({
         toolCall: {
           name: "prepare_customer_case",
@@ -413,7 +452,7 @@ describe.skipIf(!connectionString)(
         [orderId],
       );
       expect(orderRow.rows[0]).toEqual({
-        status: "created",
+        status: "ready_for_dispatch",
         aggregate_version: 1,
       });
 
@@ -426,10 +465,15 @@ describe.skipIf(!connectionString)(
       recordCase("VA-H04", {
         orderId,
         handoffRef,
-        readOnlyAllowed: ["get_operation_status", "get_booking", "get_handoff_status"],
+        readOnlyAllowed: [
+          "get_operation_status",
+          "get_booking",
+          "get_handoff_status",
+        ],
         blockedCodes: [
           cancelBlocked.error_code,
           changeBlocked.error_code,
+          createBlocked.error_code,
           caseBlocked.error_code,
           nonCallbackVerifyBlocked.error_code,
         ],
@@ -509,7 +553,7 @@ describe.skipIf(!connectionString)(
         [orderId],
       );
       expect(orderAfterCancelHo.rows[0]).toEqual({
-        status: "created",
+        status: "ready_for_dispatch",
         aggregate_version: 1,
       });
 
@@ -530,7 +574,11 @@ describe.skipIf(!connectionString)(
           args: {
             booking_ref: orderId,
             changes: {
-              timing: { mode: "scheduled", pickup_at: updatedPickupIso },
+              timing: {
+                mode: "scheduled",
+                pickup_at: updatedPickupIso,
+                time_zone: "Asia/Taipei",
+              },
             },
           },
         },
@@ -597,16 +645,31 @@ describe.skipIf(!connectionString)(
         "SELECT status, aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
         [orderId],
       );
-      expect(orderAfterChange.rows[0]?.status).toBe("created");
-      expect(orderAfterChange.rows[0]?.aggregate_version).toBe(2);
-      expect(
-        orderAfterChange.rows[0]?.record?.bookingQualification?.requestedAt,
-      ).toBe(updatedPickupIso);
+      // The command runner starts the order ready for dispatch. Changing
+      // its time updates the live reservation while retaining the original
+      // server qualification snapshot.
+      expect(orderAfterChange.rows).toHaveLength(1);
+      expect(orderAfterChange.rows[0]).toMatchObject({
+        status: "ready_for_dispatch",
+        aggregate_version: 2,
+        record: {
+          status: "ready_for_dispatch",
+          aggregateVersion: 2,
+          timingMode: "scheduled",
+          serviceProductCode: "taxi_reservation",
+          bookingQualification: { requestedAt: initialPickupIso },
+          requestedAt: updatedPickupIso,
+          reservationWindowStart: updatedPickupIso,
+        },
+      });
 
       recordCase("VA-H05", {
         handoffRef,
         orderId,
-        handoffCancelled: true,
+        handoffCancelled:
+          handoffReadback.rows[0]?.handoff_status === "cancelled",
+        reservationWindowStart:
+          orderAfterChange.rows[0]?.record.reservationWindowStart,
         orderVersionAfterChange: orderAfterChange.rows[0]?.aggregate_version,
       });
     });
@@ -635,6 +698,12 @@ describe.skipIf(!connectionString)(
       const claimLosses = claimRace.filter((r) => r.status === "rejected");
       expect(claimWins).toHaveLength(1);
       expect(claimLosses).toHaveLength(1);
+      expect(claimWins[0]).toMatchObject({
+        value: { handoffId: enqA.handoffRef, status: "assigned" },
+      });
+      expect(claimLosses[0]).toMatchObject({
+        reason: { code: "VOICE_HANDOFF_ALREADY_ASSIGNED" },
+      });
 
       const cancelClaimed = await h.handoffService.cancelHandoff({
         voiceSessionId: sessionA.voiceSessionId,
@@ -764,8 +833,11 @@ describe.skipIf(!connectionString)(
       }
 
       recordCase("VA-H06", {
-        claimRaceSingleWinner: true,
-        connectingCancelError: lateCancelRes.ok ? null : lateCancelRes.errorCode,
+        claimRaceSingleWinner:
+          claimWins.length === 1 && claimLosses.length === 1,
+        connectingCancelError: lateCancelRes.ok
+          ? null
+          : lateCancelRes.errorCode,
         concurrentRaceWinners: raceWinners,
       });
     });
@@ -847,9 +919,9 @@ describe.skipIf(!connectionString)(
       expect(retiredRow.rows[0]?.queue_status).toBe("unanswered");
       expect(retiredRow.rows[0]?.last_error).toBe("pbx_dial:agent_ended");
       expect(retiredRow.rows[0]?.media_ack_at).toBeNull();
-      expect(retiredRow.rows[0]?.summary?.pbxPreparedBridge?.proof?.bridgeId).toBe(
-        proofA.bridgeId,
-      );
+      expect(
+        retiredRow.rows[0]?.summary?.pbxPreparedBridge?.proof?.bridgeId,
+      ).toBe(proofA.bridgeId);
 
       const postFailStatus = await h.handoffService.getHandoffStatus(
         sessionA.voiceSessionId,
@@ -860,7 +932,10 @@ describe.skipIf(!connectionString)(
 
       // Part B: even after completeHandoffToHuman(pbx) commits DB human owner,
       // missing media activation ack MUST keep public status='connecting' & conversation_mode='connecting'.
-      const sessionB = await h.seedSession({ callerPhone: "0900000207" });
+      const sessionB = await h.seedSession({
+        callerPhone: "0900000207",
+        withCarrierLeg: true,
+      });
       const enqB = await h.handoffService.enqueueWaitingHandoff({
         voiceSessionId: sessionB.voiceSessionId,
         initiatedBy: "customer_request",
@@ -921,7 +996,10 @@ describe.skipIf(!connectionString)(
     });
 
     it("VA-H08: warm handoff rebinds same attempt to new lease, gates connected on durable media activation ack, and keeps authoritative receipts", async () => {
-      const session = await h.seedSession({ callerPhone: "0900000108" });
+      const session = await h.seedSession({
+        callerPhone: "0900000108",
+        withCarrierLeg: true,
+      });
       const cmd = await h.prepareFormalBookingCommand(session, {
         taskRef: "task_h08_order",
         operationRef: "op_h08_order",
@@ -1056,18 +1134,29 @@ describe.skipIf(!connectionString)(
           session.scopeId,
         );
       expect(authorizedOrders).toEqual([orderId]);
+      const receipt = await h.pool.query<{ order_id: string; status: string }>(
+        "SELECT order_id, status FROM voice.command_receipt WHERE command_id = $1 AND call_id = $2",
+        [accepted.commandId, session.callId],
+      );
+      expect(receipt.rows).toEqual([
+        { order_id: orderId, status: "succeeded" },
+      ]);
 
       recordCase("VA-H08", {
         handoffId: handoffRef,
         reboundLeaseEpoch: hoRows.rows[0]?.rebound_lease_epoch,
         humanLeaseEpoch: completed.leaseEpoch,
         mediaAckVersion: hoRows.rows[0]?.media_ack_version,
+        orderReceipt: receipt.rows[0],
         orderId,
       });
     });
 
     it("VA-H09: after human takeover, late AI mutations are rejected/audited while pre-takeover accepted command converges without flipping owner back to AI", async () => {
-      const session = await h.seedSession({ callerPhone: "0900000109" });
+      const session = await h.seedSession({
+        callerPhone: "0900000109",
+        withCarrierLeg: true,
+      });
       // Step 1: accept a durable booking command BEFORE takeover (pending receipt).
       const preTakeoverCmd = await h.prepareFormalBookingCommand(session, {
         taskRef: "task_h09_pre",
@@ -1126,7 +1215,9 @@ describe.skipIf(!connectionString)(
       });
 
       // Step 3: late AI tool call / confirmation / epoch request -> rejected & audited.
-      const staleGateway = h.createGatewayForSession(session, { leaseEpoch: 1 });
+      const staleGateway = h.createGatewayForSession(session, {
+        leaseEpoch: 1,
+      });
       await expect(
         staleGateway.executeToolCall({
           toolCall: {
@@ -1285,7 +1376,7 @@ describe.skipIf(!connectionString)(
       const grantRef = String(completeVerify.data.grant_ref);
 
       // Persist durable callbackRecipient contact revision & consent for alternatePhone.
-      await h.contactService.updateContactRole({
+      const alternate = await h.contactService.updateContactRole({
         voiceSessionId: sessionB.voiceSessionId,
         role: "callbackRecipient",
         phone: alternatePhone,
@@ -1368,18 +1459,30 @@ describe.skipIf(!connectionString)(
         [callbackIdB],
       );
       expect(cbRowB.rows[0]?.status).toBe("pending");
-      expect(cbRowB.rows[0]?.scheduled_at).not.toBeNull();
-      expect(cbRowB.rows[0]?.due_at).not.toBeNull();
+      expect(cbRowB.rows[0]?.scheduled_at?.toISOString()).toBe(winStart);
+      expect(cbRowB.rows[0]?.due_at?.toISOString()).toBe(winEnd);
       expect(cbRowB.rows[0]?.create_action_key).toContain(":create_callback:");
 
       const cbBinding = await h.pool.query<{
         task_id: string;
-        contact_revision_number: number;
+        revision_number: number;
+        consent_ref: string;
       }>(
-        "SELECT task_id, contact_revision_number FROM voice.callback_task_contact_binding WHERE task_id = $1",
-        [callbackIdB],
+        `SELECT b.task_id, b.revision_number, r.consent_ref
+         FROM voice.callback_task_contact_binding b
+         JOIN voice.contact_role_revision r
+           ON r.voice_session_id = b.voice_session_id AND r.revision_number = b.revision_number
+         WHERE b.task_id = $1 AND b.voice_session_id = $2
+           AND b.role = 'callbackRecipient' AND r.role = 'callbackRecipient'`,
+        [callbackIdB, sessionB.voiceSessionId],
       );
-      expect(cbBinding.rows).toHaveLength(1);
+      expect(cbBinding.rows).toEqual([
+        {
+          task_id: callbackIdB,
+          revision_number: alternate.newRevision.revision,
+          consent_ref: `consent-cb-${grantRef}`,
+        },
+      ]);
 
       const cbLink = await h.pool.query<{
         resource_type: string;
@@ -1522,11 +1625,22 @@ describe.skipIf(!connectionString)(
       expect(confirmAni.outcome).toBe("ok");
       const callbackIdA = String(confirmAni.data.callback_ref);
 
-      const cbRowA = await h.pool.query<{ status: string }>(
-        "SELECT status FROM voice.callback_task WHERE task_id = $1",
-        [callbackIdA],
+      const cbRowA = await h.pool.query<{
+        status: string;
+        consent_ref: string;
+      }>(
+        `SELECT t.status, r.consent_ref
+         FROM voice.callback_task t
+         JOIN voice.callback_task_contact_binding b
+           ON b.task_id = t.task_id AND b.voice_session_id = t.voice_session_id
+         JOIN voice.contact_role_revision r
+           ON r.voice_session_id = b.voice_session_id AND r.revision_number = b.revision_number
+         WHERE t.task_id = $1 AND t.voice_session_id = $2 AND b.role = 'callbackRecipient'`,
+        [callbackIdA, sessionA.voiceSessionId],
       );
-      expect(cbRowA.rows[0]?.status).toBe("pending");
+      expect(cbRowA.rows).toEqual([
+        { status: "pending", consent_ref: "consent-ani-h10-a" },
+      ]);
       expect(
         await h.authorizationService.listAuthorizedOrderIds(
           sessionA.voiceSessionId,
@@ -1538,6 +1652,8 @@ describe.skipIf(!connectionString)(
         historicalOrderId: historicalOrder.orderId,
         originalAniCallbackId: callbackIdA,
         alternateNumberCallbackId: callbackIdB,
+        alternateRevision: cbBinding.rows[0]?.revision_number,
+        grant: grantRow.rows[0],
         escalationDenied: {
           listBookings: listBookingsProbe.error_code,
           prepareRefund: refundProbe.error_code,
@@ -1721,7 +1837,7 @@ describe.skipIf(!connectionString)(
       const cbCommitted =
         cbSettled.status === "fulfilled" && cbSettled.value.outcome === "ok";
       const toCommitted = toSettled.status === "fulfilled";
-      expect(cbCommitted && toCommitted).toBe(false);
+      expect(cbCommitted !== toCommitted).toBe(true);
 
       const subCReadback = await h.pool.query<{
         handoff_status: string;
@@ -1734,10 +1850,11 @@ describe.skipIf(!connectionString)(
       );
       const finalC = subCReadback.rows[0]!;
       // Core F07/F08 invariant: NEVER simultaneous connecting/active handoff AND scheduled callback.
-      expect(
-        (finalC.handoff_status === "cancelled" && finalC.cb_count === 1) ||
-          (finalC.handoff_status === "connecting" && finalC.cb_count === 0),
-      ).toBe(true);
+      expect(finalC).toEqual(
+        cbCommitted
+          ? { handoff_status: "cancelled", cb_count: 1 }
+          : { handoff_status: "connecting", cb_count: 0 },
+      );
 
       recordCase("VA-H11", {
         takeoverFirstCallbackCount: subACbCount.rows[0]?.cnt,
@@ -1864,16 +1981,34 @@ describe.skipIf(!connectionString)(
       const executed1 = await task1.runner.execute(accepted1.commandId);
       const order1Id = executed1.orderId!;
 
-      // Task 2: prepared proposal with a short TTL, armed under generation 1.
+      // Both generations use the same task, intent and operation. The
+      // synthetic location inputs match the formal create_booking payload
+      // consumed by VoiceDomainToolPorts, as in the R03 confirmation suite.
+      const buildTask2Payload = () => {
+        const { bookingQualification: q, bookingRequirements: r } =
+          buildW7BookingSnapshot(session);
+        return {
+          taskRef: "task_r06_2",
+          pickupLocation: q.pickup,
+          dropoffLocation: q.dropoff,
+          timing: { mode: q.timingMode },
+          passengerCount: r.passengerCount,
+          luggageCount: r.luggageCount,
+          luggageSize: r.luggageSize,
+          requiredCapabilities: r.requiredCapabilities,
+          productPreference: q.runtimeProfileCode,
+          passengerInstructions: null,
+        };
+      };
       const task2Intent = await h.bookingRepo.createOrGetTaskIntent({
         voiceSessionId: session.voiceSessionId,
         taskRef: "task_r06_2",
         operationRef: "op_r06_2",
-        action: "create_booking",
+        action: "create_owned_order",
         effect: "create_booking",
         targetResourceType: "order",
       });
-      const shortExpiry = new Date(Date.now() + 180).toISOString();
+      const payloadV1 = buildTask2Payload();
       const propV1 = await h.bookingRepo.createProposal({
         proposalRef: `prop_r06_v1_${randomUUID().slice(0, 8)}`,
         voiceSessionId: session.voiceSessionId,
@@ -1883,15 +2018,18 @@ describe.skipIf(!connectionString)(
         proposalVersion: 1,
         effect: "create_booking",
         resourceRefs: [],
-        payload: { pickup: "台北車站", dropoff: "松山機場", version: 1 },
-        payloadHash: createHash("sha256").update("r06-v1").digest("hex"),
+        payload: payloadV1,
+        payloadHash: createHash("sha256")
+          .update(JSON.stringify(payloadV1))
+          .digest("hex"),
         resourceVersions: {},
         policyVersion: "r06-v1",
         locationEvidenceRefs: [],
-        authoritativeReadback: "請確認第二筆叫車：台北車站至松山機場。",
+        authoritativeReadback:
+          "請確認第二筆叫車：台北車站至台北市信義區市府路45號。",
         readbackVersion: "v1",
         confirmationPurpose: "create_booking",
-        expiresAt: shortExpiry,
+        expiresAt: new Date(Date.now() + 180_000).toISOString(),
       });
 
       const presentedV1 =
@@ -1904,12 +2042,14 @@ describe.skipIf(!connectionString)(
         });
       expect(presentedV1.ok).toBe(true);
       if (!presentedV1.ok) throw new Error("expected present V1 ok");
-      await h.confirmationService.markProposalReadbackCompleted({
-        voiceSessionId: session.voiceSessionId,
-        confirmationId: presentedV1.confirmationId,
-        playbackSequence: 10,
-        playbackGeneration: 1,
-      });
+      expect(
+        await h.confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: session.voiceSessionId,
+          confirmationId: presentedV1.confirmationId,
+          playbackSequence: 10,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
 
       // Persist encrypted authoritative dialogue snapshot before WS drop.
       const loadedBeforeDrop = await h.sessionRepo.findSessionById(
@@ -1945,8 +2085,14 @@ describe.skipIf(!connectionString)(
         }),
       });
 
-      // Wait past shortExpiry to simulate WS disconnect + reconnect time elapsing.
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Move only the deadline after arming. The real confirmation service
+      // must detect expiry and write the status, even on a slow hosted runner.
+      const elapsed = await h.pool.query(
+        `UPDATE voice.proposal SET expires_at = clock_timestamp() - interval '1 minute'
+         WHERE proposal_id = $1 AND voice_session_id = $2 AND status = 'awaiting_confirmation'`,
+        [propV1.proposalId, session.voiceSessionId],
+      );
+      expect(elapsed.rowCount).toBe(1);
 
       // Reconnect under providerConnectionGeneration=2 on the SAME voiceSessionId.
       const restored = await h.sessionService.getDialogueSnapshotRestoration(
@@ -1997,7 +2143,7 @@ describe.skipIf(!connectionString)(
       expect(propV1Row.rows[0]?.status).toBe("expired");
 
       // Revalidate Task 2 with proposalVersion=2 under generation 2 -> arm -> confirm -> commit order #2.
-      const freshExpiry = new Date(Date.now() + 180_000).toISOString();
+      const payloadV2 = buildTask2Payload();
       const propV2 = await h.bookingRepo.createProposal({
         proposalRef: `prop_r06_v2_${randomUUID().slice(0, 8)}`,
         voiceSessionId: session.voiceSessionId,
@@ -2007,15 +2153,18 @@ describe.skipIf(!connectionString)(
         proposalVersion: 2,
         effect: "create_booking",
         resourceRefs: [],
-        payload: { pickup: "台北車站", dropoff: "松山機場", version: 2 },
-        payloadHash: createHash("sha256").update("r06-v2").digest("hex"),
+        payload: payloadV2,
+        payloadHash: createHash("sha256")
+          .update(JSON.stringify(payloadV2))
+          .digest("hex"),
         resourceVersions: {},
         policyVersion: "r06-v2",
         locationEvidenceRefs: [],
-        authoritativeReadback: "重連後重新確認第二筆叫車：台北車站至松山機場。",
+        authoritativeReadback:
+          "重連後重新確認第二筆叫車：台北車站至台北市信義區市府路45號。",
         readbackVersion: "v2",
         confirmationPurpose: "create_booking",
-        expiresAt: freshExpiry,
+        expiresAt: new Date(Date.now() + 180_000).toISOString(),
       });
       const presentedV2 =
         await h.confirmationService.presentProposalConfirmation({
@@ -2027,61 +2176,109 @@ describe.skipIf(!connectionString)(
         });
       expect(presentedV2.ok).toBe(true);
       if (!presentedV2.ok) throw new Error("expected present V2 ok");
-      await h.confirmationService.markProposalReadbackCompleted({
-        voiceSessionId: session.voiceSessionId,
-        confirmationId: presentedV2.confirmationId,
-        playbackSequence: 20,
-        playbackGeneration: 2,
-      });
-      const confirmedV2 =
-        await h.confirmationService.respondToProposalConfirmation({
+      expect(
+        await h.confirmationService.markProposalReadbackCompleted({
           voiceSessionId: session.voiceSessionId,
-          proposalRef: propV2.proposalRef,
-          decision: "confirm",
+          confirmationId: presentedV2.confirmationId,
+          playbackSequence: 20,
+          playbackGeneration: 2,
+        }),
+      ).toBe(true);
+      // Confirming through the gateway must execute this exact proposal,
+      // not a separate legacy command that would compete for the CRM link.
+      const confirmTask2 = () =>
+        gwGen2.executeToolCall({
+          toolCall: {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: propV2.proposalRef, decision: "confirm" },
+          },
           trustedContext: h.makeTrustedContext(session, {
             providerConnectionGeneration: 2,
             sourceUtteranceRefs: ["utt_r06_gen2_confirm"],
           }),
         });
-      expect(confirmedV2.ok).toBe(true);
-
-      // Commit Task 2 order on the SAME voiceSessionId via formal command pipeline (V0147 multi-order per call).
-      const task2Cmd = await h.prepareFormalBookingCommand(session, {
-        taskRef: "task_r06_2_exec",
-        operationRef: "op_r06_2_exec",
+      const confirmedV2 = await confirmTask2();
+      expect(confirmedV2.outcome).toBe("ok");
+      expect(confirmedV2.data).toMatchObject({
+        effect: "create_booking",
+        task_ref: "task_r06_2",
+        operation_ref: "op_r06_2",
+        receipt_status: "succeeded",
       });
-      const accepted2 = await task2Cmd.accept();
-      const executed2 = await task2Cmd.runner.execute(accepted2.commandId);
-      expect(executed2.orderId).toBeTruthy();
-      expect(executed2.orderId).not.toBe(order1Id);
+      expect(confirmedV2.data.booking_ref).toBeTruthy();
+      const order2Id = String(confirmedV2.data.booking_ref);
+      expect(order2Id).not.toBe(order1Id);
+      const replayV2 = await confirmTask2();
+      expect(replayV2.outcome).toBe("ok");
+      expect(replayV2.data).toMatchObject({
+        booking_ref: order2Id,
+        operation_ref: "op_r06_2",
+        idempotent_replay: true,
+      });
 
-      // Independent SQL readback: gen-2 confirmation recorded playback_generation=2,
-      // Task 1 was NOT duplicated, and exactly 2 orders belong to this single call/session.
       const gen2ConfRow = await h.pool.query<{
         state: string;
         playback_generation: number;
+        order_id: string;
+        status: string;
       }>(
-        "SELECT state, playback_generation FROM voice.confirmation WHERE confirmation_id = $1",
-        [presentedV2.confirmationId],
+        `SELECT c.state, c.playback_generation, o.order_id, r.status
+         FROM voice.confirmation c
+         JOIN voice.proposal p ON p.proposal_id = c.proposal_id AND p.intent_id = c.intent_id
+         JOIN voice.intent i ON i.intent_id = p.intent_id AND i.voice_session_id = c.voice_session_id
+         JOIN voice.command_receipt r ON r.intent_id = i.intent_id AND r.order_id = i.bound_order_id
+         JOIN ops.phase1_owned_orders o ON o.order_id = r.order_id AND o.call_id = r.call_id
+         JOIN voice.call_resource_link l ON l.intent_id = i.intent_id AND l.resource_ref = r.order_id
+           AND l.voice_session_id = i.voice_session_id AND l.resource_type = 'order'
+         WHERE c.confirmation_id = $1 AND c.voice_session_id = $2
+           AND p.proposal_id = $3 AND p.proposal_version = 2 AND p.status = 'consumed'
+           AND i.intent_id = $4 AND i.task_ref = 'task_r06_2' AND i.operation_ref = 'op_r06_2'
+           AND o.record->>'customerConfirmationId' = c.confirmation_id::text`,
+        [
+          presentedV2.confirmationId,
+          session.voiceSessionId,
+          propV2.proposalId,
+          task2Intent.intentId,
+        ],
       );
-      expect(gen2ConfRow.rows[0]).toEqual({
-        state: "consumed",
-        playback_generation: 2,
-      });
+      expect(gen2ConfRow.rows).toEqual([
+        {
+          state: "consumed",
+          playback_generation: 2,
+          order_id: order2Id,
+          status: "succeeded",
+        },
+      ]);
 
-      const orderRows = await h.pool.query<{ order_id: string }>(
-        "SELECT order_id FROM ops.phase1_owned_orders WHERE call_id = $1 ORDER BY created_at ASC",
+      const orderRows = await h.pool.query<{
+        order_id: string;
+        intent_id: string;
+      }>(
+        `SELECT o.order_id, r.intent_id
+         FROM ops.phase1_owned_orders o
+         LEFT JOIN voice.command_receipt r ON r.order_id = o.order_id AND r.call_id = o.call_id
+         WHERE o.call_id = $1 ORDER BY o.created_at ASC, o.order_id ASC`,
         [session.callId],
       );
-      expect(orderRows.rows.map((r) => r.order_id)).toEqual([
-        order1Id,
-        executed2.orderId,
-      ]);
+      expect(orderRows.rows).toHaveLength(2);
+      expect(orderRows.rows).toEqual(
+        expect.arrayContaining([
+          { order_id: order1Id, intent_id: task1.intentId },
+          { order_id: order2Id, intent_id: task2Intent.intentId },
+        ]),
+      );
+      const crm = await h.pool.query<{ linked_order_id: string }>(
+        "SELECT linked_order_id FROM crm.phase1_call_sessions WHERE call_id = $1",
+        [session.callId],
+      );
+      expect(crm.rows).toEqual([{ linked_order_id: order1Id }]);
 
       recordCase("VA-R06", {
         restoredTaskCount: restored.snapshot?.content.tasks?.length,
         expiredProposalStatus: propV1Row.rows[0]?.status,
         gen2PlaybackGeneration: gen2ConfRow.rows[0]?.playback_generation,
+        gen2Receipt: gen2ConfRow.rows[0],
+        originalCrmOrder: crm.rows[0]?.linked_order_id,
         finalOrderIds: orderRows.rows.map((r) => r.order_id),
       });
     });
@@ -2098,6 +2295,12 @@ describe.skipIf(!connectionString)(
       expect(accepted.status).toBe("pending");
 
       // Step 2: caller hangs up (SIP BYE) -> closeSessionWithFinalizeRecording closes session & enqueues finalize_recording.
+      const checkpoint = await h.bookingRepo.findRecordingCheckpointById(
+        cmd.checkpointId,
+      );
+      expect(checkpoint?.callId).toBe(session.callId);
+      expect(checkpoint?.recordingId).toBeTruthy();
+      const recordingId = checkpoint!.recordingId!;
       const loadedBeforeClose = await h.sessionRepo.findSessionById(
         session.voiceSessionId,
       );
@@ -2105,7 +2308,7 @@ describe.skipIf(!connectionString)(
         voiceSessionId: session.voiceSessionId,
         expectedSessionVersion: loadedBeforeClose!.sessionVersion,
         expectedLeaseEpoch: loadedBeforeClose!.leaseEpoch,
-        recordingId: `rec-${session.callId}`,
+        recordingId,
         closeEvent: {
           eventType: "call.ended",
           source: "media_worker",
@@ -2122,7 +2325,7 @@ describe.skipIf(!connectionString)(
           voiceSessionId: session.voiceSessionId,
           expectedSessionVersion: loadedBeforeClose!.sessionVersion,
           expectedLeaseEpoch: loadedBeforeClose!.leaseEpoch,
-          recordingId: `rec-${session.callId}`,
+          recordingId,
           closeEvent: {
             eventType: "call.ended",
             source: "media_worker",
@@ -2176,8 +2379,35 @@ describe.skipIf(!connectionString)(
         order_id: converged.orderId,
       });
 
-      const workItems = await h.pool.query<{ work_type: string }>(
-        "SELECT work_type FROM voice.work_item WHERE voice_session_id = $1 ORDER BY work_type ASC",
+      const tracking = await h.pool.query<{
+        close_events: number;
+        orders: number;
+        audit_intents: number;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM voice.session_event WHERE voice_session_id = $1
+              AND event_type = 'call.ended' AND payload->>'reason' = 'caller_sip_bye') AS close_events,
+           (SELECT count(*)::int FROM ops.phase1_owned_orders WHERE call_id = $2) AS orders,
+           (SELECT count(*)::int FROM voice.booking_audit_intent
+              WHERE command_id = $3 AND order_id = $4) AS audit_intents`,
+        [
+          session.voiceSessionId,
+          session.callId,
+          accepted.commandId,
+          converged.orderId,
+        ],
+      );
+      expect(tracking.rows[0]).toEqual({
+        close_events: 1,
+        orders: 1,
+        audit_intents: 1,
+      });
+
+      const workItems = await h.pool.query<{
+        work_type: string;
+        payload_ref: string | null;
+      }>(
+        "SELECT work_type, payload_ref FROM voice.work_item WHERE voice_session_id = $1 ORDER BY work_type ASC",
         [session.voiceSessionId],
       );
       const workTypes = workItems.rows.map((r) => r.work_type);
@@ -2185,9 +2415,17 @@ describe.skipIf(!connectionString)(
       expect(workTypes).toContain("request_dispatch");
       expect(workTypes).toContain("notify_booking_result");
       expect(workTypes).toContain("publish_booking_audit");
-      expect(
-        workTypes.filter((w) => w === "finalize_recording"),
-      ).toHaveLength(1);
+      expect(workTypes.filter((w) => w === "finalize_recording")).toHaveLength(
+        1,
+      );
+      const finalize = workItems.rows.find(
+        (item) => item.work_type === "finalize_recording",
+      );
+      expect(JSON.parse(finalize!.payload_ref!)).toMatchObject({
+        voiceSessionId: session.voiceSessionId,
+        callId: session.callId,
+        recordingId,
+      });
 
       const opReceipt = await h.bookingRepo.findOperationReceiptByExecutionRef(
         session.voiceSessionId,
@@ -2200,6 +2438,7 @@ describe.skipIf(!connectionString)(
         commandId: accepted.commandId,
         convergedOrderId: converged.orderId,
         sessionStateAfter: sessionAfter.rows[0],
+        tracking: tracking.rows[0],
         workTypes,
       });
     });

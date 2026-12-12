@@ -11,9 +11,11 @@ import { ApiClientError } from "@drts/api-client";
 import type {
   CrossAppResourceLink,
   DispatchExclusivityRecord,
+  DriverDeviceBindingSummary,
   DriverRegistryRecord,
   EmptyReason,
   ResourceActionDescriptor,
+  VehicleContractRecord,
   VehicleRegistryRecord,
 } from "@drts/contracts";
 import { formatPlatformCodeLabel } from "../../lib/localized-labels";
@@ -196,6 +198,7 @@ export function resolveEmptyReason(input: {
   envelopeEmptyReason: EmptyReason | null;
   loadError: string | null;
   itemCount: number;
+  totalItemCount?: number;
 }): EmptyReason | null {
   if (input.previewEmptyReason) {
     return input.previewEmptyReason;
@@ -205,6 +208,9 @@ export function resolveEmptyReason(input: {
   }
   if (input.loadError) {
     return "fetch_failed";
+  }
+  if (input.itemCount === 0 && (input.totalItemCount ?? 0) > 0) {
+    return "filtered_empty";
   }
   return input.itemCount === 0 ? "no_data" : null;
 }
@@ -278,4 +284,215 @@ export function describeExclusivityOperatorBinding(
       ? `${providerName} (${operatorId})`
       : `${providerName} (exclusivity_operator_unbound)`,
   };
+}
+
+export type FleetFilterState = {
+  query: string;
+  status: string;
+};
+
+export const DEFAULT_FLEET_FILTER: FleetFilterState = {
+  query: "",
+  status: "all",
+};
+
+function matchesSearchQuery(
+  query: string,
+  values: ReadonlyArray<string | null | undefined>,
+): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) {
+    return true;
+  }
+  return values.some((value) =>
+    value ? value.toLowerCase().includes(normalized) : false,
+  );
+}
+
+export function filterFleetVehicles(
+  vehicles: readonly GovernedVehicleRecord[],
+  filter: FleetFilterState,
+): GovernedVehicleRecord[] {
+  return vehicles.filter((vehicle) => {
+    if (
+      filter.status === "dispatchable" &&
+      !vehicle.dispatchableFlag
+    ) {
+      return false;
+    }
+    if (filter.status === "blocked" && vehicle.dispatchableFlag) {
+      return false;
+    }
+    if (
+      filter.status === "insurance_expired" &&
+      vehicle.insuranceStatus === "valid"
+    ) {
+      return false;
+    }
+    if (
+      filter.status === "exclusivity_pending" &&
+      vehicle.exclusivityApproved
+    ) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      vehicle.plateNo,
+      vehicle.vehicleId,
+      vehicle.operatingArea,
+      vehicle.supplyLifecycle.contract.contractId,
+      ...vehicle.supportedServiceBuckets,
+    ]);
+  });
+}
+
+export function filterFleetDrivers(
+  drivers: readonly GovernedDriverRecord[],
+  filter: FleetFilterState,
+): GovernedDriverRecord[] {
+  return drivers.filter((driver) => {
+    if (filter.status === "blocked") {
+      const isBlocked =
+        !driver.dispatchEligible || driver.eligibilityBlockedReasons.length > 0;
+      if (!isBlocked) return false;
+    } else if (
+      filter.status !== "all" &&
+      driver.lifecycleStatus !== filter.status
+    ) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      driver.name,
+      driver.driverId,
+      driver.lifecycleStatus,
+      ...driver.deviceBindings.map((b) => b.deviceId),
+      ...driver.eligibilityBlockedReasons,
+    ]);
+  });
+}
+
+export function filterFleetContracts<T extends VehicleContractRecord>(
+  contracts: readonly T[],
+  filter: FleetFilterState,
+): T[] {
+  return contracts.filter((contract) => {
+    if (
+      filter.status !== "all" &&
+      contract.status !== filter.status &&
+      contract.lifecycleStatus !== filter.status
+    ) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      contract.contractId,
+      contract.partnerId,
+      contract.vehicleId,
+      contract.contractType,
+      contract.serviceScope,
+    ]);
+  });
+}
+
+export function filterFleetDeviceBindings<
+  T extends { driver: GovernedDriverRecord; binding: DriverDeviceBindingSummary },
+>(rows: readonly T[], filter: FleetFilterState): T[] {
+  return rows.filter((row) => {
+    if (filter.status !== "all" && row.binding.status !== filter.status) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      row.driver.name,
+      row.driver.driverId,
+      row.binding.deviceId,
+      row.binding.deviceLabel,
+      row.binding.bindingId,
+    ]);
+  });
+}
+
+export function filterFleetExclusivities<T extends DispatchExclusivityRecord>(
+  exclusivities: readonly T[],
+  filter: FleetFilterState,
+): T[] {
+  return exclusivities.filter((row) => {
+    if (filter.status !== "all" && row.reviewStatus !== filter.status) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      row.vehicleId,
+      row.exclusiveProviderName,
+      row.exclusiveOperatorId,
+      row.reviewerId,
+      row.declarationStatus,
+    ]);
+  });
+}
+
+export function filterFleetOffboardingVehicles(
+  vehicles: readonly GovernedVehicleRecord[],
+  filter: FleetFilterState,
+): GovernedVehicleRecord[] {
+  return vehicles.filter((vehicle) => {
+    const offboarding = vehicle.supplyLifecycle.offboarding;
+    if (
+      filter.status === "debranding_pending" &&
+      offboarding.debrandingStatus !== "pending"
+    ) {
+      return false;
+    }
+    if (
+      filter.status === "completed" &&
+      offboarding.status !== "completed"
+    ) {
+      return false;
+    }
+    return matchesSearchQuery(filter.query, [
+      vehicle.plateNo,
+      vehicle.vehicleId,
+      vehicle.operatingArea,
+      offboarding.reason,
+      offboarding.debrandingTicketId,
+    ]);
+  });
+}
+
+export function escapeFleetCsvCell(value: unknown): string {
+  const raw = value === null || value === undefined ? "" : String(value);
+  const safe = /^[=+\-@\t\r\n]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function buildBlockedDriversCsv(
+  drivers: readonly DriverRegistryRecord[],
+): string {
+  const header = [
+    "driverId",
+    "name",
+    "lifecycleStatus",
+    "licensesValid",
+    "dispatchEligible",
+    "blockedReasons",
+    "activeDeviceId",
+    "updatedAt",
+  ];
+  const lines = [
+    header.join(","),
+    ...drivers.map((driver) =>
+      [
+        driver.driverId,
+        driver.name,
+        driver.lifecycleStatus,
+        driver.licensesValid ? "true" : "false",
+        driver.dispatchEligible ? "true" : "false",
+        driver.eligibilityBlockedReasons.join("; "),
+        driver.deviceBindings[0]?.deviceId ?? "",
+        driver.updatedAt,
+      ]
+        .map(escapeFleetCsvCell)
+        .join(","),
+    ),
+  ];
+  return `\uFEFF${lines.join("\r\n")}`;
 }

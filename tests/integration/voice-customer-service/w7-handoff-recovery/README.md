@@ -10,6 +10,12 @@
 
 ---
 
+## 測試輸入與讀回
+
+同品牌的合成通話各用獨立營運單位，來電號碼由正式 CRM 通話紀錄取得。離線測試 `fixture-contract.test.ts` 會核對這些輸入並用正式回讀函式驗證即時與預約快照。預設已確認的草稿、事件與錄音檢查點只供建立命令前置狀態，不能當成真實錄音、確認或通話證據。VA-R06 的第二筆訂單經同一個任務重新提案、確認與執行，逐項核對訂單、收據和原通話關聯。
+
+託管測試在獨立資料庫載入 PostGIS。請比對 `voice-r03-postgres-<SHA>` 內的 `w7-handoff-recovery-readbacks.json`、`postgres-results.json`、執行退出碼與 13 案索引。只有完成斷言的案例才有讀回紀錄，整組通過需要 13 案皆成功且無跳過。
+
 ## 1. 既有 Protected `dev` Hosted PostGIS 16 可重用元件證據
 
 - **Run**：[`48822989640`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48822989640) → `integration` job `150117663824`（`postgis/postgis:16-3.4`）

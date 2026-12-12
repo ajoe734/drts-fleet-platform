@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import http from "node:http";
 import {
   groupPartnerTravelBookings,
   loadPartnerBookingHistory,
@@ -1554,6 +1556,269 @@ describe("persisted Partner tour slot aggregation", () => {
     await expect(listAllPartnerBookings(session)).rejects.toMatchObject({
       status: 403,
       code: "PARTNER_SCOPE_FORBIDDEN",
+    });
+  });
+});
+
+// Invoke the one existing hosted HTTP SIM in memory. Its coverage is an
+// explicit fixture, not a real ServiceAreaService, PG or provider acceptance.
+describe("original canonical Partner authority SIM geo transport", () => {
+  beforeEach(() => {
+    vi.spyOn(http, "createServer").mockImplementation(() => {
+      throw new Error("Unit checks must not create an HTTP server.");
+    });
+  });
+  afterEach(() => {
+    try {
+      expect(http.createServer).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  async function requestFixture(method: string, url: string, body?: unknown) {
+    const source = new URL(
+      "../../../../tests/e2e/mock-map-booking-authority-server.mjs",
+      import.meta.url,
+    ).href;
+    const { handleMockMapBookingAuthorityRequest } = await import(
+      /* @vite-ignore */ source
+    );
+    return new Promise<{
+      status: number;
+      data: {
+        data: {
+          candidates: unknown[];
+          address: Record<string, unknown>;
+          serviceAreaEvaluation?: {
+            decision: string;
+            serviceProductType: string;
+            stops: unknown[];
+            reasonCodes: string[];
+          };
+          entrySlug?: string;
+          provider?: string;
+        };
+        error: { code: string; retryable: boolean };
+      };
+    }>((resolve, reject) => {
+      let status = 0;
+      const req = Object.assign(new EventEmitter(), { method, url });
+      const res = {
+        writeHead(code: number) {
+          status = code;
+        },
+        end(raw: string) {
+          resolve({ status, data: JSON.parse(raw) });
+        },
+      };
+      void handleMockMapBookingAuthorityRequest(req, res).catch(reject);
+      if (body !== undefined) {
+        req.emit("data", Buffer.from(JSON.stringify(body)));
+        req.emit("end");
+      }
+    });
+  }
+
+  it.each([
+    ["taipei 101", "Taipei 101", "mock-taipei-101"],
+    ["taipei main", "Taipei Main Station", "mock-taipei-main"],
+    ["banqiao", "Banqiao District Office", "mock-banqiao"],
+    [
+      "taoyuan airport",
+      "Taoyuan Airport Terminal 1",
+      "mock-taoyuan-airport-t1",
+    ],
+  ])(
+    "serves the canonical %s candidate through the normal API path",
+    async (q, displayName, candidateId) => {
+      const result = await requestFixture(
+        "GET",
+        "/api/geo/search?q=" + encodeURIComponent(q),
+      );
+      expect(result.status).toBe(200);
+      expect(result.data.data.candidates).toEqual([
+        expect.objectContaining({ candidateId, displayName, provider: "mock" }),
+      ]);
+    },
+  );
+
+  it("resolves and reverses using the canonical SIM provenance", async () => {
+    const resolved = await requestFixture("POST", "/api/geo/resolve", {
+      candidateId: "mock-taoyuan-airport-t1",
+      addressText: "Taoyuan Airport Terminal 1",
+      surface: "partner_booking",
+      selectedByActorId: "SIM-map-unit",
+    });
+    expect(resolved.status).toBe(201);
+    expect(resolved.data.data.address).toMatchObject({
+      lat: 25.0797,
+      lng: 121.2342,
+      coordinateSource: "provider_candidate",
+      geocodeProvider: "mock",
+      selectedByActorId: "SIM-map-unit",
+      surface: "partner_booking",
+    });
+    const reversed = await requestFixture("POST", "/api/geo/reverse", {
+      location: { lat: 25.033964, lng: 121.564468 },
+      surface: "partner_booking",
+    });
+    expect(reversed.status).toBe(201);
+    expect(reversed.data.data.address).toMatchObject({
+      lat: 25.033964,
+      lng: 121.564468,
+      coordinateSource: "reverse_geocode",
+      geocodeProvider: "mock",
+      surface: "partner_booking",
+    });
+  });
+
+  it.each([
+    {
+      name: "pickup from Taoyuan to Taipei",
+      origin: { lat: 25.0797, lng: 121.2342 },
+      destination: { lat: 25.033964, lng: 121.564468 },
+      direction: "pickup",
+      decision: "serviceable",
+      airportStop: 0,
+    },
+    {
+      name: "dropoff from Taipei to Taoyuan",
+      origin: { lat: 25.033964, lng: 121.564468 },
+      destination: { lat: 25.0797, lng: 121.2342 },
+      direction: "dropoff",
+      decision: "serviceable",
+      airportStop: 1,
+    },
+    {
+      name: "pickup from Taoyuan to the Banqiao review edge",
+      origin: { lat: 25.0797, lng: 121.2342 },
+      destination: { lat: 25.011, lng: 121.4636 },
+      direction: "pickup",
+      decision: "manual_review",
+      airportStop: 0,
+    },
+    {
+      name: "pickup from Taoyuan to an unserviceable destination",
+      origin: { lat: 25.0797, lng: 121.2342 },
+      destination: { lat: 22.62, lng: 120.3 },
+      direction: "pickup",
+      decision: "not_serviceable",
+      airportStop: 0,
+    },
+  ])("preserves airport endpoint and both stops for $name", async (command) => {
+    const result = await requestFixture("POST", "/api/geo/route", {
+      origin: command.origin,
+      destination: command.destination,
+      airportTransfer: { direction: command.direction },
+    });
+    expect(result.status).toBe(201);
+    expect(result.data.data.provider).toBe("mock");
+    expect(result.data.data.serviceAreaEvaluation).toMatchObject({
+      decision: command.decision,
+      serviceProductType: "credit_card_airport_transfer",
+    });
+    expect(result.data.data.serviceAreaEvaluation?.stops).toHaveLength(2);
+    expect(
+      result.data.data.serviceAreaEvaluation?.stops[command.airportStop],
+    ).toMatchObject({
+      decision: "serviceable",
+      serviceAreaCodes: ["SIM-TPE-AIRPORT"],
+    });
+  });
+
+  it.each([
+    {
+      name: "pickup with the airport only at the destination",
+      origin: { lat: 25.033964, lng: 121.564468 },
+      destination: { lat: 25.0797, lng: 121.2342 },
+      direction: "pickup",
+      reason: "AIRPORT_PICKUP_REQUIRED",
+    },
+    {
+      name: "dropoff with the airport only at the origin",
+      origin: { lat: 25.0797, lng: 121.2342 },
+      destination: { lat: 25.033964, lng: 121.564468 },
+      direction: "dropoff",
+      reason: "AIRPORT_DROPOFF_REQUIRED",
+    },
+  ])(
+    "rejects a valid city/airport route declared as $name",
+    async (command) => {
+      const result = await requestFixture("POST", "/api/geo/route", {
+        origin: command.origin,
+        destination: command.destination,
+        airportTransfer: { direction: command.direction },
+      });
+      expect(result.status).toBe(201);
+      expect(result.data.data.serviceAreaEvaluation).toMatchObject({
+        decision: "not_serviceable",
+        reasonCodes: [command.reason],
+      });
+      expect(result.data.data.serviceAreaEvaluation?.stops).toHaveLength(2);
+    },
+  );
+
+  it("rejects invalid declared airport direction instead of inferring it", async () => {
+    const result = await requestFixture("POST", "/api/geo/route", {
+      origin: { lat: 25.0797, lng: 121.2342 },
+      destination: { lat: 25.033964, lng: 121.564468 },
+      airportTransfer: { direction: "unknown" },
+    });
+    expect(result.status).toBe(400);
+    expect(result.data.error).toMatchObject({ code: "VALIDATION_ERROR" });
+  });
+
+  it("keeps a non-airport route free of inferred airport intent", async () => {
+    const result = await requestFixture("POST", "/api/geo/route", {
+      origin: { lat: 25.033964, lng: 121.564468 },
+      destination: { lat: 25.047762, lng: 121.517017 },
+    });
+    expect(result.status).toBe(201);
+    expect(result.data.data.provider).toBe("mock");
+    expect(result.data.data).not.toHaveProperty("serviceAreaEvaluation");
+  });
+
+  it.each([
+    ["GET", "/outage/api/geo/search?q=taipei"],
+    ["POST", "/outage/api/geo/resolve"],
+    ["POST", "/outage/api/geo/reverse"],
+    ["POST", "/outage/api/geo/route"],
+  ])("keeps explicit outage fail-closed for %s %s", async (method, url) => {
+    const result = await requestFixture(
+      method,
+      url,
+      method === "POST" ? {} : undefined,
+    );
+    expect(result.status).toBe(503);
+    expect(result.data.error).toMatchObject({
+      code: "GEO_PROVIDER_UNAVAILABLE",
+      retryable: true,
+    });
+    const entry = await requestFixture(
+      "GET",
+      "/outage/api/partner/entries/acme",
+    );
+    expect(entry.status).toBe(200);
+    expect(entry.data.data.entrySlug).toBe("acme");
+  });
+
+  it("reports explicit prefix outage and normal provider health separately", async () => {
+    const outage = await requestFixture("GET", "/outage/api/geo/health");
+    expect(outage.status).toBe(200);
+    expect(outage.data.data).toMatchObject({
+      provider: "mock",
+      mode: "disabled",
+      status: "unhealthy",
+      failClosed: true,
+    });
+    const healthy = await requestFixture("GET", "/api/geo/health");
+    expect(healthy.status).toBe(200);
+    expect(healthy.data.data).toMatchObject({
+      provider: "mock",
+      mode: "mock",
+      status: "healthy",
+      failClosed: true,
     });
   });
 });

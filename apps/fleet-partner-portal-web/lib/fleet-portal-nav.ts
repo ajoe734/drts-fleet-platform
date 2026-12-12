@@ -12,7 +12,9 @@ function badgeFor(count: number | undefined): string | undefined {
 export function buildFleetPortalNav(
   locale: Locale,
   badges?: NavBadges,
+  options?: { demoEnabled?: boolean },
 ): CanvasShellNavItem[] {
+  const demoEnabled = options?.demoEnabled ?? false;
   return [
     { divider: t("nav.workspace", locale) },
     {
@@ -76,12 +78,16 @@ export function buildFleetPortalNav(
       badge: badgeFor(badges?.documents),
       badgeTone: "warn",
     },
-    {
-      key: "document-demo",
-      href: "/demo",
-      icon: "audit",
-      label: documentDemoCopy(locale).nav,
-    },
+    ...(demoEnabled
+      ? [
+          {
+            key: "document-demo",
+            href: "/demo",
+            icon: "audit",
+            label: documentDemoCopy(locale).nav,
+          },
+        ]
+      : []),
     {
       key: "training",
       href: "/training",

@@ -321,3 +321,191 @@ Gemini 的輸入轉錄可能和其他 server 訊息交錯。要進入正式交�
 - 須於核准的隔離 GitHub-hosted job（`isolated-pstn`）由授權 executor 提供真實憑證、兩把獨立 Ed25519 金鑰（control-plane approval 與 hosted evidence）及真實供應商／電信 SIP 連線。
 - 實際供應商與電信帳單對帳資料（`provider_usage_ledger`、`carrier_usage_ledger`）、真實 PSTN 抖動／掉包品質，以及 `nan-TW`／`hak-TW` 實測品質仍須等授權外部執行。
 - Gemini Live 同輪輸入轉錄對齊與正式 `UV-NATIVE-004` 前置依賴（`UV-NATIVE-003`、`UV-PBX-003`、`UV-RAG-004`）合併與獨立審查仍為正式驗收條件。
+
+## UV-EVAL-RECEIPTS-20261211 — 四來源離線成本對帳
+
+本節實作 [11/30 計畫 §3 Wave 4](../03-runbooks/voice-native-sip-gcp-implementation-plan-20261130.md) 的離線工程；正式依據為該節的 CDR、模型、GCP、人工四項成本要求。`--mode reconcile` 只讀本機去識別化檔案，不啟動產品、不接供應商、不撥號、不收集個資、不計費。合成測試即使簽章全部一致，也只會產生 `offline_source_receipt_reconciliation`。不產生 `live_pstn`、正式 `actual_cost`、真通話延遲或成功率；UV-EXEC-028／029 的真實收據、PSTN 與試點仍須另驗。
+
+### 信任與來源交付
+
+原正式 CLI 的 `validateHostedApproval`、`verifyHostedMeasurements`、`validateBilledUsage` 及 Ed25519 封套驗證繼續適用。離線模式只略過 `assertHostedExecution`，所以可以在沒有 GitHub hosted runner 的環境檢查合成內容；原 `--mode live` 的 hosted admission／verification 邊界不變。未提供任何獨立來源時，輸出仍為 `pending_source_verification`，不能把封套裡的兩份 ledger 當成原始來源。
+
+獨立 verifier 的營運／財務稽核管理者（不是通話執行器）須先在其受控執行環境配置：
+
+- 既有 approval、hosted evidence、carrier/provider ledger 公鑰環境變數。
+- `UNATTENDED_VOICE_SOURCE_TRUST_ROOT_PUBLIC_KEY`：經外部稽核管理者核准的 Ed25519 root 公鑰；不是本次 executor 提供的 key。
+- `UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY`：由上述 root 簽署的 registry 檔案路徑。路徑只定位檔案，信任來自預先配置 root 的簽章。
+
+管理者須經獨立來源交付流程，核對電信帳務匯出、模型帳務匯出、GCP billing export、客服處理系統匯出的來源控制者及公鑰，再簽 registry。四個來源 `identity` 與 key 必須各自不同，且與 root、approval、executor、兩個 ledger signer 全部不同；registry 另外 pin approval/executor 和兩個既有 ledger key 的 SPKI SHA-256。公鑰指紋由 `sha256(publicKey.export({type:'spki', format:'der'}))` 計算。各角色只能驗證自己那一類來源，不可互換。
+
+Registry 同時核准每個 profile 的 `batch_id`、去識別化 call ID、scenario ID 及批准的 audio digest，並 pin run、candidate SHA、authorization payload digest、runtime profile 與 measurement digest。這份核准應由管理者從獨立執行授權／call correlation 核對後簽發，不能直接照抄 executor 聲稱的 call 清單。來源管理者從原始系統匯出去識別化逐通紀錄，使用獨立來源 key 簽名，經 verifier 管理者控制的唯讀通道交付；執行器不能持有 root／來源／ledger 私鑰或修改 verifier 的 trust environment。
+
+密碼學驗證只能核對已配置的信任錨；若操作者能任意替換 root、registry 與所有環境 key，就只能證明其自建 fixture 內部一致，不能證明真實供應商或組織獨立性。本票的測試刻意使用合成 key，並一律保留離線證據分類。CLI 不接受 receipt 內嵌公鑰、CLI 自選來源公鑰或 executor 封套內副本來建立信任。
+
+### CLI 與脫敏資料形狀
+
+```bash
+node operations/verification/unattended-voice-eval.mjs \
+  --mode reconcile --dataset holdout --load-multiplier 1 \
+  --authorization-ref AUTH-UV-LIVE-OFFLINE-RECEIPT-TEST \
+  --expected-sha <full-40-hex-candidate-sha> \
+  --hosted-authorization approval.json --hosted-evidence report.json \
+  --carrier-records cdr.json --provider-records model.json \
+  --gcp-records cloud.json --human-records handling.json \
+  --output new-offline-result.json
+```
+
+所有 signed envelope 沿用 `{payload, signature}`：payload 為原始 UTF-8 JSON bytes 的 canonical base64url 編碼，signature 為對同一 bytes 的 Ed25519 簽章（base64url，非對重新序列化後的物件簽章）。來源 `evidence_sha256` 是 **payload 原始 bytes** 的 SHA-256；不是檔案路徑、整個封套或 executor 內的副本。每個 bundle 為 `{schema_version:1, receipts:[signedEnvelopePerProfile]}`；一個選定 profile 對應一份 signed payload，不可重複或漏 profile。每個檔案最多 2 MiB，只接受一般檔案。輸出採新檔案模式，不覆寫舊證據。
+
+以下是 payload **形狀**（placeholder 需由獨立系統填入，實際可執行的完整合成產生器見契約測試的 `fixtures`，不使用真號碼、帳號、transcript 或人員姓名）：
+
+```js
+// 共用 binding；measurements 的順序和既有 evaluator 完全相同。
+const binding = {
+  run: {
+    repository: "ajoe734/drts-fleet-platform",
+    workflow_sha: "<40hex>",
+    run_id: "321",
+    run_attempt: 1,
+  },
+  candidate_sha: "<40hex>",
+  authorization_sha256: "<sha256 approval payload>",
+  candidate_id: "openai_realtime",
+  runtime_profile_sha256: "<64hex>",
+  measurement_sha256:
+    "<sha256 JSON.stringify({tool_catalog_sha256, cases, drills})>",
+};
+
+// root-signed registry payload
+const registry = {
+  schema_version: 1,
+  evidence_class: "offline_source_trust_registry",
+  candidate_sha: binding.candidate_sha,
+  authorization_sha256: binding.authorization_sha256,
+  run: binding.run,
+  authority_key_sha256: "<SPKI sha256>",
+  executor_key_sha256: "<SPKI sha256>",
+  sources: {
+    carrier: {
+      identity: "carrier-audit",
+      source: "carrier_usage_ledger",
+      public_key: "<PEM>",
+      ledger_key_sha256: "<carrier ledger SPKI sha256>",
+    },
+    provider: {
+      identity: "model-audit",
+      source: "provider_usage_ledger",
+      public_key: "<PEM>",
+      ledger_key_sha256: "<provider ledger SPKI sha256>",
+    },
+    gcp: {
+      identity: "cloud-audit",
+      source: "gcp_billing_export",
+      public_key: "<PEM>",
+      ledger_key_sha256: null,
+    },
+    human: {
+      identity: "staffing-audit",
+      source: "human_handling_records",
+      public_key: "<PEM>",
+      ledger_key_sha256: null,
+    },
+  },
+  batches: [
+    {
+      ...binding,
+      batch_id: "batch-0",
+      calls: [
+        {
+          call_id: "call-0-0",
+          scenario_id: "UV-HOLD-001",
+          input_audio_sha256: "<approved audio sha256>",
+        },
+        // one distinct call for every approved holdout scenario; no reused ID across profiles
+      ],
+    },
+  ],
+};
+
+// independent carrier payload (provider changes source, identity and amounts)
+const cdr = {
+  schema_version: 1,
+  ...binding,
+  source: "carrier_usage_ledger",
+  identity: "carrier-audit",
+  batch_id: "batch-0",
+  currency: "TWD",
+  period: {
+    start: "2026-12-11T00:00:00.000Z",
+    end: "2026-12-12T00:00:00.000Z",
+  },
+  allocation: null,
+  rows: [{ record_id: "cdr-0", call_id: "call-0-0", amount_micros: 100 }],
+};
+// human payload uses the same binding, batch, currency and period:
+const humanRow = {
+  record_id: "handling-0",
+  call_id: "call-0-0",
+  handled: true,
+  handling_seconds: 60,
+  amount_micros: 2000,
+};
+const noHumanRow = {
+  record_id: "handling-1",
+  call_id: "call-0-1",
+  handled: false,
+  handling_seconds: 0,
+  amount_micros: 0,
+};
+// cloud payload uses source=gcp_billing_export; rows are independently billed
+// totals covering the whole declared scope, including shared infrastructure.
+const cloudRow = { record_id: "cloud-export-0", amount_micros: 1000 };
+const cloudAllocation = {
+  method: "equal_per_call",
+  scope_id: "pbx-media-storage-scope",
+  candidate_sha: binding.candidate_sha,
+  candidate_id: binding.candidate_id,
+  denominator_call_ids: ["call-0-0", "other-scope-call"],
+  allocated_call_ids: ["call-0-0"],
+};
+```
+
+實際檔案必須完整列出所有核准 calls／profiles；上述單列縮寫不是可直接通過的 fixture。逐通電信／模型金額須先由來源帳務系統依 call correlation 匯總，每側每通恰一列；不接受重複 call 計價或缺單。兩側 source digest 和總額必須分別等於既有 signed ledger 的 `evidence_sha256`／`amount_micros`。所有 binding、source、identity、currency 逐項核對，不接受跨 run／candidate／profile／measurement／batch。
+
+### 採計期間、分攤與輸出界線
+
+每項來源明列 ISO UTC 採計期間，須涵蓋 report 的起迄時間。各 profile 報告的每通成本分母為 registry 核准的該候選完整 call cohort，不使用空集合，也不把不同候選混成同一分母。成本屬於這批通話；額外 operational drills 若有付費通話，須另有完整授權／來源批次，不能把其成本靜默移入或移出本 cohort。GCP 來源管理者須確認 scope 完整包含 PBX/media、control plane、錄音儲存等適用帳單費用，並記錄其共享 scope ID。原 `equal_per_call` 模式中，來源簽署的 `denominator_call_ids` 為該期間共享範圍的所有通話（含其他未評測 cohort），`allocated_call_ids` 必須恰好等於該候選的核准通話；不能包含另一受評 profile 的 call。只支援均分：`sum(billed rows) * allocated calls / denominator calls`。不支援的分攤、缺少分母或無法整數分攤的 micros 都標 `unallocatable`，不推估或四捨五入成零。
+
+多個已核准 profile 共用同一張 GCP 帳單時，GCP 來源可在各 profile 的獨立簽章內填入 `method: "joint_equal_per_call"` 和同一 `invoice_id`。各份必須有相同的原始帳單列 ID／整數 micros、期間、幣別、scope 與通話分母。此模式的分母僅含本次 registry 中核准且實際參與的完整 profile 批次。每份 `allocated_call_ids` 恰好等於本 profile 的核准通話，集合互斥且聯集須完整覆蓋分母。逐通先分配帳單總 micros 除以通話數的整數部分，餘數按去識別化 ASCII call ID 的升冪順序，每通再分配 1 micro，直至分完。回報各 profile 的逐通金額合計，保留原帳單總額。重複列、不同帳單重用同一列、簽章內容不一致、未知通話及未覆蓋的分母均拒絕。原 `equal_per_call` 單一 profile 的條件仍適用。
+
+人工來源只支援直接逐通歸屬：每通均須有處理系統匯出的 handled 狀態、實際秒數和帳列 micros（含有憑據的無接手紀錄）。接手須有正秒數與成本；report 是 `handoff_human` 時不得用無接手／零紀錄通過。只有來源證實該通未處理，且秒數與金額均零，才接受零；不能以空 rows、漏檔、缺值、預估人工分鐘費率代替。若營運只有共用人力總額，須先由獨立人力帳務方完成逐通可稽核歸屬，否則缺項／partial。
+
+- 電信與模型必須成對提供；只給一側、漏任何 profile/call、重複 record ID／call ID、金額非非負安全整數 micros、總和溢位都拒絕。四來源總和亦檢查溢位。
+- 僅兩項可輸出 `reconciled_usage_subtotal_micros`，但 `cost_status: partial`、GCP／human `missing`、完整成本欄位為 null。少任一項或 GCP 無法分攤皆不得表示完整每通成本。
+- 四項齊全且可分攤才有 `cost_status: complete`、`offline_full_cost_micros` 與 `offline_full_cost_per_call: {numerator_micros, denominator_calls}`。使用精確分數避免每通微元除不盡時偷偷取整。
+- 各來源輸出保留 source、identity、原始摘要、batch、採計期間、allocation 與 call denominator。輸出不包含原始 rows 或通話結果／延遲聚合。
+
+### 驗收與重跑（沿用本 task 記錄）
+
+```bash
+timeout 180s pnpm exec vitest run tests/contract/unattended-voice-source-receipts.test.ts tests/unit/voice-native-sip-gcp/uv-native-004.test.ts
+git diff --check
+```
+
+契約測試會產生獨立合成簽章、完整 holdout 與兩個候選，直接 spawn 正式 evaluator CLI；不 mock 掉對帳或封套／ledger 驗證。測試結束刪除小型 `/tmp/uv-source-receipts-*` fixture；持久紀錄在 canonical root `.local/uv-eval-receipts-20261211-*.log`。未啟動任何 runtime／browser／DB。
+
+| Finding／驗收項                                           | 原始碼依據與修改位置                                                                                    | 舊版重現 → 修正版結果                                                                                      | 命令、版本與證據                                                     | 未驗項與限制                                                         |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `receipt_reconciliation_cli_regression`：缺獨立原始四來源 | `unattended-voice-eval.mjs`: `runHostedEvaluation`／`runEvaluation`；新 `reconcileSourceReceipts`       | 基線 `2ae74ce396874c9a9fb5306faddda313fc585a8c` 拒絕 reconcile（exit 1）；新增 49 個 CLI 正負案例加原 75 項，共 124 pass（exit 0） | 上述 timeout 命令；結果見下方交付紀錄與 `.local` logs                | 全為合成離線驗收；真實 CDR／帳單與組織控制權由 UV-EXEC-028／029 提供 |
+| UV-NATIVE-004 原 hosted 邊界回歸                          | 原 `validateHostedApproval`、`verifyHostedMeasurements`、`validateBilledUsage`、`assertHostedExecution` | 原測試同跑，既有 live 路徑仍不能從自簽 fixture 取得 live 分數                                              | 同上 `tests/unit/voice-native-sip-gcp/uv-native-004.test.ts`         | 未宣稱真 PSTN、效能或真實成功率                                      |
+| `same_sha_review_ci_and_dev_merge`                        | 原 candidate lifecycle；reviewer `Claude2`                                                              | pending：以最終 handoff SHA 核對獨立 review、CI、dev merge                                                 | PR head／candidate SHA 由 handoff 和 GitHub bus 記錄，merge SHA 另記 | 本機測試不是 CI／review／merge 通過證據                              |
+
+
+交付檢查紀錄（2026-12-11，Node v22.23.2、pnpm 10.33.0、Vitest 4.1.4）：
+
+- 程式／測試版本 `c25fcf3820357910aea9913533f1474cd5fb2541`：上述 scoped Vitest 命令 exit 0，2 files、124 tests pass；`.local/uv-eval-receipts-20261211-final-tests.log`。最後 candidate 的機器狀態另記完整 SHA，後續 closeout commit 僅整理本驗收文件。
+- `timeout 90s pnpm exec eslint tests/contract/unattended-voice-source-receipts.test.ts --max-warnings=0` exit 0；`.local/uv-eval-receipts-20261211-lint.log`。
+- `git diff --check`、兩個 `.mjs` 的 `node --check` exit 0。
+- 舊版最小重現：`git show 2ae74ce396874c9a9fb5306faddda313fc585a8c:operations/verification/unattended-voice-eval.mjs | node --input-type=module - --mode reconcile`，exit 1、`INVALID MODE REJECTED`；`.local/uv-eval-receipts-20261211-baseline.log`。這是新增 CLI 能力的基線重現，並非舊程式漏洞宣稱。
+- 首次本機測試 110 pass／5 fail 的紀錄保留於 `.local/uv-eval-receipts-20261211-tests.log`：fixture 原本沒有安排 handoff，且 `it.each` 參數展開錯誤；已補一通實際處理情境並修正參數，隨後 115 pass，最後補強邊界至 124 pass。不是把 fixture 錯誤當作產品缺陷重現。
+- `same_sha_review_ci_and_dev_merge` 尚待 Claude2 依 handoff 的 candidate SHA 獨立核對與 GitHub bus 收錄；未呼叫 done、未部署、未宣稱真實外部驗收通過。
