@@ -1,0 +1,579 @@
+{
+  "task_id": "VOICE-W7-HANDOFF-RECOVERY-PG-20261212",
+  "schema_version": "1.0.0",
+  "product_baseline_sha": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
+  "target_suite_file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+  "ci_gate_pr_ref": "#3783 (tests/integration/voice-customer-service/*r03-*.integration.test.ts no-skip PostGIS 16 gate)",
+  "honest_scope_disclaimer": "D1_real_db component evidence only. Never represents live PSTN/Asterisk SIP, live agent seat audio, live OpenAI/Gemini native voice provider WS, real geo, human semantic grading, D2/D3 acceptance, or F4 refreeze completion. All full acceptance requirements remain with each case's full_acceptance_owner and must be re-run on frozen F4.",
+  "existing_hosted_pg_baseline": {
+    "workflow": ".github/workflows/ci-integ.yml",
+    "run_id": 48822989640,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48822989640",
+    "job_id": 150117663824,
+    "job_name": "integration",
+    "postgres_image": "postgis/postgis:16-3.4",
+    "product_sha": "1c775f8c977dfba328c67dbb07b665da2260e107",
+    "local_index_ref": ".local/voice-native-sip-gcp-20261130/verification-20261211/protected-pg-48822989640/index.json",
+    "artifacts": {
+      "unattended-voice-postgres": {
+        "artifact_id": 16542488076,
+        "name": "unattended-voice-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+        "sha256": "2be4c5ceb8cf3ba2f75fde25034383ebb2e1948529401e383034d14b518a9533",
+        "size_bytes": 19534,
+        "counts": { "total": 32, "passed": 32, "skipped": 0 }
+      },
+      "voice-booking-command-postgres": {
+        "artifact_id": 16543972542,
+        "name": "voice-booking-command-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+        "sha256": "4adb2e465e2a5d5339537e94cb1255c37bae440660cb7b0cbcdc44c70cad932f",
+        "size_bytes": 6725,
+        "counts": { "total": 15, "passed": 15, "skipped": 0 }
+      },
+      "voice-customer-service-compose": {
+        "artifact_id": 16543537826,
+        "name": "voice-customer-service-compose-1c775f8c977dfba328c67dbb07b665da2260e107",
+        "sha256": "33e4fab49f67e15e41abf26e286d9b1a53acae93b7bf8f5be25e5805657d2814",
+        "size_bytes": 2455,
+        "counts": { "total": 3, "passed": 3, "skipped": 0 }
+      },
+      "voice-customer-service-dbqa": {
+        "artifact_id": 16543992537,
+        "name": "voice-customer-service-dbqa-1c775f8c977dfba328c67dbb07b665da2260e107",
+        "sha256": "28f23018aad840f89faf9ccb5943ee1bdd1a9966872b3d94e1ad79bbf8d452db",
+        "size_bytes": 3184,
+        "counts": { "total": 5, "passed": 5, "skipped": 0 }
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "VA-H01",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-HANDOFF-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H01: request_handoff(customer_request) succeeds without identity verification, persists queued receipt, and stays idempotent",
+        "formal_services": [
+          "VoiceToolGatewayService",
+          "VoiceDomainToolPorts",
+          "VoiceHandoffToolPorts",
+          "VoiceHandoffService.enqueueWaitingHandoff",
+          "VoiceHandoffQueueService",
+          "VoiceHandoffQueueRepository"
+        ],
+        "tables_read_back": [
+          "voice.identity_grant",
+          "voice.handoff",
+          "voice.session"
+        ],
+        "anti_regression_assertions": [
+          "Unverified caller with 0 voice.identity_grant rows is NOT blocked from request_handoff",
+          "Persisted handoff status is queued (never prematurely connected) with media_ack_at IS NULL",
+          "Idempotent replay reuses single active voice.handoff row under uq_voice_handoff_active_session"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Live Mandarin/Taiwanese audio recognition and direct LLM request_handoff selection without IVR triage",
+        "Live PSTN/Asterisk media retention while queued",
+        "D2 live provider, D3 live telephony, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H02",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-HANDOFF-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "voice-customer-service-compose-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "compose.integration.test.ts",
+          "assertion": "CallcenterService.linkOrderToExistingSession projects both AI-bound orders onto the human-facing call session (formal_callcenter_multi_resource_projection)",
+          "overlap_scope": "partial_projection_only_no_assistant_judgment_handoff_or_assist_draft"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H02: request_handoff(assistant_judgment) persists handoff summary, dialogue snapshot assist draft, and preserves authoritative order receipt",
+        "formal_services": [
+          "VoiceBookingCommandService",
+          "VoiceCommandRunnerService",
+          "VoiceSessionService.persistDialogueSnapshot",
+          "VoiceToolGatewayService",
+          "VoiceHandoffService.enqueueWaitingHandoff",
+          "CallcenterAssistService.seedFromVoiceHandoff"
+        ],
+        "tables_read_back": [
+          "voice.handoff",
+          "crm.callcenter_assist_drafts",
+          "voice.command_receipt",
+          "voice.intent"
+        ],
+        "anti_regression_assertions": [
+          "request_handoff(initiated_by='assistant_judgment') persists initiatedBy and customerGoal referencing orderId",
+          "Dialogue snapshot slots populate crm.callcenter_assist_drafts with source='voice_handoff'",
+          "Authoritative succeeded command_receipt joins cleanly to voice.handoff on voice_session_id"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Autonomous LLM escalation judgment without explicit human keyword",
+        "Live spoken response without fabricated compensation promise",
+        "Live agent console UI rendering, D2/D3 telephony, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H04",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": [
+        "VCS-QUERY-001",
+        "VCS-HANDOFF-001",
+        "VCS-UI-001"
+      ],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H04: handoff_wait permits read-only receipt/booking/handoff tools while blocking mutations with HANDOFF_WAIT_ACTIVE",
+        "formal_services": [
+          "VoiceBookingCommandService",
+          "VoiceCommandRunnerService",
+          "VoiceToolGatewayService",
+          "VoiceDomainToolPorts",
+          "VoiceBookingAuthorizationService"
+        ],
+        "tables_read_back": [
+          "ops.phase1_owned_orders",
+          "voice.proposal",
+          "voice.session"
+        ],
+        "anti_regression_assertions": [
+          "get_operation_status, get_booking, and get_handoff_status all succeed during handoff_wait (no premature F07 fence)",
+          "prepare_booking_cancellation, prepare_booking_change, prepare_customer_case, and booking_access verification return HANDOFF_WAIT_ACTIVE",
+          "Original order stays at aggregate_version=1 and status='ready_for_dispatch' with 0 new voice.proposal rows"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Audible waiting-mode response and live PBX audio non-conflict",
+        "Live UI waiting-mode rendering, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H05",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-HANDOFF-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H05: cancel_handoff withdraws claimed/ringing queue item without cancelling order, fences old attempt, and restores change_booking",
+        "formal_services": [
+          "VoiceHandoffQueueService.assignAgent",
+          "VoiceToolGatewayService",
+          "VoiceHandoffService.cancelHandoff",
+          "VoiceHandoffService.beginTakeover",
+          "VoiceConfirmationService",
+          "OwnedMobilityService.commitVoiceOrderMutation"
+        ],
+        "tables_read_back": [
+          "voice.handoff",
+          "ops.phase1_owned_orders",
+          "voice.session"
+        ],
+        "anti_regression_assertions": [
+          "Assigned queue item reports ringing and can_cancel=true before takeover",
+          "cancel_handoff marks handoff cancelled/abandoned, restores active/ai, and NEVER cancels the existing order",
+          "Late beginTakeover on cancelled handoff attempt fails closed with VOICE_HANDOFF_INVALID_STATE",
+          "Subsequent prepare_booking_change -> present_confirmation -> respond_to_confirmation increments order aggregate_version 1 -> 2"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Live dialogue confirmation ordering and spoken refusal if cancel fails",
+        "Live PBX agent leg teardown preventing dual audio, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H06",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-HANDOFF-001", "VCS-PBX-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H06: concurrent claimSession and cancel_handoff vs beginTakeover enforce single winner under PG FOR UPDATE lock and never steal connecting owner",
+        "formal_services": [
+          "VoiceHandoffQueueService.claimSession",
+          "VoiceHandoffService.cancelHandoff",
+          "VoiceHandoffService.beginTakeover",
+          "VoiceHandoffQueueRepository"
+        ],
+        "tables_read_back": ["voice.handoff", "voice.session"],
+        "anti_regression_assertions": [
+          "Concurrent dual-operator claimSession yields strictly 1 winner; claimed handoff remains cancellable before takeover",
+          "Once beginTakeover commits connecting (leaseEpoch=2), cancelHandoff returns TOO_LATE_CONNECTING and control_owner remains coordinator",
+          "True concurrent cancelHandoff vs beginTakeover under PG FOR UPDATE enforces strict XOR single winner with zero split handoff/session state"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Live SIP agent leg cleanup / AI media output fence during race",
+        "Both-sides live audio experience, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H07",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-PBX-001", "VCS-UI-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H07: prepared bridge without media activation ack stays non-connected and records failure/retirement before recovery",
+        "formal_services": [
+          "VoiceHandoffService.beginTakeover",
+          "VoiceHandoffService.preparePbxHandoffCompletion",
+          "VoiceHandoffService.reportPbxDialFailure",
+          "VoiceHandoffService.completeHandoffToHuman",
+          "VoiceHandoffService.getHandoffStatus"
+        ],
+        "tables_read_back": ["voice.handoff", "voice.session"],
+        "anti_regression_assertions": [
+          "Prepared bridge proof persisted in voice.handoff without media_ack_at reports connecting (never connected)",
+          "reportPbxDialFailure records pbx_dial:agent_ended, retires attempt to unanswered, keeps media_ack_at IS NULL",
+          "Even after completeHandoffToHuman(pbx) sets control_owner='human', missing media activation ack keeps conversation_mode='connecting' and public status='connecting'"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real Asterisk ARI media activation timeout fault injection",
+        "Physical agent leg teardown and bidirectional zero-dual-audio recording proof",
+        "Live UI rendering, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H08",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-PBX-001", "VCS-UI-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "voice-customer-service-compose-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "compose.integration.test.ts",
+          "assertion": "CallcenterService.linkOrderToExistingSession projects both AI-bound orders onto the human-facing call session (formal_callcenter_multi_resource_projection)",
+          "overlap_scope": "partial_order_projection_only_no_lease_rebind_or_media_ack_gate"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H08: warm handoff rebinds same attempt to new lease, gates connected on durable media activation ack, and keeps authoritative receipts",
+        "formal_services": [
+          "VoiceHandoffService.enqueueWaitingHandoff",
+          "VoiceHandoffService.beginTakeover",
+          "VoiceHandoffService.preparePbxHandoffCompletion",
+          "VoiceHandoffService.completeHandoffToHuman",
+          "VoiceHandoffService.recordMediaActivationAck",
+          "VoiceBookingAuthorizationService.listAuthorizedOrderIds"
+        ],
+        "tables_read_back": [
+          "voice.handoff",
+          "voice.session",
+          "voice.command_receipt"
+        ],
+        "anti_regression_assertions": [
+          "Same single voice.handoff row rebinds rebound_lease_epoch=2 and advances human lease_epoch=3",
+          "getHandoffStatus stays connecting/mediaAcked=false until durable recordMediaActivationAck persists media_ack_at & media_ack_version",
+          "Authoritative order receipt remains intact and queryable alongside handoff summary"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real SIP seat answer, real Asterisk bridge proof, and non-stub media activation ack",
+        "Bidirectional human-caller audio recording clarity and live agent UI receipt view",
+        "D2/D3 live PSTN verification and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H09",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-AUDIO-001", "VCS-PBX-001", "VCS-UI-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "unattended-voice-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "unattended-voice-postgres.integration.test.ts",
+          "assertion": "Case 4.3: Handoff vs confirm race (UV-AC-021) fences AI actor and discards late AI writes into audit log",
+          "overlap_scope": "partial_legacy_confirm_fence_and_audit_log_no_v0147_human_mode_or_post_takeover_accepted_convergence"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H09: after human takeover, late AI mutations are rejected/audited while pre-takeover accepted command converges without flipping owner back to AI",
+        "formal_services": [
+          "VoiceBookingCommandService.accept",
+          "VoiceHandoffService.beginTakeover",
+          "VoiceHandoffService.completeHandoffToHuman",
+          "VoiceHandoffService.recordMediaActivationAck",
+          "VoiceToolGatewayService",
+          "VoiceConfirmationService.respondToProposalConfirmation",
+          "VoiceHandoffService.handleLateAiToolResult",
+          "VoiceHandoffService.assertCanIssueEpoch",
+          "VoiceCommandRunnerService.execute"
+        ],
+        "tables_read_back": [
+          "admin.audit_logs",
+          "voice.command_receipt",
+          "voice.session",
+          "ops.phase1_owned_orders"
+        ],
+        "anti_regression_assertions": [
+          "Stale leaseEpoch=1 gateway call fails VOICE_SESSION_NOT_OWNER, confirmation returns OWNER_CHANGED, assertCanIssueEpoch rejects AI",
+          "handleLateAiToolResult writes durable late_ai_tool_result_discarded row in admin.audit_logs",
+          "Pre-takeover accepted command converges to succeeded/order=1 while voice.session remains control_owner='human' and conversation_mode='human'"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real output-fence audio chunk drop log and zero-dual-audio PSTN recording",
+        "Live agent UI displaying preserved late receipt, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H10",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": [
+        "VCS-AUTH-001",
+        "VCS-CALLBACK-001",
+        "VCS-UI-001"
+      ],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "unattended-voice-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "unattended-voice-postgres.integration.test.ts",
+          "assertion": "Case 4.2: Callback cancel vs complete race (UV-AC-046) enforces terminal immutability and outcall fencing",
+          "overlap_scope": "partial_callback_terminal_immutability_only_no_handoff_wait_callback_contact_grant_or_scope_isolation"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H10: callback in handoff_wait persists durable voice.callback_task for alternate & original ANI numbers and blocks scope escalation to historical bookings/refunds",
+        "formal_services": [
+          "VoiceContactService.initializeContacts",
+          "VoiceContactService.updateContactRole",
+          "VoiceToolGatewayService",
+          "VoiceDomainToolPorts",
+          "VoiceConfirmationService",
+          "VoiceCallbackService.createCallbackDurable",
+          "VoiceBookingAuthorizationService"
+        ],
+        "tables_read_back": [
+          "voice.identity_grant",
+          "voice.callback_task",
+          "voice.callback_task_contact_binding",
+          "voice.call_resource_link"
+        ],
+        "anti_regression_assertions": [
+          "Both original ANI and alternate number complete callback_contact verification and persist durable voice.callback_task rows with parsed window & contact revision binding",
+          "callback_contact grant persists account_verified=false and allowed_resource_refs=[]",
+          "Historical order sharing caller phone is strictly invisible to listAuthorizedOrderIds, list_bookings (IDENTITY_REQUIRED), prepare_refund, and assertAuthorizedOrderAccess"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real SMS/voice OTP provider delivery and landline non-SMS telephony handling",
+        "Natural spoken confirmation dialogue without forced DTMF 1",
+        "Live agent UI, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H11",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": [
+        "VCS-HANDOFF-001",
+        "VCS-CALLBACK-001",
+        "VCS-UI-001"
+      ],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "unattended-voice-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "unattended-voice-postgres.integration.test.ts",
+          "assertion": "Case 4.2: Callback cancel vs complete race (UV-AC-046) enforces terminal immutability and outcall fencing",
+          "overlap_scope": "partial_callback_locking_only_no_replace_handoff_vs_takeover_race"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H11: schedule_callback(replace_handoff_ref) vs beginTakeover never leaves both active/connecting handoff and scheduled replacement callback",
+        "formal_services": [
+          "VoiceToolGatewayService",
+          "VoiceDomainToolPorts",
+          "VoiceConfirmationService.respondToProposalConfirmation",
+          "VoiceHandoffService.cancelHandoff",
+          "VoiceHandoffService.beginTakeover",
+          "VoiceCallbackService.createCallbackDurable"
+        ],
+        "tables_read_back": [
+          "voice.handoff",
+          "voice.callback_task",
+          "voice.session"
+        ],
+        "anti_regression_assertions": [
+          "When beginTakeover wins first, replacement callback confirmation fails closed and writes 0 voice.callback_task rows",
+          "When replacement callback wins first, voice.handoff is cancelled, voice.callback_task=1, and late beginTakeover rejects with VOICE_HANDOFF_INVALID_STATE",
+          "True concurrent Promise.allSettled race never produces simultaneous connecting/active handoff and scheduled replacement callback"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Live dialogue non-contradictory announcement and real SIP media bridge fencing",
+        "Live UI mutual exclusion display, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-H12",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": [
+        "VCS-HANDOFF-001",
+        "VCS-PBX-001",
+        "VCS-COMPOSE-001"
+      ],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "voice-customer-service-dbqa-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "dbqa-v0147.integration.test.ts",
+          "assertion": "VA-R02: stable actionKey and V0147 executionRef dedup prevent duplicate side effects across retries and reconnected provider calls",
+          "overlap_scope": "partial_action_dedup_only_no_pending_handoff_or_system_recovery_reason"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-H12: pending booking handoff and provider-outage system_recovery handoff preserve single pending receipt without fabricating assistant_judgment or duplicating orders",
+        "formal_services": [
+          "VoiceBookingCommandService.accept",
+          "VoiceToolGatewayService",
+          "VoiceHandoffService.initiateHandoff",
+          "VoiceCommandRunnerService.execute"
+        ],
+        "tables_read_back": [
+          "voice.handoff",
+          "voice.command_receipt",
+          "ops.phase1_owned_orders"
+        ],
+        "anti_regression_assertions": [
+          "Pending booking stays queryable via get_operation_status during customer handoff; retry returns same commandId",
+          "Provider-outage runtime initiateHandoff writes reason='system_recovery:provider_ws_drop' without fabricating initiatedBy='assistant_judgment', excludes order_create_bound from coordinatorClaims, and embeds exact unknownReceipt",
+          "Executing the single pending command converges to exactly orders=1 and receipts=1"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real LLM provider WS drop fault injection and fallback system recovery audio announcement",
+        "Live PBX seat bridging and agent UI pending-order display, D2/D3, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-R06",
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "component_trace_tasks": [
+        "VCS-OPENAI-001",
+        "VCS-GEMINI-001",
+        "VCS-TRANSPORT-001",
+        "VCS-COMPOSE-001"
+      ],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "unattended-voice-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "unattended-voice-postgres.integration.test.ts",
+          "assertion": "Suite 5: dialogue_snapshot_schema_and_cas_evidence (11 assertions: encrypted persist, CAS/scope/lease fence, append-only trigger, restore latest by session_version, FOR UPDATE lock)",
+          "overlap_scope": "reusable_encrypted_snapshot_storage_and_restore_primitive"
+        },
+        {
+          "artifact": "voice-customer-service-dbqa-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "dbqa-v0147.integration.test.ts",
+          "assertion": "VA-R02: stable actionKey and V0147 executionRef dedup prevent duplicate side effects across retries and reconnected provider calls",
+          "overlap_scope": "reusable_reconnect_action_dedup_primitive"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-R06: provider reconnect restores authoritative snapshot & completed receipt on same voiceSessionId, rejects expired gen-1 proposal, and commits revalidated gen-2 work without duplicating Task 1",
+        "formal_services": [
+          "VoiceBookingCommandService",
+          "VoiceCommandRunnerService",
+          "VoiceBookingRepository.createOrGetTaskIntent",
+          "VoiceBookingRepository.createProposal",
+          "VoiceConfirmationService.presentProposalConfirmation",
+          "VoiceConfirmationService.respondToProposalConfirmation",
+          "VoiceSessionService.persistDialogueSnapshot",
+          "VoiceSessionService.getDialogueSnapshotRestoration",
+          "VoiceToolGatewayService"
+        ],
+        "tables_read_back": [
+          "voice.dialogue_snapshot",
+          "voice.proposal",
+          "voice.confirmation",
+          "ops.phase1_owned_orders"
+        ],
+        "anti_regression_assertions": [
+          "Reconnect under providerConnectionGeneration=2 decrypts exact Task 1 receipt & Task 2 state on the same voiceSessionId",
+          "get_operation_status returns Task 1 succeeded receipt without creating a second business world",
+          "Expired gen-1 proposal fails closed with PROPOSAL_EXPIRED and transitions voice.proposal.status='expired'",
+          "Revalidated proposalVersion=2 confirms under playback_generation=2 and commits order #2 while preserving single Task 1 order (total=2)"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Real OpenAI/Gemini native voice WebSocket disconnect and reconnect latency measurement",
+        "Live audio output-fence dropping gen-1 frames, D2 live provider verification, and F4 refreeze re-execution"
+      ]
+    },
+    {
+      "case_id": "VA-R09",
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "component_trace_tasks": ["VCS-STATE-001", "VCS-RECORDING-001"],
+      "component_trace_is_not_full_pass": true,
+      "existing_hosted_pg_overlap": [
+        {
+          "artifact": "voice-booking-command-postgres-1c775f8c977dfba328c67dbb07b665da2260e107",
+          "suite": "uv-exec-015.integration.test.ts",
+          "assertion": "crash at order/call/receipt/audit/commit rolls back all order effects and recovers after hangup; expired scheduling lease recovers a closed session; crash before durable accept leaves no command; hangup cannot submit it later",
+          "overlap_scope": "reusable_post_hangup_command_recovery_primitives_missing_v0147_closeSessionWithFinalizeRecording_and_operation_ref_readback"
+        }
+      ],
+      "new_w7_pg_test": {
+        "file": "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "test_name": "VA-R09: caller hangup closes session and enqueues finalize_recording while durable accepted operation converges to terminal receipt and tracking work items",
+        "formal_services": [
+          "VoiceBookingCommandService.accept",
+          "VoiceSessionService.closeSessionWithFinalizeRecording",
+          "VoiceCommandRunnerService.execute",
+          "VoiceBookingRepository.findOperationReceiptByExecutionRef"
+        ],
+        "tables_read_back": [
+          "voice.session",
+          "voice.session_event",
+          "voice.command_receipt",
+          "voice.work_item",
+          "ops.phase1_owned_orders"
+        ],
+        "anti_regression_assertions": [
+          "closeSessionWithFinalizeRecording transitions session to closed/ended/finalizing, enqueues idempotent finalize_recording work_item, and leaves accepted pending command_receipt intact (hangup != rollback)",
+          "VoiceCommandRunnerService.execute converges after hangup to order=1, command_receipt='succeeded', and enqueues request_dispatch, notify_booking_result, publish_booking_audit",
+          "Session remains cleanly closed while findOperationReceiptByExecutionRef returns terminal succeeded receipt and orderId"
+        ],
+        "hosted_pg_execution_status": "pending_candidate_hosted_ci"
+      },
+      "non_db_unobservable_retained_for_owner": [
+        "Live SIP BYE channel teardown and media worker socket closure with zero unhandled write exceptions",
+        "Real paired bilateral audio recording closure proof, D2/D3 telephony, and F4 refreeze re-execution"
+      ]
+    }
+  ]
+}
