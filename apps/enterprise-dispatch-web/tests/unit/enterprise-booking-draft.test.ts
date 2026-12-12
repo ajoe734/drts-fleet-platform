@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildEnterpriseBookingCommand,
   createEnterpriseBookingDraft,
-  getEnterpriseBookingPreview,
+  buildEnterpriseBookingPreviewCommand,
   parseEnterpriseBookingDraft,
   serializeEnterpriseBookingDraft,
 } from "@/lib/enterprise-booking-draft";
@@ -56,20 +56,30 @@ describe("enterprise booking draft", () => {
     expect(parsed).toEqual(initial);
   });
 
-  it("derives live approval preview from current draft values", () => {
+  it("sends tenant master references and the real pickup window for the live quote", () => {
     const draft = {
       ...createEnterpriseBookingDraft("zh"),
       pickup: "桃園機場 T1",
+      pickupAddressId: "pickup-master",
       dropoff: "新竹科學園區",
+      passengerId: "passenger-master",
+      reservationDate: "2099-01-05",
+      reservationTime: "10:00",
       vehicle: "van" as const,
-      luggageCount: "4",
+      notes: "private rider notes",
     };
 
-    const preview = getEnterpriseBookingPreview(draft, "zh");
-
-    expect(preview.approvalRequired).toBe(true);
-    expect(preview.bannerTone).toBe("warn");
-    expect(preview.estimatedFare).toBeGreaterThan(1500);
+    const command = buildEnterpriseBookingPreviewCommand(draft);
+    expect(command).toMatchObject({
+      pickupAddressId: "pickup-master",
+      passengerId: "passenger-master",
+      reservationWindowStart: "2099-01-05T02:00:00.000Z",
+      reservationWindowEnd: "2099-01-05T02:30:00.000Z",
+      vehiclePreference: "van",
+    });
+    expect(command).not.toHaveProperty("quotedFare");
+    expect(command).not.toHaveProperty("signoffRequired");
+    expect(command).not.toHaveProperty("notes");
   });
 
   it("maps the live draft to a tenant booking command without fixture helpers", () => {

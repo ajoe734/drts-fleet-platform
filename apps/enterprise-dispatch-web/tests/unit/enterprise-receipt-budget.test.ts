@@ -67,6 +67,10 @@ function mockEnterpriseApi(
     businessDispatchSubtype?: BookingRecord["businessDispatchSubtype"] | null;
   },
   receipt?: { tenantId?: string; pdf?: boolean },
+  policy?: {
+    requests: { path: string; body: unknown }[];
+    decision: "require_approval" | "allow" | "block";
+  },
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -141,6 +145,47 @@ function mockEnterpriseApi(
         bytes: 15,
       });
     }
+    if (policy && init?.method === "POST") {
+      policy.requests.push({ path, body: JSON.parse(String(init.body)) });
+      const money = { currency: "TWD", amountMinor: 72525 };
+      const reservationWindowStart = "2099-01-05T02:00:00.000Z";
+      if (path === "/api/tenant/bookings/fare-preview") {
+        return apiResponse({
+          quotedFare: money,
+          inputSnapshot: {
+            amountMinor: money.amountMinor,
+            currency: money.currency,
+            passengerRole: "employee",
+            passengerId: "passenger-1",
+            costCenterCode,
+            reservationWindowStart,
+          },
+        });
+      }
+      if (path === "/api/tenant/quotas/preview") {
+        return apiResponse({
+          periodKey: "2099-01",
+          impacts: [
+            {
+              scope: "cost_center",
+              dimension: "booking_count",
+              delta: 1,
+              remainingAfter: 3,
+            },
+            {
+              scope: "cost_center",
+              dimension: "amount_minor",
+              delta: money.amountMinor,
+              remainingAfter: 31775,
+            },
+          ],
+          combinedTriggered: "approval",
+        });
+      }
+      if (path === "/api/tenant/approval-rules/evaluate") {
+        return apiResponse({ outcome: { decision: policy.decision } });
+      }
+    }
     if (path === quotaPath) {
       return apiResponse(
         {
@@ -183,6 +228,8 @@ async function renderReview(
           cc: costCenter,
           ccLabel: costCenterLabel,
           vehicle,
+          date: "2099-01-05",
+          time: "10:00",
         }),
       }),
     }),
@@ -317,6 +364,120 @@ describe("enterprise booking review and history", () => {
       expect(html).not.toContain("NT$ 1,500");
     },
   );
+
+  it("renders the fresh fare, scheduled quota and actual approval decision", async () => {
+    const policy = { requests: [], decision: "require_approval" as const };
+    const requests = mockEnterpriseApi(
+      200,
+      524675,
+      undefined,
+      undefined,
+      policy,
+    );
+    const html = await renderReview(
+      costCenterCode,
+      true,
+      "Engineering",
+      "sedan",
+    );
+
+    expect(html).toContain("725.25");
+    expect(html).toContain("317.75");
+    expect(html).toContain("Approval required");
+    expect(html).toContain("2099-01");
+    expect(requests.map(({ path }) => path)).toContain(quotaPath);
+    expect(policy.requests).toEqual([
+      {
+        path: "/api/tenant/bookings/fare-preview",
+        body: expect.objectContaining({ vehiclePreference: "sedan" }),
+      },
+      {
+        path: "/api/tenant/quotas/preview",
+        body: {
+          costCenterCode,
+          estimatedAmountMinor: 72525,
+          currency: "TWD",
+          reservationWindowStart: "2099-01-05T02:00:00.000Z",
+        },
+      },
+      {
+        path: "/api/tenant/approval-rules/evaluate",
+        body: {
+          subject: {
+            subjectType: "booking",
+            bookingId: null,
+            draftId: null,
+            operation: "dry_run",
+          },
+          inputSnapshot: expect.objectContaining({
+            passengerId: "passenger-1",
+            passengerRole: "employee",
+            amountMinor: 72525,
+          }),
+          quotaImpacts: expect.arrayContaining([
+            expect.objectContaining({
+              dimension: "amount_minor",
+              remainingAfter: 31775,
+            }),
+          ]),
+        },
+      },
+    ]);
+  });
+
+  it("uses verified same-origin session context for the editable preview route", async () => {
+    const policy = { requests: [], decision: "block" as const };
+    const requests = mockEnterpriseApi(
+      200,
+      524675,
+      undefined,
+      undefined,
+      policy,
+    );
+    const routePath = resolve(appRoot, "app/bookings/preview/route.ts");
+    const { POST } =
+      loadBookingPage("en")<typeof import("@/app/bookings/preview/route")>(
+        routePath,
+      );
+    const request = () =>
+      new Request("https://enterprise.invalid/bookings/preview", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-tenant-id": "other-tenant",
+        },
+        body: JSON.stringify({
+          costCenterCode,
+          command: { businessDispatchSubtype: "enterprise_dispatch" },
+        }),
+      });
+    const response = await POST(request());
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    await expect(response.json()).resolves.toMatchObject({
+      fare: { amountMinor: 72525 },
+      decision: "block",
+    });
+    expect(
+      requests.filter(({ path }) => path !== "/api/auth/session"),
+    ).toHaveLength(4);
+    expect(
+      requests
+        .filter(({ path }) => path !== "/api/auth/session")
+        .every(
+          (read) =>
+            read.tenantId === "tenant-eng" &&
+            read.authorization === "Bearer signed-session",
+        ),
+    ).toBe(true);
+
+    requests.length = 0;
+    const signedOut = loadBookingPage(
+      "en",
+      false,
+    )<{ POST: typeof POST }>(routePath);
+    expect((await signedOut.POST(request())).status).toBe(401);
+    expect(requests).toEqual([]);
+  });
 
   it("reads the selected cost center's current-period balance with the verified session", async () => {
     const requests = mockEnterpriseApi();

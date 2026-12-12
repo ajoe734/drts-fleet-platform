@@ -6,6 +6,12 @@ import { OwnedMobilityRepository } from "../../src/modules/owned-mobility/owned-
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
 import { buildOrderFixture } from "../integration/voice-order-fixture";
 
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+  ENTERPRISE_QUOTE_DAYTIME_RESERVATION_WINDOW_START,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
+
 const identity = {
   actorId: "employee",
   actorType: "tenant_user",
@@ -87,6 +93,7 @@ function setup() {
     controller: new OwnedMobilityController(service, {} as never),
     order,
     query,
+    service,
   };
 }
 
@@ -176,5 +183,87 @@ describe("enterprise receipt authority", () => {
     await expect(read()).rejects.toMatchObject({
       code: "TENANT_RECEIPT_UNAVAILABLE",
     });
+  });
+});
+
+describe("enterprise fare preview authority", () => {
+  const command = {
+    businessDispatchSubtype: "enterprise_dispatch" as const,
+    reservationWindowStart: ENTERPRISE_QUOTE_DAYTIME_RESERVATION_WINDOW_START,
+    reservationWindowEnd: "2099-06-15T03:30:00.000Z",
+    pickup: { address: "Client-provided label" },
+    pickupAddressId: "office",
+    dropoff: { address: "Second office" },
+    passenger: { name: "Rider", phone: "0900000000", roles: ["vip" as const] },
+    passengerId: "rider",
+    costCenter: "eng",
+    quotedFare: { currency: "TWD", amountMinor: 218000 },
+  };
+  const writer = { ...identity, scopes: ["tenant:read", "tenant:write"] };
+
+  it("uses canonical directory data and published pricing without persisting a booking", async () => {
+    const { controller, service, query } = setup();
+    const geo = createEnterpriseGeoServiceStub();
+    const fares = createEnterpriseFareRepositoryStub();
+    const directory = {};
+    const tenantMaster = {
+      isPersistenceEnabled: () => true,
+      readTenantMasterDirectory: vi.fn(async () => directory),
+      validateBookingCostCenter: vi.fn(() => ({ value: "ENG" })),
+      getPassengerMasterRecord: vi.fn(() => ({
+        passengerId: "rider",
+        fullName: "Directory Rider",
+        mobile: "0900000000",
+        roles: ["employee"],
+      })),
+      getAddressMasterRecord: vi.fn(() => ({
+        addressId: "office",
+        addressName: "HQ",
+        addressText: "Canonical office",
+        lat: 25.01,
+        lng: 121.55,
+      })),
+    };
+    Reflect.set(service, "passengerRouteGeoService", geo);
+    Reflect.set(service, "referralFareRepository", fares);
+    Reflect.set(service, "tenantPartnerService", tenantMaster);
+
+    const quote = await controller.previewTenantBookingFare(
+      command,
+      writer,
+      writer.tenantId!,
+    );
+    expect(quote.data).toMatchObject({
+      quotedFare: { amountMinor: 110000, currency: "TWD" },
+      inputSnapshot: {
+        amountMinor: 110000,
+        costCenterCode: "ENG",
+        passengerId: "rider",
+        passengerRole: "employee",
+        reservationWindowStart: command.reservationWindowStart,
+      },
+    });
+    expect(tenantMaster.getAddressMasterRecord).toHaveBeenCalledWith(
+      writer.tenantId,
+      "office",
+      directory,
+    );
+    expect(fares.publishedTariff).toHaveBeenCalledWith(
+      command.reservationWindowStart,
+    );
+    expect(geo.route).toHaveBeenCalledWith(
+      expect.objectContaining({ origin: { lat: 25.01, lng: 121.55 } }),
+    );
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("denies cross-tenant pricing before consulting providers", async () => {
+    const { controller, query } = setup();
+    await expect(
+      controller.previewTenantBookingFare(command, writer, "another-tenant"),
+    ).rejects.toMatchObject({
+      code: "TENANT_SCOPE_MISMATCH",
+    });
+    expect(query).not.toHaveBeenCalled();
   });
 });

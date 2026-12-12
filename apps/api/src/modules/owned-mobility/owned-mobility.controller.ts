@@ -342,6 +342,27 @@ export class OwnedMobilityController {
     return toApiSuccessEnvelope(result.data, requestId);
   }
 
+  @Post("tenant/bookings/fare-preview")
+  @Throttle(BOOKING_INTAKE_RATE_LIMIT)
+  async previewTenantBookingFare(
+    @Body() command: CreateTenantBookingCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.previewTenantBookingFare(
+        command,
+        resolvedTenantId,
+        identity,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
   @Post("tenant/bookings")
   @Throttle(BOOKING_INTAKE_RATE_LIMIT)
   async createTenantBooking(

@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import * as apiClient from "@drts/api-client";
 import * as contracts from "@drts/contracts";
@@ -84,4 +84,59 @@ it("renders the English dispatch outcome on the actual history row", async () =>
     }),
   );
   expect(await screen.findByText("No available vehicle")).toBeDefined();
+});
+
+it("refreshes the actual draft preview when pickup changes", async () => {
+  const { EnterpriseBookingForm } = loadUi<
+    typeof import("@/components/booking-form/enterprise-booking-form")
+  >(resolve(appRoot, "components/booking-form/enterprise-booking-form.tsx"));
+  const { createEnterpriseBookingDraft } = loadUi<
+    typeof import("@/lib/enterprise-booking-draft")
+  >(resolve(appRoot, "lib/enterprise-booking-draft"));
+  const fetchPreview = vi.fn(async (path: string, request: RequestInit) => {
+    expect(path).toBe("/bookings/preview");
+    const body = JSON.parse(String(request.body));
+    expect(body.costCenterCode).toBe("ENG");
+    const changed = body.command.pickup.address === "Second office";
+    return Response.json({
+      quota: null,
+      fare: { currency: "TWD", amountMinor: changed ? 123456 : 45525 },
+      impact: null,
+      decision: changed ? "allow" : "block",
+    });
+  });
+  vi.stubGlobal("fetch", fetchPreview);
+  render(
+    React.createElement(LanguageProvider, {
+      defaultLocale: "en",
+      children: React.createElement(EnterpriseBookingForm, {
+        initialDraft: {
+          ...createEnterpriseBookingDraft("en"),
+          pickup: "First office",
+          pickupAddressId: "saved-pickup",
+          reservationDate: "2099-01-05",
+          reservationTime: "10:00",
+          costCenterCode: "ENG",
+          costCenterLabel: "ENG · Engineering",
+        },
+        passengers: [],
+        addresses: [],
+        costCenters: ["ENG · Engineering"],
+      }),
+    }),
+  );
+  expect(await screen.findByText("Blocked by policy")).toBeDefined();
+  expect(screen.getByText(/455\.25/)).toBeDefined();
+
+  fireEvent.change(screen.getByDisplayValue("First office"), {
+    target: { value: "Second office" },
+  });
+  expect(screen.queryByText("Blocked by policy")).toBeNull();
+  expect(await screen.findByText("No approval required")).toBeDefined();
+  expect(screen.getByText(/1,234\.56/)).toBeDefined();
+  const requests = fetchPreview.mock.calls.map(([, request]) =>
+    JSON.parse(String(request.body)),
+  );
+  expect(requests[0].command.pickupAddressId).toBe("saved-pickup");
+  expect(requests[1].command).not.toHaveProperty("pickupAddressId");
 });

@@ -1,9 +1,6 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
-import type {
-  TenantCostCenterQuotaSummary,
-  TenantCostCenterRecord,
-} from "@drts/contracts";
+import type { TenantCostCenterRecord } from "@drts/contracts";
 import { BookingSubmitButton } from "./booking-submit-button";
 import {
   EBanner,
@@ -18,6 +15,8 @@ import {
 import { EntParty, EntRoute } from "../../../components/ent-screen-bits";
 import { EntPageHead } from "../../../components/enterprise-shell";
 import {
+  buildEnterpriseBookingPreviewCommand,
+  formatEnterpriseBookingPolicyPreview,
   formatDefaultPlacard,
   formatReservationWindowLabel,
   getVehicleLabelFromDraft,
@@ -119,33 +118,6 @@ export default async function ReviewBookingPage({
   const hasQuotaCode =
     costCenterCode.length > 0 &&
     (costCenter !== undefined || activeCostCenters === null);
-  let quota: TenantCostCenterQuotaSummary | undefined;
-  if (tenantClient && hasQuotaCode) {
-    quota = await tenantClient
-      .getCostCenterQuota(costCenter?.code ?? costCenterCode)
-      .catch(() => undefined);
-  }
-
-  let costCenterBalance: string | undefined;
-  if (costCenterCode && quota) {
-    const remaining = quota.usage.amountMinorRemaining;
-    const amount =
-      remaining === null
-        ? tr("review.quota.noAmountLimit")
-        : new Intl.NumberFormat(locale === "en" ? "en-TW" : "zh-TW", {
-            style: "currency",
-            currency: quota.limit.currency,
-            minimumFractionDigits: 0,
-            maximumFractionDigits: 2,
-          }).format(remaining / 100);
-    costCenterBalance = tr("review.quota.currentBalance", {
-      period: quota.periodKey,
-      amount,
-    });
-  } else if (hasQuotaCode) {
-    costCenterBalance = tr("review.quota.unavailable");
-  }
-
   const vehicleLabel = getVehicleLabelFromDraft(draft, locale);
   const airportParts = [draft.flight.trim(), draft.terminal.trim()].filter(
     Boolean,
@@ -163,6 +135,16 @@ export default async function ReviewBookingPage({
   const canSubmit =
     timeValidation.isValid &&
     isEnterpriseDraftComplete(draft, now, costCenterMode);
+
+  const policy = await tenantClient?.getBookingPolicyPreview({
+    costCenterCode: hasQuotaCode ? (costCenter?.code ?? costCenterCode) : null,
+    command:
+      !bookingId && canSubmit && (!costCenterCode || hasQuotaCode)
+        ? buildEnterpriseBookingPreviewCommand(draft, now)
+        : null,
+  });
+  const preview = formatEnterpriseBookingPolicyPreview(policy, locale);
+  const costCenterBalance = hasQuotaCode ? preview.balance : undefined;
 
   const effectivePassenger =
     draft.passengerMode === "self" ? draft.bookedBy : draft.passenger;
@@ -261,19 +243,19 @@ export default async function ReviewBookingPage({
             <ERow
               t={t}
               k={tr("new.check.fare")}
-              v={tr("review.preview.fareUnavailable")}
+              v={bookingId ? "—" : preview.fare}
             />
             <ERow
               t={t}
               k={tr("review.approval.quotaImpact")}
-              v={tr("review.preview.quotaUnavailable")}
+              v={bookingId ? tr("review.preview.edit") : preview.quotaImpact}
             />
             <ERow
               t={t}
               k={tr("new.policy.approval")}
               v={
-                <EPill t={t} tone="warn" dot>
-                  {tr("review.preview.approvalUnavailable")}
+                <EPill t={t} tone={preview.approvalTone} dot>
+                  {bookingId ? tr("review.preview.edit") : preview.approval}
                 </EPill>
               }
               last

@@ -16,9 +16,9 @@ import { EnterpriseGatePage } from "@/components/enterprise-state-page";
 import {
   createEnterpriseDispatchSessionClient,
   formatEnterpriseBookingTime,
-  formatEnterpriseMoney,
   type EnterpriseBookingReceipt,
 } from "@/lib/api-client";
+import { formatEnterpriseMoney } from "@/lib/enterprise-booking-draft";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,

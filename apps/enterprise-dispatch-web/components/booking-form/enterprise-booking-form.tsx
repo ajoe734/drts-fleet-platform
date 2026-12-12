@@ -8,6 +8,7 @@ import type {
   TenantCostCenterRecord,
 } from "@drts/contracts";
 import {
+  useEffect,
   useState,
   type CSSProperties,
   type HTMLAttributes,
@@ -24,7 +25,9 @@ import {
 } from "@/components/ent-kit";
 import {
   formatDefaultPlacard,
-  getEnterpriseBookingPreview,
+  buildEnterpriseBookingPreviewCommand,
+  formatEnterpriseBookingPolicyPreview,
+  type EnterpriseBookingPolicyPreview,
   isEnterpriseDraftComplete,
   resolveCopyByLocale,
   serializeEnterpriseBookingDraft,
@@ -514,7 +517,6 @@ export function EnterpriseBookingForm({
     "pickup",
   );
 
-  const preview = getEnterpriseBookingPreview(draft, locale);
   const reviewParams = serializeEnterpriseBookingDraft(draft);
   if (bookingId) {
     reviewParams.set("bookingId", bookingId);
@@ -538,6 +540,54 @@ export function EnterpriseBookingForm({
   const canContinue =
     isEnterpriseDraftComplete(draft, undefined, costCenterMode) &&
     timeValidation.isValid;
+
+  const previewCommand =
+    !bookingId && canContinue
+      ? buildEnterpriseBookingPreviewCommand(draft)
+      : null;
+  const quotaCode = costCenterFilled ? draft.costCenterCode.trim() : null;
+  const previewRequest =
+    previewCommand || quotaCode
+      ? JSON.stringify({ command: previewCommand, costCenterCode: quotaCode })
+      : null;
+  const [policyResult, setPolicyResult] = useState<{
+    request: string;
+    data: EnterpriseBookingPolicyPreview | null;
+  } | null>(null);
+  const matchingPolicy =
+    policyResult?.request === previewRequest ? policyResult : null;
+  const preview = formatEnterpriseBookingPolicyPreview(
+    matchingPolicy?.data,
+    locale,
+  );
+  const checkingPolicy = Boolean(previewRequest && !matchingPolicy);
+  const loadingCopy = tr("review.preview.loading");
+
+  useEffect(() => {
+    if (!previewRequest) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      let data: EnterpriseBookingPolicyPreview | null = null;
+      try {
+        const response = await fetch("/bookings/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: previewRequest,
+          signal: controller.signal,
+        });
+        if (response.ok) data = await response.json();
+      } catch {
+        // Missing preview data renders as unavailable.
+      }
+      if (!controller.signal.aborted) {
+        setPolicyResult({ request: previewRequest, data });
+      }
+    }, 400);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [previewRequest]);
 
   const passengerOptions = passengers
     .filter((row) => typeof row === "string" || row.activeFlag)
@@ -1169,41 +1219,51 @@ export function EnterpriseBookingForm({
               }
             />
           ) : null}
-          <ERow
-            t={t}
-            k={tr("new.check.quota")}
-            v={preview.remainingBudgetLabel}
-            mono
-          />
+          {quotaCode && (
+            <ERow
+              t={t}
+              k={tr("new.check.quota")}
+              v={checkingPolicy ? loadingCopy : preview.balance}
+              mono
+            />
+          )}
           <ERow
             t={t}
             k={tr("new.check.fare")}
-            v={preview.estimatedFareLabel}
+            v={
+              bookingId
+                ? "—"
+                : checkingPolicy && previewCommand
+                  ? loadingCopy
+                  : preview.fare
+            }
             mono
           />
-          <ERow t={t} k={tr("new.check.impact")} v={preview.quotaImpactLabel} />
+          <ERow
+            t={t}
+            k={tr("new.check.impact")}
+            v={
+              bookingId
+                ? tr("review.preview.edit")
+                : checkingPolicy && previewCommand
+                  ? loadingCopy
+                  : preview.quotaImpact
+            }
+          />
           <ERow
             t={t}
             k={tr("new.policy.approval")}
             v={
-              <EPill
-                t={t}
-                tone={preview.approvalRequired ? "warn" : "success"}
-                dot
-              >
-                {preview.approvalLabel}
+              <EPill t={t} tone={preview.approvalTone} dot>
+                {bookingId
+                  ? tr("review.preview.edit")
+                  : checkingPolicy && previewCommand
+                    ? loadingCopy
+                    : preview.approval}
               </EPill>
             }
             last
           />
-          <div style={{ marginTop: 12 }}>
-            <EBanner
-              t={t}
-              tone={preview.bannerTone}
-              icon={preview.approvalRequired ? "shield" : "check"}
-              body={preview.bannerBody}
-            />
-          </div>
         </ECard>
 
         {isReservationWindowInvalid ? (

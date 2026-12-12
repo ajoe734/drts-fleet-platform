@@ -122,12 +122,7 @@ export function BookingSubmitButton({
 
     if (!clickValidation.isValid) {
       setIsTimeExpired(true);
-      setError(
-        clickValidation.errorMessage ??
-          (clickValidation.isPast
-            ? "預約時間不能為過去時間，請返回修改用車時間。"
-            : "預約需至少提前 15 分鐘，請返回修改用車時間。"),
-      );
+      setError(clickValidation.errorMessage ?? tr("review.submit.invalidTime"));
       return;
     }
 

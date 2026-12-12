@@ -21,6 +21,11 @@ import type {
   TenantPassengerRecord,
   TenantQuotaSummary,
   TenantAddressRecord,
+  TenantApprovalEvaluationInputSnapshot,
+  TenantApprovalEvaluationResult,
+  EvaluateTenantApprovalRuleCommand,
+  TenantBookingQuotaImpactPreview,
+  TenantBookingQuotaImpactQuery,
   TenantCostCenterQuotaSummary,
   TenantCostCenterRecord,
   TenantUserRoleRecord,
@@ -34,6 +39,10 @@ import {
 } from "./dispatch-fixture-adapter";
 import type { EnterpriseTenantSession } from "./enterprise-session.server";
 import { getRuntimeApiBaseUrl } from "./runtime-config";
+import type {
+  EnterpriseBookingPolicyPreview,
+  EnterpriseBookingPreviewRequest,
+} from "./enterprise-booking-draft";
 import { ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP } from "./tenant-api-gap-map";
 
 const DEFAULT_ACTOR_ID = "enterprise-dispatch-web";
@@ -64,15 +73,6 @@ export type EnterpriseBookingReceipt = {
   completedAt: string;
   actualFare: MoneyAmount;
 };
-
-export function formatEnterpriseMoney(money: MoneyAmount, locale: "en" | "zh") {
-  return new Intl.NumberFormat(locale === "en" ? "en-TW" : "zh-TW", {
-    style: "currency",
-    currency: money.currency,
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  }).format(money.amountMinor / 100);
-}
 
 export type TenantBookingDriverContactOption = PassengerRideContactOption & {
   bookingId: string;
@@ -149,8 +149,76 @@ export class EnterpriseDispatchTenantClient {
 
   async getCostCenterQuota(
     code: string,
+    options?: RequestOptions,
   ): Promise<TenantCostCenterQuotaSummary> {
-    return this.client.getCostCenterQuotaSummary(code);
+    return this.client.get<TenantCostCenterQuotaSummary>(
+      `/api/tenant/cost-centers/${encodeURIComponent(code)}/quota`,
+      options,
+    );
+  }
+
+  async getBookingPolicyPreview(
+    { command, costCenterCode }: EnterpriseBookingPreviewRequest,
+    options?: RequestOptions,
+  ): Promise<EnterpriseBookingPolicyPreview> {
+    const [quota, quote] = await Promise.all([
+      costCenterCode
+        ? this.getCostCenterQuota(costCenterCode, options).catch(() => null)
+        : null,
+      command
+        ? this.client
+            .post<{
+              quotedFare: MoneyAmount;
+              inputSnapshot: TenantApprovalEvaluationInputSnapshot;
+            }>("/api/tenant/bookings/fare-preview", {
+              ...options,
+              body: command,
+            })
+            .catch(() => null)
+        : null,
+    ]);
+    const fare = quote?.quotedFare ?? null;
+    const inputSnapshot = quote?.inputSnapshot;
+    if (!fare || !inputSnapshot?.reservationWindowStart) {
+      return { quota, fare, impact: null, decision: null };
+    }
+
+    const query: TenantBookingQuotaImpactQuery = {
+      costCenterCode: inputSnapshot.costCenterCode,
+      estimatedAmountMinor: fare.amountMinor,
+      currency: fare.currency,
+      reservationWindowStart: inputSnapshot.reservationWindowStart,
+    };
+    const impact = await this.client
+      .post<TenantBookingQuotaImpactPreview>("/api/tenant/quotas/preview", {
+        ...options,
+        body: query,
+      })
+      .catch(() => null);
+    if (!impact) return { quota, fare, impact: null, decision: null };
+
+    const evaluation: EvaluateTenantApprovalRuleCommand = {
+      subject: {
+        subjectType: "booking",
+        bookingId: null,
+        draftId: null,
+        operation: "dry_run",
+      },
+      inputSnapshot,
+      quotaImpacts: impact.impacts,
+    };
+    const approval = await this.client
+      .post<TenantApprovalEvaluationResult>(
+        "/api/tenant/approval-rules/evaluate",
+        { ...options, body: evaluation },
+      )
+      .catch(() => null);
+    return {
+      quota,
+      fare,
+      impact,
+      decision: approval?.outcome?.decision ?? null,
+    };
   }
 
   async getBooking(bookingId: string): Promise<BookingRecord> {
