@@ -25,13 +25,57 @@ ABI is rejected by the existing module/daemon check. The pinned archive
 establishes source version for the build. A standalone upstream module's
 build-option checksum describes its ABI.
 
-| Finding or acceptance | Source and change | Previous → current result | Commands and evidence | Remaining verification |
-| --- | --- | --- | --- | --- |
-| `required_timing_module` | `build.py:main`, `verify.py:verify`, `package.py:pack`; Python fixtures and `RealStagedPackageTests` | #3821 verifier accepts original 40-module stage. #3850 rejects its archive for missing timing. Current verifier rejects the old stage for missing `res_timing_timerfd.so` and the fixture rejects a symlink substitute. The native menuselect probe changes only the timerfd selection from disabled to enabled. | `verifier-before.log` / `verifier-before.json` exit 0, `preflight-before.log` and `verifier-previous-stage-rejected.log` exit 1 as expected, `menuselect-probe.log` exit 0. Python discovery exit 0 with 7 fixture tests and 21 staged tests skipped. Vitest wrapper exit 0. | Run the staged suite against a fresh build to exercise timing ELF closure, digest, ABI mismatch and missing timerfd imports. Verify the archive with the #3850 preflight. |
-| `reproducible_stage` | Existing `dependency_profile`, native build and `check.py` comparison with the #3821 lock | Both fresh attempts passed the archive and sysroot fingerprint checks, then each exited 1 before compilation. `gcc-13` and `libgcc-13-dev` are `13.3.0-6ubuntu2~24.04.2`; the lock requires `13.3.0-6ubuntu2~24.04.1`. Available #3821 caches contain no matching compiler toolchain. | `build-{1,2}-driver.log`, `build-exits.txt`, `host-packages.diff`; 3600 s bounded builds with the original inputs and two jobs each. | Supervisor to coordinate a matching offline build environment. Two completed builds, archive comparison and a controlled path/digest for `VOICE-E2E-SIP-UA-SPIKE-001` remain pending. |
-| `review_ci_dev_merge` | #3832 original `cbbd5c1ac8c8b5d47e367017759f753ab8de4af8`; staged timing selection and archive checks operate after source export | `git merge-tree --write-tree` composes the changes; #3832 retains its frozen candidate and independent blocker. | `source-pin-merge-tree.log`; local `check_test_coverage.py` exit 0 with 119 files in `ci-test-discovery.log`. | Fresh staging evidence and candidate handoff to Claude2, then same-SHA hosted CI and `dev` merge. |
+Codex2 continued from `82b67fdf9d332bcdab91993de4013a08b29b5053`. The original
+lock still rejects this host at exact package comparison, as reproduced in
+`codex2-old-lock-probe.log` (exit 1 before creating a build tree). The Supervisor
+approved updating `hostPackages.gcc-13` and `hostPackages.libgcc-13-dev:amd64`
+from `13.3.0-6ubuntu2~24.04.1` to `13.3.0-6ubuntu2~24.04.2` in
+`8b9ea1bb9f29e1bd7327defe293642168815b154`. The archives, source snapshot,
+sysroot fingerprint, host library hashes and comparison code retain the
+original pins and checks. `codex2-source-pin-merge-tree-verified.log` records a
+clean merge tree against the frozen #3832 candidate and compares the whole
+merged lock with #3832's lock plus the two authorized versions.
 
-`#3850` still needs hosted `timing test` and the duplex SIP/RTP capture.
+The successful builds are `codex2-offline/build-1` and `codex2-offline/build-2`.
+Each ran with two jobs in its own Bubblewrap network namespace with no routes,
+using the original archives and dependency paths listed below. The first
+sandbox attempt stopped at `git archive` because `/dev/null` was read-only
+(`codex2-approved-toolchain/build-{1,2}-driver.log`). The fresh runs supplied a
+private `/dev` and reached `source-recheck` with exit 0. `build-provenance.log`,
+`inputs.json`, `commands.jsonl` and the driver logs identify the inputs,
+subprocesses and exits. The driver is `codex2-offline-builds.sh` in the task
+evidence root.
+
+The original timing verifier failed on the first real stage with
+`Missing key linked symbol: ast_register_timing_interface`
+(`codex2-offline/check-1/verify.log`, exit 1). The pinned
+`include/asterisk/timing.h` macro expands to `_ast_register_timing_interface`.
+Both built modules import that symbol and both daemons export it, as recorded
+by `readelf` in `codex2-offline/registration-symbols.log`. Commit
+`24d0f5ed881e4d754a784bccf106256acdb7ac53` checks that exact import and export
+and adds a real-stage regression for a missing registration import. The two
+builds used the same builder and lock as the corrected verifier candidate.
+
+`codex2-offline/check-fixed-1/drts-pbx.tar.gz` is the controlled package for
+`VOICE-E2E-SIP-UA-SPIKE-001` (#3850). Both checked archives are 18,636,049 bytes
+and have SHA-256 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`.
+Their embedded manifest has SHA-256
+`38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb`.
+The timerfd ELF is 257,224 bytes with SHA-256
+`6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9`.
+`codex2-offline/package-identity-audit.json` compares the timerfd member bytes
+with the manifest and extracted ELF report and records its `libc.so.6`
+dependency. Both archives contain 41 staged modules, with 65 ELFs and 100
+dependency edges in each report.
+
+| Finding or acceptance    | Source and change                                                                                   | Previous → current result                                                                                                                                                                                                                                                                                                                                                             | Commands and evidence                                                                                                                                                                                                                                                                                                                    | Remaining verification                                                   |
+| ------------------------ | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `required_timing_module` | `build.py:main`, `verify.py:verify`, `package.py:pack`, `RealStagedPackageTests`                    | The old verifier accepts the original 40-module stage. The timing-aware verifier rejects that stage. #3850 rejects the old archive and accepts both new archives. Each real-stage suite rejects a missing module, an incorrect module ABI, a missing Linux timerfd import and a missing registration import. Both rounds restore the original bytes and pass round-trip verification. | `verifier-before.log` exit 0, `verifier-previous-stage-rejected.log` exit 1 and `menuselect-probe.log` exit 0. In `codex2-offline/`, `preflight-baseline-cli.log` exits 1, `preflight-{1,2}.log` exit 0 and `check-fixed-{1,2}/negative-tests.log` report 29 tests per round with 60 recorded mutations in each `negative-results.json`. | Hosted `timing test` and duplex SIP/RTP evidence belong to #3850.        |
+| `reproducible_stage`     | `build.py:dependency_profile`, `inputs.lock.json:hostPackages`, `check.py` and `package.py:compare` | The prior build attempts and Codex2's old-lock probe reject the installed compiler packages before compilation. The authorized pins permit both isolated builds and package checks to complete. Archive entry identities and full SHA-256 match.                                                                                                                                      | `host-packages.diff`, `codex2-old-lock-probe.log`, `codex2-offline/build-{1,2}-driver.log` and `check-fixed-{1,2}-driver.log`. Each build has a 3600 s bound and each check a 900 s bound. `check-fixed-2/compare.log` exits 0 with `differentEntries: []` and `identical: true`.                                                        | Independent same-candidate review.                                       |
+| `review_ci_dev_merge`    | #3832's frozen `cbbd5c1ac8c8b5d47e367017759f753ab8de4af8` and the existing candidate lifecycle      | The merge tree composes the #3832 source lock fields with the two compiler pins. Local Python discovery and Vitest pass. CI discovery includes all 119 files.                                                                                                                                                                                                                         | `codex2-source-pin-merge-tree-verified.log` and `codex2-offline/{unittest-fixtures,vitest,ci-test-discovery}.log` exit 0. Fixture-only discovery runs seven tests and skips 22 real-stage tests, which are run in both package checks.                                                                                                   | Claude2 independent review, same-candidate hosted CI and merge to `dev`. |
+
+The package, manifest and both SIP preflight logs provide static evidence for
+the hosted runner to check before starting a test call.
 
 ## UV-PBX-LINKED-PACKAGE-20261212
 
