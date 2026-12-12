@@ -2217,6 +2217,8 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
     timestamp = iso_now()
+    # Start is durable evidence even if the worker exits before a receipt.
+    task["previous_owners"] = sorted(implementation_owners(task) | {actor})
     if task.get("candidate_sha"):
         # Explicit owner work requires a fresh handoff, even at the same SHA.
         task["candidate_review_handoff"] = None
@@ -2461,6 +2463,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     clear_candidate_evidence(task)
+    task["previous_owners"] = sorted(implementation_owners(task) | {actor})
     task["candidate_generation"] = uuid.uuid4().hex
     task["candidate_sha"] = candidate_sha
     task["candidate_branch"] = candidate_branch
@@ -2671,6 +2674,20 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
 
     if ci_status and ci_status not in CANDIDATE_CI_STATUSES:
         raise SystemExit(f"CANDIDATE_CI_STATUS must be one of: {', '.join(sorted(CANDIDATE_CI_STATUSES))}")
+    # Re-read the routing and candidate fence under the board lock. A delayed
+    # observation cannot change the disposition of a blocked task, or update
+    # a replacement handoff even if the owner used the same SHA again.
+    observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
+    if observed_generation and task.get("candidate_generation") != observed_generation:
+        return
+    if os.environ.get("OBSERVED_BLOCKED_CI") == "1" and task.get("status") != "blocked":
+        return
+    if task.get("status") == "blocked":
+        if head_sha != candidate_sha or any(
+            os.environ.get(name) and os.environ[name] != task.get(field)
+            for name, field in (("PR_URL", "pr_url"), ("CANDIDATE_BRANCH", "candidate_branch"))
+        ):
+            return
     if head_sha and commit_sha_differs(candidate_sha, head_sha):
         task["status"] = "in_progress"
         clear_candidate_evidence(task)
@@ -2718,7 +2735,12 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
 
-    if task.get("status") == "review" and ci_status not in {"failure", "merge_conflict", "closed"}:
+    if task.get("status") == "blocked":
+        # Only an explicit resume transaction may clear blockers. A closed
+        # or conflicting PR also invalidates eligibility for CI-only recovery.
+        if ci_status in {"closed", "merge_conflict"}:
+            task["candidate_review_handoff"] = None
+    elif task.get("status") == "review" and ci_status not in {"failure", "merge_conflict", "closed"}:
         task["last_update"] = timestamp
         task["next"] = args[1] if len(args) > 1 else f"Candidate {candidate_sha[:12]} is ready for reviewer evidence."
     elif ci_status in {"failure", "merge_conflict", "closed"}:
@@ -2729,9 +2751,6 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         task["last_update"] = timestamp
         task["next"] = args[1] if len(args) > 1 else f"Candidate CI {ci_status}; owner must repair and hand off a new candidate."
         mark_handoffs_done(state, task_id)
-    elif task.get("status") == "blocked":
-        # CI/merge observations cannot resume an explicitly blocked task.
-        pass
     elif merge_sha:
         if task.get("reviewed_sha") != candidate_sha:
             owner_continuation = (

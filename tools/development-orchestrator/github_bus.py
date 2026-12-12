@@ -31,6 +31,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from control_plane.domain.chair_policy import candidate_ci_blockers_recoverable, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -1086,7 +1087,17 @@ def reconcile_candidate_lifecycle(
 
     changed = False
     for task in status.get("tasks", []):
-        if task.get("status") not in {"review", "integrating"}:
+        blocked = task.get("status") == "blocked"
+        if blocked:
+            # Refresh evidence for explicit CI-only waits outside the Chair
+            # window as well. The board stays blocked until Chair verification.
+            identity = candidate_ci_recovery_identity(task)
+            if (task.get("external_gate") or task.get("mutates_canonical") is False or not identity
+                    or not candidate_ci_blockers_recoverable(
+                        status.get("blockers"), task, identity, allow_legacy=False
+                    )):
+                continue
+        elif task.get("status") not in {"review", "integrating"}:
             continue
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
@@ -1096,6 +1107,12 @@ def reconcile_candidate_lifecycle(
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if blocked and (
+            head_sha != candidate_sha or observation.get("url") != task["pr_url"]
+            or observation.get("headRefName") != task["candidate_branch"]
+            or observation.get("state") != "OPEN"
+        ):
+            continue
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
             # push is an owner checkpoint, not a new candidate: candidate
@@ -1134,6 +1151,10 @@ def reconcile_candidate_lifecycle(
             "CI_RUN_URL": ci_run_url,
             "MERGE_SHA": merge_sha,
         }
+        if task.get("candidate_generation"):
+            env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
+        if blocked:
+            env["OBSERVED_BLOCKED_CI"] = "1"
         # Compare the fields the board transaction can persist. An empty URL
         # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {

@@ -4931,7 +4931,7 @@ def consume_progress_outcome(
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
-        fingerprint = material_task_fingerprint(task, task_map or {})
+        fingerprint = outcome.get("progress_fingerprint") or material_task_fingerprint(task, task_map or {})
         worker["progress_fingerprint"] = fingerprint
         streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))

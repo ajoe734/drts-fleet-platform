@@ -275,6 +275,91 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
         self.assertFalse(task_is_dispatch_eligible_for_agent(legacy, "Codex", "reviewer"))
         self.assertTrue(task_is_dispatch_eligible_for_agent(legacy, "Gemini", "reviewer"))
 
+    def test_late_same_sha_observation_cannot_change_generation_or_resumed_route(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        task = state["tasks"][0]
+        original = copy.deepcopy(state)
+        self.reconcile(state, "failure", OBSERVED_CANDIDATE_GENERATION="earlier-generation")
+        self.assertEqual(state, original)
+        self.reconcile(state, "failure", OBSERVED_CANDIDATE_GENERATION=task["candidate_generation"],
+                       OBSERVED_BLOCKED_CI="1")
+        self.assertEqual(state, original)
+
+    def test_delayed_ci_cannot_route_a_blocked_candidate_back_to_an_owner(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        self.reconcile(state, "failure", PR_URL=FROZEN_C073_TASK["pr_url"])
+        task = state["tasks"][0]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=True):
+            ai_status.command_blocker(state, [task["id"], "Rerunning CI", "Claude2", "--candidate-ci"])
+            ai_status.command_blocker(state, [task["id"], "Missing permission", "Gemini"])
+        blockers = copy.deepcopy(state["blockers"])
+        for observation in ("success", "failure", "merge_conflict", "closed"):
+            self.reconcile(state, observation)
+            self.assertEqual(task["ci_status"], observation)
+            self.assertEqual(task["status"], "blocked")
+            self.assertEqual(task["waiting_for"], "Gemini")
+            self.assertEqual(task["next"], "Missing permission")
+            self.assertIsNone(self.decision(state))
+            self.assertEqual(state["blockers"], blockers)
+
+    def test_bus_refreshes_only_exact_typed_candidate_beyond_chair_window(self) -> None:
+        import github_bus
+        from control_plane.runtime import supervisor_runtime as supervisor
+
+        state = self.state()
+        self.handoff(state)
+        self.reconcile(state, "failure", PR_URL=FROZEN_C073_TASK["pr_url"])
+        task = state["tasks"][0]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=True):
+            for _ in range(2):
+                ai_status.command_blocker(state, [task["id"], "Rerunning CI", "Claude2", "--candidate-ci"])
+        state["tasks"][:0] = [
+            {"id": f"EARLIER-{index}", "phase": "Tooling", "status": "blocked", "owner": "Codex",
+             "reviewer": "Claude2", "depends_on": []}
+            for index in range(supervisor.CHAIR_BLOCKED_TASK_WINDOW)
+        ]
+        config = {"github_bus": {"repo": "example/fleet"}}
+
+        def selected():
+            return [r["task_id"] for r in supervisor.chair_blocked_task_selection(config, state)]
+
+        self.assertNotIn(task["id"], selected())
+        observed = {"number": int(task["pr_url"].rsplit("/", 1)[-1]), "url": task["pr_url"],
+                    "headRefOid": task["candidate_sha"], "headRefName": task["candidate_branch"],
+                    "state": "OPEN", "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [{"name": "unit", "workflowName": "CI",
+                                           "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+
+        def persist(_config, command, *args, actor, extra_env):
+            self.assertEqual(command, "reconcile-candidate")
+            with mock.patch.dict(os.environ, {"AI_NAME": actor, **extra_env}, clear=True):
+                ai_status.command_reconcile_candidate(state, list(args))
+
+        def poll():
+            return github_bus.reconcile_candidate_lifecycle(config, {}, state, "example/fleet")
+
+        with mock.patch.object(github_bus, "candidate_pr_observation") as observe, \
+                mock.patch.object(github_bus, "run_ai_status", side_effect=persist) as write:
+            for key, value in (("url", "other"), ("headRefName", "other"), ("headRefOid", "0" * 40)):
+                observe.return_value = {**observed, key: value}
+                self.assertFalse(poll())
+            write.assert_not_called()
+            observe.return_value = observed
+            self.assertTrue(poll())
+            self.assertEqual(task["ci_status"], "success")
+            self.assertEqual(task["status"], "blocked")
+            self.assertNotIn("reviewed_sha", task)
+            self.assertIn(task["id"], selected())
+            self.assertFalse(poll())
+            self.assertEqual(write.call_count, 1)
+            observe.reset_mock()
+            state["blockers"].append({"task_id": task["id"], "status": "open", "message": "permission"})
+            self.assertFalse(poll())
+            observe.assert_not_called()
+            self.assertNotIn(task["id"], selected())
+
     def test_new_handoff_failure_then_ci_recovery_survives_receipt_pruning(self) -> None:
         for ci in ("queued", "running", "success"):
             state = self.state()
@@ -942,6 +1027,77 @@ class CandidateLifecycleTest(unittest.TestCase):
                 self.assertEqual(parent, before)
                 self.assertEqual(state["handoffs"], [])
                 self.assertEqual(state["blockers"], [])
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_started_owner_stays_ineligible_for_review_before_any_receipt(self, _log: mock.Mock) -> None:
+        from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
+
+        state = self.state()
+        task = self.task(state)
+        state["agents"] = []
+        task["status"] = "todo"
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=True):
+            ai_status.command_start(state, [task["id"], "Begin implementation"])
+        self.assertFalse(task.get("worker_outcomes"))
+        self.assertFalse(task.get("candidate_sha"))
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_REASSIGN_REOPEN": "1"}, clear=True):
+            with self.assertRaises(SystemExit):
+                ai_status.command_assign(state, [task["id"], "Gemini", "Codex"])
+            ai_status.command_reassign(state, [task["id"], "Gemini", "Claude", "Owner interrupted"])
+            self.assertFalse(task_is_dispatch_eligible_for_agent(task, "Codex", "reviewer"))
+            with self.assertRaises(SystemExit):
+                ai_status.command_reassign(state, [task["id"], "Gemini", "Codex", "Review fallback"])
+
+        sha = "a" * 40
+        with mock.patch.dict(os.environ, {"AI_NAME": "Gemini", "CANDIDATE_SHA": sha,
+                                         "CANDIDATE_BRANCH": "gemini/repair"}, clear=True), \
+                mock.patch.object(ai_status, "resolve_full_commit_sha", return_value=sha):
+            ai_status.command_handoff(state, [task["id"], "Claude", "Finished repair"])
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor"}, clear=True), self.assertRaises(SystemExit):
+            ai_status.command_reassign(state, [task["id"], "Gemini", "Codex", "Move review"])
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex", "REVIEWED_SHA": sha}, clear=True), self.assertRaises(SystemExit):
+            ai_status.command_approve(state, [task["id"], "Former owner review"])
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude", "REVIEWED_SHA": sha}, clear=True), \
+                mock.patch.object(ai_status, "git_commit_exists", return_value=True):
+            ai_status.command_approve(state, [task["id"], "Independent review"])
+        self.assertEqual(task["reviewed_sha"], sha)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_progress_records_wait_before_an_intervening_scope_change(self, _log: mock.Mock) -> None:
+        from control_plane.usecases.task_board_commands import TaskBoardCommandExecutor
+        from control_plane.runtime import supervisor_runtime as supervisor
+
+        state = self.state()
+        task = self.task(state)
+        task["write_scopes"] = ["one"]
+        upstream = {"id": "NAV", "status": "review"}
+        task["depends_on"] = ["NAV"]
+        state["tasks"].append(upstream)
+        args = [task["id"], "Waiting on a scope grant"]
+        env = {"AI_NAME": "Codex", "ORCH_RUN_ID": "attempt", "ORCH_DISPATCH_ROLE": "owner",
+               "ORCH_DISPATCH_AGENT": "Codex", "ORCH_DISPATCH_TASK_ID": task["id"]}
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_progress(state, args)
+            TaskBoardCommandExecutor._record_worker_outcome(state, "progress", args)
+        receipt = task["worker_outcomes"]["attempt"]
+        task["write_scopes"].append("two")
+        worker = {"task_id": task["id"], "agent_id": "codex", "run_id": "attempt"}
+        tasks = {task["id"]: task, "NAV": upstream}
+        self.assertTrue(supervisor.consume_progress_outcome(
+            {}, worker, receipt, state={}, task=task, task_map=tasks,
+        ))
+        self.assertFalse(supervisor.redispatch_is_deferred(
+            {"attempt": worker}, task["id"], "Codex", task=task, tasks_by_id=tasks,
+        ))
+        task["write_scopes"].pop()
+        self.assertTrue(supervisor.redispatch_is_deferred(
+            {"attempt": worker}, task["id"], "Codex", task=task, tasks_by_id=tasks,
+        ))
+
+        upstream["status"] = "done"
+        self.assertFalse(supervisor.redispatch_is_deferred(
+            {"attempt": worker}, task["id"], "Codex", task=task, tasks_by_id=tasks,
+        ))
 
     @mock.patch.object(ai_status, "append_log")
     def test_supervisor_reassigns_through_candidate_writer(self, _log: mock.Mock) -> None:
