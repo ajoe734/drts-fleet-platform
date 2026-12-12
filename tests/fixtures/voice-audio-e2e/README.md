@@ -1,0 +1,55 @@
+# Voice E2E 音訊 corpus v1
+
+本模組依 [PR #3847 固定架構 §4](https://github.com/ajoe734/drts-fleet-platform/blob/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad/docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md#4-音訊輸入與-sip-ua-設計) 提供音訊 manifest、可重建素材與 D0 離線驗證。案例及音訊輪次沿用 [cases-86.json](../voice-customer-service/cases-86.json) 的 `case_id` 和 `source_utterance_ref`，後者對應 `turn_id`。本次 seed 涵蓋兩個音訊輪次。
+
+| 案例／輪次           | 檔名                     | 來源與用途                                  |
+| -------------------- | ------------------------ | ------------------------------------------- |
+| VA-L01／`utt_l01_01` | `l01-booking-correction` | `synthetic_tts`，對 86 案的訂車更正合成國語 |
+| VA-R05／`utt_r05_01` | `r05-barge-in`           | `synthetic_tts`，重用 #3752 的插話腳本      |
+| VA-L01／`utt_l01_01` | `l01-procedural-noise`   | `noise_overlay`，供排程器混音的程序白噪音   |
+
+三項均屬 `dev_tuning`，各有 PCM16 WAV 原檔與原始 G.711 μ-law 位元組。每個 μ-law frame 為 160 bytes（8 kHz、mono、20 ms），末 frame 以 μ-law 靜音 `0xff` 補齊。輸出長度包含補齊部分。WAV 轉碼接受 8–192 kHz、mono 或 stereo 的 little-endian signed PCM16，用區間加權平均降採樣並一起混成 mono。
+
+## 離線驗證與重建
+
+由 repo 根目錄使用 Node.js 22 執行。
+
+```sh
+timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs
+timeout 30s node --test tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 30s node tests/fixtures/voice-audio-e2e/seed.mjs --check
+timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-holdout
+```
+
+`validate.mjs [manifest.json]` 以 manifest 所在目錄為素材根目錄，輸出通過的筆數與各真人語層的充足度。seed 重建使用 Ubuntu 24.04 amd64 的 eSpeak NG `1.51+dfsg-12build1`、相同版本的 voice data 和已安裝的 repo Prettier lockfile 版本。可透過 `VOICE_CORPUS_ESPEAK_NG` 指定本機 binary。重建使用 `C.UTF-8`，呼叫 eSpeak 的 WAV 輸出模式。`--check` 在臨時目錄逐位元組比對 manifest 及六個音訊檔並清理，`--write` 用於有意重建素材及更新 manifest。只驗證已提交素材時使用 Node 即可。
+
+| 輸入或操作                                                               | 本輪離線結果                                      |
+| ------------------------------------------------------------------------ | ------------------------------------------------- |
+| 正式 manifest、seed 原檔及轉碼                                           | 通過 3 筆。重建比對 7 個檔案相符                  |
+| 未知 case、其他案例的 turn、錯誤雜湊或時長、合成來源的腳本雜湊遭替換     | 拒絕                                              |
+| 音訊為空檔、全靜音、削波、截斷 WAV，或目標 hash 正確但轉碼內容遭替換     | 拒絕                                              |
+| 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿 | 拒絕                                              |
+| 記憶體測試以合成訊號和測試 adapter 模擬有效、撤回、篡改同意與分區重疊    | 15 項測試通過，涵蓋有效路徑與拒絕路徑             |
+| 對正式 manifest 啟用 `--require-human-holdout`                           | 退出 1，`human_holdout_minima_unmet`，真人 0／130 |
+
+## 給 COMPOSE、SCENARIO 與 RTP 的介面
+
+- `await validateCorpus(manifest, { assetRoot, controlledStore, requireHumanHoldout })` 在所有項目驗證後回傳 `{ playbackAssets, humanHoldout }`。以 `case_id`／`turn_id` 找候選片段，依指定 partition、`source_type` 或 `utterance_id` 選取。同一 turn 可有多段素材，由 scenario 決定主語音、插話或疊加噪音及其時間。
+- `playbackAssets` 只含 utterance／案例／輪次、來源類型、分區及兩種音訊格式的描述和 hash。評分器可用 `utterance_id` 從 manifest 取得 `scoring_only.semantic_tags`。排程、RTP 和 provider 路徑使用播放描述，沒有評分標籤、原腳本或同意內容。
+- `transcodeWavToPcmu(wavBuffer)` 回傳 `{ bytes, originalFormat, transcodedFormat }`。離線檔案操作可執行 `node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>`，輸出位置須是新檔。
+- COMPOSE 接共用入口及授權 hosted adapter。此模組的 CLI 只讀離線素材，遇到真人條目會因缺少受控 store 和同意檢查而拒絕。
+
+## 真人同意與 final holdout
+
+在有授權的隔離 hosted 環境由語料管理者匯入。原始音訊、轉碼及去識別同意憑據留在受控儲存。Git manifest 只保留去識別描述、SHA-256 與固定 generation 的受控 `gs://<approved-bucket>/voice-audio-e2e/<sha256>.<wav|ulaw|json>#<generation>`。由管理者沿用跨分區穩定的 opaque speaker、腳本家族及錄音場次 ID，將名稱、聯絡資訊、同意書、識別對照及聲音原檔留在受控環境。
+
+呼叫端應從可信配置提供 `controlledStore.bucket`，以 `read(uri)` 讀核准 bucket 的指定 generation 並回傳 `Buffer`，以 `isConsentCurrent(evidenceRef, claims)` 查授權登記並確認憑據、逐段同意、範圍及撤回狀態。模組在讀音訊前比對憑據 hash 與下列去識別 JSON claims，再要求登記查驗回傳 `true`。
+
+| 憑據欄位                                                              | 須符合                                                        |
+| --------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `utterance_id`、`case_id`、`turn_id`、`language_stratum`、`partition` | manifest 同一筆                                               |
+| `speaker_id`、`script_family_id`、`recording_session_id`              | manifest 的穩定去識別 ID                                      |
+| `original_sha256`、`transcoded_sha256`                                | 該筆兩個音訊的 SHA-256                                        |
+| `status`、`license`、`scope`                                          | `granted`、`voice_e2e_internal_evaluation`、`voice_audio_e2e` |
+
+把 tuning 與 holdout 的 metadata 一起驗證，才能偵測跨分區共享的 speaker、script family、session 與音訊 hash。實際錄音者去識別、近似腳本歸為同家族以及 ID 跨批次穩定性由受控登記維持。完整門檻沿用 [stratified-corpus-plan.json](../voice-customer-service/stratified-corpus-plan.json) 的五層樣本及不同說話者下限（30／6、30／6、30／6、20／5、20／5）。充足度只計入已驗證的 `human_consented` final holdout。真人收集、次級分層及雙盲主觀評分仍依[原協定 §4](../../../docs/04-uat/voice-customer-service-evaluation-protocol.md) 採集與驗收。本輪測試的假登記與合成訊號僅提供 D0 驗證，實際受控資源、真人評分及 D2 SIP runtime 尚待授權與 hosted 驗證。
