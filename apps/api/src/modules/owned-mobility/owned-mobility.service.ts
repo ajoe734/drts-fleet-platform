@@ -2583,6 +2583,13 @@ export class OwnedMobilityService
     identity: BootstrapRequestIdentity | null,
     requestId?: string,
   ) {
+    if (!identity?.actorId) {
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "AUTH_REQUIRED",
+        "Tenant authentication is required.",
+      );
+    }
     this.assertTenantAccessScope(tenantId, identity);
     if (
       command?.businessDispatchSubtype !== "enterprise_dispatch" ||

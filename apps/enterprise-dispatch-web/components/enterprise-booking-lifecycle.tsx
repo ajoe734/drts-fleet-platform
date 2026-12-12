@@ -646,16 +646,35 @@ export function EnterpriseBookingDetail({
   const [state, setState] = useState<GatewayState | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
+  const [receiptOrderId, setReceiptOrderId] = useState<string | null>(null);
+  const receiptHref = `/receipts/${encodeURIComponent(bookingId)}`;
 
   useEffect(() => {
     let active = true;
+    const receiptRequest = new AbortController();
     setBooking(null);
+    setReceiptOrderId(null);
     setState(null);
     setNotFound(false);
     getEnterpriseDispatchTenantClient(tenantId ?? enterpriseTenant.id)
       .getBooking(bookingId)
       .then((record) => {
-        if (active) setBooking(record);
+        if (!active) return;
+        setBooking(record);
+        if (record.status !== "completed") return;
+        void fetch(`${receiptHref}/download`, {
+          method: "HEAD",
+          cache: "no-store",
+          signal: receiptRequest.signal,
+        })
+          .then((response) => {
+            if (active && response.status === 204) {
+              setReceiptOrderId(record.orderId);
+            }
+          })
+          .catch(() => {
+            // The booking remains readable when its receipt is unavailable.
+          });
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -668,8 +687,9 @@ export function EnterpriseBookingDetail({
       });
     return () => {
       active = false;
+      receiptRequest.abort();
     };
-  }, [bookingId, tenantId]);
+  }, [bookingId, receiptHref, tenantId]);
 
   const editHref = useMemo(
     () =>
@@ -760,9 +780,11 @@ export function EnterpriseBookingDetail({
         sub={`${booking.pickup.address} → ${booking.dropoff.address}`}
         actions={
           <>
-            {booking.status === "completed" ? (
+            {booking.status === "completed" &&
+            booking.bookingId === bookingId &&
+            booking.orderId === receiptOrderId ? (
               <Link
-                href={`/receipts/${encodeURIComponent(booking.bookingId)}`}
+                href={receiptHref}
                 style={entBtnStyle(t, { variant: "default" })}
               >
                 <EBtnContent>{tr("detail.receipt")}</EBtnContent>

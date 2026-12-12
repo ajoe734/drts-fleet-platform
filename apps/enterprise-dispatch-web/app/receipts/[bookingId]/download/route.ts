@@ -6,6 +6,44 @@ import {
   verifyEnterpriseTenantSession,
 } from "@/lib/enterprise-session.server";
 
+const privateHeaders = { "Cache-Control": "private, no-store" };
+
+function receiptErrorResponse(error: unknown) {
+  const status =
+    error instanceof ApiClientError &&
+    [401, 403, 404, 409].includes(error.statusCode)
+      ? error.statusCode
+      : 503;
+  return new Response(null, { status, headers: privateHeaders });
+}
+
+export async function HEAD(
+  _request: Request,
+  { params }: { params: Promise<{ bookingId: string }> },
+) {
+  const { bookingId } = await params;
+  const cookieStore = await cookies();
+  const { session, status } = await verifyEnterpriseTenantSession(
+    cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
+  );
+  if (!session) return new Response(null, { status, headers: privateHeaders });
+
+  try {
+    const receipt =
+      await createEnterpriseDispatchSessionClient(session).getBookingReceipt(
+        bookingId,
+      );
+    const available =
+      receipt?.bookingId === bookingId && receipt.tenantId === session.tenantId;
+    return new Response(null, {
+      status: available ? 204 : 404,
+      headers: privateHeaders,
+    });
+  } catch (error) {
+    return receiptErrorResponse(error);
+  }
+}
+
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ bookingId: string }> },
@@ -15,9 +53,8 @@ export async function GET(
   const { session, status } = await verifyEnterpriseTenantSession(
     cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
   );
-  const headers = { "Cache-Control": "private, no-store" };
   if (!session) {
-    return new Response(null, { status: status ?? 401, headers });
+    return new Response(null, { status, headers: privateHeaders });
   }
 
   try {
@@ -31,22 +68,17 @@ export async function GET(
       bytes.length !== download.bytes ||
       bytes.subarray(0, 5).toString("ascii") !== "%PDF-"
     ) {
-      return new Response(null, { status: 502, headers });
+      return new Response(null, { status: 502, headers: privateHeaders });
     }
     return new Response(Uint8Array.from(bytes), {
       headers: {
-        ...headers,
+        ...privateHeaders,
         "Content-Type": "application/pdf",
         "Content-Disposition": 'attachment; filename="trip-receipt.pdf"',
         "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (error) {
-    const status =
-      error instanceof ApiClientError &&
-      [401, 403, 404, 409].includes(error.statusCode)
-        ? error.statusCode
-        : 503;
-    return new Response(null, { status, headers });
+    return receiptErrorResponse(error);
   }
 }

@@ -177,8 +177,10 @@ export default async function ReceiptPage({
             />
             <ERow
               t={t}
-              k={tr("detail.time")}
-              v={formatEnterpriseBookingTime(booking.reservationWindowStart)}
+              k={tr(receipt ? "receipt.completedAt" : "detail.time")}
+              v={formatEnterpriseBookingTime(
+                receipt?.completedAt ?? booking.reservationWindowStart,
+              )}
               mono
             />
             <ERow

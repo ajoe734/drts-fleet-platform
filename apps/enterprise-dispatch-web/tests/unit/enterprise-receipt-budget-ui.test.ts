@@ -35,34 +35,55 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("shows the translated trip outcome and receipt entry in booking details", async () => {
-  vi.stubGlobal("fetch", async () =>
-    Response.json({
-      data: {
-        ...enterpriseDispatchBookingRecord,
-        status: "completed",
-        orderStatus: "completed",
-      },
-    }),
-  );
-  render(
-    React.createElement(LanguageProvider, {
-      defaultLocale: "en",
-      children: React.createElement(EnterpriseBookingDetail, {
-        bookingId: enterpriseDispatchBookingRecord.bookingId,
-        tenantId: enterpriseDispatchBookingRecord.tenantId,
+it.each([true, false])(
+  "shows the receipt entry in booking details only when the server confirms availability (%s)",
+  async (available) => {
+    const fetchBooking = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/download")) {
+        expect(init?.method).toBe("HEAD");
+        return new Response(null, { status: available ? 204 : 409 });
+      }
+      return Response.json({
+        data: {
+          ...enterpriseDispatchBookingRecord,
+          status: "completed",
+          orderStatus: "completed",
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchBooking);
+    render(
+      React.createElement(LanguageProvider, {
+        defaultLocale: "en",
+        children: React.createElement(EnterpriseBookingDetail, {
+          bookingId: enterpriseDispatchBookingRecord.bookingId,
+          tenantId: enterpriseDispatchBookingRecord.tenantId,
+        }),
       }),
-    }),
-  );
-  expect(await screen.findByText("Booked by")).toBeDefined();
-  expect(screen.getByText("Completed")).toBeDefined();
-  expect(
-    screen.getByRole("link", { name: "My bookings" }).getAttribute("href"),
-  ).toBe("/bookings");
-  expect(
-    screen.getByRole("link", { name: "View receipt" }).getAttribute("href"),
-  ).toBe(`/receipts/${enterpriseDispatchBookingRecord.bookingId}`);
-});
+    );
+    expect(await screen.findByText("Booked by")).toBeDefined();
+    expect(screen.getByText("Completed")).toBeDefined();
+    expect(
+      screen.getByRole("link", { name: "My bookings" }).getAttribute("href"),
+    ).toBe("/bookings");
+    const receiptPath = `/receipts/${enterpriseDispatchBookingRecord.bookingId}`;
+    await vi.waitFor(() =>
+      expect(fetchBooking).toHaveBeenCalledWith(
+        `${receiptPath}/download`,
+        expect.objectContaining({ method: "HEAD" }),
+      ),
+    );
+    if (available) {
+      expect(
+        (
+          await screen.findByRole("link", { name: "View receipt" })
+        ).getAttribute("href"),
+      ).toBe(receiptPath);
+    } else {
+      expect(screen.queryByRole("link", { name: "View receipt" })).toBeNull();
+    }
+  },
+);
 
 it("renders the English dispatch outcome on the actual history row", async () => {
   vi.stubGlobal("fetch", async () =>

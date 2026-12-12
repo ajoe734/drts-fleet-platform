@@ -793,6 +793,7 @@ const en = {
   "trip.etaNote":
     "Arrival time is a system estimate and may change with traffic · this surface does not reassign.",
   "receipt.completed": "Trip completed",
+  "receipt.completedAt": "Completed at",
   "receipt.incomplete": "Trip has not been completed",
   "receipt.proofPending": "Awaiting trip proof",
   "receipt.unavailable.cancelled": "Cancelled trips do not have a receipt.",
@@ -1610,6 +1611,7 @@ const zh: Record<TranslationKey, string> = {
   "trip.etaUnit": "分鐘 · 估計",
   "trip.etaNote": "抵達時間為系統估計，可能因路況變動 · 此通道不負責改派",
   "receipt.completed": "行程已完成",
+  "receipt.completedAt": "完成時間",
   "receipt.incomplete": "行程尚未完成",
   "receipt.proofPending": "等待行程憑證",
   "receipt.unavailable.cancelled": "已取消的行程不提供收據。",

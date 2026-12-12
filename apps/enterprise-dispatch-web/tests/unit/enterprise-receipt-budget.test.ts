@@ -128,7 +128,8 @@ function mockEnterpriseApi(
         quotedFare: { amountMinor: 218000, currency: "TWD" },
       });
     }
-    if (receipt && path === `${bookingPath}/receipt`) {
+    if (path === `${bookingPath}/receipt`) {
+      if (!receipt) return apiResponse(null, 409);
       return apiResponse({
         tenantId: receipt.tenantId ?? "tenant-eng",
         orderId: "order-eng",
@@ -727,6 +728,7 @@ describe("enterprise receipt outcome", () => {
       authorization: "Bearer signed-session",
     });
     expect(html).toContain("725.25");
+    expect(html).toContain("12/15 11:00");
     expect(html).toContain(`/receipts/${bookingId}/download`);
     expect(html).not.toContain("2,180");
   });
@@ -769,6 +771,42 @@ describe("enterprise receipt outcome", () => {
     expect((await signedOut.GET(request, context)).status).toBe(401);
     expect(requests).toEqual([]);
   });
+
+  it.each([
+    [{}, 204],
+    [{ tenantId: "another-tenant" }, 404],
+    [undefined, 409],
+  ] as const)(
+    "authorizes the detail receipt availability check against the verified tenant",
+    async (receipt, status) => {
+      const requests = mockEnterpriseApi(
+        200,
+        null,
+        { status: "completed" },
+        receipt,
+      );
+      const { HEAD } = loadBookingPage("en")<
+        typeof import("@/app/receipts/[bookingId]/download/route")
+      >(resolve(appRoot, "app/receipts/[bookingId]/download/route.ts"));
+      const response = await HEAD(
+        new Request(
+          `https://enterprise.invalid/receipts/${bookingId}/download`,
+          {
+            method: "HEAD",
+          },
+        ),
+        { params: Promise.resolve({ bookingId }) },
+      );
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(await response.text()).toBe("");
+      expect(requests).toContainEqual({
+        path: `${bookingPath}/receipt`,
+        tenantId: "tenant-eng",
+        authorization: "Bearer signed-session",
+      });
+    },
+  );
 
   it("hides a mismatched receipt response", async () => {
     mockEnterpriseApi(
