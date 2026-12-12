@@ -262,6 +262,15 @@ class RenderWakeupMessageTests(unittest.TestCase):
         with mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
             rendered = watch_events.render_wakeup_message(config, event, "codex2")
 
+        self.assertIn("--wait-for-task", rendered)
+        self.assertIn("--candidate-ci", rendered)
+        self.assertNotIn("Supervisor --candidate-ci", rendered)
+        event["reason"] = "review_ready_dispatch"
+        event["task"]["candidate_sha"] = "a" * 40
+        with mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
+            review = watch_events.render_wakeup_message(config, event, "codex2")
+        self.assertNotIn("--wait-for-task", review)
+        self.assertNotIn("--candidate-ci", review)
         self.assertIn("refs/remotes/origin/codex2/uv-exec-015", rendered)
         self.assertIn("--track origin/codex2/uv-exec-015", rendered)
         self.assertIn("正在 review 或 CI 的候選保留原 SHA 等待結果", rendered)
