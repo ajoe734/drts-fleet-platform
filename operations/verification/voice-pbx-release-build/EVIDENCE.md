@@ -28,14 +28,26 @@ digest and size, without copying the archives or sysroot.
 Fresh builds are `codex-build-1` and `codex-build-2` under the same evidence root,
 both from the README command with `--jobs 2`, outer timeout 3600s and each make
 timeout 1800s. Their `inputs.json` records the full actual invocation and
-`commands.jsonl` records each step's exit. Builds are still pending at this
+`commands.jsonl` records each step's exit. Both builds exited 1 overall (make
+exit 2): UUID/PJ linking succeeded, then the daemon selected static `libedit.a`
+and failed with unresolved BSD/terminal imports (`strvis`, `tputs`, etc.).
+
+`edit-link-probe/result.json` now reproduces this independently: a shared
+object using `el_init`, linked with `-Wl,-z,defs`, exits 1 with the old sysroot
+search and 0 with the production overlay. Inspection found the same dangling
+development-link pattern for OpenSSL, Jansson, SQLite, MD and terminal info.
+Anchor `0a63be4e51d809a9edf3fbb03b7a0b25ce15cf2d` pins all eight relevant
+shared-library aliases and validates their package versions/digests before
+creating the private overlay. Fresh `codex-build-3` and `codex-build-4` use
+that repair, each with the same limits above. They remain pending at this
 checkpoint; no linked-package pass or reproducibility is claimed.
 
 | Finding / acceptance | Code basis and change | Previous → current result | Commands / evidence | Unverified constraint |
 | --- | --- | --- | --- | --- |
-| Broken sysroot UUID development link | `build.py:main`, `inputs.lock.json`; private shared alias with pinned host bytes | Old shared-link probe exit 1 → fixed probe exit 0; full builds pending | `uuid-link-probe/result.json`, `codex-build-{1,2}/commands.jsonl` | Await full daemon/module linking |
+| Broken sysroot UUID development link | `build.py:main`, `inputs.lock.json`; private shared alias with pinned host bytes | Old shared-link probe exit 1 → fixed probe exit 0; PJ shared link passed in both full builds | `uuid-link-probe/result.json`, `codex-build-{1,2}/commands.jsonl` | Daemon link encountered separate editline failure |
+| Static editline fallback / related dangling development links | `build.py:main`, `inputs.lock.json`; eight shared aliases | Builds 1/2 make exit 2; old editline probe exit 1 → overlay probe exit 0 | `edit-link-probe/result.json`, `codex-build-{3,4}/commands.jsonl` | Await fresh full build and staging |
 | Catalog/strong-import/SONAME rejection coverage | `RealStagedPackageTests`; mutate actual staged files, restore bytes in `finally` | New probes added; execution pending full stage | `test_elf_verifier.py` | Fixture-only pass cannot validate real stage |
-| `reproducible_staged_daemon_and_full_required_module_linkage` | Existing build/verify/check/package entry points | Prior first build failed and second interrupted → two fresh builds pending | `codex-build-{1,2}` | Await real ELF, negative probes and archive digest comparison |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | Existing build/verify/check/package entry points | Prior first build failed and second interrupted; builds 1/2 failed editline → fresh builds 3/4 pending | `codex-build-{3,4}` | Await real ELF, negative probes and archive digest comparison |
 | `independent_same_sha_ci_dev_merge` | Assigned reviewer Claude2; candidate lifecycle | Pending; pushed checkpoint is not a candidate | Candidate/PR evidence to follow | Independent review, CI and merge required |
 
 Scoped fixture-only Vitest exited 0 again at 00:58:42 UTC. Real-stage tests were
