@@ -178,14 +178,27 @@ export function createProductionBookingFixture(
         rowCount: records.has(key) ? 1 : 0,
       };
     }
-    if (text.startsWith("INSERT INTO ops.phase1_owned_orders")) {
-      const order = JSON.parse(values[14] as string);
+    const cas = text.startsWith("UPDATE ops.phase1_owned_orders SET");
+    if (cas || text.startsWith("INSERT INTO ops.phase1_owned_orders")) {
+      if (
+        cas &&
+        (!target.order ||
+          target.order.orderId !== values[0] ||
+          (target.order.aggregateVersion ?? 1) !== values[14])
+      )
+        return { rows: [], rowCount: 0 };
+      const order = JSON.parse(values[cas ? 13 : 14] as string);
       if (
         faults.includes("order") ||
         (faults.includes("cancel_write") && order.status === "cancelled")
       )
         throw new Error("injected order failure");
       target.order = order;
+      if (cas)
+        return {
+          rows: [{ aggregate_version: order.aggregateVersion }],
+          rowCount: 1,
+        };
     }
     if (text.startsWith("INSERT INTO ops.passenger_ride_access_tokens")) {
       if (faults.includes("token")) throw new Error("injected token failure");
@@ -208,10 +221,15 @@ export function createProductionBookingFixture(
       )
     ) {
       return {
-        rows: state.order
-          ? [{ record: structuredClone(state.order), aggregate_version: 1 }]
+        rows: target.order
+          ? [
+              {
+                record: structuredClone(target.order),
+                aggregate_version: target.order.aggregateVersion ?? 1,
+              },
+            ]
           : [],
-        rowCount: 1,
+        rowCount: target.order ? 1 : 0,
       };
     }
     if (text.startsWith("SELECT record FROM ops.phase1_owned_orders"))
