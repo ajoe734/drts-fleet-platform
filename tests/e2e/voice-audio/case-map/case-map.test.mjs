@@ -258,6 +258,69 @@ test("F1 isolates dispatch for confirmed bookings while keeping preview and reje
   assert.deepEqual(missing, [], "missing the D2 dispatch gate");
 });
 
+test("F2 requires D2 approval for semantic and independent reviewers", () => {
+  assert.ok(
+    byId
+      .get("VA-C05")
+      .unverified_approvals.d2.includes("independent_evaluators"),
+  );
+  assert.ok(
+    !byId
+      .get("VA-A02")
+      .unverified_approvals.d2.includes("independent_evaluators"),
+  );
+  assert.deepEqual(byId.get("VA-A03").unverified_approvals.d2, []);
+
+  const reviewers = {
+    "VA-A01": "independent_architecture_reviewer",
+    "VA-A04": "independent_integration_reviewer",
+    "VA-A05": "independent_architecture_reviewer",
+  };
+  const missing = Object.entries(reviewers).filter(([id, reviewer]) => {
+    const { prerequisites, required_environment, unverified_approvals } =
+      byId.get(id);
+    assert.equal(required_environment.human_evaluator, reviewer, id);
+    return (
+      !prerequisites.d2 ||
+      !unverified_approvals.d2.includes("independent_evaluators")
+    );
+  });
+  assert.deepEqual(missing, [], "missing the D2 independent reviewer gate");
+});
+
+test("F3 preserves the canonical acoustic dimensions and phone codec on D3 human audio prerequisites", () => {
+  const cohort = byId.get("VA-M05");
+  assert.deepEqual(cohort.required_evidence_levels, [
+    carrierLevel,
+    humanAudioLevel,
+  ]);
+  assert.equal(cohort.prerequisites.d2, null);
+  assert.equal(cohort.prerequisites.d3_carrier_pstn, true);
+  assert.equal(
+    cohort.prerequisites.d3_human_audio.holdout_partition,
+    "final_holdout",
+  );
+  const humanAudioCases = new Map(
+    fixture.cases
+      .filter((row) => row.required_evidence_levels.includes(humanAudioLevel))
+      .map((row) => [row.case_id, row.stratification.acoustic_dimensions]),
+  );
+  assert.equal(humanAudioCases.size, 16);
+  assert.deepEqual(
+    cohort.prerequisites.d3_human_audio.acoustic_dimensions,
+    humanAudioCases.get(cohort.case_id),
+    cohort.case_id,
+  );
+  for (const [id, acousticDimensions] of humanAudioCases) {
+    assert.deepEqual(
+      byId.get(id).prerequisites.d3_human_audio.acoustic_dimensions,
+      acousticDimensions,
+      id,
+    );
+  }
+  assert.equal(byId.get("VA-B01").prerequisites.d3_human_audio, null);
+});
+
 test("ten ordered smoke stages reference only eligible cases and keep D1 assistance distinct", () => {
   assert.deepEqual(
     map.smoke.map(({ order }) => order),
@@ -296,6 +359,7 @@ test("ten ordered smoke stages reference only eligible cases and keep D1 assista
   }
 });
 
+/** @type {Array<[name: string, mutate: (input: typeof fixture) => void, error: RegExp]>} */
 const mutations = [
   ["missing case", (input) => input.cases.pop(), /expected_86_cases/],
   [
@@ -386,6 +450,14 @@ const mutations = [
         "unrecognized_geo_policy";
     },
     /invalid_required_environment:VA-L01/,
+  ],
+  [
+    "missing D3 human audio telephony codec",
+    (input) => {
+      const row = input.cases.find((item) => item.case_id === "VA-M05");
+      delete row.stratification.acoustic_dimensions.telephony_codec;
+    },
+    /invalid_human_audio_stratification:VA-M05/,
   ],
   [
     "invalid audio reference",

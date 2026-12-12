@@ -54,6 +54,14 @@ const ENVIRONMENT_KEYS = [
   "vm_allowed_only_for",
 ];
 
+const HUMAN_AUDIO_ACOUSTIC_KEYS = [
+  "age_band",
+  "accent_or_idiom",
+  "speech_rate",
+  "noise_profile",
+  "telephony_codec",
+];
+
 const D2_PROFILE = {
   evidence_class: "D2_sip_audio_live_provider",
   input: "licensed_synthetic_wav_or_approved_consented_wav",
@@ -301,10 +309,13 @@ function validateSource(fixture, owners) {
     );
     if (levels.includes(D3_HUMAN_AUDIO)) {
       const strata = row.stratification;
+      const acoustic = strata?.acoustic_dimensions;
       requireValue(
-        [strata?.language_stratum, strata?.holdout_partition].every(
-          (value) => typeof value === "string" && TOKEN.test(value),
-        ),
+        [
+          strata?.language_stratum,
+          strata?.holdout_partition,
+          ...HUMAN_AUDIO_ACOUSTIC_KEYS.map((key) => acoustic?.[key]),
+        ].every((value) => typeof value === "string" && TOKEN.test(value)),
         `invalid_human_audio_stratification:${id}`,
       );
     }
@@ -358,7 +369,7 @@ function mapCase(row, smoke) {
     : [];
   if (hasD2 && geo) d2Gaps.push("live_geo_and_site_data");
   if (id === "VA-R01") d2Gaps.push("arguments_delta_provider_profile");
-  if (hasD2 && env.human_evaluator.startsWith("required_")) {
+  if (hasD2 && /^(required|independent)_/.test(env.human_evaluator)) {
     d2Gaps.push("independent_evaluators");
   }
 
@@ -398,6 +409,12 @@ function mapCase(row, smoke) {
         ? {
             language_stratum: row.stratification.language_stratum,
             holdout_partition: row.stratification.holdout_partition,
+            acoustic_dimensions: Object.fromEntries(
+              HUMAN_AUDIO_ACOUSTIC_KEYS.map((key) => [
+                key,
+                row.stratification.acoustic_dimensions[key],
+              ]),
+            ),
             evaluation:
               id === "VA-M06"
                 ? "native_taiwanese_output_blind_review"
