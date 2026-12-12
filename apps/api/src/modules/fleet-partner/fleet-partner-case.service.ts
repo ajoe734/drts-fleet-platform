@@ -1220,26 +1220,23 @@ export class FleetPartnerCaseService {
     const prefix = `Escalated from complaint ${caseNo}: `;
     if (!incident.description.startsWith(prefix)) return undefined;
     const reason = incident.description.slice(prefix.length);
-    try {
-      const events =
-        await this.complaintService.getComplaintTimelineForOps(caseNo);
-      // A later manual link can carry the same description. Only the
-      // complaint writer's escalation event identifies the originating action.
-      if (
-        events.some(
-          (event) =>
-            event.caseNo === caseNo &&
-            event.action === "escalated_to_incident" &&
-            event.note ===
-              `Escalated to incident ${incident.incidentId}: ${reason}`,
-        )
-      ) {
-        return { kind: "complaint_escalation", caseNo, reason };
-      }
-    } catch (error) {
-      if (!(error instanceof ApiRequestError && error.code === "NOT_FOUND")) {
-        throw error;
-      }
+    // If the related complaint cannot be read, retain the Incident timeline
+    // and let the portal display the original description.
+    const events = await this.complaintService
+      .getComplaintTimelineForOps(caseNo)
+      .catch(() => undefined);
+    // A later manual link can carry the same description. Only the
+    // complaint writer's escalation event identifies the originating action.
+    if (
+      events?.some(
+        (event) =>
+          event.caseNo === caseNo &&
+          event.action === "escalated_to_incident" &&
+          event.note ===
+            `Escalated to incident ${incident.incidentId}: ${reason}`,
+      )
+    ) {
+      return { kind: "complaint_escalation", caseNo, reason };
     }
     return undefined;
   }
