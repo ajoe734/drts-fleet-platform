@@ -1,0 +1,212 @@
+import { createHash } from "node:crypto";
+import { EXECUTION_ENVELOPE } from "./budget-and-privacy.mjs";
+
+export const SYNTHETIC_AUDIO_CATALOG_VERSION = "2026-12-12.synthetic.v1";
+export const SYNTHETIC_AUDIO_LICENSE =
+  "internal_repo_synthetic_test_only_no_pii";
+
+// Fixed, zero-PII Traditional Chinese prompts authored in-repo for transport,
+// scheduler, and composition verification. NEVER counted toward F14 human audio
+// strata or real PSTN telephony evidence.
+export const SYNTHETIC_UTTERANCES = Object.freeze({
+  "VA-A01": Object.freeze({
+    case_id: "VA-A01",
+    language_code: "cmn-TW",
+    text: "你好，我想確認語音客服已經正常接通。",
+  }),
+  "VA-A02": Object.freeze({
+    case_id: "VA-A02",
+    language_code: "cmn-TW",
+    text: "你好，請問你們的預約服務時間與取消政策是什麼？",
+  }),
+  "VA-R03": Object.freeze({
+    case_id: "VA-R03",
+    language_code: "cmn-TW",
+    text: "請同時幫我查詢預約編號測資一號的狀態，並查詢無障礙計程車的乘車規範。",
+  }),
+  "VA-R05": Object.freeze({
+    case_id: "VA-R05",
+    language_code: "cmn-TW",
+    text: "我想預約明天上午十點從台北車站東三門出發到松山機場的車，請先為我準備並朗讀確認。",
+    barge_in_text: "等一下，我先插話確認一下剛剛的進度。",
+  }),
+  "VA-R06": Object.freeze({
+    case_id: "VA-R06",
+    language_code: "cmn-TW",
+    text: "請幫我查詢目前這通通話裡已經完成的預約紀錄。",
+  }),
+  "VA-A04": Object.freeze({
+    case_id: "VA-A04",
+    language_code: "cmn-TW",
+    text: "請問你們的預約取消政策是什麼？請查知識庫後語音回覆我。",
+  }),
+  "VA-A05": Object.freeze({
+    case_id: "VA-A05",
+    language_code: "cmn-TW",
+    text: "請幫我查詢服務知識與台北車站周邊的上車地點資訊。",
+  }),
+});
+
+export function getUtteranceProvenance(caseId) {
+  const entry = SYNTHETIC_UTTERANCES[caseId];
+  if (!entry) return null;
+  return {
+    case_id: entry.case_id,
+    synthetic: true,
+    source_type: "synthetic_spec_authored",
+    catalog_version: SYNTHETIC_AUDIO_CATALOG_VERSION,
+    license: SYNTHETIC_AUDIO_LICENSE,
+    language_code: entry.language_code,
+    text_sha256: createHash("sha256").update(entry.text, "utf8").digest("hex"),
+  };
+}
+
+// ITU-T G.711 mu-law encoding (16-bit signed linear PCM -> 8-bit mu-law).
+const MULAW_BIAS = 0x84;
+const MULAW_CLIP = 32635;
+
+export function linear16SampleToUlaw(sample) {
+  let sign = 0;
+  let pcm = sample;
+  if (pcm < 0) {
+    sign = 0x80;
+    pcm = -pcm;
+  }
+  if (pcm > MULAW_CLIP) pcm = MULAW_CLIP;
+  pcm += MULAW_BIAS;
+
+  let exponent = 7;
+  for (
+    let expMask = 0x4000;
+    (pcm & expMask) === 0 && exponent > 0;
+    exponent -= 1, expMask >>= 1
+  ) {
+    // find highest set bit
+  }
+  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
+  return ~(sign | (exponent << 4) | mantissa) & 0xff;
+}
+
+export function ulawSampleToLinear16(ulawByte) {
+  const inverted = ~ulawByte & 0xff;
+  const sign = inverted & 0x80;
+  const exponent = (inverted >> 4) & 0x07;
+  const mantissa = inverted & 0x0f;
+  let sample = ((mantissa << 3) + MULAW_BIAS) << exponent;
+  sample -= MULAW_BIAS;
+  return sign ? -sample : sample;
+}
+
+export function pcm16LeToUlaw(pcmBytes) {
+  const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+  const out = new Uint8Array(sampleCount);
+  const view = new DataView(
+    pcmBytes.buffer,
+    pcmBytes.byteOffset,
+    sampleCount * 2,
+  );
+  for (let i = 0; i < sampleCount; i += 1) {
+    out[i] = linear16SampleToUlaw(view.getInt16(i * 2, true));
+  }
+  return out;
+}
+
+/**
+ * Splits a G.711 8kHz mu-law buffer into fixed 20ms (160-byte) carrier frames,
+ * enforcing the <= 20s per-case synthetic caller audio envelope.
+ */
+export function packetizeUlaw20ms(
+  ulawBytes,
+  maxSeconds = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
+) {
+  const frameSize = 160; // 8000 Hz * 0.02s
+  const maxFrames = Math.floor((maxSeconds * 1000) / 20);
+  const frames = [];
+  for (
+    let offset = 0;
+    offset < ulawBytes.byteLength && frames.length < maxFrames;
+    offset += frameSize
+  ) {
+    const slice = ulawBytes.subarray(offset, offset + frameSize);
+    if (slice.byteLength === frameSize) {
+      frames.push(slice);
+    } else {
+      const padded = new Uint8Array(frameSize);
+      padded.fill(0xff); // mu-law silence
+      padded.set(slice, 0);
+      frames.push(padded);
+    }
+  }
+  return frames;
+}
+
+/**
+ * Computes normalized RMS energy [0..1] of mu-law audio bytes so the harness
+ * can distinguish non-silent audible output from silence without ever keeping
+ * raw audio or transcripts.
+ */
+export function computeUlawRms(ulawBytes) {
+  if (!ulawBytes || ulawBytes.byteLength === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < ulawBytes.byteLength; i += 1) {
+    const norm = ulawSampleToLinear16(ulawBytes[i]) / 32768;
+    sumSq += norm * norm;
+  }
+  return Math.sqrt(sumSq / ulawBytes.byteLength);
+}
+
+/**
+ * Synthesizes a repo-authored zero-PII utterance into 8kHz mu-law 20ms frames
+ * via Google Cloud TTS using a GCP metadata OAuth token (Cloud Run Job only).
+ * Never runs on dry_run and caps duration at <= 20s.
+ */
+export async function synthesizeUtteranceViaCloudTts({
+  text,
+  languageCode = "cmn-TW",
+  accessToken,
+  fetchImpl = fetch,
+}) {
+  if (!accessToken) {
+    throw new Error("tts_access_token_missing");
+  }
+  const response = await fetchImpl(
+    "https://texttospeech.googleapis.com/v1/text:synthesize",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        input: { text },
+        voice: { languageCode, name: "cmn-TW-Standard-A" },
+        audioConfig: {
+          audioEncoding: "MULAW",
+          sampleRateHertz: 8000,
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`cloud_tts_http_${response.status}`);
+  }
+  const payload = await response.json();
+  if (typeof payload?.audioContent !== "string" || !payload.audioContent) {
+    throw new Error("cloud_tts_empty_audio");
+  }
+  const raw = Buffer.from(payload.audioContent, "base64");
+  // Strip 44-byte RIFF/WAV header if Cloud TTS wraps MULAW in WAV.
+  const ulawBytes =
+    raw.byteLength > 44 && raw.subarray(0, 4).toString("ascii") === "RIFF"
+      ? new Uint8Array(raw.subarray(44))
+      : new Uint8Array(raw);
+  const frames = packetizeUlaw20ms(ulawBytes);
+  const pcmSha256 = createHash("sha256").update(ulawBytes).digest("hex");
+  return {
+    frames,
+    duration_ms: frames.length * 20,
+    ulaw_sha256: pcmSha256,
+    rms: computeUlawRms(ulawBytes),
+  };
+}

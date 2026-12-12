@@ -178,8 +178,8 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * does not by itself provide that channel driver.
  * https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/
  */
-export const ASTERISK_PINNED_VERSION = "22.6.0";
-export const ASTERISK_PINNED_PACKAGE = "asterisk-22.6.0-GCP-pilot.tar.gz";
+export const ASTERISK_PINNED_VERSION = "22.12.0";
+export const ASTERISK_PINNED_PACKAGE = "asterisk-22.12.0.tar.gz";
 export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_pjsip.so",
   "res_pjsip_session.so",

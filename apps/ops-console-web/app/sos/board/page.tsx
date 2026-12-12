@@ -13,6 +13,7 @@ import {
   createOpsDispatchEventSource,
 } from "../../../lib/api-client";
 import { useTranslation } from "../../../lib/i18n";
+import { SosLoadError } from "../load-error";
 
 const theme = buildCanvasTheme({
   surface: "ops",
@@ -35,9 +36,11 @@ export default function SosBoardPage() {
   const { locale, t } = useTranslation();
   const [jobs, setJobs] = useState<DispatchJobRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadError, setHasLoadError] = useState(false);
   const intlLocale = (locale ?? "zh") === "en" ? "en-US" : "zh-TW";
 
   const fetchJobs = async () => {
+    setLoading(true);
     try {
       const client = getOpsClient();
       const [jobsRes, tasksRes] = await Promise.all([
@@ -72,7 +75,9 @@ export default function SosBoardPage() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
       setJobs(mapped);
+      setHasLoadError(false);
     } catch (err) {
+      setHasLoadError(true);
       console.error("Failed to fetch dispatch jobs:", err);
     } finally {
       setLoading(false);
@@ -124,25 +129,35 @@ export default function SosBoardPage() {
       />
 
       <div style={{ padding: 24 }}>
-        <Card
-          theme={theme}
-          padding={0}
-          title={loading ? t("sos.common.loading") : t("sos.board.tableTitle")}
-        >
-          <Table
-            theme={theme}
-            columns={[
-              { h: t("sos.field.taskId"), k: "id", w: 120, mono: true },
-              { h: t("sos.field.tripId"), k: "orderId", w: 160, mono: true },
-              { h: t("sos.field.status"), k: "status", w: 130 },
-              { h: t("sos.field.driver"), k: "driver", w: 100 },
-              { h: t("sos.field.plate"), k: "plate", w: 100, mono: true },
-              { h: t("sos.field.time"), k: "time", w: 120, mono: true },
-              { h: t("sos.field.eta"), k: "eta", w: 90 },
-            ]}
-            rows={renderedJobs}
+        {hasLoadError ? (
+          <SosLoadError
+            messageKey="sos.board.loadError"
+            retrying={loading}
+            onRetry={() => void fetchJobs()}
           />
-        </Card>
+        ) : (
+          <Card
+            theme={theme}
+            padding={0}
+            title={
+              loading ? t("sos.common.loading") : t("sos.board.tableTitle")
+            }
+          >
+            <Table
+              theme={theme}
+              columns={[
+                { h: t("sos.field.taskId"), k: "id", w: 120, mono: true },
+                { h: t("sos.field.tripId"), k: "orderId", w: 160, mono: true },
+                { h: t("sos.field.status"), k: "status", w: 130 },
+                { h: t("sos.field.driver"), k: "driver", w: 100 },
+                { h: t("sos.field.plate"), k: "plate", w: 100, mono: true },
+                { h: t("sos.field.time"), k: "time", w: 120, mono: true },
+                { h: t("sos.field.eta"), k: "eta", w: 90 },
+              ]}
+              rows={renderedJobs}
+            />
+          </Card>
+        )}
       </div>
     </div>
   );
