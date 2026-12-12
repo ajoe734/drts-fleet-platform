@@ -166,6 +166,10 @@ const en = {
     "The system is showing the API response rather than a design sample. Review the explicit status and next step.",
   "bookingLifecycle.gateway.action": "View how to proceed",
   "bookingLifecycle.history.loading": "Loading bookings...",
+  "bookingLifecycle.history.signInRequired":
+    "Sign in with an active enterprise account to view your bookings.",
+  "bookingLifecycle.history.signInUnavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
   "bookingLifecycle.history.empty": "There are no bookings yet.",
   "bookingLifecycle.history.sub":
     "Find your bookings by passenger, status, and reservation date. Browse all matching results across pages.",
@@ -696,8 +700,9 @@ const en = {
   "new.check.fareValue": "≈ NT$ 1,180",
   "new.check.impact": "Quota impact",
   "new.check.impactValue": "Reserves 1 ride this trip",
-  "review.approval.costNote":
-    "Charged to this cost center · available {remain}",
+  "review.quota.currentBalance": "Available balance ({period}) · {amount}",
+  "review.quota.noAmountLimit": "No monetary limit",
+  "review.quota.unavailable": "Cost center balance is unavailable",
   "review.approval.needs": "Manager approval needed",
   "review.approval.quotaImpactValue": "Reserves 1 ride · 24 / 40 this month",
   "review.summary.placard": "Placard",
@@ -988,6 +993,10 @@ const zh: Record<TranslationKey, string> = {
     "系統未以設計樣本取代 API 回應；請查看明確狀態與下一步。",
   "bookingLifecycle.gateway.action": "查看處理方式",
   "bookingLifecycle.history.loading": "正在讀取預約…",
+  "bookingLifecycle.history.signInRequired":
+    "請使用有效的企業租戶帳號登入後查詢預約。",
+  "bookingLifecycle.history.signInUnavailable":
+    "登入服務暫時無法連線，請稍後重試。",
   "bookingLifecycle.history.empty": "目前沒有預約。",
   "bookingLifecycle.history.sub":
     "依乘客、狀態與預約日期查詢，分頁查看所有符合條件的預約。",
@@ -1464,7 +1473,9 @@ const zh: Record<TranslationKey, string> = {
   "new.check.fareValue": "約 NT$ 1,180",
   "new.check.impact": "額度影響",
   "new.check.impactValue": "本趟預扣 1 趟",
-  "review.approval.costNote": "費用將記入此成本中心 · 可用 {remain}",
+  "review.quota.currentBalance": "可用額度（{period}）· {amount}",
+  "review.quota.noAmountLimit": "無金額上限",
+  "review.quota.unavailable": "暫時無法取得成本中心額度",
   "review.approval.needs": "需主管審批",
   "review.approval.quotaImpactValue": "本趟預扣 1 趟 · 本月 24 / 40",
   "review.summary.placard": "舉牌",

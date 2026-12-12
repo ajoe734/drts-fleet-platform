@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
+import type { TenantCostCenterQuotaSummary } from "@drts/contracts";
 import { BookingSubmitButton } from "./booking-submit-button";
 import {
   EBanner,
@@ -24,7 +25,10 @@ import {
   serializeEnterpriseBookingDraft,
   validateReservationWindow,
 } from "../../../lib/enterprise-booking-draft";
-import { createEnterpriseDispatchSessionClient } from "../../../lib/api-client";
+import {
+  createEnterpriseDispatchSessionClient,
+  type EnterpriseDispatchTenantClient,
+} from "../../../lib/api-client";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,
@@ -61,6 +65,7 @@ export default async function ReviewBookingPage({
   const tr = (key: TranslationKey, params?: Record<string, string | number>) =>
     translate(key, params, locale);
   let verifiedTenantId: string | undefined;
+  let tenantClient: EnterpriseDispatchTenantClient | undefined;
   // Creation still requires a cost center when its directory cannot be read.
   // Existing-booking edits preserve their original optional value.
   let activeCostCenterCount: number | null = null;
@@ -71,10 +76,9 @@ export default async function ReviewBookingPage({
     );
     verifiedTenantId = verified.session?.tenantId;
     if (verified.session) {
+      tenantClient = createEnterpriseDispatchSessionClient(verified.session);
       activeCostCenterCount = (
-        await createEnterpriseDispatchSessionClient(
-          verified.session,
-        ).listActiveCostCenters()
+        await tenantClient.listActiveCostCenters()
       ).filter((row) => row.activeFlag).length;
     }
   } catch {
@@ -89,9 +93,36 @@ export default async function ReviewBookingPage({
   const costCenterMode = bookingId
     ? "optional"
     : resolveCostCenterMode(activeCostCenterCount);
+  const costCenterCode = draft.costCenterCode.trim();
   const costCenterUsed =
     costCenterMode === "required" ||
-    (costCenterMode === "optional" && draft.costCenterCode.trim().length > 0);
+    (costCenterMode === "optional" && costCenterCode.length > 0);
+  let quota: TenantCostCenterQuotaSummary | undefined;
+  if (tenantClient && costCenterUsed && costCenterCode) {
+    quota = await tenantClient
+      .getCostCenterQuota(costCenterCode)
+      .catch(() => undefined);
+  }
+
+  let costCenterBalance: string | undefined;
+  if (costCenterCode && quota) {
+    const remaining = quota.usage.amountMinorRemaining;
+    const amount =
+      remaining === null
+        ? tr("review.quota.noAmountLimit")
+        : new Intl.NumberFormat(locale === "en" ? "en-TW" : "zh-TW", {
+            style: "currency",
+            currency: quota.limit.currency,
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 2,
+          }).format(remaining / 100);
+    costCenterBalance = tr("review.quota.currentBalance", {
+      period: quota.periodKey,
+      amount,
+    });
+  } else if (costCenterCode) {
+    costCenterBalance = tr("review.quota.unavailable");
+  }
 
   const preview = getEnterpriseBookingPreview(draft, locale);
   const vehicleLabel = getVehicleLabelFromDraft(draft, locale);
@@ -111,7 +142,7 @@ export default async function ReviewBookingPage({
   const canSubmit =
     timeValidation.isValid &&
     isEnterpriseDraftComplete(draft, now, costCenterMode);
-  const costCenterFilled = draft.costCenterCode.trim().length > 0;
+  const costCenterFilled = costCenterCode.length > 0;
 
   const effectivePassenger =
     draft.passengerMode === "self" ? draft.bookedBy : draft.passenger;
@@ -196,11 +227,11 @@ export default async function ReviewBookingPage({
                   <div style={{ fontSize: 14, fontWeight: 700 }}>
                     {displayDraftValue(draft.costCenterLabel)}
                   </div>
-                  <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
-                    {tr("review.approval.costNote", {
-                      remain: preview.remainingBudgetLabel,
-                    })}
-                  </div>
+                  {costCenterBalance ? (
+                    <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
+                      {costCenterBalance}
+                    </div>
+                  ) : null}
                 </div>
                 <EPill t={t} tone={costCenterFilled ? "success" : "warn"} dot>
                   {tr(

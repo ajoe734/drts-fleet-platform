@@ -19,6 +19,7 @@ import type {
   TenantPassengerRecord,
   TenantQuotaSummary,
   TenantAddressRecord,
+  TenantCostCenterQuotaSummary,
   TenantCostCenterRecord,
   TenantUserRoleRecord,
   UpdateTenantBookingCommand,
@@ -125,6 +126,12 @@ export class EnterpriseDispatchTenantClient {
 
   async listActiveCostCenters(): Promise<TenantCostCenterRecord[]> {
     return this.client.listCostCenters({ activeOnly: true });
+  }
+
+  async getCostCenterQuota(
+    code: string,
+  ): Promise<TenantCostCenterQuotaSummary> {
+    return this.client.getCostCenterQuotaSummary(code);
   }
 
   async getBooking(bookingId: string): Promise<BookingRecord> {

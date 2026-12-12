@@ -1,0 +1,175 @@
+import { resolve } from "node:path";
+import * as React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as apiClient from "@drts/api-client";
+import * as contracts from "@drts/contracts";
+import * as uiTokens from "@drts/ui-tokens";
+import * as uiWeb from "@drts/ui-web";
+import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
+
+const appRoot = resolve(__dirname, "../..");
+const costCenterCode = "CC-ENG 2";
+const quotaPath = `/api/tenant/cost-centers/${encodeURIComponent(costCenterCode)}/quota`;
+
+function loadBookingPage(locale: "en" | "zh", signedIn = true) {
+  return createUiModuleLoader(appRoot, {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@drts/api-client": apiClient,
+    "@drts/contracts": contracts,
+    "@drts/ui-tokens": uiTokens,
+    "@drts/ui-web": uiWeb,
+    "next/headers": {
+      cookies: async () => ({
+        get: (name: string) =>
+          name === "drts-locale-v2"
+            ? { value: locale }
+            : name === "drts_tenant_session" && signedIn
+              ? { value: "signed-session" }
+              : undefined,
+      }),
+    },
+    "next/link": {
+      __esModule: true,
+      default: ({
+        href,
+        children,
+      }: {
+        href: string;
+        children: React.ReactNode;
+      }) => React.createElement("a", { href }, children),
+    },
+    "next/navigation": { useRouter: () => ({}) },
+  });
+}
+
+function apiResponse(data: unknown, status = 200) {
+  return Response.json({ data }, { status });
+}
+
+function mockEnterpriseApi(
+  quotaStatus = 200,
+  remaining: number | null = 524675,
+) {
+  vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
+  vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+  const requests: {
+    path: string;
+    authorization: string | null;
+    tenantId: string | null;
+  }[] = [];
+  vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+    const { pathname: path } = new URL(input);
+    const headers = new Headers(init?.headers);
+    requests.push({
+      path,
+      authorization: headers.get("authorization"),
+      tenantId: headers.get("x-tenant-id"),
+    });
+    if (path === "/api/auth/session") {
+      return apiResponse({
+        active: true,
+        identity: {
+          realm: "tenant",
+          tenantId: "tenant-eng",
+          scopes: ["tenant:read", "tenant:write"],
+        },
+      });
+    }
+    if (path === "/api/tenant/cost-centers") {
+      return apiResponse({
+        items: [{ code: costCenterCode, activeFlag: true }],
+      });
+    }
+    if (path === quotaPath) {
+      return apiResponse(
+        {
+          tenantId: "tenant-eng",
+          costCenterCode,
+          period: "monthly",
+          periodKey: "2026-12",
+          usage: { amountMinorRemaining: remaining },
+          limit: {
+            currency: "TWD",
+            amountMinorLimit: remaining === null ? null : 700000,
+          },
+        },
+        quotaStatus,
+      );
+    }
+    return apiResponse(null, 404);
+  });
+  return requests;
+}
+
+async function renderReview(costCenter = costCenterCode, signedIn = true) {
+  const loadUi = loadBookingPage("en", signedIn);
+  const { default: ReviewBookingPage } = loadUi<
+    typeof import("@/app/bookings/review/page")
+  >(resolve(appRoot, "app/bookings/review/page.tsx"));
+  return renderToStaticMarkup(
+    await ReviewBookingPage({
+      searchParams: Promise.resolve({ cc: costCenter, ccLabel: costCenter }),
+    }),
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe("enterprise booking review and history", () => {
+  it("reads the selected cost center's current-period balance with the verified session", async () => {
+    const requests = mockEnterpriseApi();
+    const html = await renderReview();
+
+    expect(requests).toContainEqual({
+      path: quotaPath,
+      authorization: "Bearer signed-session",
+      tenantId: "tenant-eng",
+    });
+    expect(html).toContain("2026-12");
+    expect(html).toContain("5,246.75");
+  });
+
+  it("shows an unavailable balance when the selected cost center's quota read fails", async () => {
+    const requests = mockEnterpriseApi(503);
+
+    expect(await renderReview()).toContain(
+      "Cost center balance is unavailable",
+    );
+    expect(requests.map((request) => request.path)).toContain(quotaPath);
+  });
+
+  it("shows the absence of a monetary limit", async () => {
+    mockEnterpriseApi(200, null);
+
+    expect(await renderReview()).toContain("No monetary limit");
+  });
+
+  it("skips the quota read without a cost center or a verified session", async () => {
+    const requests = mockEnterpriseApi();
+
+    await renderReview("");
+    await renderReview(costCenterCode, false);
+
+    expect(requests.map((request) => request.path)).toEqual([
+      "/api/auth/session",
+      "/api/tenant/cost-centers",
+    ]);
+  });
+
+  it("renders the English sign-in prompt on booking history", async () => {
+    const loadUi = loadBookingPage("en", false);
+    const { default: BookingsHistoryPage } = loadUi<
+      typeof import("@/app/bookings/page")
+    >(resolve(appRoot, "app/bookings/page.tsx"));
+
+    expect(renderToStaticMarkup(await BookingsHistoryPage())).toContain(
+      "Sign in with an active enterprise account to view your bookings.",
+    );
+  });
+});

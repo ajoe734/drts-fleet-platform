@@ -4,6 +4,8 @@ import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,
 } from "@/lib/enterprise-session.server";
+import { getServerLocale } from "@/lib/server-locale";
+import { t as translate } from "@/lib/translations";
 
 export default async function BookingsHistoryPage() {
   const cookieStore = await cookies();
@@ -11,11 +13,16 @@ export default async function BookingsHistoryPage() {
     cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
   );
   if (!verified.session) {
+    const locale = await getServerLocale();
     return (
       <div role="alert" data-testid="enterprise-search-auth-required">
-        {verified.status === 503
-          ? "登入服務暫時無法連線，請稍後重試。"
-          : "請使用有效的企業租戶帳號登入後查詢預約。"}
+        {translate(
+          verified.status === 503
+            ? "bookingLifecycle.history.signInUnavailable"
+            : "bookingLifecycle.history.signInRequired",
+          undefined,
+          locale,
+        )}
       </div>
     );
   }
