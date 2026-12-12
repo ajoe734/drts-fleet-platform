@@ -86,8 +86,9 @@ and restore their exact bytes in `finally` blocks.
 ## What is checked
 
 `verify.py` binds the catalog to the reviewed files, checks the staged daemon's
-version and patched exports, and reads each module's `__mod_info` and self
-export from ELF. All required filenames, all installed modules, the daemon's
+version and patched exports, and reads each module's `__mod_info`, defined self
+function (upstream may localize it) and registration API imports from ELF.
+All required filenames, all installed modules, the daemon's
 builtin modules, build-option ABI sums and module `requires` closure must agree.
 It proves the daemon links `libasteriskpj.so.2`, `res_pjproject` imports its
 `pj_init`, `res_pjsip` imports its `pj_get_version` and `pjsip_endpt_create`, and

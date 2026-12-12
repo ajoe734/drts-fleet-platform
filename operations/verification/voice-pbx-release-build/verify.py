@@ -193,9 +193,14 @@ def verify(stage, snapshot, library_dirs):
         if len(info) != 1 or info[0]["name"] + ".so" != file.name:
             raise Invalid("Staged module name/metadata mismatch: " + file.name)
         key = "__internal_" + info[0]["name"] + "_self"
-        if key not in elf.defined():
-            raise Invalid("Missing module self export: " + file.name)
-        modules[info[0]["name"]] = {**elf.report(), **info[0], "keyExports": [key]}
+        # Upstream's export scripts localize module self functions. They are
+        # real defined functions, not necessarily dynamic exports; registration
+        # is performed by constructors importing the daemon's registration API.
+        symbols = [s for s in elf.symbols if s["name"] == key and s["index"] and s["type"] == 2 and s["size"]]
+        if not symbols or not {"ast_module_register", "ast_module_unregister"} <= elf.required_symbols():
+            raise Invalid("Missing module self symbol/registration linkage: " + file.name)
+        modules[info[0]["name"]] = {**elf.report(), **info[0], "keySymbols": symbols,
+                                    "keyExports": [key] if key in elf.defined() else []}
         roots.append(elf)
     recorder = next(e for e in roots if e.path.name == "func_drts_paired_recording.so")
     hooks = {"__ast_drts_paired_recording_" + suffix for suffix in

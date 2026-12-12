@@ -200,6 +200,10 @@ class RealStagedPackageTests(unittest.TestCase):
         self.reject_edit(self.moddir / "func_drts_paired_recording.so", b"__ast_drts_paired_recording_is_armed\x00",
                          b"__bad_drts_paired_recording_is_armed\x00", "Missing paired recorder optional API linkage")
 
+    def test_missing_local_module_self_symbol(self):
+        self.reject_edit(self.moddir / "app_stasis.so", b"__internal_app_stasis_self\x00",
+                         b"__badxxxxx_app_stasis_self\x00", "Missing module self symbol/registration linkage")
+
     def test_unresolved_symbol_version(self):
         self.reject_edit(self.moddir / "chan_pjsip.so", b"GLIBC_2.2.5\x00", b"GLIBC_9.9.9\x00", "Symbol version unresolved")
 
