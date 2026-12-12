@@ -1043,12 +1043,13 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
 
     candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
     workflow runs; it also passes when no Actions run exists at all. Recovery
-    needs an OPEN PR whose own workflow runs each completed with SUCCESS and
-    produced at least one SUCCESS job row for this head.
+    needs an OPEN PR, successful workflow runs with successful jobs for this
+    head, and Actions provenance linking the proof to the observed PR.
     """
-    if str(observation.get("state") or "").upper() != "OPEN":
+    pr_number = observation.get("number")
+    if str(observation.get("state") or "").upper() != "OPEN" or not isinstance(pr_number, int):
         return False, ""
-    ci_status, ci_url = candidate_ci_status(observation)
+    ci_status, _ = candidate_ci_status(observation)
     if ci_status != "success":
         return False, ""
     try:
@@ -1057,22 +1058,27 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
         return False, ""
     if not workflow_runs:
         return False, ""
-    rows = latest_check_runs(checks, separate_runs=True)
-    for row in rows:
+    successful_jobs: dict[int, str] = {}
+    for row in latest_check_runs(checks, separate_runs=True):
+        conclusion = str(row.get("conclusion") or "").upper()
         if (
             str(row.get("status") or "").upper() != "COMPLETED"
-            or str(row.get("conclusion") or "").upper() not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
+            or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
         ):
             return False, ""
+        run_id = action_run_id(row)
+        if conclusion == "SUCCESS" and run_id is not None:
+            successful_jobs[run_id] = row["detailsUrl"]
+    recovery_url = ""
     for run in workflow_runs:
+        job_url = successful_jobs.get(run["id"])
         if str(run.get("status") or "").upper() != "COMPLETED" or str(run.get("conclusion") or "").upper() != "SUCCESS":
             return False, ""
-        if not any(
-            action_run_id(row) == run.get("id") and str(row.get("conclusion") or "").upper() == "SUCCESS"
-            for row in rows
-        ):
+        if not job_url:
             return False, ""
-    return True, ci_url
+        if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
+            recovery_url = job_url
+    return bool(recovery_url), recovery_url
 
 
 def candidate_pr_for_task(
@@ -1206,8 +1212,10 @@ def reconcile_candidate_lifecycle(
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
-            recovered, _ = candidate_ci_recovery_observation_succeeded(observation)
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
+            if recovered:
+                env["CI_RUN_URL"] = recovery_url
         # Compare the fields the board transaction can persist. An empty URL
         # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {

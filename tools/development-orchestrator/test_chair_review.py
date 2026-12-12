@@ -4240,6 +4240,60 @@ class CandidateCiResumeTests(unittest.TestCase):
         import copy
         return copy.deepcopy(self.pr if argv[0] == "pr" else [{"workflow_runs": [self.run]}])
 
+    def block_ci_candidate_beyond_chair_window(self) -> dict:
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        self.task["status"] = "in_progress"
+        ordinary_tasks = [
+            {"id": f"ORDINARY-{index}", "status": "blocked", "phase": self.task["phase"],
+             "owner": "Pi", "reviewer": "Codex", "depends_on": []}
+            for index in range(supervisor.CHAIR_BLOCKED_TASK_WINDOW)
+        ]
+        self.board.update(tasks=[*ordinary_tasks, self.task], blockers=[])
+        self.path.write_text(json.dumps(self.board))
+        result = run_task_board_command(
+            self.config, "blocker", [self.task["id"], "Waiting for the Actions rerun", "Codex", "--candidate-ci"],
+            environ={"AI_NAME": "Pi"},
+        )
+        self.assertTrue(result.ok, result.error)
+        board = supervisor.load_status(self.config)
+        fingerprint = open_blocker_fingerprint(board["blockers"], self.task["id"])[0]
+        return {**self.action, "blocker_fingerprint": fingerprint}
+
+    def test_foreign_pr_green_never_qualifies_for_ci_recovery(self) -> None:
+        import github_bus
+
+        action = self.block_ci_candidate_beyond_chair_window()
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe):
+            self.run["pull_requests"] = [{"number": 32}]
+            board = supervisor.load_status(self.config)
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            self.assertNotIn(self.task["id"], {
+                row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)
+            })
+            for prs in ([{"number": 32}], []):
+                with self.subTest(pull_requests=prs):
+                    self.run["pull_requests"] = prs
+                    self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            self.assertEqual(supervisor.load_status(self.config), board)
+            self.assertEqual(board["tasks"][-1]["status"], "blocked")
+            self.assertEqual(board["blockers"][0]["status"], "open")
+
+            self.run["pull_requests"] = [{"number": 31}]
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertIn(self.task["id"], {
+                row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)
+            })
+            self.assertTrue(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+        board = supervisor.load_status(self.config)
+        self.assertEqual(board["tasks"][-1]["status"], "review")
+        self.assertEqual(board["blockers"][0]["status"], "resolved")
+
     def assert_untouched(self, before: bytes) -> None:
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.runtime_log.exists(), "rejected recovery wrote a Supervisor activity log")
