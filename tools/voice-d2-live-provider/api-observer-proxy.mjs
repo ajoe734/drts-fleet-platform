@@ -23,6 +23,20 @@ const ALLOWED_TOOL_NAMES = new Set([
   "prepare_callback",
 ]);
 
+const ALLOWED_OUTCOMES = new Set([
+  "ok",
+  "accepted",
+  "pending",
+  "rejected",
+  "unavailable",
+  "failed",
+  "completed",
+  "succeeded",
+  "error",
+  "unknown",
+]);
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
+
 /**
  * Classifies a first-party Voice API path into a fixed allowlisted category.
  * Never returns raw session/handoff/confirmation IDs in plain text.
@@ -41,6 +55,23 @@ export function classifyVoiceApiEndpoint(method, pathname) {
     return {
       kind: "tool_execution",
       session_id: decodeURIComponent(toolMatch[1]),
+    };
+  }
+  const capMatch =
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/capabilities$/.exec(pathname);
+  if (normalizedMethod === "POST" && capMatch) {
+    return {
+      kind: "capability_issue",
+      session_id: decodeURIComponent(capMatch[1]),
+    };
+  }
+  const sessionReadMatch = /^\/callcenter\/voice\/sessions\/([^/]+)$/.exec(
+    pathname,
+  );
+  if (normalizedMethod === "GET" && sessionReadMatch) {
+    return {
+      kind: "session_read",
+      session_id: decodeURIComponent(sessionReadMatch[1]),
     };
   }
   const readbackMatch =
@@ -80,18 +111,22 @@ export function classifyVoiceApiEndpoint(method, pathname) {
 }
 
 /**
- * Extracts ONLY allowlisted non-PII tool execution metadata from a request/
- * response pair. Never logs arguments, transcripts, phone numbers, or tokens.
+ * Extracts ONLY allowlisted non-PII metadata from a VoiceApiClient
+ * `POST /callcenter/voice/sessions/:sessionId/tool-executions` request body.
+ * Recognizes the real `VoiceToolExecutionRequest` wire shape
+ * (`toolCall.name`, `trustedContext.providerCallId`,
+ * `trustedContext.providerResponseId`, `trustedContext.providerConnectionGeneration`).
+ * Never forges `provider_turn_sha256` from the per-call default `resp_${callId}`.
  */
-export function projectToolExecutionObservation({
+export function projectToolExecutionRequest({
   requestBodyText,
-  responseBodyText,
-  statusCode,
-  elapsedMs,
   sessionId,
+  caseId,
 }) {
   let toolName = "unknown";
   let callIdHash;
+  let providerTurnHash;
+  let generation;
   try {
     const reqJson = JSON.parse(requestBodyText);
     const candidateName = reqJson?.toolCall?.name ?? reqJson?.name;
@@ -101,31 +136,142 @@ export function projectToolExecutionObservation({
     ) {
       toolName = candidateName;
     }
+    const trusted = reqJson?.trustedContext;
     const rawCallId =
-      reqJson?.callId ?? reqJson?.toolCallId ?? reqJson?.requestId;
+      trusted?.providerCallId ??
+      reqJson?.callId ??
+      reqJson?.toolCallId ??
+      reqJson?.requestId;
     if (typeof rawCallId === "string" && rawCallId.length > 0) {
       callIdHash = hashOpaqueId(rawCallId);
+    }
+    const rawGen = trusted?.providerConnectionGeneration;
+    if (
+      typeof rawGen === "number" &&
+      Number.isSafeInteger(rawGen) &&
+      rawGen > 0
+    ) {
+      generation = rawGen;
+    }
+    const explicitTurnId = reqJson?.providerTurnId ?? reqJson?.provider_turn_id;
+    const trustedRespId = trusted?.providerResponseId;
+    // voice-api-client.ts defaults providerResponseId to `resp_${providerCallId}`
+    // which is unique per call, NOT a shared provider turn ID. Only hash a
+    // genuine turn identifier that is distinct from that per-call fallback.
+    const rawTurnId =
+      typeof explicitTurnId === "string" && explicitTurnId.length > 0
+        ? explicitTurnId
+        : typeof trustedRespId === "string" &&
+            trustedRespId.length > 0 &&
+            (typeof rawCallId !== "string" ||
+              trustedRespId !== `resp_${rawCallId}`)
+          ? trustedRespId
+          : null;
+    if (rawTurnId) {
+      providerTurnHash = hashOpaqueId(rawTurnId);
     }
   } catch {
     // Keep sanitized fallback without exposing request text.
   }
 
+  return {
+    kind: "tool_execution",
+    tool_name: toolName,
+    ...(typeof caseId === "string" && caseId.length > 0
+      ? { case_id: caseId }
+      : {}),
+    ...(sessionId ? { session_sha256: hashOpaqueId(sessionId) } : {}),
+    ...(callIdHash ? { call_id_sha256: callIdHash } : {}),
+    ...(providerTurnHash ? { provider_turn_sha256: providerTurnHash } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+  };
+}
+
+/**
+ * Extracts ONLY allowlisted non-PII tool execution metadata from a request/
+ * response pair. Unwraps apps/api's standard `{ data: ... }` envelope and
+ * never logs arguments, transcripts, phone numbers, or tokens.
+ */
+export function projectToolExecutionObservation({
+  requestBodyText,
+  responseBodyText,
+  statusCode,
+  elapsedMs,
+  sessionId,
+  caseId,
+}) {
+  const reqMeta = projectToolExecutionRequest({
+    requestBodyText,
+    sessionId,
+    caseId,
+  });
+
   let outcome = "unknown";
+  let errorCode;
   let hasReceipt = false;
   let receiptHash;
   try {
     const resJson = JSON.parse(responseBodyText);
-    if (typeof resJson?.outcome === "string") {
-      outcome = resJson.outcome;
-    } else if (typeof resJson?.status === "string") {
-      outcome = resJson.status;
+    const payload =
+      resJson?.data &&
+      typeof resJson.data === "object" &&
+      !Array.isArray(resJson.data) &&
+      ("outcome" in resJson.data ||
+        "status" in resJson.data ||
+        "error_code" in resJson.data ||
+        "errorCode" in resJson.data)
+        ? resJson.data
+        : resJson;
+
+    const rawOutcome =
+      typeof payload?.outcome === "string"
+        ? payload.outcome.trim().toLowerCase()
+        : typeof payload?.status === "string"
+          ? payload.status.trim().toLowerCase()
+          : "";
+    if (ALLOWED_OUTCOMES.has(rawOutcome)) {
+      outcome = rawOutcome;
     }
+
+    const rawErrorCode =
+      payload?.error_code ?? payload?.errorCode ?? resJson?.error?.code ?? null;
+    if (
+      typeof rawErrorCode === "string" &&
+      SAFE_ERROR_CODE_RE.test(rawErrorCode)
+    ) {
+      errorCode = rawErrorCode;
+    }
+
+    const nestedData =
+      payload?.data && typeof payload.data === "object" ? payload.data : null;
     const receiptId =
-      resJson?.receipt?.receiptId ??
-      resJson?.receipt?.operationId ??
-      resJson?.operationId ??
-      resJson?.bookingId ??
-      resJson?.caseId;
+      payload?.receipt?.receiptId ??
+      payload?.receipt?.receipt_id ??
+      payload?.receipt?.operationId ??
+      payload?.receipt?.operation_id ??
+      nestedData?.receipt_id ??
+      nestedData?.receiptId ??
+      nestedData?.operation_id ??
+      nestedData?.operationId ??
+      nestedData?.operation_ref ??
+      nestedData?.booking_id ??
+      nestedData?.bookingId ??
+      nestedData?.order_id ??
+      nestedData?.orderId ??
+      nestedData?.case_id ??
+      nestedData?.caseId ??
+      nestedData?.confirmation_id ??
+      nestedData?.confirmationId ??
+      nestedData?.handoff_id ??
+      nestedData?.handoffId ??
+      nestedData?.callback_id ??
+      nestedData?.callbackId ??
+      payload?.operationId ??
+      payload?.operation_id ??
+      payload?.bookingId ??
+      payload?.booking_id ??
+      payload?.caseId ??
+      payload?.case_id;
     if (typeof receiptId === "string" && receiptId.length > 0) {
       hasReceipt = true;
       receiptHash = hashOpaqueId(receiptId);
@@ -135,14 +281,12 @@ export function projectToolExecutionObservation({
   }
 
   return {
-    kind: "tool_execution",
-    tool_name: toolName,
+    ...reqMeta,
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),
     outcome,
+    ...(errorCode ? { error_code: errorCode } : {}),
     has_receipt: hasReceipt,
-    ...(sessionId ? { session_sha256: hashOpaqueId(sessionId) } : {}),
-    ...(callIdHash ? { call_id_sha256: callIdHash } : {}),
     ...(receiptHash ? { receipt_sha256: receiptHash } : {}),
   };
 }
@@ -164,7 +308,8 @@ export function computeBoundaryDelayMs(faultProfile, observation) {
   if (faultProfile.mode === "va_r05_late_terminal") {
     if (
       observation.tool_name === "get_operation_status" &&
-      observation.outcome !== "accepted"
+      observation.outcome !== "accepted" &&
+      observation.outcome !== "pending"
     ) {
       return Math.max(250, faultProfile.lateTerminalDelayMs ?? 1200);
     }
@@ -200,128 +345,248 @@ export function evaluateUpstreamShaMatch({
 }
 
 /**
- * Starts a transparent loopback-only HTTP proxy in front of the real dev API
- * inside the Cloud Run Job. Forwards Authorization headers untouched without
- * ever logging or storing them, preserves exact upstream response bytes, and
- * emits only allowlisted observations.
+ * Pure, socket-free core for the transparent Voice API observer proxy.
+ * Supports per-case tagging (`setActiveCase`), request-start observation
+ * (`onRequest`), response observation (`onObservation`), boundary-only response
+ * delays (`faultProfile`), and idle draining (`waitForIdle`).
  */
-export async function startApiObserverProxy({
+export function createApiObserverCore({
   upstreamBaseUrl,
   expectedCandidateSha,
   requireExactShaMatch = true,
   faultProfile = null,
+  onRequest = () => {},
   onObservation = () => {},
   onBeforeDelayedResponse = null,
+  fetchImpl = fetch,
 }) {
   const upstreamOrigin = new URL(upstreamBaseUrl);
   const observations = [];
   let shaMismatchDetected = false;
   let lastObservedApiSha = "absent_or_invalid";
+  let activeCaseId = null;
+  let activeFaultProfile = faultProfile;
+  let activeOnBeforeDelayed = onBeforeDelayedResponse;
+  let inFlightCount = 0;
+  const idleWaiters = new Set();
+
+  function notifyIfIdle() {
+    if (inFlightCount > 0) return;
+    for (const resolve of idleWaiters) resolve();
+    idleWaiters.clear();
+  }
+
+  async function handleRequest({
+    method,
+    url,
+    headers = {},
+    body = Buffer.alloc(0),
+  }) {
+    inFlightCount += 1;
+    const requestCaseId = activeCaseId;
+    const requestFaultProfile = activeFaultProfile;
+    const requestOnBeforeDelayed = activeOnBeforeDelayed;
+    const startedAt = Date.now();
+
+    try {
+      const urlObj = new URL(url ?? "/", "http://127.0.0.1");
+      const targetUrl = new URL(
+        `${urlObj.pathname}${urlObj.search}`,
+        upstreamOrigin,
+      );
+      const classification = classifyVoiceApiEndpoint(method, urlObj.pathname);
+      const reqBody = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
+      const reqBodyText = reqBody.toString("utf8");
+
+      const reqMeta =
+        classification.kind === "tool_execution"
+          ? projectToolExecutionRequest({
+              requestBodyText: reqBodyText,
+              sessionId: classification.session_id,
+              caseId: requestCaseId,
+            })
+          : {
+              kind: classification.kind,
+              ...(typeof requestCaseId === "string" && requestCaseId.length > 0
+                ? { case_id: requestCaseId }
+                : {}),
+              ...(classification.session_id
+                ? { session_sha256: hashOpaqueId(classification.session_id) }
+                : {}),
+            };
+      onRequest(reqMeta);
+
+      // Forward headers untouched (including real OIDC Authorization), dropping hop-by-hop headers.
+      const forwardHeaders = {};
+      for (const [key, val] of Object.entries(headers)) {
+        const lower = key.toLowerCase();
+        if (
+          lower === "host" ||
+          lower === "connection" ||
+          lower === "content-length"
+        ) {
+          continue;
+        }
+        if (val !== undefined) forwardHeaders[key] = val;
+      }
+
+      let upstreamRes;
+      try {
+        upstreamRes = await fetchImpl(targetUrl, {
+          method,
+          headers: forwardHeaders,
+          body: method === "GET" || method === "HEAD" ? undefined : reqBody,
+          redirect: "manual",
+        });
+      } catch {
+        return {
+          statusCode: 502,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({ error: "upstream_api_unreachable" }),
+          ),
+        };
+      }
+
+      const resBytes = Buffer.from(await upstreamRes.arrayBuffer());
+      const elapsedMs = Date.now() - startedAt;
+
+      const headerSha = upstreamRes.headers.get("x-drts-candidate-sha");
+      const shaCheck = evaluateUpstreamShaMatch({
+        expectedCandidateSha,
+        observedHeaderSha: headerSha,
+        requireExactMatch: requireExactShaMatch,
+      });
+      if (shaCheck.observed_sha !== "absent_or_invalid") {
+        lastObservedApiSha = shaCheck.observed_sha;
+      }
+      if (!shaCheck.ok) {
+        shaMismatchDetected = true;
+        return {
+          statusCode: 503,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({ error: "api_candidate_sha_mismatch" }),
+          ),
+        };
+      }
+
+      const obs =
+        classification.kind === "tool_execution"
+          ? projectToolExecutionObservation({
+              requestBodyText: reqBodyText,
+              responseBodyText: resBytes.toString("utf8"),
+              statusCode: upstreamRes.status,
+              elapsedMs,
+              sessionId: classification.session_id,
+              caseId: requestCaseId,
+            })
+          : {
+              kind: classification.kind,
+              ...(typeof requestCaseId === "string" && requestCaseId.length > 0
+                ? { case_id: requestCaseId }
+                : {}),
+              status_code: upstreamRes.status,
+              elapsed_ms: elapsedMs,
+              ...(classification.session_id
+                ? { session_sha256: hashOpaqueId(classification.session_id) }
+                : {}),
+            };
+
+      const delayMs = computeBoundaryDelayMs(requestFaultProfile, obs);
+      if (delayMs > 0) {
+        obs.boundary_delay_ms = delayMs;
+        if (typeof requestOnBeforeDelayed === "function") {
+          await requestOnBeforeDelayed(obs);
+        }
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+
+      observations.push(obs);
+      onObservation(obs);
+
+      const responseHeaders = {};
+      upstreamRes.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower === "transfer-encoding" || lower === "content-length") return;
+        responseHeaders[key] = value;
+      });
+      responseHeaders["content-length"] = String(resBytes.byteLength);
+
+      return {
+        statusCode: upstreamRes.status,
+        headers: responseHeaders,
+        body: resBytes,
+      };
+    } finally {
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      notifyIfIdle();
+    }
+  }
+
+  return {
+    handleRequest,
+    setActiveCase(
+      caseId,
+      {
+        faultProfile: nextFaultProfile = null,
+        onBeforeDelayedResponse: nextHook = null,
+      } = {},
+    ) {
+      activeCaseId =
+        typeof caseId === "string" && caseId.length > 0 ? caseId : null;
+      activeFaultProfile = nextFaultProfile;
+      activeOnBeforeDelayed = nextHook;
+    },
+    getActiveCase: () => activeCaseId,
+    async waitForIdle(timeoutMs = 5_000) {
+      if (inFlightCount === 0) return;
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          idleWaiters.delete(done);
+          resolve();
+        }, timeoutMs);
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        idleWaiters.add(done);
+      });
+    },
+    getObservations: () => [...observations],
+    getShaStatus: () => ({
+      sha_mismatch_detected: shaMismatchDetected,
+      last_observed_api_sha: lastObservedApiSha,
+    }),
+  };
+}
+
+/**
+ * Starts a transparent loopback-only HTTP proxy in front of the real dev API
+ * inside the Cloud Run Job. Forwards Authorization headers untouched without
+ * ever logging or storing them, preserves exact upstream response bytes, and
+ * emits only allowlisted observations.
+ */
+export async function startApiObserverProxy(options) {
+  const core = createApiObserverCore(options);
 
   const server = createServer(async (req, res) => {
-    const startedAt = Date.now();
-    const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
-    const targetUrl = new URL(
-      `${urlObj.pathname}${urlObj.search}`,
-      upstreamOrigin,
-    );
-    const classification = classifyVoiceApiEndpoint(
-      req.method,
-      urlObj.pathname,
-    );
-
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const reqBody = Buffer.concat(chunks);
 
-    // Forward headers untouched (including real OIDC Authorization), dropping hop-by-hop headers.
-    const forwardHeaders = {};
-    for (const [key, val] of Object.entries(req.headers)) {
-      const lower = key.toLowerCase();
-      if (
-        lower === "host" ||
-        lower === "connection" ||
-        lower === "content-length"
-      ) {
-        continue;
-      }
-      if (val !== undefined) forwardHeaders[key] = val;
-    }
-
-    let upstreamRes;
-    try {
-      upstreamRes = await fetch(targetUrl, {
-        method: req.method,
-        headers: forwardHeaders,
-        body:
-          req.method === "GET" || req.method === "HEAD" ? undefined : reqBody,
-        redirect: "manual",
-      });
-    } catch {
-      res.statusCode = 502;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "upstream_api_unreachable" }));
-      return;
-    }
-
-    const resBytes = Buffer.from(await upstreamRes.arrayBuffer());
-    const elapsedMs = Date.now() - startedAt;
-
-    const headerSha = upstreamRes.headers.get("x-drts-candidate-sha");
-    const shaCheck = evaluateUpstreamShaMatch({
-      expectedCandidateSha,
-      observedHeaderSha: headerSha,
-      requireExactMatch: requireExactShaMatch,
+    const result = await core.handleRequest({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      body: reqBody,
     });
-    if (shaCheck.observed_sha !== "absent_or_invalid") {
-      lastObservedApiSha = shaCheck.observed_sha;
-    }
-    if (!shaCheck.ok) {
-      shaMismatchDetected = true;
-      res.statusCode = 503;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "api_candidate_sha_mismatch" }));
-      return;
-    }
 
-    const obs =
-      classification.kind === "tool_execution"
-        ? projectToolExecutionObservation({
-            requestBodyText: reqBody.toString("utf8"),
-            responseBodyText: resBytes.toString("utf8"),
-            statusCode: upstreamRes.status,
-            elapsedMs,
-            sessionId: classification.session_id,
-          })
-        : {
-            kind: classification.kind,
-            status_code: upstreamRes.status,
-            elapsed_ms: elapsedMs,
-            ...(classification.session_id
-              ? { session_sha256: hashOpaqueId(classification.session_id) }
-              : {}),
-          };
-
-    const delayMs = computeBoundaryDelayMs(faultProfile, obs);
-    if (delayMs > 0) {
-      obs.boundary_delay_ms = delayMs;
-      if (typeof onBeforeDelayedResponse === "function") {
-        await onBeforeDelayedResponse(obs);
-      }
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-
-    observations.push(obs);
-    onObservation(obs);
-
-    res.statusCode = upstreamRes.status;
-    upstreamRes.headers.forEach((value, key) => {
-      const lower = key.toLowerCase();
-      if (lower === "transfer-encoding" || lower === "content-length") return;
+    res.statusCode = result.statusCode;
+    for (const [key, value] of Object.entries(result.headers)) {
       res.setHeader(key, value);
-    });
-    res.setHeader("content-length", String(resBytes.byteLength));
-    res.end(resBytes);
+    }
+    res.end(result.body);
   });
 
   await new Promise((resolve, reject) => {
@@ -334,11 +599,11 @@ export async function startApiObserverProxy({
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
-    getObservations: () => [...observations],
-    getShaStatus: () => ({
-      sha_mismatch_detected: shaMismatchDetected,
-      last_observed_api_sha: lastObservedApiSha,
-    }),
+    setActiveCase: core.setActiveCase,
+    getActiveCase: core.getActiveCase,
+    waitForIdle: core.waitForIdle,
+    getObservations: core.getObservations,
+    getShaStatus: core.getShaStatus,
     async close() {
       await new Promise((resolve) => server.close(() => resolve()));
     },

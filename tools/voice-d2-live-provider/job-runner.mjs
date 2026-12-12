@@ -2,14 +2,10 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import {
-  parseDispatchInputs,
-  validateEvidenceEvent,
-} from "./offline-contract.mjs";
+import { parseDispatchInputs } from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
   formatSafeStructuredLog,
-  hashOpaqueId,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "./budget-and-privacy.mjs";
@@ -26,6 +22,7 @@ import {
   evaluateUpstreamShaMatch,
   startApiObserverProxy,
 } from "./api-observer-proxy.mjs";
+import { createLiveObservationBridge } from "./live-observation-bridge.mjs";
 import { evaluateAllCases } from "./scenario-evaluator.mjs";
 import {
   SYNTHETIC_AUDIO_CATALOG_VERSION,
@@ -301,16 +298,10 @@ async function runJob() {
   const negativeConfigCheck =
     await runNegativeConfigSubprocessCheck(workerEntrypoint);
 
-  const timeline = [];
-  const apiObservations = [];
-  const mediaAudioSummaries = {};
+  const bridge = createLiveObservationBridge({ startedAtMs });
   const fixtureStatus = {};
   let executedSyntheticCalls = 0;
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
-
-  const recordEvent = (rawEvent) => {
-    timeline.push(validateEvidenceEvent(rawEvent));
-  };
 
   if (!budgetReservation.ok) {
     defaultNotRunReason = budgetReservation.reason;
@@ -343,11 +334,23 @@ async function runJob() {
         carrierEndpointName: carrierEndpoint,
         negotiatedFormat: "ulaw",
       });
+      ariServer.core.on("observation", (ariObs) =>
+        bridge.onAriObservation(ariObs),
+      );
+      ariServer.core.on("outbound_audio", (payload) =>
+        bridge.onAriOutboundAudio(payload),
+      );
+      let ariWsConnected = false;
+      ariServer.core.on("ari_ws_connected", () => {
+        ariWsConnected = true;
+      });
+
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
         expectedCandidateSha: inputs.candidate_sha,
         requireExactShaMatch: true,
-        onObservation: (obs) => apiObservations.push(obs),
+        onRequest: (reqMeta) => bridge.onApiRequest(reqMeta),
+        onObservation: (obs) => bridge.onApiObservation(obs),
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
@@ -394,47 +397,142 @@ async function runJob() {
           }
           await new Promise((r) => setTimeout(r, 250));
         }
+        if (workerReady && !ariWsConnected) {
+          const ariDeadline = Date.now() + 5_000;
+          while (
+            !ariWsConnected &&
+            Date.now() < ariDeadline &&
+            workerChild.exitCode === null
+          ) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        }
 
         if (workerReady) {
+          bridge.onWorkerStarted({
+            selectedCases: inputs.cases,
+            negativeConfigCheck,
+          });
           const ttsToken = await fetchMetadataAccessTokenForTts().catch(
             () => null,
           );
           const sessionBudgetCap = EXECUTION_ENVELOPE.maxTotalProviderSessions;
           let sessionsUsed = 0;
 
-          for (const caseId of inputs.cases) {
+          // Execute non-VA-A01 cases first so VA-A01 can share the formal
+          // main() boot/session trace without burning a 9th paid session when
+          // all 8 cases are dispatched together, while still running a real
+          // standalone session when VA-A01 is dispatched alone.
+          const orderedCases = [
+            ...inputs.cases.filter((id) => id !== "VA-A01"),
+            ...inputs.cases.filter((id) => id === "VA-A01"),
+          ];
+
+          for (const caseId of orderedCases) {
             if (caseId === "VA-R01" && provider === "gemini_live") {
               // Protocol has no arguments-delta; do not waste a paid session.
               continue;
             }
+            if (caseId === "VA-A01") {
+              bridge.finalizeVaA01SharedBoot({ selectedCases: inputs.cases });
+              if (bridge.hasSessionOpened("VA-A01")) {
+                continue;
+              }
+            }
             if (sessionsUsed >= sessionBudgetCap) break;
 
-            recordEvent({
-              case_id: caseId,
-              event_type: "worker_started",
-              elapsed_ms: Date.now() - startedAtMs,
-            });
+            bridge.beginCase(caseId);
 
             const utterance = SYNTHETIC_UTTERANCES[caseId];
             if (!utterance || !ttsToken) {
               fixtureStatus[caseId] = "fixture_unavailable";
+              bridge.endCase(caseId);
               continue;
             }
 
             let synth;
+            let bargeInSynth = null;
             try {
               synth = await synthesizeUtteranceViaCloudTts({
                 text: utterance.text,
                 languageCode: utterance.language_code,
                 accessToken: ttsToken,
               });
+              if (caseId === "VA-R05" && utterance.barge_in_text) {
+                const maxFrames = Math.floor(
+                  (EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
+                    1000) /
+                    20,
+                );
+                const remainingFrames = Math.max(
+                  0,
+                  maxFrames - synth.frames.length,
+                );
+                if (remainingFrames > 0) {
+                  const rawBarge = await synthesizeUtteranceViaCloudTts({
+                    text: utterance.barge_in_text,
+                    languageCode: utterance.language_code,
+                    accessToken: ttsToken,
+                  });
+                  bargeInSynth = {
+                    ...rawBarge,
+                    frames: rawBarge.frames.slice(0, remainingFrames),
+                  };
+                }
+              }
             } catch {
               fixtureStatus[caseId] = "fixture_unavailable";
+              bridge.endCase(caseId);
               continue;
             }
 
             sessionsUsed += 1;
             executedSyntheticCalls += 1;
+
+            let activeConnectionId = null;
+            let bargeInSent = false;
+            const triggerBargeInOnce = async () => {
+              if (
+                bargeInSent ||
+                !activeConnectionId ||
+                !bargeInSynth ||
+                bargeInSynth.frames.length === 0
+              ) {
+                return;
+              }
+              bargeInSent = true;
+              bridge.onCallerBargeInSent({
+                caseId,
+                connectionId: activeConnectionId,
+              });
+              await ariServer
+                .sendSyntheticAudioFrames(
+                  activeConnectionId,
+                  bargeInSynth.frames,
+                  20,
+                )
+                .catch(() => undefined);
+            };
+
+            const faultProfile =
+              caseId === "VA-R03"
+                ? {
+                    mode: "va_r03_reverse_order",
+                    slowToolDelayMs: 450,
+                    fastToolDelayMs: 60,
+                  }
+                : caseId === "VA-R05"
+                  ? {
+                      mode: "va_r05_late_terminal",
+                      lateTerminalDelayMs: 1200,
+                    }
+                  : null;
+
+            apiProxy.setActiveCase(caseId, {
+              faultProfile,
+              onBeforeDelayedResponse:
+                caseId === "VA-R05" ? triggerBargeInOnce : null,
+            });
 
             const mediaConnected = new Promise((resolve, reject) => {
               const timer = setTimeout(
@@ -454,47 +552,49 @@ async function runJob() {
 
             try {
               const connectionId = await mediaConnected;
-              recordEvent({
-                case_id: caseId,
-                event_type: "session_opened",
-                elapsed_ms: Date.now() - startedAtMs,
-                correlation_sha256: hashOpaqueId(connectionId),
-                generation: 1,
-              });
+              activeConnectionId = connectionId;
+              bridge.onMediaConnected({ caseId, connectionId });
               await ariServer.sendSyntheticAudioFrames(
                 connectionId,
                 synth.frames,
                 20,
               );
-              // Allow bounded provider response window (<= 15s within 60s per-case cap).
-              await new Promise((r) => setTimeout(r, 8_000));
+
+              // Bounded provider response window (<= 12s within 60s per-case cap).
+              if (caseId === "VA-R05") {
+                const waitEnd = Date.now() + 12_000;
+                while (Date.now() < waitEnd) {
+                  if (bridge.hasOperationAccepted("VA-R05") && !bargeInSent) {
+                    await new Promise((r) => setTimeout(r, 1_500));
+                    await triggerBargeInOnce();
+                  }
+                  await new Promise((r) => setTimeout(r, 250));
+                }
+              } else {
+                await new Promise((r) => setTimeout(r, 8_000));
+              }
+
               const audioSummary =
                 ariServer.core.getMediaAudioSummary(connectionId);
               if (audioSummary) {
-                mediaAudioSummaries[caseId] = {
-                  ...audioSummary,
-                  utterance_provenance: getUtteranceProvenance(caseId),
-                };
-                if (audioSummary.outbound_audible) {
-                  recordEvent({
-                    case_id: caseId,
-                    event_type: "audio_output_observed",
-                    elapsed_ms: Date.now() - startedAtMs,
-                    correlation_sha256: audioSummary.outbound_sha256,
-                  });
-                }
+                bridge.onMediaSummary({
+                  caseId,
+                  audioSummary,
+                  utteranceProvenance: getUtteranceProvenance(caseId),
+                });
               }
             } catch {
               // Admission or media attach failed; recorded honestly via lack of events.
             } finally {
               ariServer.core.hangupSyntheticCall(channelId);
-              recordEvent({
-                case_id: caseId,
-                event_type: "session_closed",
-                elapsed_ms: Date.now() - startedAtMs,
-              });
+              await apiProxy.waitForIdle(2_000);
+              apiProxy.setActiveCase(null);
+              bridge.onSessionClosed({ caseId });
+              bridge.endCase(caseId);
             }
           }
+
+          bridge.finalizeVaA01SharedBoot({ selectedCases: inputs.cases });
         }
       } finally {
         workerChild.kill("SIGTERM");
@@ -503,6 +603,8 @@ async function runJob() {
       }
     }
   }
+
+  const { timeline, apiObservations, mediaAudioSummaries } = bridge.getState();
 
   const evaluatedCases =
     inputs.dry_run || !budgetReservation.ok

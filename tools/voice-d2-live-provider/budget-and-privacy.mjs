@@ -134,6 +134,8 @@ export function reserveRunBudget({
   }
 
   // Live provider session count: VA-R06 counts as 2 sessions (initial + reconnect).
+  // VA-A01 shares the formal main() boot/session trace when combined with other
+  // live-session cases, or consumes 1 session when dispatched standalone.
   const liveSessionCaseIds = new Set([
     "VA-R01",
     "VA-R03",
@@ -147,6 +149,9 @@ export function reserveRunBudget({
   for (const caseId of cases) {
     if (!liveSessionCaseIds.has(caseId)) continue;
     plannedSessions += caseId === "VA-R06" ? 2 : 1;
+  }
+  if (plannedSessions === 0 && cases.includes("VA-A01")) {
+    plannedSessions = 1;
   }
 
   if (plannedSessions > EXECUTION_ENVELOPE.maxTotalProviderSessions) {

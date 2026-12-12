@@ -9,6 +9,16 @@ export const SYNTHETIC_AUDIO_LICENSE =
 // scheduler, and composition verification. NEVER counted toward F14 human audio
 // strata or real PSTN telephony evidence.
 export const SYNTHETIC_UTTERANCES = Object.freeze({
+  "VA-A01": Object.freeze({
+    case_id: "VA-A01",
+    language_code: "cmn-TW",
+    text: "你好，我想確認語音客服已經正常接通。",
+  }),
+  "VA-A02": Object.freeze({
+    case_id: "VA-A02",
+    language_code: "cmn-TW",
+    text: "你好，請問你們的預約服務時間與取消政策是什麼？",
+  }),
   "VA-R03": Object.freeze({
     case_id: "VA-R03",
     language_code: "cmn-TW",
