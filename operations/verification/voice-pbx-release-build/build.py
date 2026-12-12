@@ -113,17 +113,19 @@ def main():
     sysroot = args.sysroot.resolve(strict=True)
     pkgconfig = args.pkg_config.resolve(strict=True)
     inventory, packages = dependency_profile(sysroot)
-    uuid = Path('/lib/x86_64-linux-gnu/libuuid.so.1').resolve(strict=True)
-    if digest(uuid) != LOCK['hostLibrarySha256']['libuuid.so.1']:
-        raise ValueError('Unpinned host libuuid.so.1')
+    host_libraries = {name: (Path('/lib/x86_64-linux-gnu') / name).resolve(strict=True)
+                      for name in LOCK['hostLibrarySha256']}
+    for name, file in host_libraries.items():
+        if digest(file) != LOCK['hostLibrarySha256'][name]:
+            raise ValueError('Unpinned host library: ' + name)
     args.work.mkdir()
-    # The reused header sysroot has a dangling libuuid.so development link.
-    # Give only that library a private, pinned shared-link alias, so -luuid
-    # cannot silently fall back to the sysroot's non-PIC static archive.
+    # The reused header sysroot has dangling development library links.
+    # Private pinned shared aliases prevent silent static archive fallback.
     # Never repair/mutate the shared dependency sysroot in place.
     link_overlay = args.work / 'link-libs'
     link_overlay.mkdir()
-    (link_overlay / 'libuuid.so').symlink_to(uuid)
+    for alias, name in LOCK['hostLinkAliases'].items():
+        (link_overlay / alias).symlink_to(host_libraries[name])
     env = {k: v for k, v in os.environ.items() if k not in
            {"MAKEFLAGS", "MFLAGS", "LD_PRELOAD", "LD_LIBRARY_PATH", "CFLAGS", "CPPFLAGS", "LDFLAGS"}}
     env.update({"LC_ALL": "C", "TZ": "UTC", "SOURCE_DATE_EPOCH": "1797033600", "ZERO_AR_DATE": "1"})
@@ -144,7 +146,7 @@ def main():
                 "sysroot": str(sysroot), "pkgConfig": identity(pkgconfig), "jobs": args.jobs,
                 "environment": {k: env[k] for k in ("LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE")},
                 "catalog": catalogs, "hostPackages": packages, "invocation": sys.argv,
-                "hostLibraries": [identity(uuid)],
+                "hostLibraries": [identity(p) for p in host_libraries.values()],
                 "runtimeExecuted": False, "hostInstall": False}
     (args.work / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
     # Inventory existing dependencies in place; no archive/sysroot copies.

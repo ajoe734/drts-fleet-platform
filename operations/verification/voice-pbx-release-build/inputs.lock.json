@@ -13,10 +13,23 @@
     "libc6-dev:amd64": "2.39-0ubuntu8.13",
     "libgcc-13-dev:amd64": "13.3.0-6ubuntu2~24.04.1",
     "linux-libc-dev:amd64": "6.8.0-155.155",
-    "make": "4.3-4.1build2"
+    "make": "4.3-4.1build2",
+    "libedit2:amd64": "3.1-20230828-1build1",
+    "libjansson4:amd64": "2.14-2build2",
+    "libmd0:amd64": "1.1.0-2build1.1",
+    "libsqlite3-0:amd64": "3.45.1-1ubuntu2.12",
+    "libssl3t64:amd64": "3.0.13-0ubuntu3.18",
+    "libtinfo6:amd64": "6.4+20240113-1ubuntu2.2"
   },
   "hostLibrarySha256": {
-    "libuuid.so.1": "1f948265b4fb93282cf6cc720a61779cf14a6a063d1e275564589f15dc0bd33b"
+    "libuuid.so.1": "1f948265b4fb93282cf6cc720a61779cf14a6a063d1e275564589f15dc0bd33b",
+    "libedit.so.2": "195c607216f8581dbf516346ed38f4c73500cac4b84e18eb0a4fd49931e4cd56",
+    "libtinfo.so.6": "e6089d7bb95eee5b545f3770dd69095b0bca47d26701cad145af429561d16306",
+    "libmd.so.0": "423e18586b6ea740f4465afd64f7a9a4cb7264ed979c8e7256f9085af5345fef",
+    "libssl.so.3": "4d1e02ad7927d724df5b3d59d6ec4f5a04e871fb74daf01c18d0714e2fafed2f",
+    "libcrypto.so.3": "2785b623b3867b92d9c996b65b475a2e7ea048fd62155b80db5fbc1ead88b05e",
+    "libjansson.so.4": "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26",
+    "libsqlite3.so.0": "fa6d79b17cd5245e288746e4de641e1b75bae90e56aa6287866030efb55a59ba"
   },
   "asterisk": {
     "version": "22.12.0",
@@ -34,5 +47,15 @@
     "revision": "fd08747fa6800b321d53e15feb34da12dc697dee",
     "url": "https://codeload.github.com/cisco/libsrtp/tar.gz/refs/tags/v2.6.0",
     "sha256": "bf641aa654861be10570bfc137d1441283822418e9757dc71ebb69a6cf84ea6b"
+  },
+  "hostLinkAliases": {
+    "libuuid.so": "libuuid.so.1",
+    "libedit.so": "libedit.so.2",
+    "libtinfo.so": "libtinfo.so.6",
+    "libmd.so": "libmd.so.0",
+    "libssl.so": "libssl.so.3",
+    "libcrypto.so": "libcrypto.so.3",
+    "libjansson.so": "libjansson.so.4",
+    "libsqlite3.so": "libsqlite3.so.0"
   }
 }
