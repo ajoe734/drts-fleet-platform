@@ -1,8 +1,45 @@
 # UV-PBX-LINKED-PACKAGE-20261212 evidence
 
-Owner: Codex2. Reviewer: Claude2. Evidence root on the build machine:
+Owner: Codex (reassigned from Codex2). Reviewer: Claude2. Evidence root on the build machine:
 `/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-linked-package-20261212`.
 This file follows the original task; no review candidate has yet been locked.
+
+## Codex continuation, 2026-12-12
+
+The assigned `codex/uv-pbx-linked-package-20261212` worktree initially contained
+only base `2ae74ce39`. The owner fast-forwarded the published Codex2 history
+through `326bfd48751e78eda4ad8c5401112f0bcb54b7c0`, preserving all five anchors,
+then pushed UUID-link repair `0dab2be6742d6b9c8d7e2935d295e354b0f69f12` normally.
+No previous candidate/PR existed. The prior build status below is historical:
+`persisted-build-1` failed its full build with exit 2; `independent-build-2`
+was interrupted during main-object compilation and has no successful stage.
+Neither is acceptance evidence.
+
+`uuid-link-probe/result.json` contains the minimal old/fixed commands and exits:
+linking a shared object with `-luuid` selected the sysroot's non-PIC `libuuid.a`
+and exited 1; `-l:libuuid.so.1` selected the host shared library and exited 0.
+The production fix instead supplies a private pinned shared-library alias
+before the sysroot in `-L` search order, leaving upstream source and shared
+dependencies intact. The lock now checks host `libuuid1:amd64` version and
+shared-library digest. `dependency-deb-identities.json` references all 14
+existing dependency debs by original path, package/version/architecture,
+digest and size, without copying the archives or sysroot.
+
+Fresh builds are `codex-build-1` and `codex-build-2` under the same evidence root,
+both from the README command with `--jobs 2`, outer timeout 3600s and each make
+timeout 1800s. Their `inputs.json` records the full actual invocation and
+`commands.jsonl` records each step's exit. Builds are still pending at this
+checkpoint; no linked-package pass or reproducibility is claimed.
+
+| Finding / acceptance | Code basis and change | Previous → current result | Commands / evidence | Unverified constraint |
+| --- | --- | --- | --- | --- |
+| Broken sysroot UUID development link | `build.py:main`, `inputs.lock.json`; private shared alias with pinned host bytes | Old shared-link probe exit 1 → fixed probe exit 0; full builds pending | `uuid-link-probe/result.json`, `codex-build-{1,2}/commands.jsonl` | Await full daemon/module linking |
+| Catalog/strong-import/SONAME rejection coverage | `RealStagedPackageTests`; mutate actual staged files, restore bytes in `finally` | New probes added; execution pending full stage | `test_elf_verifier.py` | Fixture-only pass cannot validate real stage |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | Existing build/verify/check/package entry points | Prior first build failed and second interrupted → two fresh builds pending | `codex-build-{1,2}` | Await real ELF, negative probes and archive digest comparison |
+| `independent_same_sha_ci_dev_merge` | Assigned reviewer Claude2; candidate lifecycle | Pending; pushed checkpoint is not a candidate | Candidate/PR evidence to follow | Independent review, CI and merge required |
+
+Scoped fixture-only Vitest exited 0 again at 00:58:42 UTC. Real-stage tests were
+explicitly skipped in that run. No Asterisk executable or loader was invoked.
 
 ## Provenance and recovery
 

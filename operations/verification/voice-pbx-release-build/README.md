@@ -27,6 +27,11 @@ wrapper runs pkgconf against that sysroot, not an Asterisk artifact. Each build
 records the wrapper's digest, every sysroot file's digest/size, source identities,
 toolchain versions, full argv, logs, and command exit codes. A fresh work directory
 is mandatory. Archives and the shared sysroot are referenced in place, not copied.
+The sysroot's dangling `libuuid.so` development link is bypassed through a
+private `WORK/link-libs/libuuid.so` alias to the host's shared `libuuid.so.1`.
+Its package version and SHA256 are pinned in the lock and checked before build;
+the shared sysroot is never modified. This prevents `-luuid` from selecting its
+non-PIC static archive when linking `libasteriskpj.so.2`.
 
 Machine-specific paths and current results are in [EVIDENCE.md](EVIDENCE.md).
 The build is reproducible within this dependency/toolchain profile, not across
@@ -100,6 +105,8 @@ The Python suite first compiles small ELF inspector fixtures. With
 the real staged build and removes each required module in turn, rejects source
 text substituted for a module, and rejects changed daemon/PJ/SRTP versions,
 module ABI, ELF machine, DT_NEEDED, symbol version and patched daemon export.
+It also rejects a changed catalog, unresolved strong module import and changed
+dependency SONAME.
 Without those variables, full-build tests are explicitly skipped; a fixture-only
 Vitest pass does not satisfy the linked-package acceptance.
 

@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "operations/verification/voice-pbx-release-build"))
-from build import catalog, digest
+from build import SOURCE_PATHS, catalog, digest
 from verify import Elf, Invalid, verify
 
 
@@ -194,6 +194,21 @@ class RealStagedPackageTests(unittest.TestCase):
     def test_missing_patched_daemon_export(self):
         self.reject_edit(self.stage / "opt/drts-pbx/sbin/asterisk", b"ast_drts_carrier_write_swap\x00",
                          b"bad_drts_carrier_write_swap\x00", "Missing daemon exports")
+
+    def test_catalog_cannot_be_replaced_to_hide_missing_modules(self):
+        self.reject_edit(self.snapshot / SOURCE_PATHS[1], b'"res_pjsip.so"', b'"bad_pjsip.so"',
+                         "Snapshot differs from reviewed manifest/catalog")
+
+    def test_unresolved_strong_module_import(self):
+        elf = Elf(self.moddir / "chan_pjsip.so")
+        symbol = next(s for s in elf.dynamic_symbols if s["name"].startswith("ast_")
+                      and not s["index"] and s["bind"] == 1 and not s["versionFile"])
+        old = symbol["name"].encode() + b"\x00"
+        self.reject_edit(elf.path, old, b"bad_" + old[4:], "Undefined strong symbols")
+
+    def test_dependency_soname_mismatch(self):
+        self.reject_edit(self.stage / "opt/drts-pbx/lib/libasteriskpj.so.2",
+                         b"libasteriskpj.so.2\x00", b"badasteriskpj.so.2\x00", "Dependency SONAME mismatch")
 
     def test_z_artifacts_restored_and_still_verify(self):
         self.inspect()
