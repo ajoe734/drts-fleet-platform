@@ -100,7 +100,10 @@ describe.skipIf(!connectionString)(
     const admin = new Pool({ connectionString });
     let pool: InstanceType<typeof Pool>;
     let created = false;
-    const scopeIds = new Map<string, string>();
+    const sessionScopes = new Map<
+      string,
+      { scopeId: string; brandId: string; lineId: string; profileId: string }
+    >();
 
     const database = {
       isEnabled: () => true,
@@ -206,6 +209,7 @@ describe.skipIf(!connectionString)(
       const voiceSessionId = randomUUID();
       const callId = `call_${randomUUID()}`;
       const scopeId = randomUUID();
+      const brandId = `brand_${scopeId}`;
       const lineId = randomUUID();
       const profileId = randomUUID();
       const taskRef = `task_${randomUUID()}`;
@@ -218,9 +222,10 @@ describe.skipIf(!connectionString)(
       );
       await pool.query(
         `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,version,runtime_mapping)
-         VALUES ($1,'brand_test','test',7,$2::jsonb)`,
+         VALUES ($1,$2,'test',7,$3::jsonb)`,
         [
           scopeId,
+          brandId,
           JSON.stringify({
             runtimeProfileCode: "ordinary_taxi",
             serviceProductCode: "taxi_realtime",
@@ -229,8 +234,8 @@ describe.skipIf(!connectionString)(
       );
       await pool.query(
         `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
-         VALUES ($1,'acct_test',$2,'brand_test','test')`,
-        [lineId, callId],
+         VALUES ($1,'acct_test',$2,$3,'test')`,
+        [lineId, callId, brandId],
       );
       await pool.query(
         "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
@@ -241,7 +246,7 @@ describe.skipIf(!connectionString)(
           voice_session_id,call_id,provider_account_id,provider_call_id,resource_scope_id,
           line_binding_id,route_profile_id,route_profile_version,dialog_state,media_state,
           lease_epoch
-         ) VALUES ($1,$2,'acct_test',$2,$3,$4,$5,1,'active','active',1)`,
+         ) VALUES ($1,$2,'acct_test',$2,$3,$4,$5,1,'collecting','active',1)`,
         [voiceSessionId, callId, scopeId, lineId, profileId],
       );
 
@@ -289,7 +294,12 @@ describe.skipIf(!connectionString)(
         );
       }
 
-      scopeIds.set(voiceSessionId, scopeId);
+      sessionScopes.set(voiceSessionId, {
+        scopeId,
+        brandId,
+        lineId,
+        profileId,
+      });
       return { voiceSessionId, scopeId, callId, pickupRef, dropoffRef };
     }
 
@@ -298,12 +308,13 @@ describe.skipIf(!connectionString)(
       executionRef: string,
       authorizedOrderIds: string[] = [],
     ) {
+      const scope = sessionScopes.get(voiceSessionId)!;
       return {
         claims: {
           voiceSessionId,
-          resourceScopeId: scopeIds.get(voiceSessionId)!,
-          lineBindingId: "line_1",
-          routeProfileId: "route_1",
+          resourceScopeId: scope.scopeId,
+          lineBindingId: scope.lineId,
+          routeProfileId: scope.profileId,
           routeProfileVersion: 1,
           leaseEpoch: 1,
           servicePrincipalId: "ai-principal-test",
@@ -325,8 +336,8 @@ describe.skipIf(!connectionString)(
         authorizedOrderIds,
         signal: new AbortController().signal,
         verifiedCallScope: {
-          lineBindingId: "line_1",
-          resourceScope: { brandId: "brand_test", runtimeMapping: {} },
+          lineBindingId: scope.lineId,
+          resourceScope: { brandId: scope.brandId, runtimeMapping: {} },
         },
       };
     }
@@ -412,7 +423,14 @@ describe.skipIf(!connectionString)(
       );
       expect(result.outcome).toBe("ok");
       expect(result.data.receipt_status).toBe("succeeded");
-      return String(result.data.booking_ref);
+      const orderId = String(result.data.booking_ref);
+      const persisted = await owned.getOrderForRead(orderId);
+      expect(persisted.approvalState).toBe("not_required");
+      expect(persisted.approvalRequestIds).toEqual([]);
+      expect(persisted.recordingId).toBeNull();
+      expect(persisted.complianceFlags).toContain("recording_pending");
+      expect(persisted.complianceFlags).not.toContain("recording_bound");
+      return orderId;
     }
     async function change(
       ports: VoiceDomainToolPorts,

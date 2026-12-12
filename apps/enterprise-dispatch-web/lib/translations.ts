@@ -77,6 +77,45 @@ const en = {
   "shell.embed.title": "Enterprise Dispatch",
   "shell.embed.subtitle": "{tenant} · Enterprise App",
   "shell.embed.status": "embedded in {tenant} app",
+  "shell.embed.unknownHost": "unknown-host",
+  "shell.tenant.unknown": "Unknown organization",
+  "shell.tenant.error": "Organization unavailable",
+  "shell.user.unknown": "Unknown user",
+  "shell.user.unauthenticated": "Not signed in",
+  "shell.user.unauthenticatedSub": "Sign in required",
+  "shell.user.error": "Identity unavailable",
+  "shell.user.errorSub": "Please retry",
+  "shell.role.unknown": "Role unavailable",
+  "shell.role.tenant_admin": "Tenant admin",
+  "shell.role.tenant_ops_admin": "Operations admin",
+  "shell.role.tenant_finance_admin": "Finance admin",
+  "shell.role.tenant_approver": "Approver",
+  "shell.role.tenant_requester": "Requester",
+  "shell.role.tenant_viewer": "Viewer",
+  "shell.role.tenant_user": "Member",
+  "shell.quota.usedOfLimit": "{used} / {limit} rides",
+  "shell.quota.usedUnlimited": "{used} rides (no limit)",
+  "shell.quota.bookingsCount": "{used} bookings",
+  "shell.quota.unavailable": "Unavailable",
+  "shell.quota.error": "Quota error",
+  "home.greeting.tenantOnly": "{tenant}",
+  "home.policy.quotaLimit": "Monthly quota: {used} of {limit} rides used ({period}).",
+  "home.policy.quotaUnlimited":
+    "Monthly usage: {used} rides recorded ({period}); no monthly ride cap is set.",
+  "home.policy.quotaUnavailable":
+    "Monthly quota details are currently unavailable from the tenant quota API.",
+  "home.policy.costCenterRequired":
+    "Every ride must be assigned to an active cost center.",
+  "home.policy.costCenterWarnings":
+    "{count} cost center(s) currently have quota warnings.",
+  "home.policy.enforcement.warn_only": "Over-limit policy: warning only.",
+  "home.policy.enforcement.require_approval":
+    "Over-limit policy: manager approval required.",
+  "home.policy.enforcement.hard_block":
+    "Over-limit policy: bookings blocked when limit is reached.",
+  "home.policy.supportEmail": "Tenant billing & support contact: {email}",
+  "home.policy.supportUnavailable":
+    "Contact your organization's dispatch administrator or open Help.",
   "home.title": "Hi, {name}, where are you headed?",
   "home.subtitle":
     "{tenant} · Create enterprise dispatch requests for yourself or coworkers, with cost-center routing and approval when over limit.",
@@ -865,6 +904,41 @@ const zh: Record<TranslationKey, string> = {
   "shell.embed.title": "企業派車",
   "shell.embed.subtitle": "{tenant} · 企業 App",
   "shell.embed.status": "· 內嵌於 {tenant} app",
+  "shell.embed.unknownHost": "未知宿主",
+  "shell.tenant.unknown": "未知企業",
+  "shell.tenant.error": "企業資料讀取失敗",
+  "shell.user.unknown": "未知使用者",
+  "shell.user.unauthenticated": "未登入",
+  "shell.user.unauthenticatedSub": "請先登入",
+  "shell.user.error": "身分讀取失敗",
+  "shell.user.errorSub": "請稍後重試",
+  "shell.role.unknown": "未知角色",
+  "shell.role.tenant_admin": "企業管理員",
+  "shell.role.tenant_ops_admin": "營運管理員",
+  "shell.role.tenant_finance_admin": "財務管理員",
+  "shell.role.tenant_approver": "審批主管",
+  "shell.role.tenant_requester": "派車申請人",
+  "shell.role.tenant_viewer": "檢視人員",
+  "shell.role.tenant_user": "企業成員",
+  "shell.quota.usedOfLimit": "{used} / {limit} 趟",
+  "shell.quota.usedUnlimited": "{used} 趟（不限）",
+  "shell.quota.bookingsCount": "{used} 筆預約",
+  "shell.quota.unavailable": "未提供",
+  "shell.quota.error": "額度讀取失敗",
+  "home.greeting.tenantOnly": "{tenant}",
+  "home.policy.quotaLimit": "本月額度：已使用 {used} / {limit} 趟（{period}）。",
+  "home.policy.quotaUnlimited":
+    "本月用量：已記錄 {used} 趟（{period}），未設定月趟次上限。",
+  "home.policy.quotaUnavailable":
+    "目前無法從企業額度 API 取得本月額度設定。",
+  "home.policy.costCenterRequired": "所有用車須指定有效的啟用中成本中心。",
+  "home.policy.costCenterWarnings": "目前有 {count} 個成本中心達額度警示。",
+  "home.policy.enforcement.warn_only": "超額規則：僅顯示警示。",
+  "home.policy.enforcement.require_approval": "超額規則：需主管審批。",
+  "home.policy.enforcement.hard_block": "超額規則：達上限時停止建立預約。",
+  "home.policy.supportEmail": "企業聯絡信箱：{email}",
+  "home.policy.supportUnavailable":
+    "如需協助，請聯繫貴公司派車管理員或查看說明頁。",
   "home.title": "嗨，{name}，要去哪裡？",
   "home.subtitle":
     "{tenant} · 為自己或同事建立企業派車，費用走成本中心、超額需審批。",
@@ -1543,4 +1617,72 @@ export function t(
     const value = params[token];
     return value === undefined ? `{${token}}` : String(value);
   });
+}
+
+const KNOWN_TENANT_ROLE_KEYS: Record<string, TranslationKey> = {
+  tenant_admin: "shell.role.tenant_admin",
+  tenant_ops_admin: "shell.role.tenant_ops_admin",
+  tenant_finance_admin: "shell.role.tenant_finance_admin",
+  tenant_approver: "shell.role.tenant_approver",
+  tenant_requester: "shell.role.tenant_requester",
+  tenant_viewer: "shell.role.tenant_viewer",
+  tenant_user: "shell.role.tenant_user",
+};
+
+export function formatEnterpriseRoleLabel(
+  roleCode: string | null | undefined,
+  locale: Locale = "zh",
+): string | null {
+  const normalized = roleCode?.trim();
+  if (!normalized) {
+    return null;
+  }
+  const key = KNOWN_TENANT_ROLE_KEYS[normalized.toLowerCase()];
+  return key ? t(key, undefined, locale) : normalized;
+}
+
+export function resolveEnterpriseTenantMark(
+  tenantLabel: string | null | undefined,
+  fallback = "?",
+): string {
+  const normalized = tenantLabel?.trim();
+  if (!normalized) {
+    return fallback;
+  }
+  const firstChar = Array.from(normalized)[0];
+  return firstChar ? firstChar.toUpperCase() : fallback;
+}
+
+export function formatEnterpriseQuotaDisplay(
+  quota:
+    | {
+        status: "ready" | "unavailable" | "error";
+        usedRides: number | null;
+        limitRides: number | null;
+        source?: "tenant_quota" | "dashboard_summary" | "none";
+      }
+    | null
+    | undefined,
+  locale: Locale = "zh",
+): string {
+  if (!quota || quota.status === "unavailable") {
+    return t("shell.quota.unavailable", undefined, locale);
+  }
+  if (quota.status === "error") {
+    return t("shell.quota.error", undefined, locale);
+  }
+  if (typeof quota.usedRides === "number") {
+    if (typeof quota.limitRides === "number") {
+      return t(
+        "shell.quota.usedOfLimit",
+        { used: quota.usedRides, limit: quota.limitRides },
+        locale,
+      );
+    }
+    if (quota.source === "dashboard_summary") {
+      return t("shell.quota.bookingsCount", { used: quota.usedRides }, locale);
+    }
+    return t("shell.quota.usedUnlimited", { used: quota.usedRides }, locale);
+  }
+  return t("shell.quota.unavailable", undefined, locale);
 }
