@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import { buildMockRecorderFixture } from "../../../packages/shared-test-fixtures/src";
 import * as canvas from "../../../packages/ui-web/src/index";
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ComplaintController } from "../../../apps/api/src/modules/complaint/complaint.controller";
@@ -565,82 +566,160 @@ describe("C067 original Incident actual Fleet UI readback", () => {
     }
   });
 
-  it("switches locale for a complaint escalation while preserving a manually linked incident description", async () => {
-    const flow = await actualOriginalFlow();
-    const audit = new AuditNotificationService();
-    const complaints = new ComplaintService(audit);
-    const incidents = new IncidentService(audit);
-    const controller = new ComplaintController(
-      complaints,
-      incidents,
-      {} as never,
-    );
-    const orderId = "unit-original-order-C067";
-    const reason = "Driver dispute (stage 2): review the callback.";
-    const openComplaint = () =>
-      complaints.createComplaintCase({
-        caseSource: "ops",
-        relatedOrderId: orderId,
-        category: "safety_concern",
-        severity: "normal",
-        description: "Passenger requested a safety review.",
-      });
-    const original = openComplaint();
-    const {
-      data: { incident: escalated },
-    } = await controller.escalateToIncident(original.caseNo, {
-      title: "Escalated safety issue",
-      severity: "medium",
-      reason,
-    });
-    const other = openComplaint();
-    const manual = await incidents.createIncidentForCommit({
-      title: "Manual safety issue",
-      description: `Escalated from complaint ${other.caseNo}: ${reason}`,
-      category: "safety",
-      severity: "medium",
-      reportedBy: "ops-dispatch",
-      relatedOrderId: orderId,
-    });
-    await controller.linkIncident(other.caseNo, {
-      incidentId: manual.incidentId,
-    });
-
-    const reader = new FleetPartnerCaseService(
-      complaints,
-      flow.attributionIO as unknown as ConstructorParameters<
-        typeof FleetPartnerCaseService
-      >[1],
-      audit,
-      fleetStorageFixture().storage,
-      undefined,
-      incidents,
-    );
-    for (const [incident, displayZh] of [
-      [escalated, `由申訴案件 ${original.caseNo} 升級：${reason}`],
-      [manual, manual.description],
-    ] as const) {
-      const caseId = incident.incidentId;
-      const h = await actualUi(flow, caseId, reader);
-      const detail = await h.fleet.getCaseDetail(
-        "unit-original-fleet-C067",
-        caseId,
+  it.each(["available", "unavailable"] as const)(
+    "switches locale for complaint-linked incidents with the presentation source %s",
+    async (source) => {
+      const flow = await actualOriginalFlow();
+      const audit = new AuditNotificationService();
+      const complaints = new ComplaintService(audit);
+      const incidents = new IncidentService(audit);
+      const controller = new ComplaintController(
+        complaints,
+        incidents,
+        {} as never,
       );
-      expect(detail.caseDetail).toMatchObject({ desc: incident.description });
-      for (const [locale, subtitle] of [
-        ["en", `Safety · ${incident.description}`],
-        ["zh", `安全 · ${displayZh}`],
-      ] as const) {
-        h.setLocale(locale);
-        const page = await h.page({ params: Promise.resolve({ caseId }) });
-        await act(async () => {
-          h.wrap(page);
+      const orderId = "unit-original-order-C067";
+      const reason = "Driver dispute (stage 2): review the callback.";
+      const openComplaint = () =>
+        complaints.createComplaintCase({
+          caseSource: "ops",
+          relatedOrderId: orderId,
+          category: "safety_concern",
+          severity: "normal",
+          description: "Passenger requested a safety review.",
         });
-        expect.soft(screen.queryByText(subtitle), subtitle).toBeTruthy();
-        cleanup();
+      const original = openComplaint();
+      const {
+        data: { incident: escalated },
+      } = await controller.escalateToIncident(original.caseNo, {
+        title: "Escalated safety issue",
+        severity: "medium",
+        reason,
+      });
+      const other = openComplaint();
+      const manual = await incidents.createIncidentForCommit({
+        title: "Manual safety issue",
+        description: `Escalated from complaint ${other.caseNo}: ${reason}`,
+        category: "safety",
+        severity: "medium",
+        reportedBy: "ops-dispatch",
+        relatedOrderId: orderId,
+      });
+      await controller.linkIncident(other.caseNo, {
+        incidentId: manual.incidentId,
+      });
+
+      const reader = new FleetPartnerCaseService(
+        complaints,
+        flow.attributionIO as unknown as ConstructorParameters<
+          typeof FleetPartnerCaseService
+        >[1],
+        audit,
+        fleetStorageFixture().storage,
+        undefined,
+        incidents,
+      );
+      const fleetId = "unit-original-fleet-C067";
+      const lookup = vi.spyOn(complaints, "getComplaintTimelineForOps");
+      if (source === "unavailable") {
+        lookup.mockRejectedValue(
+          new ApiRequestError(
+            503,
+            "IDEMPOTENCY_IN_PROGRESS",
+            "Complaint commit needs canonical confirmation before readback.",
+          ),
+        );
+        await expect(
+          reader.getCaseTimeline("another-fleet", escalated.incidentId),
+        ).rejects.toMatchObject({ code: "CASE_NOT_FLEET_SCOPED" });
+        const incidentReadError = new Error("Incident timeline read failed");
+        vi.spyOn(incidents, "getTimelineForReadback").mockImplementationOnce(
+          () => {
+            throw incidentReadError;
+          },
+        );
+        await expect(
+          reader.getCaseTimeline(fleetId, escalated.incidentId),
+        ).rejects.toBe(incidentReadError);
+        expect(lookup).not.toHaveBeenCalled();
       }
-    }
-  });
+
+      const download = captureCaseExports();
+      for (const [incident, complaintCaseNo] of [
+        [escalated, original.caseNo],
+        [manual, other.caseNo],
+      ] as const) {
+        const caseId = incident.incidentId;
+        const { caseDetail, attachments } = await reader.getCaseDetail(
+          fleetId,
+          caseId,
+        );
+        expect(caseDetail).toMatchObject({
+          id: caseId,
+          desc: incident.description,
+        });
+        const timeline = await reader.getCaseTimeline(fleetId, caseId);
+        const incidentEntries = await incidents.getTimelineForReadback(caseId);
+        expect(timeline).toEqual(
+          incidentEntries.map((entry) =>
+            expect.objectContaining({
+              entryId: entry.entryId,
+              caseId,
+              at: entry.createdAt,
+              t: entry.action,
+              actor: entry.actor,
+              body: entry.note,
+            }),
+          ),
+        );
+        const hasEscalationEvidence =
+          source === "available" && incident === escalated;
+        expect(
+          timeline.find((entry) => entry.t === "incident_created")
+            ?.presentation,
+        ).toEqual(
+          hasEscalationEvidence
+            ? { kind: "complaint_escalation", caseNo: complaintCaseNo, reason }
+            : undefined,
+        );
+        expect(lookup).toHaveBeenCalledWith(complaintCaseNo);
+
+        const rawTimeline = timeline.map((entry) => {
+          const raw = { ...entry };
+          delete raw.presentation;
+          return raw;
+        });
+        const displayZh = hasEscalationEvidence
+          ? `由申訴案件 ${complaintCaseNo} 升級：${reason}`
+          : incident.description;
+        const h = await actualUi(flow, caseId, reader);
+        for (const [locale, subtitle, title, exportLabel] of [
+          [
+            "en",
+            `Safety · ${incident.description}`,
+            "Incident created",
+            "Export case (JSON)",
+          ],
+          ["zh", `安全 · ${displayZh}`, "事故已建立", "匯出案件（JSON）"],
+        ] as const) {
+          h.setLocale(locale);
+          const page = await h.page({ params: Promise.resolve({ caseId }) });
+          await act(async () => {
+            h.wrap(page);
+          });
+          expect(screen.getByText(subtitle)).toBeTruthy();
+          expect(screen.getByText(title)).toBeTruthy();
+          expect(await download(exportLabel)).toEqual({
+            exportedAt: expect.any(String),
+            caseDetail,
+            timeline: rawTimeline,
+            attachments,
+          });
+          cleanup();
+        }
+      }
+    },
+  );
 
   it("switches locale for a persisted Incident reply without changing its text, actor or attachment", async () => {
     const flow = await actualOriginalFlow({ durable: true, withStorage: true });
