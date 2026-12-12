@@ -22,16 +22,19 @@ describe("waiting handoff confirmation fencing", () => {
     };
     // The initial read succeeds. Only the CAS sees the concurrently advanced
     // version. The stub implements the DB boundary for the real repository.
-    const query = vi.fn(async (sql: string) => {
+    const read = vi.fn(async (sql: string) => {
       if (sql.includes("SELECT * FROM voice.session")) {
         return { rows: [session] };
       }
       return { rows: [] };
     });
+    const query = vi.fn<(sql: string) => Promise<{ rows: unknown[] }>>(
+      async () => ({ rows: [] }),
+    );
     const release = vi.fn();
     const repository = new VoiceSessionRepository({
       isEnabled: () => true,
-      query,
+      query: read,
       connect: async () => ({ query, release }),
     } as unknown as DatabaseService);
     const queue = new VoiceHandoffQueueService();
@@ -52,14 +55,17 @@ describe("waiting handoff confirmation fencing", () => {
       }),
     ).rejects.toMatchObject({ code: "VOICE_DRAFT_STALE" });
 
-    expect(query.mock.calls.map(([sql]) => sql)).not.toEqual(
-      expect.arrayContaining([
-        expect.stringMatching(/UPDATE voice.confirmation/),
-      ]),
-    );
+    expect(read.mock.calls.map(([sql]) => sql)).toEqual([
+      expect.stringMatching(/SELECT \* FROM voice.session/),
+    ]);
+    expect(query.mock.calls.map(([sql]) => sql.trim())).toEqual([
+      "BEGIN",
+      expect.stringMatching(/^UPDATE voice.session SET/),
+      "COMMIT",
+    ]);
+    expect(release).toHaveBeenCalledOnce();
     expect(await queue.findActiveForSession(voiceSessionId)).toBeNull();
   });
-
   it("rolls back the session CAS and does not enqueue if ticket invalidation fails", async () => {
     const session = {
       voice_session_id: voiceSessionId,

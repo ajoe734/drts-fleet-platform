@@ -1,364 +1,406 @@
-// VA-H09/H12. The companion #3820 suite covers takeover and convergence;
-// here a real accepted command shares a session with unrelated tickets.
-// UV_BOOKING_TEST_DATABASE_URL is available only in the hosted PG job.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { DatabaseService } from "../../../apps/api/src/common/db";
+
+import { DatabaseService } from "../../../apps/api/src/common/db";
+import { VoiceHandoffQueueRepository } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
+import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import {
+  VoiceBookingCommandService,
+  voiceCommandPayloadHash,
+  type VoiceBookingCommandProof,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
-import { voiceCommandFixture } from "../../support/voice-booking-command-fixture";
+import { seedVoiceDispatchWorkFixture } from "../../support/voice-dispatch-workitem-postgres-fixture";
 
-// Apply the same isolated V0147 schema as the DBQA acceptance suite.
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
 const { Pool } = require("pg") as typeof import("pg");
 const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
-const migration = (name: string) =>
-  readFileSync(
-    new URL(`../../../infra/migrations/${name}`, import.meta.url),
-    "utf8",
-  );
-
-const PRE_V0147_MIGRATIONS = [
-  "V0014__feature_flags.sql",
-  "V0031__feature_flags_tenant_override_constraint_fix.sql",
-  "V0086__voice_persistence_domain_schema.sql",
-  "V0087__dispatch_resource_reservations.sql",
-  "V0088__voice_runtime_identity_linkage.sql",
-  "V0089__owned_order_aggregate_version.sql",
-  "V0090__dispatch_assignment_reservation_fence.sql",
-  "V0091__dispatch_reservation_commit_invariant.sql",
-  "V0092__voice_booking_command_proof.sql",
-  "V0093__voice_retention_and_legal_hold.sql",
-  "V0106__voice_dialogue_snapshot.sql",
-  "V0120__voice_callback_attempt_details.sql",
-  "V0121__voice_callback_create_receipt.sql",
-  "V0122__voice_contact_role_revision.sql",
-  "V0125__voice_recording_continuation_event.sql",
-  "V0146__voice_pbx_admission_stop.sql",
-] as const;
-
-async function applyBaseSchemasAndMigrations(
-  targetPool: InstanceType<typeof Pool>,
-  migrations: readonly string[],
-) {
-  await targetPool.query(`CREATE SCHEMA ops; CREATE SCHEMA crm; CREATE SCHEMA admin;
-    CREATE FUNCTION admin.touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS
-    $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;`);
-  await targetPool.query(migration("V0011__phase1_runtime_snapshots.sql"));
-  const runtimeColumns = migration(
-    "V0056__multi_taxi_runtime_compliance_closure.sql",
-  );
-  await targetPool.query(
-    runtimeColumns.slice(
-      runtimeColumns.indexOf("ALTER TABLE ops.phase1_owned_orders"),
-      runtimeColumns.indexOf("CREATE INDEX"),
-    ),
-  );
-  for (const name of migrations) {
-    await targetPool.query(migration(name));
-  }
-  await targetPool.query(
-    "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
-  );
-}
+const runFile = promisify(execFile);
+type BookingFixture = Awaited<ReturnType<typeof seedVoiceDispatchWorkFixture>>;
 
 describe.skipIf(!connectionString)(
-  "VA-H09/H12 handoff command ownership (PostgreSQL)",
-  { timeout: 15000 },
+  "waiting handoff with accepted booking proof on PostgreSQL",
   () => {
-    const databaseName = `voice_w7_proof_${randomUUID().replaceAll("-", "")}`;
-    const admin = new Pool({ connectionString });
-    let created = false;
+    let admin: InstanceType<typeof Pool>;
     let pool: InstanceType<typeof Pool>;
-    const db = {
-      isEnabled: () => true,
-      query: (sql: string, values?: unknown[]) => pool.query(sql, values),
-      connect: () => pool.connect(),
-    } as unknown as DatabaseService;
-    const repository = new VoiceBookingRepository(db);
-    const sessions = new VoiceSessionRepository(db);
-    const handoffs = new VoiceHandoffService(
-      sessions,
-      new VoiceSessionService(sessions),
-      repository,
-      new VoiceHandoffQueueService(),
-    );
+    let database: DatabaseService;
+    let booking: VoiceBookingRepository;
+    let created = false;
+    const name = `w7_handoff_proof_${randomUUID().replaceAll("-", "")}`;
+
     beforeAll(async () => {
-      await admin.query(`CREATE DATABASE ${databaseName}`);
-      created = true;
       const url = new URL(connectionString!);
-      url.pathname = `/${databaseName}`;
-      pool = new Pool({
-        connectionString: url.toString(),
-        statement_timeout: 5000,
+      admin = new Pool({ connectionString: url.toString() });
+      await admin.query(`CREATE DATABASE "${name}"`);
+      created = true;
+      url.pathname = `/${name}`;
+      // Use native psql and the production migration runner on the disposable
+      // database allocated by this suite.
+      await runFile("psql", ["--version"]);
+      await runFile("bash", ["operations/database/db-apply.sh"], {
+        env: { ...process.env, DATABASE_URL: url.toString() },
+        timeout: 180_000,
+        maxBuffer: 16 * 1024 * 1024,
       });
-      await applyBaseSchemasAndMigrations(pool, [
-        ...PRE_V0147_MIGRATIONS,
-        "V0147__voice_continuous_llm_multi_task.sql",
-      ]);
-    }, 30000);
+      pool = new Pool({ connectionString: url.toString() });
+      await pool.query(
+        "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL",
+      );
+      database = new DatabaseService(pool);
+      booking = new VoiceBookingRepository(database);
+    }, 240_000);
+
     afterAll(async () => {
-      if (pool) await pool.end();
-      if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
-      await admin.end();
-    }, 30000);
+      try {
+        await pool?.end();
+        if (created) await admin.query(`DROP DATABASE "${name}"`);
+      } finally {
+        await admin?.end();
+      }
+    });
 
-    async function acceptBooking() {
-      const f = voiceCommandFixture();
-      const lineId = randomUUID();
-      const profileId = randomUUID();
-      const eventId = randomUUID();
-      const snapshotHash = f.request.snapshotHash;
-
-      await pool.query(
-        "INSERT INTO crm.phase1_call_sessions VALUES ($1,'active',now(),now(),$2::jsonb)",
-        [f.callId, JSON.stringify({ callId: f.callId })],
+    function makeHandoff(sessionDatabase = database) {
+      const sessions = new VoiceSessionRepository(sessionDatabase);
+      const queue = new VoiceHandoffQueueService(
+        new VoiceHandoffQueueRepository(database),
       );
-      await pool.query(
-        `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
-         VALUES ($1,$2,'test',$3::jsonb)`,
-        [
-          f.scopeId,
-          f.authority.brandId,
-          JSON.stringify({
-            runtimeProfileCode: "ordinary_taxi",
-            serviceProductCode: "taxi_realtime",
-          }),
-        ],
-      );
-      await pool.query(
-        `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
-         VALUES ($1,$2,$3,$4,'test')`,
-        [lineId, f.authority.providerAccountId, f.callId, f.authority.brandId],
-      );
-      await pool.query(
-        "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
-        [profileId],
-      );
-      await pool.query(
-        `INSERT INTO voice.session (
-          voice_session_id,call_id,provider_account_id,provider_call_id,resource_scope_id,
-          line_binding_id,route_profile_id,route_profile_version,dialog_state,media_state,
-          lease_epoch,confirmation_state,last_applied_control_sequence
-         ) VALUES ($1,$2,$3,$2,$4,$5,$6,1,'confirming','active',1,'accepted',1)`,
-        [
-          f.request.voiceSessionId,
-          f.callId,
-          f.authority.providerAccountId,
-          f.scopeId,
-          lineId,
-          profileId,
-        ],
-      );
-
-      await pool.query(
-        "INSERT INTO voice.intent (intent_id,voice_session_id,current_draft_version,action) VALUES ($1,$2,1,'create_owned_order')",
-        [f.request.intentId, f.request.voiceSessionId],
-      );
-      await pool.query(
-        `INSERT INTO voice.draft_revision (intent_id,draft_version,slots,canonical_snapshot,snapshot_hash)
-         VALUES ($1,1,'{}',$2::jsonb,$3)`,
-        [f.request.intentId, JSON.stringify(f.snapshot), snapshotHash],
-      );
-      await pool.query(
-        `INSERT INTO voice.session_event (
-          event_id,voice_session_id,source,provider_account_id,source_event_id,
-          occurred_at,sequence,lease_epoch,event_type,payload
-         ) VALUES ($1,$2,'test',$3,$4,now(),1,1,'dtmf','{}')`,
-        [
-          eventId,
-          f.request.voiceSessionId,
-          f.authority.providerAccountId,
-          eventId,
-        ],
-      );
-      await pool.query(
-        `INSERT INTO voice.recording_checkpoint (
-          checkpoint_id,call_id,recording_id,manifest_version,manifest,
-          manifest_hash,coverage,policy_version,verified_at
-         ) VALUES ($1,$2,$2,1,'{}','manifest-hash',$3::jsonb,'policy',now())`,
-        [
-          f.checkpointId,
-          f.callId,
-          JSON.stringify({ snapshotHash, readbackPlaybackId: f.playbackId }),
-        ],
-      );
-      await pool.query(
-        `INSERT INTO voice.confirmation (
-          confirmation_id,voice_session_id,intent_id,draft_version,action,confirmation_method,
-          snapshot_hash,readback_playback_id,readback_completed_event_id,input_epoch,media_epoch,
-          control_sequence,lease_epoch,recording_checkpoint_id,evidence,state,confirmed_at,expires_at
-         ) VALUES ($1,$2,$3,1,'create_owned_order','dtmf',$4,$5,$6,0,0,1,1,$7,'{}','accepted',now(),$8)`,
-        [
-          f.request.confirmationId,
-          f.request.voiceSessionId,
-          f.request.intentId,
-          snapshotHash,
-          f.playbackId,
-          eventId,
-          f.checkpointId,
-          f.expiry,
-        ],
-      );
-
-      const access = {
-        authorizeRead: async () => f.authority,
-        authorizeAccept: async () => f.authority,
-        credentialForCommand: async () => "command-scoped-test-credential",
+      return {
+        sessions,
+        queue,
+        service: new VoiceHandoffService(
+          sessions,
+          new VoiceSessionService(sessions),
+          booking,
+          queue,
+        ),
       };
-      const evidence = {
-        requireCheckpoint: async () =>
-          repository.findRecordingCheckpointById(f.checkpointId),
-      };
-      const products = {
-        getRuntimeServiceProductByType: () => ({
-          active: true,
-          timing: "realtime",
-          updatedAt: "product-v1",
-        }),
-        assertRuntimeProfileServiceProductActive: () => ({
-          updatedAt: "policy-v1",
-        }),
-      };
-      const areas = {
-        evaluate: () => f.snapshot.bookingQualification.serviceArea,
-      };
+    }
 
-      const commands = new VoiceBookingCommandService(
-        repository,
-        evidence as never,
-        products as never,
-        areas as never,
-        access,
+    function enqueue(service: VoiceHandoffService, fixture: BookingFixture) {
+      return service.enqueueWaitingHandoff({
+        voiceSessionId: fixture.request.voiceSessionId,
+        expectedLeaseEpoch: fixture.request.leaseEpoch,
+        initiatedBy: "customer_request",
+        reasonSummary: "等待專員",
+        customerGoal: "詢問建單進度",
+      });
+    }
+
+    function commandsFor(fixture: BookingFixture) {
+      // Provider credentials, object storage and product/area lookups use the
+      // shared synthetic fixture. Acceptance and execution use real services.
+      return new VoiceBookingCommandService(
+        booking,
+        fixture.makeEvidence(booking) as never,
+        fixture.products as never,
+        fixture.areas as never,
+        fixture.access,
       );
-      const accepted = await commands.accept("test-cred", f.request);
+    }
+
+    async function ticket(confirmationId: string) {
+      const result = await pool.query<{
+        state: string;
+        consumed_command_id: string | null;
+      }>(
+        "SELECT state, consumed_command_id FROM voice.confirmation WHERE confirmation_id = $1",
+        [confirmationId],
+      );
+      return result.rows[0];
+    }
+
+    it("retires the dialogue prompt while a sealed booking completes once under human control", async () => {
+      const f = await seedVoiceDispatchWorkFixture(pool);
+      const { voiceSessionId, intentId, confirmationId } = f.request;
+      const commands = commandsFor(f);
+      const accepted = await commands.accept("fixture-provider", f.request);
       expect(accepted.status).toBe("pending");
-      const enqueue = () =>
-        handoffs.enqueueWaitingHandoff({
-          voiceSessionId: f.request.voiceSessionId,
-          initiatedBy: "customer_request",
-          reasonSummary: "轉接客服",
-          customerGoal: "查詢叫車進度",
-          expectedLeaseEpoch: f.request.leaseEpoch,
-        });
-      return { ...f, accepted, commands, enqueue };
-    }
 
-    async function states(sessionId: string) {
-      const result = await pool.query<{ draft_version: number; state: string }>(
-        "SELECT draft_version, state FROM voice.confirmation WHERE voice_session_id=$1 ORDER BY draft_version",
-        [sessionId],
-      );
-      return result.rows.map((row) => row.state);
-    }
-
-    it("preserves only the pending proof, cancels other drafts and keeps receipt replay idempotent", async () => {
-      const f = await acceptBooking();
-      const sid = f.request.voiceSessionId;
-      for (const [version, state] of [
-        [2, "accepted"],
-        [3, "awaiting_answer"],
-        [4, "consumed"],
+      // Other tickets on this session never inherit the accepted command.
+      const openTicket = randomUUID();
+      const unboundAccepted = randomUUID();
+      for (const [id, version, state] of [
+        [openTicket, 2, "awaiting_answer"],
+        [unboundAccepted, 3, "accepted"],
       ] as const) {
         await pool.query(
-          "INSERT INTO voice.draft_revision(intent_id,draft_version,slots) VALUES ($1,$2,'{}')",
-          [f.request.intentId, version],
+          "INSERT INTO voice.draft_revision (intent_id, draft_version, slots, snapshot_hash) VALUES ($1, $2, '{}', $3)",
+          [intentId, version, f.request.snapshotHash],
         );
         await pool.query(
-          `INSERT INTO voice.confirmation(voice_session_id,intent_id,draft_version,action,confirmation_method,snapshot_hash,readback_playback_id,input_epoch,media_epoch,control_sequence,lease_epoch,evidence,state,expires_at)
-       VALUES ($1,$2,$3,'create_owned_order','dtmf','other',gen_random_uuid(),0,0,1,1,'{}',$4,now()+interval '2 minutes')`,
-          [sid, f.request.intentId, version, state],
+          `INSERT INTO voice.confirmation
+             (confirmation_id, voice_session_id, intent_id, draft_version, action,
+              confirmation_method, snapshot_hash, readback_playback_id, input_epoch,
+              media_epoch, control_sequence, lease_epoch, evidence, state, expires_at)
+           SELECT $2, voice_session_id, intent_id, $3, action, confirmation_method,
+              snapshot_hash, readback_playback_id, input_epoch, media_epoch,
+              control_sequence, lease_epoch, '{}', $4, expires_at
+           FROM voice.confirmation WHERE confirmation_id = $1`,
+          [confirmationId, id, version, state],
         );
       }
-      const before = await states(sid);
-      expect(before).toEqual([
-        "accepted",
-        "accepted",
-        "awaiting_answer",
-        "consumed",
-      ]);
-      // Acceptance advanced the session. A stale CAS must not touch even an unbound ticket.
-      expect(
-        await sessions.casUpdateSessionControl(sid, f.request.sessionVersion, {
-          dialogState: "handoff_wait",
-          invalidateConfirmationsForHandoffWait: true,
-        }),
-      ).toBeNull();
-      expect(await states(sid)).toEqual(before);
-      const result = await f.enqueue();
-      expect(result.session).toMatchObject({
-        dialogState: "handoff_wait",
-        activeConfirmationId: null,
-        commitStatus: "pending",
-      });
-      expect(await states(sid)).toEqual([
-        "accepted",
-        "invalidated",
-        "invalidated",
-        "consumed",
-      ]);
-      expect((await f.commands.accept("test-cred", f.request)).commandId).toBe(
-        f.accepted.commandId,
+      await pool.query(
+        "UPDATE voice.session SET active_confirmation_id = $2 WHERE voice_session_id = $1",
+        [voiceSessionId, openTicket],
       );
-      expect(
-        (await sessions.findPendingReceiptsForSession(sid)).map(
-          (r) => r.commandId,
-        ),
-      ).toEqual([f.accepted.commandId]);
-      // A substantive correction still uses the original blanket invalidation.
-      await sessions.invalidateActiveConfirmationForSession(sid);
-      expect(await states(sid)).toEqual([
-        "invalidated",
-        "invalidated",
-        "invalidated",
-        "consumed",
-      ]);
+      const { service, sessions } = makeHandoff();
+      const waiting = await enqueue(service, f);
+      expect(waiting.session).toMatchObject({
+        dialogState: "handoff_wait",
+        conversationMode: "handoff_wait",
+        controlOwner: "ai",
+        commitStatus: "pending",
+        activeConfirmationId: null,
+      });
+      expect(await ticket(confirmationId)).toMatchObject({ state: "accepted" });
+      expect(await ticket(openTicket)).toMatchObject({ state: "invalidated" });
+      expect(await ticket(unboundAccepted)).toMatchObject({
+        state: "invalidated",
+      });
+
+      const takeover = await service.beginTakeover({
+        voiceSessionId,
+        handoffRef: waiting.handoffRef,
+        agentId: "w7-agent",
+        expectedLeaseEpoch: 1,
+      });
+      const human = await service.completeHandoffToHuman({
+        voiceSessionId,
+        handoffId: waiting.handoffRef,
+        agentId: "w7-agent",
+        resourceScopeId: f.scopeId,
+        expectedLeaseEpoch: takeover.reboundLeaseEpoch,
+        expectedSessionVersion: takeover.expectedSessionVersion,
+        expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+      });
+      expect(human.controlOwner).toBe("human");
+      await expect(
+        service.assertCanIssueEpoch(voiceSessionId, 1, "ai"),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+
+      const runner = new VoiceCommandRunnerService(
+        commands,
+        new OwnedMobilityRepository(database),
+      );
+      const committed = await runner.execute(accepted.commandId);
+      expect(committed.status).toBe("succeeded");
+      expect(committed.orderId).toBeTruthy();
+      expect(await runner.execute(accepted.commandId)).toEqual(committed);
+      expect(await ticket(confirmationId)).toEqual({
+        state: "consumed",
+        consumed_command_id: accepted.commandId,
+      });
+      expect(await sessions.findSessionById(voiceSessionId)).toMatchObject({
+        controlOwner: "human",
+        dialogState: "human_controlled",
+        conversationMode: "human",
+        leaseEpoch: human.leaseEpoch,
+        commitStatus: "succeeded",
+      });
+      const counts = await pool.query(
+        `SELECT
+           (SELECT count(*)::int FROM ops.phase1_owned_orders WHERE call_id = $1) AS orders,
+           (SELECT count(*)::int FROM voice.command_receipt WHERE call_id = $1) AS receipts`,
+        [f.callId],
+      );
+      expect(counts.rows).toEqual([{ orders: 1, receipts: 1 }]);
     });
 
     it.each([
-      "rejected receipt",
-      "different call",
-      "mismatched snapshot",
-      "mismatched payload hash",
-      "missing checkpoint",
-    ])("does not preserve an accepted ticket with a %s", async (reason) => {
-      const f = await acceptBooking();
-      // Disturb one dimension after real acceptance; never manufacture a successful receipt.
-      if (reason === "rejected receipt")
+      "missing proof",
+      "terminal receipt",
+      "receipt for another call",
+      "receipt for another intent",
+      "receipt with mismatched payload",
+      "proof row for another confirmation",
+      "proof payload for another session",
+      "proof payload for another confirmation",
+      "proof payload for another intent",
+      "proof payload for another call",
+      "proof payload for another snapshot",
+      "confirmation without its checkpoint",
+    ])("invalidates an accepted ticket with %s", async (mismatch) => {
+      const f = await seedVoiceDispatchWorkFixture(pool);
+      const other = await seedVoiceDispatchWorkFixture(pool);
+      const { voiceSessionId, intentId, confirmationId } = f.request;
+      const checkpoint = await booking.findRecordingCheckpointById(
+        f.checkpointId,
+      );
+      expect(checkpoint).toBeTruthy();
+      const proof: VoiceBookingCommandProof = {
+        request: {
+          ...f.request,
+          voiceSessionId:
+            mismatch === "proof payload for another session"
+              ? other.request.voiceSessionId
+              : voiceSessionId,
+          confirmationId:
+            mismatch === "proof payload for another confirmation"
+              ? other.request.confirmationId
+              : confirmationId,
+          intentId:
+            mismatch === "proof payload for another intent"
+              ? other.request.intentId
+              : intentId,
+          snapshotHash:
+            mismatch === "proof payload for another snapshot"
+              ? other.request.snapshotHash
+              : f.request.snapshotHash,
+        },
+        callId:
+          mismatch === "proof payload for another call"
+            ? other.callId
+            : f.callId,
+        authority: f.authority,
+        checkpoint: checkpoint!,
+      };
+      const commandId = randomUUID();
+      // Seed inconsistent persisted data that the normal accept path refuses
+      // to create. The formal foreign keys and append-only proof stay enabled.
+      await pool.query(
+        `INSERT INTO voice.command_receipt
+           (command_id, intent_id, brand_id, call_id, action, payload_hash, status)
+         VALUES ($1, $2, $3, $4, 'create_owned_order', $5, $6)`,
+        [
+          commandId,
+          mismatch === "receipt for another intent"
+            ? other.request.intentId
+            : intentId,
+          f.authority.brandId,
+          mismatch === "receipt for another call" ? other.callId : f.callId,
+          mismatch === "receipt with mismatched payload"
+            ? voiceCommandPayloadHash(other.request)
+            : voiceCommandPayloadHash(f.request),
+          mismatch === "terminal receipt" ? "rejected" : "pending",
+        ],
+      );
+      if (mismatch !== "missing proof") {
         await pool.query(
-          "UPDATE voice.command_receipt SET status='rejected' WHERE command_id=$1",
-          [f.accepted.commandId],
+          "INSERT INTO voice.booking_command_proof (command_id, confirmation_id, proof) VALUES ($1, $2, $3)",
+          [
+            commandId,
+            mismatch === "proof row for another confirmation"
+              ? other.request.confirmationId
+              : confirmationId,
+            proof,
+          ],
         );
-      if (reason === "different call")
+      }
+      if (mismatch === "confirmation without its checkpoint") {
         await pool.query(
-          "UPDATE voice.command_receipt SET call_id=$2 WHERE command_id=$1",
-          [f.accepted.commandId, randomUUID()],
+          "UPDATE voice.confirmation SET recording_checkpoint_id = NULL WHERE confirmation_id = $1",
+          [confirmationId],
         );
-      if (reason === "mismatched payload hash")
-        await pool.query(
-          "UPDATE voice.command_receipt SET payload_hash='other' WHERE command_id=$1",
-          [f.accepted.commandId],
-        );
-      if (reason === "missing checkpoint")
-        await pool.query(
-          "UPDATE voice.confirmation SET recording_checkpoint_id=NULL WHERE confirmation_id=$1",
-          [f.request.confirmationId],
-        );
-      if (reason === "mismatched snapshot")
-        await pool.query(
-          "UPDATE voice.confirmation SET snapshot_hash='other' WHERE confirmation_id=$1",
-          [f.request.confirmationId],
-        );
-      await f.enqueue();
-      expect(await states(f.request.voiceSessionId)).toEqual(["invalidated"]);
+      }
+      await pool.query(
+        "UPDATE voice.session SET commit_status = 'pending', dialog_state = 'committing' WHERE voice_session_id = $1",
+        [voiceSessionId],
+      );
+
+      const { service } = makeHandoff();
+      expect((await enqueue(service, f)).status).toBe("queued");
+      expect(await ticket(confirmationId)).toMatchObject({
+        state: "invalidated",
+      });
+      expect(await ticket(other.request.confirmationId)).toMatchObject({
+        state: "accepted",
+      });
+    });
+
+    it("keeps an unsubmitted confirmation when another session write wins the CAS", async () => {
+      const f = await seedVoiceDispatchWorkFixture(pool);
+      const { voiceSessionId, confirmationId } = f.request;
+      const winner = new VoiceSessionRepository(database);
+      const handoffDatabase = {
+        isEnabled: () => true,
+        query: pool.query.bind(pool),
+        connect: async () => {
+          expect(
+            await winner.casUpdateSessionControl(voiceSessionId, 1, {
+              dialogState: "collecting",
+            }),
+          ).toMatchObject({ sessionVersion: 2 });
+          return pool.connect();
+        },
+      } as unknown as DatabaseService;
+      const { service, queue } = makeHandoff(handoffDatabase);
+
+      await expect(enqueue(service, f)).rejects.toMatchObject({
+        code: "VOICE_DRAFT_STALE",
+      });
+      expect(await winner.findSessionById(voiceSessionId)).toMatchObject({
+        dialogState: "collecting",
+        sessionVersion: 2,
+      });
+      expect(await ticket(confirmationId)).toMatchObject({ state: "accepted" });
+      expect(await queue.findActiveForSession(voiceSessionId)).toBeNull();
+    });
+
+    it("rolls back both writes and permits retry when commit fails", async () => {
+      const f = await seedVoiceDispatchWorkFixture(pool, {
+        confirmationState: "readback_playing",
+      });
+      const { voiceSessionId, confirmationId } = f.request;
+      let failCommit = true;
+      const handoffDatabase = {
+        isEnabled: () => true,
+        query: pool.query.bind(pool),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (sql: string, values?: unknown[]) => {
+              if (sql === "COMMIT" && failCommit) {
+                failCommit = false;
+                throw new Error("injected failure before COMMIT");
+              }
+              return client.query(sql, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      } as unknown as DatabaseService;
+      const { service, sessions, queue } = makeHandoff(handoffDatabase);
+      await expect(enqueue(service, f)).rejects.toThrow(
+        "injected failure before COMMIT",
+      );
+      expect(await sessions.findSessionById(voiceSessionId)).toMatchObject({
+        dialogState: "confirming",
+        sessionVersion: 1,
+        confirmationState: "readback_playing",
+      });
+      expect(await ticket(confirmationId)).toMatchObject({
+        state: "readback_playing",
+      });
+      expect(await queue.findActiveForSession(voiceSessionId)).toBeNull();
+
+      expect((await enqueue(service, f)).status).toBe("queued");
+      expect(await ticket(confirmationId)).toMatchObject({
+        state: "invalidated",
+      });
+    });
+
+    it("keeps substantive correction invalidation for a sealed ticket", async () => {
+      const f = await seedVoiceDispatchWorkFixture(pool);
+      expect(
+        (await commandsFor(f).accept("fixture-provider", f.request)).status,
+      ).toBe("pending");
+      const { sessions } = makeHandoff();
+      await sessions.invalidateActiveConfirmationForSession(
+        f.request.voiceSessionId,
+      );
+      expect(await ticket(f.request.confirmationId)).toMatchObject({
+        state: "invalidated",
+      });
     });
   },
 );
