@@ -72,6 +72,24 @@ jobs:
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py' -v
+      - name: Verify SIP audio spike offline
+        shell: bash
+        env:
+          NO_COLOR: '1'
+        run: |
+          spike=tests/e2e/voice-audio/sip-ua-spike
+          if [[ ! -e "$spike" && ! -L "$spike" ]]; then
+            echo "SIP audio spike is absent from this checkout."
+            exit 0
+          fi
+          test -f "$spike/test_spike.py" || { echo "Missing SIP spike tests"; exit 1; }
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          python3 -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v 2>&1 | tee "$report"
+          if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$report" || [[ "$(tail -n 1 "$report")" != OK ]]; then
+            echo "SIP spike tests must run and pass without skips or expected failures."
+            exit 1
+          fi
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - id: classify
