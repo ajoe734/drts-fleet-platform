@@ -24,7 +24,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -51,7 +52,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -78,7 +80,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": ["f2-compose"],
@@ -123,7 +126,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -150,7 +154,8 @@
           "hosted_r03_repaired_25": "failed",
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -178,7 +183,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -205,7 +211,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -214,7 +221,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -241,7 +249,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -268,7 +277,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -295,7 +305,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -322,7 +333,8 @@
           "hosted_r03_repaired_25": "failed",
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -350,7 +362,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -377,7 +390,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -404,7 +418,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -431,7 +446,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -457,7 +473,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -490,7 +507,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -498,7 +516,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -521,8 +540,8 @@
         "Same-product replacement and cancellation previews preserve the original order and business counts; cancellation snapshot preserves unknown fee and version 1. Separate confirmations commit old order cancelled v2 and a distinct new order, with different operation refs and independently projected succeeded receipts.",
         "Injected receipt-write transport failure rolls back replacement order/link/receipt/audit and confirmation consumption while retaining old cancellation. The draft intent is durable, operation receipt is null and get_operation_status reports drafting. The same confirmation remains awaiting_answer with its readback markers. There is no completion event after rollback, and retry plus replay creates exactly one replacement and completed event."
       ],
-      "limits": "Both repair runs passed the separate-action probe. The older repair failed when the unbound replacement projected accepted; the newer repair passed the null projection, public drafting, rollback counts and retained cancellation before the confirmation literal mismatch (awaiting_answer versus armed). The corrected probe is pending hosted confirmation, completion-event and retry/replay results. Separate same-product actions cover neither cross-product availability, product-enforced preflight, model/audio consequences, commit-race error envelope nor persisted compensation tracking. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "failed_after_partial_readback",
+      "limits": "Both listed probes passed on run 48955774805. Older checkout 48943873231 stopped at the accepted projection; 48948495975 verified the draft and rollback counts before failing the awaiting_answer versus armed literal assertion. Separate same-product actions leave cross-product availability, product-enforced preflight, model/audio consequences, the commit-race error envelope and persisted compensation tracking unverified. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -531,7 +550,8 @@
           "hosted_r03_repaired_25": "failed",
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -539,11 +559,12 @@
           "hosted_r03_repaired_25": "failed",
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "failed",
-          "hosted_r03_receipt_repair_25": "failed"
+          "hosted_r03_receipt_repair_25": "failed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "failed_after_partial_readback",
+      "assertions_execution_status": "passed_with_independent_readbacks",
       "source_authorities": ["booking", "cancel", "confirmation", "orders"],
       "cancellation_diagnostic_observations": "Diagnostic 48938757006 reached separate same-product rebook and independent succeeded projections after a soft v2 failure. In the fault probe the injected transport rejection and retained cancellation were observed. The replacement projected accepted with no resource, failing the null projection check independently of v2. Public status, independent post-fault rollback/counts, and retry/replay assertions were not reached."
     },
@@ -567,7 +588,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -594,7 +616,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -621,7 +644,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -630,7 +654,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -657,7 +682,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -684,7 +710,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -711,7 +738,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -738,7 +766,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -765,7 +794,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -792,7 +822,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -819,7 +850,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -846,7 +878,8 @@
           "hosted_r03_repaired_25": "failed",
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -874,7 +907,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -901,7 +935,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -910,7 +945,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -937,7 +973,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -964,7 +1001,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -991,7 +1029,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -1018,7 +1057,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -1045,7 +1085,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -1072,7 +1113,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -1081,7 +1123,8 @@
           "hosted_r03_repaired_25": "passed",
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
-          "hosted_r03_receipt_repair_25": "passed"
+          "hosted_r03_receipt_repair_25": "passed",
+          "hosted_r03_confirmation_rollback_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -1214,5 +1257,12 @@
     "job_id": 150528214949,
     "artifact_id": 16605056842,
     "scope": "All mapped components ran on the immutable older product checkout; three probes failed. Independent post-failure readbacks and exact assertions are recorded in hosted-evidence.json."
+  },
+  "hosted_r03_confirmation_rollback_25": {
+    "checkout_sha": "f0cdd5550501e49c305d3c6363e06f5bf5307d7a",
+    "run_id": 48955774805,
+    "job_id": 150578768317,
+    "artifact_id": 16610654495,
+    "scope": "25 W7 probes passed with independent readbacks; all 37 cases have linked partial D1 assertions. All four R03 suites passed. Per-title readback labels and prior failures are in hosted-evidence.json."
   }
 }

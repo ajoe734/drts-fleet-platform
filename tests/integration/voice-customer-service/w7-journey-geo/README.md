@@ -5,9 +5,10 @@
 真地理、D2/D3 或支付成功聲明。原案例規格保持唯讀。
 
 25 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。
-最新 `hosted_r03_receipt_repair_25` 對應 run 48948495975。36 案所連結的 probes 全部通過，
-B11 有一個正向 probe 通過、一個故障 probe 失敗並留下部分讀回。
-`hosted_r03_cancellation_repair_25` 對應 run 48943873231。
+最新 `hosted_r03_confirmation_rollback_25` 對應 run 48955774805。37 案所連結的
+25 個 probes 全部通過，共有 103 組讀回。B11 的正向與故障 probes 都通過。
+較早的 `hosted_r03_receipt_repair_25` 和 `hosted_r03_cancellation_repair_25`
+分別對應 48948495975 和 48943873231，各有一項 B11 故障 probe 失敗。
 原 20 項、第一輪 25 項及取消診斷的證據保留在 `hosted_r03_original_20`、
 `hosted_r03_repaired_25`、`hosted_r03_cancellation_diagnostic_25`。
 B11 的跨產品可售性、正式複合 preflight 與持久化補償追蹤仍缺證據。
@@ -106,7 +107,9 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 修正版 run 48926234209 用同一命令，三個 artifact 路徑換成該次下載檔，
 `--source-ref` 與 `--checkout-sha` 同時改為 `238af5a94f4543cd47a35cffa144adfede414033`，
 `--run-id 48926234209`。預期 exit 1，22 個通過的 probes 均有獨立讀回。
-驗證後續 checkout 的最新測試檔時，省略 `--source-ref`。
+驗證本組最新版時，使用 run 48955774805 的三個 artifact 檔，
+`--checkout-sha f0cdd5550501e49c305d3c6363e06f5bf5307d7a --run-id 48955774805`，
+省略 `--source-ref`。預期 exit 0，四套 R03 suite 共 36 項通過、零跳過。
 驗證器同時核對 artifact 內的 task ID、run ID、實際 checkout SHA 及 `GITHUB_SHA`。
 以上 `workflow_dispatch` 的兩個 SHA 相同。若不同，用 `--github-sha` 指定經核對的事件 SHA。
 
@@ -232,19 +235,32 @@ Supervisor 已派送 [run 48948495975](https://github.com/ajoe734/drts-fleet-pla
 一組重訂持久化列及一個 `create_booking_completed`。原 workflow 的
 [run 48955774805](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48955774805) 使用
 `f0cdd5550501e49c305d3c6363e06f5bf5307d7a`，以 48948495975 的組合 checkout 為父提交，
-唯一差異是本 probe 所在的 W7 檔。四個 R03 suites 都由相同 glob 收件，仍待 hosted 結果。
+唯一差異是本 probe 所在的 W7 檔，內容與原 PR 的測試相同。
+[Integration job 150578768317](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48955774805/job/150578768317)
+以相同 glob 在 PostgreSQL 16.4／PostGIS 3.4.3 執行四套 R03，36 通過、0 失敗、0 跳過，
+exit 0。[Artifact 16610654495](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48955774805/artifacts/16610654495)
+的 ZIP hash、checkout／workflow SHA、完整收件清單、25 個 W7 exact titles 和讀回皆已核對。
 
-| Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                  | 37 個 title/tool/DB 義務、25 個 exact test titles；本輪檢查見 ledger                        | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
-| B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`                                                             | Run 48926234209 一項通過，6 組讀回                                                          | synthetic PSP／gateway                                                                       |
-| B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115                                                                                        | Run 48926234209 兩項通過，分別有 7／12 組讀回                                               | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
-| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`、`markProposalReadbackCompleted`                                             | 48948495975 正向通過；故障已讀到公開 drafting、零重訂筆數、保留原取消，確認列的字面斷言失敗 | 修正版完整 hosted、重試與事件；跨產品可售性、正式複合 preflight、持久化補償追蹤仍缺          |
-| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 48943873231 及 48948495975 均通過 14:00 cancelled v2，09:00 整列、兩筆原建單收據完整比對    | 資源釋放、取消 outbox 與 quota 待驗                                                          |
-| 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                          | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
-| G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask` | 原 run 的順序式 CAS/失效 probe 通過，附 SQL 讀回                                            | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
-| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 兩組最新證據各有 24 W7 通過附讀回，B11 一項失敗；完整 R03 exit 1                            | 修正後完整 R03 與 B11 事件、重試及 replay。之後仍須凍結 F4 重跑                              |
-| `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                   | 尚未 handoff、review 或 merge                                                               | 上游修復與同 candidate review、CI、正常 dev merge 待完成                                     |
+- 注入失敗後，舊單整列維持 cancelled v2；公開狀態為 drafting 且 resource 為 null，
+  正式 repository 回 null。重訂 intent 無綁單，order／link／receipt／audit 及完成事件均為零。
+- 同一 confirmation／proposal 在失敗前後都讀到 `awaiting_answer`，playback sequence 42、
+  generation 1。重試和重放回傳同一筆新單，只有一組 order／link／receipt／audit
+  及一個 `create_booking_completed`。整體為 2 orders、2 receipts、2 links、3 consumed。
+- 同組合的 [typecheck job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48955774805/job/150578768311)
+  在平台後台導覽 unit test 的 `resolveNavRouteHref` 讀取 `href` 失敗。這次 D1 component
+  驗證採用已完成的 PostGIS step，原 #3817 的正常候選 CI 仍須取得。
+
+| Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                                      | 未驗項與修正邊界                                                                             |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                  | 37 個 title/tool/DB 義務、25 個 exact test titles；本輪檢查見 ledger                                | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
+| B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`                                                             | Run 48926234209 一項通過，6 組讀回                                                                  | synthetic PSP／gateway                                                                       |
+| B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115                                                                                        | Run 48926234209 兩項通過，分別有 7／12 組讀回                                                       | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
+| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`、`markProposalReadbackCompleted`                                             | 48948495975 故障 probe 在確認狀態斷言失敗。48955774805 的正向、回滾、零事件與同提案重試／重放皆通過 | 跨產品可售性、正式複合 preflight、持久化補償追蹤仍缺                                         |
+| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 48943873231 及 48948495975 均通過 14:00 cancelled v2，09:00 整列、兩筆原建單收據完整比對            | 資源釋放、取消 outbox 與 quota 待驗                                                          |
+| 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                          | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe         | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
+| G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask` | 原 run 的順序式 CAS/失效 probe 通過，附 SQL 讀回                                                    | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
+| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 48955774805 完整 R03 36 項通過、exit 0。25 個 W7 probes 均有讀回並對應 37 案                        | 逐案驗收限制保留，之後仍須凍結 F4 重跑                                                       |
+| `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                   | 原 PR 等待同 SHA review、正常候選 CI、dev merge                                                     | 正常 R03 CI 需 #3783、#3829、#3836 進入整合基線                                              |
 
 先前 20-probe 本機 checks：scoped TypeScript、ESLint 與索引核對 exit 0；Vitest 載入
 20 tests / 20 skipped（exit 0，只證明收集與缺 URL 時不連 DB）；`git diff --check` exit 0。
