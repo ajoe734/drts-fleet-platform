@@ -22,6 +22,7 @@ class Call(pj.Call):
     answered = False
     status = 0
     call_id = ""
+    audio_ready = False
 
     def onCallState(self, _event):
         info = self.getInfo()
@@ -31,6 +32,12 @@ class Call(pj.Call):
             self.answered = True
         if info.state == pj.PJSIP_INV_STATE_DISCONNECTED:
             self.ended = True
+
+    def onCallMediaState(self, _event):
+        self.audio_ready = any(
+            media.type == pj.PJMEDIA_TYPE_AUDIO and media.status == pj.PJSUA_CALL_MEDIA_ACTIVE
+            for media in self.getInfo().media
+        )
 
 
 class AudioPort(pj.AudioMediaPort):
@@ -150,7 +157,7 @@ def run(directory):
         options.opt.audioCount = 1
         options.opt.videoCount = 0
         call.makeCall(TARGET, options)
-        answer_ms = wait(endpoint, lambda: call.answered, "answer", 8, call)
+        answer_ms = wait(endpoint, lambda: call.answered and call.audio_ready, "answer and audio", 8, call)
         media = call.getAudioMedia(-1)
         port.startTransmit(media)
         media.startTransmit(port)

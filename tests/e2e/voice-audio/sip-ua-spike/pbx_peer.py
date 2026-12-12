@@ -133,6 +133,8 @@ async def run(directory, suppress_return):
             for path in cleanup:
                 try:
                     request(auth, "DELETE", path, allow_missing=True)
+                    if request(auth, "GET", path, allow_missing=True) is not None:
+                        errors.append(path.split("/")[0])
                 except (OSError, ValueError, http.client.HTTPException):
                     errors.append(path.split("/")[0])
             if errors:

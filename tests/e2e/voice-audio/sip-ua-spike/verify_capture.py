@@ -24,15 +24,20 @@ SIGNAL_OUT = ("15061", "15060")
 SIGNAL_IN = SIGNAL_OUT[::-1]
 
 
+class EvidenceError(ValueError):
+    pass
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise EvidenceError(reason)
 
 
 def trace_rows(pcap):
     fields = [part for name in FIELDS for part in ("-e", name)]
     result = subprocess.run(
         ["tshark", "-n", "-2", "-r", str(pcap), "-d", "udp.port==15060,sip",
+         "-d", "udp.port==16000,rtp",
          "-Y", "sip || rtp", "-T", "fields", "-E", "occurrence=f", *fields],
         capture_output=True, text=True, timeout=20, check=True,
     )
@@ -61,7 +66,7 @@ def dialog(rows, expected_call_id):
                 position = index + 1
                 break
         else:
-            raise ValueError(f"missing SIP transaction step: {method} {status}".strip())
+            raise EvidenceError(f"missing SIP transaction step: {method} {status}".strip())
     invite, answer, ack, bye, bye_ok = matched
     invite_seq = int(invite["sip.CSeq.seq"])
     bye_seq = int(bye["sip.CSeq.seq"])
@@ -119,7 +124,7 @@ def validate_trace(rows, call_id):
             elif ports(row) == direction[::-1]:
                 incoming.append(row)
             else:
-                raise ValueError("unexpected RTP flow in call window")
+                raise EvidenceError("unexpected RTP flow in call window")
     sent, sent_summary = rtp_stream(outgoing)
     received, received_summary = rtp_stream(incoming)
     first = marker_times(outgoing, FIRST_HZ)
@@ -142,8 +147,16 @@ def validate_trace(rows, call_id):
 def summarize_run(directory, pcap, rows, candidate, package):
     ua = json.loads((directory / "ua.json").read_text())
     peer = json.loads((directory / "peer.json").read_text())
-    require(ua["ua_version"] == "2.17" and ua["interrupt_after_rx_frames"] >= 3, "missing UA callback evidence")
+    times = ("answer_ms", "media_ms", "bye_ms")
+    require(
+        ua["ua_version"] == "2.17" and ua["interrupt_after_rx_frames"] >= 3
+        and all(type(ua[key]) is int and ua[key] >= 0 for key in times),
+        "missing UA callback evidence",
+    )
     require(peer["cleanup"] == "verified", "missing PBX cleanup evidence")
+    peer_keys = ("pbx_channel_sha256", "bridge_sha256", "external_media_sha256")
+    require(all(re.fullmatch(r"[a-f0-9]{64}", peer[key]) for key in peer_keys),
+            "missing PBX correlation hashes")
     sent, returned, trace = validate_trace(rows, ua["call_id_sha256"])
     with tarfile.open(package, "r:gz") as archive:
         with archive.extractfile("opt/drts-pbx/share/drts-build.json") as manifest_file:
@@ -170,8 +183,8 @@ def summarize_run(directory, pcap, rows, candidate, package):
         "pcap_sha256": file_sha256(pcap),
         "pcm_profile": {"codec": "PCMU", "rate_hz": RATE, "ptime_ms": 20, "channels": 1},
         "trace": trace,
-        "ua": ua,
-        "pbx": peer,
+        "ua": {key: ua[key] for key in ("ua_version", "interrupt_after_rx_frames", *times)},
+        "pbx": {key: peer[key] for key in ("cleanup", *peer_keys)},
         "wav_sha256": {name: file_sha256(directory / name) for name in wav_names},
     }
 
@@ -190,6 +203,8 @@ def main():
         with (args.directory / "summary.json").open("x") as output:
             json.dump(summary, output, indent=2, sort_keys=True)
             output.write("\n")
+    except EvidenceError as error:
+        parser.exit(1, f"Evidence verification failed: {error}\n")
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Evidence verification failed ({type(error).__name__})\n")
     print("SIP dialog, duplex RTP and WAV evidence verified")

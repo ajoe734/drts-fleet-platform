@@ -88,7 +88,7 @@ def has_tone(pcm, hz):
         return False
     samples = struct.unpack("<160h", pcm)
     energy = sum(sample * sample for sample in samples)
-    if not SAMPLES * 500**2 < energy or max(map(abs, samples)) >= 32000:
+    if energy <= SAMPLES * 500**2 or max(map(abs, samples)) >= 32000:
         return False
     real = sum(sample * cos for sample, (cos, _) in zip(samples, BASIS[hz]))
     imag = sum(sample * sin for sample, (_, sin) in zip(samples, BASIS[hz]))
