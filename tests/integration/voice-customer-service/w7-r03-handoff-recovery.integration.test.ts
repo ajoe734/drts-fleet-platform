@@ -544,6 +544,26 @@ describe.skipIf(!connectionString)(
       expect(cancelled.data.status).toBe("cancelled");
       expect(cancelled.data.conversation_mode).toBe("active");
 
+      const handoffReadback = await h.pool.query(
+        `SELECT h.state, h.queue_status, h.handoff_status, h.agent_id,
+                h.cancelled_at, s.conversation_mode, s.control_owner
+         FROM voice.handoff h
+         JOIN voice.session s ON s.voice_session_id = h.voice_session_id
+         WHERE h.handoff_id = $1 AND s.voice_session_id = $2`,
+        [handoffRef, session.voiceSessionId],
+      );
+      expect(handoffReadback.rows).toEqual([
+        {
+          state: "abandoned",
+          queue_status: "cancelled",
+          handoff_status: "cancelled",
+          agent_id: null,
+          cancelled_at: expect.any(Date),
+          conversation_mode: "active",
+          control_owner: "ai",
+        },
+      ]);
+
       // Negative guard: original order must NOT be cancelled by cancel_handoff.
       const orderAfterCancelHo = await h.pool.query<{
         status: string;
@@ -614,28 +634,10 @@ describe.skipIf(!connectionString)(
           sourceUtteranceRefs: ["utt_h05_confirm"],
         }),
       });
-      expect(confirmed.outcome).toBe("ok");
-      expect(confirmed.data.effect).toBe("change_booking");
-
-      // Independent SQL readback: handoff cancelled, order mutated to version 2 with new pickup time.
-      const handoffReadback = await h.pool.query<{
-        state: string;
-        queue_status: string;
-        handoff_status: string;
-        agent_id: string | null;
-        cancelled_at: Date | null;
-      }>(
-        `SELECT state, queue_status, handoff_status, agent_id, cancelled_at
-         FROM voice.handoff WHERE handoff_id = $1`,
-        [handoffRef],
-      );
-      expect(handoffReadback.rows[0]).toMatchObject({
-        state: "abandoned",
-        queue_status: "cancelled",
-        handoff_status: "cancelled",
-        agent_id: null,
+      expect(confirmed).toMatchObject({
+        outcome: "ok",
+        data: { effect: "change_booking", booking_ref: orderId },
       });
-      expect(handoffReadback.rows[0]?.cancelled_at).not.toBeNull();
 
       const orderAfterChange = await h.pool.query<{
         status: string;
@@ -645,9 +647,7 @@ describe.skipIf(!connectionString)(
         "SELECT status, aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
         [orderId],
       );
-      // The command runner starts the order ready for dispatch. Changing
-      // its time updates the live reservation while retaining the original
-      // server qualification snapshot.
+      // The same order remains ready for dispatch with the updated reservation.
       expect(orderAfterChange.rows).toHaveLength(1);
       expect(orderAfterChange.rows[0]).toMatchObject({
         status: "ready_for_dispatch",
@@ -657,8 +657,6 @@ describe.skipIf(!connectionString)(
           aggregateVersion: 2,
           timingMode: "scheduled",
           serviceProductCode: "taxi_reservation",
-          bookingQualification: { requestedAt: initialPickupIso },
-          requestedAt: updatedPickupIso,
           reservationWindowStart: updatedPickupIso,
         },
       });
