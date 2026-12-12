@@ -46,6 +46,7 @@ jobs:
       product: ${{ steps.classify.outputs.product }}
       orchestrator: ${{ steps.classify.outputs.orchestrator }}
       e2e: ${{ steps.classify.outputs.e2e }}
+      voice_audio_api_db: ${{ steps.voice-audio-api-db.outputs.present }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,6 +93,20 @@ jobs:
           fi
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
+      - name: Check PR head for the voice audio API DB module
+        id: voice-audio-api-db
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The hosted receipt must describe the PR head. Scope's checkout is
+          # the merge ref, so look at the head tree explicitly.
+          module="$(git ls-tree "$PR_HEAD_SHA" -- tests/e2e/voice-audio/api-db)"
+          if [ -n "$module" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
       - id: classify
         name: Classify product and internal-tool changes
         env:
@@ -687,9 +702,172 @@ jobs:
             apps/api/api-test-results.json
             apps/passenger-app/native-passenger-app-test-results.json
 
+  voice-audio-d1:
+    name: Voice audio D1 (isolated PostGIS)
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.voice_audio_api_db == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: voice_audio_control
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: voice-audio-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d voice_audio_control"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      VOICE_AUDIO_FIXTURE: tests/e2e/voice-audio/api-db/fixture.hosted.test.ts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify hosted fixture and source
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          test -f "$VOICE_AUDIO_FIXTURE" || { echo "Missing hosted voice audio fixture"; exit 1; }
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install native PostgreSQL client
+        timeout-minutes: 3
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          psql --version
+      - name: Run hosted voice audio fixture and verify D1 evidence
+        shell: bash
+        env:
+          NO_COLOR: '1'
+          VOICE_AUDIO_HOSTED_PG: '1'
+          VOICE_AUDIO_PG_CONTROL_URL: postgresql://postgres:voice-audio-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/voice_audio_control
+        run: |
+          umask 077
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          # The fixture provisions fresh databases and calls the official
+          # operations/database/db-apply.sh with native psql for each run.
+          if ! timeout 540s pnpm exec vitest run "$VOICE_AUDIO_FIXTURE" \
+              --reporter=default --reporter=json --outputFile.json="$scratch/report.json" \
+              >"$scratch/vitest.log" 2>&1; then
+            echo "::error::Hosted voice audio fixture failed or timed out"
+            exit 1
+          fi
+          python3 - "$scratch/report.json" "$scratch/vitest.log" "$RUNNER_TEMP/voice-audio-d1.json" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          def require(condition, message):
+              if not condition:
+                  sys.exit(f"::error::{message}")
+
+          def read_object(data):
+              try:
+                  value = json.loads(data)
+              except (ValueError, UnicodeError):
+                  sys.exit("::error::Invalid voice audio JSON")
+              require(isinstance(value, dict), "Expected a voice audio JSON object")
+              return value
+
+          report_file, log_file, evidence_file = map(Path, sys.argv[1:])
+          report = read_object(report_file.read_bytes())
+          expected_counts = {
+              "numTotalTests": 1, "numPassedTests": 1, "numFailedTests": 0,
+              "numPendingTests": 0, "numTodoTests": 0,
+          }
+          require(report.get("success") is True and all(
+              type(report.get(key)) is int and report[key] == value
+              for key, value in expected_counts.items()
+          ), "Expected one passing voice audio test and no failed, skipped, or todo tests")
+          suites = report.get("testResults")
+          require(isinstance(suites, list) and len(suites) == 1 and isinstance(suites[0], dict),
+                  "Expected exactly one hosted voice audio suite")
+          suite = suites[0]
+          fixture = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ["VOICE_AUDIO_FIXTURE"]
+          require(suite.get("name") == str(fixture) and suite.get("status") == "passed"
+                  and suite.get("message") == "", "Unexpected or failed hosted voice audio suite")
+          cases = suite.get("assertionResults")
+          require(isinstance(cases, list) and len(cases) == 1 and isinstance(cases[0], dict)
+                  and cases[0].get("status") == "passed" and cases[0].get("failureMessages") == [],
+                  "Expected exactly one successful hosted voice audio assertion")
+
+          prefix = b"voice-audio-d1"
+          lines = [line for line in log_file.read_bytes().splitlines()
+                   if line == prefix or line.startswith(prefix + b" ")]
+          require(len(lines) == 1, "Expected exactly one voice-audio-d1 receipt")
+          payload = lines[0].partition(b" ")[2]
+          receipt = read_object(payload)
+          sha, run_id = os.environ["PR_HEAD_SHA"], os.environ["GITHUB_RUN_ID"]
+          require(receipt.get("sourceSha") == sha and receipt.get("workflowRunId") == run_id,
+                  "Voice audio D1 receipt does not match the PR head or workflow run")
+          flags = ("crossRunDenied", "failedPeerRemoved", "survivingRunUnchanged",
+                   "admissionReplay", "foreignScopeDenied", "earlyAckRejected",
+                   "bothDatabasesRemoved", "prePlaybackDenied", "confirmedReplayStable",
+                   "hangupReplayStable", "afterCloseReconciliation")
+          require(all(receipt.get(key) is True for key in flags)
+                  and receipt.get("finalHandoffStatus") == "connected",
+                  "Voice audio D1 receipt is missing isolation, cleanup, booking or handoff proof")
+          counts = ("mediaAckVersion", "dispatchJobCount", "offerCount", "driverTaskCount")
+          require(all(type(receipt.get(key)) is int and receipt[key] == 1 for key in counts),
+                  "Voice audio D1 receipt has invalid ACK or dispatch counts")
+          schema = receipt.get("schema")
+          require(isinstance(schema, dict) and type(schema.get("migrationCount")) is int
+                  and schema["migrationCount"] > 0,
+                  "Voice audio D1 receipt is missing PostgreSQL/PostGIS migration evidence")
+          engine_versions = {}
+          for engine in ("postgres", "postgis"):
+              version = schema.get(engine)
+              # PostgreSQL packages can append their distro build in parentheses.
+              match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)+)(?: \([^)]+\))?", version) if isinstance(version, str) else None
+              require(match, f"Voice audio D1 receipt has an invalid {engine} version")
+              engine_versions[engine] = match[1]
+          for digest in (schema.get("migrationSha256"), receipt.get("bookingReadbackSha256")):
+              require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                      "Voice audio D1 receipt has an invalid evidence hash")
+          evidence = {
+              "sourceSha": sha,
+              "workflowRunId": run_id,
+              "workflowRunAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "job": os.environ["GITHUB_JOB"],
+              "passed": 1,
+              "receiptSha256": hashlib.sha256(payload).hexdigest(),
+              "schema": {
+                  **engine_versions,
+                  "migrationCount": schema["migrationCount"],
+                  "migrationSha256": schema["migrationSha256"],
+              },
+          }
+          evidence_file.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          print("Voice audio D1: one test passed and its receipt was verified.")
+          PY
+      - name: Upload sanitized voice audio D1 evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-audio-d1-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/voice-audio-d1.json
+          if-no-files-found: error
+          retention-days: 7
+
   smoke-acceptance:
     name: Smoke acceptance
-    needs: [scope, product_smoke_acceptance]
+    needs: [scope, product_smoke_acceptance, voice-audio-d1]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -708,3 +886,13 @@ jobs:
             [ "$PRODUCT_SMOKE_RESULT" = "skipped" ] || { echo "Unexpected product smoke result: $PRODUCT_SMOKE_RESULT"; exit 1; }
             echo "Product smoke is not applicable to scope '${{ needs.scope.outputs.scope }}'."
           fi
+      - name: Require isolated voice audio D1 when the PR head has the module
+        if: github.event_name == 'pull_request'
+        env:
+          VOICE_AUDIO_PRESENT: ${{ needs.scope.outputs.voice_audio_api_db }}
+          VOICE_AUDIO_RESULT: ${{ needs.voice-audio-d1.result }}
+        run: |
+          case "$VOICE_AUDIO_PRESENT:$VOICE_AUDIO_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "::error::Unexpected isolated voice audio D1 result: $VOICE_AUDIO_PRESENT:$VOICE_AUDIO_RESULT"; exit 1 ;;
+          esac
