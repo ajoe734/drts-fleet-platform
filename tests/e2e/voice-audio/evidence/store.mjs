@@ -49,6 +49,7 @@ const pcmuSaturation = 32_124;
 const frameBytes = 20 * samplesPerMs * ASTERISK_WAV_SAMPLE_BYTES;
 // Match the live-provider ARI loopback observer's non-silent frame threshold.
 const audibleFrameRms = 0.01;
+const replayCorrelation = 0.995;
 
 function pcmStats(pcm) {
   let minimum = Infinity;
@@ -71,16 +72,19 @@ function pcmStats(pcm) {
     if (Math.abs(sample) >= pcmuSaturation) clippedSamples += 1;
   }
   const count = pcm.length / ASTERISK_WAV_SAMPLE_BYTES;
-  const variance = sumSquares / count - (sum / count) ** 2;
+  const mean = sum / count;
+  const centeredEnergy = Math.max(0, sumSquares - sum * mean);
   return {
     audible: maximum - minimum >= 8,
-    normalizedAcRms: Math.sqrt(Math.max(0, variance)) / 32_768,
+    normalizedAcRms: Math.sqrt(centeredEnergy / count) / 32_768,
     silentSamples,
     clippedSamples,
+    mean,
+    centeredEnergy,
   };
 }
 
-function unpaddedPcmDigest(pcm) {
+function unpaddedPcm(pcm) {
   let start = 0;
   let end = pcm.length;
   while (start < end && pcm.readInt16LE(start) === 0) {
@@ -92,7 +96,49 @@ function unpaddedPcmDigest(pcm) {
   ) {
     end -= ASTERISK_WAV_SAMPLE_BYTES;
   }
-  return digestBytes(pcm.subarray(start, end));
+  return pcm.subarray(start, end);
+}
+
+function containsReadbackReplay(playback, reply) {
+  const utterance = unpaddedPcm(reply);
+  if (utterance.length > playback.length) return false;
+  const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
+  const sampleCount = utterance.length / sampleBytes;
+  const { mean, centeredEnergy } = pcmStats(utterance);
+  const centeredReply = Float64Array.from(
+    { length: sampleCount },
+    (_, index) => utterance.readInt16LE(index * sampleBytes) - mean,
+  );
+  const maxError = 2 * centeredEnergy * (1 - replayCorrelation);
+
+  let sum = 0;
+  let sumSquares = 0;
+  for (let offset = 0; offset < utterance.length; offset += sampleBytes) {
+    const sample = playback.readInt16LE(offset);
+    sum += sample;
+    sumSquares += sample * sample;
+  }
+  const lastStart = playback.length - utterance.length;
+  for (let start = 0; start <= lastStart; start += sampleBytes) {
+    const windowMean = sum / sampleCount;
+    const energy = sumSquares - sum * windowMean;
+    if (energy > 0) {
+      // Equalize DC and gain. Squared error can only grow as samples are added.
+      const gain = Math.sqrt(centeredEnergy / energy);
+      let error = 0;
+      for (let index = 0; index < sampleCount && error <= maxError; index++) {
+        const sample = playback.readInt16LE(start + index * sampleBytes);
+        error += ((sample - windowMean) * gain - centeredReply[index]) ** 2;
+      }
+      if (error <= maxError) return true;
+    }
+    if (start === lastStart) break;
+    const leaving = playback.readInt16LE(start);
+    const entering = playback.readInt16LE(start + utterance.length);
+    sum += entering - leaving;
+    sumSquares += entering * entering - leaving * leaving;
+  }
+  return false;
 }
 
 function expectedUtteranceEvidence(item, readback) {
@@ -145,6 +191,7 @@ function verifyTrackWav(bytes, claims) {
       sha256,
       kind,
       comparison,
+      comparisonStart,
     } of claim.segmentOffsets) {
       const segment = pcm.subarray(start, end);
       check(
@@ -153,7 +200,11 @@ function verifyTrackWav(bytes, claims) {
         `${kind}_pcm_digest_mismatch`,
       );
       check(pcmStats(segment).audible, "artifact", `silent_${kind}_wav`);
-      if (comparison) comparison[claim.direction] = unpaddedPcmDigest(segment);
+      if (comparison) {
+        comparison[claim.direction] = Buffer.from(
+          pcm.subarray(comparisonStart ?? start, end),
+        );
+      }
       if (kind === "provider_return") {
         check(
           pcmStats(segment.subarray(0, frameBytes)).normalizedAcRms >=
@@ -217,6 +268,10 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
           sha256: readback.pcmSha256,
           kind: "confirmation_readback",
           comparison,
+          comparisonStartMs: Math.max(
+            item.playbackStartedMs,
+            media.assistantCaptureStartedMs,
+          ),
         });
       }
     }
@@ -239,9 +294,13 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
         silencePpm,
         clippedSamples,
         segmentOffsets: segments[direction].map(
-          ({ startMs, endMs, ...segment }) => ({
+          ({ startMs, endMs, comparisonStartMs, ...segment }) => ({
             start: byteOffset(startMs),
             end: byteOffset(endMs),
+            comparisonStart:
+              comparisonStartMs === undefined
+                ? undefined
+                : byteOffset(comparisonStartMs),
             ...segment,
           }),
         ),
@@ -276,7 +335,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
     expectedSha256,
   } of confirmationChecks) {
     check(
-      caller && assistant && caller !== assistant,
+      caller && assistant && !containsReadbackReplay(assistant, caller),
       "artifact",
       "echoed_confirmation_readback",
     );

@@ -1591,21 +1591,44 @@ for (const [name, mutate, code] of [
   });
 }
 
-for (const paddingMs of [0, 12]) {
-  test(`artifact verification rejects the readback returned as confirmation with ${paddingMs} ms silence padding`, async () => {
+for (const [label, offsetMs, copiedMs, gain, paddingMs] of [
+  ["an exact readback replay", 0, 20, 1, 0],
+  ["a zero-padded readback replay", 0, 20, 1, 12],
+  ["a truncated readback replay", 1, 18, 1, 0],
+  ["a half-gain readback replay", 0, 20, 0.5, 0],
+  ["an attenuated, padded subsegment from earlier in playback", -9, 8, 0.4, 8],
+]) {
+  test(`artifact verification rejects ${label} as confirmation`, async () => {
     const { bundle, pins } = example();
-    const { media, confirmations } = bundle.cases[0].execution.observed;
+    const [record] = bundle.cases;
+    const { media, confirmations } = record.execution.observed;
     const [confirmation] = confirmations;
     const [readback] = media.confirmationReadbacks;
     const callerWav = Buffer.from(artifactBytes.get(media.caller.wav.uri));
-    const assistantWav = artifactBytes.get(media.assistant.wav.uri);
+    const assistantWav = Buffer.from(
+      artifactBytes.get(media.assistant.wav.uri),
+    );
     const from =
-      44 + (readback.firstCapturedMs - media.assistantCaptureStartedMs) * 16;
+      44 +
+      (readback.firstCapturedMs + offsetMs - media.assistantCaptureStartedMs) *
+        16;
     const to =
       44 +
       (confirmation.utteranceStartedMs - media.callerCaptureStartedMs) * 16;
-    const copiedMs = readback.captureEndedMs - readback.firstCapturedMs;
-    assistantWav.copy(callerWav, to, from, from + copiedMs * 16);
+    if (offsetMs < 0) {
+      // This waveform only exists before the attested audible playback slice.
+      for (let offset = 0; offset < copiedMs * 16; offset += 2) {
+        assistantWav.writeInt16LE(360 + offset * 7, from + offset);
+      }
+      media.assistant.wav = artifact(assistantWav);
+      record.semanticReviews[0].assistantWavSha256 = media.assistant.wav.sha256;
+    }
+    for (let offset = 0; offset < copiedMs * 16; offset += 2) {
+      callerWav.writeInt16LE(
+        Math.round(assistantWav.readInt16LE(from + offset) * gain),
+        to + offset,
+      );
+    }
     callerWav.fill(0, to + copiedMs * 16, to + (copiedMs + paddingMs) * 16);
     media.caller.wav = artifact(callerWav);
     media.caller.silencePpm +=
