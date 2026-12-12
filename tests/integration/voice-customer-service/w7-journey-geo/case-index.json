@@ -362,14 +362,27 @@
       "db_obligation": "DB 建立退款審查案件與 operation receipt；PSP 零實際退款呼叫。",
       "tool_obligation": "prepare_refund 回 eligibility='review_required' 與 effect='submit_refund_review'；確認後執行送審命令而非 PSP 撥款。",
       "status": "not_run",
-      "assertions": [],
-      "limits": "PaymentRefundService is not wired in the PG harness. No real eligibility/review submission probe or zero-PSP-call assertion; do not seed a final refund receipt to fill the gap. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "not_implemented",
+      "assertions": [
+        "Real captured payment is read-only during prepare; threshold forces review_required/submit_refund_review. Confirm persists one fare_dispute case, committed intent, case link and completed application event receipt; payment charge/billing/journal unchanged and synthetic PSP refund/readRefund calls both zero."
+      ],
+      "limits": "Implemented, not hosted executed. Full payment migrations and real bind/capture/refund eligibility repositories; PSP, completed trip dependency and gateway authorizedOrderIds are synthetic fixtures. Grant is repository-persisted; no OTP, real money or caller speech proof. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_pending",
       "probe_assertion_scope": "partial_db_obligation",
-      "tests": [],
+      "tests": [
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-B09: real refund eligibility submits one review case with operation link and zero PSP refunds"
+        }
+      ],
       "existing_evidence": [],
-      "assertions_execution_status": "not_implemented",
-      "source_authorities": ["refund_not_wired"]
+      "assertions_execution_status": "not_run",
+      "source_authorities": [
+        "refund",
+        "payment",
+        "payment_repository",
+        "confirmation",
+        "cases"
+      ]
     },
     {
       "case_id": "VA-B10",
@@ -377,14 +390,32 @@
       "db_obligation": "寫入 refund journal、PSP idempotency key 與收據；同 action 重送不重複退款。若測試環境使用模擬 PSP，必須明標邊界且不冒稱真實金流已過。",
       "tool_obligation": "提交時於交易內重新驗證 refund_access grant、政策版本、原付款與可退餘額；voice principal 不具備 platform_admin 權限。",
       "status": "not_run",
-      "assertions": [],
-      "limits": "No PaymentRefundService/payment journal/PSP-idempotency PG fixture. Prior DBQA operation-ref dedup fixture names this effect but does not execute a real refund and gives no case credit. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "not_implemented",
+      "assertions": [
+        "Confirm executes real scoped PaymentRefundService and persists one refund journal key, completed synthetic PSP receipt, voice actor, billing/charge refunded state and committed intent/resource link. Payment-domain same-key replay and confirmation replay preserve authorities and make one PSP refund total.",
+        "Grant revoked after prepare or authoritative policy max tightened from 500 to 100 rejects confirm with no refund key, no PSP refund/readback, no consumed confirmation and no committed intent/resource link."
+      ],
+      "limits": "Implemented, not hosted executed. Reuses full payment migration harness; PSP and gateway authorizedOrderIds are synthetic fixtures. Covers current auto threshold, not a versioned policy rollout, all payment states, partial refunds, caller OTP, true financial settlement or crash-between-payment-and-voice-commit recovery. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_pending",
       "probe_assertion_scope": "partial_db_obligation",
-      "tests": [],
+      "tests": [
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-B10: confirmed policy refund persists synthetic PSP receipt and one journal key across replay"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities"
+        }
+      ],
       "existing_evidence": [],
-      "assertions_execution_status": "not_implemented",
-      "source_authorities": ["refund_not_wired"]
+      "assertions_execution_status": "not_run",
+      "source_authorities": [
+        "refund",
+        "payment",
+        "payment_repository",
+        "confirmation",
+        "cases"
+      ]
     },
     {
       "case_id": "VA-B11",
@@ -835,7 +866,7 @@
   "status_definitions": {
     "not_run": "No hosted pass credited to this written case; tests/assertions describe implementation, not an executed result.",
     "partial_existing_evidence": "Only explicitly named historical assertions have hosted evidence; no full written-case pass.",
-    "hosted_pending": "New probe awaits matching final JSON results and independent readbacks in workflow_dispatch run 48907673101 at eeb518fdbf633d72ae4c8ed723b2d59e6499a643 (20 probes). No pass is inferred from queued status.",
+    "hosted_pending": "Current 23 probes await matching hosted final JSON and independent readbacks. Original immutable run48907673101/eeb518fdbf633d72ae4c8ed723b2d59e6499a643 contains 20 probes only; it cannot credit the three new refund probes. No pass inferred from queue.",
     "not_implemented": "No valid real-domain PG probe for this obligation; concrete missing boundary stated in limits."
   },
   "provenance_path": "hosted-evidence.json",
@@ -918,13 +949,29 @@
         "PassengerKnowledgeRepository.findApprovedCandidates"
       ]
     },
-    "refund_not_wired": {
+    "refund": {
       "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
       "symbols": [
         "VoiceDomainToolPorts.handlePrepareRefund",
         "VoiceDomainToolPorts.executeConfirmedProposalEffect"
       ],
-      "execution_status": "not_run: paymentRefund domain not wired in PG harness"
+      "execution_status": "not_run: real paymentRefund is wired using full-migration PaymentPostgresHarness and synthetic PSP"
+    },
+    "payment": {
+      "path": "apps/api/src/modules/passenger-app/payment/payment-refund.service.ts",
+      "symbols": [
+        "PaymentRefundService.evaluateVoiceRefundEligibility",
+        "PaymentRefundService.executeVoicePolicyRefund"
+      ]
+    },
+    "payment_repository": {
+      "path": "apps/api/src/modules/passenger-app/payment/payment-refund.repository.ts",
+      "symbols": [
+        "PaymentRefundRepository.withRefundOrder",
+        "PaymentRefundSession.beginRefund",
+        "PaymentRefundSession.finishRefund"
+      ]
     }
-  }
+  },
+  "probe_count": 23
 }

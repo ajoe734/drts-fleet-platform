@@ -4,7 +4,8 @@
  * session admission and fault/expiry state, never successful receipts/orders.
  * Geo provider responses are synthetic; VoiceLocationService, official V0147
  * repositories, confirmation, service-area evaluator and order mutations run
- * unmocked. No telephony, model, real geography, PSP, quota or supply claim.
+ * unmocked. Refund fixtures reuse full production migrations and a synthetic
+ * PSP. No telephony, model, real geography, real PSP, quota or supply claim.
  */
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -33,11 +34,14 @@ import {
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
 import { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
+import { PaymentPostgresHarness } from "../../unit/pax-qa-20261009/payment-postgres-harness";
 
 describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
   "W7 journey/geo real PostgreSQL D1 components",
   () => {
     const h = createJourneyHarness();
+    const payment = new PaymentPostgresHarness();
+    let paymentOpened = false;
     type Session = Awaited<ReturnType<typeof h.seedSession>>;
     const observations: Array<{ label: string; rows: unknown[] }> = [];
     const outcomes: Array<{
@@ -88,7 +92,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           ),
         );
       } finally {
-        await h.close();
+        try {
+          await payment.close();
+        } finally {
+          await h.close();
+        }
       }
     }, 60_000);
 
@@ -788,6 +796,336 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       ).listAuthorizedOrderIds(s.sid, s.scopeId);
       return ctx;
     }
+
+    async function refundFixture(policyMax = 500) {
+      // The shared payment fixture is hosted-only and requires the explicit W7
+      // URL. Do not inherit its generic DATABASE_URL fallback or start a DB.
+      if (process.env.GITHUB_ACTIONS !== "true")
+        throw new Error(
+          "Refund PostgreSQL probes require GitHub-hosted execution",
+        );
+      const previous = process.env.PASSENGER_APP_TEST_DATABASE_URL;
+      process.env.PASSENGER_APP_TEST_DATABASE_URL =
+        process.env.UV_BOOKING_TEST_DATABASE_URL;
+      try {
+        if (!paymentOpened) {
+          await payment.open();
+          paymentOpened = true;
+        }
+        await payment.reset();
+      } finally {
+        if (previous === undefined)
+          delete process.env.PASSENGER_APP_TEST_DATABASE_URL;
+        else process.env.PASSENGER_APP_TEST_DATABASE_URL = previous;
+      }
+      await payment.allowVoiceCommandMutations();
+      const j = createJourneyHarness({
+        pool: payment.pool!,
+        paymentRefund: payment.refundService,
+      });
+      const s = await j.seedSession();
+      const { event } = await payment.obligation();
+      await payment.chargeService.onTripCompleted(event);
+      const grant = await j.repository.createIdentityGrant({
+        grantRef: randomUUID(),
+        voiceSessionId: s.sid,
+        purpose: "refund_access",
+        subjectRef: "synthetic-refund-owner",
+        actorRole: "booker",
+        contactRef: null,
+        maskedDestination: "***0042",
+        verifiedMethod: "otp",
+        accountVerified: false,
+        allowedResourceRefs: [event.orderId],
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      await payment.pool!.query(
+        "UPDATE voice.resource_scope SET runtime_mapping=$2::jsonb WHERE scope_id=$1",
+        [s.scopeId, JSON.stringify({ voiceAutoRefundMaxMinor: policyMax })],
+      );
+      // The gateway's authorized order list is a boundary fixture. Grant
+      // persistence, prepare/confirm, payment/complaint repositories are real.
+      const ctx = () => ({
+        ...j.makeCtx(s, randomUUID()),
+        authorizedOrderIds: [event.orderId],
+        verifiedCallScope: {
+          lineBindingId: "line_1",
+          resourceScope: {
+            brandId: s.brandId,
+            runtimeMapping: { voiceAutoRefundMaxMinor: policyMax },
+          },
+        },
+      });
+      async function observe(
+        label: string,
+        sql: string,
+        values: unknown[] = [],
+      ) {
+        const { rows } = await payment.pool!.query(sql, values);
+        observations.push({ label, rows });
+        return rows;
+      }
+      const metadata = await observe(
+        "refund full-migration database; synthetic PSP and gateway authorization boundary",
+        "SELECT current_database() AS isolated_database,current_setting('server_version') AS postgres_version,postgis_full_version() AS postgis_version",
+      );
+      expect(metadata[0].postgres_version).toMatch(/^16\./);
+      expect(metadata[0].postgis_version).toContain("POSTGIS=");
+      const before = await state();
+      expect(before[0]).toMatchObject({
+        charge_status: "captured",
+        billing_status: "captured",
+        refund_status: null,
+        refund_keys: 0,
+      });
+      async function state() {
+        return observe(
+          "independent refund charge, billing and journal readback",
+          `SELECT c.status AS charge_status,b.status AS billing_status,
+            c.amount_minor::int,c.refund_status,c.refund_idempotency_key,
+            c.refund_actor_id,c.provider_refund_ref,
+            (SELECT count(*)::int FROM passenger.payment_idempotency_keys k
+              WHERE k.entity_id=c.order_id AND k.operation='refund') AS refund_keys,
+            k.outcome AS refund_outcome,k.operation AS journal_operation
+          FROM passenger.payment_charge_records c
+          JOIN billing.multi_taxi_passenger_payments b ON b.payment_id=c.payment_id
+          LEFT JOIN passenger.payment_idempotency_keys k ON k.idempotency_key=c.refund_idempotency_key
+          WHERE c.order_id=$1`,
+          [event.orderId],
+        );
+      }
+      async function prepareRefund() {
+        const prepared = await j.ports.executeToolCall(
+          {
+            name: "prepare_refund",
+            args: { booking_ref: event.orderId, reason: "synthetic refund" },
+          },
+          ctx(),
+        );
+        expect(prepared.outcome).toBe("ok");
+        expect(await state()).toEqual(before);
+        expect(payment.provider.refund.mock.calls).toHaveLength(0);
+        return prepared;
+      }
+      async function arm(ref: string) {
+        const presented = await j.confirmation.presentProposalConfirmation({
+          voiceSessionId: s.sid,
+          proposalRef: ref,
+          trustedContext: ctx().trustedContext,
+        });
+        expect(presented.ok).toBe(true);
+        if (!presented.ok) throw new Error(presented.errorCode);
+        expect(
+          await j.confirmation.markProposalReadbackCompleted({
+            voiceSessionId: s.sid,
+            confirmationId: presented.confirmationId,
+            playbackSequence: 42,
+            playbackGeneration: 1,
+          }),
+        ).toBe(true);
+      }
+      const confirm = (ref: string) =>
+        j.ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: ref, decision: "confirm" },
+          },
+          ctx(),
+        );
+      return {
+        j,
+        s,
+        event,
+        grant,
+        before,
+        observe,
+        state,
+        prepareRefund,
+        arm,
+        confirm,
+        tightenPolicy: () => {
+          policyMax = 100;
+        },
+      };
+    }
+
+    it("VA-B09: real refund eligibility submits one review case with operation link and zero PSP refunds", async () => {
+      const f = await refundFixture(100);
+      const prepared = await f.prepareRefund();
+      expect(prepared.data).toMatchObject({
+        eligibility: "review_required",
+        effect: "submit_refund_review",
+      });
+      const ref = String(prepared.data.proposal_ref);
+      await f.arm(ref);
+      const result = await f.confirm(ref);
+      expect(result.outcome).toBe("ok");
+      expect(result.data).toMatchObject({
+        effect: "submit_refund_review",
+        status: "review_submitted",
+        receipt_status: "succeeded",
+      });
+      const cases = await f.observe(
+        "refund review case and committed operation independently linked",
+        `SELECT i.effect,i.status,i.operation_ref,l.resource_ref AS case_ref,
+          c.record->>'relatedOrderId' AS related_order_id,c.record->>'category' AS category
+        FROM voice.intent i JOIN voice.call_resource_link l USING(intent_id)
+        JOIN crm.phase1_complaint_cases c ON c.case_no=l.resource_ref
+        WHERE i.voice_session_id=$1`,
+        [f.s.sid],
+      );
+      expect(cases).toEqual([
+        expect.objectContaining({
+          effect: "submit_refund_review",
+          status: "committed",
+          operation_ref: prepared.data.operation_ref,
+          case_ref: result.data.case_ref,
+          related_order_id: f.event.orderId,
+          category: "fare_dispute",
+        }),
+      ]);
+      expect(
+        await f.observe(
+          "durable refund review operation receipt",
+          "SELECT event_type,public_projection->>'status' AS status,public_projection->>'receipt_status' AS receipt_status FROM voice.application_event WHERE voice_session_id=$1 AND operation_ref=$2",
+          [f.s.sid, prepared.data.operation_ref],
+        ),
+      ).toEqual([
+        {
+          event_type: "submit_refund_review_completed",
+          status: "review_submitted",
+          receipt_status: "succeeded",
+        },
+      ]);
+      expect(await f.state()).toEqual(f.before);
+      expect(payment.provider.refund.mock.calls).toHaveLength(0);
+      expect(payment.provider.readRefund.mock.calls).toHaveLength(0);
+    }, 240_000);
+
+    it("VA-B10: confirmed policy refund persists synthetic PSP receipt and one journal key across replay", async () => {
+      const f = await refundFixture();
+      const prepared = await f.prepareRefund();
+      expect(prepared.data).toMatchObject({
+        eligibility: "eligible_auto",
+        effect: "execute_policy_refund",
+      });
+      const ref = String(prepared.data.proposal_ref);
+      await f.arm(ref);
+      const result = await f.confirm(ref);
+      expect(result.outcome).toBe("ok");
+      const key = `pax:refund:${f.event.orderId}`;
+      expect(result.data).toMatchObject({
+        effect: "execute_policy_refund",
+        refund_ref: key,
+        amount_minor: 125,
+        receipt_status: "succeeded",
+      });
+      const after = await f.state();
+      expect(after).toEqual([
+        expect.objectContaining({
+          charge_status: "refunded",
+          billing_status: "refunded",
+          amount_minor: 125,
+          refund_status: "completed",
+          refund_keys: 1,
+          refund_idempotency_key: key,
+          refund_outcome: "completed",
+          journal_operation: "refund",
+          provider_refund_ref: `qa.refund.${key}`,
+          refund_actor_id: `voice:${f.s.sid}:${f.grant.grantRef}`,
+        }),
+      ]);
+      // Exercise the real payment domain's terminal same-key replay, with no
+      // platform identity or admin privilege supplied by the voice caller.
+      expect(
+        await payment.refundService.executeVoicePolicyRefund({
+          voiceSessionId: f.s.sid,
+          grantRef: f.grant.grantRef,
+          orderId: f.event.orderId,
+          reason: "synthetic refund",
+          policyAutoMaxMinor: 500,
+        }),
+      ).toMatchObject({ success: true, refundId: key });
+      expect(await f.state()).toEqual(after);
+      expect((await f.confirm(ref)).data).toMatchObject({
+        effect: "execute_policy_refund",
+        refund_ref: key,
+        receipt_status: "succeeded",
+      });
+      expect(await f.state()).toEqual(after);
+      expect(payment.provider.refund.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            idempotencyKey: key,
+            amountMinor: 125,
+            currency: "TWD",
+          }),
+        ],
+      ]);
+      expect(payment.provider.readRefund.mock.calls).toHaveLength(0);
+      expect(
+        await f.observe(
+          "refund intent and resource receipt",
+          `SELECT i.status,i.target_resource_ref,l.resource_type,l.resource_ref
+         FROM voice.intent i JOIN voice.call_resource_link l USING(intent_id)
+         WHERE i.voice_session_id=$1`,
+          [f.s.sid],
+        ),
+      ).toEqual([
+        {
+          status: "committed",
+          target_resource_ref: key,
+          resource_type: "refund",
+          resource_ref: key,
+        },
+      ]);
+    }, 240_000);
+
+    it("VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities", async () => {
+      for (const boundary of ["revoked-grant", "tightened-policy"] as const) {
+        const f = await refundFixture();
+        const prepared = await f.prepareRefund();
+        const ref = String(prepared.data.proposal_ref);
+        await f.arm(ref);
+        if (boundary === "revoked-grant")
+          await payment.pool!.query(
+            "UPDATE voice.identity_grant SET revoked_at=now() WHERE grant_id=$1",
+            [f.grant.grantId],
+          );
+        else {
+          f.tightenPolicy();
+          await payment.pool!.query(
+            "UPDATE voice.resource_scope SET runtime_mapping=$2::jsonb WHERE scope_id=$1",
+            [f.s.scopeId, JSON.stringify({ voiceAutoRefundMaxMinor: 100 })],
+          );
+        }
+        const result = await f.confirm(ref);
+        expect(result.outcome).toBe("rejected");
+        expect(result.error_code).toBe(
+          boundary === "revoked-grant"
+            ? "IDENTITY_REQUIRED"
+            : "REFUND_NOT_ELIGIBLE",
+        );
+        expect(await f.state()).toEqual(f.before);
+        expect(payment.provider.refund.mock.calls).toHaveLength(0);
+        expect(payment.provider.readRefund.mock.calls).toHaveLength(0);
+        expect(
+          await f.observe(
+            `${boundary}: zero committed refund intents or resource receipts`,
+            `SELECT (SELECT count(*)::int FROM voice.intent WHERE voice_session_id=$1 AND status='committed') AS committed,
+            (SELECT count(*)::int FROM voice.call_resource_link WHERE voice_session_id=$1) AS links`,
+            [f.s.sid],
+          ),
+        ).toEqual([{ committed: 0, links: 0 }]);
+        expect(
+          await f.observe(
+            `${boundary}: confirmation remains unconsumed after rejected effect`,
+            "SELECT count(*)::int AS consumed FROM voice.confirmation WHERE voice_session_id=$1 AND state='consumed'",
+            [f.s.sid],
+          ),
+        ).toEqual([{ consumed: 0 }]);
+      }
+    }, 240_000);
 
     it("VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language", async () => {
       const corpus = new PassengerKnowledgeRepository(h.database);

@@ -21,6 +21,7 @@ import { AuditNotificationService } from "../../../../apps/api/src/modules/audit
 import { AuditLogRepository } from "../../../../apps/api/src/modules/audit-notification/audit-log.repository";
 import { ComplaintRepository } from "../../../../apps/api/src/modules/complaint/complaint.repository";
 import { ComplaintService } from "../../../../apps/api/src/modules/complaint/complaint.service";
+import type { PaymentRefundService } from "../../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 
 // `tests/` is not under apps/api's package.json, so bare npm specifiers for
 // apps/api-only deps must go through a require() scoped there (same reason
@@ -89,10 +90,14 @@ async function applyBaseSchemasAndMigrations(
   );
 }
 
-export function createJourneyHarness() {
+export function createJourneyHarness(shared?: {
+  pool: InstanceType<typeof Pool>;
+  paymentRefund: PaymentRefundService;
+}) {
   const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
   const admin = new Pool({ connectionString });
   let pool: InstanceType<typeof Pool>;
+  if (shared) pool = shared.pool;
   let created = false;
   // Matched once (then cleared) against the SQL text sent on the client a
   // caller's `onConfirmed` transaction runs on -- same fault-injection
@@ -201,10 +206,17 @@ export function createJourneyHarness() {
     },
     undefined,
     undefined,
-    { ownedMobility: service, complaints },
+    {
+      ownedMobility: service,
+      complaints,
+      ...(shared ? { paymentRefund: shared.paymentRefund } : {}),
+    },
   );
 
   async function open() {
+    // PaymentPostgresHarness owns its full-migration database and cleanup.
+    // Reuse only the service wiring/session fixtures here, never its schema.
+    if (shared) return;
     await admin.query(`CREATE DATABASE ${databaseName}`);
     created = true;
     const url = new URL(connectionString!);
@@ -222,7 +234,7 @@ export function createJourneyHarness() {
   }
 
   async function close() {
-    if (pool) await pool.end();
+    if (pool && !shared) await pool.end();
     if (created && admin) {
       await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
     }

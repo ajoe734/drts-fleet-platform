@@ -34,16 +34,24 @@ def main():
     parser.add_argument("--readbacks", type=Path)
     parser.add_argument("--checkout-sha")
     parser.add_argument("--run-id")
+    parser.add_argument("--source-ref", help="Validate a preserved historical checkout, without credit to current probes")
     args = parser.parse_args()
-    index = json.loads((HERE / "case-index.json").read_text())
-    spec_bytes = (ROOT / index["spec_path"]).read_bytes()
+    def source(path):
+        if args.source_ref:
+            require(re.fullmatch(r"[0-9a-f]{40}", args.source_ref), "Expected full historical source SHA")
+            return subprocess.check_output(["git", "show", f"{args.source_ref}:{path.relative_to(ROOT)}"], cwd=ROOT)
+        return path.read_bytes()
+
+    index = json.loads(source(HERE / "case-index.json"))
+    spec_bytes = source(ROOT / index["spec_path"])
     require(hashlib.sha256(spec_bytes).hexdigest() == index["spec_sha256"], "Spec digest changed")
     spec = {c["case_id"]: c for c in json.loads(spec_bytes)["cases"]}
     rows = index["cases"]
     require(len(rows) == len(EXPECTED) == 37, "Expected exactly 37 cases")
     require({c["case_id"] for c in rows} == EXPECTED, "Case identities missing/duplicated/unexpected")
-    titles = re.findall(r'    it\("([^"]+)"', TEST.read_text())
-    require(len(titles) == len(set(titles)) == 20, "Expected 20 unique W7 probes")
+    titles = re.findall(r'    it\("([^"]+)"', source(TEST).decode())
+    count = index.get("probe_count", 20 if args.source_ref else None)
+    require(len(titles) == len(set(titles)) == count, "W7 probe count/identity mismatch")
     linked = set()
     for row in rows:
         original = spec[row["case_id"]]
@@ -59,21 +67,26 @@ def main():
             linked.add(ref["title"])
         require(bool(row["tests"]) == bool(row["assertions"]), "Assertions need an executable probe")
     require(linked == set(titles), "Unindexed probes")
-    print("Index valid: 37 exact specification rows, 20 exact probe titles; no hosted credit from this check.")
+    print(f"Index valid: 37 exact specification rows, {len(titles)} exact probe titles; no hosted credit from this check.")
     hosted_args = [args.results, args.readbacks, args.checkout_sha, args.run_id, args.expected_files]
     if not any(hosted_args):
         return
     require(all(hosted_args), "Supply --results, --readbacks, --checkout-sha, --run-id and --expected-files together")
     require(re.fullmatch(r"[0-9a-f]{40}", args.checkout_sha), "Expected full checkout SHA")
+    require(not args.source_ref or args.source_ref == args.checkout_sha, "Historical source and checkout must match")
     report = json.loads(args.results.read_text())
     back = json.loads(args.readbacks.read_text())
     require(back["sourceSha"] == args.checkout_sha, "Readback checkout mismatch")
     require(str(back["runId"]) == args.run_id, "Readback run mismatch")
     require(back["fullJourneyAcceptance"] is False and back["syntheticGeoProvider"] is True, "Boundary labels missing")
-    # A result for the earlier 19-probe composition cannot validate current source.
-    for path in [TEST, HERE / "postgres-harness.ts"]:
+    # Earlier compositions cannot validate current source. Historical mode reads
+    # their exact committed index/test/harness and explicitly withholds current credit.
+    paths = [TEST, HERE / "postgres-harness.ts"]
+    if "PaymentPostgresHarness" in source(TEST).decode():
+        paths.append(ROOT / "tests/unit/pax-qa-20261009/payment-postgres-harness.ts")
+    for path in paths:
         content = subprocess.check_output(["git", "show", f"{args.checkout_sha}:{path.relative_to(ROOT)}"], cwd=ROOT)
-        require(content == path.read_bytes(), f"Hosted/current source mismatch: {path.name}")
+        require(content == source(path), f"Hosted/selected source mismatch: {path.name}")
     metadata = back["databaseMetadata"]
     require(str(metadata["postgres_version"]).startswith("16."), "Expected PostgreSQL 16")
     require("POSTGIS=" in metadata["postgis_version"], "Expected active PostGIS extension")
@@ -101,6 +114,8 @@ def main():
     require(all(o["readbacks"] for o in observations), "Missing independent readbacks")
     # afterEach can see provisional states; JSON reporter is final status authority.
     print(f"Hosted components verified: {len(results)} passed, zero skipped; checkout={args.checkout_sha}, run={args.run_id}.")
+    if args.source_ref:
+        print("Historical checkout only; NO credit to current source or newly added probes.")
     print("Case limits still apply; this does not promote any full VA case, F4, D2 or D3.")
 
 
