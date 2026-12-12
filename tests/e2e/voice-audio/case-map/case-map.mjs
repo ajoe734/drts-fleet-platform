@@ -80,6 +80,24 @@ const D2_PROFILE = {
   dispatch_supply_when_needed: "isolated_test_drivers_and_vehicles",
 };
 
+const DISPATCH_POOL = "isolated_dispatch_pool";
+const DISPATCH_OUTBOX_ONLY = "isolated_dispatch_outbox_only";
+const D2_EXECUTION_APPROVALS = [
+  "isolated_hosted_runner",
+  "audio_provenance",
+  "live_provider_budget",
+];
+const D1_DISPATCH_OUTBOX = {
+  database: "dedicated_migrated_postgresql_postgis",
+  execution: "direct_voice_command_runner",
+  disabled_consumers: [
+    "request_dispatch",
+    "notify_booking_result",
+    "publish_booking_audit",
+  ],
+  cleanup: "remove_run_scoped_booking_and_outbox_before_consumers_resume",
+};
+
 const APPROVAL_REQUIREMENTS = {
   isolated_hosted_runner:
     "核准 runner、隔離環境、候選 SHA、窗口、IAM、網路、隔離資料與清理",
@@ -94,7 +112,10 @@ const APPROVAL_REQUIREMENTS = {
   independent_evaluators: "確認適用評審、評分 rubric 及證據取得方式",
   isolated_agent_sip:
     "確認隔離 SIP agent simulator／席位及雙向媒體證據的核准範圍",
-  isolated_dispatch_pool: "核准隔離的測試司機／車輛及派遣、通知清理範圍",
+  [DISPATCH_POOL]:
+    "實際建單、派遣或消費派遣 outbox 的子案，須核准隔離測試司機／車輛與派遣、通知及清理範圍",
+  [DISPATCH_OUTBOX_ONLY]:
+    "核准 D1 專用遷移後 DB 與直接 command runner，確認派遣、通知、稽核發布消費者停用，並在恢復消費前清理該 run 的建單與 outbox",
   psp_refund_sandbox: "核准隔離 PSP 退款 sandbox、收據及資料範圍",
   otp_sms_test_channel: "核准 OTP/SMS sandbox 或可驗證隔離渠道與 allowlist",
   callback_test_channel: "核准回撥測試地址、隔離遞送／收據與 allowlist",
@@ -140,16 +161,20 @@ const DISPATCH_CASES = new Set([
   "VA-C12",
   "VA-M01",
   "VA-M02",
+  "VA-M05",
   "VA-M07",
   "VA-M08",
   "VA-G09",
+  "VA-R05",
   "VA-R09",
 ]);
+// These DBQA cases execute booking commands directly in a dedicated DB.
+const D1_OUTBOX_CASES = new Set(["VA-R02", "VA-R04", "VA-R07"]);
 const OTP_CASES = new Set(["VA-H10", "VA-S01", "VA-S05"]);
 const CALLBACK_CASES = new Set(["VA-H10", "VA-H11"]);
 
 // Acceptance §4. SIP basic is a standalone transport smoke. The API-timeout
-// readback additionally uses the original D1-only R04 as supporting coverage.
+// readback uses the original D1-only R04 as support for a separate D2 variant.
 const SMOKE_PLAN = [
   {
     id: "sip_basic",
@@ -207,6 +232,14 @@ const SMOKE_PLAN = [
     id: "provider_api_fault",
     d2_case_ids: ["VA-R06"],
     d1_support_case_ids: ["VA-R04"],
+    d2_variants: [
+      {
+        id: "d2_api_timeout_fault_variant",
+        reference_case_id: "VA-R04",
+        profile: D2_PROFILE.evidence_class,
+        unverified_approvals: [...D2_EXECUTION_APPROVALS, DISPATCH_POOL],
+      },
+    ],
     checks: [
       "live_provider_disconnect_and_recovery",
       "d2_api_timeout_fault_variant",
@@ -352,20 +385,31 @@ function mapCase(row, smoke) {
   const pilot = levels.includes(D4_PILOT);
   const geo = env.geo_provider === "real_geo_provider_sandbox";
   const realDb = levels.includes(D1_DB);
-  const sandboxes = [];
-  if (hasD2 && AGENT_SIP_CASES.has(id)) sandboxes.push("isolated_agent_sip");
-  if (hasD2 && DISPATCH_CASES.has(id)) sandboxes.push("isolated_dispatch_pool");
-  if (env.psp_payment !== "not_required") sandboxes.push("psp_refund_sandbox");
-  if (OTP_CASES.has(id)) sandboxes.push("otp_sms_test_channel");
-  if (CALLBACK_CASES.has(id)) sandboxes.push("callback_test_channel");
+  const dispatch = DISPATCH_CASES.has(id);
+  const d1OutboxOnly = realDb && D1_OUTBOX_CASES.has(id);
+  const sharedSandboxes = [];
+  if (env.psp_payment !== "not_required")
+    sharedSandboxes.push("psp_refund_sandbox");
+  if (OTP_CASES.has(id)) sharedSandboxes.push("otp_sms_test_channel");
+  if (CALLBACK_CASES.has(id)) sharedSandboxes.push("callback_test_channel");
+
+  const d1Sandboxes = realDb ? [...sharedSandboxes] : [];
+  if (d1OutboxOnly) d1Sandboxes.push(DISPATCH_OUTBOX_ONLY);
+  const d2Sandboxes = [];
+  if (hasD2 && AGENT_SIP_CASES.has(id)) d2Sandboxes.push("isolated_agent_sip");
+  if (hasD2 && dispatch) d2Sandboxes.push(DISPATCH_POOL);
+  const d3Sandboxes = carrier && dispatch ? [DISPATCH_POOL] : [];
+  const sandboxes = [
+    ...new Set([
+      ...d2Sandboxes,
+      ...sharedSandboxes,
+      ...d1Sandboxes,
+      ...d3Sandboxes,
+    ]),
+  ];
 
   const d2Gaps = hasD2
-    ? [
-        "isolated_hosted_runner",
-        "audio_provenance",
-        "live_provider_budget",
-        ...sandboxes,
-      ]
+    ? [...D2_EXECUTION_APPROVALS, ...d2Sandboxes, ...sharedSandboxes]
     : [];
   if (hasD2 && geo) d2Gaps.push("live_geo_and_site_data");
   if (id === "VA-R01") d2Gaps.push("arguments_delta_provider_profile");
@@ -379,6 +423,7 @@ function mapCase(row, smoke) {
     d3Gaps.push("consented_human_holdout", "independent_evaluators");
   if (!hasD2 && carrier)
     d3Gaps.push("isolated_hosted_runner", "live_provider_budget");
+  d3Gaps.push(...d3Sandboxes);
 
   return {
     case_id: id,
@@ -392,6 +437,9 @@ function mapCase(row, smoke) {
     harness_status: "not_run",
     prerequisites: {
       d1_real_db: realDb,
+      d1_dispatch_outbox: d1OutboxOnly
+        ? structuredClone(D1_DISPATCH_OUTBOX)
+        : null,
       d2: hasD2
         ? {
             profile: D2_PROFILE.evidence_class,
@@ -424,17 +472,7 @@ function mapCase(row, smoke) {
       d4_pilot_cutover: pilot,
     },
     unverified_approvals: {
-      d1: realDb
-        ? [
-            "isolated_hosted_runner",
-            ...sandboxes.filter(
-              (sandbox) =>
-                sandbox === "psp_refund_sandbox" ||
-                sandbox === "otp_sms_test_channel" ||
-                sandbox === "callback_test_channel",
-            ),
-          ]
-        : [],
+      d1: realDb ? ["isolated_hosted_runner", ...d1Sandboxes] : [],
       d2: d2Gaps,
       d3: d3Gaps,
       d4: pilot ? ["pilot_cutover", "live_provider_budget"] : [],
@@ -454,6 +492,7 @@ export function buildCaseMap(fixture, acceptanceOwners) {
   const smoke = SMOKE_PLAN.map((step, index) => ({
     order: index + 1,
     harness_status: "not_run",
+    d2_variants: [],
     ...structuredClone(step),
     d1_support_case_ids: [...(step.d1_support_case_ids ?? [])],
   }));

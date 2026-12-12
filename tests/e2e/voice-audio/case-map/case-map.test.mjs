@@ -247,6 +247,7 @@ test("F1 isolates dispatch for confirmed bookings while keeping preview and reje
     "VA-C10",
     "VA-M08",
     "VA-G09",
+    "VA-R05",
   ].filter((id) => {
     const { prerequisites, unverified_approvals } = byId.get(id);
     return (
@@ -256,6 +257,107 @@ test("F1 isolates dispatch for confirmed bookings while keeping preview and reje
     );
   });
   assert.deepEqual(missing, [], "missing the D2 dispatch gate");
+});
+
+test("F1 isolates the D1 booking outbox for replay, timeout, and crash recovery", () => {
+  const outbox = "isolated_dispatch_outbox_only";
+  const ids = ["VA-R02", "VA-R04", "VA-R07"];
+  for (const id of ids) {
+    const { prerequisites, required_evidence_levels, unverified_approvals } =
+      byId.get(id);
+    assert.deepEqual(
+      required_evidence_levels,
+      ["D1_contract_unit", "D1_real_db"],
+      id,
+    );
+    assert.equal(prerequisites.d2, null, id);
+    assert.deepEqual(unverified_approvals.d2, [], id);
+  }
+  assert.deepEqual(
+    ids.filter((id) => !byId.get(id).prerequisites.d1_dispatch_outbox),
+    [],
+    "missing the D1 booking outbox boundary",
+  );
+  for (const id of ids) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.deepEqual(
+      prerequisites.d1_dispatch_outbox,
+      {
+        database: "dedicated_migrated_postgresql_postgis",
+        execution: "direct_voice_command_runner",
+        disabled_consumers: [
+          "request_dispatch",
+          "notify_booking_result",
+          "publish_booking_audit",
+        ],
+        cleanup: "remove_run_scoped_booking_and_outbox_before_consumers_resume",
+      },
+      id,
+    );
+    assert.ok(prerequisites.sandboxes.includes(outbox), id);
+    assert.ok(unverified_approvals.d1.includes(outbox), id);
+    assert.ok(!unverified_approvals.d1.includes("isolated_dispatch_pool"), id);
+  }
+  for (const id of ["VA-R08", "VA-A03"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.equal(prerequisites.d1_dispatch_outbox, null, id);
+    assert.ok(!prerequisites.sandboxes.includes(outbox), id);
+    assert.ok(!unverified_approvals.d1.includes(outbox), id);
+  }
+});
+
+test("F1 requires the dispatch pool on D3 booking paths and preserves non-committing holdout cases", () => {
+  const dispatch = "isolated_dispatch_pool";
+  const cohort = byId.get("VA-M05");
+  assert.equal(cohort.prerequisites.d2, null);
+  assert.deepEqual(cohort.unverified_approvals.d2, []);
+  for (const id of ["VA-M05", "VA-B01"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.equal(prerequisites.d3_carrier_pstn, true, id);
+    assert.ok(prerequisites.sandboxes.includes(dispatch), id);
+    assert.ok(unverified_approvals.d3.includes(dispatch), id);
+  }
+  assert.equal(
+    cohort.prerequisites.d3_human_audio.holdout_partition,
+    "final_holdout",
+  );
+  for (const id of ["VA-M03", "VA-G05", "VA-G07", "VA-G10"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.ok(prerequisites.d3_human_audio, id);
+    assert.ok(!prerequisites.sandboxes.includes(dispatch), id);
+    assert.ok(!unverified_approvals.d3.includes(dispatch), id);
+  }
+});
+
+test("F1 smoke 9 gates a separate D2 post-commit timeout variant without changing VA-R04", () => {
+  const fault = map.smoke[8];
+  assert.deepEqual(fault.d2_case_ids, ["VA-R06"]);
+  assert.deepEqual(fault.d1_support_case_ids, ["VA-R04"]);
+  assert.deepEqual(fault.d2_variants, [
+    {
+      id: "d2_api_timeout_fault_variant",
+      reference_case_id: "VA-R04",
+      profile: map.d2_profile.evidence_class,
+      unverified_approvals: [
+        "isolated_hosted_runner",
+        "audio_provenance",
+        "live_provider_budget",
+        "isolated_dispatch_pool",
+      ],
+    },
+  ]);
+  assert.equal(byId.get("VA-R04").prerequisites.d2, null);
+  assert.deepEqual(byId.get("VA-R04").unverified_approvals.d2, []);
+  assert.ok(
+    !byId
+      .get("VA-R06")
+      .unverified_approvals.d2.includes("isolated_dispatch_pool"),
+  );
+  assert.ok(
+    map.smoke.every(
+      (step) => step.order === 9 || step.d2_variants.length === 0,
+    ),
+  );
 });
 
 test("F2 requires D2 approval for semantic and independent reviewers", () => {
