@@ -9,8 +9,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { synthesisInput } from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
-import { transcodeWavToPcmu } from "./wav.mjs";
+import { inspectWav, transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
 const checkedIn = () =>
@@ -166,6 +167,33 @@ const metadataRejections = [
     /synthesis_input_sha256_mismatch/,
   ],
   [
+    "unapproved TTS command",
+    (entry) => {
+      entry.synthesis.command = entry.synthesis.command.replace(
+        "-s 165",
+        "-s 180",
+      );
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "unapproved TTS version",
+    (entry) => {
+      entry.synthesis.version = "espeak-ng 1.52";
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "TTS for an unregistered turn even with its correct script hash",
+    (entry) => {
+      entry.turn_id = "utt_l01_02";
+      entry.synthesis.input_sha256 = sha256(
+        synthesisInput(entry.source_ref, entry.case_id, entry.turn_id),
+      );
+    },
+    /tts_recipe_audio_mismatch/,
+  ],
+  [
     "false measured duration",
     (entry) => {
       entry.original.duration_ms += 1;
@@ -255,6 +283,44 @@ test("converts 16k stereo to 8k mono and pads only the last packet", () => {
   assert.notEqual(bytes[0], bytes[80]);
   assert.equal(bytes[240], bytes[80]);
   assert.ok(bytes.subarray(241).every((value) => value === 0xff));
+});
+
+for (const [label, index] of [
+  ["other-case speech", 1],
+  ["procedural noise", 2],
+]) {
+  test(`rejects ${label} substituted for booking TTS with matching WAV and PCMU metadata`, async () => {
+    const manifest = checkedIn();
+    const { original, transcoded } = manifest.utterances[index];
+    manifest.utterances[0] = {
+      ...manifest.utterances[0],
+      original,
+      transcoded,
+    };
+    await assert.rejects(
+      validateCorpus(manifest),
+      /utterances\[0\]: tts_recipe_audio_mismatch/,
+    );
+  });
+}
+
+test("rejects a rehashed TTS WAV even when filenames, format and PCMU are unchanged", async (t) => {
+  const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+  t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
+  mkdirSync(join(assetRoot, "seeds"));
+  const entry = checkedIn().utterances[1];
+  const wav = readFileSync(new URL(entry.original.location, here));
+  // A one-bit PCM change can disappear in the lossy transcode.
+  inspectWav(wav).pcm[0] ^= 1;
+  const { bytes } = transcodeWavToPcmu(wav);
+  assert.equal(sha256(bytes), entry.transcoded.sha256);
+  writeFileSync(join(assetRoot, entry.original.location), wav);
+  writeFileSync(join(assetRoot, entry.transcoded.location), bytes);
+  entry.original.sha256 = sha256(wav);
+  await assert.rejects(
+    validateCorpus(manifestFor(entry), { assetRoot }),
+    /tts_recipe_audio_mismatch/,
+  );
 });
 
 test("rejects speech labeled as procedural noise even with matching audio metadata", async () => {
