@@ -82,10 +82,27 @@ export default async function ReceiptPage({
     unavailableExplanation = "receipt.banner.body";
   } else if (booking.status === "cancelled") {
     tripOutcome = "status.order.cancelled";
-    unavailableExplanation =
-      booking.approvalState === "rejected"
-        ? "receipt.unavailable.approvalRejected"
-        : "receipt.unavailable.cancelled";
+    unavailableExplanation = "receipt.unavailable.cancelled";
+    if (booking.approvalState === "rejected") {
+      unavailableExplanation = "receipt.unavailable.approvalRejected";
+    } else if (booking.orderId) {
+      const order = await client.getOrder(booking.orderId).catch(() => null);
+      if (
+        order?.tenantId === session.tenantId &&
+        order.bookingId === bookingId &&
+        order.orderId === booking.orderId &&
+        order.status === "cancelled"
+      ) {
+        switch (order.cancelReason) {
+          case "no_supply_cancelled":
+            unavailableExplanation = "receipt.unavailable.noSupplyCancelled";
+            break;
+          case "booking_approval_rejected":
+            unavailableExplanation = "receipt.unavailable.approvalRejected";
+            break;
+        }
+      }
+    }
   } else if (booking.orderStatus === "proof_pending") {
     tripOutcome = "receipt.proofPending";
     unavailableExplanation = "receipt.unavailable.proofPending";

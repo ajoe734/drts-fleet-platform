@@ -243,6 +243,31 @@ it("renders the English dispatch outcome on the actual history row", async () =>
   expect(await screen.findByText("No available vehicle")).toBeDefined();
 });
 
+it("opens the cancelled trip outcome from booking details", async () => {
+  const booking = {
+    ...enterpriseDispatchBookingRecord,
+    status: "cancelled",
+    orderStatus: "cancelled",
+  };
+  const fetchBooking = vi.fn(async () => Response.json({ data: booking }));
+  vi.stubGlobal("fetch", fetchBooking);
+  render(
+    React.createElement(LanguageProvider, {
+      defaultLocale: "en",
+      children: React.createElement(EnterpriseBookingDetail, {
+        bookingId: booking.bookingId,
+        tenantId: booking.tenantId,
+      }),
+    }),
+  );
+  const outcome = await screen.findByRole("link", {
+    name: "View trip outcome",
+  });
+  expect(outcome.getAttribute("href")).toBe(`/receipts/${booking.bookingId}`);
+  expect(screen.queryByRole("link", { name: "View receipt" })).toBeNull();
+  expect(fetchBooking).toHaveBeenCalledTimes(1);
+});
+
 it.each([
   { locale: "en", editLabel: "Edit", placardLabel: "Placard", changed: false },
   { locale: "zh", editLabel: "修改", placardLabel: "舉牌", changed: true },

@@ -225,6 +225,10 @@ export class EnterpriseDispatchTenantClient {
     return this.client.getTenantBooking(bookingId) as Promise<BookingRecord>;
   }
 
+  async getOrder(orderId: string) {
+    return this.client.getTenantOrder(orderId);
+  }
+
   async getBookingReceipt(
     bookingId: string,
   ): Promise<EnterpriseBookingReceipt> {

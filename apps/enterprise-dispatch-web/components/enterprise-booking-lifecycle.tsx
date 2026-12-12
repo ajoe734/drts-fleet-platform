@@ -741,6 +741,12 @@ export function EnterpriseBookingDetail({
   const display = bookingState(booking, tr);
   const canEdit = actionAllowed(booking, "edit");
   const canCancel = actionAllowed(booking, "cancel");
+  const receiptAction =
+    booking.status === "cancelled"
+      ? "detail.tripOutcome"
+      : booking.status === "completed" && booking.orderId === receiptOrderId
+        ? "detail.receipt"
+        : null;
 
   async function cancel() {
     if (!canCancel || isCancelling) return;
@@ -780,14 +786,12 @@ export function EnterpriseBookingDetail({
         sub={`${booking.pickup.address} → ${booking.dropoff.address}`}
         actions={
           <>
-            {booking.status === "completed" &&
-            booking.bookingId === bookingId &&
-            booking.orderId === receiptOrderId ? (
+            {receiptAction && booking.bookingId === bookingId ? (
               <Link
                 href={receiptHref}
                 style={entBtnStyle(t, { variant: "default" })}
               >
-                <EBtnContent>{tr("detail.receipt")}</EBtnContent>
+                <EBtnContent>{tr(receiptAction)}</EBtnContent>
               </Link>
             ) : null}
             <Link

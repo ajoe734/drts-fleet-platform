@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as apiClient from "@drts/api-client";
 import * as contracts from "@drts/contracts";
-import type { BookingRecord } from "@drts/contracts";
+import type { BookingRecord, OwnedOrderRecord } from "@drts/contracts";
 import * as uiTokens from "@drts/ui-tokens";
 import * as uiWeb from "@drts/ui-web";
 import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
@@ -15,6 +15,7 @@ const costCenterCode = "CC-ENG-2";
 const quotaPath = `/api/tenant/cost-centers/${encodeURIComponent(costCenterCode)}/quota`;
 const bookingId = "EB-7K2E1D";
 const bookingPath = `/api/tenant/bookings/${bookingId}`;
+const orderPath = "/api/tenant/orders/order-eng";
 
 function loadBookingPage(locale: "en" | "zh", signedIn = true) {
   return createUiModuleLoader(appRoot, {
@@ -68,6 +69,12 @@ function mockEnterpriseApi(
   > & {
     responseStatus?: number;
     businessDispatchSubtype?: BookingRecord["businessDispatchSubtype"] | null;
+    cancelledOrder?: Partial<
+      Pick<
+        OwnedOrderRecord,
+        "tenantId" | "bookingId" | "orderId" | "status" | "cancelReason"
+      >
+    >;
   },
   receipt?: { tenantId?: string; pdf?: boolean },
   policy?: {
@@ -132,6 +139,16 @@ function mockEnterpriseApi(
         reservationWindowStart: "2026-12-15T10:00:00+08:00",
         costCenter: costCenterCode,
         quotedFare: { amountMinor: 218000, currency: "TWD" },
+      });
+    }
+    if (booking?.cancelledOrder && path === orderPath) {
+      return apiResponse({
+        bookingId,
+        orderId: "order-eng",
+        tenantId: "tenant-eng",
+        status: "cancelled",
+        cancelReason: "no_supply_cancelled",
+        ...booking.cancelledOrder,
       });
     }
     if (path === `${bookingPath}/receipt`) {
@@ -788,10 +805,9 @@ describe("enterprise receipt outcome", () => {
       expect(historical).toContain(unavailable);
       expect(historical).not.toContain(rejected);
       expect(historical).not.toContain("/download");
-      expect(historicalRequests.map(({ path }) => path)).toEqual([
-        "/api/auth/session",
-        bookingPath,
-      ]);
+      expect(historicalRequests.map(({ path }) => path)).not.toContain(
+        `${bookingPath}/receipt`,
+      );
 
       const rejectedRequests = mockEnterpriseApi(200, null, {
         status: "cancelled",
@@ -806,6 +822,74 @@ describe("enterprise receipt outcome", () => {
         "/api/auth/session",
         bookingPath,
       ]);
+    },
+  );
+
+  it.each([
+    [
+      "en",
+      "no_supply_cancelled",
+      "No available vehicles. Cancelled trips do not have a receipt.",
+    ],
+    ["zh", "no_supply_cancelled", "無可用車輛。已取消的行程不提供收據。"],
+    [
+      "en",
+      "booking_approval_rejected",
+      "Approval rejected. Cancelled trips do not have a receipt.",
+    ],
+  ] as const)(
+    "shows a recorded cancellation reason in %s for %s",
+    async (locale, cancelReason, explanation) => {
+      const requests = mockEnterpriseApi(200, null, {
+        status: "cancelled",
+        orderStatus: "cancelled",
+        ...(cancelReason === "no_supply_cancelled"
+          ? { approvalState: "not_required" as const }
+          : {}),
+        cancelledOrder: { cancelReason },
+      });
+
+      const html = renderToStaticMarkup(await loadReceipt(true, locale));
+
+      expect(html).toContain(explanation);
+      expect(html).not.toContain("/download");
+      expect(requests).toContainEqual({
+        path: orderPath,
+        authorization: "Bearer signed-session",
+        tenantId: "tenant-eng",
+      });
+      expect(requests.map(({ path }) => path)).toEqual([
+        "/api/auth/session",
+        bookingPath,
+        orderPath,
+      ]);
+    },
+  );
+
+  it.each([
+    { tenantId: "wrong-tenant" },
+    { bookingId: "wrong-booking" },
+    { orderId: "wrong-order" },
+    { status: "completed" as const },
+    { cancelReason: "Internal operator note" },
+    { cancelReason: null },
+  ])(
+    "keeps the generic receipt outcome for an unusable cancellation reason (%j)",
+    async (cancelledOrder) => {
+      const requests = mockEnterpriseApi(200, null, {
+        status: "cancelled",
+        orderStatus: "cancelled",
+        approvalState: "not_required",
+        cancelledOrder,
+      });
+
+      const html = renderToStaticMarkup(await loadReceipt());
+
+      expect(requests.map(({ path }) => path)).toContain(orderPath);
+      expect(html).toContain("Cancelled trips do not have a receipt.");
+      expect(html).not.toMatch(
+        /No available vehicles|Internal operator note|\/download/,
+      );
     },
   );
 

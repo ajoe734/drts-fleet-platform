@@ -388,6 +388,7 @@ const en = {
   "detail.card.progress": "Progress rail",
   "detail.back": "Back to list",
   "detail.receipt": "View receipt",
+  "detail.tripOutcome": "View trip outcome",
   "receipt.title": "Trip receipt · {id}",
   "receipt.subtitle":
     "Receipts are shown only for supported channels and supported states.",
@@ -802,6 +803,8 @@ const en = {
   "receipt.unavailable.cancelled": "Cancelled trips do not have a receipt.",
   "receipt.unavailable.approvalRejected":
     "Approval rejected. Cancelled trips do not have a receipt.",
+  "receipt.unavailable.noSupplyCancelled":
+    "No available vehicles. Cancelled trips do not have a receipt.",
   "receipt.unavailable.incomplete":
     "A receipt can only be issued after the trip is complete.",
   "receipt.unavailable.proofPending":
@@ -1256,6 +1259,7 @@ const zh: Record<TranslationKey, string> = {
   "detail.card.progress": "進度 rail",
   "detail.back": "返回列表",
   "detail.receipt": "查看收據",
+  "detail.tripOutcome": "查看行程結果",
   "receipt.title": "行程收據 · {id}",
   "receipt.subtitle": "收據只在支援的渠道與狀態下顯示。",
   "receipt.card.summary": "收據摘要",
@@ -1624,6 +1628,8 @@ const zh: Record<TranslationKey, string> = {
   "receipt.proofPending": "等待行程憑證",
   "receipt.unavailable.cancelled": "已取消的行程不提供收據。",
   "receipt.unavailable.approvalRejected": "審批遭拒。已取消的行程不提供收據。",
+  "receipt.unavailable.noSupplyCancelled":
+    "無可用車輛。已取消的行程不提供收據。",
   "receipt.unavailable.incomplete": "行程完成後才能開立收據。",
   "receipt.unavailable.proofPending": "須補齊所需的行程憑證，才能開立收據。",
   "receipt.backHistory": "返回歷史",
