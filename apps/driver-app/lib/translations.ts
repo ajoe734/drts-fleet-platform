@@ -8083,6 +8083,10 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "已過期，暫停接單",
     en: "Expired — offer actions paused",
   },
+  m2022: {
+    zhTW: "無法取得裝置定位（權限被拒絕），請手動輸入目前位置。",
+    en: "Couldn't get your device location (permission denied) — please enter your current location manually.",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

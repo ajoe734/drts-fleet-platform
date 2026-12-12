@@ -11,7 +11,9 @@ import { BreakGlassBanner } from "@/components/break-glass-context";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  AlertTriangle,
   Bell,
+  Building2,
   ClipboardList,
   CreditCard,
   DollarSign,
@@ -27,6 +29,7 @@ import {
   Search,
   Shield,
   ShieldCheck,
+  Star,
   Truck,
   Users,
   type LucideIcon,
@@ -39,6 +42,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "@/lib/i18n";
+import { usePlatformAdminAuthority } from "@/lib/platform-admin-authority";
 import { getRuntimeApiBaseUrl } from "@/lib/runtime-config";
 import { t as translate, type Locale } from "@/lib/translations";
 import { getPlatformLabel } from "@/lib/localized-labels";
@@ -79,11 +83,19 @@ type AdminShellProps = {
   env?: string | undefined;
 };
 
-type NavRoute = {
-  key: keyof typeof PLATFORM_ADMIN_ROUTE_REGISTRY;
+type SupplementalNavRouteKey =
+  | "agencies"
+  | "multi-taxi-certificates"
+  | "p5-ratings"
+  | "p5-fare-anomalies";
+
+export type NavRoute = {
+  key: keyof typeof PLATFORM_ADMIN_ROUTE_REGISTRY | SupplementalNavRouteKey;
+  href?: string;
   icon: LucideIcon;
   section: string;
   labelKey: string;
+  requiredScopes?: readonly string[];
 };
 
 type NavSection = {
@@ -153,6 +165,14 @@ const routes: NavRoute[] = [
     icon: ShieldCheck,
     section: "fleet",
     labelKey: "adminShell.route.multiTaxiAuthorizations",
+  },
+  {
+    key: "multi-taxi-certificates",
+    href: "/multi-taxi-certificates",
+    icon: ShieldCheck,
+    section: "fleet",
+    labelKey: "adminShell.route.multiTaxiCertificates",
+    requiredScopes: ["foundation:read"],
   },
   {
     key: "vehicle-eligibility",
@@ -239,10 +259,26 @@ const routes: NavRoute[] = [
     labelKey: "adminShell.route.p5Records",
   },
   {
+    key: "p5-ratings",
+    href: "/p5-ratings",
+    icon: Star,
+    section: "fleet",
+    labelKey: "adminShell.route.p5Ratings",
+    requiredScopes: ["multi_taxi_ratings:read"],
+  },
+  {
     key: "p5-fares",
     icon: DollarSign,
     section: "commerce",
     labelKey: "adminShell.route.p5Fares",
+  },
+  {
+    key: "p5-fare-anomalies",
+    href: "/p5-fare-anomalies",
+    icon: AlertTriangle,
+    section: "commerce",
+    labelKey: "adminShell.route.p5FareAnomalies",
+    requiredScopes: ["foundation:read"],
   },
   {
     key: "switchboard",
@@ -293,6 +329,14 @@ const routes: NavRoute[] = [
     labelKey: "adminShell.route.audit",
   },
   {
+    key: "agencies",
+    href: "/agencies",
+    icon: Building2,
+    section: "ops",
+    labelKey: "adminShell.route.agencies",
+    requiredScopes: ["agency:directory:read"],
+  },
+  {
     key: "feature-flags",
     icon: Flag,
     section: "ops",
@@ -306,12 +350,31 @@ const routes: NavRoute[] = [
   },
 ];
 
+export function resolveNavRouteHref(route: NavRoute): string {
+  if (route.href) {
+    return route.href;
+  }
+  return PLATFORM_ADMIN_ROUTE_REGISTRY[
+    route.key as keyof typeof PLATFORM_ADMIN_ROUTE_REGISTRY
+  ].href;
+}
+
+export function isNavRouteAuthorized(
+  route: Pick<NavRoute, "requiredScopes">,
+  scopes: readonly string[],
+): boolean {
+  if (!route.requiredScopes || route.requiredScopes.length === 0) {
+    return true;
+  }
+  return route.requiredScopes.every((scope) => scopes.includes(scope));
+}
+
 function labelFor(locale: Locale, labelKey: string) {
   return translate(labelKey, locale);
 }
 
 function pathMatchesRoute(route: NavRoute, pathname: string) {
-  const href = PLATFORM_ADMIN_ROUTE_REGISTRY[route.key].href;
+  const href = resolveNavRouteHref(route);
   if (href === "/") {
     return pathname === "/";
   }
@@ -325,8 +388,7 @@ function getActiveRoute(pathname: string): NavRoute {
   );
   if (matchedRoutes.length > 0) {
     return matchedRoutes.reduce((best, route) =>
-      PLATFORM_ADMIN_ROUTE_REGISTRY[route.key].href.length >
-      PLATFORM_ADMIN_ROUTE_REGISTRY[best.key].href.length
+      resolveNavRouteHref(route).length > resolveNavRouteHref(best).length
         ? route
         : best,
     );
@@ -516,7 +578,7 @@ function SidebarNavItem({
   locale: Locale;
 }) {
   const Icon = route.icon;
-  const href = PLATFORM_ADMIN_ROUTE_REGISTRY[route.key].href;
+  const href = resolveNavRouteHref(route);
   const label = labelFor(locale, route.labelKey);
 
   return (
@@ -561,11 +623,18 @@ function Sidebar({
   activeRoute,
   locale,
   setLocale,
+  scopes,
 }: {
   activeRoute: NavRoute;
   locale: Locale;
   setLocale: (locale: Locale) => void;
+  scopes: readonly string[];
 }) {
+  const authorizedRoutes = useMemo(
+    () => routes.filter((route) => isNavRouteAuthorized(route, scopes)),
+    [scopes],
+  );
+
   return (
     <aside style={sidebarStyle}>
       <div style={brandStyle}>
@@ -581,14 +650,19 @@ function Sidebar({
         aria-label={labelFor(locale, "adminShell.nav.aria")}
         style={navStyle}
       >
-        {sections.map((section) => (
-          <div key={section.key} style={{ display: "grid", gap: 1 }}>
-            <div style={sectionTitleStyle}>
-              {labelFor(locale, section.labelKey)}
-            </div>
-            {routes
-              .filter((route) => route.section === section.key)
-              .map((route) => (
+        {sections.map((section) => {
+          const sectionRoutes = authorizedRoutes.filter(
+            (route) => route.section === section.key,
+          );
+          if (sectionRoutes.length === 0) {
+            return null;
+          }
+          return (
+            <div key={section.key} style={{ display: "grid", gap: 1 }}>
+              <div style={sectionTitleStyle}>
+                {labelFor(locale, section.labelKey)}
+              </div>
+              {sectionRoutes.map((route) => (
                 <SidebarNavItem
                   key={route.key}
                   route={route}
@@ -596,8 +670,9 @@ function Sidebar({
                   locale={locale}
                 />
               ))}
-          </div>
-        ))}
+            </div>
+          );
+        })}
       </nav>
       <AdminHealthFooter locale={locale} setLocale={setLocale} />
     </aside>
@@ -702,7 +777,7 @@ function Topbar({
   const activeSection = sections.find(
     (section) => section.key === activeRoute.section,
   );
-  const activeHref = PLATFORM_ADMIN_ROUTE_REGISTRY[activeRoute.key].href;
+  const activeHref = resolveNavRouteHref(activeRoute);
   const hasDetailCrumb =
     activeHref !== "/" &&
     pathname !== activeHref &&
@@ -756,6 +831,7 @@ export function AdminShell({ children, env }: AdminShellProps) {
   const rawPathname = usePathname();
   const pathname = rawPathname || "/";
   const { locale, setLocale } = useTranslation();
+  const authority = usePlatformAdminAuthority();
   const activeRoute = useMemo(() => getActiveRoute(pathname), [pathname]);
 
   return (
@@ -774,6 +850,7 @@ export function AdminShell({ children, env }: AdminShellProps) {
             activeRoute={activeRoute}
             locale={locale}
             setLocale={setLocale}
+            scopes={authority.scopes}
           />
           <Topbar
             activeRoute={activeRoute}

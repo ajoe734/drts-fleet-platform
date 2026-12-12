@@ -7,6 +7,13 @@
 asterisk:
   pinnedVersion: {{ASTERISK_PINNED_VERSION}}
   pinnedPackage: {{ASTERISK_PINNED_PACKAGE}}
+  upstreamArchiveUrl: "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-22.12.0.tar.gz"
+  upstreamChecksumUrl: "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-22.12.0.sha256"
+  upstreamArchiveSha256: "f8b2ba98aac6c4ff3376bc0a2868bea6ed577ca684efb7ec739ae6e8ce6e35e2"
+  sourceExtractionScript: "infra/gcp/voice-pbx/asterisk-modules/extract-pinned-source.sh"
+  stockSourceHashes: "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-original.sha256"
+  patchedSourceHashes: "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-patched.sha256"
+  requiredModuleSourceHashes: "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-media.sha256"
   requiredModules: {{ASTERISK_REQUIRED_MODULES_YAML_LIST}}
   sourcePreparationTarget: "prepare-paired-source"
   pairedRecordingPatch: "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot.patch"
