@@ -1,7 +1,7 @@
-# D2 hosted live-provider harness — 設計待審
+# D2 hosted live-provider harness — 設計與實作規格
 
-Task: `VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211`；owner Codex；設計 reviewer Claude2。2026-12-11。
-**目前只有設計 checkpoint；reviewer 留下設計判讀前不實作、不呼叫付費 provider。**
+Task: `VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211`；原設計 Codex，設計審閱通過 Claude2／Codex2（`VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211-UNBLOCK-PLANNING-DECISION`），實作接續 Gemini2（協作 `offline-contract.mjs` 由 Codex 提供於 `7190b6e88`）。2026-12-12。
+**設計已通過並完成 scope 內實作；本文件保留原審定邊界，不將 dry-run 或 synthetic 音訊當作 VCS-INTEGRATION-001／F14／真人 PSTN 驗收。**
 
 ## 1. 執行位置、版本與身分
 
@@ -55,3 +55,15 @@ Claude2 先對 §2 邊界、§3 protocol 差異、§4 計費與報告作設計�
 設計通過後先完成窄單元：輸入／report 驗證 → 正式 main 的 hosted synthetic leg → 各場景／負向／清理 → current-dev 手動 dry-run，取得 run/Job/artifact。dry-run 需要已發布 workflow 的 ref，候選／tool 版本可追溯；無 workflow 或 IAM 時留下具體 blocker，不宣稱成功。正式 VCS-INTEGRATION-001 驗收只由該任務在重新凍結 F4 上執行；本任務不替它 record acceptance。完成實作後才用 final candidate SHA／branch／PR handoff；checkpoint 不是完成候選。
 
 R03 對應：§4 F01／F03、§7 VCS-INTEGRATION-001；來源固定 `59a168d3cff712060562454981bc962fb0216ae8`，不可把目前本地缺少該檔誤判為沒有 finding。逐項驗證與未驗限制見 [原 task evidence](evidence/voice-d2-live-provider-design-20261211.md)。
+
+## 6. 實作模組對應
+
+- `.github/workflows/voice-d2-live-provider-probe.yml`：`workflow_dispatch` 專用入口，先以 `::add-mask::` 遮罩 principal／敏感值，再呼叫 `node tools/voice-d2-live-provider/offline-contract.mjs` 驗證 `CANDIDATE_SHA`、`CASES`、`DRY_RUN`，checkout 候選 SHA 並驗證 `git rev-parse HEAD`，在 GitHub hosted runner 建置候選 image、跑一次性 Cloud Run Job（`tasks=1`, `max-retries=0`, `task-timeout=900`），只回收 `d2_harness_channel="sanitized_bundle"` 並上傳 7 天 artifact，`always()` 取消 execution 並刪除一次性 Job。
+- `tools/voice-d2-live-provider/offline-contract.mjs`：dispatch 參數驗證、8 案 `not_run` 報告與 allowlist timeline envelope 驗證（Codex 協作交付於 `7190b6e88`）。
+- `tools/voice-d2-live-provider/budget-and-privacy.mjs`：保守 worst-case US$5 預算預留（含 Cloud Run Job compute、Gemini/OpenAI session 與 Cloud TTS 上限；缺單價或超限 fail closed）與 deny-pattern 隱私門禁（擋 token／JWT／email／台灣電話／stack trace／raw key 且不回顯）。
+- `tools/voice-d2-live-provider/report-builder.mjs`：產出 `manifest.json`、`case-results.json`、嚴格對照 `cohort-report.schema.json` 驗證之 `cohort-report.json`（零外掛嚴格 JSON Schema 檢查）、`timeline.json` 與 `caller-matrix.json`，上傳前逐檔過隱私門禁。
+- `tools/voice-d2-live-provider/static-inspector.mjs`：候選 source 稽核（VA-A01 唯一入口、VA-A02 19 工具 schema／canonical SHA256／provider catalog／API handler 矩陣、VA-A05 A/B/C/D/E formal caller 矩陣、read-only migration 相容性檢查）。
+- `tools/voice-d2-live-provider/loopback-ws.mjs` & `ari-loopback-leg.mjs`：零相依 RFC 6455 WebSocket 與 Asterisk 22.6.0 ARI REST／Events WS／ExternalMedia `chan_websocket` loopback leg，供未修改候選 `server.ts` `main()` 連入；不簽發任何 admission／capability／consent。
+- `tools/voice-d2-live-provider/api-observer-proxy.mjs`：Job 內透明 loopback API proxy，原封不動轉送 worker OIDC `Authorization` 並核對 `x-drts-candidate-sha`，僅作 VA-R03／VA-R05 既有回應延遲與 allowlist 觀測。
+- `tools/voice-d2-live-provider/synthetic-audio.mjs`、`scenario-evaluator.mjs`、`job-runner.mjs`、`cli.mjs`、`probe.Containerfile`：無個資固定語料與 G.711 u-law 20ms 編碼／靜音判別、8 案誠實判讀（VA-R01 Gemini 標 `not_run: provider_protocol_has_no_arguments_delta`，VA-R06 真 runtime 不重連誠實標 `fail`）、Job 執行入口與 runner preflight／collect CLI。
+- `tests/d2/voice-customer-service/*.test.mjs`：純記憶體 D1 單元測試（不在本 VM 開啟任何 server 或 port listener）。
