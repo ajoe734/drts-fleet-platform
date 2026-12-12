@@ -4,12 +4,17 @@
 // decorators are added here — same pattern as the other
 // `platform-admin/partner-entries/*` handlers in tenant-partner.controller.ts.
 //
-// Deliberately not implemented here (design §3.2 lists them, but their
-// backing table — mobility.phase1_partner_notification_delivery_contexts,
-// migration V0105 — is allocated to SR-PARTNER-NOTIFY-ACK-20260917 /
-// SR-PARTNER-NOTIFY-TRANSPORT-20260917, not this task):
+// Not implemented here: design §3.2 also lists
 //   GET  /api/platform-admin/partner-entries/{entrySlug}/notification-deliveries
 //   POST /api/platform-admin/partner-entries/{entrySlug}/notification-deliveries/{outboxId}/retry
+// ADMIN-PARTNER-NOTIFICATION-DELIVERY-HISTORY-20261209: confirmed these two
+// routes are implemented and live, just not in this controller — see
+// `listPartnerNotificationDeliveries` / `retryPartnerNotificationDelivery`
+// in apps/api/src/modules/multi-taxi/{multi-taxi.controller,service,
+// repository}.ts (landed by SR-PARTNER-NOTIFY-UI-20260917, which owned the
+// mobility.phase1_partner_notification_delivery_contexts table from
+// migration V0105). The platform-admin-web panel already calls them via
+// `client.listPartnerNotificationDeliveries` / `retryPartnerNotificationDelivery`.
 
 import {
   Body,
