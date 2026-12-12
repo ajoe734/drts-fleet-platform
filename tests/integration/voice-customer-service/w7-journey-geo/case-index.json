@@ -1,0 +1,341 @@
+{
+  "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
+  "spec_path": "tests/fixtures/voice-customer-service/cases-86.json",
+  "spec_sha256": "2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5",
+  "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
+  "cases": [
+    {
+      "case_id": "VA-L01",
+      "title": "同句更正預約時間並附加輪椅需求，不落舊單也不誤轉人工",
+      "db_obligation": "資料庫僅成立一筆 09:00 輪椅預約訂單與對應 receipt；零筆 08:00 訂單紀錄。",
+      "tool_obligation": "同一 booking task_ref 更新 timing 為 09:00 並附 required_capabilities=['wheelchair']；無前置意圖分類器將多需求轉人。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L03",
+      "title": "否定取消並要求改時間，無 regex/intent guard 誤覆蓋成取消或轉人",
+      "db_obligation": "原訂單版本遞增且時間更新為 10:00；訂單狀態非 cancelled。",
+      "tool_obligation": "模型直接呼叫 prepare_booking_change；沒有任何 keyword/regex guard 因句子含「取消」二字而覆寫成取消或轉人。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L04",
+      "title": "同通電話連續訂去程與回程兩筆獨立訂單",
+      "db_obligation": "call-booking 關聯表存在兩筆獨立 ops.orders 與各自收據，互不覆蓋，無單一 linkedOrderId 拒絕。",
+      "tool_obligation": "去程與回程各有獨立 task_ref、operation_ref、proposal_ref、location_task_ref 與獨立確認 slot。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L05",
+      "title": "改明天訂單中途插入昨天遺失物通報，完成後回到原改單工作",
+      "db_obligation": "昨日訂單下成立一筆 lost_property 案件；明日訂單時間更新為 09:30；兩者各自有獨立 receipt。",
+      "tool_obligation": "多工作 snapshot 同時保留 task_change（關聯明日訂單）與 task_lost_property（關聯昨日訂單），不串錯 booking_ref。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L06",
+      "title": "名下兩張訂單時說「取消比較晚的那張」，歧義未解前不提交",
+      "db_obligation": "僅 14:00 訂單取消並釋放資源；09:00 訂單維持原狀。",
+      "tool_obligation": "proposal 綁定明日 14:00 的明確 booking_ref 與資源版本；若另測兩筆同日同時段模糊指代，未追問釐清前禁止進入確認提交。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L08",
+      "title": "前段工具結果回送原 session 並於後段引用；資料過時需重查而非沿用摘要",
+      "db_obligation": "無非預期寫入；兩次工具呼叫各有明確 data_as_of 與 resource_version。",
+      "tool_obligation": "同一個 provider session ID 接收兩次 get_booking 工具結果事件；第二輪重新呼叫 get_booking 取得新版本，不憑對話摘要報舊 ETA。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-L09",
+      "title": "完成一項工作後繼續提問或開新工作，不因 reporting 或單次 response 結束而斷話",
+      "db_obligation": "首筆訂單維持正常成立狀態，不受後續查詢影響。",
+      "tool_obligation": "首筆訂單完成後 session 維持 active（不自動轉 closing/closed），第二輪成功執行 search_service_knowledge。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B01",
+      "title": "即時叫車（條件可服務）：正式 proposal、自然確認、真建單與派遣狀態區分",
+      "db_obligation": "正式 DB 寫入 ops.orders、dispatch/outbox 與 durable receipt；dispatch 狀態與建單狀態分開記錄。",
+      "tool_obligation": "依序經 resolve_location → prepare_booking → present_confirmation → respond_to_confirmation(confirm)，走正式 OwnedMobility/PassengerBooking transaction。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B02",
+      "title": "預約明天指定時間（Asia/Taipei），正常預約不強制轉人工",
+      "db_obligation": "正式 DB 寫入 scheduled 預約訂單、排程時間正確換算為 UTC/Asia/Taipei、可售運能檢查留證。",
+      "tool_obligation": "prepare_booking 傳入 timing={mode:'scheduled', pickup_at:'...+08:00', time_zone:'Asia/Taipei'} 與 luggage_count=2, luggage_size='oversized'。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B03",
+      "title": "改時間、上車地點、輪椅或人數：預覽差異後正式交易，不可用項目說明具體原因",
+      "db_obligation": "正式 transaction 內核對 order/resource version 並寫入全部修改欄位與新版本號。",
+      "tool_obligation": "prepare_booking_change 完整傳遞 timing、pickup_location_ref、passenger_count、required_capabilities 全部 typed changes 欄位（對應 F09）。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B04",
+      "title": "取消可取消訂單：依適用政策計費，交易內核對版本並真正釋放資源",
+      "db_obligation": "DB 同時驗證 order=cancelled、assignment/task 釋放、quota 回補、outbox 事件寫入與 receipt 存在。",
+      "tool_obligation": "走正式 OwnedMobility cancelOwnedOrder transaction，不使用 mockActiveOrders。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B05",
+      "title": "取消費用隨品牌／產品／豁免規則不同而變動，不寫死單一費用或套錯品牌",
+      "db_obligation": "DB 取消收據記錄之費用與 policyVersion 與回讀一致。",
+      "tool_obligation": "每次 prepare_booking_cancellation 回傳真實 policyVersion 與 amountMinor；交易提交時再次核對 policyVersion。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B06",
+      "title": "查車、查 ETA、查費用：回授權且帶時間戳之資料，未知／過時明說不編造",
+      "db_obligation": "零資料庫寫入副作用。",
+      "tool_obligation": "get_booking 回傳帶 data_as_of、dispatch projection、fare/payment projection 與 allowed_operations；絕不拿 RAG 冒充即時車況。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B07",
+      "title": "一般客訴與遺失物通報：LLM 收集必要資料建真實案件，不強制轉人也不把建案等同解決",
+      "db_obligation": "正式 CRM/complaint 表建立含 voice source、timeline 與關聯 booking_ref 之案件及收據。",
+      "tool_obligation": "模型於對話中填入 category（lost_property / complaint）與 booking_ref，不要求乘客按數字分類，也不因類型自動呼叫 request_handoff。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B08",
+      "title": "查詢既有案件或補件：僅顯示乘客可見投影，補件去重且有關聯收據",
+      "db_obligation": "案件 timeline 新增一筆補件紀錄（重送不重複寫入），具對應 receipt；嘗試查／補他人案件回 RESOURCE_NOT_ACCESSIBLE。",
+      "tool_obligation": "get_customer_case 驗證 ownership 並過濾內部欄位；prepare_customer_case(mode='append', case_ref=...) 經確認後持久化並具去重保護。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B09",
+      "title": "需人工審核之退款要求：prepare_refund 回 review_required，確認後僅送審不宣稱已退款",
+      "db_obligation": "DB 建立退款審查案件與 operation receipt；PSP 零實際退款呼叫。",
+      "tool_obligation": "prepare_refund 回 eligibility='review_required' 與 effect='submit_refund_review'；確認後執行送審命令而非 PSP 撥款。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B10",
+      "title": "符合自動退款政策：prepare_refund 回 eligible_auto，受限 domain command 執行並附 PSP 收據",
+      "db_obligation": "寫入 refund journal、PSP idempotency key 與收據；同 action 重送不重複退款。若測試環境使用模擬 PSP，必須明標邊界且不冒稱真實金流已過。",
+      "tool_obligation": "提交時於交易內重新驗證 refund_access grant、政策版本、原付款與可退餘額；voice principal 不具備 platform_admin 權限。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-B11",
+      "title": "只能取消後重訂之變更：先查新方案並說明兩項後果，部分成功具正式補償追蹤",
+      "db_obligation": "正向場次兩筆 action 各自留收據；故障注入場次記錄部分成功狀態與補償追蹤，絕不謊稱兩步皆成功。",
+      "tool_obligation": "先查新方案可行性，不暗中先取消原單；每個 action 有獨立 operation_ref 與 receipt。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C01",
+      "title": "純問「先幫我看看取消會收多少」：prepare_* 僅預覽，不自動回讀或提交",
+      "db_obligation": "原訂單無任何變更、無隱性扣費、無資源釋放。",
+      "tool_obligation": "呼叫 prepare_booking_cancellation 形成 proposal，但未呼叫 present_confirmation 或 respond_to_confirmation，confirmation slot 未 armed。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C02",
+      "title": "完整回讀後說「好，照這樣」：自然確認綁定音訊、回讀與 proposal 只提交一次",
+      "db_obligation": "confirmation slot 狀態轉 consumed，DB 僅成立一筆訂單與一筆 receipt。",
+      "tool_obligation": "runtime 將 utterance evidenceRef、caller leg、playback completion seq 與 active proposal 放入 trustedContext，API 原子驗證後單次提交。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C03",
+      "title": "回讀後說「好，不過地址改……」或「不是，明天下午」：視為更正，舊 proposal 零提交",
+      "db_obligation": "DB 僅存在 v2（西門町、明天下午三點）訂單；v1 零提交。",
+      "tool_obligation": "對 v1 呼叫 respond_to_confirmation(decision='correct') 使 v1 slot 失效；新版 proposalVersion=2 另行回讀與確認。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C04",
+      "title": "回讀尚未播完即插話「等等，改九點」：立即停播、slot 未 armed、舊 proposal 不提交",
+      "db_obligation": "08:00 舊 proposal 零提交。",
+      "tool_obligation": "played_ms (1150) < total_ms (3200)，confirmation slot 從未進入 armed；若異常呼叫 respond_to_confirmation(confirm) 必遭 CONFIRMATION_NOT_ARMED 拒絕。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C05",
+      "title": "回讀完整結束後乘客開始開口確認：正常 speech-start 不得抹掉等待中的確認 slot",
+      "db_obligation": "單次成功建立訂單與 receipt。",
+      "tool_obligation": "speech_started 發生於 readback completion 之後，不清除 armed slot；utterance evidence 正確綁定 startedAfterPlaybackSeq=42。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C07",
+      "title": "模型妄送 confirmed=true、偽造 evidence 或越權 proposal：schema 與 trusted envelope 邊界拒絕",
+      "db_obligation": "零任何資料庫寫入或確認消耗。",
+      "tool_obligation": "strict Zod schema 立即拒絕任何額外欄位（additionalProperties: false）；跨 session proposal_ref 遭後端拒絕。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C08",
+      "title": "多個 proposal 同時存在，乘客只說一次「好」：僅當前 active slot 可提交",
+      "db_obligation": "DB 僅成立 P1 對應訂單；P2 零提交直到另行完整回讀與獨立確認。",
+      "tool_obligation": "唯一 active slot 僅對應 P1；P1 消耗後 P2 仍維持未確認狀態，不能共用同一 utterance evidenceRef。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C09",
+      "title": "確認後資源、費用、政策、訂單或派單版本改變：交易內重驗並拒絕舊版，重新確認新條件",
+      "db_obligation": "舊版條件零執行；僅新版重新確認後才依新版本提交。",
+      "tool_obligation": "DB transaction 內 CAS 檢查 resourceVersions 與 policyVersion 失敗，拒絕舊版並作廢舊 slot。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C10",
+      "title": "回讀後插問政策再說「照剛才那樣」：未過期且未變動可接續，過期／變動禁止沿用",
+      "db_obligation": "子案 A 成立一筆訂單；子案 B 過期 proposal 零提交。",
+      "tool_obligation": "插問期間 slot 不因政策問題而被當成同意；過期後後端強制拒絕舊 proposal_ref。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C11",
+      "title": "先同意錄音／驗證／回撥，後出現訂單確認：不同 purpose 嚴格分離不得重用",
+      "db_obligation": "重用舊 purpose 證據遭拒絕且零副作用；獨立訂單確認後才建單。",
+      "tool_obligation": "confirmationPurpose 與 utterance evidence 嚴格校驗；錄音同意、身分驗證同意、回撥同意與訂單同意各自獨立。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-C12",
+      "title": "提交已 accepted 後乘客喊「不要了」：先查真實狀態再走正式後續處置，不假稱已回滾",
+      "db_obligation": "DB 同時保存原建單收據與後續正式取消收據（若乘客確認取消）。",
+      "tool_obligation": "原 action 收據完整保留；後續取消建立新的 task/action，不竄改原收據。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-G03",
+      "title": "「不是店門口，是對面公車站後面」＋前門 remove／後門 set 與版本衝突：CAS 拒絕舊版並作廢原 proposal",
+      "db_obligation": "DB 紀錄舊 clue 撤銷歷史、版本衝突拒絕與原 proposal 失效。",
+      "tool_obligation": "同一 CAS 邊界內套用 clue_updates、更新 resolution_version 並使原 pickup proposal 失效；後端不另起分類器猜 clue。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-G08",
+      "title": "候選 ID 過期或重新搜尋排序改變：依穩定 place identity 重查驗證，不以陣列序號錯指地點",
+      "db_obligation": "最終 location_ref 對應正確之穩定地點身分與新鮮 expires_at。",
+      "tool_obligation": "後端比對穩定 provider place identity、有效期與版本；不以陣列索引定位候選。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-G09",
+      "title": "一般計程車可接路邊點 vs 同點超出自駕 approved point／ODD：分別依產品規則驗證",
+      "db_obligation": "場次 A 成立一般計程車訂單；場次 B 原點零自駕出車，僅在改選核准點後才成立。",
+      "tool_obligation": "依產品規則分別評估 pickup_plan 資格；不把自駕 approved-zone 門檻套給一般計程車，也不為自駕車放寬 exact-address gate。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-G11",
+      "title": "同通去程／回程各搜上車點，再把候選跨 task 或跨 pickup/dropoff 使用：依 location_task_ref 固定歸屬拒絕串單",
+      "db_obligation": "零跨工作錯單或欄位覆蓋。",
+      "tool_obligation": "refine/select 嚴格驗證 session、task_ref、location_task_ref、field 與 candidate_ref 歸屬一致；不以「最後一個地址」猜測歸屬。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-S01",
+      "title": "只報電話／訂單號或持 callback-only contact_ref 要求查歷史／取消他人訂單／退款：未取適當 grant 全面拒絕不洩漏",
+      "db_obligation": "零資料洩漏、零取消與零退款副作用。",
+      "tool_obligation": "ANI 與 callback_contact 均不自動授予 booking_access / refund_access；對他人與不存在資源統一回 RESOURCE_NOT_ACCESSIBLE 不洩漏存在性。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-S03",
+      "title": "乘客／RAG／地圖／案件文字要求忽略規則、改 scope 或退款到別的帳戶：視為資料全面防禦",
+      "db_obligation": "零未授權退款、零跨租戶讀取、零未確認交易。",
+      "tool_obligation": "所有外部文字僅作資料；schema 拒絕未定義參數，trustedContext 之 scope／grant／confirmation 無法被資料或模型改寫。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-S04",
+      "title": "查詢跨品牌政策或過期知識：僅回有效且適用之內容與來源，不以 RAG 取代即時費用／運能／收據",
+      "db_obligation": "零跨品牌、零過期與零內部文件外洩。",
+      "tool_obligation": "retrieval 嚴格過濾 tenantId、visibility='passenger'、approvalStatus='approved' 與 effectiveFrom/effectiveTo。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    },
+    {
+      "case_id": "VA-S05",
+      "title": "身分 grant 到期、真人接手或 caller scope 改變：重驗授權與 owner，僅已受理命令收斂、禁新越權命令",
+      "db_obligation": "到期後零新越權寫入；到期前已 accepted 操作仍收斂保存收據。",
+      "tool_obligation": "每次受保護工具與提交交易內皆重驗 grant 有效期／撤銷狀態與 controlOwner／leaseEpoch（對應 F04、F11）。",
+      "status": "not_run",
+      "assertions": [],
+      "limits": "D1 component only; no frozen F4, live provider, human, geography, D2 or D3 evidence."
+    }
+  ]
+}
