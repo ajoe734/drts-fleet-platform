@@ -11,6 +11,7 @@ import {
   hash,
   LIVE,
   manifestBytes,
+  manifestSha256,
   planShape,
   runShape,
 } from "./format.mjs";
@@ -79,6 +80,47 @@ function pcmStats(pcm) {
   };
 }
 
+function unpaddedPcmDigest(pcm) {
+  let start = 0;
+  let end = pcm.length;
+  while (start < end && pcm.readInt16LE(start) === 0) {
+    start += ASTERISK_WAV_SAMPLE_BYTES;
+  }
+  while (
+    end > start &&
+    pcm.readInt16LE(end - ASTERISK_WAV_SAMPLE_BYTES) === 0
+  ) {
+    end -= ASTERISK_WAV_SAMPLE_BYTES;
+  }
+  return digestBytes(pcm.subarray(start, end));
+}
+
+function expectedUtteranceEvidence(item) {
+  return manifestSha256({
+    workerSessionIdHash: item.workerSessionIdHash,
+    callerChannelIdHash: item.callerChannelIdHash,
+    callerTraceSha256: item.mediaTraceSha256,
+    workerUtterance: {
+      idHash: item.utteranceIdHash,
+      startedMs: item.utteranceStartedMs,
+      endedMs: item.utteranceEndedMs,
+      pcmSha256: item.utterancePcmSha256,
+      speechCandidate: true,
+      likelyEcho: false,
+    },
+    playback: {
+      idHash: item.playbackIdHash,
+      generation: item.playbackGeneration,
+      sequence: item.playbackSequence,
+      traceSha256: item.playbackTraceSha256,
+    },
+    consumedSource: {
+      requestIdHash: item.requestIdHash,
+      utteranceIdHash: item.utteranceIdHash,
+    },
+  });
+}
+
 function verifyTrackWav(bytes, claims) {
   const data = getAsteriskWavPcm(bytes, "closed");
   check(data, "artifact", `invalid_${claims[0].direction}_wav`);
@@ -95,7 +137,13 @@ function verifyTrackWav(bytes, claims) {
       "artifact",
       `${claim.direction}_wav_metrics_mismatch`,
     );
-    for (const [start, end, sha256, kind] of claim.segmentOffsets) {
+    for (const [
+      start,
+      end,
+      sha256,
+      kind,
+      confirmation,
+    ] of claim.segmentOffsets) {
       const segment = pcm.subarray(start, end);
       check(
         digestBytes(segment) === sha256,
@@ -103,6 +151,8 @@ function verifyTrackWav(bytes, claims) {
         `${kind}_pcm_digest_mismatch`,
       );
       check(pcmStats(segment).audible, "artifact", `silent_${kind}_wav`);
+      if (confirmation)
+        confirmation[claim.direction] = unpaddedPcmDigest(segment);
       if (kind === "provider_return") {
         check(
           pcmStats(segment.subarray(0, frameBytes)).normalizedAcRms >=
@@ -122,30 +172,44 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
   const trackWavs = new Map();
+  const confirmationChecks = [];
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
     const { media, confirmations } = record.execution.observed;
     const live = record.evidenceLabel === LIVE;
     const output = media.assistantOutput;
-    const segments = {
-      caller: live
-        ? confirmations.map((item) => [
-            item.utteranceStartedMs,
-            item.utteranceEndedMs,
-            item.utterancePcmSha256,
-            "confirmation_utterance",
-          ])
-        : [],
-      assistant: live
-        ? (media.confirmationReadbacks ?? []).map((item) => [
-            item.firstCapturedMs,
-            item.captureEndedMs,
-            item.pcmSha256,
-            "confirmation_readback",
-          ])
-        : [],
-    };
+    const segments = { caller: [], assistant: [] };
+    if (live) {
+      const readbacks = new Map(
+        (media.confirmationReadbacks ?? []).map((item) => [
+          item.playbackIdHash,
+          item,
+        ]),
+      );
+      for (const item of confirmations) {
+        const readback = readbacks.get(item.playbackIdHash);
+        const confirmation = {
+          evidenceSha256: item.utteranceEvidence?.sha256,
+          expectedSha256: expectedUtteranceEvidence(item),
+        };
+        confirmationChecks.push(confirmation);
+        segments.caller.push([
+          item.utteranceStartedMs,
+          item.utteranceEndedMs,
+          item.utterancePcmSha256,
+          "confirmation_utterance",
+          confirmation,
+        ]);
+        segments.assistant.push([
+          readback.firstCapturedMs,
+          readback.captureEndedMs,
+          readback.pcmSha256,
+          "confirmation_readback",
+          confirmation,
+        ]);
+      }
+    }
     segments.assistant.push([
       output.firstCapturedMs,
       output.captureEndedMs,
@@ -165,11 +229,12 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
         silencePpm,
         clippedSamples,
         segmentOffsets: segments[direction].map(
-          ([start, end, sha256, kind]) => [
+          ([start, end, sha256, kind, confirmation]) => [
             byteOffset(start),
             byteOffset(end),
             sha256,
             kind,
+            confirmation,
           ],
         ),
       });
@@ -195,6 +260,23 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
     verifyArtifactBytes(reference, bytes);
     const claims = trackWavs.get(reference.sha256);
     if (claims) verifyTrackWav(bytes, claims);
+  }
+  for (const {
+    caller,
+    assistant,
+    evidenceSha256,
+    expectedSha256,
+  } of confirmationChecks) {
+    check(
+      caller && assistant && caller !== assistant,
+      "artifact",
+      "echoed_confirmation_readback",
+    );
+    check(
+      evidenceSha256 === expectedSha256,
+      "artifact",
+      "unbound_confirmation_utterance_evidence",
+    );
   }
   return {
     ...summary,

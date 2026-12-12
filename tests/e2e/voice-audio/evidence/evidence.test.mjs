@@ -10,6 +10,7 @@ import {
   fixtureFor,
   fixtureSha256,
   LIVE,
+  manifestBytes,
   manifestSha256,
   MEDIA_ONLY,
   STAGES,
@@ -425,6 +426,8 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         decidedMs: startedMs + 5,
         trace: trace("confirmation"),
       });
+      const item = observed.confirmations.at(-1);
+      item.utteranceEvidence = artifact(manifestBytes(utteranceEvidence(item)));
       observed.db.receipts.push({
         operationIdHash,
         originatingRequestIdHash: requestIdHash,
@@ -522,6 +525,32 @@ function trackPcmDigest(media, direction, startMs, endMs) {
       .get(media[direction].wav.uri)
       .subarray(pcmOffset(startMs), pcmOffset(endMs)),
   );
+}
+
+function utteranceEvidence(confirmation) {
+  return {
+    workerSessionIdHash: confirmation.workerSessionIdHash,
+    callerChannelIdHash: confirmation.callerChannelIdHash,
+    callerTraceSha256: confirmation.mediaTraceSha256,
+    workerUtterance: {
+      idHash: confirmation.utteranceIdHash,
+      startedMs: confirmation.utteranceStartedMs,
+      endedMs: confirmation.utteranceEndedMs,
+      pcmSha256: confirmation.utterancePcmSha256,
+      speechCandidate: true,
+      likelyEcho: false,
+    },
+    playback: {
+      idHash: confirmation.playbackIdHash,
+      generation: confirmation.playbackGeneration,
+      sequence: confirmation.playbackSequence,
+      traceSha256: confirmation.playbackTraceSha256,
+    },
+    consumedSource: {
+      requestIdHash: confirmation.requestIdHash,
+      utteranceIdHash: confirmation.utteranceIdHash,
+    },
+  };
 }
 
 test("live booking binds bidirectional audio, confirmation, DB, dispatch and review", async () => {
@@ -1430,6 +1459,84 @@ for (const [name, mutate, code] of [
     );
   });
 }
+
+for (const paddingMs of [0, 12]) {
+  test(`artifact verification rejects the readback returned as confirmation with ${paddingMs} ms silence padding`, async () => {
+    const { bundle, pins } = example();
+    const { media, confirmations } = bundle.cases[0].execution.observed;
+    const [confirmation] = confirmations;
+    const [readback] = media.confirmationReadbacks;
+    const callerWav = Buffer.from(artifactBytes.get(media.caller.wav.uri));
+    const assistantWav = artifactBytes.get(media.assistant.wav.uri);
+    const from =
+      44 + (readback.firstCapturedMs - media.assistantCaptureStartedMs) * 16;
+    const to =
+      44 +
+      (confirmation.utteranceStartedMs - media.callerCaptureStartedMs) * 16;
+    const copiedMs = readback.captureEndedMs - readback.firstCapturedMs;
+    assistantWav.copy(callerWav, to, from, from + copiedMs * 16);
+    callerWav.fill(0, to + copiedMs * 16, to + (copiedMs + paddingMs) * 16);
+    media.caller.wav = artifact(callerWav);
+    media.caller.silencePpm +=
+      (paddingMs * 1_000_000) / media.caller.durationMs;
+    confirmation.utteranceEndedMs =
+      confirmation.utteranceStartedMs + copiedMs + paddingMs;
+    confirmation.utterancePcmSha256 = trackPcmDigest(
+      media,
+      "caller",
+      confirmation.utteranceStartedMs,
+      confirmation.utteranceEndedMs,
+    );
+    confirmation.utteranceEvidence = artifact(
+      manifestBytes(utteranceEvidence(confirmation)),
+    );
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code: "echoed_confirmation_readback" },
+    );
+  });
+}
+
+for (const [description, mutate] of [
+  [
+    "a worker-classified echo",
+    (evidence) => (evidence.workerUtterance.likelyEcho = true),
+  ],
+  [
+    "a different consumed source",
+    (evidence) =>
+      (evidence.consumedSource.utteranceIdHash = hash("other-source")),
+  ],
+  [
+    "a different playback generation",
+    (evidence) => evidence.playback.generation++,
+  ],
+  ["a different playback sequence", (evidence) => evidence.playback.sequence++],
+]) {
+  test(`artifact verification rejects confirmation evidence with ${description}`, async () => {
+    const { bundle, pins } = example();
+    const [confirmation] = bundle.cases[0].execution.observed.confirmations;
+    const evidence = utteranceEvidence(confirmation);
+    mutate(evidence);
+    confirmation.utteranceEvidence = artifact(manifestBytes(evidence));
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code: "unbound_confirmation_utterance_evidence" },
+    );
+  });
+}
+
+test("artifact verification requires the formal caller utterance projection", async () => {
+  const { bundle, pins } = example();
+  delete bundle.cases[0].execution.observed.confirmations[0].utteranceEvidence;
+  resealCases(bundle);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "unbound_confirmation_utterance_evidence" },
+  );
+});
 
 test("formal handoff keeps the caller and agent bridges separate and requires media ACK", () => {
   const { bundle, pins } = example({ caseKey: "VA-H08" });
