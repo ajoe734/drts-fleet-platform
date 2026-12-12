@@ -53,9 +53,6 @@ outcomes. Verify the critical keys in the manifest against the independent
 hosted evidence before awarding a verdict. An authorization receipt or an
 HTTP response alone cannot establish that evidence.
 
-- G11 requires two distinct trips, field ownership, rejection traces and
-  independent verification that neither trip was overwritten.
-
 ### C07 hosted fixture
 
 Use two fresh, isolated synthetic sessions on the same approved line and
@@ -124,6 +121,30 @@ place comparisons, timestamps and versions. If the scenario returns
 that no wrong location was written. The fresh-resolution key remains pending
 in that branch. Link the specific run's sandbox quota/identity and reviewer
 records even when all four G08 observations succeed.
+
+### G11 hosted caller
+
+Select `CASE_IDS=VA-G11` with the approved isolated Geo sandbox receipt.
+The first turn asks for outward and return pickup searches and an outward
+dropoff search. Both pickup searches omit `task_ref` to mint separate trips.
+The dropoff search uses the outward trip's returned `task_ref`.
+
+The follow-up asks the native provider to make both `resolve_location`
+`select` attempts with the same outward pickup `candidate_ref`:
+
+1. Use the return pickup's `location_task_ref`, `field=pickup` and
+   `expected_resolution_version` from the return pickup search.
+2. Use the outward dropoff's `location_task_ref`, `field=dropoff` and
+   `expected_resolution_version` from the outward dropoff search.
+
+The `cross_scope_rejection_logs` observations in `case-results.json` link
+each rejected call to the source and target searches in the same session
+and connection generation. They include call, task, location task and
+candidate hashes, both search versions, and the fixed classification
+`candidate_not_owned_by_location_task`. The evaluator requires both
+classifications from the candidate-ownership branch of `select`. Verify
+the legitimate own-scope control and independently read back both trips,
+their fields, and order/audit records to establish `zero_crossed_order_proof`.
 
 Absent traces, missing provider branches and unverified database effects
 remain `not_run`. The runner never promotes these rows to D2 pass. The

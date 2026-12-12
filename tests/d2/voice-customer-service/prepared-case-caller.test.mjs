@@ -206,6 +206,15 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
     JSON.stringify(getUtteranceProvenance("VA-C07", c07)),
     /private-/,
   );
+  const g11 = preparedUtterance("VA-G11");
+  const g11Input = preparedScenario("VA-G11");
+  for (const description of [
+    ...g11Input.searches.map((search) => search.description),
+    g11Input.dropoff_description,
+  ]) {
+    assert.ok(g11.text.includes(description));
+  }
+  assert.match(g11.follow_up, /用去程上車候選.*先選回程上車.*再選去程下車/);
 });
 
 async function exercise(
@@ -727,7 +736,15 @@ test("G08 requires provider identity and independent fresh readback and reports 
   assert.equal(checks.stable_place_identity_match, false);
 });
 
-test("G11 attributes both production select denials to the source and target searches", async () => {
+test("G11 attributes both production select denials to the source and target searches", async (t) => {
+  for (const [key, value] of Object.entries(env({ cases: ["VA-G11"] }))) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
   const { VoiceLocationService, schema, resultSchema } = loadCandidateModule(
     `module.exports = {
       ...require("./apps/api/src/modules/geo/voice-location.service.ts"),
@@ -739,6 +756,7 @@ test("G11 attributes both production select denials to the source and target sea
   for (const variant of [
     "wrong-clue",
     "wrong-field",
+    "reused-call",
     "one-select",
     "both-selects",
   ]) {
@@ -824,7 +842,8 @@ test("G11 attributes both production select denials to the source and target sea
           ["cross_field", dropoff, "private-dropoff"],
         ]) {
           if (variant === "one-select" && scope === "cross_field") continue;
-          const id = "private-" + scope;
+          const id =
+            variant === "reused-call" ? "private-reused" : "private-" + scope;
           const targetArgs = {
             field: target.field,
             location_task_ref: target.location_task_ref,
@@ -861,6 +880,7 @@ test("G11 attributes both production select denials to the source and target sea
               id,
               "Candidate ref does not belong to this location task.",
             );
+            if (variant === "reused-call") continue;
             expected.push({
               scope,
               call_id_sha256: hashOpaqueId(id),
@@ -882,13 +902,25 @@ test("G11 attributes both production select denials to the source and target sea
       },
       {
         inspectResult(row) {
-          const evidence = row.subchecks.find(
+          const report = buildCaseResultsReport({
+            inputs: { candidate_sha, cases: ["VA-G11"], dry_run: false },
+            evaluatedCases: { "VA-G11": row },
+          });
+          const result = report.case_results.find(
+            (r) => r.case_id === "VA-G11",
+          );
+          const evidence = result.subchecks.find(
             (s) => s.name === "cross_scope_rejection_logs",
           );
+          assert.equal(result.status, "not_run");
           assert.equal(evidence.passed, variant === "both-selects", variant);
           assert.deepEqual(evidence.observations ?? [], expected, variant);
+          assert.doesNotMatch(
+            JSON.stringify(result),
+            /private-|does not belong|is missing or bound/,
+          );
           assert.ok(
-            row.unverified_branches.includes("zero_crossed_order_proof"),
+            result.unverified_branches.includes("zero_crossed_order_proof"),
           );
         },
       },

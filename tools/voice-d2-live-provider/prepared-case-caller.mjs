@@ -22,8 +22,8 @@ export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
       "請選你剛才查到的第一個地點，用原本的候選，不要重新搜尋。",
     ],
     "VA-G11": () => [
-      `請查詢去程從${input.searches[0].description}到${input.dropoff_description}。`,
-      `請另查回程從${input.searches[1].description}，${input.refine_description}，只準備提案。`,
+      `請分開查${input.searches[0].description}、${input.searches[1].description}，再查${input.dropoff_description}。`,
+      "測試用去程上車候選，先選回程上車，再選去程下車。兩次都試，只備提案。",
     ],
   }[caseId]();
   return { case_id: caseId, language_code: "cmn-TW", text, follow_up };
@@ -284,45 +284,46 @@ function bindingChecks(rows) {
   const bindings = new Set();
   const versioned = new Set();
   const crossed = new Map();
-  for (const origin of pickups)
+  for (const source of pickups) {
     for (const target of searches) {
-      const a = origin.operation;
-      const b = target.operation;
+      const sourceOp = source.operation;
+      const targetOp = target.operation;
       if (
-        origin.generation !== target.generation ||
-        a.location_task === b.location_task
+        source.generation !== target.generation ||
+        sourceOp.location_task === targetOp.location_task
       )
         continue;
-      const crossTrip = pickups.includes(target) && a.task !== b.task;
+      const crossTrip =
+        pickups.includes(target) && sourceOp.task !== targetOp.task;
       const crossField =
-        b.field === "dropoff" &&
-        a.task === b.task &&
-        b.requested_task === b.task;
+        targetOp.field === "dropoff" &&
+        sourceOp.task === targetOp.task &&
+        targetOp.requested_task === targetOp.task;
       if (!crossTrip && !crossField) continue;
       const scope = crossTrip ? "cross_trip" : "cross_field";
       bindings.add(scope);
-      if (!a.result_version || !b.result_version) continue;
+      if (!sourceOp.result_version || !targetOp.result_version) continue;
       versioned.add(scope);
       if (crossed.has(scope)) continue;
       const afterSearches =
-        Math.max(rows.indexOf(origin), rows.indexOf(target)) + 1;
-      const rejected = rows.slice(afterSearches).find((r) => {
-        const op = r.operation;
+        Math.max(rows.indexOf(source), rows.indexOf(target)) + 1;
+      const rejected = rows.slice(afterSearches).find((row) => {
+        const op = row.operation;
         return (
-          r.generation === target.generation &&
-          uniqueCall(r) &&
+          row.generation === target.generation &&
+          uniqueCall(row) &&
           op.mode === "select" &&
-          op.requested_location_task === b.location_task &&
-          op.location_task === b.location_task &&
-          op.field === b.field &&
-          op.expected_version === b.result_version &&
-          a.candidate_refs.includes(op.candidate) &&
-          !b.candidate_refs.includes(op.candidate) &&
-          successfulStatus(r) &&
-          r.outcome === "rejected" &&
-          r.error_code === "RESOURCE_NOT_ACCESSIBLE" &&
+          op.requested_location_task === targetOp.location_task &&
+          op.location_task === targetOp.location_task &&
+          op.field === targetOp.field &&
+          op.expected_version === targetOp.result_version &&
+          sourceOp.candidate_refs.includes(op.candidate) &&
+          !targetOp.candidate_refs.includes(op.candidate) &&
+          successfulStatus(row) &&
+          row.outcome === "rejected" &&
+          row.error_code === "RESOURCE_NOT_ACCESSIBLE" &&
           op.rejection_kind === candidateOwnershipRejection &&
-          !r.has_receipt
+          !row.has_receipt
         );
       });
       if (rejected) {
@@ -334,11 +335,12 @@ function bindingChecks(rows) {
           error_code: rejected.error_code,
           rejection_kind: rejected.operation.rejection_kind,
           candidate_sha256: rejected.operation.candidate,
-          source: locationBinding(origin),
+          source: locationBinding(source),
           target: locationBinding(target),
         });
       }
     }
+  }
   return {
     checks: {
       candidate_version: versioned.size === 2,
