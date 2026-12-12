@@ -494,6 +494,28 @@ describe.skipIf(!connectionString)(
       };
     }
 
+    async function finalizeCallRecording(session: {
+      sid: string;
+      callId: string;
+    }) {
+      const recordingId = `recording-${session.callId}`;
+      await repository.withTransaction((tx) =>
+        runner.enqueueWorkItem(tx, {
+          voiceSessionId: session.sid,
+          workType: "finalize_recording",
+          dedupeKey: `finalize_recording:ai:${session.callId}`,
+          payloadRef: JSON.stringify({ recordingId, legId: "test-caller-leg" }),
+        }),
+      );
+      expect(
+        await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
+      ).toMatchObject({
+        workType: "finalize_recording",
+        success: true,
+      });
+      return recordingId;
+    }
+
     async function counts(intentId: string) {
       const result = await pool.query<{
         orders: number;
@@ -535,6 +557,14 @@ describe.skipIf(!connectionString)(
       expect(unrecorded?.recordingId).toBeNull();
       expect(unrecorded?.complianceFlags).toContain("recording_pending");
       expect(unrecorded?.complianceFlags).not.toContain("recording_bound");
+      const finalizedId = await finalizeCallRecording(session);
+      const lateBound = await service.getOrderForRead(
+        String(res.data.booking_ref),
+      );
+      expect(lateBound.recordingId).toBe(finalizedId);
+      expect(lateBound.complianceFlags).toContain("recording_bound");
+      expect(lateBound.complianceFlags).not.toContain("recording_pending");
+      expect(lateBound.queueFamily).not.toBe("recording_gate_queue");
       const c = await counts(proposal.intentId);
       expect(c.orders).toBe(1);
       expect(c.links).toBe(1);
@@ -544,21 +574,7 @@ describe.skipIf(!connectionString)(
 
     it("(c) create_booking writes a succeeded receipt and enqueues request_dispatch/notify_booking_result/publish_booking_audit in the same commit", async () => {
       const session = await seedSession();
-      const recordingId = `recording-${session.callId}`;
-      await repository.withTransaction((tx) =>
-        runner.enqueueWorkItem(tx, {
-          voiceSessionId: session.sid,
-          workType: "finalize_recording",
-          dedupeKey: `finalize_recording:ai:${session.callId}`,
-          payloadRef: JSON.stringify({ recordingId, legId: "test-caller-leg" }),
-        }),
-      );
-      expect(
-        await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
-      ).toMatchObject({
-        workType: "finalize_recording",
-        success: true,
-      });
+      const recordingId = await finalizeCallRecording(session);
       const proposal = await seedProposal(
         session,
         "create_booking",
@@ -882,6 +898,13 @@ describe.skipIf(!connectionString)(
         [orderId],
       );
       expect(afterChange.rows[0]!.aggregate_version).toBe(2);
+      // The new call may adjust this booking, but its recording belongs to
+      // that call alone. Finishing it cannot rebind the original booking.
+      await finalizeCallRecording(changeSession);
+      const afterOtherCall = await service.getOrderForRead(orderId);
+      expect(afterOtherCall.recordingId).toBeNull();
+      expect(afterOtherCall.complianceFlags).toContain("recording_pending");
+      expect(afterOtherCall.aggregateVersion).toBe(2);
 
       // (e) cancel_booking with a stale expectedAggregateVersion: the
       // customer confirmed against v2, but a confirmation-tool client that
