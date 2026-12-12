@@ -1,6 +1,6 @@
 {
   "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
-  "observed_at": "2026-12-12T00:44:00Z",
+  "observed_at": "2026-12-12T00:45:51+00:00",
   "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
   "baseline_source_sha256": {
     "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
@@ -47,7 +47,12 @@
         "sha256": "6baf016c3d34f5a1a236d1dcc390e38f5a3cad77d1f5b2d35a491ae70d5287fa",
         "size_bytes": 589390
       },
-      "credit_boundary": "Only L04 multi-order fence/link projection; SQL-cloned second order/receipt is NOT second product command success."
+      "credit_boundary": "Only L04 multi-order fence/link projection; SQL-cloned second order/receipt is NOT second product command success.",
+      "assertion_titles": [
+        "resolveVoiceOrderFence returns both orders bound to one call once a second create_owned_order intent lands (V0147 cutover)",
+        "CallcenterService.linkOrderToExistingSession projects both AI-bound orders onto the human-facing call session (formal_callcenter_multi_resource_projection)",
+        "an ordinary single-order caller keeps the pre-cutover guard: a different order is still rejected without allowAdditionalOrder"
+      ]
     },
     {
       "id": "dbqa-v0147",
@@ -83,7 +88,14 @@
         "sha256": "1236a2e842d38d647d47f554e05f6f4d1bbf1f6eb2436cb6cc81d44152221cd7",
         "size_bytes": 601270
       },
-      "credit_boundary": "VA-A06/R02/R04/R07/R08 regression evidence only, no direct pass credit for the 37 written cases."
+      "credit_boundary": "VA-A06/R02/R04/R07/R08 regression evidence only, no direct pass credit for the 37 written cases.",
+      "assertion_titles": [
+        "VA-A06: legacy pre-V0147 migration dry run preserves row counts, backfills V0147 links, drops single-order call indexes, and keeps per-action dedup",
+        "VA-R02: stable actionKey and V0147 executionRef dedup prevent duplicate side effects across retries and reconnected provider calls",
+        "VA-R04: post-commit timeout is reconciled via get_operation_status without issuing a duplicate key",
+        "VA-R07: 3 crash barriers across confirmation consumption and order commit leave zero orphan consumption or duplicate orders (F06)",
+        "VA-R08: stale v1 query/mutation cannot overwrite v2 state while preserving original action receipt"
+      ]
     }
   ],
   "pending_composition": {
@@ -132,5 +144,43 @@
     "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r2-20261212 -f ref=eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
     "selection": "Unchanged #3783 R03 glob/no-skip gate runs every matching file; full integration workflow, no failed suite exclusions.",
     "scope": "Isolated hosted PostGIS component execution only; preserve original draft #3817 and #3819. This evidence branch is not an owner/reviewer candidate."
+  },
+  "local_checks": {
+    "source_commit": "9834230c966ca0867fb25dad534d6b7577b27477",
+    "test_source_sha256": "8a7404e67b843fab78e508d4d78eb043ee7c621b00f49ff0c1482e2e1d1e7e31",
+    "checks": [
+      {
+        "command": "timeout 120 pnpm exec tsc -p tests/integration/voice-customer-service/w7-journey-geo/tsconfig.json --noEmit",
+        "exit_status": 0,
+        "log_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-scoped-tsc-round2.log"
+      },
+      {
+        "command": "timeout 120 pnpm exec eslint tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts --max-warnings=0",
+        "exit_status": 0,
+        "log_path": null
+      },
+      {
+        "command": "env -u UV_BOOKING_TEST_DATABASE_URL -u DATABASE_URL timeout 120 pnpm exec vitest run tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.json",
+        "exit_status": 0,
+        "passed": 0,
+        "skipped": 20,
+        "log_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.log",
+        "result_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.json",
+        "limits": "Collection/import only, no PostgreSQL connection or acceptance."
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py",
+        "exit_status": 0,
+        "result": "37 exact specs / 20 exact titles; no hosted credit"
+      },
+      {
+        "command": "timeout 30 pnpm exec prettier --check <all task TS/JSON/Markdown files>",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check",
+        "exit_status": 0
+      }
+    ]
   }
 }

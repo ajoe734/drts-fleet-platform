@@ -22,7 +22,9 @@
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-L03",
@@ -42,7 +44,9 @@
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["change", "orders", "confirmation"]
     },
     {
       "case_id": "VA-L04",
@@ -62,7 +66,27 @@
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation"
         }
       ],
-      "existing_evidence": ["f2-compose"]
+      "existing_evidence": ["f2-compose"],
+      "assertions_execution_status": "not_run",
+      "existing_assertions": [
+        {
+          "evidence_id": "f2-compose",
+          "path": "tests/integration/voice-customer-service/compose.integration.test.ts",
+          "title": "resolveVoiceOrderFence returns both orders bound to one call once a second create_owned_order intent lands (V0147 cutover)",
+          "status": "passed",
+          "verified_predicate": "resolveVoiceOrderFence returns both AI-bound order IDs for the same call after V0147 cutover.",
+          "limits": "Second order/receipt SQL-cloned; production fence/link read path only, not two successful booking transactions."
+        },
+        {
+          "evidence_id": "f2-compose",
+          "path": "tests/integration/voice-customer-service/compose.integration.test.ts",
+          "title": "CallcenterService.linkOrderToExistingSession projects both AI-bound orders onto the human-facing call session (formal_callcenter_multi_resource_projection)",
+          "status": "passed",
+          "verified_predicate": "CallcenterService.linkOrderToExistingSession projects both AI-bound order IDs to the human-facing session.",
+          "limits": "Second order/receipt SQL-cloned; production fence/link read path only, not two successful booking transactions."
+        }
+      ],
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-L05",
@@ -82,7 +106,9 @@
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cases", "change", "orders"]
     },
     {
       "case_id": "VA-L06",
@@ -102,7 +128,9 @@
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cancel", "orders", "confirmation"]
     },
     {
       "case_id": "VA-L08",
@@ -122,7 +150,9 @@
           "title": "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["read", "orders", "booking"]
     },
     {
       "case_id": "VA-L09",
@@ -146,7 +176,9 @@
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["read", "orders", "booking"]
     },
     {
       "case_id": "VA-B01",
@@ -166,7 +198,9 @@
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-B02",
@@ -186,7 +220,9 @@
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-B03",
@@ -206,7 +242,9 @@
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["change", "orders", "confirmation"]
     },
     {
       "case_id": "VA-B04",
@@ -226,7 +264,9 @@
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cancel", "orders", "confirmation"]
     },
     {
       "case_id": "VA-B05",
@@ -246,7 +286,9 @@
           "title": "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cancel", "orders", "confirmation"]
     },
     {
       "case_id": "VA-B06",
@@ -266,7 +308,9 @@
           "title": "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["read", "orders", "booking"]
     },
     {
       "case_id": "VA-B07",
@@ -286,7 +330,9 @@
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cases", "change", "orders"]
     },
     {
       "case_id": "VA-B08",
@@ -306,7 +352,9 @@
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cases", "change", "orders"]
     },
     {
       "case_id": "VA-B09",
@@ -319,7 +367,9 @@
       "probe_status": "not_implemented",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_implemented",
+      "source_authorities": ["refund_not_wired"]
     },
     {
       "case_id": "VA-B10",
@@ -332,7 +382,9 @@
       "probe_status": "not_implemented",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_implemented",
+      "source_authorities": ["refund_not_wired"]
     },
     {
       "case_id": "VA-B11",
@@ -345,7 +397,9 @@
       "probe_status": "not_implemented",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_implemented",
+      "source_authorities": ["booking", "cancel"]
     },
     {
       "case_id": "VA-C01",
@@ -365,7 +419,9 @@
           "title": "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cancel", "orders", "confirmation"]
     },
     {
       "case_id": "VA-C02",
@@ -385,7 +441,9 @@
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C03",
@@ -409,7 +467,9 @@
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C04",
@@ -429,7 +489,9 @@
           "title": "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C05",
@@ -449,7 +511,9 @@
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C07",
@@ -469,7 +533,9 @@
           "title": "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C08",
@@ -489,7 +555,9 @@
           "title": "VA-C08: presenting a second proposal invalidates only the previous active slot"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C09",
@@ -509,7 +577,9 @@
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["change", "orders", "confirmation"]
     },
     {
       "case_id": "VA-C10",
@@ -529,7 +599,9 @@
           "title": "VA-C10: proposal expiry is persisted and cannot consume the awaiting slot"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C11",
@@ -549,7 +621,9 @@
           "title": "VA-C11: mismatched confirmation purpose cannot consume booking slot"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-C12",
@@ -569,7 +643,9 @@
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["cancel", "orders", "confirmation"]
     },
     {
       "case_id": "VA-G03",
@@ -589,7 +665,9 @@
           "title": "VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["geo", "location_repository"]
     },
     {
       "case_id": "VA-G08",
@@ -613,7 +691,9 @@
           "title": "VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["geo", "location_repository"]
     },
     {
       "case_id": "VA-G09",
@@ -633,7 +713,9 @@
           "title": "VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["geo", "location_repository"]
     },
     {
       "case_id": "VA-G11",
@@ -653,7 +735,9 @@
           "title": "VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["geo", "location_repository"]
     },
     {
       "case_id": "VA-S01",
@@ -673,7 +757,9 @@
           "title": "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["grants", "confirmation"]
     },
     {
       "case_id": "VA-S03",
@@ -693,7 +779,9 @@
           "title": "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["confirmation", "booking"]
     },
     {
       "case_id": "VA-S04",
@@ -713,7 +801,9 @@
           "title": "VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["knowledge"]
     },
     {
       "case_id": "VA-S05",
@@ -737,7 +827,9 @@
           "title": "VA-S05: changed control owner/lease blocks new confirmation without consuming prior state"
         }
       ],
-      "existing_evidence": []
+      "existing_evidence": [],
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["grants", "confirmation"]
     }
   ],
   "status_definitions": {
@@ -747,5 +839,92 @@
     "not_implemented": "No valid real-domain PG probe for this obligation; concrete missing boundary stated in limits."
   },
   "provenance_path": "hosted-evidence.json",
-  "historical_regression_only": ["dbqa-v0147"]
+  "historical_regression_only": ["dbqa-v0147"],
+  "source_authorities": {
+    "geo": {
+      "path": "apps/api/src/modules/geo/voice-location.service.ts",
+      "symbols": ["VoiceLocationService.executeConversationalResolve"]
+    },
+    "location_repository": {
+      "path": "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+      "symbols": [
+        "VoiceBookingRepository.upsertLocationTask",
+        "VoiceBookingRepository.findResolvedLocationByRef",
+        "VoiceBookingRepository.invalidateProposalsForTask"
+      ]
+    },
+    "confirmation": {
+      "path": "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+      "symbols": [
+        "VoiceConfirmationService.presentProposalConfirmation",
+        "VoiceConfirmationService.markProposalReadbackCompleted",
+        "VoiceConfirmationService.respondToProposalConfirmation"
+      ]
+    },
+    "booking": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": [
+        "VoiceDomainToolPorts.handlePrepareBooking",
+        "VoiceDomainToolPorts.handleRespondToConfirmation",
+        "VoiceDomainToolPorts.executeConfirmedProposalEffect"
+      ]
+    },
+    "read": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": ["VoiceDomainToolPorts.handleGetBooking"]
+    },
+    "change": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": [
+        "VoiceDomainToolPorts.handlePrepareBookingChange",
+        "VoiceDomainToolPorts.executeConfirmedProposalEffect"
+      ]
+    },
+    "cancel": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": [
+        "VoiceDomainToolPorts.handlePrepareBookingCancellation",
+        "VoiceDomainToolPorts.executeConfirmedProposalEffect"
+      ]
+    },
+    "orders": {
+      "path": "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+      "symbols": [
+        "OwnedMobilityService.createVoiceOrder",
+        "OwnedMobilityService.commitVoiceOrderMutation",
+        "OwnedMobilityService.cancelOwnedOrder"
+      ]
+    },
+    "cases": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": [
+        "VoiceDomainToolPorts.handlePrepareCustomerCase",
+        "VoiceDomainToolPorts.handleGetCustomerCase",
+        "VoiceDomainToolPorts.executeConfirmedProposalEffect"
+      ]
+    },
+    "grants": {
+      "path": "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts",
+      "symbols": [
+        "VoiceBookingAuthorizationService.listAuthorizedOrderIds",
+        "VoiceBookingAuthorizationService.assertAuthorizedOrderAccess"
+      ]
+    },
+    "knowledge": {
+      "path": "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts",
+      "symbols": [
+        "PassengerKnowledgeRepository.submitDocumentVersion",
+        "PassengerKnowledgeRepository.approveDocumentVersion",
+        "PassengerKnowledgeRepository.findApprovedCandidates"
+      ]
+    },
+    "refund_not_wired": {
+      "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+      "symbols": [
+        "VoiceDomainToolPorts.handlePrepareRefund",
+        "VoiceDomainToolPorts.executeConfirmedProposalEffect"
+      ],
+      "execution_status": "not_run: paymentRefund domain not wired in PG harness"
+    }
+  }
 }
