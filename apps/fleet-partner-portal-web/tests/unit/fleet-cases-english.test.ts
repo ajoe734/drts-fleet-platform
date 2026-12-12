@@ -1,0 +1,467 @@
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { isValidElement } from "react";
+import ts from "typescript";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { translations, t } from "../../lib/translations";
+
+// Base SHA the FLEET-PORTAL-CASES-ENGLISH-20261209 gap inventory was taken
+// against (docs/.../gap-inventory-20261209/inventory.md): cases/errors,
+// cases/access-states, components/host/host-access-state.tsx never called
+// t(); app/cases/[caseId]/page.tsx had several literal zh-only strings
+// (breadcrumb, scope banner, summary/timeline card titles, linked entities).
+const BASE_SHA = "f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5";
+
+// Follows the existing fleet-portal-no-fixture-fallback-pages.test.ts
+// server-component harness: compile the real TSX with React's automatic
+// runtime and mock only framework/API boundaries and leaf UI components, so
+// assertions exercise the real page/component functions and the real t().
+const appRoot = resolve(import.meta.dirname, "../..");
+const requireExternal = createRequire(resolve(appRoot, "package.json"));
+
+let localeCookieValue: string | undefined;
+
+function createLoader() {
+  const cache = new Map<string, unknown>();
+  const Passthrough = () => null;
+  const Link = (props: any) => props.children ?? null;
+  const mocks: Record<string, unknown> = {
+    "server-only": {},
+    "next/headers": {
+      headers: async () => new Headers(),
+      cookies: async () => ({
+        get: (name: string) =>
+          name === "drts-locale-v2" && localeCookieValue
+            ? { value: localeCookieValue }
+            : undefined,
+      }),
+    },
+    "next/navigation": {
+      notFound: () => {
+        throw new Error("NEXT_NOT_FOUND");
+      },
+    },
+    "next/link": Link,
+    "@drts/ui-web": {
+      CanvasCard: Passthrough,
+      CanvasPageHeader: Passthrough,
+      CanvasIcon: Passthrough,
+      CanvasEmptyState: Passthrough,
+      CanvasBtn: Passthrough,
+      CanvasBanner: Passthrough,
+      CanvasDL: Passthrough,
+      CanvasPill: Passthrough,
+    },
+    "@/lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
+    "@/lib/fleet-portal-ui": { DataSourceNotice: Passthrough },
+    "@/lib/fleet-portal-data.server": {
+      loadCaseDetail: () => loadCaseDetailMock(),
+    },
+    "./case-reply-composer": { CaseReplyComposer: Passthrough },
+    "../case-response-action": { CaseResponseAction: Passthrough },
+    "../case-export-action": { CaseExportAction: Passthrough },
+  };
+  function load<T>(target: string): T {
+    const file = [target, `${target}.ts`, `${target}.tsx`].find((path) =>
+      existsSync(path),
+    );
+    if (!file) throw new Error(`Missing test module: ${target}`);
+    if (cache.has(file)) return cache.get(file) as T;
+    const ref = process.env.FLEET_REGRESSION_SOURCE_REF;
+    const source = ref
+      ? execFileSync(
+          "git",
+          [
+            "show",
+            `${ref}:apps/fleet-partner-portal-web/${file.slice(appRoot.length + 1)}`,
+          ],
+          { cwd: appRoot, encoding: "utf8" },
+        )
+      : readFileSync(file, "utf8");
+    const output = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    }).outputText;
+    const mod = { exports: {} };
+    cache.set(file, mod.exports);
+    const localRequire = (id: string): unknown => {
+      if (Object.hasOwn(mocks, id)) return mocks[id];
+      if (id.endsWith(".css")) return {};
+      if (id.startsWith("@/")) return load(resolve(appRoot, id.slice(2)));
+      if (id.startsWith(".")) return load(resolve(dirname(file), id));
+      return requireExternal(id);
+    };
+    new Function("require", "module", "exports", output)(
+      localRequire,
+      mod,
+      mod.exports,
+    );
+    cache.set(file, mod.exports);
+    return mod.exports as T;
+  }
+  return load;
+}
+
+let caseDetailFixture: {
+  caseDetail: Record<string, unknown> | null;
+  timeline: Record<string, unknown>[];
+  attachments: unknown[];
+  source: "live" | "fallback";
+  error: string | null;
+};
+let caseDetailThrows: Error | null = null;
+
+async function loadCaseDetailMock() {
+  if (caseDetailThrows) throw caseDetailThrows;
+  return caseDetailFixture;
+}
+
+function liveCase(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "case-2026-0042",
+    caseNo: "CASE-0042",
+    type: "complaint",
+    cat: "service",
+    desc: "late pickup",
+    driver: "王小明",
+    driverId: "drv_001",
+    severity: "medium",
+    responsibility: "fleet",
+    fleetPartnerId: "fleet-unit-test",
+    status: "open",
+    slaDueAt: "2026-12-10T00:00:00Z",
+    slaBreachedAt: null,
+    slaBreach: false,
+    slaTone: "success",
+    slaLabel: "on_track",
+    reopenCount: 2,
+    relatedOrder: "ORD-9001",
+    relatedCall: null,
+    assignee: "ops_alice",
+    openedAt: "2026-12-01T00:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z",
+    actionDescriptor: { action: "respond", enabled: true },
+    ...overrides,
+  };
+}
+
+// The canvas design-system components render most of their copy through
+// named props (title/subtitle/body/items/action/...), not JSX children —
+// e.g. CanvasDL's `items={[{ k, v }]}` — so this walks every own value of
+// elements, arrays and plain objects rather than special-casing prop names.
+function textOf(node: unknown, seen: Set<unknown> = new Set()): string {
+  if (
+    node === null ||
+    node === undefined ||
+    typeof node === "boolean" ||
+    typeof node === "function"
+  ) {
+    return "";
+  }
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (typeof node !== "object") return "";
+  if (seen.has(node)) return "";
+  seen.add(node);
+  if (Array.isArray(node)) {
+    return node.map((child) => textOf(child, seen)).join("");
+  }
+  if (isValidElement<Record<string, unknown>>(node)) {
+    const { type, props } = node;
+    // Mocked leaf components (Passthrough) are never invoked — their copy
+    // lives entirely in props. Real local helpers like TimelineList are
+    // plain sync functions; invoke them to see what they actually render.
+    let rendered: unknown = null;
+    if (typeof type === "function") {
+      try {
+        rendered = (type as (p: unknown) => unknown)(props);
+      } catch {
+        rendered = null;
+      }
+    }
+    return textOf(props, seen) + textOf(rendered, seen);
+  }
+  return Object.values(node as Record<string, unknown>)
+    .map((value) => textOf(value, seen))
+    .join("");
+}
+
+const load = createLoader();
+
+const FleetCaseErrorsPage = load<typeof import("../../app/cases/errors/page")>(
+  resolve(appRoot, "app/cases/errors/page.tsx"),
+).default;
+const FleetCaseAccessStatesPage = load<
+  typeof import("../../app/cases/access-states/page")
+>(resolve(appRoot, "app/cases/access-states/page.tsx")).default;
+const FleetCaseDetailPage = load<
+  typeof import("../../app/cases/[caseId]/page")
+>(resolve(appRoot, "app/cases/[caseId]/page.tsx")).default;
+const { HostAccessStateCard } = load<
+  typeof import("../../components/host/host-access-state")
+>(resolve(appRoot, "components/host/host-access-state.tsx"));
+
+beforeEach(() => {
+  localeCookieValue = undefined;
+  caseDetailThrows = null;
+  caseDetailFixture = {
+    caseDetail: liveCase(),
+    timeline: [
+      {
+        entryId: "evt-1",
+        caseId: "case-2026-0042",
+        at: "2026-12-01T01:00:00Z",
+        tone: "accent",
+        t: "opened",
+        actor: "ops_alice",
+        actorRealm: "ops",
+        body: "case opened",
+      },
+    ],
+    attachments: [],
+    source: "live",
+    error: null,
+  };
+});
+
+describe("fleet cases i18n dictionary", () => {
+  it("keeps English and zh-TW translation keys in lockstep", () => {
+    const englishKeys = Object.keys(translations.en).sort();
+    const zhKeys = Object.keys(translations.zh).sort();
+    expect(zhKeys).toEqual(englishKeys);
+  });
+
+  it.each(["en", "zh"] as const)(
+    "has non-empty %s translations for every key",
+    (locale) => {
+      for (const [key, value] of Object.entries(translations[locale])) {
+        expect(value, `${locale}.${key}`).toEqual(expect.any(String));
+        expect(value.trim(), `${locale}.${key}`).not.toHaveLength(0);
+      }
+    },
+  );
+});
+
+describe("cases/errors page switches locale via the real page + t()", () => {
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the breadcrumb, title and one error row in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await FleetCaseErrorsPage();
+      const text = textOf(tree);
+      expect(text).toContain(t("cases.title", locale));
+      expect(text).toContain(t("cases.errors.breadcrumb", locale));
+      expect(text).toContain(t("cases.errors.title", locale));
+      expect(text).toContain(t("cases.backToIncidentsList", locale));
+      expect(text).toContain(t("cases.viewAccessStates", locale));
+      expect(text).toContain(t("cases.errors.caseNotFleetScoped.when", locale));
+      expect(text).toContain(t("cases.errors.caseNotFleetScoped.fix", locale));
+    },
+  );
+});
+
+describe("cases/access-states page switches locale via the real page + t()", () => {
+  it.each(["en", "zh"] as const)(
+    "%s locale renders every card title/body in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await FleetCaseAccessStatesPage();
+      const text = textOf(tree);
+      expect(text).toContain(t("cases.accessStates.breadcrumb", locale));
+      expect(text).toContain(t("cases.accessStates.title", locale));
+      expect(text).toContain(
+        t("cases.accessStates.attachmentNoPermissionTitle", locale),
+      );
+      expect(text).toContain(
+        t("cases.accessStates.attachmentReadFailedBody", locale),
+      );
+      expect(text).toContain(t("cases.accessStates.refresh", locale));
+      expect(text).toContain(t("cases.viewErrorGuide", locale));
+    },
+  );
+});
+
+describe("host-access-state card switches locale via the real component + t()", () => {
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the vehicle-not-found copy in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await HostAccessStateCard({
+        theme: {} as any,
+        state: "vehicle_not_found",
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("host.access.vehicleNotFoundCard", locale));
+      expect(text).toContain(t("host.access.vehicleNotFoundTitle", locale));
+      expect(text).toContain(t("host.access.vehicleNotFoundBody", locale));
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the unauthorized copy in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await HostAccessStateCard({
+        theme: {} as any,
+        state: "unauthorized",
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("host.access.unauthorizedTitle", locale));
+      expect(text).toContain(t("host.access.unauthorizedBody", locale));
+    },
+  );
+});
+
+describe("case detail page switches locale via the real page + t()", () => {
+  it.each(["en", "zh"] as const)(
+    "%s locale renders breadcrumb, scope banner, summary and timeline card copy in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("cases.title", locale));
+      expect(text).toContain(t("cases.backToIncidentsList", locale));
+      expect(text).toContain(t("cases.errorGuide", locale));
+      expect(text).toContain(t("cases.accessStates", locale));
+      expect(text).toContain(t("case.responsibility.pillPrefix", locale));
+      expect(text).toContain(t("case.detail.scopeBannerTitle", locale));
+      expect(text).toContain(t("case.detail.scopeBannerBody", locale));
+      expect(text).toContain(t("case.detail.summaryCardTitle", locale));
+      expect(text).toContain(t("case.detail.attributionLabel", locale));
+      expect(text).toContain(t("case.detail.driverLabel", locale));
+      expect(text).toContain(
+        t("case.detail.reopensCount", locale, { count: 2 }),
+      );
+      expect(text).toContain(t("case.detail.timelineCardTitle", locale));
+      expect(text).toContain(t("case.detail.timelineCardSubtitle", locale));
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the not-escalated linked-entity label for a complaint case",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      expect(textOf(tree)).toContain(t("case.detail.notEscalated", locale));
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the empty-timeline card copy",
+    async (locale) => {
+      localeCookieValue = locale;
+      caseDetailFixture.timeline = [];
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("cases.accessStates.timelineEmptyCard", locale));
+      expect(text).toContain(t("cases.accessStates.timelineEmptyBody", locale));
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the timeline-read-failure card copy",
+    async (locale) => {
+      localeCookieValue = locale;
+      caseDetailFixture.error = "timeline unavailable";
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(
+        t("cases.accessStates.timelineReadFailedCard", locale),
+      );
+      expect(text).toContain(
+        t("cases.accessStates.timelineReadFailedBody", locale),
+      );
+      expect(text).toContain(t("cases.accessStates.refresh", locale));
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the CASE_NOT_FLEET_SCOPED error state",
+    async (locale) => {
+      localeCookieValue = locale;
+      caseDetailThrows = new Error("CASE_NOT_FLEET_SCOPED");
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-outside-fleet" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("case.detail.notFleetScopedTitle", locale));
+      expect(text).toContain(t("case.detail.notFleetScopedBody", locale));
+      expect(text).toContain(t("cases.backToIncidentsList", locale));
+    },
+  );
+});
+
+describe("regression: these pages were locale-blind at base SHA " + BASE_SHA, () => {
+  afterEach(() => {
+    delete process.env.FLEET_REGRESSION_SOURCE_REF;
+  });
+
+  it("cases/errors page at base SHA ignored the en locale and showed zh text", async () => {
+    const historicalLoad = createLoader();
+    process.env.FLEET_REGRESSION_SOURCE_REF = BASE_SHA;
+    const HistoricalErrorsPage = historicalLoad<
+      typeof import("../../app/cases/errors/page")
+    >(resolve(appRoot, "app/cases/errors/page.tsx")).default;
+    localeCookieValue = "en";
+    const text = textOf(await HistoricalErrorsPage());
+    expect(text).toContain("事故 / 申訴");
+    expect(text).not.toContain(t("cases.errors.title", "en"));
+  });
+
+  it("cases/access-states page at base SHA ignored the en locale and showed zh text", async () => {
+    const historicalLoad = createLoader();
+    process.env.FLEET_REGRESSION_SOURCE_REF = BASE_SHA;
+    const HistoricalAccessStatesPage = historicalLoad<
+      typeof import("../../app/cases/access-states/page")
+    >(resolve(appRoot, "app/cases/access-states/page.tsx")).default;
+    localeCookieValue = "en";
+    const text = textOf(await HistoricalAccessStatesPage());
+    expect(text).toContain("讀取狀態");
+    expect(text).not.toContain(t("cases.accessStates.title", "en"));
+  });
+
+  it("host-access-state card at base SHA ignored the en locale and showed zh text", async () => {
+    const historicalLoad = createLoader();
+    process.env.FLEET_REGRESSION_SOURCE_REF = BASE_SHA;
+    const { HostAccessStateCard: HistoricalCard } = historicalLoad<
+      typeof import("../../components/host/host-access-state")
+    >(resolve(appRoot, "components/host/host-access-state.tsx"));
+    localeCookieValue = "en";
+    const text = textOf(
+      await HistoricalCard({ theme: {} as any, state: "unauthorized" }),
+    );
+    expect(text).toContain("登入已失效");
+    expect(text).not.toContain(t("host.access.unauthorizedTitle", "en"));
+  });
+
+  it("case detail page at base SHA ignored the en locale for the scope banner/summary card", async () => {
+    const historicalLoad = createLoader();
+    process.env.FLEET_REGRESSION_SOURCE_REF = BASE_SHA;
+    const HistoricalDetailPage = historicalLoad<
+      typeof import("../../app/cases/[caseId]/page")
+    >(resolve(appRoot, "app/cases/[caseId]/page.tsx")).default;
+    localeCookieValue = "en";
+    const text = textOf(
+      await HistoricalDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      }),
+    );
+    expect(text).toContain("車行可見範圍 · fleet-scoped");
+    expect(text).not.toContain(t("case.detail.scopeBannerTitle", "en"));
+  });
+});

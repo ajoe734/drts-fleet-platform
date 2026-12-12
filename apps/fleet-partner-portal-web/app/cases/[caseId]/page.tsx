@@ -21,7 +21,7 @@ import { CaseReplyComposer } from "./case-reply-composer";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
 import { getServerLocale } from "@/lib/server-locale";
-import { t } from "@/lib/translations";
+import { t, type Locale } from "@/lib/translations";
 
 export const dynamic = "force-dynamic";
 
@@ -32,9 +32,11 @@ interface CaseDetailPageProps {
 function TimelineList({
   events,
   theme,
+  locale,
 }: {
   events: FleetCaseTimelineEvent[];
   theme: ReturnType<typeof buildFleetTheme>;
+  locale: Locale;
 }) {
   if (!events || events.length === 0) {
     return (
@@ -42,8 +44,8 @@ function TimelineList({
         <CanvasEmptyState
           theme={theme}
           tone="neutral"
-          title={"歷程 · 空歷程"}
-          body="案件剛建立，尚無歷程事件；這是合法的空狀態。"
+          title={t("cases.accessStates.timelineEmptyCard", locale)}
+          body={t("cases.accessStates.timelineEmptyBody", locale)}
         />
       </div>
     );
@@ -251,8 +253,8 @@ export default async function FleetCaseDetailPage({
           <CanvasEmptyState
             theme={theme}
             tone="danger"
-            title={"非本車行案件 · CASE_NOT_FLEET_SCOPED"}
-            body="依 API 授權規則隱藏，不可存取。"
+            title={t("case.detail.notFleetScopedTitle", locale)}
+            body={t("case.detail.notFleetScopedBody", locale)}
             action={
               <Link
                 href="/cases"
@@ -262,7 +264,7 @@ export default async function FleetCaseDetailPage({
                   textDecoration: "underline",
                 }}
               >
-                {"← 返回事故 / 申訴列表"}
+                {t("cases.backToIncidentsList", locale)}
               </Link>
             }
           />
@@ -334,7 +336,7 @@ export default async function FleetCaseDetailPage({
           href="/cases"
           style={{ color: theme.accent, textDecoration: "none" }}
         >
-          {"事故 / 申訴"}
+          {t("cases.title", locale)}
         </Link>
         <span style={{ color: theme.textDim }}>/</span>
         <span style={{ color: theme.text }}>{c.id}</span>
@@ -376,7 +378,7 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone={isPlatform || isUnattributed ? "neutral" : "danger"}
             >
-              {"責任歸屬 · "} {responsibilityLabel}
+              {t("case.responsibility.pillPrefix", locale)} {responsibilityLabel}
             </CanvasPill>
           </span>
         }
@@ -419,7 +421,7 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"← 返回事故 / 申訴列表"}
+            {t("cases.backToIncidentsList", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -430,7 +432,7 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"案件錯誤指引"}
+            {t("cases.errorGuide", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -441,14 +443,14 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"附件/歷程讀取狀態"}
+            {t("cases.accessStates", locale)}
           </Link>
         </div>
 
         <DataSourceNotice
           theme={theme}
           source={source}
-          body="目前顯示設計範例資料 (fixture)"
+          body={t("data.fixtureNotice", locale)}
         />
 
         <div
@@ -464,11 +466,14 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone="info"
               icon="lock"
-              title={"車行可見範圍 · fleet-scoped"}
-              body="僅顯示本車行旗下司機 / 車輛的案件；他車行案件依 API 授權隱藏，不在前端過濾。責任歸屬 platform 的案件維持可見，但唯讀、回覆停用 — 見下方 variant='platform' 範例。Ops 始終保留案件 owner。"
+              title={t("case.detail.scopeBannerTitle", locale)}
+              body={t("case.detail.scopeBannerBody", locale)}
             />
 
-            <CanvasCard theme={theme} title={"案件摘要 · Case summary"}>
+            <CanvasCard
+              theme={theme}
+              title={t("case.detail.summaryCardTitle", locale)}
+            >
               <CanvasDL
                 theme={theme}
                 cols={3}
@@ -489,7 +494,7 @@ export default async function FleetCaseDetailPage({
                   { k: "CATEGORY", v: c.cat, mono: true },
                   { k: "SEVERITY", v: c.severity, mono: true },
                   {
-                    k: "責任歸屬",
+                    k: t("case.detail.attributionLabel", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
@@ -534,10 +539,15 @@ export default async function FleetCaseDetailPage({
                   },
                   {
                     k: "REOPENS",
-                    v: c.reopenCount === null ? "—" : `${c.reopenCount} 次`,
+                    v:
+                      c.reopenCount === null
+                        ? "—"
+                        : t("case.detail.reopensCount", locale, {
+                            count: c.reopenCount,
+                          }),
                   },
                   {
-                    k: "司機",
+                    k: t("case.detail.driverLabel", locale),
                     v: `${c.driver} (${c.driverId})`,
                     mono: true,
                   },
@@ -566,23 +576,23 @@ export default async function FleetCaseDetailPage({
 
             <CanvasCard
               theme={theme}
-              title={"歷程 Timeline · cross-actor"}
-              subtitle="車行僅可見與本案相關、對車行揭露的事件 · 讀取失敗 / 空歷程見 case-access-states"
+              title={t("case.detail.timelineCardTitle", locale)}
+              subtitle={t("case.detail.timelineCardSubtitle", locale)}
             >
               {error ? (
                 <CanvasEmptyState
                   theme={theme}
                   tone="warn"
-                  title={"歷程 · 讀取失敗"}
-                  body="歷程服務暫時無法回應，Ops owner 資訊仍保留於案件摘要。"
+                  title={t("cases.accessStates.timelineReadFailedCard", locale)}
+                  body={t("cases.accessStates.timelineReadFailedBody", locale)}
                   action={
                     <CanvasBtn theme={theme} size="xs" icon="refresh">
-                      {"重新整理"}
+                      {t("cases.accessStates.refresh", locale)}
                     </CanvasBtn>
                   }
                 />
               ) : (
-                <TimelineList events={timeline} theme={theme} />
+                <TimelineList events={timeline} theme={theme} locale={locale} />
               )}
             </CanvasCard>
           </div>
@@ -607,7 +617,10 @@ export default async function FleetCaseDetailPage({
                   },
                   {
                     k: "RELATED INCIDENT",
-                    v: c.type === "incident" ? c.id : "— (未升級)",
+                    v:
+                      c.type === "incident"
+                        ? c.id
+                        : t("case.detail.notEscalated", locale),
                   },
                   {
                     k: "DRIVER",

@@ -420,6 +420,101 @@ const en: Dict = {
   "cases.tabShared": "Shared",
   "cases.tabClosed": "Closed",
   "cases.action.respond": "Respond",
+  "cases.backToIncidentsList": "← Back to incidents / complaints list",
+  "cases.viewAccessStates": "View attachment/history access status",
+  "cases.viewErrorGuide": "View case error guide",
+  "cases.errors.breadcrumb": "Error states",
+  "cases.errors.title": "Case Errors / Edge States",
+  "cases.errors.subtitle":
+    "R12 · Every error is decided by the API; the UI only renders the message and next steps",
+  "cases.errors.caseNotFleetScoped.when":
+    "Attempting to open a case outside this fleet",
+  "cases.errors.caseNotFleetScoped.fix":
+    "Only driver/vehicle cases under this fleet are accessible; the case is not in the list",
+  "cases.errors.casePlatformOwned.when":
+    "Case responsibility is attributed to platform",
+  "cases.errors.casePlatformOwned.fix":
+    "Read-only view; the reply button is disabled, the fleet cannot handle it — see /cases/cmp_0912",
+  "cases.errors.caseClosedNoReply.when":
+    "Attempting to reply to a case that is already closed",
+  "cases.errors.caseClosedNoReply.fix":
+    "Ask Ops to reopen the case before replying again",
+  "cases.errors.caseReplySubmitFailed.when":
+    "Reply submission failed (network / server error)",
+  "cases.errors.caseReplySubmitFailed.fix":
+    "Content is not lost; retry directly — see the reply section in case detail",
+  "cases.errors.caseReplyDuplicate.when":
+    "The same reply is submitted twice with the same idempotency key",
+  "cases.errors.caseReplyDuplicate.fix":
+    "Returns the receipt of the original reply; no second history entry is created",
+  "cases.errors.caseAttachmentUploadFailed.when":
+    "Direct attachment upload to object storage failed",
+  "cases.errors.caseAttachmentUploadFailed.fix":
+    "That attachment can be retried individually; it does not affect an already-submitted reply",
+  "cases.errors.caseAttachmentTooLarge.when":
+    "Attachment exceeds the size limit",
+  "cases.errors.caseAttachmentTooLarge.fix":
+    "Please compress or split the upload; the limit is returned by the API",
+  "cases.accessStates.breadcrumb": "Read status",
+  "cases.accessStates.title": "Attachments / History · Read Status",
+  "cases.accessStates.subtitle":
+    "R12 · GET failures and empty states, not command error codes — see the case-errors page for write/command errors",
+  "cases.accessStates.attachmentNoPermissionCard": "Attachment · No permission",
+  "cases.accessStates.attachmentNoPermissionTitle":
+    "Not authorized to read back",
+  "cases.accessStates.attachmentNoPermissionBody":
+    "Your role is not authorized to read back this attachment. Please contact Ops to confirm access scope.",
+  "cases.accessStates.attachmentNotFoundCard": "Attachment · Not found",
+  "cases.accessStates.attachmentNotFoundTitle": "Attachment not found",
+  "cases.accessStates.attachmentNotFoundBody":
+    "The attachment does not exist or has been removed. Please check the original upload record in the case history.",
+  "cases.accessStates.attachmentReadFailedCard": "Attachment · Read failed",
+  "cases.accessStates.attachmentReadFailedTitle": "Read failed",
+  "cases.accessStates.attachmentReadFailedBody":
+    "Failed to load the attachment download link. Please retry or contact Ops.",
+  "cases.accessStates.retry": "Retry",
+  "cases.accessStates.timelineEmptyCard": "History · Empty",
+  "cases.accessStates.timelineEmptyTitle": "No history yet",
+  "cases.accessStates.timelineEmptyBody":
+    "The case was just created and has no history events yet; this is a valid empty state.",
+  "cases.accessStates.timelineReadFailedCard": "History · Read failed",
+  "cases.accessStates.timelineReadFailedTitle": "History service error",
+  "cases.accessStates.timelineReadFailedBody":
+    "The history service is temporarily unavailable; Ops owner information remains available in the case summary.",
+  "cases.accessStates.refresh": "Refresh",
+  "case.responsibility.pillPrefix": "Attribution · ",
+  "case.detail.attributionLabel": "Attribution",
+  "case.detail.driverLabel": "Driver",
+  "case.detail.reopensCount": "{count} times",
+  "case.detail.scopeBannerTitle": "Fleet-scoped visibility",
+  "case.detail.scopeBannerBody":
+    "Only cases for drivers/vehicles under this fleet are shown; cases from other fleets are hidden by API authorization, not filtered client-side. Cases attributed to platform remain visible but read-only with replies disabled — see the variant='platform' example below. Ops always retains case ownership.",
+  "case.detail.summaryCardTitle": "Case summary",
+  "case.detail.timelineCardTitle": "History Timeline · cross-actor",
+  "case.detail.timelineCardSubtitle":
+    "The fleet can only see events related to this case that are disclosed to the fleet · see case-access-states for read failures / empty history",
+  "case.detail.notEscalated": "— (not escalated)",
+  "case.detail.notFleetScopedTitle":
+    "Not a case under this fleet · CASE_NOT_FLEET_SCOPED",
+  "case.detail.notFleetScopedBody":
+    "Hidden by API authorization rules; not accessible.",
+  "host.access.unauthorizedCard": "Signed out · HOST_UNAUTHORIZED (401)",
+  "host.access.unauthorizedTitle": "Sign-in expired",
+  "host.access.unauthorizedBody":
+    "The sign-in credential has expired or no valid token was provided. Please sign in to the owner portal again.",
+  "host.access.forbiddenCard": "No owner authorization · HOST_FORBIDDEN (403)",
+  "host.access.forbiddenTitle": "No owner authorization",
+  "host.access.forbiddenBody":
+    "Your account does not have a valid owner (individual_owner) authorization. Please contact the platform to confirm your partnership status.",
+  "host.access.vehicleNotFoundCard":
+    "Vehicle not found · HOST_VEHICLE_NOT_FOUND (404)",
+  "host.access.vehicleNotFoundTitle": "Vehicle not found",
+  "host.access.vehicleNotFoundBody":
+    "This vehicle could not be found, or does not belong to you. To prevent vehicle ID enumeration, a vehicle that is not yours always returns 404, never 403.",
+  "host.access.fetchFailedCard": "Read failed",
+  "host.access.fetchFailedTitle": "Temporarily unavailable",
+  "host.access.fetchFailedBody":
+    "The owner data service is currently unreachable. Please try again later. If this persists, please contact platform support.",
   "actions.reason.statementPaid": "paid",
   "actions.reason.statementAlreadyConfirmed": "already confirmed",
   "actions.reason.statementDisputeOpen": "dispute open",
@@ -1120,6 +1215,89 @@ const zh: Dict = {
   "cases.tabShared": "共同責任",
   "cases.tabClosed": "已結案",
   "cases.action.respond": "回覆處理",
+  "cases.backToIncidentsList": "← 返回事故 / 申訴列表",
+  "cases.viewAccessStates": "查看附件/歷程讀取狀態",
+  "cases.viewErrorGuide": "查看案件錯誤指引",
+  "cases.errors.breadcrumb": "錯誤狀態",
+  "cases.errors.title": "案件錯誤 / Edge States",
+  "cases.errors.subtitle":
+    "R12 · 每個錯誤皆由 API 決定，UI 僅呈現訊息與後續指引",
+  "cases.errors.caseNotFleetScoped.when": "嘗試開啟非本車行案件",
+  "cases.errors.caseNotFleetScoped.fix":
+    "僅能存取本車行旗下司機 / 車輛案件；案件不在清單中",
+  "cases.errors.casePlatformOwned.when": "案件責任歸屬 platform",
+  "cases.errors.casePlatformOwned.fix":
+    "唯讀檢視；回覆按鈕停用，車行無法處理 — 見 /cases/cmp_0912",
+  "cases.errors.caseClosedNoReply.when": "案件已 closed 仍嘗試回覆",
+  "cases.errors.caseClosedNoReply.fix": "需請 Ops 執行 reopen 才能再次回覆",
+  "cases.errors.caseReplySubmitFailed.when":
+    "回覆送出失敗（網路 / 伺服器錯誤）",
+  "cases.errors.caseReplySubmitFailed.fix":
+    "內容不遺失，可直接重試 — 見案件詳情回覆區",
+  "cases.errors.caseReplyDuplicate.when": "同一 idempotency-key 重複送出回覆",
+  "cases.errors.caseReplyDuplicate.fix":
+    "回傳原始回覆的 receipt，不建立第二筆歷程",
+  "cases.errors.caseAttachmentUploadFailed.when": "附件直傳物件儲存失敗",
+  "cases.errors.caseAttachmentUploadFailed.fix":
+    "該筆附件可個別重試，不影響已送出的回覆文字",
+  "cases.errors.caseAttachmentTooLarge.when": "附件超過大小限制",
+  "cases.errors.caseAttachmentTooLarge.fix": "請壓縮或分件上傳，限制由 API 回傳",
+  "cases.accessStates.breadcrumb": "讀取狀態",
+  "cases.accessStates.title": "附件 / 歷程 · 讀取狀態",
+  "cases.accessStates.subtitle":
+    "R12 · GET 失敗與空狀態，非指令錯誤代碼 — 見 case-errors 頁的寫入/指令錯誤",
+  "cases.accessStates.attachmentNoPermissionCard": "附件 · 無權限",
+  "cases.accessStates.attachmentNoPermissionTitle": "無權限授權回讀",
+  "cases.accessStates.attachmentNoPermissionBody":
+    "您的角色無權授權回讀此附件，請聯繫 Ops 確認存取範圍。",
+  "cases.accessStates.attachmentNotFoundCard": "附件 · 不存在",
+  "cases.accessStates.attachmentNotFoundTitle": "附件不存在",
+  "cases.accessStates.attachmentNotFoundBody":
+    "附件不存在或已被移除，請確認案件歷程中的原始上傳紀錄。",
+  "cases.accessStates.attachmentReadFailedCard": "附件 · 讀取失敗",
+  "cases.accessStates.attachmentReadFailedTitle": "讀取失敗",
+  "cases.accessStates.attachmentReadFailedBody":
+    "附件下載連結讀取失敗，請點擊重試或聯繫 Ops。",
+  "cases.accessStates.retry": "重試",
+  "cases.accessStates.timelineEmptyCard": "歷程 · 空歷程",
+  "cases.accessStates.timelineEmptyTitle": "尚無歷程",
+  "cases.accessStates.timelineEmptyBody":
+    "案件剛建立，尚無歷程事件；這是合法的空狀態。",
+  "cases.accessStates.timelineReadFailedCard": "歷程 · 讀取失敗",
+  "cases.accessStates.timelineReadFailedTitle": "歷程服務異常",
+  "cases.accessStates.timelineReadFailedBody":
+    "歷程服務暫時無法回應，Ops owner 資訊仍保留於案件摘要。",
+  "cases.accessStates.refresh": "重新整理",
+  "case.responsibility.pillPrefix": "責任歸屬 · ",
+  "case.detail.attributionLabel": "責任歸屬",
+  "case.detail.driverLabel": "司機",
+  "case.detail.reopensCount": "{count} 次",
+  "case.detail.scopeBannerTitle": "車行可見範圍 · fleet-scoped",
+  "case.detail.scopeBannerBody":
+    "僅顯示本車行旗下司機 / 車輛的案件；他車行案件依 API 授權隱藏，不在前端過濾。責任歸屬 platform 的案件維持可見，但唯讀、回覆停用 — 見下方 variant='platform' 範例。Ops 始終保留案件 owner。",
+  "case.detail.summaryCardTitle": "案件摘要 · Case summary",
+  "case.detail.timelineCardTitle": "歷程 Timeline · cross-actor",
+  "case.detail.timelineCardSubtitle":
+    "車行僅可見與本案相關、對車行揭露的事件 · 讀取失敗 / 空歷程見 case-access-states",
+  "case.detail.notEscalated": "— (未升級)",
+  "case.detail.notFleetScopedTitle": "非本車行案件 · CASE_NOT_FLEET_SCOPED",
+  "case.detail.notFleetScopedBody": "依 API 授權規則隱藏，不可存取。",
+  "host.access.unauthorizedCard": "未登入 · HOST_UNAUTHORIZED (401)",
+  "host.access.unauthorizedTitle": "登入已失效",
+  "host.access.unauthorizedBody":
+    "登入憑證失效或未帶有效 Token，請重新登入車主入口。",
+  "host.access.forbiddenCard": "無車主授權 · HOST_FORBIDDEN (403)",
+  "host.access.forbiddenTitle": "無車主授權",
+  "host.access.forbiddenBody":
+    "您目前的帳號無有效車主（individual_owner）授權，請聯繫平台確認合作狀態。",
+  "host.access.vehicleNotFoundCard": "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
+  "host.access.vehicleNotFoundTitle": "找不到此車輛",
+  "host.access.vehicleNotFoundBody":
+    "找不到此車輛，或該車輛不屬於您名下。為防止車輛 ID 探測，非本人車輛一律回傳 404，絕不回傳 403。",
+  "host.access.fetchFailedCard": "讀取失敗",
+  "host.access.fetchFailedTitle": "暫時無法讀取",
+  "host.access.fetchFailedBody":
+    "目前無法連線至車主資料服務，請稍後重試。若持續發生，請聯繫平台支援。",
   "actions.reason.statementPaid": "已付款",
   "actions.reason.statementAlreadyConfirmed": "已確認",
   "actions.reason.statementDisputeOpen": "異議處理中",
