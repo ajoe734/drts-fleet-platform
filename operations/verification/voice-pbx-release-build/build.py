@@ -39,7 +39,7 @@ def dependency_profile(sysroot):
     if fingerprint != LOCK["sysrootProfileSha256"]:
         raise ValueError("Unpinned sysroot profile: " + fingerprint)
     output = subprocess.run(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n", *LOCK["hostPackages"]],
-                            capture_output=True, text=True, check=True).stdout
+                            capture_output=True, text=True, check=True, timeout=30).stdout
     packages = dict(line.split("\t") for line in output.splitlines())
     if packages != LOCK["hostPackages"]:
         raise ValueError("Host toolchain/header package versions differ from inputs.lock.json")
@@ -80,7 +80,7 @@ class Runner:
             stream.write(json.dumps(record) + "\n")
         print(f"{name}: exit {result.returncode} ({record['seconds']}s)", flush=True)
         if log.stat().st_size > 50 * 1024 * 1024:
-            subprocess.run(["zstd", "--rm", str(log)], check=True)
+            subprocess.run(["zstd", "--rm", str(log)], check=True, timeout=300)
         if result.returncode:
             raise RuntimeError(f"{name} failed; see {log}")
 
@@ -135,7 +135,7 @@ def main():
     snapshot = args.work / "snapshot"
     snapshot.mkdir()
     with (args.work / "source.tar").open("wb") as stream:
-        subprocess.run(["git", "archive", LOCK["sourceCommit"], *SOURCE_PATHS], stdout=stream, check=True)
+        subprocess.run(["git", "archive", LOCK["sourceCommit"], *SOURCE_PATHS], stdout=stream, check=True, timeout=60)
     extract(args.work / "source.tar", snapshot)
     (args.work / "source.tar").unlink()
     modules = snapshot / SOURCE_PATHS[0]
