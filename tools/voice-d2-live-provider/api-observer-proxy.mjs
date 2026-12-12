@@ -1,3 +1,4 @@
+import { projectPreparedOperation } from "./prepared-case-caller.mjs";
 import { createServer } from "node:http";
 import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
@@ -27,6 +28,7 @@ const ALLOWED_OUTCOMES = new Set([
   "ok",
   "accepted",
   "pending",
+  "needs_input",
   "rejected",
   "unavailable",
   "failed",
@@ -208,6 +210,7 @@ export function projectToolExecutionObservation({
 
   let outcome = "unknown";
   let errorCode;
+  let operation;
   let hasReceipt = false;
   let receiptHash;
   try {
@@ -223,6 +226,12 @@ export function projectToolExecutionObservation({
         ? resJson.data
         : resJson;
 
+    operation = projectPreparedOperation(
+      caseId,
+      JSON.parse(requestBodyText),
+      payload,
+      sessionId,
+    );
     const rawOutcome =
       typeof payload?.outcome === "string"
         ? payload.outcome.trim().toLowerCase()
@@ -282,6 +291,7 @@ export function projectToolExecutionObservation({
 
   return {
     ...reqMeta,
+    ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),
     outcome,

@@ -1,0 +1,152 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+// These three inputs have their own acceptance owners and funding decisions.
+// Keeping this list separate preserves the original eight-case hosted scope.
+export const PREPARED_CASE_IDS = Object.freeze(["VA-C07", "VA-G08", "VA-G11"]);
+const SCENARIOS = "tests/fixtures/voice-no-pbx-acceptance/scenario-inputs.json";
+const CATALOG = "tests/fixtures/voice-customer-service/cases-86.json";
+const PREPARED_SHA256 =
+  "89d9d3e1caab240335a4df04dfbcdd3c7956fecfe661bf6b039e2e000d0d4f94";
+
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// Read only the checked-in preparer inputs. Public output contains the source
+// references and hashes, never the fixture utterances, location or session IDs.
+function loadPreparedCases(requested) {
+  const selected = requested.filter((id) => PREPARED_CASE_IDS.includes(id));
+  if (!selected.length) return [];
+  try {
+    const read = (path) =>
+      readFileSync(new URL("../../" + path, import.meta.url));
+    const fixture = read(SCENARIOS);
+    if (digest(fixture) !== PREPARED_SHA256) throw new Error();
+    const prepared = JSON.parse(fixture);
+    const source = read(CATALOG);
+    const catalogSha256 = digest(source);
+    const catalog = JSON.parse(source);
+    if (
+      prepared.source !== CATALOG ||
+      !prepared.synthetic ||
+      !prepared.pii_redacted
+    ) {
+      throw new Error();
+    }
+    return selected.map((case_id) => {
+      const matches = catalog.cases.filter((row) => row.case_id === case_id);
+      const input = prepared.cases.find((row) => row.case_id === case_id);
+      if (
+        matches.length !== 1 ||
+        !input ||
+        !matches[0].required_evidence_levels.includes(
+          "D2_formal_composition_live_provider",
+        ) ||
+        matches[0].required_environment.telephony_pbx !== "not_required"
+      )
+        throw new Error();
+      const spec = matches[0];
+      const needsGeo =
+        spec.required_environment.geo_provider !== "not_required";
+      return {
+        input,
+        requirements: {
+          case_id,
+          input_file: SCENARIOS,
+          input_file_sha256: PREPARED_SHA256,
+          catalog_sha256: catalogSha256,
+          // Include the shared candidate list only for the two Geo cases.
+          case_input_sha256: digest(
+            JSON.stringify({
+              scenario: input,
+              ...(needsGeo ? { geo_candidates: prepared.geo_candidates } : {}),
+            }),
+          ),
+          required_tools: spec.reproducible_inputs.expected_tools,
+          required_domain_outcome: spec.expected_effects.domain_and_db_receipt,
+          required_native_provider:
+            spec.required_environment.native_voice_provider,
+          required_database: spec.required_environment.database,
+          required_geo_provider: spec.required_environment.geo_provider,
+          critical_evidence_keys: spec.critical_evidence_keys,
+          transport: prepared.hosted_handoff.transport,
+          manifest_fields: prepared.hosted_handoff.required_manifest_fields,
+          database_evidence: prepared.hosted_handoff.real_db_evidence,
+          status: "not_run",
+          evidence_refs: [],
+        },
+      };
+    });
+  } catch {
+    throw new Error("prepared_case_inputs_invalid");
+  }
+}
+
+export function preparedCaseRequirements(requested) {
+  return loadPreparedCases(requested).map(({ requirements }) => requirements);
+}
+
+// Only the caller and the private wire projection consume fixture contents.
+export function preparedScenario(caseId) {
+  return loadPreparedCases([caseId])[0]?.input;
+}
+
+// This receipt is read from protected dev configuration, never from the
+// dispatch input. One dispatch must match its entire approved case set.
+// The Geo cap is a pre-enforced sandbox quota, not an estimated unit price.
+export function preparedBudget(candidateSha, cases, env = process.env) {
+  const denied = () => {
+    throw new Error("separate_case_authorization_required");
+  };
+  const encoded = env.D2_PREPARED_GRANT_BASE64;
+  if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) denied();
+  let receipt;
+  try {
+    receipt = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+  } catch {
+    denied();
+  }
+  const sha = (v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  const geo = cases.some((id) => id === "VA-G08" || id === "VA-G11");
+  if (
+    !receipt ||
+    receipt.release !== "F4" ||
+    receipt.candidate_sha !== candidateSha ||
+    !/^[0-9a-f]{40}$/.test(env.TOOL_SHA ?? "") ||
+    receipt.tool_sha !== env.TOOL_SHA ||
+    !Array.isArray(receipt.cases) ||
+    JSON.stringify(receipt.cases) !== JSON.stringify(cases) ||
+    !sha(receipt.approval_sha256) ||
+    !sha(receipt.approver_sha256) ||
+    !sha(receipt.runtime_principal_sha256) ||
+    receipt.runtime_principal_sha256 !== env.D2_RUNTIME_PRINCIPAL_SHA256 ||
+    !env.DEV_GCP_PROJECT_ID ||
+    receipt.project_id !== env.DEV_GCP_PROJECT_ID ||
+    !env.DEV_GCP_REGION ||
+    receipt.region !== env.DEV_GCP_REGION ||
+    receipt.provider !== "gemini_live" ||
+    receipt.provider !== (env.VOICE_NATIVE_PROVIDER || "gemini_live") ||
+    receipt.model !== "gemini-live-2.5-flash-native-audio" ||
+    receipt.model !== (env.VOICE_NATIVE_GEMINI_MODEL_ID || receipt.model) ||
+    receipt.hosted_pg !== true ||
+    receipt.data_scope !== "isolated_synthetic" ||
+    !(
+      Date.parse(receipt.valid_from) <= Date.now() &&
+      Date.now() < Date.parse(receipt.valid_until)
+    ) ||
+    !Number.isSafeInteger(receipt.max_micro_usd) ||
+    receipt.max_micro_usd <= 0 ||
+    receipt.max_micro_usd > 5_000_000 ||
+    (geo &&
+      (receipt.geo_scope !== "isolated_synthetic_sandbox" ||
+        !Number.isSafeInteger(receipt.geo_quota_micro_usd) ||
+        receipt.geo_quota_micro_usd <= 0 ||
+        receipt.geo_quota_micro_usd >= receipt.max_micro_usd)) ||
+    (cases.includes("VA-G08") && !sha(receipt.geo_reviewer_sha256))
+  )
+    denied();
+  return {
+    approval_sha256: receipt.approval_sha256,
+    max_budget_usd: receipt.max_micro_usd / 1_000_000,
+    geo_quota_usd: geo ? receipt.geo_quota_micro_usd / 1_000_000 : 0,
+  };
+}

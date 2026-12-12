@@ -1,4 +1,9 @@
 import { pathToFileURL } from "node:url";
+import {
+  PREPARED_CASE_IDS,
+  preparedCaseRequirements,
+  preparedBudget,
+} from "./prepared-case-requirements.mjs";
 
 export const D2_CASE_IDS = Object.freeze([
   "VA-R01",
@@ -33,7 +38,10 @@ export function parseDispatchInputs({ candidate_sha, cases, dry_run = true }) {
   for (const input of requested) {
     requireValue(typeof input === "string", "invalid_case_list");
     const id = input.trim();
-    requireValue(D2_CASE_IDS.includes(id), "invalid_case_list");
+    requireValue(
+      D2_CASE_IDS.includes(id) || PREPARED_CASE_IDS.includes(id),
+      "invalid_case_list",
+    );
     unique.add(id);
   }
   requireValue(
@@ -43,10 +51,21 @@ export function parseDispatchInputs({ candidate_sha, cases, dry_run = true }) {
       dry_run === "false",
     "invalid_dry_run",
   );
+  const isDryRun = dry_run === true || dry_run === "true";
+  const selected = [...unique];
+  const requirements = preparedCaseRequirements(selected);
+  const budget =
+    !isDryRun && requirements.length
+      ? preparedBudget(candidate_sha, selected)
+      : null;
   return {
     candidate_sha,
-    cases: [...unique],
-    dry_run: dry_run === true || dry_run === "true",
+    cases: selected,
+    dry_run: isDryRun,
+    ...(budget ? { prepared_budget: budget } : {}),
+    ...(requirements.length
+      ? { prepared_case_requirements: requirements }
+      : {}),
   };
 }
 
@@ -73,7 +92,10 @@ export function buildNotRunCaseResults(inputs, reason = "no_hosted_evidence") {
     candidate_sha: selected.candidate_sha,
     synthetic: true,
     dry_run: selected.dry_run,
-    case_results: D2_CASE_IDS.map((case_id) => ({
+    case_results: [
+      ...D2_CASE_IDS,
+      ...selected.cases.filter((id) => PREPARED_CASE_IDS.includes(id)),
+    ].map((case_id) => ({
       case_id,
       status: "not_run",
       reason: selected.cases.includes(case_id) ? reason : "not_selected",
@@ -126,7 +148,8 @@ export function validateEvidenceEvent(event) {
     "invalid_evidence_event",
   );
   requireValue(
-    D2_CASE_IDS.includes(event.case_id) &&
+    (D2_CASE_IDS.includes(event.case_id) ||
+      PREPARED_CASE_IDS.includes(event.case_id)) &&
       EVENT_TYPES.has(event.event_type) &&
       Number.isSafeInteger(event.elapsed_ms) &&
       event.elapsed_ms >= 0 &&

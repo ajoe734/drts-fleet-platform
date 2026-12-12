@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { preparedUtterance } from "./prepared-case-caller.mjs";
+import { preparedBudget } from "./prepared-case-requirements.mjs";
 import { parseDispatchInputs } from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
@@ -25,6 +27,8 @@ import {
 import { createLiveObservationBridge } from "./live-observation-bridge.mjs";
 import { evaluateAllCases } from "./scenario-evaluator.mjs";
 import {
+  callerPcmDigest,
+  synthesizePreparedCaller,
   SYNTHETIC_AUDIO_CATALOG_VERSION,
   SYNTHETIC_UTTERANCES,
   getUtteranceProvenance,
@@ -269,6 +273,7 @@ async function runJob() {
     dry_run: inputs.dry_run,
     provider,
     includes_tts: !inputs.dry_run,
+    prepared_budget: inputs.prepared_budget,
   });
 
   const metadataCheck = await probeMetadataTokenPresence();
@@ -300,6 +305,7 @@ async function runJob() {
 
   const bridge = createLiveObservationBridge({ startedAtMs });
   const fixtureStatus = {};
+  const preparedAudio = {};
   let executedSyntheticCalls = 0;
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
@@ -443,7 +449,9 @@ async function runJob() {
 
             bridge.beginCase(caseId);
 
-            const utterance = SYNTHETIC_UTTERANCES[caseId];
+            const prepared = preparedUtterance(caseId);
+            if (prepared) preparedBudget(inputs.candidate_sha, inputs.cases);
+            const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
             if (!utterance || !ttsToken) {
               fixtureStatus[caseId] = "fixture_unavailable";
               bridge.endCase(caseId);
@@ -452,12 +460,19 @@ async function runJob() {
 
             let synth;
             let bargeInSynth = null;
+            let followUp;
             try {
-              synth = await synthesizeUtteranceViaCloudTts({
-                text: utterance.text,
-                languageCode: utterance.language_code,
-                accessToken: ttsToken,
-              });
+              if (prepared) {
+                [synth, followUp] = await synthesizePreparedCaller(
+                  utterance,
+                  ttsToken,
+                );
+              } else
+                synth = await synthesizeUtteranceViaCloudTts({
+                  text: utterance.text,
+                  languageCode: utterance.language_code,
+                  accessToken: ttsToken,
+                });
               if (caseId === "VA-R05" && utterance.barge_in_text) {
                 const maxFrames = Math.floor(
                   (EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
@@ -559,6 +574,22 @@ async function runJob() {
                 synth.frames,
                 20,
               );
+
+              if (prepared) {
+                await new Promise((resolve) => setTimeout(resolve, 8_000));
+                await ariServer.sendSyntheticAudioFrames(
+                  connectionId,
+                  followUp.frames,
+                  20,
+                );
+                preparedAudio[caseId] = {
+                  audio_text_sha256: getUtteranceProvenance(caseId).text_sha256,
+                  audio_pcm_sha256: callerPcmDigest([
+                    ...synth.frames,
+                    ...followUp.frames,
+                  ]),
+                };
+              }
 
               // Bounded provider response window (<= 12s within 60s per-case cap).
               if (caseId === "VA-R05") {
@@ -667,6 +698,8 @@ async function runJob() {
     executed_at: executedAt,
   });
 
+  if (inputs.prepared_case_requirements)
+    manifest.prepared_audio = preparedAudio;
   const cohortReport = buildCohortReport({
     report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${process.env.GITHUB_RUN_ID || "local"}`,
     candidate_sha: inputs.candidate_sha,

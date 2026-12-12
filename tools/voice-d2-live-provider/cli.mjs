@@ -1,7 +1,8 @@
+import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseDispatchInputs } from "./offline-contract.mjs";
+import { D2_CASE_IDS, parseDispatchInputs } from "./offline-contract.mjs";
 import {
   formatSafeStructuredLog,
   hashOpaqueId,
@@ -61,6 +62,7 @@ export function runPreflight({
     dry_run: inputs.dry_run,
     provider,
     includes_tts: !inputs.dry_run,
+    prepared_budget: inputs.prepared_budget,
   });
   const staticInspection = existsSync(candidateRoot)
     ? inspectCandidateSource(candidateRoot)
@@ -91,6 +93,49 @@ export function runPreflight({
   return summary;
 }
 
+// Reject a stale or foreign Job bundle and any attempt to turn a companion
+// row into independent hosted approval. A fallback produces only not_run.
+export function matchesPreparedRun(bundle, inputs, expected) {
+  const results = bundle?.case_results;
+  const manifest = bundle?.manifest;
+  const prepared = inputs.cases.filter((id) => PREPARED_CASE_IDS.includes(id));
+  const rows = results?.case_results;
+  if (!Array.isArray(rows)) return false;
+  if (!prepared.length)
+    return !rows.some((row) => PREPARED_CASE_IDS.includes(row?.case_id));
+  if (
+    bundle.ok !== true ||
+    !manifest ||
+    manifest.synthetic !== true ||
+    manifest.dry_run !== inputs.dry_run ||
+    results.dry_run !== inputs.dry_run ||
+    results.candidate_sha !== inputs.candidate_sha ||
+    manifest.candidate_sha !== inputs.candidate_sha ||
+    manifest.tool_sha !== expected.tool_sha ||
+    manifest.run_id !== String(expected.run_id) ||
+    manifest.run_url !== expected.run_url ||
+    manifest.job_execution !== expected.job_execution ||
+    manifest.job_name !== expected.job_name ||
+    manifest.image_digest !== expected.image_digest ||
+    !/^sha256:[a-f0-9]{64}$/.test(manifest.image_digest) ||
+    manifest.gcp_project_id !== expected.project_id ||
+    manifest.gcp_region !== expected.region ||
+    manifest.approval_sha256 !== inputs.prepared_budget?.approval_sha256 ||
+    JSON.stringify(manifest.selected_cases) !== JSON.stringify(inputs.cases) ||
+    JSON.stringify(rows.map((row) => row?.case_id)) !==
+      JSON.stringify([...D2_CASE_IDS, ...prepared])
+  )
+    return false;
+  return rows.every((row) => {
+    if (inputs.dry_run || !inputs.cases.includes(row.case_id))
+      return row.status === "not_run";
+    return (
+      !prepared.includes(row.case_id) ||
+      ["not_run", "fail"].includes(row.status)
+    );
+  });
+}
+
 export function collectAndVerifyArtifacts({
   bundlePath,
   outDir,
@@ -117,7 +162,16 @@ export function collectAndVerifyArtifacts({
     }
   }
 
-  if (parsedBundle && !parsedBundle.privacy_blocked) {
+  const inputs = parseDispatchInputs({
+    candidate_sha: fallbackMeta.candidate_sha,
+    cases: fallbackMeta.cases,
+    dry_run: fallbackMeta.dry_run,
+  });
+  if (
+    parsedBundle &&
+    !parsedBundle.privacy_blocked &&
+    matchesPreparedRun(parsedBundle, inputs, fallbackMeta)
+  ) {
     return writeVerifiedArtifactBundle({
       outDir,
       manifest: parsedBundle.manifest,
@@ -130,11 +184,6 @@ export function collectAndVerifyArtifacts({
   }
 
   // Fail-closed artifact generation when Cloud Run Job did not run (e.g., IAM/budget blocker).
-  const inputs = parseDispatchInputs({
-    candidate_sha: fallbackMeta.candidate_sha,
-    cases: fallbackMeta.cases,
-    dry_run: fallbackMeta.dry_run,
-  });
   const staticInspection = existsSync(candidateRoot)
     ? inspectCandidateSource(candidateRoot)
     : {};
@@ -175,6 +224,8 @@ export function collectAndVerifyArtifacts({
     budget_reservation: reserveRunBudget({
       cases: inputs.cases,
       dry_run: inputs.dry_run,
+      includes_tts: !inputs.dry_run,
+      prepared_budget: inputs.prepared_budget,
     }),
     iam_preflight: {
       blocked: true,

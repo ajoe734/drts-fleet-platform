@@ -60,6 +60,8 @@ COPY infra/migrations/ ./candidate/infra/migrations/
 
 # Schema fixture and harness modules mounted via explicit build-contexts
 COPY --from=fixtures cohort-report.schema.json ./fixtures/cohort-report.schema.json
+COPY --from=prepared voice-no-pbx-acceptance/scenario-inputs.json /tests/fixtures/voice-no-pbx-acceptance/scenario-inputs.json
+COPY --from=prepared voice-customer-service/cases-86.json /tests/fixtures/voice-customer-service/cases-86.json
 COPY --from=harness . ./harness/
 
 ENTRYPOINT ["node", "/app/harness/job-runner.mjs"]

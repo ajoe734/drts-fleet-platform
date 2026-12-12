@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       cases:
-        description: "Comma-separated allowlist subset of the 8 VCS-INTEGRATION-001 cases"
+        description: "8 VCS-INTEGRATION-001 IDs or separately approved VA-C07, VA-G08, VA-G11 (comma-separated)"
         required: false
         default: "VA-R01,VA-R03,VA-R05,VA-R06,VA-A01,VA-A02,VA-A04,VA-A05"
         type: string
@@ -58,11 +58,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: dev
+    env:
+      # Protected dev metadata only. No receipt or verdict dispatch input.
+      D2_PREPARED_GRANT_BASE64: ${{ vars.VOICE_D2_PREPARED_GRANT_BASE64 }}
+      TOOL_SHA: ${{ github.sha }}
+      VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
 
     steps:
       - name: Checkout harness tool ref
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: _harness
           fetch-depth: 1
 
@@ -92,11 +98,17 @@ jobs:
             fi
           done
 
+          tool_sha="$(git -C _harness rev-parse HEAD)"
+          [[ "$tool_sha" == "$TOOL_SHA" ]] || exit 1
+          runtime_sa="${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR:-${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_SECRET:-}}"
+          if [[ -n "$runtime_sa" ]]; then
+            D2_RUNTIME_PRINCIPAL_SHA256="$(PRINCIPAL_VALUE="$runtime_sa" node _harness/tools/voice-d2-live-provider/cli.mjs hash-principal)"
+            export D2_RUNTIME_PRINCIPAL_SHA256
+          fi
           validated_json="$(node _harness/tools/voice-d2-live-provider/offline-contract.mjs)"
           candidate_sha="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.candidate_sha);')"
           cases_csv="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.cases.join(","));')"
           dry_run_str="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(d.dry_run));')"
-          tool_sha="$(git -C _harness rev-parse HEAD)"
 
           {
             echo "candidate_sha=${candidate_sha}"
@@ -177,6 +189,7 @@ jobs:
           DEV_GCP_REGION: ${{ steps.target.outputs.region }}
           D2_CANDIDATE_ROOT: candidate
           VOICE_NATIVE_PROVIDER: ${{ env.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
+          D2_RUNTIME_PRINCIPAL_SHA256: ${{ steps.target.outputs.runtime_principal_sha256 }}
           D2_PREFLIGHT_OUT: .artifacts/preflight.json
         run: |
           set -euo pipefail
@@ -277,6 +290,7 @@ jobs:
           file: _harness/tools/voice-d2-live-provider/probe.Containerfile
           build-contexts: |
             harness=_harness/tools/voice-d2-live-provider
+            prepared=_harness/tests/fixtures
             fixtures=candidate/tests/fixtures/voice-customer-service
           push: true
           tags: |
@@ -304,6 +318,10 @@ jobs:
           cloudsql="${{ steps.target.outputs.cloudsql }}"
 
           env_vars="^@^NODE_ENV=production@DRTS_ENV=development@CANDIDATE_SHA=${{ steps.inputs.outputs.candidate_sha }}@TOOL_SHA=${{ steps.inputs.outputs.tool_sha }}@CASES=${{ steps.inputs.outputs.cases }}@DRY_RUN=${{ steps.inputs.outputs.dry_run }}@IMAGE_DIGEST=${{ steps.build.outputs.digest }}@GITHUB_RUN_ID=${{ github.run_id }}@GITHUB_RUN_URL=${{ steps.inputs.outputs.run_url }}@DEV_GCP_PROJECT_ID=${project_id}@DEV_GCP_REGION=${region}@VOICE_API_BASE_URL=${api_url}@VOICE_API_WORKLOAD_AUDIENCE=${api_url}@VOICE_NATIVE_PROVIDER=${DEV_VOICE_NATIVE_PROVIDER:-gemini_live}@VOICE_NATIVE_GEMINI_PROJECT=${project_id}@VOICE_NATIVE_GEMINI_LOCATION=${region}@VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-2.5-flash-native-audio@VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN=true"
+          if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," =~ ,VA-(C07|G08|G11), ]]; then
+            [[ "$D2_PREPARED_GRANT_BASE64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || exit 1
+            env_vars="${env_vars}@D2_PREPARED_GRANT_BASE64=${D2_PREPARED_GRANT_BASE64}@D2_RUNTIME_PRINCIPAL_SHA256=${{ steps.target.outputs.runtime_principal_sha256 }}"
+          fi
           if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then
             env_vars="${env_vars}@VOICE_D2_SYNTHETIC_DNIS=${VOICE_D2_SYNTHETIC_DNIS_VAL}"
           fi

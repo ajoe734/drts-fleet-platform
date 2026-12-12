@@ -1,5 +1,9 @@
+import { preparedUtterance } from "./prepared-case-caller.mjs";
 import { createHash } from "node:crypto";
-import { EXECUTION_ENVELOPE } from "./budget-and-privacy.mjs";
+import {
+  CONSERVATIVE_PRICING_SCHEDULE,
+  EXECUTION_ENVELOPE,
+} from "./budget-and-privacy.mjs";
 
 export const SYNTHETIC_AUDIO_CATALOG_VERSION = "2026-12-12.synthetic.v1";
 export const SYNTHETIC_AUDIO_LICENSE =
@@ -48,7 +52,7 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
 });
 
 export function getUtteranceProvenance(caseId) {
-  const entry = SYNTHETIC_UTTERANCES[caseId];
+  const entry = SYNTHETIC_UTTERANCES[caseId] ?? preparedUtterance(caseId);
   if (!entry) return null;
   return {
     case_id: entry.case_id,
@@ -57,8 +61,55 @@ export function getUtteranceProvenance(caseId) {
     catalog_version: SYNTHETIC_AUDIO_CATALOG_VERSION,
     license: SYNTHETIC_AUDIO_LICENSE,
     language_code: entry.language_code,
-    text_sha256: createHash("sha256").update(entry.text, "utf8").digest("hex"),
+    text_sha256: createHash("sha256")
+      .update(
+        entry.follow_up ? [entry.text, entry.follow_up].join("\n") : entry.text,
+        "utf8",
+      )
+      .digest("hex"),
   };
+}
+
+// Prepare both turns before admission. They share one 20-second caller
+// envelope, one provider session and one TTS character reservation.
+export async function synthesizePreparedCaller(
+  entry,
+  accessToken,
+  synthesize = synthesizeUtteranceViaCloudTts,
+) {
+  const texts = [entry.text, entry.follow_up];
+  if (
+    texts.join("").length >
+    CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case
+  )
+    throw new Error("caller_text_budget_exceeded");
+  let remaining = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds * 50;
+  const turns = [];
+  for (const text of texts) {
+    const { frames } = await synthesize({
+      text,
+      languageCode: entry.language_code,
+      accessToken,
+    });
+    if (!frames.length || frames.length > remaining)
+      throw new Error("caller_audio_budget_exceeded");
+    remaining -= frames.length;
+    turns.push({ frames });
+  }
+  return turns;
+}
+
+// Digest the actual bounded, padded frames sent on the caller leg as PCM16LE.
+export function callerPcmDigest(frames) {
+  const digest = createHash("sha256");
+  for (const frame of frames) {
+    const pcm = Buffer.alloc(frame.length * 2);
+    frame.forEach((value, offset) =>
+      pcm.writeInt16LE(ulawSampleToLinear16(value), offset * 2),
+    );
+    digest.update(pcm);
+  }
+  return digest.digest("hex");
 }
 
 // ITU-T G.711 mu-law encoding (16-bit signed linear PCM -> 8-bit mu-law).
