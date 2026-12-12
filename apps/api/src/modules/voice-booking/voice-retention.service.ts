@@ -2,19 +2,25 @@ import { Injectable, Logger, Optional } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 
 import type {
+  AuditLogRecord,
   EvidenceAccessAction,
   EvidenceRetentionFamily,
   EvidenceRetentionPolicyRecord,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { DatabaseService } from "../../common/db";
 import {
   assertEvidenceAccess,
   getEvidenceGovernanceCatalog,
   getEvidenceRetentionPolicy,
   type EvidenceAccessIdentity,
 } from "../../common/evidence-governance";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
 
 export type LegalHoldReasonCode =
   | "complaint_escalation"
@@ -108,9 +114,16 @@ export class VoiceRetentionService {
   // In-memory retention purge execution logs
   private readonly purgeHistory: PurgeExecutionReport[] = [];
 
+  // In-memory governance audit fallback when AuditNotificationService is not injected
+  private readonly governanceAuditFallback: AuditLogRecord[] = [];
+
   constructor(
     @Optional()
     private readonly repository?: VoiceBookingRepository,
+    @Optional()
+    private readonly databaseService?: DatabaseService,
+    @Optional()
+    private readonly auditNotificationService?: AuditNotificationService,
   ) {}
 
   // ============================================================================
@@ -121,7 +134,9 @@ export class VoiceRetentionService {
    * SD §9.2: "未定義保存期限不能默認永久"
    * All voice and platform evidence families must have explicit, finite retention windows.
    */
-  assertRetentionDefined(family: EvidenceRetentionFamily): EvidenceRetentionPolicyRecord {
+  assertRetentionDefined(
+    family: EvidenceRetentionFamily,
+  ): EvidenceRetentionPolicyRecord {
     const policy = getEvidenceRetentionPolicy(family);
     if (!policy.hotRetentionDays || policy.hotRetentionDays <= 0) {
       throw new ApiRequestError(
@@ -258,7 +273,11 @@ export class VoiceRetentionService {
         403,
         "LEGAL_HOLD_RELEASE_FORBIDDEN",
         `Identity with role '${command.releasedByRole}' is forbidden from releasing legal hold. Only 'platform_admin' can release legal holds.`,
-        { holdId: command.holdId, releasedBy: command.releasedBy, role: command.releasedByRole },
+        {
+          holdId: command.holdId,
+          releasedBy: command.releasedBy,
+          role: command.releasedByRole,
+        },
       );
     }
 
@@ -457,7 +476,10 @@ export class VoiceRetentionService {
       policyVersion: catalog.version,
       timestamp: new Date().toISOString(),
       signedUrlIssued: params.action === "download",
-      ttlMinutes: params.action === "download" ? (policy.downloadControl?.ttlMinutes ?? 15) : undefined,
+      ttlMinutes:
+        params.action === "download"
+          ? (policy.downloadControl?.ttlMinutes ?? 15)
+          : undefined,
     };
 
     this.accessAuditHistory.push(auditRecord);
@@ -487,5 +509,714 @@ export class VoiceRetentionService {
       list = list.filter((r) => r.subjectRef === subjectRef);
     }
     return [...list];
+  }
+
+  // ============================================================================
+  // 5. Durable DB-Backed Legal Hold, Retention Sweep & Audit Trail (V0093 / V0106)
+  // ============================================================================
+
+  private requireExecutor(executor?: VoiceQueryExecutor): VoiceQueryExecutor {
+    if (executor) return executor;
+    if (this.databaseService?.isEnabled()) {
+      return this.databaseService;
+    }
+    const repoWithQuery = this.repository as
+      | (VoiceBookingRepository & Partial<VoiceQueryExecutor>)
+      | undefined;
+    if (
+      repoWithQuery?.isEnabled() &&
+      typeof repoWithQuery.query === "function"
+    ) {
+      return repoWithQuery as VoiceQueryExecutor;
+    }
+    throw new ApiRequestError(
+      503,
+      "VOICE_RETENTION_DB_UNAVAILABLE",
+      "Voice retention database is unavailable.",
+    );
+  }
+
+  private async runInTransaction<T>(
+    work: (tx: VoiceQueryExecutor) => Promise<T>,
+    executor?: VoiceQueryExecutor,
+  ): Promise<T> {
+    if (executor) {
+      return work(executor);
+    }
+    if (this.databaseService?.isEnabled()) {
+      return this.databaseService.withTransaction(work);
+    }
+    if (this.repository?.isEnabled()) {
+      return this.repository.withTransaction(work);
+    }
+    throw new ApiRequestError(
+      503,
+      "VOICE_RETENTION_DB_UNAVAILABLE",
+      "Voice retention database is unavailable.",
+    );
+  }
+
+  private async recordGovernanceAudit(input: {
+    actorId: string;
+    actorType: AuditLogRecord["actorType"];
+    actionName: string;
+    resourceType: string;
+    resourceId: string;
+    newValuesSummary: Record<string, unknown>;
+    requestId?: string | undefined;
+  }): Promise<AuditLogRecord> {
+    const payload = {
+      actorId: input.actorId,
+      actorType: input.actorType,
+      tenantId: null,
+      moduleName: "voice-governance",
+      actionName: input.actionName,
+      resourceType: input.resourceType,
+      resourceId: input.resourceId,
+      newValuesSummary: input.newValuesSummary,
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+    };
+    if (this.auditNotificationService) {
+      return this.auditNotificationService.recordAuditLogAsync(payload);
+    }
+    const fallback: AuditLogRecord = {
+      auditId: randomUUID(),
+      createdAt: new Date().toISOString(),
+      requestId: input.requestId ?? randomUUID(),
+      actorId: input.actorId,
+      actorType: input.actorType,
+      tenantId: null,
+      moduleName: "voice-governance",
+      actionName: input.actionName,
+      resourceType: input.resourceType,
+      resourceId: input.resourceId,
+      newValuesSummary: input.newValuesSummary,
+    };
+    this.governanceAuditFallback.unshift(fallback);
+    return fallback;
+  }
+
+  listGovernanceAuditRecords(limit = 50): AuditLogRecord[] {
+    const bounded = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
+    const source = this.auditNotificationService
+      ? this.auditNotificationService.getAuditLogsSnapshot()
+      : this.governanceAuditFallback;
+    return source
+      .filter((entry) => entry.moduleName === "voice-governance")
+      .slice(0, bounded);
+  }
+
+  private mapLegalHoldRow(row: {
+    hold_id: string;
+    case_number: string;
+    evidence_family: string;
+    subject_ref: string;
+    reason_code: string;
+    notes: string | null;
+    status: string;
+    placed_by: string;
+    placed_at: string | Date;
+    released_by: string | null;
+    released_at: string | Date | null;
+  }): LegalHoldRecord {
+    return {
+      holdId: String(row.hold_id),
+      caseNumber: String(row.case_number),
+      evidenceFamily: row.evidence_family as EvidenceRetentionFamily,
+      subjectRef: String(row.subject_ref),
+      reasonCode: row.reason_code as LegalHoldReasonCode,
+      ...(row.notes !== null ? { notes: String(row.notes) } : {}),
+      status: row.status === "released" ? "released" : "active",
+      placedBy: String(row.placed_by),
+      placedAt: new Date(row.placed_at).toISOString(),
+      ...(row.released_by !== null
+        ? { releasedBy: String(row.released_by) }
+        : {}),
+      ...(row.released_at !== null
+        ? { releasedAt: new Date(row.released_at).toISOString() }
+        : {}),
+    };
+  }
+
+  async listLegalHoldsDurable(
+    filter: {
+      status?: "active" | "released";
+      evidenceFamily?: string;
+      caseNumber?: string;
+    } = {},
+    executor?: VoiceQueryExecutor,
+  ): Promise<LegalHoldRecord[]> {
+    const db = this.requireExecutor(executor);
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.status) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (filter.evidenceFamily?.trim()) {
+      params.push(filter.evidenceFamily.trim());
+      conditions.push(`evidence_family = $${params.length}`);
+    }
+    if (filter.caseNumber?.trim()) {
+      params.push(filter.caseNumber.trim());
+      conditions.push(`case_number = $${params.length}`);
+    }
+
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const result = await db.query<{
+      hold_id: string;
+      case_number: string;
+      evidence_family: string;
+      subject_ref: string;
+      reason_code: string;
+      notes: string | null;
+      status: string;
+      placed_by: string;
+      placed_at: string | Date;
+      released_by: string | null;
+      released_at: string | Date | null;
+    }>(
+      `SELECT hold_id, case_number, evidence_family, subject_ref, reason_code,
+              notes, status, placed_by, placed_at, released_by, released_at
+       FROM voice.legal_hold
+       ${where}
+       ORDER BY placed_at DESC
+       LIMIT 200`,
+      params,
+    );
+
+    return result.rows.map((row) => this.mapLegalHoldRow(row));
+  }
+
+  async placeLegalHoldDurable(
+    command: {
+      caseNumber: string;
+      evidenceFamily: EvidenceRetentionFamily;
+      subjectRef: string;
+      reasonCode: LegalHoldReasonCode;
+      placedBy: string;
+      actorType?: AuditLogRecord["actorType"];
+      notes?: string | undefined;
+      requestId?: string | undefined;
+    },
+    executor?: VoiceQueryExecutor,
+  ): Promise<LegalHoldRecord> {
+    const policy = this.assertRetentionDefined(command.evidenceFamily);
+    if (!policy.legalHold.supported) {
+      throw new ApiRequestError(
+        400,
+        "LEGAL_HOLD_NOT_SUPPORTED",
+        `Evidence family ${command.evidenceFamily} does not support legal hold.`,
+        { family: command.evidenceFamily },
+      );
+    }
+
+    const caseNumber = command.caseNumber.trim();
+    const subjectRef = command.subjectRef.trim();
+    const placedBy = command.placedBy.trim();
+    if (!caseNumber || !subjectRef || !placedBy) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "caseNumber, subjectRef, and placedBy are required.",
+      );
+    }
+
+    const db = this.requireExecutor(executor);
+    const existingResult = await db.query<{
+      hold_id: string;
+      case_number: string;
+      evidence_family: string;
+      subject_ref: string;
+      reason_code: string;
+      notes: string | null;
+      status: string;
+      placed_by: string;
+      placed_at: string | Date;
+      released_by: string | null;
+      released_at: string | Date | null;
+    }>(
+      `SELECT hold_id, case_number, evidence_family, subject_ref, reason_code,
+              notes, status, placed_by, placed_at, released_by, released_at
+       FROM voice.legal_hold
+       WHERE evidence_family = $1 AND subject_ref = $2 AND status = 'active'
+       LIMIT 1`,
+      [command.evidenceFamily, subjectRef],
+    );
+
+    if (existingResult.rows[0]) {
+      const existing = this.mapLegalHoldRow(existingResult.rows[0]);
+      this.legalHolds.set(existing.holdId, existing);
+      this.activeHoldIndex.set(
+        `${existing.evidenceFamily}:${existing.subjectRef}`,
+        existing.holdId,
+      );
+      return existing;
+    }
+
+    const insertResult = await db.query<{
+      hold_id: string;
+      case_number: string;
+      evidence_family: string;
+      subject_ref: string;
+      reason_code: string;
+      notes: string | null;
+      status: string;
+      placed_by: string;
+      placed_at: string | Date;
+      released_by: string | null;
+      released_at: string | Date | null;
+    }>(
+      `INSERT INTO voice.legal_hold (
+         case_number, evidence_family, subject_ref, reason_code, notes, status, placed_by
+       ) VALUES ($1, $2, $3, $4, $5, 'active', $6)
+       RETURNING hold_id, case_number, evidence_family, subject_ref, reason_code,
+                 notes, status, placed_by, placed_at, released_by, released_at`,
+      [
+        caseNumber,
+        command.evidenceFamily,
+        subjectRef,
+        command.reasonCode,
+        command.notes?.trim() || null,
+        placedBy,
+      ],
+    );
+
+    const record = this.mapLegalHoldRow(insertResult.rows[0]!);
+    this.legalHolds.set(record.holdId, record);
+    this.activeHoldIndex.set(
+      `${record.evidenceFamily}:${record.subjectRef}`,
+      record.holdId,
+    );
+
+    await this.recordGovernanceAudit({
+      actorId: placedBy,
+      actorType: command.actorType ?? "platform_admin",
+      actionName: "voice_legal_hold_placed",
+      resourceType: "voice_legal_hold",
+      resourceId: record.holdId,
+      requestId: command.requestId,
+      newValuesSummary: {
+        holdId: record.holdId,
+        caseNumber: record.caseNumber,
+        evidenceFamily: record.evidenceFamily,
+        subjectRef: record.subjectRef,
+        reasonCode: record.reasonCode,
+        status: record.status,
+      },
+    });
+
+    return record;
+  }
+
+  async releaseLegalHoldDurable(
+    command: {
+      holdId: string;
+      releasedBy: string;
+      releasedByRole: string;
+      actorType?: AuditLogRecord["actorType"];
+      notes?: string | undefined;
+      requestId?: string | undefined;
+    },
+    executor?: VoiceQueryExecutor,
+  ): Promise<LegalHoldRecord> {
+    if (command.releasedByRole !== "platform_admin") {
+      throw new ApiRequestError(
+        403,
+        "LEGAL_HOLD_RELEASE_FORBIDDEN",
+        `Identity with role '${command.releasedByRole}' is forbidden from releasing legal hold. Only 'platform_admin' can release legal holds.`,
+        {
+          holdId: command.holdId,
+          releasedBy: command.releasedBy,
+          role: command.releasedByRole,
+        },
+      );
+    }
+
+    const db = this.requireExecutor(executor);
+    const existingResult = await db.query<{
+      hold_id: string;
+      case_number: string;
+      evidence_family: string;
+      subject_ref: string;
+      reason_code: string;
+      notes: string | null;
+      status: string;
+      placed_by: string;
+      placed_at: string | Date;
+      released_by: string | null;
+      released_at: string | Date | null;
+    }>(
+      `SELECT hold_id, case_number, evidence_family, subject_ref, reason_code,
+              notes, status, placed_by, placed_at, released_by, released_at
+       FROM voice.legal_hold
+       WHERE hold_id = $1
+       LIMIT 1`,
+      [command.holdId],
+    );
+
+    const existingRow = existingResult.rows[0];
+    if (!existingRow) {
+      throw new ApiRequestError(
+        404,
+        "LEGAL_HOLD_NOT_FOUND",
+        `Legal hold ${command.holdId} was not found.`,
+        { holdId: command.holdId },
+      );
+    }
+
+    if (existingRow.status === "released") {
+      return this.mapLegalHoldRow(existingRow);
+    }
+
+    const releaseNote = command.notes?.trim();
+    const updatedNotes = releaseNote
+      ? existingRow.notes
+        ? `${existingRow.notes}; Release note: ${releaseNote}`
+        : releaseNote
+      : existingRow.notes;
+
+    const updatedResult = await db.query<{
+      hold_id: string;
+      case_number: string;
+      evidence_family: string;
+      subject_ref: string;
+      reason_code: string;
+      notes: string | null;
+      status: string;
+      placed_by: string;
+      placed_at: string | Date;
+      released_by: string | null;
+      released_at: string | Date | null;
+    }>(
+      `UPDATE voice.legal_hold
+       SET status = 'released',
+           released_by = $2,
+           released_at = NOW(),
+           notes = $3
+       WHERE hold_id = $1 AND status = 'active'
+       RETURNING hold_id, case_number, evidence_family, subject_ref, reason_code,
+                 notes, status, placed_by, placed_at, released_by, released_at`,
+      [command.holdId, command.releasedBy.trim(), updatedNotes],
+    );
+
+    const record = this.mapLegalHoldRow(updatedResult.rows[0] ?? existingRow);
+    this.legalHolds.set(record.holdId, record);
+    const indexKey = `${record.evidenceFamily}:${record.subjectRef}`;
+    if (this.activeHoldIndex.get(indexKey) === record.holdId) {
+      this.activeHoldIndex.delete(indexKey);
+    }
+
+    await this.recordGovernanceAudit({
+      actorId: command.releasedBy.trim(),
+      actorType: command.actorType ?? "platform_admin",
+      actionName: "voice_legal_hold_released",
+      resourceType: "voice_legal_hold",
+      resourceId: record.holdId,
+      requestId: command.requestId,
+      newValuesSummary: {
+        holdId: record.holdId,
+        caseNumber: record.caseNumber,
+        evidenceFamily: record.evidenceFamily,
+        subjectRef: record.subjectRef,
+        status: record.status,
+      },
+    });
+
+    return record;
+  }
+
+  async listRetentionExecutionsDurable(
+    limit = 50,
+    executor?: VoiceQueryExecutor,
+  ): Promise<PurgeExecutionReport[]> {
+    const db = this.requireExecutor(executor);
+    const bounded = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
+    const result = await db.query<{
+      execution_id: string;
+      evidence_family: string;
+      mode: string;
+      retention_days: number;
+      candidates_count: number;
+      purged_count: number;
+      skipped_held_count: number;
+      operator_id: string;
+      executed_at: string | Date;
+      details: Record<string, unknown> | null;
+    }>(
+      `SELECT execution_id, evidence_family, mode, retention_days,
+              candidates_count, purged_count, skipped_held_count,
+              operator_id, executed_at, details
+       FROM voice.retention_execution_log
+       ORDER BY executed_at DESC
+       LIMIT $1`,
+      [bounded],
+    );
+
+    const catalog = this.getPolicyCatalog();
+    return result.rows.map((row) => ({
+      executionId: String(row.execution_id),
+      family: row.evidence_family as EvidenceRetentionFamily,
+      mode: row.mode === "apply" ? "apply" : "dry-run",
+      retentionDays: Number(row.retention_days),
+      totalExamined: Number(row.candidates_count),
+      purgedCount: Number(row.purged_count),
+      skippedHeldCount: Number(row.skipped_held_count),
+      operatorId: String(row.operator_id),
+      executedAt: new Date(row.executed_at).toISOString(),
+      policyVersion:
+        typeof row.details?.policyVersion === "string"
+          ? row.details.policyVersion
+          : catalog.version,
+      results: Array.isArray(row.details?.results)
+        ? (row.details.results as PurgeItemResult[])
+        : [],
+    }));
+  }
+
+  async runRetentionSweepDurable(
+    params: {
+      family: EvidenceRetentionFamily;
+      mode: "dry-run" | "apply";
+      operatorId: string;
+      actorType?: AuditLogRecord["actorType"];
+      now?: Date | undefined;
+      requestId?: string | undefined;
+    },
+    executor?: VoiceQueryExecutor,
+  ): Promise<PurgeExecutionReport> {
+    const operatorId = params.operatorId.trim();
+    if (!operatorId) {
+      throw new ApiRequestError(
+        401,
+        "VOICE_GOVERNANCE_ACTOR_REQUIRED",
+        "Authenticated operator identity is required.",
+      );
+    }
+
+    const policy = this.assertRetentionDefined(params.family);
+    const catalog = this.getPolicyCatalog();
+    const now = params.now ?? new Date();
+    const totalRetentionDays =
+      policy.hotRetentionDays + (policy.archiveRetentionDays ?? 0);
+
+    const report = await this.runInTransaction(async (tx) => {
+      const activeHoldsResult = await tx.query<{
+        hold_id: string;
+        case_number: string;
+        subject_ref: string;
+      }>(
+        `SELECT hold_id, case_number, subject_ref
+         FROM voice.legal_hold
+         WHERE evidence_family = $1 AND status = 'active'`,
+        [params.family],
+      );
+      const activeHoldsBySubject = new Map<
+        string,
+        { holdId: string; caseNumber: string }
+      >();
+      for (const holdRow of activeHoldsResult.rows) {
+        activeHoldsBySubject.set(String(holdRow.subject_ref), {
+          holdId: String(holdRow.hold_id),
+          caseNumber: String(holdRow.case_number),
+        });
+      }
+
+      const results: PurgeItemResult[] = [];
+      let totalExamined = 0;
+      let purgedCount = 0;
+      let skippedHeldCount = 0;
+
+      if (params.family === "voice_transcript") {
+        const snapshots = await tx.query<{
+          snapshot_id: string;
+          voice_session_id: string;
+          session_version: number;
+          retention_expires_at: string | Date;
+        }>(
+          `SELECT snapshot_id, voice_session_id, session_version, retention_expires_at
+           FROM voice.dialogue_snapshot
+           WHERE retention_expires_at <= $1
+           ORDER BY retention_expires_at ASC
+           LIMIT 200`,
+          [now.toISOString()],
+        );
+        totalExamined = snapshots.rows.length;
+
+        if (params.mode === "apply" && totalExamined > 0) {
+          await tx.query(`SET LOCAL voice.allow_retention_archival = 'on'`);
+        }
+
+        for (const row of snapshots.rows) {
+          const subjectRef = String(row.voice_session_id);
+          const hold =
+            activeHoldsBySubject.get(subjectRef) ??
+            activeHoldsBySubject.get(String(row.snapshot_id));
+          if (hold) {
+            skippedHeldCount++;
+            results.push({
+              subjectRef,
+              action: "skipped_held",
+              reason: `Held by ${hold.holdId} (${hold.caseNumber})`,
+            });
+            continue;
+          }
+          if (params.mode === "dry-run") {
+            results.push({
+              subjectRef,
+              action: "eligible_to_purge",
+              reason: "Dry run: dialogue snapshot expired with no active hold.",
+            });
+            continue;
+          }
+          await tx.query(
+            `INSERT INTO voice.dialogue_snapshot_purge_receipt
+               (voice_session_id, session_version, input_epoch, media_epoch, turn_id, retention_expires_at)
+             SELECT voice_session_id, session_version, input_epoch, media_epoch, turn_id, retention_expires_at
+             FROM voice.dialogue_snapshot
+             WHERE voice_session_id = $1 AND session_version = $2
+             ON CONFLICT (voice_session_id, session_version) DO NOTHING`,
+            [row.voice_session_id, row.session_version],
+          );
+          const del = await tx.query(
+            `DELETE FROM voice.dialogue_snapshot
+             WHERE voice_session_id = $1 AND session_version = $2`,
+            [row.voice_session_id, row.session_version],
+          );
+          if ((del.rowCount ?? 0) > 0) {
+            purgedCount++;
+            results.push({
+              subjectRef,
+              action: "purged",
+              reason: "Expired dialogue snapshot purged with receipt.",
+            });
+          }
+        }
+      } else if (
+        params.family === "voice_booking_evidence" ||
+        params.family === "call_recording"
+      ) {
+        const cutoff = new Date(
+          now.getTime() - totalRetentionDays * 24 * 60 * 60 * 1000,
+        );
+        const checkpoints = await tx.query<{
+          checkpoint_id: string;
+          call_id: string;
+          created_at: string | Date;
+        }>(
+          `SELECT checkpoint_id, call_id, created_at
+           FROM voice.recording_checkpoint
+           WHERE created_at <= $1
+           ORDER BY created_at ASC
+           LIMIT 200`,
+          [cutoff.toISOString()],
+        );
+        totalExamined = checkpoints.rows.length;
+
+        if (params.mode === "apply" && totalExamined > 0) {
+          await tx.query(`SET LOCAL voice.allow_retention_archival = 'on'`);
+        }
+
+        for (const row of checkpoints.rows) {
+          const subjectRef = String(row.checkpoint_id);
+          const hold =
+            activeHoldsBySubject.get(subjectRef) ??
+            activeHoldsBySubject.get(String(row.call_id));
+          if (hold) {
+            skippedHeldCount++;
+            results.push({
+              subjectRef,
+              action: "skipped_held",
+              reason: `Held by ${hold.holdId} (${hold.caseNumber})`,
+            });
+            continue;
+          }
+          if (params.mode === "dry-run") {
+            results.push({
+              subjectRef,
+              action: "eligible_to_purge",
+              reason:
+                "Dry run: recording checkpoint expired with no active hold.",
+            });
+            continue;
+          }
+          const del = await tx.query(
+            `DELETE FROM voice.recording_checkpoint WHERE checkpoint_id = $1`,
+            [row.checkpoint_id],
+          );
+          if ((del.rowCount ?? 0) > 0) {
+            purgedCount++;
+            results.push({
+              subjectRef,
+              action: "purged",
+              reason:
+                "Expired recording checkpoint purged under archival policy.",
+            });
+          }
+        }
+      }
+
+      const logResult = await tx.query<{
+        execution_id: string;
+        executed_at: string | Date;
+      }>(
+        `INSERT INTO voice.retention_execution_log (
+           evidence_family, mode, retention_days, candidates_count,
+           purged_count, skipped_held_count, operator_id, details
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+         RETURNING execution_id, executed_at`,
+        [
+          params.family,
+          params.mode,
+          totalRetentionDays,
+          totalExamined,
+          purgedCount,
+          skippedHeldCount,
+          operatorId,
+          JSON.stringify({
+            policyVersion: catalog.version,
+            results: results.slice(0, 100),
+          }),
+        ],
+      );
+
+      const logRow = logResult.rows[0]!;
+      return {
+        executionId: String(logRow.execution_id),
+        family: params.family,
+        mode: params.mode,
+        retentionDays: totalRetentionDays,
+        totalExamined,
+        purgedCount,
+        skippedHeldCount,
+        operatorId,
+        executedAt: new Date(logRow.executed_at).toISOString(),
+        policyVersion: catalog.version,
+        results,
+      };
+    }, executor);
+
+    this.purgeHistory.push(report);
+    await this.recordGovernanceAudit({
+      actorId: operatorId,
+      actorType: params.actorType ?? "platform_admin",
+      actionName: "voice_retention_sweep_executed",
+      resourceType: "voice_retention_execution",
+      resourceId: report.executionId,
+      requestId: params.requestId,
+      newValuesSummary: {
+        executionId: report.executionId,
+        family: report.family,
+        mode: report.mode,
+        totalExamined: report.totalExamined,
+        purgedCount: report.purgedCount,
+        skippedHeldCount: report.skippedHeldCount,
+        policyVersion: report.policyVersion,
+      },
+    });
+
+    return report;
   }
 }

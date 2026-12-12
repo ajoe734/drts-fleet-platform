@@ -182,6 +182,7 @@ write_booking_fixture() {
   local dropoff="$7"
   local passenger_name="$8"
   local notes="$9"
+  local direction="${10:-}"
 
   local window_start window_end
   window_start=$(date -u -d "+3 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
@@ -200,6 +201,7 @@ write_booking_fixture() {
     --arg windowEnd "$window_end" \
     --arg passengerName "$passenger_name" \
     --arg notes "$notes" \
+    --arg direction "$direction" \
     '{
       businessDispatchSubtype: $subtype,
       partnerEntrySlug: $entrySlug,
@@ -226,7 +228,7 @@ write_booking_fixture() {
         email: "partner-programs@example.test"
       },
       notes: $notes
-    }' > "$file"
+    } + (if $direction == "" then {} else {direction: $direction} end)' > "$file"
 }
 
 assert_invoice_line_field() {
@@ -649,7 +651,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-pending-${SUFFIX}" \
     "manual_review" \
-    "REFERENCE_PENDING_REVIEW" \
+    "DEMO_REFERENCE_PENDING_REVIEW" \
     "${benefit_reference}-pending" \
     "$pickup" \
     "$dropoff" \
@@ -663,7 +665,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-missing-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_NOT_FOUND" \
+    "DEMO_REFERENCE_NOT_FOUND" \
     "${benefit_reference}-missing" \
     "$pickup" \
     "$dropoff" \
@@ -677,7 +679,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-expired-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_EXPIRED" \
+    "DEMO_REFERENCE_EXPIRED" \
     "${benefit_reference}-expired" \
     "$pickup" \
     "$dropoff" \
@@ -691,7 +693,7 @@ run_variant_case() {
     "$program_id" \
     "${kind}-cancelled-${SUFFIX}" \
     "ineligible" \
-    "REFERENCE_CANCELLED" \
+    "DEMO_REFERENCE_CANCELLED" \
     "${benefit_reference}-cancelled" \
     "$pickup" \
     "$dropoff" \
@@ -764,7 +766,8 @@ run_variant_case() {
     "$pickup" \
     "$dropoff" \
     "$passenger_name" \
-    "negative wrong-subtype probe for ${kind}"
+    "negative wrong-subtype probe for ${kind}" \
+    "dropoff"
 
   log_step "${kind}.6 - POST /tenant/bookings with wrong subtype"
   http_call POST "/tenant/bookings" "$wrong_subtype_fixture"

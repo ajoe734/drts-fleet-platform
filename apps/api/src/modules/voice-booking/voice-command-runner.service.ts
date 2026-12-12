@@ -73,6 +73,43 @@ export type CustomWorkItemHandler = (
 ) => Promise<unknown>;
 
 /**
+ * Shared "booking succeeded" tail (SD §7.2): records the append-only audit
+ * intent for a committed order and enqueues its dispatch/notify/audit
+ * follow-up work through the existing `commands.enqueue` dedupe path
+ * (`voice.work_item.dedupe_key`), in the same transaction as the order
+ * commit. `execute()` below (the checkpoint/proof-gated background path)
+ * and `VoiceDomainToolPorts`'s confirmation-tool `create_booking` effect
+ * (VOICE-R03-CONFIRM-TX-DISPATCH-20261210) both call this instead of each
+ * maintaining their own copy, so neither path can create an order that
+ * never gets dispatched. `ON CONFLICT DO NOTHING` on the audit insert makes
+ * a retried call -- the confirmation-tool path's recovery when a prior
+ * attempt in the same transaction already wrote it -- a no-op rather than
+ * a duplicate-key failure.
+ */
+export async function recordBookingAuditAndEnqueueFollowUp(
+  commands: VoiceBookingCommandService,
+  tx: VoiceQueryExecutor,
+  commandId: string,
+  orderId: string,
+  voiceSessionId: string,
+  auditRecord: Record<string, unknown>,
+): Promise<void> {
+  await tx.query(
+    `INSERT INTO voice.booking_audit_intent (command_id, order_id, record)
+     VALUES ($1,$2,$3::jsonb)
+     ON CONFLICT (command_id) DO NOTHING`,
+    [commandId, orderId, JSON.stringify(auditRecord)],
+  );
+  for (const type of [
+    "request_dispatch",
+    "notify_booking_result",
+    "publish_booking_audit",
+  ] as const) {
+    await commands.enqueue(tx, commandId, voiceSessionId, type);
+  }
+}
+
+/**
  * Trusted in-process background runner & executor for voice operations.
  *
  * SD §3.4, §15:
@@ -321,37 +358,25 @@ export class VoiceCommandRunnerService
         WHERE voice_session_id = $1`,
         [locked.session.voiceSessionId],
       );
-      await tx.query(
-        "INSERT INTO voice.booking_audit_intent (command_id, order_id, record) VALUES ($1,$2,$3::jsonb)",
-        [
-          commandId,
-          order.orderId,
-          JSON.stringify({
-            action: "voice.booking.created",
-            actorType: "voice_agent",
-            actorId: proof.authority.actorId,
-            brandId: current.brandId,
-            resourceScopeId: proof.authority.resourceScopeId,
-            callId: current.callId,
-            intentId: current.intentId,
-            confirmationId: proof.request.confirmationId,
-            snapshotHash: proof.request.snapshotHash,
-            checkpointId: checkpoint.checkpointId,
-          }),
-        ],
+      await recordBookingAuditAndEnqueueFollowUp(
+        this.commands,
+        tx,
+        commandId,
+        order.orderId,
+        locked.session.voiceSessionId,
+        {
+          action: "voice.booking.created",
+          actorType: "voice_agent",
+          actorId: proof.authority.actorId,
+          brandId: current.brandId,
+          resourceScopeId: proof.authority.resourceScopeId,
+          callId: current.callId,
+          intentId: current.intentId,
+          confirmationId: proof.request.confirmationId,
+          snapshotHash: proof.request.snapshotHash,
+          checkpointId: checkpoint.checkpointId,
+        },
       );
-
-      for (const type of [
-        "request_dispatch",
-        "notify_booking_result",
-        "publish_booking_audit",
-      ])
-        await this.commands.enqueue(
-          tx,
-          commandId,
-          locked.session.voiceSessionId,
-          type,
-        );
 
       await this.complete(tx, commandId);
       return (await repository.findReceiptById(commandId, tx))!;

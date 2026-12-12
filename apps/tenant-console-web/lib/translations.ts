@@ -1219,6 +1219,8 @@ const en = {
     "Reservation window start and end must be valid date-time values.",
   "newBooking.validation.reservationWindowOrder":
     "Reservation window end must be after the reservation window start.",
+  "newBooking.validation.directionRequired":
+    "Choose pickup or dropoff for airport transfer bookings.",
   "newBooking.validation.flightNoRequired":
     "Flight number is required for airport pickup bookings.",
   "newBooking.validation.bookedByPairRequired":
@@ -2055,6 +2057,8 @@ const en = {
   "webhooks.metric.readiness": "Readiness",
   "webhooks.readiness.unavailable":
     "Integration readiness summary is not currently available.",
+  "webhooks.readiness.noDetail":
+    "No additional detail reported for this subsystem.",
   "webhooks.card.policyTitle": "Governance policy",
   "webhooks.card.policySubtitle":
     "Retry / verification policy comes from the governance package.",
@@ -5475,6 +5479,7 @@ const zh: Record<keyof typeof en, string> = {
     "預約時窗開始與結束必須是有效日期時間。",
   "newBooking.validation.reservationWindowOrder":
     "預約時窗結束必須晚於開始時間。",
+  "newBooking.validation.directionRequired": "機場接送訂單請選擇接機或送機。",
   "newBooking.validation.flightNoRequired": "機場接機訂單需要填寫航班號碼。",
   "newBooking.validation.bookedByPairRequired":
     "代訂人姓名與 Email 需同時填寫，或兩者都留空。",
@@ -6257,6 +6262,7 @@ const zh: Record<keyof typeof en, string> = {
   "webhooks.metric.scopeAllEndpoints": "所有 endpoint + delivery 可視性",
   "webhooks.metric.readiness": "就緒度",
   "webhooks.readiness.unavailable": "目前無法取得整合就緒度摘要。",
+  "webhooks.readiness.noDetail": "此子系統目前沒有其他詳細說明。",
   "webhooks.card.policyTitle": "治理政策",
   "webhooks.card.policySubtitle": "重試／驗證政策來自治理套件。",
   "webhooks.policy.testEvent": "測試事件",

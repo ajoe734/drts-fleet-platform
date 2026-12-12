@@ -73,19 +73,25 @@ function PnBinding({
 }: any) {
   const state = binding ? binding.state : "none";
   const PN_BIND: Record<string, [string, any]> = {
-    ready: [t("partnerNotification.state.ready") ?? "就緒", "success"],
-    test_pending: ["待測試", "warn"],
-    disabled: [t("partnerNotification.state.disabled") ?? "已停用", "neutral"],
+    ready: [t("partnerNotification.state.ready"), "success"],
+    test_pending: [t("partnerNotification.state.test_pending"), "warn"],
+    disabled: [t("partnerNotification.state.disabled"), "neutral"],
   };
   const TEST_STATUS: Record<string, [string, any]> = {
-    passed_current: ["測試通過 · 目前端點", "success"],
-    passed_stale: ["測試已失效 · 端點 fingerprint 已變", "warn"],
-    failed: ["測試失敗", "danger"],
-    none: ["尚未測試", "neutral"],
+    passed_current: [
+      t("partnerNotification.testStatus.passed_current"),
+      "success",
+    ],
+    passed_stale: [t("partnerNotification.testStatus.passed_stale"), "warn"],
+    failed: [t("partnerNotification.testStatus.failed"), "danger"],
+    none: [t("partnerNotification.testStatus.none"), "neutral"],
   };
 
-  const m = PN_BIND[state] || ["未知", "neutral"];
-  const testDisplay = TEST_STATUS[testStatus] || ["尚未測試", "neutral"];
+  const m = PN_BIND[state] || [t("partnerNotification.unknown"), "neutral"];
+  const testDisplay = TEST_STATUS[testStatus] || [
+    t("partnerNotification.testStatus.none"),
+    "neutral",
+  ];
 
   const ZH_MAP: Record<string, string> = {
     assignment_disclosure_ready:
@@ -109,7 +115,7 @@ function PnBinding({
         t("partnerNotification.binding.title") ??
         "通知綁定 · Notification Binding"
       }
-      subtitle="引用既有 webhook · 端點/密鑰於既有 /webhooks 管理（依權限顯示）"
+      subtitle={t("partnerNotification.binding.subtitle")}
       actions={
         <>
           <CanvasBtn
@@ -160,8 +166,7 @@ function PnBinding({
                     rel="noreferrer"
                   >
                     <CanvasBtn theme={th} size="xs" variant="ghost" icon="ext">
-                      {t("partnerNotification.webhookHelp") ??
-                        "既有 /webhooks 管理（需 tenant:webhooks:write）"}
+                      {t("partnerNotification.webhookHelp")}
                     </CanvasBtn>
                   </a>
                 ) : (
@@ -172,22 +177,25 @@ function PnBinding({
                     icon="ext"
                     disabled
                   >
-                    {t("partnerNotification.webhookHelp") ??
-                      "既有 /webhooks 管理（需 tenant:webhooks:write）"}
+                    {t("partnerNotification.webhookHelp")}
                   </CanvasBtn>
                 )}
               </span>
             ),
           },
-          { k: "端點（唯讀）", v: binding?.endpointUrl || "—", mono: true },
           {
-            k: "端點 fingerprint",
-            v: binding?.endpointFingerprint || "未知",
+            k: t("partnerNotification.dl.endpointUrl"),
+            v: binding?.endpointUrl || "—",
+            mono: true,
+          },
+          {
+            k: t("partnerNotification.dl.endpointFingerprint"),
+            v: binding?.endpointFingerprint || t("partnerNotification.unknown"),
             mono: true,
           },
           { k: "version", v: String(binding?.version || 0), mono: true },
           {
-            k: "最近測試",
+            k: t("partnerNotification.dl.lastTest"),
             v: (
               <CanvasPill theme={th} tone={testDisplay[1] as any} dot>
                 {testDisplay[0]}
@@ -195,7 +203,7 @@ function PnBinding({
             ),
           },
           {
-            k: "測試時間",
+            k: t("partnerNotification.dl.testedAt"),
             v:
               testStatus === "none"
                 ? "—"
@@ -205,18 +213,17 @@ function PnBinding({
             mono: true,
           },
           {
-            k: "最後更新",
+            k: t("partnerNotification.dl.updatedAt"),
             v: binding?.updatedAt
               ? new Date(binding.updatedAt).toLocaleString()
               : "—",
             mono: false,
           },
           {
-            k: "簽章密鑰",
+            k: t("partnerNotification.dl.secretKey"),
             v: (
               <span style={{ fontFamily: th.monoFamily }}>
-                {t("partnerNotification.secretHidden") ??
-                  "••••••••（此頁不顯示、不編輯）"}
+                {t("partnerNotification.secretHidden")}
               </span>
             ),
           },
@@ -231,13 +238,11 @@ function PnBinding({
             marginBottom: 6,
           }}
         >
-          {t("partnerNotification.subscribedEvents") ??
-            "訂閱事件（內部 → 對外映射）"}
+          {t("partnerNotification.subscribedEvents")}
         </div>
         {state === "disabled" ? (
           <span style={{ fontSize: 11.5, color: th.textDim }}>
-            {t("partnerNotification.disabledDesc") ??
-              "已停用 · 不派送任何事件；訂閱設定保留，可恢復"}
+            {t("partnerNotification.disabledDesc")}
           </span>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -314,7 +319,7 @@ function PnLifecycle({
   return (
     <CanvasCard
       theme={th}
-      title={t("partnerNotification.lifecycleCtrl") ?? "生命週期控制"}
+      title={t("partnerNotification.lifecycleCtrl")}
       subtitle="test → enable · disable · resume"
     >
       {!canMutate && (
@@ -323,8 +328,8 @@ function PnLifecycle({
             theme={th}
             tone="warn"
             icon="lock"
-            title={t("partnerNotification.permissionDenied") ?? "權限不足"}
-            body="您沒有本 entry 綁定的寫入權限，無法執行生命週期操作（需 foundation:write）。"
+            title={t("partnerNotification.permissionDenied")}
+            body={t("partnerNotification.lifecycleCtrl.permissionBody")}
           />
         </div>
       )}
@@ -334,8 +339,8 @@ function PnLifecycle({
             theme={th}
             tone="danger"
             icon="warn"
-            title={t("partnerNotification.testRejected") ?? "綁定測試遭拒"}
-            body="夥伴端點回傳錯誤狀態碼，拒絕了測試要求，無法啟用。"
+            title={t("partnerNotification.testRejected")}
+            body={t("partnerNotification.testRejectedBody")}
             actions={
               <CanvasBtn
                 theme={th}
@@ -356,8 +361,8 @@ function PnLifecycle({
             theme={th}
             tone="danger"
             icon="warn"
-            title={t("partnerNotification.enableFailed") ?? "啟用失敗"}
-            body="無法啟用綁定，請確認測試狀態有效後重試。"
+            title={t("partnerNotification.enableFailed")}
+            body={t("partnerNotification.enableFailedBody")}
             actions={
               <CanvasBtn
                 theme={th}
@@ -378,8 +383,8 @@ function PnLifecycle({
             theme={th}
             tone="danger"
             icon="warn"
-            title={t("partnerNotification.disableFailed") ?? "停用失敗"}
-            body="無法停用綁定，請重試。"
+            title={t("partnerNotification.disableFailed")}
+            body={t("partnerNotification.disableFailedBody")}
             actions={
               <CanvasBtn
                 theme={th}
@@ -400,8 +405,8 @@ function PnLifecycle({
             theme={th}
             tone="danger"
             icon="warn"
-            title={t("partnerNotification.resumeFailed") ?? "恢復失敗"}
-            body="無法恢復綁定狀態，請重試。"
+            title={t("partnerNotification.resumeFailed")}
+            body={t("partnerNotification.resumeFailedBody")}
             actions={
               <CanvasBtn
                 theme={th}
@@ -422,11 +427,8 @@ function PnLifecycle({
             theme={th}
             tone="danger"
             icon="warn"
-            title={
-              t("partnerNotification.testFailedAck") ??
-              "測試失敗 · ack 驗證不符"
-            }
-            body="夥伴回 200，但 ack.delivery_id 與送出不符（notification_id / partner_entry_slug 亦須一致，status/receipt 須合法）。請確認夥伴端實作後重測。"
+            title={t("partnerNotification.testFailedAck")}
+            body={t("partnerNotification.testFailedAckBody")}
             actions={
               <CanvasBtn
                 theme={th}
@@ -456,7 +458,11 @@ function PnLifecycle({
             riskLevel: "low",
           }}
           icon="refresh"
-          label={testingState === "pending" ? "測試中..." : "發送測試事件"}
+          label={
+            testingState === "pending"
+              ? t("partnerNotification.testing")
+              : t("partnerNotification.sendTestEvent")
+          }
           en="test"
           onClick={onTest}
         />
@@ -474,7 +480,11 @@ function PnLifecycle({
             requiresReason: true,
           }}
           icon="check"
-          label={enableState === "pending" ? "啟用中..." : "啟用"}
+          label={
+            enableState === "pending"
+              ? t("partnerNotification.enabling")
+              : t("partnerNotification.enable")
+          }
           en="enable"
           onClick={onEnable}
         />
@@ -495,10 +505,10 @@ function PnLifecycle({
             icon="check"
             label={
               resumeState === "pending"
-                ? "恢復通知中..."
+                ? t("partnerNotification.resuming")
                 : testStatus === "passed_current"
-                  ? "恢復通知"
-                  : "恢復通知（恢復後需重新測試，通過後才能啟用）"
+                  ? t("partnerNotification.resumeNotification")
+                  : t("partnerNotification.resumeNotificationHint")
             }
             en="resume"
             onClick={onResume}
@@ -518,7 +528,11 @@ function PnLifecycle({
               requiresReason: true,
             }}
             icon="lock"
-            label={disableState === "pending" ? "停用中..." : "停用"}
+            label={
+              disableState === "pending"
+                ? t("partnerNotification.disabling")
+                : t("partnerNotification.disable")
+            }
             en="disable"
             onClick={onDisable}
           />
@@ -557,13 +571,15 @@ function PnRetryCell({
 }: any) {
   const item = row || r;
   const RETRY_DENY: Record<string, string> = {
-    terminal: "已是終止狀態",
-    configuration_blocked: "綁定未就緒",
-    none: "無重試機制",
-    exhausted: "重試預算耗盡",
-    expired: "生命週期已過期",
-    no_write: "無權限重試",
-    active_lease: "處理中 (排隊或發送中)",
+    terminal: t("partnerNotification.retryDeny.terminal"),
+    configuration_blocked: t(
+      "partnerNotification.retryDeny.configuration_blocked",
+    ),
+    none: t("partnerNotification.retryDeny.none"),
+    exhausted: t("partnerNotification.retryDeny.exhausted"),
+    expired: t("partnerNotification.retryDeny.expired"),
+    no_write: t("partnerNotification.retryDeny.no_write"),
+    active_lease: t("partnerNotification.retryDeny.active_lease"),
   };
 
   if (!item) return null;
@@ -611,7 +627,7 @@ function PnRetryCell({
   if (retryValue === "inflight")
     return (
       <CanvasPill theme={th} tone="info" dot>
-        {t("partnerNotification.enqueued") ?? "入列中 · 待 claim"}
+        {t("partnerNotification.enqueued")}
       </CanvasPill>
     );
 
@@ -623,7 +639,7 @@ function PnRetryCell({
         theme={th}
         descriptor={{ enabled: false, riskLevel: "low" }}
         icon="refresh"
-        label="重送中..."
+        label={t("partnerNotification.resending")}
         en="resend"
         size="xs"
       />
@@ -636,15 +652,13 @@ function PnRetryCell({
           theme={th}
           descriptor={{ enabled: true, riskLevel: "low" }}
           icon="refresh"
-          label="重送"
+          label={t("partnerNotification.resend")}
           en="resend"
           size="xs"
           onClick={() => onRetry(item.outboxId)}
         />
         <span style={{ fontSize: 10, color: th.danger }}>
-          {retryError
-            ? retryError
-            : (t("partnerNotification.enqueueFailed") ?? "入列要求失敗")}
+          {retryError ? retryError : t("partnerNotification.enqueueFailed")}
         </span>
       </div>
     );
@@ -660,7 +674,7 @@ function PnRetryCell({
         theme={th}
         descriptor={{ enabled: retryState !== "pending", riskLevel: "low" }}
         icon="refresh"
-        label="重送"
+        label={t("partnerNotification.resend")}
         en="resend"
         size="xs"
         onClick={() => onRetry(item.outboxId)}
@@ -687,27 +701,28 @@ function PnDeliveries({
   onPageChange,
 }: any) {
   const PN_DLV: Record<string, [string, any]> = {
-    accepted: ["端點已接受，裝置未知", "info"],
-    ack_invalid: ["回應成功但 ack 驗證失敗", "danger"],
-    failed: ["失敗", "danger"],
-    queued: ["排隊中", "neutral"],
-    requeued: ["已受理重新入列", "info"],
-    superseded: ["已被新通知取代", "neutral"],
-    ttl_expired: ["生命週期逾時 (ttl)", "neutral"],
-    budget_exhausted: ["重試次數耗盡 (budget)", "danger"],
-    delivered: ["歷史紀錄（裝置未知）", "neutral"],
-    pending: ["排隊中", "neutral"],
-    sending: ["發送中", "info"],
+    accepted: [t("partnerNotification.delivery.accepted"), "info"],
+    ack_invalid: [t("partnerNotification.delivery.ack_invalid"), "danger"],
+    failed: [t("partnerNotification.delivery.failed"), "danger"],
+    queued: [t("partnerNotification.delivery.queued"), "neutral"],
+    requeued: [t("partnerNotification.delivery.requeued"), "info"],
+    superseded: [t("partnerNotification.delivery.superseded"), "neutral"],
+    ttl_expired: [t("partnerNotification.delivery.ttl_expired"), "neutral"],
+    budget_exhausted: [
+      t("partnerNotification.delivery.budget_exhausted"),
+      "danger",
+    ],
+    delivered: [t("partnerNotification.historical_unknown"), "neutral"],
+    pending: [t("partnerNotification.delivery.queued"), "neutral"],
+    sending: [t("partnerNotification.delivery.sending"), "info"],
   };
 
   if (loading && deliveries.length === 0) {
     return (
       <CanvasCard
         theme={th}
-        title={
-          t("partnerNotification.deliveries.title") ?? "派送紀錄 · Deliveries"
-        }
-        subtitle="送達以 ack 驗證為準，不憑 HTTP code · 目標為每筆 immutable delivery context · 重試受控"
+        title={t("partnerNotification.deliveries.title")}
+        subtitle={t("partnerNotification.deliveries.subtitle")}
         padding={16}
       >
         <div
@@ -742,21 +757,19 @@ function PnDeliveries({
     return (
       <CanvasCard
         theme={th}
-        title={
-          t("partnerNotification.deliveries.title") ?? "派送紀錄 · Deliveries"
-        }
-        subtitle="送達以 ack 驗證為準，不憑 HTTP code · 目標為每筆 immutable delivery context · 重試受控"
+        title={t("partnerNotification.deliveries.title")}
+        subtitle={t("partnerNotification.deliveries.subtitle")}
         padding={24}
         actions={
           <CanvasBtn theme={th} size="xs" icon="refresh" onClick={onRefresh}>
-            {t("partnerNotification.refresh") ?? "重新整理"}
+            {t("partnerNotification.refresh")}
           </CanvasBtn>
         }
       >
         <CanvasEmptyState
           theme={th}
-          title={t("partnerNotification.noDeliveries") ?? "尚無派送紀錄"}
-          body="通過測試並啟用後，紀錄會顯示於此。"
+          title={t("partnerNotification.noDeliveries")}
+          body={t("partnerNotification.noDeliveriesBody")}
         />
       </CanvasCard>
     );
@@ -765,14 +778,12 @@ function PnDeliveries({
   return (
     <CanvasCard
       theme={th}
-      title={
-        t("partnerNotification.deliveries.title") ?? "派送紀錄 · Deliveries"
-      }
-      subtitle="送達以 ack 驗證為準，不憑 HTTP code · 目標為每筆 immutable delivery context · 重試受控"
+      title={t("partnerNotification.deliveries.title")}
+      subtitle={t("partnerNotification.deliveries.subtitle")}
       padding={0}
       actions={
         <CanvasBtn theme={th} size="xs" icon="refresh" onClick={onRefresh}>
-          {t("partnerNotification.refresh") ?? "重新整理"}
+          {t("partnerNotification.refresh")}
         </CanvasBtn>
       }
     >
@@ -796,22 +807,21 @@ function PnDeliveries({
             ),
           },
           {
-            h: "事件（內部）",
+            h: t("partnerNotification.col.eventType"),
             k: "eventType",
             w: 170,
             mono: true,
             r: (r: any) => r.eventType || r.ev || r.event,
           },
           {
-            h: "目標（遮罩）",
+            h: t("partnerNotification.col.target"),
             w: 150,
             mono: true,
             r: (r: any) => (
               <span style={{ fontSize: 10.5 }}>
                 {r.deliveryTarget || r.target || (
                   <span style={{ color: th.textDim }}>
-                    {t("partnerNotification.unknownTarget") ??
-                      "未知／尚未建立派送目標"}
+                    {t("partnerNotification.unknownTarget")}
                   </span>
                 )}
               </span>
@@ -829,65 +839,75 @@ function PnDeliveries({
             r: (r: any) =>
               r.failureReason === "partner_ack_invalid" ? (
                 <CanvasPill theme={th} tone="danger">
-                  {t("partnerNotification.mismatch") ?? "不符"}
+                  {t("partnerNotification.mismatch")}
                 </CanvasPill>
               ) : r.deliveryStage === "partner_accepted" && r.receiptId ? (
                 <CanvasPill theme={th} tone="success">
-                  {t("partnerNotification.pass") ?? "通過"}
+                  {t("partnerNotification.pass")}
                 </CanvasPill>
               ) : (
                 <span style={{ color: th.textDim }}>—</span>
               ),
           },
           {
-            h: "送達狀態",
+            h: t("partnerNotification.col.deliveryStatus"),
             w: 190,
             r: (r: any) => {
               if (r.deliveryStage === "partner_accepted" && r.receiptId) {
                 return (
                   <CanvasPill theme={th} tone="info" dot>
-                    {t("partnerNotification.accepted_unknown") ??
-                      "端點已接受，裝置未知"}
+                    {t("partnerNotification.accepted_unknown")}
                   </CanvasPill>
                 );
               }
               if (r.status === "delivered") {
                 return (
                   <CanvasPill theme={th} tone="neutral" dot>
-                    {t("partnerNotification.historical_unknown") ??
-                      "歷史紀錄（裝置未知）"}
+                    {t("partnerNotification.historical_unknown")}
                   </CanvasPill>
                 );
               }
+              const fallback: [string, any] = [
+                t("partnerNotification.unknown"),
+                "neutral",
+              ];
               return (
                 <CanvasPill
                   theme={th}
-                  tone={(PN_DLV[r.status] || ["未知", "neutral"])[1] as any}
+                  tone={(PN_DLV[r.status] || fallback)[1] as any}
                   dot
                 >
-                  {(PN_DLV[r.status] || ["未知", "neutral"])[0]}
+                  {(PN_DLV[r.status] || fallback)[0]}
                 </CanvasPill>
               );
             },
           },
           {
-            h: "說明",
+            h: t("partnerNotification.col.explanation"),
             w: 150,
-            r: (r: any) => (
-              <span style={{ fontSize: 11.5, color: th.textMuted }}>
-                {r.failureReason || r.reason}
-              </span>
-            ),
+            r: (r: any) => {
+              if (r.requeueAccepted)
+                return t("partnerNotification.delivery.requeued");
+              const code = r.failureReason || r.reason;
+              const label = code ? t(`partnerNotification.reason.${code}`) : "";
+              return (
+                <span style={{ fontSize: 11.5, color: th.textMuted }}>
+                  {code && label !== `partnerNotification.reason.${code}`
+                    ? label
+                    : code}
+                </span>
+              );
+            },
           },
           {
-            h: "時間",
+            h: t("partnerNotification.col.time"),
             k: "createdAt",
             w: 120,
             mono: true,
             r: (r: any) => r.createdAt || r.at || "—",
           },
           {
-            h: "次",
+            h: t("partnerNotification.col.attempts"),
             k: "attempts",
             w: 36,
             mono: true,
@@ -898,7 +918,7 @@ function PnDeliveries({
                 : (r.attemptCount ?? 1),
           },
           {
-            h: "重送",
+            h: t("partnerNotification.col.resend"),
             w: 150,
             r: (r: any) => (
               <PnRetryCell
@@ -924,7 +944,9 @@ function PnDeliveries({
             return {
               ...r,
               status: "queued",
-              failureReason: "已受理重新入列",
+              failureReason: null,
+              reason: null,
+              requeueAccepted: true,
               retryDisposition: "inflight",
             };
           }
@@ -1028,8 +1050,8 @@ function PnEditView({
             theme={th}
             tone="warn"
             icon="lock"
-            title={t("partnerNotification.permissionDenied") ?? "權限不足"}
-            body="您沒有本 entry 綁定的寫入權限，無法儲存（需要 entry 對應之 foundation/tenant write 權限）。"
+            title={t("partnerNotification.permissionDenied")}
+            body={t("partnerNotification.editView.permissionBody")}
           />
         )}
         {saveState === "failed" && (
@@ -1037,8 +1059,8 @@ function PnEditView({
             theme={th}
             tone="danger"
             icon="warn"
-            title={t("partnerNotification.saveFailed") ?? "儲存失敗"}
-            body={error?.message || "請檢查連線或重試。"}
+            title={t("partnerNotification.saveFailed")}
+            body={error?.message || t("partnerNotification.saveFailedBody")}
           />
         )}
         {error?.kind === "409" &&
@@ -1047,8 +1069,10 @@ function PnEditView({
               theme={th}
               tone="warn"
               icon="warn"
-              title={`綁定已被他人更新（expectedVersion ${editExpectedVersion}）`}
-              body="您的選擇已保留。請重新載入後再儲存；不會靜默覆寫。"
+              title={t("partnerNotification.versionConflictTitle", {
+                version: editExpectedVersion,
+              })}
+              body={t("partnerNotification.versionConflictBody")}
               actions={
                 <CanvasBtn
                   theme={th}
@@ -1057,28 +1081,30 @@ function PnEditView({
                   icon="refresh"
                   onClick={onReload}
                 >
-                  {t("partnerNotification.reload") ?? "重新載入"}
+                  {t("partnerNotification.reload")}
                 </CanvasBtn>
               }
             />
           )}
         <CanvasCard
           theme={th}
-          title={t("partnerNotification.editBinding.title") ?? "編輯通知綁定"}
+          title={t("partnerNotification.editBinding.title")}
           subtitle="PUT /partner-entries/:id/notification-binding · webhookId + eventTypes + expectedVersion"
         >
           <CanvasField
             theme={th}
-            label="webhookId · 選擇既有 webhook"
+            label={t("partnerNotification.selectWebhookLabel")}
             required
-            hint="端點 URL、密鑰、逾時/重試由既有 webhook 管理維護，本頁不重複 CRUD"
+            hint={t("partnerNotification.selectWebhookHint")}
           >
             {webhookError ? (
               <div style={{ fontSize: 12, color: th.danger, marginBottom: 8 }}>
                 {webhookError === "Forbidden" ||
                 webhookError === "missing_scope"
-                  ? "無權限讀取端點列表 (需 tenant:webhooks:read)"
-                  : `端點讀取失敗: ${webhookError}`}
+                  ? t("partnerNotification.webhookListForbidden")
+                  : t("partnerNotification.webhookListFailed", {
+                      error: webhookError,
+                    })}
               </div>
             ) : null}
             <select
@@ -1119,8 +1145,7 @@ function PnEditView({
                   rel="noreferrer"
                 >
                   <CanvasBtn theme={th} size="xs" variant="ghost" icon="ext">
-                    {t("partnerNotification.webhookHelp") ??
-                      "前往既有 /webhooks 管理（需 tenant:webhooks:write）"}
+                    {t("partnerNotification.webhookHelp")}
                   </CanvasBtn>
                 </a>
               ) : (
@@ -1131,13 +1156,16 @@ function PnEditView({
                   icon="ext"
                   disabled
                 >
-                  {t("partnerNotification.webhookHelp") ??
-                    "前往既有 /webhooks 管理（需 tenant:webhooks:write）"}
+                  {t("partnerNotification.webhookHelp")}
                 </CanvasBtn>
               )}
             </div>
           </CanvasField>
-          <CanvasField theme={th} label="eventTypes · 內部事件" required>
+          <CanvasField
+            theme={th}
+            label={t("partnerNotification.eventTypesLabel")}
+            required
+          >
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {PN_EVENTS.map(([i, o, zh]) => (
                 <label
@@ -1180,7 +1208,7 @@ function PnEditView({
           <CanvasField
             theme={th}
             label="expectedVersion"
-            hint="樂觀鎖 · 不符將回 409"
+            hint={t("partnerNotification.expectedVersionHint")}
           >
             <input
               type="text"
@@ -1200,22 +1228,29 @@ function PnEditView({
           </CanvasField>
         </CanvasCard>
       </div>
-      <CanvasCard
-        theme={th}
-        title={t("partnerNotification.summary.title") ?? "變更摘要"}
-      >
+      <CanvasCard theme={th} title={t("partnerNotification.summary.title")}>
         <CanvasDL
           theme={th}
           cols={1}
           items={[
-            { k: "webhookId", v: editWebhookId || "未設定", mono: true },
+            {
+              k: "webhookId",
+              v: editWebhookId || t("partnerNotification.notSet"),
+              mono: true,
+            },
             {
               k: "eventTypes",
-              v: editEventTypes.length > 0 ? editEventTypes.join(", ") : "無",
+              v:
+                editEventTypes.length > 0
+                  ? editEventTypes.join(", ")
+                  : t("partnerNotification.noneValue"),
             },
             {
               k: "expectedVersion",
-              v: `${editExpectedVersion} → 儲存後 ${editExpectedVersion + 1}`,
+              v: t("partnerNotification.versionTransition", {
+                from: editExpectedVersion,
+                to: editExpectedVersion + 1,
+              }),
               mono: true,
             },
           ]}
@@ -1225,12 +1260,12 @@ function PnEditView({
             theme={th}
             tone="info"
             icon="flags"
-            body="儲存後綁定回到 test_pending；若 webhook 端點 fingerprint 改變，先前測試失效，需重測方可啟用。"
+            body={t("partnerNotification.saveNoteBody")}
           />
         </div>
         <div style={{ marginTop: 16, display: "flex", gap: 8 }}>
           <CanvasBtn theme={th} disabled={isSaving} onClick={onCancel}>
-            {t("partnerNotification.cancel") ?? "取消"}
+            {t("partnerNotification.cancel")}
           </CanvasBtn>
           <PanelActionBtn
             theme={th}
@@ -1241,7 +1276,11 @@ function PnEditView({
             }}
             variant="primary"
             icon="check"
-            label={isSaving ? "儲存中..." : "儲存"}
+            label={
+              isSaving
+                ? t("partnerNotification.saving")
+                : t("partnerNotification.save")
+            }
             en="save"
             onClick={onSave}
           />
@@ -1431,7 +1470,10 @@ export function PartnerNotificationPanel({
               it.outboxId === activeRetryRowId ||
               it.id === activeRetryRowId,
           );
-          if (retriedRow && !PN_RETRY_INFLIGHT_STATUSES.has(retriedRow.status)) {
+          if (
+            retriedRow &&
+            !PN_RETRY_INFLIGHT_STATUSES.has(retriedRow.status)
+          ) {
             setRetryStateSynced("idle");
             setRetryRowIdSynced(null);
           }
@@ -1439,7 +1481,7 @@ export function PartnerNotificationPanel({
       } else {
         setDeliveries([]);
         if (dReq.reason?.statusCode === 403) {
-          setDeliveryError("無權限讀取派送紀錄 (Forbidden)");
+          setDeliveryError(t("partnerNotification.deliveriesForbidden"));
         } else {
           setDeliveryError(dReq.reason?.message || "Failed to load deliveries");
         }
@@ -1574,7 +1616,8 @@ export function PartnerNotificationPanel({
         setError({
           kind: "error",
           message:
-            "測試失敗：" + (res.failure?.detail || res.failure?.failureReason),
+            t("partnerNotification.testFailedPrefix") +
+            (res.failure?.detail || res.failure?.failureReason),
           code: res.failure?.failureReason,
         });
       } else {
@@ -1587,7 +1630,7 @@ export function PartnerNotificationPanel({
       setTestingState("rejected");
       setError({
         kind: "error",
-        message: err.message || "測試發生未預期錯誤",
+        message: err.message || t("partnerNotification.testUnexpectedError"),
         code: err.code || err.error,
       });
     }
@@ -1673,7 +1716,7 @@ export function PartnerNotificationPanel({
           setError({
             kind: "error",
             message:
-              "復原測試失敗：" +
+              t("partnerNotification.resumeTestFailedPrefix") +
               (testRes.failure?.detail || testRes.failure?.failureReason),
             code: testRes.failure?.failureReason,
           });
@@ -1723,7 +1766,7 @@ export function PartnerNotificationPanel({
         setRetryErrorMsg(
           outcome.failure?.detail ||
             outcome.failure?.failureReason ||
-            "重試失敗",
+            t("partnerNotification.retryFailedGeneric"),
         );
       } else {
         setRetryStateSynced("queued");
@@ -1733,7 +1776,7 @@ export function PartnerNotificationPanel({
       console.log("Checking session:", session, currentMutationSession.current);
       if (session !== currentMutationSession.current) return;
       setRetryStateSynced("failed");
-      setRetryErrorMsg(err.message || "發生錯誤");
+      setRetryErrorMsg(err.message || t("partnerNotification.unexpectedError"));
     }
   };
 
@@ -1749,17 +1792,14 @@ export function PartnerNotificationPanel({
       >
         <CanvasCard
           theme={theme}
-          title={
-            t("partnerNotification.scopeDeniedTitle") ??
-            "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED（含 getBinding）"
-          }
+          title={t("partnerNotification.scopeDeniedTitle")}
           padding={14}
         >
           <div style={{ padding: "18px 8px" }}>
             <CanvasEmptyState
               theme={theme}
               title={t("partnerNotification.permissionDenied")}
-              body="您無此夥伴 entry 的存取範圍；綁定、派送紀錄與所有動作皆不可見。此頁不提供唯讀降級。"
+              body={t("partnerNotification.scopeDeniedBody")}
             />
           </div>
         </CanvasCard>
@@ -1830,7 +1870,7 @@ export function PartnerNotificationPanel({
               tone="info"
               icon="info"
               title={t("partnerNotification.notFound.title")}
-              body="選擇既有 webhook 與事件即可建立。"
+              body={t("partnerNotification.notFoundBody")}
               actions={
                 <CanvasBtn
                   theme={theme}
@@ -1902,7 +1942,13 @@ export function PartnerNotificationPanel({
             theme={theme}
             tone="danger"
             icon="warn"
-            body={error.kind === "failed" ? (error.failure?.detail || error.failure?.failureReason || "測試失敗") : (error.message || "發生錯誤")}
+            body={
+              error.kind === "failed"
+                ? error.failure?.detail ||
+                  error.failure?.failureReason ||
+                  t("partnerNotification.testFailed")
+                : error.message || t("partnerNotification.unexpectedError")
+            }
           />
         ) : null}
 
@@ -1924,10 +1970,8 @@ export function PartnerNotificationPanel({
 
         <CanvasCard
           theme={theme}
-          title={
-            t("partnerNotification.deliverySummary") ?? "近期派送摘要 (本頁)"
-          }
-          subtitle="「已接受」≠ 裝置已收到"
+          title={t("partnerNotification.deliverySummary")}
+          subtitle={t("partnerNotification.deliverySummarySubtitle")}
         >
           <div
             style={{
@@ -1938,7 +1982,7 @@ export function PartnerNotificationPanel({
           >
             <CanvasKPI
               theme={theme}
-              label="端點已接受"
+              label={t("partnerNotification.kpi.accepted")}
               value={deliveries
                 .filter(
                   (d: any) =>
@@ -1948,14 +1992,14 @@ export function PartnerNotificationPanel({
             />
             <CanvasKPI
               theme={theme}
-              label="ack 不符"
+              label={t("partnerNotification.kpi.ackMismatch")}
               value={deliveries
                 .filter((d: any) => d.failureReason === "partner_ack_invalid")
                 .length.toString()}
             />
             <CanvasKPI
               theme={theme}
-              label="失敗/耗盡"
+              label={t("partnerNotification.kpi.failedExhausted")}
               value={deliveries
                 .filter(
                   (d: any) =>

@@ -19,16 +19,17 @@ import {
 } from "../lib/api-client";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
+  resolveEnterpriseSessionContext,
   verifyEnterpriseTenantSession,
 } from "../lib/enterprise-session.server";
-import {
-  getEnterpriseTenant,
-  getEnterpriseUser,
-  getPolicyNotes,
-} from "../lib/enterprise-fixtures";
 import { enterpriseTheme as t } from "../lib/enterprise-theme";
 import { getServerLocale } from "../lib/server-locale";
-import { type TranslationKey, t as translate } from "../lib/translations";
+import {
+  formatEnterpriseQuotaDisplay,
+  formatEnterpriseRoleLabel,
+  type TranslationKey,
+  t as translate,
+} from "../lib/translations";
 import type { TenantDashboardSummary } from "@drts/contracts";
 
 const POLICY_ICONS = ["bolt", "building", "clock"] as const;
@@ -46,18 +47,84 @@ export default async function HomePage() {
     return <EnterpriseGatePage kind="auth-required" />;
   }
 
+  const tenantClient = getEnterpriseDispatchTenantClient(verified.session);
   let summary: TenantDashboardSummary | null = null;
   try {
-    summary = await getEnterpriseDispatchTenantClient(
-      verified.session,
-    ).getDashboardSummary();
+    summary = await tenantClient.getDashboardSummary();
   } catch (error) {
     return <EnterpriseGatePage kind={classifyEnterpriseDashboardFetchError(error)} />;
   }
 
-  const user = getEnterpriseUser(locale);
-  const tenant = getEnterpriseTenant(locale);
-  const policyNotes = getPolicyNotes(locale);
+  const sessionContext = await resolveEnterpriseSessionContext(
+    verified.session,
+    tenantClient,
+    { dashboardSummary: summary },
+  );
+
+  const tenantDisplay =
+    sessionContext.tenantName?.trim() ||
+    sessionContext.tenantId?.trim() ||
+    tr("shell.tenant.unknown");
+  const userDisplay =
+    sessionContext.userName?.trim() || tr("shell.user.unknown");
+  const roleDisplay = formatEnterpriseRoleLabel(
+    sessionContext.userRole,
+    locale,
+  );
+  const greetingLine = roleDisplay
+    ? tr("home.greeting.line", { tenant: tenantDisplay, dept: roleDisplay })
+    : tr("home.greeting.tenantOnly", { tenant: tenantDisplay });
+
+  const quotaKpiValue =
+    sessionContext.quota.status === "ready" &&
+    typeof sessionContext.quota.usedRides === "number"
+      ? typeof sessionContext.quota.limitRides === "number"
+        ? formatEnterpriseQuotaDisplay(sessionContext.quota, locale)
+        : sessionContext.quota.usedRides
+      : formatEnterpriseQuotaDisplay(sessionContext.quota, locale);
+  const quotaKpiPeriod = sessionContext.quota.periodKey ?? summary.periodMonth;
+
+  const policyNotes: string[] = [];
+  if (
+    sessionContext.quota.status === "ready" &&
+    typeof sessionContext.quota.usedRides === "number"
+  ) {
+    if (typeof sessionContext.quota.limitRides === "number") {
+      policyNotes.push(
+        tr("home.policy.quotaLimit", {
+          used: sessionContext.quota.usedRides,
+          limit: sessionContext.quota.limitRides,
+          period: quotaKpiPeriod,
+        }),
+      );
+    } else if (sessionContext.quota.source === "tenant_quota") {
+      policyNotes.push(
+        tr("home.policy.quotaUnlimited", {
+          used: sessionContext.quota.usedRides,
+          period: quotaKpiPeriod,
+        }),
+      );
+    } else {
+      policyNotes.push(tr("home.policy.quotaUnavailable"));
+    }
+  } else {
+    policyNotes.push(tr("home.policy.quotaUnavailable"));
+  }
+  if (sessionContext.quota.enforcementMode) {
+    policyNotes.push(
+      tr(
+        `home.policy.enforcement.${sessionContext.quota.enforcementMode}` as TranslationKey,
+      ),
+    );
+  }
+  policyNotes.push(tr("home.policy.costCenterRequired"));
+  if (summary.costCenterWarnings.length > 0) {
+    policyNotes.push(
+      tr("home.policy.costCenterWarnings", {
+        count: summary.costCenterWarnings.length,
+      }),
+    );
+  }
 
   const upcoming = summary.upcomingBookings;
   const active = selectActiveEnterpriseTrip(upcoming);
@@ -77,10 +144,14 @@ export default async function HomePage() {
         }}
       >
         <div>
-          <div style={{ fontSize: 13, color: t.muted, marginBottom: 6 }}>
-            {tr("home.greeting.line", { tenant: tenant.name, dept: user.dept })}
+          <div
+            data-testid="enterprise-home-greeting-meta"
+            style={{ fontSize: 13, color: t.muted, marginBottom: 6 }}
+          >
+            {greetingLine}
           </div>
           <h1
+            data-testid="enterprise-home-title"
             style={{
               fontSize: 30,
               fontWeight: 800,
@@ -88,10 +159,13 @@ export default async function HomePage() {
               margin: 0,
             }}
           >
-            {tr("home.title", { name: user.name })}
+            {tr("home.title", { name: userDisplay })}
           </h1>
-          <p style={{ fontSize: 14.5, color: t.muted, margin: "8px 0 0" }}>
-            {tr("home.subtitle", { tenant: tenant.name })}
+          <p
+            data-testid="enterprise-home-subtitle"
+            style={{ fontSize: 14.5, color: t.muted, margin: "8px 0 0" }}
+          >
+            {tr("home.subtitle", { tenant: tenantDisplay })}
           </p>
         </div>
         <Link
@@ -104,7 +178,7 @@ export default async function HomePage() {
         </Link>
       </div>
 
-      {/* KPI strip — driven by the authoritative tenant dashboard summary */}
+      {/* KPI strip — driven by authoritative tenant quota & dashboard summary */}
       <div
         style={{
           display: "grid",
@@ -117,8 +191,8 @@ export default async function HomePage() {
           t={t}
           label={tr("home.kpi.quota")}
           en="quota"
-          value={summary.bookingCount}
-          sub={tr("home.kpi.quotaSub", { period: summary.periodMonth })}
+          value={quotaKpiValue}
+          sub={tr("home.kpi.quotaSub", { period: quotaKpiPeriod })}
         />
         <EKpi
           t={t}
@@ -385,11 +459,11 @@ export default async function HomePage() {
             >
               <EIcon name="phone" size={14} style={{ color: t.muted }} />
               <span style={{ fontSize: 12, color: t.muted }}>
-                {translate(
-                  "state.supportLine",
-                  { phone: tenant.supportPhone },
-                  locale,
-                )}
+                {sessionContext.supportEmail
+                  ? tr("home.policy.supportEmail", {
+                      email: sessionContext.supportEmail,
+                    })
+                  : tr("home.policy.supportUnavailable")}
               </span>
             </div>
           </ECard>

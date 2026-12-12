@@ -808,10 +808,13 @@ class CommandSubstitutionBoundaryTest(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn("unbalanced", reason)
 
-    def test_classify_command_is_unchanged_for_substitution(self) -> None:
-        # Substitution still never runs unreviewed; only the reviewer's reach
-        # changes.
-        self.assertEqual(permission_broker.classify_command("x=$(pwd); echo $x"), "defer")
+    def test_classify_command_reads_substitution_like_a_variable(self) -> None:
+        # A read-only substitution assigned to a lower-case variable runs
+        # unreviewed, the same as the `$VAR` it becomes (user decision
+        # 2026-12-11: read-only queries no longer wait on the chairman).
+        # Anywhere else it is still the reviewer's call.
+        self.assertEqual(permission_broker.classify_command("x=$(pwd); echo $x"), "allow")
+        self.assertEqual(permission_broker.classify_command("ls $(pwd)"), "defer")
 
 
 class HookPathIsNotASnapshotTests(unittest.TestCase):

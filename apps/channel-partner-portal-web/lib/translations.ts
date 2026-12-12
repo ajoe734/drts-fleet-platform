@@ -194,7 +194,7 @@ const en: Dict = {
     "Consecutive quality drops below threshold trigger a partnership review workflow.",
 
   "data.fixtureNotice":
-    "Showing sample data. Real data will load once the /api/fleet-partner/* portal endpoints are available.",
+    "Unable to load referral partner data from the API. Live data is currently unavailable.",
 
   "service.realtime": "Realtime",
   "service.business": "Business dispatch",
@@ -289,8 +289,7 @@ const en: Dict = {
   "referral.statements.title": "Referral Statements",
   "referral.statements.subtitle":
     "Monthly statements where DRTS pays the partner revenue share",
-  "referral.statements.detailSubtitle":
-    "Statement lines and period totals",
+  "referral.statements.detailSubtitle": "Statement lines and period totals",
   "referral.statements.downloadArtifact": "Download statement (CSV)",
   "referral.statements.confirmReceipt": "Confirm receipt",
   "referral.statements.periodTotals": "Period totals",
@@ -320,6 +319,17 @@ const en: Dict = {
   "referral.statement.status.published": "Published",
   "referral.statement.status.paid": "Paid",
   "referral.statement.status.due": "Due",
+  "referral.field.notProvided": "Not provided",
+  "referral.demoNotice":
+    "Explicit demo mode is enabled. Showing sample referral partner fixtures because the live API is unavailable.",
+  "referral.error.dashboardTitle": "Unable to load channel dashboard",
+  "referral.error.dashboardBody":
+    "The referral partner API request failed. No fallback or sample figures are shown—please verify backend connectivity and try again.",
+  "referral.error.revenueBody":
+    "Unable to load revenue share status from the API. Statement status reflects the dashboard summary only.",
+  "referral.error.usageTitle": "Unable to load usage details",
+  "referral.error.usageBody":
+    "The referral usage or statements API request failed. No fallback or sample records are shown—please verify backend connectivity and try again.",
 
   "driver.status.available": "Available",
   "driver.status.on_trip": "On trip",
@@ -535,8 +545,7 @@ const zh: Dict = {
     "司機行為類申訴若責任歸屬車行，計入車行品質指標並可能觸發罰則。",
   "quality.note.3": "準點率與完成率以後端計算為準，車行端為唯讀檢視。",
   "quality.note.4": "品質指標連續低於門檻將進入合作檢討流程。",
-  "data.fixtureNotice":
-    "目前顯示為設計示意資料。/api/fleet-partner/* 夥伴入口端點上線後將改接真實資料。",
+  "data.fixtureNotice": "無法從 API 載入渠道夥伴資料，目前無法顯示即時資料。",
   "service.realtime": "即時叫車",
   "service.business": "商務派車",
   "service.airport": "機場接送",
@@ -653,6 +662,17 @@ const zh: Dict = {
   "referral.statement.status.published": "已開立",
   "referral.statement.status.paid": "已付款",
   "referral.statement.status.due": "待付款",
+  "referral.field.notProvided": "未提供",
+  "referral.demoNotice":
+    "已啟用明確示範模式（demo mode）。目前 API 無法連線，顯示渠道夥伴示意資料。",
+  "referral.error.dashboardTitle": "無法載入渠道總覽",
+  "referral.error.dashboardBody":
+    "渠道夥伴 API 請求失敗，為避免誤導不顯示示意資料。請確認後端連線後再試。",
+  "referral.error.revenueBody":
+    "無法從 API 載入分潤狀態，目前僅顯示渠道總覽回傳的對帳狀態。",
+  "referral.error.usageTitle": "無法載入用量明細",
+  "referral.error.usageBody":
+    "渠道用量或對帳單 API 請求失敗，為避免誤導不顯示示意資料。請確認後端連線後再試。",
   "driver.status.available": "可接單",
   "driver.status.on_trip": "執行中",
   "driver.status.break": "休息",

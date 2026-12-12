@@ -63,6 +63,7 @@ import { VoiceUsageService } from "./voice-usage.service";
 import { VoiceBookingMetricsService } from "../../observability/voice-booking-metrics.service";
 import { VoiceBookingController } from "./voice-booking.controller";
 import { VoiceCallbackController } from "./voice-callback.controller";
+import { VoiceGovernanceController } from "./voice-governance.controller";
 import {
   VoiceCapabilityService,
   VoiceCapabilityGuard,
@@ -92,7 +93,11 @@ import {
     // which builds `VoiceDomainToolPorts` by hand for the 19-tool gateway.
     VoicePassengerKnowledgeModule,
   ],
-  controllers: [VoiceBookingController, VoiceCallbackController],
+  controllers: [
+    VoiceBookingController,
+    VoiceCallbackController,
+    VoiceGovernanceController,
+  ],
   providers: [
     VoiceCapabilityService,
     VoiceCapabilityGuard,
@@ -117,7 +122,16 @@ import {
     },
     {
       provide: VOICE_BOOKING_RESULT_DELIVERY,
-      useFactory: createVoiceBookingResultDelivery,
+      inject: [VoiceSessionRepository, OwnedMobilityRepository],
+      useFactory: (
+        sessions: VoiceSessionRepository,
+        orders: OwnedMobilityRepository,
+      ) =>
+        createVoiceBookingResultDelivery(process.env, {
+          findCallerPhone: (voiceSessionId) =>
+            sessions.findAssertedCallerPhone(voiceSessionId),
+          findOrderById: (orderId) => orders.findOrderById(orderId),
+        }),
     },
     VoiceBookingDraftService,
     VoiceConfirmationService,

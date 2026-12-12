@@ -145,6 +145,7 @@ import type {
   GeoCoordinateProvenance,
   GeoResolutionSurface,
   OwnedOrderSpatialAuditSnapshot,
+  OwnedOrderSpatialAuditReason,
   OwnedOrderSpatialAuditStopSnapshot,
   ServiceAreaEvaluationResult,
   ServiceProductType,
@@ -248,6 +249,16 @@ import { PaymentMethodService } from "../passenger-app/payment/payment-method.se
 import type { CertificateE04Snapshot } from "../certificate-support/certificate-support.types";
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
+
+type DeferredVoiceOrderProjection = {
+  order: OwnedOrderRecord;
+  finalize: () => Promise<void>;
+};
+
+type VoiceOrderMutationPreparer<TResult> = (
+  current: OwnedOrderRecord,
+  currentVersion: number,
+) => { order: OwnedOrderRecord; result: TResult };
 
 type TenantBookingResult = {
   orderId: string;
@@ -2044,12 +2055,28 @@ export class OwnedMobilityService
       "dropoff",
       directory,
     );
-    const passenger = this.resolveTenantPassengerProfile(
+    const resolvedPassenger = this.resolveTenantPassengerProfile(
       tenantId,
       command.passengerId ?? null,
       command.passenger,
       directory,
     );
+    // PARTNER-BOOKING-CANCEL-20261209 (R4): the card-embed/travel/insurance
+    // booking BFF never supplies command.passenger.passengerId, so without
+    // this the order has no durable owner and assertPartnerOrderIdentityAsync
+    // cannot tell this passenger's booking apart from any other referral
+    // passenger sharing the same entry/program/tenant. The verified identity
+    // (never the browser-supplied command body) is the only trustworthy
+    // source for that binding.
+    const passenger =
+      !resolvedPassenger.passengerId &&
+      identity?.realm === "partner" &&
+      identity.actorType === "referral_passenger"
+        ? {
+            ...resolvedPassenger,
+            passengerId: identity.drtsPassengerId ?? identity.actorId ?? null,
+          }
+        : resolvedPassenger;
 
     const now = new Date().toISOString();
     const orderId = randomUUID();
@@ -4481,10 +4508,33 @@ export class OwnedMobilityService
    * `VOICE_ORDER_DUPLICATE_LINK` so the caller can replay/look up the
    * existing order instead of creating a second one for the same intent.
    */
+  /**
+   * `executor` lets this run as a `SAVEPOINT` on an outer transaction the
+   * caller already opened (SD §7.5/VOICE-R03-CONFIRM-TX-DISPATCH-20261210:
+   * voice confirmation commits the order, intent bind, resource link, and
+   * command receipt together) instead of opening a second DB connection
+   * that would wait on the outer connection's locks.
+   */
   async createVoiceOrder(
     order: OwnedOrderRecord,
     context: string,
-  ): Promise<OwnedOrderRecord> {
+    executor?: undefined,
+  ): Promise<OwnedOrderRecord>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
+    executor: OwnedMobilityQueryExecutor,
+  ): Promise<DeferredVoiceOrderProjection>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
+    executor: OwnedMobilityQueryExecutor | undefined,
+  ): Promise<OwnedOrderRecord | DeferredVoiceOrderProjection>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<OwnedOrderRecord | DeferredVoiceOrderProjection> {
     if (order.bookingQualification) {
       if (!order.bookingRequirements)
         throw new ApiRequestError(
@@ -4499,7 +4549,10 @@ export class OwnedMobilityService
     }
     const repository = this.requireVoiceCapableRepository(context);
     const aggregateVersion = await repository
-      .withTransaction((client) => repository.insertVoiceOrder(client, order))
+      .withTransaction(
+        (client) => repository.insertVoiceOrder(client, order),
+        executor,
+      )
       .catch((error) => {
         if (error instanceof OwnedOrderDuplicateVoiceLinkError) {
           throw new ApiRequestError(
@@ -4530,6 +4583,14 @@ export class OwnedMobilityService
         throw error;
       });
     const committed: OwnedOrderRecord = { ...order, aggregateVersion };
+    // Releasing a nested SAVEPOINT does not commit the caller's transaction.
+    // Hand its projection back to the confirmation's post-COMMIT finalize.
+    if (executor) {
+      return {
+        order: this.cloneOrder(committed),
+        finalize: async () => this.applyAuthoritativeOrder(committed),
+      };
+    }
     this.applyAuthoritativeOrder(committed);
     return this.cloneOrder(committed);
   }
@@ -4542,8 +4603,9 @@ export class OwnedMobilityService
    * order (and an arbitrary `result`), never mutating `this.orders`,
    * `this.dispatchTraceLogs`, an event emitter, or the audit sink.
    *
-   * Those side effects belong in the caller, applied only after this method
-   * resolves -- i.e. only after the CAS write has durably committed. A
+   * Standalone writes publish after their own COMMIT. With an outer executor,
+   * this method only releases a SAVEPOINT and returns the committed-version
+   * order, result and a finalize callback for the caller's post-COMMIT work. A
    * transaction that fails for any reason (stale `aggregateVersion`, a
    * rejected precondition thrown by `prepare`, a dropped DB connection)
    * leaves the in-memory cache, every event, and the audit sink exactly as
@@ -4556,11 +4618,27 @@ export class OwnedMobilityService
   async commitVoiceOrderMutation<TResult>(
     orderId: string,
     context: string,
-    prepare: (
-      current: OwnedOrderRecord,
-      currentVersion: number,
-    ) => { order: OwnedOrderRecord; result: TResult },
-  ): Promise<TResult> {
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor?: undefined,
+  ): Promise<TResult>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor: OwnedMobilityQueryExecutor,
+  ): Promise<DeferredVoiceOrderProjection & { result: TResult }>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor: OwnedMobilityQueryExecutor | undefined,
+  ): Promise<TResult | (DeferredVoiceOrderProjection & { result: TResult })>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<TResult | (DeferredVoiceOrderProjection & { result: TResult })> {
     const repository = this.requireVoiceCapableRepository(context);
     const { order, result } = await repository
       .withTransaction(async (client) => {
@@ -4583,7 +4661,7 @@ export class OwnedMobilityService
           ...prepared,
           order: { ...prepared.order, aggregateVersion },
         };
-      })
+      }, executor)
       .catch((error) => {
         if (error instanceof OwnedOrderVersionConflictError) {
           throw new ApiRequestError(
@@ -4595,8 +4673,35 @@ export class OwnedMobilityService
         }
         throw error;
       });
+    if (executor) {
+      return {
+        order: this.cloneOrder(order),
+        result,
+        finalize: async () => this.applyAuthoritativeOrder(order),
+      };
+    }
     this.applyAuthoritativeOrder(order);
     return result;
+  }
+
+  /**
+   * Recovery lookup for `VOICE_ORDER_DUPLICATE_LINK` (see
+   * `createVoiceOrder`): finds the order that already holds this
+   * `voiceIntentId`/`callId` so a retried voice confirmation can bind to it
+   * instead of failing permanently.
+   */
+  async findOrderByVoiceIntentOrCallId(
+    voiceIntentId: string | null,
+    callId: string | null,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<OwnedOrderRecord | null> {
+    if (!this.ownedMobilityRepository?.isEnabled()) return null;
+    const order = await this.ownedMobilityRepository.findOrderByVoiceIntentOrCallId(
+      voiceIntentId,
+      callId,
+      executor,
+    );
+    return order ? this.cloneOrder(order) : null;
   }
 
   private requireVoiceCapableRepository(context: string) {
@@ -5184,40 +5289,47 @@ export class OwnedMobilityService
       })();
     }
     const snapshot = this.captureTenantGovernanceSnapshot();
-    return this.withRollback(
+    const prepared = this.withRollback(
       () =>
-        this.afterMaybePromise(
-          this.prepareTenantBookingUpdate(
-            this.cloneOrder(this.requireBookingOrder(bookingId, tenantId)),
-            command,
-            requestId,
-            null,
-            afterCommit,
-          ),
-          (prepared) => {
-            const order = this.requireBookingOrder(bookingId, tenantId);
-            const activeTask = this.driverTasks.find(
-              (task) =>
-                task.orderId === order.orderId &&
-                this.dispatchAssignments.some(
-                  (assignment) =>
-                    assignment.assignmentId === task.assignmentId &&
-                    this.isReconciledAssignmentTask(assignment, task),
-                ),
-            );
-            const task =
-              activeTask && this.isTravelRouteEdit(order, command)
-                ? this.prepareAssignedTravelRouteUpdate(
-                    activeTask,
-                    order,
-                    prepared.order,
-                  )
-                : null;
-            return project({ ...prepared, task });
-          },
+        this.prepareTenantBookingUpdate(
+          this.cloneOrder(this.requireBookingOrder(bookingId, tenantId)),
+          command,
+          requestId,
+          null,
+          afterCommit,
         ),
       () => this.restoreTenantGovernanceSnapshot(snapshot),
     );
+    return this.afterMaybePromise(prepared, (committed) => {
+      const order = this.requireBookingOrder(bookingId, tenantId);
+      const activeTask = this.driverTasks.find(
+        (task) =>
+          task.orderId === order.orderId &&
+          this.dispatchAssignments.some(
+            (assignment) =>
+              assignment.assignmentId === task.assignmentId &&
+              this.isReconciledAssignmentTask(assignment, task),
+          ),
+      );
+      const task =
+        activeTask && this.isTravelRouteEdit(order, command)
+          ? this.prepareAssignedTravelRouteUpdate(
+              activeTask,
+              order,
+              committed.order,
+            )
+          : null;
+      return this.afterMaybePromise(
+        project({ ...committed, task }),
+        (result) => {
+          if (afterCommit.length === 0) return result;
+          return (async () => {
+            for (const effect of afterCommit) await effect();
+            return result;
+          })();
+        },
+      );
+    });
   }
 
   private prepareTenantBookingUpdate(
@@ -5271,13 +5383,6 @@ export class OwnedMobilityService
       );
     }
 
-    const nextDirection = command.direction ?? order.direction ?? undefined;
-    const nextFlightNo = command.flightNo ?? order.flightNo ?? undefined;
-    this.assertBookingRules(
-      businessDispatchSubtype,
-      nextDirection,
-      nextFlightNo,
-    );
     this.requireActiveBookingServiceProduct(businessDispatchSubtype);
 
     if (command.pickupAddressId !== undefined || command.pickup) {
@@ -5326,6 +5431,9 @@ export class OwnedMobilityService
     }
 
     order.businessDispatchSubtype = businessDispatchSubtype;
+    if (businessDispatchSubtype !== originalOrder.businessDispatchSubtype) {
+      order.serviceProductCode = businessDispatchSubtype;
+    }
     order.reservationWindowStart =
       command.reservationWindowStart ?? order.reservationWindowStart;
     order.reservationWindowEnd =
@@ -5358,7 +5466,8 @@ export class OwnedMobilityService
       command.benefitReference === undefined
         ? order.benefitReference
         : this.normalizeNullableText(command.benefitReference);
-    order.direction = command.direction ?? order.direction;
+    order.direction =
+      command.direction === undefined ? order.direction : command.direction;
     order.flightNo =
       command.flightNo === undefined
         ? order.flightNo
@@ -5392,6 +5501,56 @@ export class OwnedMobilityService
       );
       order.modifiableUntil = bookingWindow.modifiableUntil;
       order.cancelableUntil = bookingWindow.cancelableUntil;
+    }
+
+    // Compare resolved, normalized values, not the presence of resent fields.
+    const routeStop = (stop: AddressPayload) => [
+      stop.address.trim(),
+      stop.addressId ?? null,
+      stop.lat ?? null,
+      stop.lng ?? null,
+      stop.placeId ?? null,
+    ];
+    const routeChanged =
+      order.businessDispatchSubtype !== originalOrder.businessDispatchSubtype ||
+      order.direction !== originalOrder.direction ||
+      JSON.stringify(routeStop(order.pickup)) !==
+        JSON.stringify(routeStop(originalOrder.pickup)) ||
+      JSON.stringify(routeStop(order.dropoff)) !==
+        JSON.stringify(routeStop(originalOrder.dropoff));
+    this.assertBookingRules(
+      businessDispatchSubtype,
+      order.direction,
+      order.flightNo,
+      routeChanged,
+    );
+    if (routeChanged) {
+      const previousSnapshot = order.spatialAudit
+        ? this.cloneSpatialAuditSnapshot(order.spatialAudit)
+        : null;
+      order.spatialAudit = null;
+      order.complianceFlags = order.complianceFlags.filter(
+        (flag) =>
+          ![
+            "service_area_legacy_text_manual_review",
+            "service_area_manual_review",
+            "service_area_serviceable",
+          ].includes(flag),
+      );
+      const spatialContext = this.resolveBookingSpatialAuditContext(order);
+      this.applyServiceAreaCreationPolicy(order, spatialContext, requestId, {
+        reason: "booking_update",
+        previousSnapshot,
+        deferAudit: true,
+      });
+      if (order.spatialAudit)
+        afterCommit.push(async () => {
+          await this.recordSpatialAuditSnapshot(
+            order,
+            spatialContext,
+            requestId,
+          );
+        });
     }
 
     const nextApprovalSnapshot =
@@ -5469,6 +5628,70 @@ export class OwnedMobilityService
       requestId,
     );
     return this.mapOrderToBooking(cancelled);
+  }
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209: `partner/bookings` only exposed
+   * create/list/get; this gives the partner ingress the same cancel path
+   * `tenant/bookings` already has, plus the partner-ownership check so a
+   * partner identity cannot cancel another partner's booking.
+   *
+   * The ownership check runs unconditionally, before the idempotency key is
+   * ever consulted, so an idempotency key cannot be used to replay a cancel
+   * against a booking the presented identity does not own. When an
+   * `Idempotency-Key` is presented, the same key/actor/path/payload (03
+   * API error contracts §3.2.6) replays the original result instead of
+   * re-running `cancelOwnedOrder`, so a lost-response retry does not hit the
+   * already-cancelled 409 for a booking the caller never actually heard
+   * back about.
+   */
+  async cancelPartnerBooking(
+    tenantId: string,
+    bookingId: string,
+    command: CancelOwnedOrderCommand,
+    identity: BootstrapRequestIdentity | null | undefined,
+    requestId?: string,
+    idempotencyKeyHeader?: string,
+  ): Promise<BookingRecord> {
+    this.assertNonBlank(tenantId, "tenantId");
+    await this.resolvePersistedTenantBooking(tenantId, bookingId, identity);
+    const order = this.requireBookingOrder(bookingId, tenantId);
+    this.assertPartnerCancelOwnership(identity, order);
+    const resolvedKey = idempotencyKeyHeader?.trim() || undefined;
+    if (!resolvedKey) {
+      const cancelled = await this.cancelOwnedOrder(
+        order.orderId,
+        command,
+        requestId,
+      );
+      return this.mapOrderToBooking(cancelled);
+    }
+
+    const idempotencyService = this.getIdempotencyService();
+    // IdempotencyRepository indexes scope/key; actorId metadata alone does
+    // not isolate an authorized partner key from the owning passenger.
+    const result = await idempotencyService.execute<BookingRecord>({
+      scope: `partner_bookings:cancel:${order.orderId}:${identity?.actorId ?? ""}`,
+      idempotencyKey: resolvedKey,
+      tenantId,
+      actorId: identity?.actorId ?? null,
+      requestPath: `/partner/bookings/${bookingId}/cancel`,
+      required: false,
+      payload: {
+        tenantId,
+        bookingId,
+        reason: command.reason ?? null,
+      },
+      execute: async () => {
+        const cancelled = await this.cancelOwnedOrder(
+          order.orderId,
+          command,
+          requestId,
+        );
+        return { data: this.mapOrderToBooking(cancelled), statusCode: 200 };
+      },
+    });
+    return result.data;
   }
 
   applyManualFareOverride(
@@ -7733,8 +7956,46 @@ export class OwnedMobilityService
       cancellationPolicy?: "account_passenger";
       systemBypassCancelableCheck?: boolean;
     },
-  ) {
+  ): Promise<OwnedOrderRecord>;
+  /**
+   * Variant for a caller that already holds an outer transaction (SD
+   * §7.5/VOICE-R03-CONFIRM-TX-DISPATCH-20261210: voice confirmation's
+   * `voice.session FOR UPDATE` lock). `verifyAggregatePrecondition` runs
+   * against the row this call just locked `FOR UPDATE`, before any
+   * cancellation mutation is prepared -- not against a separate, unlocked
+   * read taken before the lock, which is a stale-read race (the order can
+   * change between that read and this lock). Side effects that must not run
+   * until the *outer* transaction durably commits (in-memory projection,
+   * quota release, draining `pendingWorkflowWrites`) are returned as
+   * `finalize` instead of being applied immediately -- this call only ever
+   * reaches a `SAVEPOINT`, never the real `COMMIT`.
+   */
+  async cancelOwnedOrder(
+    orderId: string,
+    command: CancelOwnedOrderCommand,
+    requestId: string | undefined,
+    options: {
+      cancellationPolicy?: "account_passenger";
+      systemBypassCancelableCheck?: boolean;
+      executor: OwnedMobilityQueryExecutor;
+      verifyAggregatePrecondition?: (order: OwnedOrderRecord) => void;
+    },
+  ): Promise<{ order: OwnedOrderRecord; finalize: () => Promise<void> }>;
+  async cancelOwnedOrder(
+    orderId: string,
+    command: CancelOwnedOrderCommand,
+    requestId?: string,
+    options?: {
+      cancellationPolicy?: "account_passenger";
+      systemBypassCancelableCheck?: boolean;
+      executor?: OwnedMobilityQueryExecutor;
+      verifyAggregatePrecondition?: (order: OwnedOrderRecord) => void;
+    },
+  ): Promise<
+    OwnedOrderRecord | { order: OwnedOrderRecord; finalize: () => Promise<void> }
+  > {
     const now = new Date().toISOString();
+    const executor = options?.executor;
     const prepare = (bundle: {
       order: OwnedOrderRecord;
       assignmentVersion?: number;
@@ -7744,6 +8005,7 @@ export class OwnedMobilityService
       dispatchJobs: DispatchJobRecord[];
     }) => {
       const order = this.cloneOrder(bundle.order);
+      options?.verifyAggregatePrecondition?.(order);
       if (order.status === "cancelled" || order.status === "completed") {
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
@@ -7862,10 +8124,16 @@ export class OwnedMobilityService
       };
     };
     const repository = this.ownedMobilityRepository;
-    if (repository?.isEnabled()) {
+    if (repository?.isEnabled() && !executor) {
       // Creation/matching can return while their workflow snapshots are still
       // being persisted. Drain them before reading and locking durable state,
       // so cancellation sees the order and no preceding upsert resurrects it.
+      // Skipped here when `executor` is set: that means the caller already
+      // holds an outer lock (voice.session FOR UPDATE), and awaiting
+      // unrelated pending writes while holding it would only hold that lock
+      // longer. `verifyAggregatePrecondition` plus the CAS version check
+      // below are the staleness guard for that path instead; the drain
+      // still happens, deferred into `finalize` after the outer commit.
       await Promise.all([...this.pendingWorkflowWrites]);
     }
     const committed = repository?.isEnabled()
@@ -7916,7 +8184,7 @@ export class OwnedMobilityService
             }
           }
           return { ...prepared, quotaRelease };
-        })
+        }, executor)
       : {
           ...prepare({
             order: this.requireOrder(orderId),
@@ -7940,105 +8208,131 @@ export class OwnedMobilityService
       traceLogs,
       consumerNotificationOutbox,
     } = committed;
-    if (
-      repository?.isEnabled() &&
-      committed.quotaRelease &&
-      this.tenantPartnerService
-    ) {
+    // Everything from here on is the "commit after" work (SD §7.5): applying
+    // the cancellation to in-memory projections, releasing tenant quota, and
+    // publishing audit/webhook/task events. When `executor` is set this call
+    // only reached a `SAVEPOINT`, not the real `COMMIT` -- the outer
+    // transaction (voice confirmation) can still fail and roll all of this
+    // back. Run it immediately only when this call owns its own commit;
+    // otherwise hand it back as `finalize` for the caller to run once it has
+    // confirmed the outer transaction actually committed.
+    const runPostCommitWork = async () => {
       if (
-        typeof this.tenantPartnerService.applyCommittedQuotaRelease ===
-        "function"
+        repository?.isEnabled() &&
+        committed.quotaRelease &&
+        this.tenantPartnerService
       ) {
-        this.tenantPartnerService.applyCommittedQuotaRelease(
-          committed.quotaRelease,
-        );
+        if (
+          typeof this.tenantPartnerService.applyCommittedQuotaRelease ===
+          "function"
+        ) {
+          this.tenantPartnerService.applyCommittedQuotaRelease(
+            committed.quotaRelease,
+          );
+        } else if (
+          typeof this.tenantPartnerService.applyCommittedQuotaConsumption ===
+          "function"
+        ) {
+          this.tenantPartnerService.applyCommittedQuotaConsumption(
+            committed.quotaRelease,
+          );
+        } else if (typeof applyCommittedQuotaRelease === "function") {
+          applyCommittedQuotaRelease(
+            this.tenantPartnerService,
+            committed.quotaRelease,
+          );
+        }
       } else if (
-        typeof this.tenantPartnerService.applyCommittedQuotaConsumption ===
-        "function"
+        !repository?.isEnabled() &&
+        this.tenantPartnerService &&
+        order.tenantId &&
+        order.bookingId
       ) {
-        this.tenantPartnerService.applyCommittedQuotaConsumption(
-          committed.quotaRelease,
-        );
-      } else if (typeof applyCommittedQuotaRelease === "function") {
-        applyCommittedQuotaRelease(
-          this.tenantPartnerService,
-          committed.quotaRelease,
-        );
+        if (
+          typeof this.tenantPartnerService.releaseTenantQuota === "function"
+        ) {
+          await this.tenantPartnerService.releaseTenantQuota({
+            tenantId: order.tenantId,
+            bookingId: order.bookingId,
+          });
+        } else if (typeof releaseTenantQuota === "function") {
+          await releaseTenantQuota(this.tenantPartnerService, {
+            tenantId: order.tenantId,
+            bookingId: order.bookingId,
+          });
+        }
       }
-    } else if (
-      !repository?.isEnabled() &&
-      this.tenantPartnerService &&
-      order.tenantId &&
-      order.bookingId
-    ) {
-      if (typeof this.tenantPartnerService.releaseTenantQuota === "function") {
-        await this.tenantPartnerService.releaseTenantQuota({
-          tenantId: order.tenantId,
-          bookingId: order.bookingId,
-        });
-      } else if (typeof releaseTenantQuota === "function") {
-        await releaseTenantQuota(this.tenantPartnerService, {
-          tenantId: order.tenantId,
-          bookingId: order.bookingId,
-        });
+      this.applyAuthoritativeOrder(order);
+      if (assignment)
+        this.dispatchAssignments = [
+          assignment,
+          ...this.dispatchAssignments.filter(
+            (item) => item.assignmentId !== assignment.assignmentId,
+          ),
+        ];
+      if (task)
+        this.driverTasks = [
+          task,
+          ...this.driverTasks.filter((item) => item.taskId !== task.taskId),
+        ];
+      for (const job of dispatchJobs)
+        this.dispatchJobs = [
+          job,
+          ...this.dispatchJobs.filter(
+            (item) => item.dispatchJobId !== job.dispatchJobId,
+          ),
+        ];
+      this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
+      if (consumerNotificationOutbox?.length) {
+        this.consumerNotificationOutbox = [
+          ...consumerNotificationOutbox,
+          ...this.consumerNotificationOutbox,
+        ];
       }
-    }
-    this.applyAuthoritativeOrder(order);
-    if (assignment)
-      this.dispatchAssignments = [
-        assignment,
-        ...this.dispatchAssignments.filter(
-          (item) => item.assignmentId !== assignment.assignmentId,
-        ),
-      ];
-    if (task)
-      this.driverTasks = [
-        task,
-        ...this.driverTasks.filter((item) => item.taskId !== task.taskId),
-      ];
-    for (const job of dispatchJobs)
-      this.dispatchJobs = [
-        job,
-        ...this.dispatchJobs.filter(
-          (item) => item.dispatchJobId !== job.dispatchJobId,
-        ),
-      ];
-    this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
-    if (consumerNotificationOutbox?.length) {
-      this.consumerNotificationOutbox = [
-        ...consumerNotificationOutbox,
-        ...this.consumerNotificationOutbox,
-      ];
-    }
-    this.recordAudit(
-      {
-        actorId: null,
-        actorType: "tenant_admin",
-        tenantId: order.tenantId,
-        moduleName: "order",
-        actionName: "cancel_owned_order",
-        resourceType: "order",
-        resourceId: orderId,
-        newValuesSummary: {
-          status: order.status,
-          reason: order.cancelReason,
+      this.recordAudit(
+        {
+          actorId: null,
+          actorType: "tenant_admin",
+          tenantId: order.tenantId,
+          moduleName: "order",
+          actionName: "cancel_owned_order",
+          resourceType: "order",
+          resourceId: orderId,
+          newValuesSummary: {
+            status: order.status,
+            reason: order.cancelReason,
+          },
         },
-      },
-      requestId,
-    );
-    void this.publishTenantOrderWebhook(order, "order.cancelled", now, {
-      cancelledAt: order.cancelledAt,
-      cancelReason: order.cancelReason,
-    });
-    if (task) {
-      void this.ownedMobilityTaskEventsService.publishTaskCancelled(
-        task,
-        order,
         requestId,
       );
+      void this.publishTenantOrderWebhook(order, "order.cancelled", now, {
+        cancelledAt: order.cancelledAt,
+        cancelReason: order.cancelReason,
+      });
+      if (task) {
+        void this.ownedMobilityTaskEventsService.publishTaskCancelled(
+          task,
+          order,
+          requestId,
+        );
+      }
+      void this.publishLatestDispatchJobUpdate(order.orderId, requestId);
+    };
+    if (!executor) {
+      await runPostCommitWork();
+      return this.cloneOrder(order);
     }
-    void this.publishLatestDispatchJobUpdate(order.orderId, requestId);
-    return this.cloneOrder(order);
+    return {
+      order: this.cloneOrder(order),
+      finalize: async () => {
+        // Deferred from the pre-transaction drain above for the same reason:
+        // it must not run while the caller's outer lock is still held.
+        await Promise.all([...this.pendingWorkflowWrites]).catch(
+          () => undefined,
+        );
+        await runPostCommitWork();
+      },
+    };
   }
 
   /**
@@ -12551,7 +12845,21 @@ export class OwnedMobilityService
     >,
     direction?: "pickup" | "dropoff" | null,
     flightNo?: string | null,
+    requireAirportDirection = true,
   ) {
+    if (
+      businessDispatchSubtype === "credit_card_airport_transfer" &&
+      requireAirportDirection &&
+      direction !== "pickup" &&
+      direction !== "dropoff"
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "VALIDATION_ERROR",
+        "Airport transfer direction must be pickup or dropoff.",
+        { field: "direction" },
+      );
+    }
     if (
       businessDispatchSubtype === "credit_card_airport_transfer" &&
       direction === "pickup" &&
@@ -16358,8 +16666,17 @@ export class OwnedMobilityService
     order: OwnedOrderRecord,
     context: SpatialAuditContext,
     requestId?: string,
+    options?: {
+      reason: OwnedOrderSpatialAuditReason;
+      previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null;
+      deferAudit?: boolean;
+    },
   ): void {
-    const resolution = this.resolveServiceAreaGate(order);
+    const evaluationAt =
+      options?.reason === "booking_update"
+        ? new Date().toISOString()
+        : undefined;
+    const resolution = this.resolveServiceAreaGate(order, evaluationAt);
     if (!resolution) {
       return;
     }
@@ -16368,8 +16685,12 @@ export class OwnedMobilityService
       order,
       resolution,
       context,
+      options?.reason,
+      options?.previousSnapshot,
+      evaluationAt,
     );
-    this.recordSpatialAuditSnapshot(order, context, requestId);
+    if (!options?.deferAudit)
+      this.recordSpatialAuditSnapshot(order, context, requestId);
 
     const { evaluation, missingItems } = resolution;
     if (missingItems.length > 0) {
@@ -16446,18 +16767,31 @@ export class OwnedMobilityService
 
   private resolveServiceAreaGate(
     order: OwnedOrderRecord,
+    evaluationAt?: string,
   ): ServiceAreaGateResolution | null {
-    if (order.spatialAudit) {
-      return this.resolveServiceAreaGateFromSnapshot(order.spatialAudit);
-    }
-
-    if (!this.serviceAreaService) {
-      return null;
-    }
-
     const serviceProductType = this.resolveServiceProductCodeForOrder(order);
     const pickup = this.toServiceAreaPoint(order.pickup);
     const dropoff = this.toServiceAreaPoint(order.dropoff);
+    const direction = order.direction;
+    if (
+      serviceProductType === "credit_card_airport_transfer" &&
+      direction !== "pickup" &&
+      direction !== "dropoff"
+    ) {
+      // Persisted legacy records stay readable. Missing declared intent is a
+      // non-overridable dispatch block, never an inferred or generic success.
+      return {
+        serviceProductType,
+        pickup,
+        dropoff,
+        missingItems: ["airport_transfer_direction"],
+        evaluation: null,
+      };
+    }
+    if (order.spatialAudit) {
+      return this.resolveServiceAreaGateFromSnapshot(order.spatialAudit);
+    }
+    if (!this.serviceAreaService) return null;
     const missingItems = [
       ...(pickup ? [] : ["pickup_coordinates"]),
       ...(dropoff ? [] : ["dropoff_coordinates"]),
@@ -16484,19 +16818,20 @@ export class OwnedMobilityService
     }
 
     const evaluation =
-      serviceProductType === "credit_card_airport_transfer" && dropoff
+      serviceProductType === "credit_card_airport_transfer" &&
+      dropoff &&
+      (direction === "pickup" || direction === "dropoff")
         ? this.serviceAreaService.evaluateAirportTransferRoute({
             pickup,
             dropoff,
-            // The shared evaluator validates direction at runtime as well.
-            direction: order.direction as "pickup" | "dropoff",
-            requestedAt: order.createdAt,
+            direction,
+            requestedAt: evaluationAt ?? order.createdAt,
           })
         : this.serviceAreaService.evaluate({
             serviceProductType,
             pickup,
             ...(dropoff ? { dropoff } : {}),
-            requestedAt: order.createdAt,
+            requestedAt: evaluationAt ?? order.createdAt,
           });
 
     return {
@@ -16531,17 +16866,29 @@ export class OwnedMobilityService
     order: OwnedOrderRecord,
     resolution: ServiceAreaGateResolution,
     context: SpatialAuditContext,
+    reason: OwnedOrderSpatialAuditReason = "booking_creation",
+    previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null,
+    evaluationAt?: string,
   ): OwnedOrderSpatialAuditSnapshot {
     const evaluation = resolution.evaluation
       ? this.cloneServiceAreaEvaluation(resolution.evaluation)
       : null;
     const decision = evaluation?.decision ?? "manual_review";
+    const previousSnapshots = (previousSnapshot?.previousSnapshots ?? []).map(
+      (snapshot) => this.cloneSpatialAuditSnapshot(snapshot),
+    );
+    if (previousSnapshot) {
+      const previous = this.cloneSpatialAuditSnapshot(previousSnapshot);
+      delete previous.previousSnapshots;
+      previousSnapshots.push(previous);
+    }
 
     return {
       snapshotId: randomUUID(),
       snapshotVersion: 1,
-      capturedAt: new Date().toISOString(),
-      capturedReason: "booking_creation",
+      capturedAt: evaluationAt ?? new Date().toISOString(),
+      capturedReason: reason,
+      ...(previousSnapshots.length > 0 ? { previousSnapshots } : {}),
       actorId: context.actorId,
       actorType: context.actorType,
       surface: context.surface,
@@ -16645,11 +16992,19 @@ export class OwnedMobilityService
         actorType: context.actorType,
         tenantId: order.tenantId,
         moduleName: "order",
-        actionName: "order.spatial_audit.snapshot_created",
+        actionName:
+          order.spatialAudit.capturedReason === "booking_update"
+            ? "order.spatial_audit.snapshot_updated"
+            : "order.spatial_audit.snapshot_created",
         resourceType: "order",
         resourceId: order.orderId,
         newValuesSummary: {
           snapshotId: order.spatialAudit.snapshotId,
+          capturedReason: order.spatialAudit.capturedReason,
+          previousSnapshotIds:
+            order.spatialAudit.previousSnapshots?.map(
+              (snapshot) => snapshot.snapshotId,
+            ) ?? [],
           decision: order.spatialAudit.decision,
           surface: order.spatialAudit.surface,
           serviceProductType: order.spatialAudit.serviceProductType,
@@ -16690,8 +17045,9 @@ export class OwnedMobilityService
 
     const { evaluation, missingItems, serviceProductType } = resolution;
     const missingCoordinates = missingItems.length > 0;
+    const missingIntent = missingItems.includes("airport_transfer_direction");
     const decision = evaluation?.decision ?? "manual_review";
-    const blocked = decision === "not_serviceable";
+    const blocked = missingIntent || decision === "not_serviceable";
     const reviewRequired =
       !blocked && (missingCoordinates || decision === "manual_review");
     const state: ComplianceGateState = blocked
@@ -16722,8 +17078,9 @@ export class OwnedMobilityService
             : "submitted",
       evidenceRefs,
       missingItems,
-      nextAction:
-        state === "clear"
+      nextAction: missingIntent
+        ? "Declare pickup or dropoff on this airport booking before dispatch."
+        : state === "clear"
           ? "Pickup and dropoff coordinates are serviceable for the selected service product."
           : blocked
             ? this.resolveServiceAreaMessage(
@@ -16737,8 +17094,11 @@ export class OwnedMobilityService
                   "Ops must review this stop policy before dispatch.",
                 ),
       reviewerLabel: state === "clear" ? null : "ops dispatch / service area",
-      overrideAllowed: state !== "clear",
-      overrideActors: state === "clear" ? [] : ["ops_user", "platform_admin"],
+      overrideAllowed: !missingIntent && state !== "clear",
+      overrideActors:
+        missingIntent || state === "clear"
+          ? []
+          : ["ops_user", "platform_admin"],
       impacts: [
         {
           stage: "dispatch",
@@ -16856,6 +17216,13 @@ export class OwnedMobilityService
   ): OwnedOrderSpatialAuditSnapshot {
     return {
       ...snapshot,
+      ...(snapshot.previousSnapshots
+        ? {
+            previousSnapshots: snapshot.previousSnapshots.map((previous) =>
+              this.cloneSpatialAuditSnapshot(previous),
+            ),
+          }
+        : {}),
       stops: snapshot.stops.map((stop) => ({
         ...stop,
         location: stop.location ? { ...stop.location } : null,
@@ -17799,6 +18166,39 @@ export class OwnedMobilityService
     }
 
     if (mismatch) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "PARTNER_SCOPE_MISMATCH",
+        "Partner API key or referral passenger cannot access resources of another entry, tenant, or passenger.",
+      );
+    }
+  }
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209 (R4): assertPartnerOrderIdentityAsync only
+   * compares the passenger subject when *both* the identity and the order
+   * carry a passengerId, so an order with no recorded owner (every order
+   * created before the create-time stamp above, or by any other path that
+   * never set passenger.passengerId) passes that check for any
+   * referral_passenger sharing the same entry/program/tenant -- letting one
+   * passenger cancel another passenger's booking. Cancel is destructive, so
+   * an owner-less order fails closed here instead of trusting partner/entry
+   * scope alone; a partner_api_key identity (the partner's own backend
+   * credential, not a single end-user) is unaffected.
+   */
+  private assertPartnerCancelOwnership(
+    identity: BootstrapRequestIdentity | null | undefined,
+    order: OwnedOrderRecord,
+  ) {
+    if (
+      !identity ||
+      identity.realm !== "partner" ||
+      identity.actorType !== "referral_passenger"
+    ) {
+      return;
+    }
+    const passengerId = identity.drtsPassengerId ?? identity.actorId;
+    if (!passengerId || order.passenger?.passengerId !== passengerId) {
       throw new ApiRequestError(
         HttpStatus.FORBIDDEN,
         "PARTNER_SCOPE_MISMATCH",
