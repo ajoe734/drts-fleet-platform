@@ -67,8 +67,8 @@ async function resolvePartnerEmbedSession(
 
 /** Same read/validation shape as lib/partner-booking-read-model.ts's
  * loadPartnerBookingRecord, extended to resolve its session from either the
- * HttpOnly embed-session cookie this app controls or a single-use
- * issuerSession, and to hand the resulting accessToken back so a "use
+ * fresh single-use issuerSession, or the HttpOnly embed-session cookie
+ * on navigation without a new signed ingress, and to hand the resulting accessToken back so a "use
  * server" cancel action on the same page can reuse it (and persist it to
  * the cookie) instead of minting its own handoff. */
 export async function loadPartnerEmbedBookingRecord(

@@ -5557,6 +5557,8 @@ export class OwnedMobilityService
     }
 
     const idempotencyService = this.getIdempotencyService();
+    // IdempotencyRepository indexes scope/key; actorId metadata alone does
+    // not isolate an authorized partner key from the owning passenger.
     const result = await idempotencyService.execute<BookingRecord>({
       scope: `partner_bookings:cancel:${order.orderId}:${identity?.actorId ?? ""}`,
       idempotencyKey: resolvedKey,
