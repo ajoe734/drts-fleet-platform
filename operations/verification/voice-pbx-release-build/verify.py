@@ -248,7 +248,8 @@ def verify(stage, snapshot, library_dirs):
     key_linkage = []
     for consumer, provider, symbols in (
             (websocket, daemon, {"ast_timer_open"}),
-            (timing, daemon, {"ast_register_timing_interface", "ast_unregister_timing_interface"}),
+            # timing.h expands the registration macro to the underscored ELF symbol.
+            (timing, daemon, {"_ast_register_timing_interface", "ast_unregister_timing_interface"}),
             (res_pjproject, pj, {"pj_init"}),
             (res_pjsip, pj, {"pj_get_version", "pjsip_endpt_create"}),
             (res_srtp, srtp, {"srtp_init", "srtp_protect"})):

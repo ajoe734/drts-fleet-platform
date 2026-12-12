@@ -204,6 +204,10 @@ class RealStagedPackageTests(unittest.TestCase):
         self.reject_edit(self.moddir / "res_timing_timerfd.so", b"timerfd_create\x00",
                          b"missing_create\x00", "Missing Linux timerfd linkage")
 
+    def test_missing_timing_registration_import(self):
+        self.reject_edit(self.moddir / "res_timing_timerfd.so", b"_ast_register_timing_interface\x00",
+                         b"_bad_register_timing_interface\x00", "Missing key linked symbol: _ast_register_timing_interface")
+
     def test_wrong_elf_machine(self):
         self.reject_edit(self.moddir / "chan_pjsip.so", b"\x03\x00\x3e\x00\x01\x00\x00\x00",
                          b"\x03\x00\xb7\x00\x01\x00\x00\x00", "ELF ABI mismatch")
