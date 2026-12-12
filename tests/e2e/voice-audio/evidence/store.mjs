@@ -47,6 +47,7 @@ export function verifyArtifactBytes(reference, bytes) {
 
 const samplesPerMs = ASTERISK_WAV_SAMPLE_RATE / 1_000;
 const pcmuSaturation = 32_124;
+const pcmFullScale = 32_768;
 const frameBytes = 20 * samplesPerMs * ASTERISK_WAV_SAMPLE_BYTES;
 // Match the live-provider ARI loopback observer's non-silent frame threshold.
 const audibleFrameRms = 0.01;
@@ -77,7 +78,7 @@ function pcmStats(pcm) {
   const centeredEnergy = Math.max(0, sumSquares - sum * mean);
   return {
     audible: maximum - minimum >= 8,
-    normalizedAcRms: Math.sqrt(centeredEnergy / count) / 32_768,
+    normalizedAcRms: Math.sqrt(centeredEnergy / count) / pcmFullScale,
     silentSamples,
     clippedSamples,
     mean,
@@ -85,23 +86,24 @@ function pcmStats(pcm) {
   };
 }
 
-function unpaddedPcm(pcm) {
+function trimQuietPcmEdges(pcm) {
+  // A span below this peak cannot meet the audible-frame RMS threshold.
+  const quietPeak = audibleFrameRms * pcmFullScale;
   let start = 0;
   let end = pcm.length;
-  while (start < end && pcm.readInt16LE(start) === 0) {
+  while (start < end && Math.abs(pcm.readInt16LE(start)) < quietPeak) {
     start += ASTERISK_WAV_SAMPLE_BYTES;
   }
   while (
     end > start &&
-    pcm.readInt16LE(end - ASTERISK_WAV_SAMPLE_BYTES) === 0
+    Math.abs(pcm.readInt16LE(end - ASTERISK_WAV_SAMPLE_BYTES)) < quietPeak
   ) {
     end -= ASTERISK_WAV_SAMPLE_BYTES;
   }
   return pcm.subarray(start, end);
 }
 
-function containsReadbackReplay(playback, reply) {
-  const utterance = unpaddedPcm(reply);
+function containsReadbackReplay(playback, utterance) {
   if (utterance.length > playback.length) return false;
   const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
   const sampleCount = utterance.length / sampleBytes;
@@ -343,8 +345,10 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
     evidenceSha256,
     expectedSha256,
   } of confirmationChecks) {
+    const utterance = caller && trimQuietPcmEdges(caller);
+    check(utterance?.length, "artifact", "silent_confirmation_utterance_wav");
     check(
-      caller && assistant && !containsReadbackReplay(assistant, caller),
+      assistant && !containsReadbackReplay(assistant, utterance),
       "artifact",
       "echoed_confirmation_readback",
     );

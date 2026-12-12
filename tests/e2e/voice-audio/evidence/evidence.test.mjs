@@ -863,6 +863,7 @@ function reconnectFixture(readyMs) {
 for (const [label, readyMs] of [
   ["fresh caller ingress", 50],
   ["caller ingress queued during disconnect", 81],
+  ["a prior disconnect at the same clock tick before readiness", 45],
 ]) {
   test(`provider credit accepts ${label} after reconnect`, async () => {
     const { bundle, pins } = reconnectFixture(readyMs);
@@ -875,6 +876,30 @@ for (const [label, readyMs] of [
 }
 
 for (const [label, mutate, code] of [
+  [
+    "a new session marked ready before the prior session disconnected",
+    ({ observed, delivery }) => {
+      const disconnect = observed.provider.events.find(
+        ({ kind }) => kind === "disconnected",
+      );
+      disconnect.atMs = 70;
+      delivery.callerInput.workerIngressStartedMs = 65;
+      observed.provider.events.sort((left, right) => left.atMs - right.atMs);
+      bindInputDelivery(observed, delivery);
+    },
+    "overlapping_provider_sessions",
+  ],
+  [
+    "readiness listed before disconnect at the same clock tick",
+    ({ observed }) => {
+      const events = observed.provider.events;
+      const index = events.findIndex(({ kind }) => kind === "disconnected");
+      const [disconnect, ready] = events.slice(index, index + 2);
+      ready.atMs = disconnect.atMs;
+      events.splice(index, 2, ready, disconnect);
+    },
+    "overlapping_provider_sessions",
+  ],
   [
     "a reconnect commit that cites the old session's actual delivery",
     ({ observed, delivery, oldDelivery, commit }) => {
@@ -1733,6 +1758,29 @@ for (const [name, mutate, code] of [
     },
     "silent_confirmation_utterance_wav",
   ],
+  [
+    "a confirmation utterance containing only quiet PCMU samples",
+    (media, confirmation) => {
+      const callerWav = Buffer.from(artifactBytes.get(media.caller.wav.uri));
+      const start =
+        44 +
+        (confirmation.utteranceStartedMs - media.callerCaptureStartedMs) * 16;
+      const end =
+        44 +
+        (confirmation.utteranceEndedMs - media.callerCaptureStartedMs) * 16;
+      for (let offset = start; offset < end; offset += 2) {
+        callerWav.writeInt16LE(offset % 4 === 0 ? 24 : -24, offset);
+      }
+      media.caller.wav = artifact(callerWav);
+      confirmation.utterancePcmSha256 = trackPcmDigest(
+        media,
+        "caller",
+        confirmation.utteranceStartedMs,
+        confirmation.utteranceEndedMs,
+      );
+    },
+    "silent_confirmation_utterance_wav",
+  ],
 ]) {
   test(`artifact verification rejects ${name}`, async () => {
     const { bundle, pins } = example();
@@ -1746,12 +1794,21 @@ for (const [name, mutate, code] of [
   });
 }
 
-for (const [label, offsetMs, copiedMs, gain, paddingMs] of [
+for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
   ["an exact readback replay", 0, 20, 1, 0],
   ["a zero-padded readback replay", 0, 20, 1, 12],
   ["a truncated readback replay", 1, 18, 1, 0],
   ["a half-gain readback replay", 0, 20, 0.5, 0],
   ["an attenuated, padded subsegment from earlier in playback", -9, 8, 0.4, 8],
+  [
+    "a half-gain readback replay followed by quiet PCMU samples",
+    0,
+    20,
+    0.5,
+    12,
+    8,
+  ],
+  ["an exact readback replay followed by quiet PCMU samples", 0, 20, 1, 14, -8],
 ]) {
   test(`artifact verification rejects ${label} as confirmation`, async () => {
     const { bundle, pins } = example();
@@ -1784,10 +1841,18 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs] of [
         to + offset,
       );
     }
-    callerWav.fill(0, to + copiedMs * 16, to + (copiedMs + paddingMs) * 16);
+    for (
+      let offset = copiedMs * 16;
+      offset < (copiedMs + paddingMs) * 16;
+      offset += 2
+    ) {
+      callerWav.writeInt16LE(paddingSample, to + offset);
+    }
     media.caller.wav = artifact(callerWav);
-    media.caller.silencePpm +=
-      (paddingMs * 1_000_000) / media.caller.durationMs;
+    if (paddingSample === 0) {
+      media.caller.silencePpm +=
+        (paddingMs * 1_000_000) / media.caller.durationMs;
+    }
     confirmation.utteranceEndedMs =
       confirmation.utteranceStartedMs + copiedMs + paddingMs;
     confirmation.utterancePcmSha256 = trackPcmDigest(

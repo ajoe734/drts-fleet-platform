@@ -364,6 +364,7 @@ function validateProvider(observed, durationMs, path) {
   const deliveries = new Map();
   const toolTurns = new Map();
   const responses = new Map();
+  let activeSessionIdHash;
   let lastProviderCloseMs = 0;
   for (const [index, event] of provider.events.entries()) {
     const {
@@ -408,13 +409,15 @@ function validateProvider(observed, durationMs, path) {
     const response = responses.get(responseKey);
     if (kind === "session_created") {
       check(!prior, path, "duplicate_provider_session");
+      // The Worker routes caller frames to a single active duplex transport.
+      check(!activeSessionIdHash, path, "overlapping_provider_sessions");
+      activeSessionIdHash = sessionIdHash;
       sessions.set(sessionIdHash, {
-        closed: false,
         ingressNotBeforeMs: lastProviderCloseMs,
       });
     } else {
       check(
-        prior && !prior.closed,
+        sessionIdHash === activeSessionIdHash,
         path,
         "provider_event_without_active_session",
       );
@@ -472,7 +475,7 @@ function validateProvider(observed, durationMs, path) {
           break;
         case "disconnected":
         case "session_closed":
-          prior.closed = true;
+          activeSessionIdHash = undefined;
           lastProviderCloseMs = atMs;
           break;
         default:
@@ -507,7 +510,7 @@ function validateProvider(observed, durationMs, path) {
     }
   }
   check(
-    [...sessions.values()].every((session) => session.closed) &&
+    !activeSessionIdHash &&
       usage.providerSessions === sessions.size &&
       usage.inputAudioMs > 0 &&
       usage.outputAudioMs > 0,
