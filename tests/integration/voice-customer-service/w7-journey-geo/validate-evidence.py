@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check traceability, optionally verify hosted component results (never full VA pass)."""
 import argparse
+import fnmatch
 import hashlib
 import json
 from pathlib import Path
@@ -29,6 +30,7 @@ def require(condition, message):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path)
+    parser.add_argument("--expected-files", type=Path)
     parser.add_argument("--readbacks", type=Path)
     parser.add_argument("--checkout-sha")
     parser.add_argument("--run-id")
@@ -58,10 +60,10 @@ def main():
         require(bool(row["tests"]) == bool(row["assertions"]), "Assertions need an executable probe")
     require(linked == set(titles), "Unindexed probes")
     print("Index valid: 37 exact specification rows, 20 exact probe titles; no hosted credit from this check.")
-    hosted_args = [args.results, args.readbacks, args.checkout_sha, args.run_id]
+    hosted_args = [args.results, args.readbacks, args.checkout_sha, args.run_id, args.expected_files]
     if not any(hosted_args):
         return
-    require(all(hosted_args), "Supply --results, --readbacks, --checkout-sha and --run-id together")
+    require(all(hosted_args), "Supply --results, --readbacks, --checkout-sha, --run-id and --expected-files together")
     require(re.fullmatch(r"[0-9a-f]{40}", args.checkout_sha), "Expected full checkout SHA")
     report = json.loads(args.results.read_text())
     back = json.loads(args.readbacks.read_text())
@@ -72,7 +74,21 @@ def main():
     for path in [TEST, HERE / "postgres-harness.ts"]:
         content = subprocess.check_output(["git", "show", f"{args.checkout_sha}:{path.relative_to(ROOT)}"], cwd=ROOT)
         require(content == path.read_bytes(), f"Hosted/current source mismatch: {path.name}")
+    metadata = back["databaseMetadata"]
+    require(str(metadata["postgres_version"]).startswith("16."), "Expected PostgreSQL 16")
+    require("POSTGIS=" in metadata["postgis_version"], "Expected active PostGIS extension")
+    expected_files = args.expected_files.read_text().splitlines()
+    tree_files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", args.checkout_sha, "tests/integration/voice-customer-service/"], cwd=ROOT, text=True).splitlines()
+    expected_glob = {p for p in tree_files if fnmatch.fnmatchcase(p, "tests/integration/voice-customer-service/*r03-*.integration.test.ts") and p.count("/") == 3}
+    require(len(expected_files) == len(set(expected_files)) and set(expected_files) == expected_glob, "R03 glob files missing/duplicate/excluded")
     suites = report["testResults"]
+    actual_files = []
+    for suite in suites:
+        matches = [path for path in expected_files if suite["name"] == path or suite["name"].endswith("/" + path)]
+        require(len(matches) == 1, "Unexpected/missing R03 suite file")
+        require(suite["status"] == "passed" and suite["assertionResults"], "Failed/empty R03 suite")
+        actual_files.extend(matches)
+    require(len(actual_files) == len(expected_files) and set(actual_files) == set(expected_files), "R03 result file set mismatch")
     assertions = [a for suite in suites for a in suite["assertionResults"]]
     require(report.get("success") is True and assertions, "Hosted report failed/empty")
     require(all(a["status"] == "passed" for a in assertions), "Hosted report has failed/skipped/pending/todo cases")

@@ -1,6 +1,6 @@
 {
   "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
-  "observed_at": "2026-12-12T00:39:00Z",
+  "observed_at": "2026-12-12T00:44:00Z",
   "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
   "baseline_source_sha256": {
     "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
@@ -102,12 +102,35 @@
       "3783": "c46350998d9318752b531acbf0a2521da6f6682e",
       "3794": "eb5fb4f8eca7eb65a1edd2f758e65c0b926a58d7"
     },
-    "limits": "No hosted pass yet. Does not include the new selective-cancellation probe. Keep this queued SHA unchanged until its result is read."
+    "limits": "Draft PR events are owner checkpoints: candidate job will set run_full_ci=false, so this queued PR event is NOT a pending PG run. Preserve its original SHA; use the explicit workflow_dispatch below."
   },
   "required_acceptance": {
     "case_indexed_hosted_postgis_component_evidence": "pending: no hosted results/readbacks for W7; matrix explicitly preserves partial and missing obligations",
     "independent_candidate_review_ci_and_dev_merge": "pending: original draft PR #3817, no candidate handoff/review/merge yet"
   },
   "schema_boundary": "Isolated database uses official V0011/V0056 runtime columns, V0014/V0031 and V0086..V0147 curated voice migrations, V0036 geofence and V0145 knowledge; not the full migration-chain rollout. See postgres-harness.ts for exact order and V0056 slice.",
-  "verification_policy": "JSON reporter final status is authoritative; afterEach readback status may be provisional. Require matching checkout and exact probe titles with nonempty readbacks. No full-case/D2/D3/F4 promotion."
+  "verification_policy": "JSON reporter final status is authoritative; afterEach readback status may be provisional. Require matching checkout and exact probe titles with nonempty readbacks. No full-case/D2/D3/F4 promotion.",
+  "active_hosted_dispatch": {
+    "branch": "codex/voice-w7-pg-evidence-r2-20261212",
+    "checkout_and_workflow_sha": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+    "parents": [
+      "9de025c2f5909cb3a608529091b7bcef34521c1f",
+      "9834230c966ca0867fb25dad534d6b7577b27477"
+    ],
+    "run_id": 48907673101,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101",
+    "event": "workflow_dispatch",
+    "status": "queued",
+    "integration_job_id": null,
+    "artifact_id": null,
+    "exit_status": null,
+    "w7_probe_count": 20,
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "8a7404e67b843fab78e508d4d78eb043ee7c621b00f49ff0c1482e2e1d1e7e31",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "c63cd32109d17f67dd29f34aa6fee836cd5f9d53a8cf36ac372de53da8a0e9db"
+    },
+    "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r2-20261212 -f ref=eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+    "selection": "Unchanged #3783 R03 glob/no-skip gate runs every matching file; full integration workflow, no failed suite exclusions.",
+    "scope": "Isolated hosted PostGIS component execution only; preserve original draft #3817 and #3819. This evidence branch is not an owner/reviewer candidate."
+  }
 }

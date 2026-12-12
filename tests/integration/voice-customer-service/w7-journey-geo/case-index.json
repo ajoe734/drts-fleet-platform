@@ -580,7 +580,7 @@
       "assertions": [
         "Remove front/set rear stores only rear clue at resolutionVersion=2; stale CAS rejected without overwriting row; only same-task proposal invalidates."
       ],
-      "limits": "Schema stores current_clues only; no durable removed-clue history or durable rejection log is demonstrated. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "No concurrent fault test proves clue mutation and proposal invalidation atomicity: VoiceLocationService currently calls upsertLocationTask then invalidateProposalsForTask separately. Schema stores current_clues only; no durable removed-clue history or durable rejection log is demonstrated. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "hosted_pending",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -743,7 +743,7 @@
   "status_definitions": {
     "not_run": "No hosted pass credited to this written case; tests/assertions describe implementation, not an executed result.",
     "partial_existing_evidence": "Only explicitly named historical assertions have hosted evidence; no full written-case pass.",
-    "hosted_pending": "New source probe awaits matching hosted JSON results and independent readbacks. Historical composition 9de025c contains 19 probes; selective cancellation was added afterward.",
+    "hosted_pending": "New probe awaits matching final JSON results and independent readbacks in workflow_dispatch run 48907673101 at eeb518fdbf633d72ae4c8ed723b2d59e6499a643 (20 probes). No pass is inferred from queued status.",
     "not_implemented": "No valid real-domain PG probe for this obligation; concrete missing boundary stated in limits."
   },
   "provenance_path": "hosted-evidence.json",
