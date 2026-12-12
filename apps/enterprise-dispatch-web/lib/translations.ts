@@ -274,8 +274,19 @@ const en = {
   "submitted.summary.status": "Backend status",
   "submitted.summary.source": "Producer source",
   "submitted.summary.backendProof": "Backend write confirmed",
-  "submitted.summary.missingBackend":
-    "No backend booking proof is present. Return to review and submit again instead of treating this as a completed booking.",
+  "submitted.status.active": "Active booking",
+  "submitted.status.unconfirmed": "Booking unconfirmed",
+  "submitted.status.missingId":
+    "No booking ID was provided. Check My bookings for your request.",
+  "submitted.status.readUnavailable":
+    "Booking details are temporarily unavailable. Refresh to check the latest status.",
+  "submitted.approval.not_required": "No approval required",
+  "submitted.approval.pending": "Awaiting approval",
+  "submitted.approval.approved": "Approved",
+  "submitted.approval.rejected": "Approval rejected",
+  "submitted.approval.blocked": "Blocked by approval policy",
+  "submitted.approval.cancelled_by_re_evaluation":
+    "Approval cancelled after reevaluation",
   "submitted.summary.estimatedResult":
     "Wait for manager approval before booking detail is created",
   "submitted.pending": "View pending approval state",
@@ -1105,8 +1116,17 @@ const zh: Record<TranslationKey, string> = {
   "submitted.summary.status": "後端狀態",
   "submitted.summary.source": "生產來源",
   "submitted.summary.backendProof": "後端寫入已確認",
-  "submitted.summary.missingBackend":
-    "目前沒有後端 booking 證明；請回到確認頁重新送出，不要把這頁當成已完成預約。",
+  "submitted.status.active": "有效預約",
+  "submitted.status.unconfirmed": "預約尚未確認",
+  "submitted.status.missingId": "未提供預約編號。請到我的預約查詢。",
+  "submitted.status.readUnavailable":
+    "暫時無法取得預約詳情。請重新整理以查看最新狀態。",
+  "submitted.approval.not_required": "無須審批",
+  "submitted.approval.pending": "待審批",
+  "submitted.approval.approved": "已核准",
+  "submitted.approval.rejected": "審批遭拒",
+  "submitted.approval.blocked": "審批政策阻擋",
+  "submitted.approval.cancelled_by_re_evaluation": "重新評估後取消審批",
   "submitted.summary.estimatedResult": "等待主管審批後建立 booking detail",
   "submitted.pending": "查看待審批狀態",
   "submitted.bookings": "前往我的預約",

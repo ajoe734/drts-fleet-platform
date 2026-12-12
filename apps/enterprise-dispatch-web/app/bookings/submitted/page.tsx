@@ -90,27 +90,28 @@ export default async function SubmittedBookingPage({
     }
   }
 
-  const hasBackendProof = Boolean(
-    booking && booking.bookingId && booking.orderId,
-  );
-  const canonicalStatus = booking
-    ? (booking.orderStatus ?? booking.status)
-    : lookupErrorState === "not-found"
-      ? "not_found"
-      : lookupErrorState === "missing-id"
-        ? "missing_booking_id"
-        : (lookupErrorState ?? "unavailable");
-  const canonicalSource = booking
-    ? (booking.businessDispatchSubtype ?? booking.serviceBucket)
-    : "backend response required";
+  const hasBackendProof = booking !== null;
+  const canonicalStatus = booking?.orderStatus ?? booking?.status;
+  const statusLabel =
+    canonicalStatus === "active"
+      ? tr("submitted.status.active")
+      : canonicalStatus
+        ? tr(`status.order.${canonicalStatus}`)
+        : tr("submitted.status.unconfirmed");
+  const approvalState = booking?.approvalState;
+  const approvalLabel = approvalState
+    ? tr(`submitted.approval.${approvalState}`)
+    : "—";
+  const canonicalSource =
+    booking?.businessDispatchSubtype ?? booking?.serviceBucket ?? "—";
   const passengerSummary = booking
     ? `${booking.passenger.name} · ${booking.bookedBy?.name ?? booking.passenger.name}`
     : "—";
   const contactSummary = booking
     ? (booking.onsiteContact?.phone ?? booking.passenger.phone ?? "—")
     : "—";
-  const costCenterSummary = booking ? (booking.costCenter?.trim() || "—") : "—";
-  const notesSummary = booking ? (booking.notes?.trim() || "—") : "—";
+  const costCenterSummary = booking?.costCenter?.trim() || "—";
+  const notesSummary = booking?.notes?.trim() || "—";
 
   const effectiveBookingId = booking?.bookingId ?? requestedBookingId;
   const refreshHref = effectiveBookingId
@@ -143,32 +144,13 @@ export default async function SubmittedBookingPage({
               ? tr("submitted.title")
               : lookupErrorState === "not-found"
                 ? tr("bookingLifecycle.detail.notFound.title")
-                : tr("submitted.pending")}
+                : tr("submitted.status.unconfirmed")}
           </h1>
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 7,
-              marginBottom: 4,
-            }}
-          >
-            <EPill t={t} tone={hasBackendProof ? "success" : "warn"} dot>
-              {hasBackendProof
-                ? tr("submitted.summary.backendProof")
-                : tr("submitted.subtitle")}
-              <span
-                style={{
-                  fontFamily: t.mono,
-                  fontSize: 9.5,
-                  marginLeft: 4,
-                  opacity: 0.7,
-                }}
-              >
-                {canonicalStatus}
-              </span>
+          {hasBackendProof ? (
+            <EPill t={t} tone="success" dot>
+              {tr("submitted.summary.backendProof")}
             </EPill>
-          </div>
+          ) : null}
           <p
             style={{
               fontSize: 13.5,
@@ -180,7 +162,11 @@ export default async function SubmittedBookingPage({
           >
             {hasBackendProof
               ? tr("submitted.banner.body")
-              : tr("submitted.summary.missingBackend")}
+              : lookupErrorState === "not-found"
+                ? tr("bookingLifecycle.detail.notFound.body")
+                : lookupErrorState === "missing-id"
+                  ? tr("submitted.status.missingId")
+                  : tr("submitted.status.readUnavailable")}
           </p>
         </div>
         <div
@@ -188,6 +174,7 @@ export default async function SubmittedBookingPage({
           data-submission-state={
             hasBackendProof ? "verified" : (lookupErrorState ?? "unverified")
           }
+          data-booking-status={canonicalStatus}
           style={{
             marginTop: 18,
             background: t.surfaceLo,
@@ -199,38 +186,23 @@ export default async function SubmittedBookingPage({
           <ERow
             t={t}
             k={tr("submitted.summary.bookingId")}
-            v={
-              booking
-                ? booking.bookingId
-                : tr("submitted.summary.missingBackend")
-            }
+            v={booking?.bookingId ?? "—"}
             mono={Boolean(booking)}
           />
           <ERow
             t={t}
             k={tr("submitted.summary.orderId")}
-            v={
-              booking ? booking.orderId : tr("submitted.summary.missingBackend")
-            }
+            v={booking?.orderId ?? "—"}
             mono={Boolean(booking)}
           />
-          <ERow
-            t={t}
-            k={tr("submitted.summary.status")}
-            v={canonicalStatus}
-            mono
-          />
+          <ERow t={t} k={tr("submitted.summary.status")} v={statusLabel} />
           <ERow
             t={t}
             k={tr("submitted.summary.source")}
             v={canonicalSource}
             mono={Boolean(booking)}
           />
-          <ERow
-            t={t}
-            k={tr("review.card.summary")}
-            v={passengerSummary}
-          />
+          <ERow t={t} k={tr("review.card.summary")} v={passengerSummary} />
           <ERow
             t={t}
             k={tr("review.summary.contact")}
@@ -243,32 +215,18 @@ export default async function SubmittedBookingPage({
             v={costCenterSummary}
             mono={Boolean(booking)}
           />
+          <ERow t={t} k={tr("new.field.notes")} v={notesSummary} />
           <ERow
             t={t}
-            k={tr("new.field.notes")}
-            v={notesSummary}
-          />
-          <ERow
-            t={t}
-            k={tr("submitted.summary.estimatedResult")}
+            k={tr("detail.approval")}
             v={
-              <EPill
-                t={t}
-                tone={
-                  !hasBackendProof
-                    ? "warn"
-                    : booking?.approvalState === "pending"
-                      ? "warn"
-                      : "success"
-                }
-                dot
-              >
-                {!hasBackendProof
-                  ? tr("submitted.pending")
-                  : booking?.approvalState === "pending"
-                    ? `${tr("submitted.summary.backendProof")} · ${tr("submitted.pending")}`
-                    : tr("submitted.summary.backendProof")}
-              </EPill>
+              approvalState === "pending" ? (
+                <EPill t={t} tone="warn" dot>
+                  {approvalLabel}
+                </EPill>
+              ) : (
+                approvalLabel
+              )
             }
             last
           />
@@ -290,7 +248,9 @@ export default async function SubmittedBookingPage({
             data-testid="enterprise-submitted-bookings-link"
             style={entBtnStyle(t, { variant: "primary", block: true })}
           >
-            <EBtnContent iconR="arrow">{tr("submitted.bookings")}</EBtnContent>
+            <EBtnContent iconR="arrow">
+              {tr(booking ? "trip.detail" : "submitted.bookings")}
+            </EBtnContent>
           </Link>
         </div>
         <div style={{ textAlign: "center", marginTop: 12 }}>

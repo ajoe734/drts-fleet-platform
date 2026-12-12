@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as apiClient from "@drts/api-client";
 import * as contracts from "@drts/contracts";
+import type { BookingRecord } from "@drts/contracts";
 import * as uiTokens from "@drts/ui-tokens";
 import * as uiWeb from "@drts/ui-web";
 import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
@@ -59,7 +60,9 @@ function apiResponse(data: unknown, status = 200) {
 function mockEnterpriseApi(
   quotaStatus = 200,
   remaining: number | null = 524675,
-  booking?: { status: "active" | "cancelled" | "completed"; tenantId?: string },
+  booking?: Partial<
+    Pick<BookingRecord, "status" | "tenantId" | "orderStatus" | "approvalState">
+  > & { responseStatus?: number },
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -94,11 +97,18 @@ function mockEnterpriseApi(
       });
     }
     if (booking && path === bookingPath) {
+      if (booking.responseStatus) {
+        return apiResponse(null, booking.responseStatus);
+      }
       return apiResponse({
         bookingId,
         orderId: "order-eng",
         tenantId: booking.tenantId ?? "tenant-eng",
         status: booking.status,
+        orderStatus: booking.orderStatus,
+        approvalState: booking.approvalState,
+        serviceBucket: "business_dispatch",
+        businessDispatchSubtype: "enterprise_dispatch",
         pickup: { address: "Engineering office" },
         dropoff: { address: "Taipei Main Station" },
         passenger: { name: "Test passenger" },
@@ -161,6 +171,18 @@ async function loadReceipt(signedIn = true) {
     typeof import("@/app/receipts/[bookingId]/page")
   >(resolve(appRoot, "app/receipts/[bookingId]/page.tsx"));
   return ReceiptPage({ params: Promise.resolve({ bookingId }) });
+}
+
+async function renderSubmitted(locale: "en" | "zh") {
+  const loadUi = loadBookingPage(locale);
+  const { default: SubmittedBookingPage } = loadUi<
+    typeof import("@/app/bookings/submitted/page")
+  >(resolve(appRoot, "app/bookings/submitted/page.tsx"));
+  return renderToStaticMarkup(
+    await SubmittedBookingPage({
+      searchParams: Promise.resolve({ bookingId, approvalState: "pending" }),
+    }),
+  );
 }
 
 afterEach(() => {
@@ -264,6 +286,54 @@ describe("enterprise booking review and history", () => {
 });
 
 describe("enterprise booking submission", () => {
+  it("localizes dispatch status and shows when the backend requires no approval", async () => {
+    const requests = mockEnterpriseApi(200, null, {
+      status: "active",
+      orderStatus: "ready_for_dispatch",
+      approvalState: "not_required",
+    });
+
+    const html = await renderSubmitted("en");
+
+    expect(html).toContain(">Ready for dispatch<");
+    expect(html).toContain(">No approval required<");
+    expect(html).not.toContain("Wait for manager approval");
+    expect(html).not.toContain(">ready_for_dispatch<");
+    expect(requests).toContainEqual({
+      path: bookingPath,
+      authorization: "Bearer signed-session",
+      tenantId: "tenant-eng",
+    });
+  });
+
+  it("shows an accepted booking with pending approval in both languages", async () => {
+    mockEnterpriseApi(200, null, {
+      status: "active",
+      orderStatus: "created",
+      approvalState: "pending",
+    });
+
+    const english = await renderSubmitted("en");
+    const chinese = await renderSubmitted("zh");
+
+    expect(english).toContain(">Accepted<");
+    expect(english).toContain(">Awaiting approval<");
+    expect(chinese).toContain(">已受理<");
+    expect(chinese).toContain(">待審批<");
+  });
+
+  it("offers a refresh when the readback is unavailable without inferring approval", async () => {
+    mockEnterpriseApi(200, null, { responseStatus: 503 });
+
+    const html = await renderSubmitted("en");
+
+    expect(html).toContain('data-submission-state="degraded"');
+    expect(html).toContain("Refresh to check the latest status.");
+    expect(html).not.toContain("View pending approval state");
+    expect(html).not.toContain("submit again");
+    expect(html).not.toContain("Backend write confirmed");
+  });
+
   it("submits a van booking without turning the approval preview into a completion signature", async () => {
     vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
     const fetchBooking = vi.fn<typeof fetch>(async () =>
