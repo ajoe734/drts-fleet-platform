@@ -1214,6 +1214,9 @@ export interface FleetCaseTimelineEvent {
   actorRealm: "ops" | "tenant" | "system" | "unknown";
   body: string;
   attachments?: FleetCaseTimelineAttachment[];
+  presentation?:
+    | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
+    | { kind: "complaint_note"; actor: string };
 }
 
 export interface FleetCaseAttachmentRecord {

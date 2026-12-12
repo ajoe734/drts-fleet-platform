@@ -30,7 +30,9 @@ export function CaseExportAction({
         {
           exportedAt: new Date().toISOString(),
           caseDetail,
-          timeline,
+          timeline: timeline.map(
+            ({ presentation: _presentation, ...event }) => event,
+          ),
           attachments,
         },
         null,

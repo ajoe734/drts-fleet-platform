@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { resolve } from "node:path";
+import * as React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import type {
   ComplaintCaseRecord,
@@ -26,6 +30,8 @@ import {
   byteStream,
   fleetStorageFixture,
 } from "../helpers/fleet-document-fixture";
+import * as canvas from "../../../packages/ui-web/src/index";
+import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 
 /**
  * Old defect reproduced here: FleetPartnerCaseService.mapComplaintToFleetCase
@@ -1582,6 +1588,157 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         warmB,
       };
     }
+
+    it("distinguishes genuine replies from identical Ops notes in both languages after a cross-instance readback", async () => {
+      const {
+        casesA,
+        complaintsA,
+        created,
+        fleetId,
+        confirmAttachment,
+        warmB,
+      } = await buildCrossInstanceCase();
+      const caseNo = created.caseNo;
+      const actor = "ops-structured";
+      await complaintsA.assignComplaintCase(caseNo, { assigneeId: actor });
+      const attachment = await confirmAttachment("evidence.pdf");
+      const content =
+        "[車行回覆 · quoted] Customer contacted (附件: evidence.pdf)";
+      const withEvidence = "Follow-up (附件: evidence.pdf)";
+      const rawText = `[車行回覆 · ${fleetId}] ${content}`;
+      await casesA.submitReply(fleetId, caseNo, "fleet-manager", {
+        content,
+        idempotencyKey: "reply-no-evidence",
+      });
+      await casesA.submitReply(fleetId, caseNo, "fleet-manager", {
+        content: withEvidence,
+        idempotencyKey: "reply-with-evidence",
+        attachmentIds: [attachment.attachmentId],
+      });
+      await complaintsA.addComplaintCaseNote(caseNo, { note: rawText });
+      await complaintsA.awaitSettlementPersistence(caseNo);
+      const local = await casesA.getCaseTimeline(fleetId, caseNo);
+      expect(local.find((entry) => entry.body === content)).toMatchObject({
+        actor: `fleet-manager (${fleetId})`,
+        presentation: { kind: "fleet_reply", body: content },
+      });
+
+      const { casesB, complaintsB } = warmB();
+      const canonical = await complaintsB.getComplaintTimelineForOps(caseNo, {
+        includeAttachmentManifest: true,
+      });
+      const genuine = canonical.find(
+        (entry) =>
+          entry.note === rawText && entry.fleetReplyAttachments?.length === 0,
+      )!;
+      const handwritten = canonical.find(
+        (entry) =>
+          entry.note === rawText && entry.fleetReplyAttachments === undefined,
+      )!;
+      const timeline = await casesB.getCaseTimeline(fleetId, caseNo);
+      expect(
+        timeline.find((entry) => entry.entryId === genuine.entryId),
+      ).toMatchObject({
+        body: rawText,
+        actor: "車行負責人",
+        presentation: {
+          kind: "fleet_reply",
+          body: content,
+          actorLabel: "fleet_manager",
+        },
+      });
+      expect(
+        timeline.find((entry) => entry.entryId === handwritten.entryId),
+      ).toMatchObject({
+        body: rawText,
+        presentation: { kind: "complaint_note", actor },
+      });
+      expect(
+        timeline.find((entry) => entry.body.includes("Follow-up")),
+      ).toMatchObject({
+        body: `[車行回覆 · ${fleetId}] ${withEvidence} (附件: evidence.pdf)`,
+        presentation: { kind: "fleet_reply", body: withEvidence },
+        attachments: [
+          { attachmentId: attachment.attachmentId, name: "evidence.pdf" },
+        ],
+      });
+
+      const appRoot = resolve("apps/fleet-partner-portal-web");
+      let locale: "en" | "zh" = "en";
+      const load = createUiModuleLoader(appRoot, {
+        react: React,
+        "react/jsx-runtime": jsxRuntime,
+        "@drts/ui-web": canvas,
+        "server-only": {},
+        "@/app/statements/actions": { submitStatementDecision: vi.fn() },
+        "./api-client.server": {
+          getServerFleetPartnerClient: async () => ({
+            client: {
+              get: () => casesB.getCaseDetail(fleetId, caseNo),
+              getList: () => casesB.getCaseTimeline(fleetId, caseNo),
+            },
+            fleetPartnerId: fleetId,
+          }),
+        },
+        "@/lib/server-locale": { getServerLocale: async () => locale },
+        "next/navigation": { useRouter: () => ({ refresh: vi.fn() }) },
+      });
+      const { LanguageProvider } = load<{
+        LanguageProvider: React.ComponentType<
+          React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>
+        >;
+      }>(resolve(appRoot, "lib/i18n.tsx"));
+      const { default: page } = load<{
+        default: (props: {
+          params: Promise<{ caseId: string }>;
+        }) => Promise<React.ReactElement>;
+      }>(resolve(appRoot, "app/cases/[caseId]/page.tsx"));
+
+      for (const labels of [
+        {
+          locale: "en",
+          reply: "Fleet reply",
+          manager: "Fleet manager",
+          comment: "Comment",
+          attachments: "Attachments",
+        },
+        {
+          locale: "zh",
+          reply: "車行回覆",
+          manager: "車行負責人",
+          comment: "評論",
+          attachments: "附件",
+        },
+      ] as const) {
+        locale = labels.locale;
+        const tree = await page({
+          params: Promise.resolve({ caseId: caseNo }),
+        });
+        const markup = renderToStaticMarkup(
+          React.createElement(
+            LanguageProvider,
+            { defaultLocale: locale },
+            tree,
+          ),
+        );
+        const rows = markup.match(/<li\b[^>]*>.*?<\/li>/gs) ?? [];
+        const genuineRow = rows.find(
+          (row) =>
+            row.includes(`>${labels.reply}</span>`) && row.includes(content),
+        );
+        const handwrittenRow = rows.find(
+          (row) =>
+            row.includes(`>${labels.comment}</span>`) && row.includes(rawText),
+        );
+        const attachmentRow = rows.find((row) => row.includes(withEvidence));
+        expect(genuineRow).toContain(`>${labels.manager}</span>`);
+        expect(genuineRow).not.toContain(rawText);
+        expect(handwrittenRow).toContain(`>${actor}</span>`);
+        expect(attachmentRow).toContain(`aria-label="${labels.attachments}"`);
+        expect(attachmentRow).toContain(">evidence.pdf ");
+        expect(attachmentRow).not.toContain(`${withEvidence} (附件:`);
+      }
+    });
 
     it("returns a legitimate Ops note quoting manifest-shaped JSON losslessly through the real public Ops timeline", async () => {
       const complaints = new ComplaintService(new AuditNotificationService());

@@ -70,26 +70,46 @@ function TimelineList({
       }}
     >
       {events.map((e, i) => {
+        const presentation = e.presentation;
+        const isComplaintNote = presentation?.kind === "complaint_note";
+        const reply =
+          presentation?.kind === "fleet_reply" ? presentation : null;
         const title = formatFleetCodeLabel(
           locale,
           "case.timeline.event",
-          fleetTimelineTitleCodes.get(e.t) ?? e.t,
+          isComplaintNote
+            ? "comment"
+            : reply
+              ? "fleet_reply"
+              : (fleetTimelineTitleCodes.get(e.t) ?? e.t),
           e.t,
         );
+        const actor = isComplaintNote
+          ? presentation.actor
+          : reply?.actorLabel === "fleet_manager"
+            ? t("case.timeline.actor.fleetManager", locale)
+            : e.actor;
+        const actorRealm = isComplaintNote
+          ? "ops"
+          : reply
+            ? "tenant"
+            : e.actorRealm;
+        const body = reply?.body ?? e.body;
+        const tone = isComplaintNote ? "warn" : reply ? "accent" : e.tone;
         const toneColor =
-          e.tone === "success"
+          tone === "success"
             ? theme.success
-            : e.tone === "danger"
+            : tone === "danger"
               ? theme.danger
-              : e.tone === "warn"
+              : tone === "warn"
                 ? theme.warn
                 : theme.accent;
         const toneBg =
-          e.tone === "success"
+          tone === "success"
             ? theme.successBg
-            : e.tone === "danger"
+            : tone === "danger"
               ? theme.dangerBg
-              : e.tone === "warn"
+              : tone === "warn"
                 ? theme.warnBg
                 : theme.accentBg;
 
@@ -157,7 +177,7 @@ function TimelineList({
                   {e.at}
                 </span>
               </div>
-              {e.actor && (
+              {actor && (
                 <div
                   style={{
                     fontSize: 11,
@@ -168,13 +188,13 @@ function TimelineList({
                     gap: 6,
                   }}
                 >
-                  {e.actorRealm && (
+                  {actorRealm && (
                     <CanvasPill
                       theme={theme}
                       tone={
-                        e.actorRealm === "tenant"
+                        actorRealm === "tenant"
                           ? "accent"
-                          : e.actorRealm === "ops"
+                          : actorRealm === "ops"
                             ? "info"
                             : "neutral"
                       }
@@ -182,15 +202,15 @@ function TimelineList({
                       {formatFleetCodeLabel(
                         locale,
                         "case.timeline.actorRealm",
-                        e.actorRealm,
-                        e.actorRealm,
+                        actorRealm,
+                        actorRealm,
                       )}
                     </CanvasPill>
                   )}
-                  <span>{e.actor}</span>
+                  <span>{actor}</span>
                 </div>
               )}
-              {e.body && (
+              {body && (
                 <div
                   style={{
                     fontSize: 12,
@@ -199,11 +219,13 @@ function TimelineList({
                     lineHeight: 1.45,
                   }}
                 >
-                  {e.body}
+                  {body}
                 </div>
               )}
               {e.attachments && e.attachments.length > 0 && (
                 <div
+                  role="group"
+                  aria-label={t("cases.reply.attachmentsHeading", locale)}
                   style={{
                     display: "flex",
                     flexWrap: "wrap",

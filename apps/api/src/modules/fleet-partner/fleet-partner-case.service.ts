@@ -78,6 +78,10 @@ export interface FleetCaseTimelineEvent {
   actorRealm: "ops" | "tenant" | "system" | "unknown";
   body: string;
   attachments?: FleetCaseTimelineAttachment[] | undefined;
+  // The display projection keeps the original timeline fields available to exports.
+  presentation?:
+    | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
+    | { kind: "complaint_note"; actor: string };
 }
 
 export interface FleetCaseAttachmentRecord {
@@ -149,6 +153,23 @@ function formatAttachmentNamesSuffix(
   return attachments.length
     ? ` (附件: ${attachments.map((a) => a.name).join(", ")})`
     : "";
+}
+
+function readComplaintReplyBody(
+  note: string,
+  fleetPartnerId: string,
+  attachments: readonly { name: string }[],
+): string {
+  const prefix = fleetReplyNotePrefix(fleetPartnerId);
+  const suffix = formatAttachmentNamesSuffix(attachments);
+  const end = note.length - suffix.length;
+  if (
+    !note.startsWith(prefix) ||
+    !note.endsWith(suffix) ||
+    end <= prefix.length
+  )
+    return note;
+  return note.slice(prefix.length, end);
 }
 
 /**
@@ -1063,10 +1084,11 @@ export class FleetPartnerCaseService {
               (caseItem.cat === "settlement_dispute" &&
                 entry.action === "case_created"))
           ) {
-            const isFleetReply = entry.note.includes("[車行回覆");
-            // The server-created structured relation is authoritative; the
-            // note text is shown exactly as written.
-            const { body, attachments } = entry.fleetReplyAttachments
+            // Keep the original fields for existing consumers. Only the
+            // server-written relation identifies a current Fleet reply.
+            const hasReplyLabel = entry.note.includes("[車行回覆");
+            const isFleetReply = entry.fleetReplyAttachments !== undefined;
+            const { body, attachments } = isFleetReply
               ? {
                   body: entry.note,
                   attachments: entry.fleetReplyAttachments.map(
@@ -1078,15 +1100,31 @@ export class FleetPartnerCaseService {
                   caseItem.fleetPartnerId,
                   verifyAttachment,
                 );
+            const presentation: FleetCaseTimelineEvent["presentation"] =
+              isFleetReply
+                ? {
+                    kind: "fleet_reply",
+                    body: readComplaintReplyBody(
+                      body,
+                      fleetPartnerId,
+                      attachments,
+                    ),
+                    actorLabel: "fleet_manager",
+                  }
+                : entry.action === "case_note_added" &&
+                    hasReplyLabel &&
+                    attachments.length === 0
+                  ? { kind: "complaint_note", actor: caseItem.assignee }
+                  : undefined;
             tl.push({
               entryId: entry.entryId,
               caseId: caseItem.id,
               at: entry.createdAt,
-              tone: isFleetReply ? "accent" : "warn",
+              tone: hasReplyLabel ? "accent" : "warn",
               t:
                 entry.action === "case_created"
                   ? "對帳爭議已建立"
-                  : isFleetReply
+                  : hasReplyLabel
                     ? "車行回覆"
                     : "評論",
               // The canonical ComplaintTimelineEntry contract has no
@@ -1094,10 +1132,11 @@ export class FleetPartnerCaseService {
               // the same honest signal already used as this action's audit
               // actorId (see addComplaintCaseNoteInternal). Project that
               // instead of inventing a named ops owner.
-              actor: isFleetReply ? "車行負責人" : caseItem.assignee,
-              actorRealm: isFleetReply ? "tenant" : "ops",
+              actor: hasReplyLabel ? "車行負責人" : caseItem.assignee,
+              actorRealm: hasReplyLabel ? "tenant" : "ops",
               body,
               ...(attachments.length ? { attachments } : {}),
+              ...(presentation ? { presentation } : {}),
             });
           }
         }
@@ -1423,6 +1462,7 @@ export class FleetPartnerCaseService {
       actor: `${actorId} (${fleetPartnerId})`,
       actorRealm: "tenant",
       body: content,
+      presentation: { kind: "fleet_reply", body: content },
       ...(resolvedAttachments.length > 0
         ? { attachments: resolvedAttachments }
         : {}),
