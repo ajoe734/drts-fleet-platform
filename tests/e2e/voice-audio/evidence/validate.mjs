@@ -302,9 +302,7 @@ function validateTransport(record, entry, path) {
         track.lastSequence === (track.firstSequence + intervals) % 65_536 &&
         track.lastTimestamp ===
           (track.firstTimestamp + intervals * 160) % 4_294_967_296 &&
-        track.durationMs >= track.packets * 20 &&
-        track.durationMs <= packetSpanMs &&
-        (track !== media.assistant || track.durationMs === packetSpanMs) &&
+        track.durationMs === packetSpanMs &&
         track.silencePpm < 1_000_000 &&
         track.clippedSamples <= track.durationMs * 8 &&
         track.durationMs <= sip.endedMs - sip.inviteMs,
@@ -312,6 +310,12 @@ function validateTransport(record, entry, path) {
       "invalid_pcmu_capture",
     );
   }
+  check(
+    media.callerCaptureStartedMs >= sip.inviteMs &&
+      media.callerCaptureStartedMs + media.caller.durationMs <= sip.endedMs,
+    path,
+    "invalid_caller_capture_window",
+  );
   check(
     media.assistantCaptureStartedMs >= sip.answeredMs &&
       media.assistantCaptureStartedMs + media.assistant.durationMs <=
@@ -698,6 +702,13 @@ function validateBusiness(observed, entry, toolTurns, path) {
           confirmation.decidedMs <= receipt.committedMs,
         path,
         "stale_echoed_unbound_or_incomplete_confirmation",
+      );
+      check(
+        confirmation.utteranceStartedMs >= media.callerCaptureStartedMs &&
+          confirmation.utteranceEndedMs <=
+            media.callerCaptureStartedMs + media.caller.durationMs,
+        path,
+        "confirmation_utterance_outside_caller_capture",
       );
       const readback = readbacks.get(confirmation.playbackIdHash);
       check(readback, path, "missing_confirmation_readback_rtp");

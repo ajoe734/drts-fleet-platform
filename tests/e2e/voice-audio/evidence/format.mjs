@@ -339,6 +339,7 @@ const confirmation = shape({
   utterancePlaybackSequence: positive,
   utteranceStartedMs: positive,
   utteranceEndedMs: positive,
+  utterancePcmSha256: hash,
   source: oneOf("caller_leg_inbound_rtp"),
   echoAssessment: oneOf("checked_non_echo"),
   decision: oneOf("confirm"),
@@ -430,6 +431,7 @@ export const observedShape = shape(
       },
       {
         bargeInCutoffMs: nat,
+        callerCaptureStartedMs: nat,
         assistantCaptureStartedMs: nat,
         confirmationReadbacks: list(
           shape({

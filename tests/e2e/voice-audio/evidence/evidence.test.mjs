@@ -58,6 +58,11 @@ function assistantSample(index) {
   if (index >= 160 && index < 320) return 0;
   return index % 20 < 10 ? 988 : -988;
 }
+function callerSample(index) {
+  if (index >= 160 && index < 320) return 0;
+  const volume = index < 400 * 8 ? 1_980 : 2_940;
+  return index % 24 < 12 ? volume : -volume;
+}
 const candidateSha = "ab".repeat(20);
 const source = "synthetic_tts";
 const caseId = "VA-B01";
@@ -75,19 +80,19 @@ function transport(deterministic, key = "one") {
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
     wav:
       direction === "caller"
-        ? trace(`${key}-${direction}-wav`)
+        ? artifact(wav(500, callerSample))
         : artifact(wav(400, assistantSample)),
-    durationMs: direction === "caller" ? 60 : 400,
-    silencePpm: direction === "caller" ? 10_000 : 50_000,
+    durationMs: direction === "caller" ? 500 : 400,
+    silencePpm: direction === "caller" ? 40_000 : 50_000,
     clippedSamples: 0,
-    packets: direction === "caller" ? 2 : 19,
-    payloadBytes: direction === "caller" ? 320 : 3_040,
+    packets: direction === "caller" ? 24 : 19,
+    payloadBytes: direction === "caller" ? 3_840 : 3_040,
     payloadType: 0,
     ssrcHash: hash(`${key}-${direction}-ssrc`),
     firstSequence: 65_535,
-    lastSequence: direction === "caller" ? 1 : 18,
+    lastSequence: direction === "caller" ? 23 : 18,
     firstTimestamp: 4_294_967_136,
-    lastTimestamp: direction === "caller" ? 160 : 2_880,
+    lastTimestamp: direction === "caller" ? 3_680 : 2_880,
     lostPackets: 1,
     jitterUs: 200,
     trace: trace(`${key}-${direction}-packets`),
@@ -152,6 +157,7 @@ function transport(deterministic, key = "one") {
         ],
         caller: track("caller"),
         assistant: track("assistant"),
+        callerCaptureStartedMs: 20,
         assistantCaptureStartedMs: 102,
         assistantOutput: {
           providerSessionIdHash,
@@ -371,8 +377,9 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
           playbackSequence: 12,
           firstCapturedMs: startedMs - 58,
           captureEndedMs: startedMs - 38,
-          pcmSha256: readbackPcmDigest(
+          pcmSha256: trackPcmDigest(
             observed.media,
+            "assistant",
             startedMs - 58,
             startedMs - 38,
           ),
@@ -401,6 +408,12 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         utterancePlaybackSequence: 12,
         utteranceStartedMs: startedMs - 37,
         utteranceEndedMs: startedMs - 5,
+        utterancePcmSha256: trackPcmDigest(
+          observed.media,
+          "caller",
+          startedMs - 37,
+          startedMs - 5,
+        ),
         source: "caller_leg_inbound_rtp",
         echoAssessment: "checked_non_echo",
         decision: "confirm",
@@ -494,12 +507,12 @@ function resealCases(bundle) {
   });
 }
 
-function readbackPcmDigest(media, startMs, endMs) {
+function trackPcmDigest(media, direction, startMs, endMs) {
   const pcmOffset = (atMs) =>
-    44 + (atMs - media.assistantCaptureStartedMs) * 16;
+    44 + (atMs - media[`${direction}CaptureStartedMs`]) * 16;
   return digestBytes(
     artifactBytes
-      .get(media.assistant.wav.uri)
+      .get(media[direction].wav.uri)
       .subarray(pcmOffset(startMs), pcmOffset(endMs)),
   );
 }
@@ -1134,8 +1147,9 @@ for (const [name, artifactBytesForTest, code] of invalidWavs) {
     if (code === "silent_confirmation_readback_wav") {
       const { media } = record.execution.observed;
       const [segment] = media.confirmationReadbacks;
-      segment.pcmSha256 = readbackPcmDigest(
+      segment.pcmSha256 = trackPcmDigest(
         media,
+        "assistant",
         segment.firstCapturedMs,
         segment.captureEndedMs,
       );
@@ -1174,6 +1188,79 @@ test("readback PCM digest must match the claimed slice of the retrieved return W
     { code: "confirmation_readback_pcm_digest_mismatch" },
   );
 });
+
+for (const [name, mutate, code] of [
+  [
+    "a 32 ms confirmation utterance claimed from a 20 ms caller capture",
+    (media, confirmation) => {
+      media.callerCaptureStartedMs = confirmation.utteranceStartedMs;
+      Object.assign(media.caller, {
+        wav: artifact(wav(20, callerSample)),
+        durationMs: 20,
+        silencePpm: 0,
+        packets: 1,
+        payloadBytes: 160,
+        lastSequence: media.caller.firstSequence,
+        lastTimestamp: media.caller.firstTimestamp,
+        lostPackets: 0,
+      });
+    },
+    "confirmation_utterance_outside_caller_capture",
+  ],
+  [
+    "a confirmation utterance that starts before the caller capture",
+    (media, confirmation, { ari, sip, provider }) => {
+      media.callerCaptureStartedMs = confirmation.utteranceStartedMs + 1;
+      sip.endedMs = 980;
+      ari.channelEndedMs = 990;
+      provider.events.at(-1).atMs = 981;
+    },
+    "confirmation_utterance_outside_caller_capture",
+  ],
+  [
+    "a caller capture WAV truncated relative to the RTP span",
+    (media) => {
+      media.caller.wav = artifact(wav(480, callerSample));
+    },
+    "caller_wav_metrics_mismatch",
+  ],
+  [
+    "PCM from another caller segment in place of the confirmation utterance",
+    (media, confirmation) => {
+      confirmation.utterancePcmSha256 = trackPcmDigest(media, "caller", 63, 95);
+    },
+    "confirmation_utterance_pcm_digest_mismatch",
+  ],
+  [
+    "a silent confirmation utterance in an otherwise audible caller track",
+    (media, confirmation) => {
+      media.caller.wav = artifact(
+        wav(500, (sample) =>
+          sample >= 443 * 8 && sample < 475 * 8 ? 0 : callerSample(sample),
+        ),
+      );
+      media.caller.silencePpm = 104_000;
+      confirmation.utterancePcmSha256 = trackPcmDigest(
+        media,
+        "caller",
+        confirmation.utteranceStartedMs,
+        confirmation.utteranceEndedMs,
+      );
+    },
+    "silent_confirmation_utterance_wav",
+  ],
+]) {
+  test(`artifact verification rejects ${name}`, async () => {
+    const { bundle, pins } = example();
+    const { observed } = bundle.cases[0].execution;
+    mutate(observed.media, observed.confirmations[0], observed);
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
 
 test("formal handoff keeps the caller and agent bridges separate and requires media ACK", () => {
   const { bundle, pins } = example({ caseKey: "VA-H08" });

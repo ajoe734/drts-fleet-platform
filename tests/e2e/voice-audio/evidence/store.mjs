@@ -66,34 +66,30 @@ function pcmStats(pcm) {
   return { audible: maximum - minimum >= 8, silentSamples, clippedSamples };
 }
 
-function verifyReturnWav(bytes, claims) {
+function verifyTrackWav(bytes, claims) {
   const data = getAsteriskWavPcm(bytes, "closed");
-  check(data, "artifact", "invalid_assistant_wav");
+  check(data, "artifact", `invalid_${claims[0].direction}_wav`);
   const pcm = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   const sampleCount = pcm.length / ASTERISK_WAV_SAMPLE_BYTES;
   const { audible, silentSamples, clippedSamples } = pcmStats(pcm);
-  check(audible, "artifact", "silent_assistant_wav");
   const silencePpm = Math.round((silentSamples * 1_000_000) / sampleCount);
   for (const claim of claims) {
+    check(audible, "artifact", `silent_${claim.direction}_wav`);
     check(
       sampleCount === claim.durationMs * samplesPerMs &&
         silencePpm === claim.silencePpm &&
         clippedSamples === claim.clippedSamples,
       "artifact",
-      "assistant_wav_metrics_mismatch",
+      `${claim.direction}_wav_metrics_mismatch`,
     );
-    for (const [start, end, sha256] of claim.readbackOffsets) {
+    for (const [start, end, sha256, kind] of claim.segmentOffsets) {
       const segment = pcm.subarray(start, end);
       check(
         digestBytes(segment) === sha256,
         "artifact",
-        "confirmation_readback_pcm_digest_mismatch",
+        `${kind}_pcm_digest_mismatch`,
       );
-      check(
-        pcmStats(segment).audible,
-        "artifact",
-        "silent_confirmation_readback_wav",
-      );
+      check(pcmStats(segment).audible, "artifact", `silent_${kind}_wav`);
     }
   }
 }
@@ -104,31 +100,53 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   const summary = validateBundle(bundle, pins);
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
-  const returnWavs = new Map();
+  const trackWavs = new Map();
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
-    const { media } = record.execution.observed;
-    const { wav, durationMs, silencePpm, clippedSamples } = media.assistant;
-    const claims = returnWavs.get(wav.sha256) ?? [];
-    const byteOffset = (atMs) =>
-      (atMs - media.assistantCaptureStartedMs) *
-      samplesPerMs *
-      ASTERISK_WAV_SAMPLE_BYTES;
-    claims.push({
-      durationMs,
-      silencePpm,
-      clippedSamples,
-      readbackOffsets:
-        record.evidenceLabel === LIVE
-          ? (media.confirmationReadbacks ?? []).map((segment) => [
-              byteOffset(segment.firstCapturedMs),
-              byteOffset(segment.captureEndedMs),
-              segment.pcmSha256,
-            ])
-          : [],
-    });
-    returnWavs.set(wav.sha256, claims);
+    const { media, confirmations } = record.execution.observed;
+    const live = record.evidenceLabel === LIVE;
+    const segments = {
+      caller: live
+        ? confirmations.map((item) => [
+            item.utteranceStartedMs,
+            item.utteranceEndedMs,
+            item.utterancePcmSha256,
+            "confirmation_utterance",
+          ])
+        : [],
+      assistant: live
+        ? (media.confirmationReadbacks ?? []).map((item) => [
+            item.firstCapturedMs,
+            item.captureEndedMs,
+            item.pcmSha256,
+            "confirmation_readback",
+          ])
+        : [],
+    };
+    for (const direction of ["caller", "assistant"]) {
+      const { wav, durationMs, silencePpm, clippedSamples } = media[direction];
+      const claims = trackWavs.get(wav.sha256) ?? [];
+      const byteOffset = (atMs) =>
+        (atMs - media[`${direction}CaptureStartedMs`]) *
+        samplesPerMs *
+        ASTERISK_WAV_SAMPLE_BYTES;
+      claims.push({
+        direction,
+        durationMs,
+        silencePpm,
+        clippedSamples,
+        segmentOffsets: segments[direction].map(
+          ([start, end, sha256, kind]) => [
+            byteOffset(start),
+            byteOffset(end),
+            sha256,
+            kind,
+          ],
+        ),
+      });
+      trackWavs.set(wav.sha256, claims);
+    }
   }
   function collect(value) {
     if (value === null || typeof value !== "object") return;
@@ -147,8 +165,8 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
       check(false, "artifact", "artifact_unavailable");
     }
     verifyArtifactBytes(reference, bytes);
-    const claims = returnWavs.get(reference.sha256);
-    if (claims) verifyReturnWav(bytes, claims);
+    const claims = trackWavs.get(reference.sha256);
+    if (claims) verifyTrackWav(bytes, claims);
   }
   return {
     ...summary,
