@@ -11,7 +11,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
+import { buildMockRecorderFixture } from "../../../packages/shared-test-fixtures/src";
 import * as canvas from "../../../packages/ui-web/src/index";
+import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ComplaintController } from "../../../apps/api/src/modules/complaint/complaint.controller";
 import { ComplaintService } from "../../../apps/api/src/modules/complaint/complaint.service";
@@ -20,6 +22,10 @@ import { DriverSosService } from "../../../apps/api/src/modules/driver-sos/drive
 import { FleetPartnerCaseService } from "../../../apps/api/src/modules/fleet-partner/fleet-partner-case.service";
 import { IncidentRepository } from "../../../apps/api/src/modules/incident/incident.repository";
 import { IncidentService } from "../../../apps/api/src/modules/incident/incident.service";
+import { RocOperationsController } from "../../../apps/api/src/modules/roc-operations/roc-operations.controller";
+import { RocOperationsService } from "../../../apps/api/src/modules/roc-operations/roc-operations.service";
+import { SafetyOperatorService } from "../../../apps/api/src/modules/safety-operator/safety-operator.service";
+import { VehicleEvidenceService } from "../../../apps/api/src/modules/vehicle-evidence/vehicle-evidence.service";
 import { fleetStorageFixture } from "../helpers/fleet-document-fixture";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 import { actualOriginalFlow } from "./fleet-incident-test-fixture";
@@ -126,6 +132,37 @@ async function actualUi(
       <LanguageProvider defaultLocale={locale}>{element}</LanguageProvider>,
     );
   return { flow, fleet, get, getList, CasesTable, data, page, wrap, setLocale };
+}
+
+function captureCaseExports() {
+  const createObjectURL = vi.fn<(blob: Blob) => string>(
+    () => "blob:fleet-case",
+  );
+  vi.stubGlobal(
+    "URL",
+    class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = vi.fn();
+    },
+  );
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+  return async (label: string) => {
+    createObjectURL.mockClear();
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+    const blob = createObjectURL.mock.lastCall?.[0];
+    expect(blob).toBeInstanceOf(Blob);
+    const content = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsText(blob!);
+    });
+    return JSON.parse(content);
+  };
 }
 
 describe("C067 original Incident actual Fleet UI readback", () => {
@@ -295,20 +332,7 @@ describe("C067 original Incident actual Fleet UI readback", () => {
         },
       ]);
 
-      const createObjectURL = vi.fn<(blob: Blob) => string>(
-        () => "blob:sos-case",
-      );
-      vi.stubGlobal(
-        "URL",
-        class extends URL {
-          static createObjectURL = createObjectURL;
-          static revokeObjectURL = vi.fn();
-        },
-      );
-      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
-        () => {},
-      );
-
+      const download = captureCaseExports();
       for (const [locale, title, body, exportLabel] of [
         ["en", "Incident created", raw, "Export case (JSON)"],
         [
@@ -333,19 +357,7 @@ describe("C067 original Incident actual Fleet UI readback", () => {
         );
         expect(row.getByText(body, { exact: true })).toBeTruthy();
 
-        vi.useFakeTimers();
-        fireEvent.click(screen.getByRole("button", { name: exportLabel }));
-        vi.runOnlyPendingTimers();
-        vi.useRealTimers();
-        const blob = createObjectURL.mock.lastCall?.[0];
-        expect(blob).toBeInstanceOf(Blob);
-        const content = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = reject;
-          reader.readAsText(blob!);
-        });
-        expect(JSON.parse(content)).toEqual({
+        expect(await download(exportLabel)).toEqual({
           exportedAt: expect.any(String),
           caseDetail: expect.objectContaining({
             id: caseId,
@@ -354,11 +366,135 @@ describe("C067 original Incident actual Fleet UI readback", () => {
           timeline,
           attachments: [],
         });
-        createObjectURL.mockClear();
         cleanup();
       }
     },
   );
+
+  it("preserves both a ROC alert summary and identical operator input across locales and JSON exports", async () => {
+    const flow = await actualOriginalFlow({ durable: true });
+    const database = flow.db.database() as NonNullable<
+      ConstructorParameters<typeof IncidentRepository>[0]
+    >;
+    const audit = new AuditNotificationService();
+    const incidents = new IncidentService(
+      audit,
+      new IncidentRepository(database),
+    );
+    await incidents.onModuleInit();
+    const safety = new SafetyOperatorService(audit);
+    const evidence = new VehicleEvidenceService();
+    const orderId = "unit-original-order-C067";
+    const fleetPartnerId = "unit-original-fleet-C067";
+    const recorder = buildMockRecorderFixture({
+      recorderId: "rec-roc-fleet",
+      vehicleId: "veh-roc-fleet",
+    });
+    evidence.registerRecorder(recorder);
+    evidence.updateRecorderHealth(recorder.recorderId, {
+      overall: "unhealthy",
+      clockDriftMs: 20000,
+      uploadQueueState: "error",
+      uploadPendingCount: 2,
+      storageState: "error",
+    });
+    vi.spyOn(safety, "listAssignments").mockReturnValue([
+      {
+        assignmentId: "assignment-roc-fleet",
+        safetyOperatorId: "safety-roc-fleet",
+        vehicleId: recorder.vehicleId,
+        orderId,
+        status: "assigned",
+        assignedAt: "2026-10-29T00:00:00.000Z",
+        releasedAt: null,
+        sandboxProgramId: "sandbox-roc-fleet",
+      },
+    ]);
+    const identity: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      realm: "ops",
+      actorType: "ops_user",
+      actorId: "roc-manager",
+      tenantId: null,
+      roleFamilies: ["ops"],
+      roles: ["roc_operator", "ops_manager", "safety_officer"],
+      scopes: ["dispatch:read", "dispatch:write", "incident:write"],
+      requestId: null,
+    };
+    const defaultRoc = new RocOperationsService(safety, incidents, evidence);
+    // A second instance has its own linked-alert state for the explicit input.
+    const manualRoc = new RocOperationsService(safety, incidents, evidence);
+    const alert = defaultRoc
+      .listAlerts(identity)
+      .find((entry) => entry.vehicleId === recorder.vehicleId);
+    if (!alert) throw new Error("Expected a recorder alert from ROC");
+    expect(alert.orderId).toBe(orderId);
+    expect(alert.summary).toMatch(/\S/);
+
+    const download = captureCaseExports();
+    const caseIds = new Set<string>();
+    for (const [roc, command] of [
+      [defaultRoc, { reason: "Recorder unavailable" }],
+      [
+        manualRoc,
+        { reason: "Recorder unavailable", description: alert.summary },
+      ],
+    ] as const) {
+      const receipt = await new RocOperationsController(roc).openIncident(
+        alert.alertId,
+        command,
+        undefined,
+        identity,
+      );
+      expect(receipt.data.status).toBe("completed");
+      const caseId = roc
+        .listAlerts(identity)
+        .find((entry) => entry.alertId === alert.alertId)?.linkedIncidentId;
+      if (!caseId) throw new Error("Expected ROC to link the committed case");
+      expect(caseId).not.toBe(flow.created.incidentId);
+      caseIds.add(caseId);
+
+      const h = await actualUi(flow, caseId);
+      const { caseDetail, attachments } = await h.fleet.getCaseDetail(
+        fleetPartnerId,
+        caseId,
+      );
+      const timeline = await h.fleet.getCaseTimeline(fleetPartnerId, caseId);
+      expect(caseDetail).toMatchObject({
+        id: caseId,
+        desc: alert.summary,
+        relatedOrder: orderId,
+      });
+      expect(timeline).toEqual([
+        expect.objectContaining({
+          t: "incident_created",
+          actor: identity.actorId,
+          body: `Incident reported by ${identity.actorId}.`,
+        }),
+      ]);
+
+      for (const [locale, category, timelineTitle, exportLabel] of [
+        ["en", "Operational", "Incident created", "Export case (JSON)"],
+        ["zh", "營運", "事故已建立", "匯出案件（JSON）"],
+      ] as const) {
+        h.setLocale(locale);
+        const page = await h.page({ params: Promise.resolve({ caseId }) });
+        await act(async () => {
+          h.wrap(page);
+        });
+        expect(screen.getByText(`${category} · ${alert.summary}`)).toBeTruthy();
+        expect(screen.getByText(timelineTitle)).toBeTruthy();
+        expect(await download(exportLabel)).toEqual({
+          exportedAt: expect.any(String),
+          caseDetail,
+          timeline,
+          attachments,
+        });
+        cleanup();
+      }
+    }
+    expect(caseIds.size).toBe(2);
+  });
 
   it("switches locale for a persisted dispatch handoff with or without operator notes", async () => {
     const flow = await actualOriginalFlow({ durable: true });
