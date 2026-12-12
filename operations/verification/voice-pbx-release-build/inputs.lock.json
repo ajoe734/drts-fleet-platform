@@ -1,0 +1,20 @@
+{
+  "sourceCommit": "6336b2b94982e5adbe4b02c24221d53a7b130d8c",
+  "asterisk": {
+    "version": "22.12.0",
+    "url": "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-22.12.0.tar.gz",
+    "sha256": "f8b2ba98aac6c4ff3376bc0a2868bea6ed577ca684efb7ec739ae6e8ce6e35e2"
+  },
+  "pjproject": {
+    "version": "2.17",
+    "revision": "4d3b9cfdf9fe4f68d3674191707415faceec0ec6",
+    "url": "https://raw.githubusercontent.com/asterisk/third-party/4d3b9cfdf9fe4f68d3674191707415faceec0ec6/pjproject/2.17/pjproject-2.17.tar.bz2",
+    "sha256": "04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7"
+  },
+  "libsrtp": {
+    "version": "2.6.0",
+    "revision": "fd08747fa6800b321d53e15feb34da12dc697dee",
+    "url": "https://codeload.github.com/cisco/libsrtp/tar.gz/refs/tags/v2.6.0",
+    "sha256": "bf641aa654861be10570bfc137d1441283822418e9757dc71ebb69a6cf84ea6b"
+  }
+}
