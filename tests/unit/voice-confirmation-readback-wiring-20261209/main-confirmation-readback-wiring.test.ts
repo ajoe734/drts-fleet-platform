@@ -179,7 +179,7 @@ function makeCapabilityEnvelope(token: string): VoiceCapabilityTokenEnvelope {
 
 function makeSpeechMuLawFrame(): Uint8Array {
   const frame = new Uint8Array(160);
-  for (let i = 0; i < frame.length; i++) frame[i] = i % 34 < 17 ? 0x1e : 0x9e;
+  frame.fill(0x1e);
   return frame;
 }
 
@@ -784,12 +784,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
           const parsed = JSON.parse(data) as { type?: string };
           if (parsed.type === "response.create") {
             const respId = `resp_rb_${idx}`;
-            // A constant DC level is not usable as a playback reference.
-            const muLawAudio = Buffer.from(
-              Uint8Array.from({ length: 320 }, (_, i) =>
-                i % 20 < 10 ? 0x2a : 0xaa,
-              ),
-            ).toString("base64");
+            const muLawAudio = Buffer.alloc(320, 0x2a).toString("base64");
             queueMicrotask(() => {
               fake.emitServerEvent({
                 type: "response.created",
