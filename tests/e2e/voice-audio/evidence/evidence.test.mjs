@@ -1794,7 +1794,16 @@ for (const [name, mutate, code] of [
   });
 }
 
-for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
+for (const [
+  label,
+  offsetMs,
+  copiedMs,
+  gain,
+  paddingMs,
+  paddingSample = 0,
+  clickSample = 0,
+  leadingPadding = false,
+] of [
   ["an exact readback replay", 0, 20, 1, 0],
   ["a zero-padded readback replay", 0, 20, 1, 12],
   ["a truncated readback replay", 1, 18, 1, 0],
@@ -1809,6 +1818,17 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
     8,
   ],
   ["an exact readback replay followed by quiet PCMU samples", 0, 20, 1, 14, -8],
+  ["a readback replay followed by a quiet PCMU click", 0, 20, 1, 14, 8, 356],
+  [
+    "an attenuated readback replay preceded by a quiet PCMU click",
+    0,
+    20,
+    0.5,
+    14,
+    8,
+    1_980,
+    true,
+  ],
 ]) {
   test(`artifact verification rejects ${label} as confirmation`, async () => {
     const { bundle, pins } = example();
@@ -1827,6 +1847,8 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
     const to =
       44 +
       (confirmation.utteranceStartedMs - media.callerCaptureStartedMs) * 16;
+    const copyTo = to + (leadingPadding ? paddingMs * 16 : 0);
+    const paddingStart = leadingPadding ? to : to + copiedMs * 16;
     if (offsetMs < 0) {
       // This waveform only exists before the attested audible playback slice.
       for (let offset = 0; offset < copiedMs * 16; offset += 2) {
@@ -1838,15 +1860,15 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
     for (let offset = 0; offset < copiedMs * 16; offset += 2) {
       callerWav.writeInt16LE(
         Math.round(assistantWav.readInt16LE(from + offset) * gain),
-        to + offset,
+        copyTo + offset,
       );
     }
-    for (
-      let offset = copiedMs * 16;
-      offset < (copiedMs + paddingMs) * 16;
-      offset += 2
-    ) {
-      callerWav.writeInt16LE(paddingSample, to + offset);
+    for (let offset = 0; offset < paddingMs * 16; offset += 2) {
+      callerWav.writeInt16LE(paddingSample, paddingStart + offset);
+    }
+    if (clickSample) {
+      const clickOffset = leadingPadding ? 0 : paddingMs * 16 - 2;
+      callerWav.writeInt16LE(clickSample, paddingStart + clickOffset);
     }
     media.caller.wav = artifact(callerWav);
     if (paddingSample === 0) {
@@ -1872,7 +1894,7 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
   });
 }
 
-test("artifact verification accepts a distinct caller reply with quiet edges", async () => {
+test("artifact verification accepts a distinct caller reply with quiet edges and a click", async () => {
   const { bundle, pins } = example();
   const { media, confirmations } = bundle.cases[0].execution.observed;
   const [confirmation] = confirmations;
@@ -1884,6 +1906,7 @@ test("artifact verification accepts a distinct caller reply with quiet edges", a
   const padSamples = 6 * 8;
   media.caller.wav = artifact(
     wav(media.caller.durationMs, (index) => {
+      if (index === end - 1) return 356;
       if (index >= start && index < start + padSamples) return 8;
       if (index >= end - padSamples && index < end) return -24;
       return callerSample(index);

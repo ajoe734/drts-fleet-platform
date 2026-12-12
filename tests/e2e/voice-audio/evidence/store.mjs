@@ -48,9 +48,12 @@ export function verifyArtifactBytes(reference, bytes) {
 const samplesPerMs = ASTERISK_WAV_SAMPLE_RATE / 1_000;
 const pcmuSaturation = 32_124;
 const pcmFullScale = 32_768;
-const frameBytes = 20 * samplesPerMs * ASTERISK_WAV_SAMPLE_BYTES;
+const frameSamples = 20 * samplesPerMs;
+const frameBytes = frameSamples * ASTERISK_WAV_SAMPLE_BYTES;
 // Match the live-provider ARI loopback observer's non-silent frame threshold.
 const audibleFrameRms = 0.01;
+const quietPeak = audibleFrameRms * pcmFullScale;
+const audibleFrameEnergy = frameSamples * quietPeak ** 2;
 const replayCorrelation = 0.995;
 
 function pcmStats(pcm) {
@@ -87,8 +90,6 @@ function pcmStats(pcm) {
 }
 
 function trimQuietPcmEdges(pcm) {
-  // A span below this peak cannot meet the audible-frame RMS threshold.
-  const quietPeak = audibleFrameRms * pcmFullScale;
   let start = 0;
   let end = pcm.length;
   while (start < end && Math.abs(pcm.readInt16LE(start)) < quietPeak) {
@@ -103,7 +104,44 @@ function trimQuietPcmEdges(pcm) {
   return pcm.subarray(start, end);
 }
 
-function containsReadbackReplay(playback, utterance) {
+function firstAudibleFrameEndOffset(pcm, reverse = false) {
+  const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
+  const origin = reverse ? pcm.length - sampleBytes : 0;
+  const direction = reverse ? -1 : 1;
+  let sum = 0;
+  let sumSquares = 0;
+  for (let offset = 0; offset < pcm.length; offset += sampleBytes) {
+    const sample = pcm.readInt16LE(origin + direction * offset);
+    sum += sample;
+    sumSquares += sample * sample;
+    if (offset >= frameBytes) {
+      const leaving = pcm.readInt16LE(
+        origin + direction * (offset - frameBytes),
+      );
+      sum -= leaving;
+      sumSquares -= leaving * leaving;
+    }
+    const count = Math.min(frameSamples, offset / sampleBytes + 1);
+    // Use the full-frame energy floor even at the edges of a short slice.
+    if (sumSquares - (sum * sum) / count >= audibleFrameEnergy) return offset;
+  }
+  return pcm.length;
+}
+
+function audibleEdgeOffset(pcm, reverse = false) {
+  let offset = firstAudibleFrameEndOffset(pcm, reverse);
+  if (offset === pcm.length) return offset;
+  // Recover the signal edge before enough energy accumulated to detect it.
+  const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
+  while (offset >= sampleBytes) {
+    const prior = reverse ? pcm.length - offset : offset - sampleBytes;
+    if (Math.abs(pcm.readInt16LE(prior)) < quietPeak) break;
+    offset -= sampleBytes;
+  }
+  return offset;
+}
+
+function matchesReadbackWindow(playback, utterance) {
   if (utterance.length > playback.length) return false;
   const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
   const sampleCount = utterance.length / sampleBytes;
@@ -142,6 +180,21 @@ function containsReadbackReplay(playback, utterance) {
     sumSquares += entering * entering - leaving * leaving;
   }
   return false;
+}
+
+function containsReadbackReplay(playback, utterance) {
+  if (matchesReadbackWindow(playback, utterance)) return true;
+
+  // Compare the sustained core as well. A quiet edge with a single peak
+  // can extend a reply beyond the captured playback window.
+  const start = audibleEdgeOffset(utterance);
+  const end = utterance.length - audibleEdgeOffset(utterance, true);
+  const core = utterance.subarray(start, end);
+  return (
+    core.length < utterance.length &&
+    firstAudibleFrameEndOffset(core) < core.length &&
+    matchesReadbackWindow(playback, core)
+  );
 }
 
 function expectedUtteranceEvidence(item, readback) {
@@ -351,6 +404,11 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
       assistant && !containsReadbackReplay(assistant, utterance),
       "artifact",
       "echoed_confirmation_readback",
+    );
+    check(
+      firstAudibleFrameEndOffset(caller) < caller.length,
+      "artifact",
+      "silent_confirmation_utterance_wav",
     );
     check(
       evidenceSha256 === expectedSha256,
