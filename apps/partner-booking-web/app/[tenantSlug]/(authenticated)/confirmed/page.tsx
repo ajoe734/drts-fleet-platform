@@ -74,20 +74,27 @@ export default async function PartnerConfirmedPage({
           "Partner entry is unavailable.",
         );
       }
-      const session = createPartnerSessionFromAccessToken(
-        sessionToken,
-        entry,
-      );
-      // Persist the already-verified session this request read with, so a
-      // reload/retry of this same page reuses it instead of needing
-      // another single-use issuerSession it no longer has.
+      const session = createPartnerSessionFromAccessToken(sessionToken, entry);
+      try {
+        await cancelPartnerBooking(
+          session,
+          bookingId,
+          { reason: "partner_requested_cancel" },
+          `partner-cancel:${entry.entrySlug}:${bookingId}:${partnerUserRef ?? ""}`,
+        );
+      } catch (error) {
+        // Keep a valid session for the error reload after a business
+        // rejection, but never renew an expired or unauthorized token.
+        if (
+          error instanceof PartnerAuthorityError &&
+          error.status !== 401 &&
+          error.status !== 403
+        ) {
+          await writeEmbedSessionCookie(entry.entrySlug, sessionToken);
+        }
+        throw error;
+      }
       await writeEmbedSessionCookie(entry.entrySlug, sessionToken);
-      await cancelPartnerBooking(
-        session,
-        bookingId,
-        { reason: "partner_requested_cancel" },
-        `partner-cancel:${entry.entrySlug}:${bookingId}:${partnerUserRef ?? ""}`,
-      );
     } catch {
       redirect(selfHref + "&cancelError=1");
     }
