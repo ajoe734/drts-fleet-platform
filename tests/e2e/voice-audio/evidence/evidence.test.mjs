@@ -436,7 +436,11 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         trace: trace("confirmation"),
       });
       const item = observed.confirmations.at(-1);
-      item.utteranceEvidence = artifact(manifestBytes(utteranceEvidence(item)));
+      item.utteranceEvidence = artifact(
+        manifestBytes(
+          utteranceEvidence(item, observed.media.confirmationReadbacks[0]),
+        ),
+      );
       observed.db.receipts.push({
         operationIdHash,
         originatingRequestIdHash: requestIdHash,
@@ -536,7 +540,7 @@ function trackPcmDigest(media, direction, startMs, endMs) {
   );
 }
 
-function utteranceEvidence(confirmation) {
+function utteranceEvidence(confirmation, readback) {
   return {
     workerSessionIdHash: confirmation.workerSessionIdHash,
     callerChannelIdHash: confirmation.callerChannelIdHash,
@@ -554,11 +558,13 @@ function utteranceEvidence(confirmation) {
       generation: confirmation.playbackGeneration,
       sequence: confirmation.playbackSequence,
       traceSha256: confirmation.playbackTraceSha256,
+      pcmSha256: readback.pcmSha256,
     },
     consumedSource: {
       requestIdHash: confirmation.requestIdHash,
       utteranceIdHash: confirmation.utteranceIdHash,
     },
+    echoAssessment: "checked_non_echo",
   };
 }
 
@@ -820,7 +826,9 @@ for (const [name, mutate, code] of [
         confirmation.utteranceEndedMs,
       );
       confirmation.utteranceEvidence = artifact(
-        manifestBytes(utteranceEvidence(confirmation)),
+        manifestBytes(
+          utteranceEvidence(confirmation, media.confirmationReadbacks[0]),
+        ),
       );
     },
     "provider_input_outside_causal_caller_capture",
@@ -1611,7 +1619,7 @@ for (const paddingMs of [0, 12]) {
       confirmation.utteranceEndedMs,
     );
     confirmation.utteranceEvidence = artifact(
-      manifestBytes(utteranceEvidence(confirmation)),
+      manifestBytes(utteranceEvidence(confirmation, readback)),
     );
     resealCases(bundle);
     await assert.rejects(
@@ -1636,11 +1644,19 @@ for (const [description, mutate] of [
     (evidence) => evidence.playback.generation++,
   ],
   ["a different playback sequence", (evidence) => evidence.playback.sequence++],
+  [
+    "different readback PCM",
+    (evidence) => (evidence.playback.pcmSha256 = hash("another-readback")),
+  ],
 ]) {
   test(`artifact verification rejects confirmation evidence with ${description}`, async () => {
     const { bundle, pins } = example();
-    const [confirmation] = bundle.cases[0].execution.observed.confirmations;
-    const evidence = utteranceEvidence(confirmation);
+    const { media, confirmations } = bundle.cases[0].execution.observed;
+    const [confirmation] = confirmations;
+    const evidence = utteranceEvidence(
+      confirmation,
+      media.confirmationReadbacks[0],
+    );
     mutate(evidence);
     confirmation.utteranceEvidence = artifact(manifestBytes(evidence));
     resealCases(bundle);
