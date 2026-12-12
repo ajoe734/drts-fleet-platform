@@ -1696,6 +1696,72 @@ test("readback PCM digest must match the claimed slice of the retrieved return W
   );
 });
 
+for (const [label, readbackSample, code] of [
+  [
+    "low-level PCMU noise",
+    (index) => (index % 2 ? 24 : -24),
+    "silent_confirmation_readback_wav",
+  ],
+  [
+    "low-level noise with a DC offset",
+    (index) => (index % 2 ? 1_052 : 924),
+    "silent_confirmation_readback_wav",
+  ],
+  [
+    "one subthreshold click",
+    (index) => (index === 0 ? 3_900 : 8),
+    "silent_confirmation_readback_wav",
+  ],
+  [
+    "audible content between silent edges",
+    (index) => (index >= 24 && index < 136 ? assistantSample(index) : 0),
+  ],
+]) {
+  test(`artifact verification checks attested readback with ${label}`, async () => {
+    const { bundle, pins } = example();
+    const [record] = bundle.cases;
+    const { media, confirmations } = record.execution.observed;
+    const [readback] = media.confirmationReadbacks;
+    const start =
+      (readback.firstCapturedMs - media.assistantCaptureStartedMs) * 8;
+    const end = (readback.captureEndedMs - media.assistantCaptureStartedMs) * 8;
+    let silentSamples = 0;
+    media.assistant.wav = artifact(
+      wav(media.assistant.durationMs, (index) => {
+        const sample =
+          index >= start && index < end
+            ? readbackSample(index - start)
+            : assistantSample(index);
+        if (sample === 0) silentSamples += 1;
+        return sample;
+      }),
+    );
+    media.assistant.silencePpm = Math.round(
+      (silentSamples * 1_000_000) / (media.assistant.durationMs * 8),
+    );
+    record.semanticReviews[0].assistantWavSha256 = media.assistant.wav.sha256;
+    readback.pcmSha256 = trackPcmDigest(
+      media,
+      "assistant",
+      readback.firstCapturedMs,
+      readback.captureEndedMs,
+    );
+    const [confirmation] = confirmations;
+    confirmation.utteranceEvidence = artifact(
+      manifestBytes(utteranceEvidence(confirmation, readback)),
+    );
+    resealCases(bundle);
+    const verification = verifyBundleArtifacts(bundle, pins, (uri) =>
+      artifactBytes.get(uri),
+    );
+    if (code) {
+      await assert.rejects(verification, { code });
+    } else {
+      assert.equal((await verification).livePasses, 1);
+    }
+  });
+}
+
 for (const [name, sampleAt, silencePpm, code] of [
   [
     "a return WAV with audible readback but silent provider audio",

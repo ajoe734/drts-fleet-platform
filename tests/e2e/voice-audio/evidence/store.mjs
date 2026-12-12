@@ -278,7 +278,7 @@ function verifyTrackWav(bytes, claims) {
         `${kind}_pcm_digest_mismatch`,
       );
       check(
-        kind === "provider_input"
+        kind === "provider_input" || kind === "confirmation_readback"
           ? firstAudibleFrameEndOffset(segment) < segment.length
           : pcmStats(segment).audible,
         "artifact",
