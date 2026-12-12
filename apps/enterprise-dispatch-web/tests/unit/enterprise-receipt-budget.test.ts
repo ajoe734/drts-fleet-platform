@@ -226,6 +226,56 @@ describe("enterprise booking detail session", () => {
   );
 });
 
+describe("enterprise booking and receipt access", () => {
+  it.each([
+    [
+      "app/bookings/[bookingId]/page.tsx",
+      "en",
+      "Access is not available right now",
+    ],
+    ["app/bookings/page.tsx", "zh", "目前沒有使用權限"],
+    [
+      "app/bookings/submitted/page.tsx",
+      "en",
+      "Access is not available right now",
+    ],
+    ["app/receipts/[bookingId]/page.tsx", "zh", "目前沒有使用權限"],
+  ] as const)(
+    "shows the localized no-access gate on %s (%s) when the session API denies access",
+    async (path, locale, title) => {
+      vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
+      vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+      const fetchSession = vi.fn(async () => apiResponse(null, 403));
+      vi.stubGlobal("fetch", fetchSession);
+      const loadUi = loadBookingPage(locale);
+      const { EnterpriseGatePage } = loadUi<
+        typeof import("@/components/enterprise-state-page")
+      >(resolve(appRoot, "components/enterprise-state-page.tsx"));
+      const { default: Page } = loadUi<{
+        default: (props: {
+          params: Promise<{ bookingId: string }>;
+          searchParams: Promise<{ bookingId: string }>;
+        }) => Promise<React.JSX.Element>;
+      }>(resolve(appRoot, path));
+      const page = await Page({
+        params: Promise.resolve({ bookingId }),
+        searchParams: Promise.resolve({ bookingId }),
+      });
+      const html = renderToStaticMarkup(
+        page.type === EnterpriseGatePage
+          ? await EnterpriseGatePage(page.props)
+          : page,
+      );
+
+      expect(html).toContain(title);
+      expect(fetchSession).toHaveBeenCalledExactlyOnceWith(
+        new URL("https://enterprise.invalid/api/auth/session"),
+        expect.objectContaining({ cache: "no-store" }),
+      );
+    },
+  );
+});
+
 describe("enterprise booking review and history", () => {
   it.each(["sedan", "van"] as const)(
     "does not promise an approval outcome or quota impact when a %s has no authoritative quote",

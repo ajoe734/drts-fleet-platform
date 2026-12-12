@@ -39,6 +39,9 @@ export default async function ReceiptPage({
     cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
   );
   if (!session) {
+    if (status === 403) {
+      return <EnterpriseGatePage kind="suspended" />;
+    }
     return (
       <EnterpriseGatePage
         kind={status === 503 ? "degraded" : "auth-required"}

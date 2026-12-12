@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { EnterpriseBookingHistory } from "@/components/enterprise-booking-lifecycle";
+import { EnterpriseGatePage } from "@/components/enterprise-state-page";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,
@@ -13,6 +14,9 @@ export default async function BookingsHistoryPage() {
     cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
   );
   if (!verified.session) {
+    if (verified.status === 403) {
+      return <EnterpriseGatePage kind="suspended" />;
+    }
     const locale = await getServerLocale();
     return (
       <div role="alert" data-testid="enterprise-search-auth-required">
