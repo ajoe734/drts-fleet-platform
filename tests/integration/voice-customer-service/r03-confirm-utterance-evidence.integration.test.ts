@@ -171,6 +171,7 @@ describe.skipIf(!connectionString)(
     ) {
       const sid = randomUUID(),
         scopeId = randomUUID(),
+        brandId = `r03-${scopeId}`,
         callId = randomUUID(),
         lineId = randomUUID(),
         profileId = randomUUID();
@@ -179,12 +180,12 @@ describe.skipIf(!connectionString)(
         [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
       );
       await pool.query(
-        "INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping) VALUES ($1,'r03-brand','test','{}')",
-        [scopeId],
+        "INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping) VALUES ($1,$2,'test','{}')",
+        [scopeId, brandId],
       );
       await pool.query(
-        "INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id) VALUES ($1,'test',$2,'r03-brand','test')",
-        [lineId, callId],
+        "INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id) VALUES ($1,'test',$2,$3,'test')",
+        [lineId, callId, brandId],
       );
       await pool.query(
         "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
@@ -281,7 +282,7 @@ describe.skipIf(!connectionString)(
             authorizedOrderIds: [],
             verifiedCallScope: {
               lineBindingId: lineId,
-              resourceScope: { brandId: "r03-brand", runtimeMapping: {} },
+              resourceScope: { brandId, runtimeMapping: {} },
             },
           });
         },
@@ -493,6 +494,19 @@ describe.skipIf(!connectionString)(
       f.bridge.silence();
       expect((await f.respond()).outcome).toBe("ok");
       const previous = f.contexts.at(-1)!;
+      // V0086 allows one nonterminal callback per session. Finish the
+      // first request through the durable service before testing a new one.
+      const first = await pool.query<{ task_id: string; version: number }>(
+        "SELECT task_id, version FROM voice.callback_task WHERE voice_session_id=$1 AND status='pending'",
+        [f.sid],
+      );
+      expect(first.rows).toHaveLength(1);
+      const cancelled = await callbacks.cancelCallbackDurable({
+        taskId: first.rows[0]!.task_id,
+        expectedVersion: first.rows[0]!.version,
+        reason: "First callback withdrawn before a separate request",
+      });
+      expect(cancelled.status).toBe("cancelled");
       const next = await f.proposal();
       await f.present(next.proposalRef);
       f.mutate(({ trustedContext: ctx }) => {
