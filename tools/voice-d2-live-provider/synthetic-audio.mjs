@@ -51,8 +51,10 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
   }),
 });
 
-export function getUtteranceProvenance(caseId) {
-  const entry = SYNTHETIC_UTTERANCES[caseId] ?? preparedUtterance(caseId);
+export function getUtteranceProvenance(
+  caseId,
+  entry = SYNTHETIC_UTTERANCES[caseId] ?? preparedUtterance(caseId),
+) {
   if (!entry) return null;
   return {
     case_id: entry.case_id,

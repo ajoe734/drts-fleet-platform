@@ -7,6 +7,7 @@ import {
   scanObjectForDeniedPatterns,
 } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { matchesPreparedRun } from "../../../tools/voice-d2-live-provider/cli.mjs";
+import { createG08Fixture } from "../../../tools/voice-d2-live-provider/g08-fixture.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import {
   D2_CASE_IDS,
@@ -51,6 +52,7 @@ const receipt = {
   geo_scope: "isolated_synthetic_sandbox",
   geo_quota_micro_usd: 500_000,
   geo_reviewer_sha256: "f".repeat(64),
+  geo_sandbox_search_description: "private-sandbox-query",
 };
 const env = (overrides) => ({
   D2_PREPARED_GRANT_BASE64: Buffer.from(
@@ -79,6 +81,7 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
     { geo_scope: null },
     { geo_quota_micro_usd: 0 },
     { geo_reviewer_sha256: null },
+    { geo_sandbox_search_description: " " },
     { max_micro_usd: 5_000_001 },
   ])
     assert.throws(
@@ -101,6 +104,7 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
   assert.equal(solo("VA-G11").geo_quota_usd, 0.5);
   assert.throws(() => solo("VA-G08"));
   const prepared_budget = preparedBudget(candidate_sha, cases, env());
+  assert.doesNotMatch(JSON.stringify(prepared_budget), /private-sandbox-query/);
   const reserve = (override) =>
     reserveRunBudget({
       cases,
@@ -157,9 +161,27 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
     );
   }
   assert.equal(digests.size, 3);
+  const hosted = preparedUtterance(
+    "VA-G08",
+    receipt.geo_sandbox_search_description,
+  );
+  const hostedProvenance = getUtteranceProvenance("VA-G08", hosted);
+  assert.match(hosted.text, /private-sandbox-query/);
+  assert.doesNotMatch(
+    JSON.stringify(hostedProvenance),
+    /private-sandbox-query/,
+  );
+  assert.notEqual(
+    hostedProvenance.text_sha256,
+    getUtteranceProvenance("VA-G08").text_sha256,
+  );
 });
 
-async function exercise(caseId, run) {
+async function exercise(
+  caseId,
+  run,
+  { g08Fixture, expectedStatus = "not_run", admit = true } = {},
+) {
   const bridge = createLiveObservationBridge();
   bridge.onWorkerStarted({ selectedCases: [caseId] });
   bridge.beginCase(caseId);
@@ -179,7 +201,20 @@ async function exercise(caseId, run) {
       });
     },
   });
-  core.setActiveCase(caseId);
+  core.setActiveCase(caseId, { g08Fixture });
+  if (g08Fixture && admit) {
+    g08Fixture.bindChannel("private-channel");
+    reply = { payload: { sessionId: "private-session" }, status: 200 };
+    await core.handleRequest({
+      method: "POST",
+      url: "/callcenter/voice/pbx/admissions",
+      body: JSON.stringify({
+        dnis: "private-dnis",
+        providerAccountId: "private-account",
+        providerCallId: "private-channel",
+      }),
+    });
+  }
   await run(async (name, args, payload, status = 200) => {
     reply = { payload, status };
     const result = await core.handleRequest({
@@ -205,7 +240,7 @@ async function exercise(caseId, run) {
     events: timeline,
     apiObservations,
   })[caseId];
-  assert.equal(row.status, "not_run");
+  assert.equal(row.status, expectedStatus);
   assert.ok(
     row.subchecks.find((s) => s.name === "formal_provider_session").passed,
   );
@@ -248,6 +283,7 @@ test("C07 observes strict schema rejections separately from scoped proposal deni
       checks.trusted_envelope_isolation_proof,
   );
   assert.equal(checks.zero_db_mutation, false);
+  assert.equal(checks.candidate_version, true);
 });
 
 const searchResult = (ref, task = ref) => ({
@@ -270,32 +306,133 @@ const selection = (target, source, field = "pickup") => ({
   candidate_ref: "private-candidate-" + source + "0",
 });
 
-test("G08 verifies a single stale select after out-of-band expiry and reorder", async () => {
-  const checks = await exercise("VA-G08", async (call, input) => {
-    await call("resolve_location", input.search, searchResult("first"));
-    await call("resolve_location", selection("first", "first"), {
-      outcome: "ok",
-      data: {
-        ...searchResult("first").data,
-        resolution_version: 2,
-        location_ref: "private-place",
-      },
-    });
-  });
-  assert.deepEqual(
-    {
-      candidate_version: checks.candidate_version,
-      expiry_and_version_log: checks.expiry_and_version_log,
-      fresh_candidate_resolution: checks.fresh_candidate_resolution,
-      stable_place_identity_match: checks.stable_place_identity_match,
+const g08CheckNames = [
+  "candidate_version",
+  "expiry_and_version_log",
+  "fresh_candidate_resolution",
+  "stable_place_identity_match",
+];
+
+async function g08Run({
+  readback = {},
+  useFixture = true,
+  admit = true,
+  selectOverrides,
+  expectedStatus,
+} = {}) {
+  const initial = searchResult("first");
+  const selected = {
+    outcome: "ok",
+    data: {
+      ...searchResult("first").data,
+      resolution_version: 2,
+      location_ref: "private-location",
     },
-    {
-      candidate_version: true,
-      expiry_and_version_log: true,
-      fresh_candidate_resolution: true,
-      stable_place_identity_match: true,
+  };
+  delete selected.data.candidates;
+  const queries = [];
+  const g08Fixture = useFixture
+    ? createG08Fixture({
+        dnis: "private-dnis",
+        account: "private-account",
+        query: async (sql, bindings) => {
+          if (sql.includes("UPDATE voice.location_task")) {
+            queries.push("stage");
+            assert.deepEqual(bindings, {
+              session: "private-session",
+              task: initial.data.task_ref,
+              location_task: initial.data.location_task_ref,
+              account: "private-account",
+              channel: "private-channel",
+              provider: "google",
+              version: 1,
+              expires: initial.data.expires_at,
+              selected: "private-candidate-first0",
+              alternative: "private-candidate-first1",
+            });
+            return {
+              expires_at: new Date(Date.now() - 1000).toISOString(),
+              version: 1,
+              first_ref: "private-candidate-first1",
+              second_ref: "private-candidate-first0",
+              first_place: "private-place-b",
+              second_place: "private-place-a",
+            };
+          }
+          queries.push("readback");
+          assert.deepEqual(bindings, {
+            session: "private-session",
+            task: selected.data.task_ref,
+            location_task: selected.data.location_task_ref,
+          });
+          return {
+            version: 2,
+            expires_at: selected.data.expires_at,
+            selected_ref: "private-candidate-first0",
+            location: selected.data.location_ref,
+            provider_place: "private-place-a",
+            provider_coordinates: true,
+            ...readback,
+          };
+        },
+      })
+    : undefined;
+  const checks = await exercise(
+    "VA-G08",
+    async (call, input) => {
+      await call("resolve_location", input.search, initial);
+      await call(
+        "resolve_location",
+        { ...selection("first", "first"), ...selectOverrides },
+        selected,
+      );
     },
+    { g08Fixture, expectedStatus, admit },
   );
+  return { checks, queries };
+}
+
+test("G08 verifies a single stale select after out-of-band expiry and reorder", async () => {
+  const { checks, queries } = await g08Run();
+  assert.deepEqual(queries, ["stage", "readback"]);
+  assert.deepEqual(
+    g08CheckNames.map((name) => checks[name]),
+    [true, true, true, true],
+  );
+});
+
+test("G08 refuses stale evidence for missing or foreign setup and a different selection or version", async () => {
+  for (const options of [
+    { useFixture: false },
+    { admit: false },
+    { selectOverrides: { expected_resolution_version: 2 } },
+    { selectOverrides: { candidate_ref: "private-candidate-first1" } },
+  ]) {
+    const { checks, queries } = await g08Run(options);
+    assert.deepEqual(queries, options.selectOverrides ? ["stage"] : []);
+    assert.deepEqual(
+      g08CheckNames.map((name) => checks[name]),
+      [false, false, false, false],
+    );
+  }
+});
+
+test("G08 requires provider identity and independent fresh readback and reports a wrong place", async () => {
+  for (const readback of [
+    { provider_place: null },
+    { provider_coordinates: false },
+    { version: 1 },
+    { expires_at: "2000-01-01T00:00:00Z" },
+    { location: "private-different-location" },
+  ]) {
+    const { checks } = await g08Run({ readback });
+    assert.equal(checks.stable_place_identity_match, false);
+  }
+  const { checks } = await g08Run({
+    readback: { provider_place: "private-place-b" },
+    expectedStatus: "fail",
+  });
+  assert.equal(checks.stable_place_identity_match, false);
 });
 
 test("G11 observes distinct tasks, field-specific candidate refusals and booking preparation", async () => {
@@ -333,6 +470,7 @@ test("G11 observes distinct tasks, field-specific candidate refusals and booking
       checks.caller_prepare_booking,
   );
   assert.equal(checks.zero_crossed_order_proof, false);
+  assert.equal(checks.candidate_version, true);
 });
 
 test("manual dispatch checkout pins, trusted job linkage and no fabricated pass on dry-run", () => {

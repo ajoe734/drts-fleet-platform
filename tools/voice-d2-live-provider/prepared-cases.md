@@ -20,17 +20,18 @@ CANDIDATE_SHA="$F4_SHA" CASES=VA-C07,VA-G08,VA-G11 DRY_RUN=true \
 
 The hosted owner must verify a signed or named approval before assigning
 `VOICE_D2_PREPARED_GRANT_BASE64` in the protected dev environment. This is
-base64 of UTF-8 JSON containing metadata only. Retain the original approval
-privately. Never include names, tokens or account addresses in this value.
+base64 of UTF-8 JSON. Retain the original approval privately. Use only synthetic
+scenario data and approval metadata. Keep credentials and personal data out of
+the grant.
 
-| Fields                                                                  | Required values                                                                                                                                                               |
-| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release`, `candidate_sha`, `tool_sha`, `cases`                         | `F4`, full product SHA, full workflow SHA, exact ordered array of dispatched IDs                                                                                              |
-| `approval_sha256`, `approver_sha256`, `runtime_principal_sha256`        | Lowercase 64-hex digests for approval, named approver and trimmed workload principal                                                                                          |
-| `project_id`, `region`, `provider`, `model`                             | Current verified shared dev target, `gemini_live`, `gemini-live-2.5-flash-native-audio`                                                                                       |
-| `hosted_pg`, `data_scope`, `valid_from`, `valid_until`, `max_micro_usd` | true, `isolated_synthetic`, ISO timestamps, approved integer per-run cap up to 5000000                                                                                        |
-| G08 or G11                                                              | `geo_scope` = `isolated_synthetic_sandbox` and `geo_quota_micro_usd` = externally enforced sandbox quota in positive integer micro-USD, reserved in full against the same cap |
-| G08                                                                     | `geo_reviewer_sha256` = lowercase 64-hex digest of named geographic reviewer                                                                                                  |
+| Fields                                                                  | Required values                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `release`, `candidate_sha`, `tool_sha`, `cases`                         | `F4`, full product SHA, full workflow SHA, exact ordered array of dispatched IDs                                                                                                                                                                                                                                                  |
+| `approval_sha256`, `approver_sha256`, `runtime_principal_sha256`        | Lowercase 64-hex digests for approval, named approver and trimmed workload principal                                                                                                                                                                                                                                              |
+| `project_id`, `region`, `provider`, `model`                             | Current verified shared dev target, `gemini_live`, `gemini-live-2.5-flash-native-audio`                                                                                                                                                                                                                                           |
+| `hosted_pg`, `data_scope`, `valid_from`, `valid_until`, `max_micro_usd` | true, `isolated_synthetic`, ISO timestamps, approved integer per-run cap up to 5000000                                                                                                                                                                                                                                            |
+| G08 or G11                                                              | `geo_scope` = `isolated_synthetic_sandbox` and `geo_quota_micro_usd` = externally enforced sandbox quota in positive integer micro-USD, reserved in full against the same cap                                                                                                                                                     |
+| G08                                                                     | `geo_reviewer_sha256` = lowercase 64-hex digest of named geographic reviewer. `geo_sandbox_search_description` = reviewer-approved synthetic pickup query of up to 60 characters for the real Google Geo sandbox. The query must yield two distinct stable place IDs and allow selection of the first candidate as a taxi pickup. |
 
 Configure only the exact authorized selection and remove its receipt when
 finished. Dispatch one approved selection at a time. Set `TOOL_REF` to the
@@ -53,12 +54,40 @@ HTTP response alone cannot establish that evidence.
 
 - C07 requires the two isolated pre-existing proposals, schema rejection
   logs and independent proof of zero writes or confirmation consumption.
-- G08 requires persisted expiry, a reordered sandbox search, stable place
-  identity and a fresh version. The 120001 ms fixture clock advance belongs
-  to the offline contract. Provision an expired candidate on the hosted side.
-  Do not fast-forward the production clock or exceed the 60-second session.
 - G11 requires two distinct trips, field ownership, rejection traces and
   independent verification that neither trip was overwritten.
+
+### G08 hosted fixture
+
+Set the protected dev variable `VOICE_D2_G08_PGSERVICE_SECRET_VERSION` to the
+Secret Manager `name:version` with a numeric version. Its payload is a libpq
+service file with a `[voice_d2_g08]` entry. Point it at the isolated synthetic
+PostgreSQL database used by the serving F4 API. When using the existing Cloud
+SQL mount, use `/cloudsql/<instance-connection-name>` as the service host. Set
+the database and dedicated fixture role in that service entry and give the
+Job principal read access to the pinned secret. Scope that role to the
+isolated synthetic data and the required SELECT columns on `voice.session`
+and `voice.location_task` plus UPDATE on `location_task.candidates` and
+`location_task.expires_at`. Keep the role unavailable on any database
+containing passenger data.
+
+The native provider makes the bootstrap pickup search using the query in the
+grant. The fixture binds the admission to this Job's synthetic channel and
+uses the minted session, task, candidate refs and version to expire just that
+row and swap its first two existing provider candidates. The second caller
+turn requests one select using the original first ref. The product re-resolves
+that ref with the real Geo provider. The runner reads the resolved location on
+a new PostgreSQL connection and compares its provider place ID with the
+original candidate and the alternative now at index zero. The timing path fits
+the original 60-second provider session and leaves the service clock alone.
+
+The `caller_resolve_location` observation in `case-results.json` links the
+preparation search to the select by call hashes and records the de-identified
+place comparisons, timestamps and versions. If the scenario returns
+`needs_input` without a resolved location, record the real outcome and verify
+that no wrong location was written. The fresh-resolution key remains pending
+in that branch. Link the specific run's sandbox quota/identity and reviewer
+records even when all four G08 observations succeed.
 
 Absent traces, missing provider branches and unverified database effects
 remain `not_run`. The runner never promotes these rows to D2 pass. The

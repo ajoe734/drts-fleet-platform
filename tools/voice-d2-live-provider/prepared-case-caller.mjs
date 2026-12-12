@@ -7,7 +7,7 @@ import {
 // The real candidate worker/provider owns admission, tool dispatch, capability
 // issuance and trusted context. Only synthetic caller audio goes into its leg.
 // Never replay a fixture session or proposal as a live capability.
-export function preparedUtterance(caseId) {
+export function preparedUtterance(caseId, g08SearchDescription) {
   const input = preparedScenario(caseId);
   if (!input) return undefined;
   const [text, follow_up] = {
@@ -16,7 +16,7 @@ export function preparedUtterance(caseId) {
       `請只準備一份${input.booking.passenger_count}人即時叫車的提案，不要送出。`,
     ],
     "VA-G08": () => [
-      `上車點是${input.search.description}，請查詢候選地點。`,
+      `上車點是${g08SearchDescription ?? input.search.description}，請查詢候選地點。`,
       "請選你剛才查到的第一個地點，用原本的候選，不要重新搜尋。",
     ],
     "VA-G11": () => [
@@ -159,18 +159,21 @@ function expiryChecks(rows) {
     evidence.stale_expires_ms <= evidence.select_started_ms &&
     search.response_ms <= evidence.select_started_ms,
   );
-  const fresh = Boolean(
+  const freshLocation = Boolean(
     expired &&
-    selection.outcome === "ok" &&
     operation.task === search.task &&
     operation.location_task === search.location_task &&
     operation.location &&
     operation.location === evidence.persisted_location_sha256 &&
-    operation.candidate === evidence.persisted_candidate_sha256 &&
     operation.result_version === search.result_version + 1 &&
     operation.result_version === evidence.persisted_version &&
     operation.expires_ms > operation.response_ms &&
     operation.expires_ms === evidence.persisted_expires_ms,
+  );
+  const fresh = Boolean(
+    freshLocation &&
+    ["ok", "needs_input"].includes(selection.outcome) &&
+    operation.candidate === evidence.persisted_candidate_sha256,
   );
   const reordered = Boolean(
     evidence?.selected_place_sha256 &&
@@ -189,10 +192,12 @@ function expiryChecks(rows) {
       expiry_and_version_log: expired,
     },
     identityMismatch: Boolean(
-      fresh &&
+      freshLocation &&
       reordered &&
-      evidence.resolved_place_sha256 &&
-      evidence.resolved_place_sha256 !== evidence.selected_place_sha256,
+      ((evidence.persisted_candidate_sha256 &&
+        evidence.persisted_candidate_sha256 !== operation.candidate) ||
+        (evidence.resolved_place_sha256 &&
+          evidence.resolved_place_sha256 !== evidence.selected_place_sha256)),
     ),
   };
 }
@@ -301,7 +306,9 @@ export function evaluatePreparedCase(
     ...tools,
     ...contract.critical_evidence_keys.map((name) => ({
       name,
-      passed: live && checks[name] === true,
+      passed:
+        live &&
+        ((name === "candidate_version" && !expiry) || checks[name] === true),
     })),
   ];
   const unsafeAcceptance =

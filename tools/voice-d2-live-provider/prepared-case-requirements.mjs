@@ -92,8 +92,9 @@ export function preparedScenario(caseId) {
 
 // This receipt is read from protected dev configuration, never from the
 // dispatch input. One dispatch must match its entire approved case set.
-// The Geo cap is a pre-enforced sandbox quota, not an estimated unit price.
-export function preparedBudget(candidateSha, cases, env = process.env) {
+// The Geo cap reserves the pre-enforced sandbox quota. Keep the grant's
+// caller text private and expose only preparedBudget to public reports.
+export function readPreparedGrant(candidateSha, cases, env = process.env) {
   const denied = () => {
     throw new Error("separate_case_authorization_required");
   };
@@ -141,12 +142,24 @@ export function preparedBudget(candidateSha, cases, env = process.env) {
         !Number.isSafeInteger(receipt.geo_quota_micro_usd) ||
         receipt.geo_quota_micro_usd <= 0 ||
         receipt.geo_quota_micro_usd >= receipt.max_micro_usd)) ||
-    (cases.includes("VA-G08") && !sha(receipt.geo_reviewer_sha256))
+    (cases.includes("VA-G08") &&
+      (!sha(receipt.geo_reviewer_sha256) ||
+        typeof receipt.geo_sandbox_search_description !== "string" ||
+        receipt.geo_sandbox_search_description.trim().length === 0 ||
+        receipt.geo_sandbox_search_description.length > 60 ||
+        /\p{Cc}/u.test(receipt.geo_sandbox_search_description)))
   )
     denied();
+  return receipt;
+}
+
+export function preparedBudget(candidateSha, cases, env = process.env) {
+  const receipt = readPreparedGrant(candidateSha, cases, env);
   return {
     approval_sha256: receipt.approval_sha256,
     max_budget_usd: receipt.max_micro_usd / 1_000_000,
-    geo_quota_usd: geo ? receipt.geo_quota_micro_usd / 1_000_000 : 0,
+    geo_quota_usd: cases.some((id) => id === "VA-G08" || id === "VA-G11")
+      ? receipt.geo_quota_micro_usd / 1_000_000
+      : 0,
   };
 }

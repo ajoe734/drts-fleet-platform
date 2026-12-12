@@ -4,7 +4,10 @@ import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
 import { preparedUtterance } from "./prepared-case-caller.mjs";
-import { preparedBudget } from "./prepared-case-requirements.mjs";
+import {
+  PREPARED_CASE_IDS,
+  readPreparedGrant,
+} from "./prepared-case-requirements.mjs";
 import { parseDispatchInputs } from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
@@ -450,8 +453,13 @@ async function runJob() {
 
             bridge.beginCase(caseId);
 
-            const prepared = preparedUtterance(caseId);
-            if (prepared) preparedBudget(inputs.candidate_sha, inputs.cases);
+            const grant = PREPARED_CASE_IDS.includes(caseId)
+              ? readPreparedGrant(inputs.candidate_sha, inputs.cases)
+              : null;
+            const prepared = preparedUtterance(
+              caseId,
+              grant?.geo_sandbox_search_description,
+            );
             const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
             const g08Query = caseId === "VA-G08" ? hostedG08Query() : null;
             const g08Ready =
@@ -590,7 +598,9 @@ async function runJob() {
               );
 
               if (prepared) {
-                await new Promise((resolve) => setTimeout(resolve, 8_000));
+                await new Promise((resolve) =>
+                  setTimeout(resolve, g08Fixture ? 12_000 : 8_000),
+                );
                 if (g08Fixture && !g08Fixture.isStaged()) {
                   fixtureStatus[caseId] = "fixture_unavailable";
                   continue;
@@ -601,7 +611,8 @@ async function runJob() {
                   20,
                 );
                 preparedAudio[caseId] = {
-                  audio_text_sha256: getUtteranceProvenance(caseId).text_sha256,
+                  audio_text_sha256: getUtteranceProvenance(caseId, utterance)
+                    .text_sha256,
                   audio_pcm_sha256: callerPcmDigest([
                     ...synth.frames,
                     ...followUp.frames,
@@ -629,7 +640,10 @@ async function runJob() {
                 bridge.onMediaSummary({
                   caseId,
                   audioSummary,
-                  utteranceProvenance: getUtteranceProvenance(caseId),
+                  utteranceProvenance: getUtteranceProvenance(
+                    caseId,
+                    utterance,
+                  ),
                 });
               }
             } catch {
