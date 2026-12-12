@@ -710,6 +710,7 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         "ci_sha",
         "ci_status",
         "ci_run_url",
+        "ci_recovery_generation",
         "pr_url",
         "merge_sha",
         "acceptance_evidence",
@@ -2680,11 +2681,12 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
     if observed_generation and task.get("candidate_generation") != observed_generation:
         return
-    if os.environ.get("OBSERVED_BLOCKED_CI") == "1" and task.get("status") != "blocked":
+    observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
+    if observed_blocked and task.get("status") != "blocked":
         return
     if task.get("status") == "blocked":
         if head_sha != candidate_sha or any(
-            os.environ.get(name) and os.environ[name] != task.get(field)
+            (observed_blocked or os.environ.get(name)) and os.environ.get(name) != task.get(field)
             for name, field in (("PR_URL", "pr_url"), ("CANDIDATE_BRANCH", "candidate_branch"))
         ):
             return
@@ -2734,6 +2736,14 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
+        # A generic green rollup cannot qualify a blocked task for the Chair reserve.
+        if (
+            observed_blocked and observed_generation and ci_status == "success"
+            and os.environ.get("OBSERVED_CI_RECOVERY_SUCCESS") == "1"
+        ):
+            task["ci_recovery_generation"] = observed_generation
+        else:
+            task.pop("ci_recovery_generation", None)
 
     if task.get("status") == "blocked":
         # Only an explicit resume transaction may clear blockers. A closed

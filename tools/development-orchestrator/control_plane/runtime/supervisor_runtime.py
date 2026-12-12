@@ -219,13 +219,10 @@ from common import (
 )
 from github_bus import (
     GitHubBusError,
-    action_run_id,
     bound_task_pr,
-    candidate_ci_status,
+    candidate_ci_recovery_observation_succeeded,
     candidate_pr_observation,
     infer_repo_slug,
-    latest_check_runs,
-    latest_workflow_checks,
     sync_github_bus,
 )
 from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
@@ -6523,15 +6520,14 @@ CHAIR_CI_RECOVERY_RESERVE = 2
 
 
 def candidate_ci_recovery_ready(record: dict[str, Any]) -> bool:
-    """Structurally explicit-positive: eligible recovery context (identity,
-    retained handoff, a recoverable blocker set) whose board CI evidence is
-    success for that exact candidate. No free text is inspected."""
+    """Require a recoverable blocker set and verified own-workflow CI evidence."""
     recovery = record.get("candidate_ci_recovery")
     task = record.get("task") or {}
     return (
         isinstance(recovery, dict)
         and str(task.get("ci_status") or "").lower() == "success"
         and task.get("ci_sha") == recovery["candidate_sha"]
+        and task.get("ci_recovery_generation") == recovery["candidate_generation"]
     )
 
 
@@ -8524,43 +8520,6 @@ def apply_chair_parent_resume_action(
         },
     )
     return True
-
-
-def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
-    """Stricter than candidate_ci_status, for explicit CI recovery only.
-
-    candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
-    workflow runs; it also passes when no Actions run exists at all. Recovery
-    needs an OPEN PR whose own workflow runs each completed with SUCCESS and
-    produced at least one SUCCESS job row for this head.
-    """
-    if str(observation.get("state") or "").upper() != "OPEN":
-        return False, ""
-    ci_status, ci_url = candidate_ci_status(observation)
-    if ci_status != "success":
-        return False, ""
-    try:
-        checks, workflow_runs = latest_workflow_checks(observation)
-    except (ValueError, TypeError):
-        return False, ""
-    if not workflow_runs:
-        return False, ""
-    rows = latest_check_runs(checks, separate_runs=True)
-    for row in rows:
-        if (
-            str(row.get("status") or "").upper() != "COMPLETED"
-            or str(row.get("conclusion") or "").upper() not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
-        ):
-            return False, ""
-    for run in workflow_runs:
-        if str(run.get("status") or "").upper() != "COMPLETED" or str(run.get("conclusion") or "").upper() != "SUCCESS":
-            return False, ""
-        if not any(
-            action_run_id(row) == run.get("id") and str(row.get("conclusion") or "").upper() == "SUCCESS"
-            for row in rows
-        ):
-            return False, ""
-    return True, ci_url
 
 
 def apply_chair_candidate_ci_resume_action(

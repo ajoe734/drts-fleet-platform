@@ -4289,6 +4289,87 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual([(row["type"], row["resume_basis"]) for row in runtime_rows],
                          [("chair_parent_resume_applied", "candidate_ci_recovered")])
 
+    def test_recovery_reserve_admits_own_workflow_success_past_skipped_and_neutral(self) -> None:
+        import github_bus
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        window = [f"ORDINARY-{index}" for index in range(supervisor.CHAIR_BLOCKED_TASK_WINDOW)]
+        self.board["tasks"] = [{"id": task_id, "status": "blocked", "phase": self.task["phase"],
+                                "owner": "Pi", "reviewer": "Codex", "depends_on": []}
+                               for task_id in window]
+        self.board["blockers"] = []
+        fixtures = {}
+        for number, conclusion in enumerate(("skipped", "neutral", "success"), start=31):
+            task_id = f"CI-{conclusion.upper()}"
+            sha = f"{number:040x}"
+            branch = f"pi/{task_id.lower()}"
+            url = f"https://github.com/acme/fleet/pull/{number}"
+            task = {**self.task, "id": task_id, "status": "in_progress", "candidate_sha": sha,
+                    "ci_sha": sha, "candidate_branch": branch, "pr_url": url}
+            task["candidate_review_handoff"] = {key: task[key] for key in self.task["candidate_review_handoff"]}
+            self.board["tasks"].append(task)
+            check = {**self.pr["statusCheckRollup"][0], "conclusion": conclusion.upper(),
+                     "detailsUrl": f"https://github.com/acme/fleet/actions/runs/{number}/job/12"}
+            pr = {**self.pr, "headRefOid": sha, "headRefName": branch, "url": url, "statusCheckRollup": [check]}
+            run = {**self.run, "id": number, "head_sha": sha, "head_branch": branch,
+                   "pull_requests": [{"number": number}], "conclusion": conclusion}
+            fixtures[number] = pr, run
+        self.path.write_text(json.dumps(self.board))
+        for task in self.board["tasks"][-3:]:
+            result = run_task_board_command(self.config, "blocker",
+                                            [task["id"], "Waiting for the Actions rerun", "Codex", "--candidate-ci"],
+                                            environ={"AI_NAME": "Pi"})
+            self.assertTrue(result.ok, result.error)
+
+        def gh_fixture(argv):
+            if argv[0] == "pr":
+                return dict(fixtures[int(argv[2])][0])
+            sha = argv[1].partition("head_sha=")[2].split("&")[0]
+            return [{"workflow_runs": [fixtures[int(sha, 16)][1]]}]
+
+        def selected(board):
+            return [row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)]
+
+        def resume_action(board, task):
+            return {
+                **self.action,
+                **{key: task[key] for key in ("candidate_sha", "candidate_generation", "pr_url")},
+                "task_id": task["id"],
+                "blocker_fingerprint": open_blocker_fingerprint(board["blockers"], task["id"])[0],
+            }
+
+        bus_state = {}
+        with mock.patch.object(github_bus, "gh_json", side_effect=gh_fixture):
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual([task["ci_status"] for task in board["tasks"][-3:]], ["success"] * 3)
+            self.assertEqual(selected(board), [*window, "CI-SUCCESS"])
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            success_run = fixtures[33][1]
+            # The newer observation can invalidate strict evidence while
+            # the generic candidate status still reads success.
+            success_run["conclusion"] = "neutral"
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(
+                self.config, {}, resume_action(board, board["tasks"][-1])))
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            success_run["conclusion"] = "success"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), [*window, "CI-SUCCESS"])
+            for task in board["tasks"][-3:]:
+                self.assertEqual(supervisor.apply_chair_parent_resume_action(self.config, {}, resume_action(board, task)),
+                                 task["id"] == "CI-SUCCESS")
+
+        applied = supervisor.load_status(self.config)
+        self.assertEqual([task["status"] for task in applied["tasks"][-3:]], ["blocked", "blocked", "review"])
+        self.assertEqual([row["status"] for row in applied["blockers"]], ["open", "open", "resolved"])
+
     def test_pending_failure_foreign_provenance_head_branch_and_PR_do_not_resume(self) -> None:
         import github_bus
         import copy
@@ -5024,6 +5105,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                          ci_status="success",
                          candidate_generation="62efb825eb934848bf16327124af1ba1", pr_url=pr_url,
                          candidate_branch="pi/pax-ops-prepare-error-diagnostic")
+        self.task["ci_recovery_generation"] = self.task["candidate_generation"]
         self.task["candidate_review_handoff"] = {k: self.task[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
         def row(task_id, **changes):
@@ -5981,7 +6063,7 @@ class ChairBlockedSelectionReachabilityTests(unittest.TestCase):
             "status": "blocked", "waiting_for": "Gemini", "depends_on": [], "next": "Blocked",
             "candidate_sha": "a" * 40, "candidate_generation": "generation-one",
             "candidate_branch": "pi/existing-candidate", "pr_url": "https://github.com/acme/fleet/pull/31",
-            "ci_status": "success", "ci_sha": "a" * 40,
+            "ci_status": "success", "ci_sha": "a" * 40, "ci_recovery_generation": "generation-one",
         }
         target["candidate_review_handoff"] = {k: target[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
@@ -6056,6 +6138,8 @@ class ChairBlockedSelectionReachabilityTests(unittest.TestCase):
             "ci_failure": {"ci_status": "failure"},
             "ci_for_other_candidate": {"ci_sha": "b" * 40},
             "ci_missing": {"ci_status": None},
+            "no_own_ci_observation": {"ci_recovery_generation": None},
+            "stale_own_ci_observation": {"ci_recovery_generation": "previous-generation"},
             "two_open_blockers": {"_extra_blockers": 1},
             "handoff_missing": {"candidate_review_handoff": None},
             "pr_missing": {"pr_url": None},
@@ -6249,7 +6333,7 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
                 "status": "blocked", "waiting_for": "Gemini", "depends_on": [], "artifacts": [], "acceptance": [],
                 "next": "Blocked", "candidate_sha": "a" * 40, "candidate_generation": "generation-one",
                 "candidate_branch": "pi/existing-candidate", "pr_url": "https://github.com/acme/fleet/pull/31",
-                "ci_status": "success", "ci_sha": "a" * 40}
+                "ci_status": "success", "ci_sha": "a" * 40, "ci_recovery_generation": "generation-one"}
         task["candidate_review_handoff"] = {k: task[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
         task.update(changes)

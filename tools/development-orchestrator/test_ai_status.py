@@ -326,11 +326,17 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
             return [r["task_id"] for r in supervisor.chair_blocked_task_selection(config, state)]
 
         self.assertNotIn(task["id"], selected())
-        observed = {"number": int(task["pr_url"].rsplit("/", 1)[-1]), "url": task["pr_url"],
+        number = int(task["pr_url"].rsplit("/", 1)[-1])
+        observed = {"number": number, "url": task["pr_url"],
                     "headRefOid": task["candidate_sha"], "headRefName": task["candidate_branch"],
                     "state": "OPEN", "mergeStateStatus": "CLEAN",
                     "statusCheckRollup": [{"name": "unit", "workflowName": "CI",
-                                           "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+                                           "detailsUrl": "https://github.com/example/fleet/actions/runs/81/job/12",
+                                           "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    "workflowRuns": [{"id": 81, "workflow_id": 7, "event": "pull_request",
+                                      "head_sha": task["candidate_sha"], "head_branch": task["candidate_branch"],
+                                      "pull_requests": [{"number": number}], "created_at": "2026-10-27T01:00:00Z",
+                                      "status": "completed", "conclusion": "success"}]}
 
         def persist(_config, command, *args, actor, extra_env):
             self.assertEqual(command, "reconcile-candidate")

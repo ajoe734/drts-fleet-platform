@@ -74,8 +74,7 @@ def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | 
 
 
 def candidate_ci_blockers_recoverable(
-    blockers: Iterable[Any] | None, task: Mapping[str, Any], identity: Mapping[str, str], *,
-    allow_legacy: bool = True,
+    blockers: Iterable[Any] | None, task: Mapping[str, Any], identity: Mapping[str, str],
 ) -> bool:
     """Keep the explicit single legacy-blocker route and require positive proof for a set.
 
@@ -83,7 +82,7 @@ def candidate_ci_blockers_recoverable(
     Missing records and mixed sets cannot prove that CI is the only obstacle.
     """
     rows = open_task_blockers(blockers, str(task.get("id") or ""))
-    if allow_legacy and len(rows) == 1 and "kind" not in rows[0] and "candidate_ci_identity" not in rows[0]:
+    if len(rows) == 1 and "kind" not in rows[0] and "candidate_ci_identity" not in rows[0]:
         return True
     return bool(rows) and all(
         row.get("kind") == "candidate_ci"

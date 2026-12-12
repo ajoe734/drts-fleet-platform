@@ -1038,6 +1038,43 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     return ("running" if pending else "success"), details_url
 
 
+def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
+    """Stricter than candidate_ci_status, for explicit CI recovery only.
+
+    candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
+    workflow runs; it also passes when no Actions run exists at all. Recovery
+    needs an OPEN PR whose own workflow runs each completed with SUCCESS and
+    produced at least one SUCCESS job row for this head.
+    """
+    if str(observation.get("state") or "").upper() != "OPEN":
+        return False, ""
+    ci_status, ci_url = candidate_ci_status(observation)
+    if ci_status != "success":
+        return False, ""
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False, ""
+    if not workflow_runs:
+        return False, ""
+    rows = latest_check_runs(checks, separate_runs=True)
+    for row in rows:
+        if (
+            str(row.get("status") or "").upper() != "COMPLETED"
+            or str(row.get("conclusion") or "").upper() not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
+        ):
+            return False, ""
+    for run in workflow_runs:
+        if str(run.get("status") or "").upper() != "COMPLETED" or str(run.get("conclusion") or "").upper() != "SUCCESS":
+            return False, ""
+        if not any(
+            action_run_id(row) == run.get("id") and str(row.get("conclusion") or "").upper() == "SUCCESS"
+            for row in rows
+        ):
+            return False, ""
+    return True, ci_url
+
+
 def candidate_pr_for_task(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1089,13 +1126,11 @@ def reconcile_candidate_lifecycle(
     for task in status.get("tasks", []):
         blocked = task.get("status") == "blocked"
         if blocked:
-            # Refresh evidence for explicit CI-only waits outside the Chair
-            # window as well. The board stays blocked until Chair verification.
+            # Refresh eligible waits outside the Chair window as well. The
+            # board stays blocked until Chair verification.
             identity = candidate_ci_recovery_identity(task)
             if (task.get("external_gate") or task.get("mutates_canonical") is False or not identity
-                    or not candidate_ci_blockers_recoverable(
-                        status.get("blockers"), task, identity, allow_legacy=False
-                    )):
+                    or not candidate_ci_blockers_recoverable(status.get("blockers"), task, identity)):
                 continue
         elif task.get("status") not in {"review", "integrating"}:
             continue
@@ -1155,12 +1190,17 @@ def reconcile_candidate_lifecycle(
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
+            recovered, _ = candidate_ci_recovery_observation_succeeded(observation)
+            if recovered:
+                env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1"
         # Compare the fields the board transaction can persist. An empty URL
         # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
         }
+        if blocked:
+            observed_fields["ci_recovery_generation"] = task["candidate_generation"] if recovered else ""
         for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
                                 ("CI_RUN_URL", "ci_run_url")):
             if env[env_name]:
