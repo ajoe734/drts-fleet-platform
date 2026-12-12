@@ -2161,6 +2161,18 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which can return 403 Forbidden during apt-get update. Isolate only that
+          # unrelated external APT source so Playwright installs Chromium deps from
+          # Ubuntu packages without altering any Ubuntu repository or test step.
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+              sudo mv "$src" "${src}.disabled"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+          fi
           pnpm exec playwright install --with-deps chromium
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts
