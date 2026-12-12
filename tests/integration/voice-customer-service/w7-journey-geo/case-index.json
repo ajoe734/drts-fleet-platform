@@ -423,14 +423,26 @@
       "db_obligation": "正向場次兩筆 action 各自留收據；故障注入場次記錄部分成功狀態與補償追蹤，絕不謊稱兩步皆成功。",
       "tool_obligation": "先查新方案可行性，不暗中先取消原單；每個 action 有獨立 operation_ref 與 receipt。",
       "status": "not_run",
-      "assertions": [],
-      "limits": "No preflight cancel/rebook composite or partial-success compensation fixture; two independent successful create tasks do not prove compensation. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "not_implemented",
+      "assertions": [
+        "Same-product replacement and cancellation previews preserve the original order and business counts; cancellation snapshot preserves unknown fee and version 1. Separate confirmations commit old order cancelled v2 and a distinct new order, with different operation refs and independently projected succeeded receipts.",
+        "Injected receipt-write transport failure rolls back replacement order/link/receipt/audit and confirmation consumption while retaining old cancellation. Draft intent is durable, operation receipt is null and get_operation_status reports drafting; retry plus replay creates exactly one replacement."
+      ],
+      "limits": "Harness sequences separate same-product actions. No cross-product nine-seat/wheelchair availability, supply preflight, model/audio consequences, product-enforced composite workflow, commit-race error envelope or persisted compensation tracking. Injected SQL transport error propagates; draft/armed state and explicit retry are not an automatic compensation receipt. Cancellation receipt is a committed-intent projection, not a command_receipt row. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "implemented_not_run",
       "probe_assertion_scope": "partial_db_obligation",
-      "tests": [],
+      "tests": [
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once"
+        }
+      ],
       "existing_evidence": [],
-      "assertions_execution_status": "not_implemented",
-      "source_authorities": ["booking", "cancel"]
+      "assertions_execution_status": "not_run",
+      "source_authorities": ["booking", "cancel", "confirmation", "orders"]
     },
     {
       "case_id": "VA-C01",
@@ -973,5 +985,5 @@
       ]
     }
   },
-  "probe_count": 23
+  "probe_count": 25
 }

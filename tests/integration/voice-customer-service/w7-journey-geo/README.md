@@ -4,9 +4,9 @@
 這是 D1 component evidence 索引，沒有任何完整 VA 案通過、凍結 F4、真人、電話、
 真地理、D2/D3 或支付成功聲明。原案例規格保持唯讀。
 
-目前有 23 個正式 domain/repository PG probes，對應 36 案的部分資料庫義務。
-其中新增 3 個退款 probes，涵蓋 B09、B10；尚未 hosted 執行。VA-B11 仍缺取消重訂
-與部分成功補償 fixture。各案保留具體限制。
+目前有 25 個正式 domain/repository PG probes，對應 37 案的部分資料庫義務。
+新增的 3 個退款 probes 與 2 個 B11 獨立取消／重訂 probes 均尚未 hosted 執行。
+B11 的跨產品可售性 preflight、正式複合流程及持久化補償追蹤仍缺證據；各案保留具體限制。
 只有 VA-L04 的 multi-order fence/link projection 有可沿用的歷史 hosted 證據，
 其餘新斷言仍為 `not_run`。原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
 只能證明讀取與 linking guard，不能當作第二次產品建單成功。
@@ -39,7 +39,7 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   10 個 skipped jobs 是未選用的外部診斷／驗收，不是 R03 assertions。
   API 未提供排隊原因。小型原始回覆及 digest 見 ledger。
 - 上述 immutable run 只含舊 20 probes。本輪新增退款測試後，不得用它宣稱目前
-  23 probes 全數通過。原 run 保留不動，可用 `--source-ref` 驗證其原始版本；
+  25 probes 全數通過。原 run 保留不動，可用 `--source-ref` 驗證其原始版本；
   新測試需後續新 immutable 組合 SHA 的完整 R03 hosted 結果。未重複 dispatch。
 
 恢復 hosted 驗證的條件是原 run 產生 integration job 與最終結果／artifact。
@@ -86,7 +86,7 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 ```
 
 上述 historical 模式只驗證舊 checkout，不給目前新增 probes credit。新 run 驗證
-時省略 `--source-ref`、提供新 checkout SHA／run ID，必須對上目前完整 23 probes。
+時省略 `--source-ref`、提供新 checkout SHA／run ID，必須對上目前完整 25 probes。
 
 ## 驗收與未解 finding
 
@@ -103,23 +103,36 @@ paymentRefund，無退款 PG fixture；這是覆蓋新增，不是產品修復�
 
 以上均待 matching hosted 結果。gateway 授權清單／PSP stub 邊界與尚未覆蓋的
 政策版本切換、payment／voice 兩交易間 crash 恢復列在 case-index，不冒稱完整 B10。
-B11 的 `handlePrepareBookingChange`、`handlePrepareBookingCancellation` 及建單是不同
-action 路徑；目前仍沒有先查新方案、兩步故障與持久化補償追蹤的 fixture。
-這不表示正式產品沒有補償能力；未給 B11 PG credit。
+B11 本輪新增 2 個未執行 probe：
+
+- 同產品新方案 proposal／取消 preview 不改舊單；分開確認後舊單 cancelled v2、
+  新單獨立，兩個 operation_ref 與 receipt projection 各自可讀。取消由 committed
+  intent 投影；實體 command_receipt 只有原建單與重訂各一筆。
+- 新單 order/link 寫入後、command_receipt 寫入前注入 SQL transport failure，
+  新單交易及 confirmation consumption 回滾、舊取消保持；intent 仍 drafting、
+  receipt projection 為 null、get_operation_status 為 drafting。明確重試與 replay
+  最終只有一筆重訂。fixture 沒有造補償案件／收據。
+
+`handlePrepareBookingChange`、`handlePrepareBookingCancellation` 及建單是不同 action
+路徑；測試安排順序不表示產品會強制 preflight，也不是九人座／輪椅跨產品可售性。
+SQL 錯誤會拋出，並非本案指定的競態 error envelope；draft 狀態與重試不等於正式
+補償追蹤。這些仍為驗收缺口，沒有 B11 hosted PG credit，也不宣稱產品無補償能力。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                        | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                          | 37 個 title/tool/DB 義務、23 個 exact test titles；本輪檢查見 ledger                        | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
+| 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                          | 37 個 title/tool/DB 義務、25 個 exact test titles；本輪檢查見 ledger                        | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
 | B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`；新增 W7 B09 probe                                                  | 舊 anchor 無 probe → 新增 1 probe；scoped checks exit 0，hosted 未執行                      | synthetic PSP／gateway；需新 23-probe hosted SHA                                             |
 | B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115；新增 W7 B10 2 probes                                                                          | 舊 anchor 無 probe → journal／receipt／replay／grant／policy assertions；hosted 未執行      | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
+| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`；正式 ports／confirmation／repositories                                              | 前 anchor 無 B11 probe → 新增 2 probe；local checks 見 ledger，PG 未執行                    | 仍缺跨產品可售性、正式複合 preflight／持久化補償追蹤；不是產品修復                           |
 | 指定兩單取消                                     | W7 suite：`VA-L06 / VA-B04 / VA-C12`；`VoiceDomainToolPorts.handlePrepareBookingCancellation` / `OwnedMobilityService.cancelOwnedOrder` | 已增最小 probe；只取消 14:00，09:00 全列及原 create receipts 不變；hosted 待跑              | 無 assigned task/quota，不能證明釋放；取消狀態由 committed intent 投影，非新 command_receipt |
 | 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                                  | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
 | G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask`         | 順序式 CAS/失效有 probe；尚無 hosted 結果                                                   | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
-| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                        | 原 20-probe dispatch 已啟動；目前 23 probes 尚無 pass credit                                | 等待完整 hosted 結果與 artifact，再逐案更新；F4 仍須重跑                                     |
+| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                        | 原 20-probe dispatch 已啟動；目前 25 probes 尚無 pass credit                                | 等待完整 hosted 結果與 artifact，再逐案更新；F4 仍須重跑                                     |
 | `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                           | 尚未 handoff、review 或 merge                                                               | 原 PR 未包含上游 production repair；組合實證不替代同 candidate review/CI/正常 dev merge      |
 
 先前 20-probe 本機 checks：scoped TypeScript、ESLint 與索引核對 exit 0；Vitest 載入
 20 tests / 20 skipped（exit 0，只證明收集與缺 URL 時不連 DB）；`git diff --check` exit 0。
-本輪 23-probe 結果另外記錄於 ledger 的 `refund_probe_round`；收集檢查不給 PG credit。
+先前 23-probe 結果記錄於 ledger 的 `refund_probe_round`；本輪 25-probe checks
+見 `b11_component_round`。收集檢查不給 PG credit。
 logs 位於 canonical `.local/w7-journey-geo-*-round2.*`。
 前輪 full-root TypeScript 在 120 秒 timeout，沒有 root typecheck pass 聲明。

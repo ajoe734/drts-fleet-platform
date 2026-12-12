@@ -367,5 +367,12 @@ export function createJourneyHarness(shared?: {
     read: () => pool,
     database,
     complaints,
+    // Transport fault only, on the real confirmation transaction's client.
+    // A rejected query still runs the production rollback path; no successful
+    // order/receipt or compensation state is fabricated by the fixture.
+    failNextConfirmationWrite(fragment: string) {
+      if (fault) throw new Error("A confirmation fault is already armed");
+      fault = { matches: (sql) => sql.includes(fragment) };
+    },
   };
 }

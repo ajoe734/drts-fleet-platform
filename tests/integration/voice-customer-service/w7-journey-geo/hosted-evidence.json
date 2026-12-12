@@ -275,13 +275,13 @@
     },
     {
       "case_ids": ["VA-B11"],
-      "status": "not_implemented; static source inspection only, no added PG credit",
+      "status": "implemented_not_run: two separate-action probes; no added PG credit",
       "production_path": [
         "VoiceDomainToolPorts.handlePrepareBookingChange",
         "VoiceDomainToolPorts.handlePrepareBookingCancellation",
         "VoiceDomainToolPorts.handlePrepareBooking"
       ],
-      "fixture_gap": "Separate action paths do not supply the required preflight + cancel/rebook fault + persisted partial-success compensation trace fixture. Two successful create probes do not cover this obligation; no assertion that production compensation is absent."
+      "fixture_gap": "New same-product probes cover preview zero writes, independent cancellation/rebook operation projections, SQL transport failure rollback of rebook and explicit same-proposal retry/replay. Still no nine-seat/wheelchair cross-product availability, supply preflight, product-enforced composite workflow, allowed commit-race error envelope or persisted compensation tracking. Draft/armed state is not a compensation receipt; no compensation record was fabricated."
     }
   ],
   "refund_probe_round": {
@@ -346,5 +346,27 @@
     "hosted_status": "not_run; preserve original run until it finishes, then create new immutable composition for current source; no candidate yet",
     "initial_compile_findings": "First scoped tsc correctly rejected explicit undefined for exactOptionalPropertyTypes and result.errorCode instead of contract error_code; both corrected. Final successful checks below supersede those implementation errors.",
     "new_probe_execution_status": "not_run: scoped compile/lint/collection checks cannot execute PG assertions on this VM"
+  },
+  "b11_component_round": {
+    "previous_anchor": "95f0743b8118dcc4ff4c98096e41fbef59144660",
+    "change": "Two same-product separate-action DB probes added; 25 total probes mapped to partial obligations for all 37 cases. Coverage addition, not a product fix or a hosted pass.",
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "a4785777c7f9c8abc31d762d1d8bfca57fada931ea2118790ee816a93aa79e96",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "58b10902a0803c0020569c2444c1716f383900954daa3425a4ee81ccb3442e4b",
+      "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
+      "apps/api/src/modules/voice-booking/voice-confirmation.service.ts": "747bc75480a23bb52d3157da0fb117b72365b5f9ac2ab50fbca88405cc9e80bf",
+      "apps/api/src/modules/voice-booking/voice-booking.repository.ts": "9f3fece20b773e3aef7709b6fa84b85ec5efccb4dc63c83302e8b38fad9d82c2",
+      "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts": "21924c0d1c2772a10ea76ac33c670179853640becab3ad4333a66d004f0461d4",
+      "infra/migrations/V0147__voice_continuous_llm_multi_task.sql": "07cba50f186ddc5dac94201fceb2774db9ac3e9eb6c9156b690907ec37e7c46e"
+    },
+    "source_findings": {
+      "VoiceDomainToolPorts.handlePrepareBooking": "Persists a proposal; does not evaluate supply/cross-product availability during prepare. Harness-chosen order of calls cannot prove product-enforced preflight.",
+      "VoiceDomainToolPorts.handleRespondToConfirmation": "Generic SQL transport errors propagate; only ConfirmedEffectRejectedError records a failed intent/event. Fixture asserts the actual draft status, not a synthetic failed/pending receipt.",
+      "VoiceBookingRepository.mapOperationReceiptRow": "Drafting/qualified intent without physical receipt maps to null; get_operation_status falls back to persisted intent.status.",
+      "V0147 / upsertCallResourceLink": "Links unique by session/type/resource, so original cancel and replacement yield two links, not three. Cancellation projection is distinct from physical create receipts."
+    },
+    "execution_status": "not_run; hosted PG required",
+    "acceptance_limits": "New same-product probes cover preview zero writes, independent cancellation/rebook operation projections, SQL transport failure rollback of rebook and explicit same-proposal retry/replay. Still no nine-seat/wheelchair cross-product availability, supply preflight, product-enforced composite workflow, allowed commit-race error envelope or persisted compensation tracking. Draft/armed state is not a compensation receipt; no compensation record was fabricated.",
+    "local_checks": []
   }
 }

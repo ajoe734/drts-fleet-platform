@@ -1638,6 +1638,230 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       // This proves selection/version/receipt preservation only, not release accounting.
     });
 
+    async function cancelRebookFixture() {
+      const s = await h.seedSession();
+      const original = await prepare(s, { mode: "on_demand" }, "original");
+      const created = await commit(s, original.proposalRef);
+      const id = String(created.data.booking_ref);
+      const before = await read(
+        "B11 original order before replacement preview",
+        "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+        [id],
+      );
+      const counts = await businessState(s);
+      // This is a same-product proposal preview, NOT supply/van availability
+      // qualification or a product-enforced composite preflight. The fixture
+      // chooses this sequence; no model/audio/cross-product claim is made.
+      const replacement = await prepare(
+        s,
+        { mode: "on_demand" },
+        "replacement",
+      );
+      const preview = await h.ports.executeToolCall(
+        { name: "prepare_booking_cancellation", args: { booking_ref: id } },
+        await authorizedCtx(s),
+      );
+      expect(preview.outcome).toBe("ok");
+      const cancellation = (await h.repository.findProposalByRef(
+        String(preview.data.proposal_ref),
+      ))!;
+      expect(cancellation.intentId).not.toBe(replacement.intentId);
+      expect(cancellation.operationRef).not.toBe(replacement.operationRef);
+      expect(cancellation.payload).toMatchObject({
+        bookingRef: id,
+        expectedAggregateVersion: 1,
+        feeKnown: false,
+        feeMinor: null,
+      });
+      expect(
+        await read(
+          "B11 previews do not silently cancel original",
+          "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [id],
+        ),
+      ).toEqual(before);
+      expect(await businessState(s)).toEqual(counts);
+      const cancelled = await commit(s, cancellation.proposalRef);
+      expect(cancelled.data).toMatchObject({
+        status: "cancelled",
+        fee_known: false,
+        fee_minor: null,
+      });
+      const cancelledRows = await read(
+        "B11 independently committed cancellation",
+        "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+        [id],
+      );
+      expect(cancelledRows[0]).toMatchObject({
+        status: "cancelled",
+        aggregate_version: 2,
+      });
+      return { s, id, original, replacement, cancellation, cancelledRows };
+    }
+
+    async function operationState(s: Session, operationRef: string) {
+      const receipt = await h.repository.findOperationReceiptByExecutionRef(
+        s.sid,
+        operationRef,
+      );
+      observations.push({
+        label: `B11 production operation projection ${operationRef}`,
+        rows: [receipt],
+      });
+      return receipt;
+    }
+
+    it("VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts", async () => {
+      const f = await cancelRebookFixture();
+      const result = await commit(f.s, f.replacement.proposalRef);
+      const newId = String(result.data.booking_ref);
+      expect(newId).not.toBe(f.id);
+      expect(
+        await operationState(f.s, f.cancellation.operationRef),
+      ).toMatchObject({
+        effect: "cancel_booking",
+        state: "succeeded",
+        resourceRef: f.id,
+      });
+      expect(
+        await operationState(f.s, f.replacement.operationRef),
+      ).toMatchObject({
+        effect: "create_booking",
+        state: "succeeded",
+        resourceRef: newId,
+      });
+      expect(
+        await read(
+          "B11 original cancellation retained after replacement",
+          "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [f.id],
+        ),
+      ).toEqual(f.cancelledRows);
+      expect(await businessState(f.s)).toEqual([
+        { orders: 2, receipts: 2, links: 2, consumed: 3 },
+      ]);
+      expect(
+        await read(
+          "B11 two physical create receipts; cancellation is an intent projection",
+          "SELECT intent_id,order_id,status FROM voice.command_receipt WHERE call_id=$1 ORDER BY order_id",
+          [f.s.callId],
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          {
+            intent_id: f.original.intentId,
+            order_id: f.id,
+            status: "succeeded",
+          },
+          {
+            intent_id: f.replacement.intentId,
+            order_id: newId,
+            status: "succeeded",
+          },
+        ]),
+      );
+    });
+
+    it("VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once", async () => {
+      const f = await cancelRebookFixture();
+      await present(f.s, f.replacement.proposalRef);
+      const retry = () =>
+        h.ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: f.replacement.proposalRef,
+              decision: "confirm",
+            },
+          },
+          h.makeCtx(f.s, randomUUID()),
+        );
+      // Fail after the real order/link writes but before the real receipt.
+      // This tests rollback of the second transaction, not automatic
+      // compensation of the already committed cancellation.
+      h.failNextConfirmationWrite("INSERT INTO voice.command_receipt");
+      await expect(retry()).rejects.toThrow(
+        "injected connection loss before write",
+      );
+      expect(
+        await operationState(f.s, f.cancellation.operationRef),
+      ).toMatchObject({
+        state: "succeeded",
+        resourceRef: f.id,
+      });
+      // mapOperationReceiptRow returns null for drafting intents without a
+      // command receipt. Do not invent a failed/pending receipt for this
+      // transport error: get_operation_status exposes the durable draft.
+      expect(await operationState(f.s, f.replacement.operationRef)).toBeNull();
+      const operation = await h.ports.executeToolCall(
+        {
+          name: "get_operation_status",
+          args: { operation_ref: f.replacement.operationRef },
+        },
+        h.makeCtx(f.s, randomUUID()),
+      );
+      expect(operation).toMatchObject({
+        outcome: "ok",
+        data: { status: "drafting", resource_ref: null },
+      });
+      expect(
+        await read(
+          "B11 durable replacement draft has no bound order",
+          "SELECT status,bound_order_id FROM voice.intent WHERE intent_id=$1",
+          [f.replacement.intentId],
+        ),
+      ).toEqual([{ status: "drafting", bound_order_id: null }]);
+      expect(
+        await read(
+          "B11 partial success preserves committed cancellation",
+          "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [f.id],
+        ),
+      ).toEqual(f.cancelledRows);
+      expect(await h.counts(f.replacement.intentId)).toEqual({
+        orders: 0,
+        links: 0,
+        receipts: 0,
+        audits: 0,
+      });
+      expect(
+        await read(
+          "B11 failed replacement confirmation remains armed",
+          "SELECT state FROM voice.confirmation WHERE proposal_id=$1",
+          [f.replacement.proposalId],
+        ),
+      ).toEqual([{ state: "armed" }]);
+      expect(
+        await read(
+          "B11 failed replacement has no completed event",
+          "SELECT event_type FROM voice.application_event WHERE voice_session_id=$1 AND operation_ref=$2 AND event_type='create_booking_completed'",
+          [f.s.sid, f.replacement.operationRef],
+        ),
+      ).toEqual([]);
+      const recovered = await retry();
+      expect(recovered.outcome).toBe("ok");
+      const newId = String(recovered.data.booking_ref);
+      expect(newId).not.toBe(f.id);
+      expect(
+        await operationState(f.s, f.replacement.operationRef),
+      ).toMatchObject({
+        state: "succeeded",
+        resourceRef: newId,
+      });
+      expect((await retry()).data.booking_ref).toBe(newId);
+      expect(await h.counts(f.replacement.intentId)).toEqual({
+        orders: 1,
+        links: 1,
+        receipts: 1,
+        audits: 1,
+      });
+      expect(await businessState(f.s)).toEqual([
+        { orders: 2, receipts: 2, links: 2, consumed: 3 },
+      ]);
+      // No synthetic compensation case is created to hide the missing
+      // composite workflow / compensation-tracking acceptance obligation.
+    });
+
     it("VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation", async () => {
       const s = await h.seedSession();
       const ids: string[] = [];
