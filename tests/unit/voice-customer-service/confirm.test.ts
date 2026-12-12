@@ -1,3 +1,4 @@
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   voiceToolExecutionResultSchema,
   type PreparedProposal,
@@ -849,8 +850,14 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
     let receiptCommitted = false;
     const txEvents: string[] = [];
 
+    let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     const client = {
       async query(sql: string, values: readonly unknown[] = []) {
+        if (sql.includes("UPDATE voice.confirmation") && sql.includes("awaiting_answer")) {
+          playbackMeta = { playbackSequence: Number(values[2]), playbackGeneration: Number(values[3]) };
+          txConfirmationState = "awaiting_answer";
+          return { command: "UPDATE", rowCount: 1, oid: 0, fields: [], rows: [{ confirmation_id: "conf-sql-1" }] };
+        }
         const trimmed = sql.trim();
         if (trimmed === "BEGIN") {
           txEvents.push("BEGIN");
@@ -1047,8 +1054,8 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
                 expires_at: "2099-12-08T06:10:00.000Z",
                 proposal_id: "prop-id-sql-1",
                 confirmation_purpose: "change_booking",
-                playback_generation: 1,
-                armed_after_playback_seq: 5,
+                playback_generation: playbackMeta.playbackGeneration,
+                armed_after_playback_seq: playbackMeta.playbackSequence,
                 created_at: "2026-12-08T06:00:00.000Z",
               },
             ],
@@ -1119,7 +1126,9 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
       {} as never,
     );
 
-    const trustedContext = makeCtx("vs-sql-1").trusted;
+    const callerEvidence = await captureR03CallerEvidence("vs-sql-1", "conf-sql-1", (meta) => service.markProposalReadbackCompleted({ voiceSessionId: "vs-sql-1", confirmationId: "conf-sql-1", ...meta }));
+    txEvents.length = 0;
+    const trustedContext = { ...makeCtx("vs-sql-1").trusted, ...callerEvidence };
 
     // 1. onConfirmed throws (VA-C09 version conflict) -> SQL ROLLBACK restores awaiting_answer / awaiting_confirmation.
     await expect(

@@ -110,7 +110,9 @@ export function buildTrustedExecutionContext(input: {
     providerCallId: input.providerCallId,
     executionRef: input.executionRef ?? `exec_${input.providerCallId}`,
     sourceUtteranceRefs: input.sourceUtteranceRefs ?? [],
-    ...(input.confirmationUtterance ? { confirmationUtterance: { ...input.confirmationUtterance } } : {}),
+    ...(input.confirmationUtterance
+      ? { confirmationUtterance: { ...input.confirmationUtterance } }
+      : {}),
     inputEpoch: input.inputEpoch ?? 0,
     lastProcessedInputSequence: input.lastProcessedInputSequence ?? 0,
   };

@@ -1235,7 +1235,10 @@ export class VoiceConfirmationService {
       // Only the authenticated worker can attest local non-echo caller speech
       // after this exact completed playback. The gateway strips model args
       // from trustedContext; missing/legacy metadata must be replayed.
-      const armedAtInputEpoch = active.evidence?.armedAtInputEpoch;
+      const armedAtInputEpoch =
+        active.evidence && typeof active.evidence === "object"
+          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+          : undefined;
       const evidence = nativeConfirmationUtteranceSchema.safeParse(
         input.trustedContext.confirmationUtterance,
       );
@@ -1249,14 +1252,18 @@ export class VoiceConfirmationService {
         evidence.data.callerLegId !== input.voiceSessionId ||
         input.trustedContext.voiceSessionId !== input.voiceSessionId ||
         evidence.data.confirmationId !== active.confirmationId ||
-        !input.trustedContext.sourceUtteranceRefs.includes(evidence.data.sourceUtteranceRef) ||
-        evidence.data.startedAfterPlaybackSeq !== active.armedAfterPlaybackSeq ||
+        !input.trustedContext.sourceUtteranceRefs.includes(
+          evidence.data.sourceUtteranceRef,
+        ) ||
+        evidence.data.startedAfterPlaybackSeq !==
+          active.armedAfterPlaybackSeq ||
         evidence.data.playbackGeneration !== active.playbackGeneration
       ) {
         return {
           ok: false,
           errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message: "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
+          message:
+            "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
         };
       }
 

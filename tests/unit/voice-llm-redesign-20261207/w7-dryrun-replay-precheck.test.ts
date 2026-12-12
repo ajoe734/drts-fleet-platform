@@ -1,3 +1,4 @@
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 /**
  * NON-GATING SIMULATION / REPLAY PRE-CHECK (`evidence_class: D1_replay_non_gating`)
  *
@@ -649,9 +650,6 @@ function makeStatefulDomainStack(options?: {
     events,
     paymentRefund,
     getSession: () => sessionRow,
-    recordCallerSpeech: () => {
-      sessionRow = { ...sessionRow, inputEpoch: sessionRow.inputEpoch + 1 };
-    },
     ctx: (executionRef: string, overrides?: Partial<TrustedExecutionContext>) => ({
       claims: makeClaims({ leaseEpoch: sessionRow.leaseEpoch }),
       trustedContext: makeTrustedCtx(executionRef, {
@@ -834,21 +832,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
     });
 
     // Emit completed readback trigger directly through ConfirmationService markProposalReadbackCompleted + confirm via executor
-    const armed = await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: conf1,
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
-    expect(armed).toBe(true);
-
-    h.recordCallerSpeech();
+    const evidence1 = await captureR03CallerEvidence(SID, conf1, (meta) => h.confirmationService.markProposalReadbackCompleted({ voiceSessionId: SID, confirmationId: conf1, ...meta }));
     const execConfirm1 = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: prop1, decision: "confirm" },
       },
-      h.ctx("exec_j1_confirm_1", { sourceUtteranceRefs: ["utt-confirm-1"] }),
+      h.ctx("exec_j1_confirm_1", evidence1),
     );
     expect(execConfirm1.outcome).toBe("ok");
     const orderId1 = String(execConfirm1.data.booking_ref);
@@ -909,19 +899,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: prop2b } },
       h.ctx("exec_j1_pres_2b"),
     );
-    await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(pres2b.data.confirmation_id),
-      playbackSequence: 2,
-      playbackGeneration: 1,
-    });
-    h.recordCallerSpeech();
+    const evidence2 = await captureR03CallerEvidence(SID, String(pres2b.data.confirmation_id), (meta) => h.confirmationService.markProposalReadbackCompleted({ voiceSessionId: SID, confirmationId: String(pres2b.data.confirmation_id), ...meta }));
     const execConfirm2b = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: prop2b, decision: "confirm" },
       },
-      h.ctx("exec_j1_confirm_2b", { sourceUtteranceRefs: ["utt-confirm-2"] }),
+      h.ctx("exec_j1_confirm_2b", evidence2),
     );
     expect(execConfirm2b.outcome).toBe("ok");
     const orderId2 = String(execConfirm2b.data.booking_ref);
@@ -985,19 +969,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: reviewProp } },
       overCeiling.ctx("exec_j2_review_pres"),
     );
-    await overCeiling.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(reviewPres.data.confirmation_id),
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
-    overCeiling.recordCallerSpeech();
+    const reviewEvidence = await captureR03CallerEvidence(SID, String(reviewPres.data.confirmation_id), (meta) => overCeiling.confirmationService.markProposalReadbackCompleted({ voiceSessionId: SID, confirmationId: String(reviewPres.data.confirmation_id), ...meta }));
     const reviewConfirm = await overCeiling.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: reviewProp, decision: "confirm" },
       },
-      overCeiling.ctx("exec_j2_review_confirm"),
+      overCeiling.ctx("exec_j2_review_confirm", reviewEvidence),
     );
     expect(reviewConfirm.outcome).toBe("ok");
     expect(reviewConfirm.data.effect).toBe("submit_refund_review");
@@ -1270,19 +1248,13 @@ describe("W7 Non-Gating Simulation / Replay Pre-Check (D1_replay_non_gating unde
       { name: "present_confirmation", args: { proposal_ref: propCb } },
       h.ctx("exec_t2_pres_cb"),
     );
-    await h.confirmationService.markProposalReadbackCompleted({
-      voiceSessionId: SID,
-      confirmationId: String(presCb.data.confirmation_id),
-      playbackSequence: 1,
-      playbackGeneration: 1,
-    });
-    h.recordCallerSpeech();
+    const callbackEvidence = await captureR03CallerEvidence(SID, String(presCb.data.confirmation_id), (meta) => h.confirmationService.markProposalReadbackCompleted({ voiceSessionId: SID, confirmationId: String(presCb.data.confirmation_id), ...meta }));
     const execCb = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: propCb, decision: "confirm" },
       },
-      h.ctx("exec_t2_confirm_cb"),
+      h.ctx("exec_t2_confirm_cb", callbackEvidence),
     );
     expect(execCb.outcome).toBe("ok");
     expect(execCb.data.callback_ref).toBe("cb_task_t2");

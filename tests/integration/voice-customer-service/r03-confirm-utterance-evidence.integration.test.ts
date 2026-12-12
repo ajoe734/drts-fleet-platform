@@ -1,0 +1,543 @@
+/** R03 F02/F1-F3: real V0147 PostgreSQL + formal PBX bridge/executor/domain.
+ * UV_BOOKING_TEST_DATABASE_URL only; no local PG, phone, SMS or product server.
+ * Callback proposals exercise the shared confirmation gate and a real durable
+ * effect without substituting booking qualification, ownership or repositories.
+ * Schema harness follows dbqa-v0147.integration.test.ts verbatim.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  voiceToolExecutionRequestSchema,
+  type TrustedExecutionContext,
+  type VoiceCapabilityTokenClaims,
+  type VoiceToolExecutionRequest,
+} from "@drts/contracts";
+import type { DatabaseService } from "../../../apps/api/src/common/db";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { VoiceRetentionService } from "../../../apps/api/src/modules/voice-booking/voice-retention.service";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
+import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import type { NativeConfirmationReadbackAudioPlayer } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import { createR03Bridge } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+
+const require = createRequire(
+  new URL("../../../apps/api/package.json", import.meta.url),
+);
+const { Pool } = require("pg") as typeof import("pg");
+const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
+const migration = (name: string) =>
+  readFileSync(
+    new URL(`../../../infra/migrations/${name}`, import.meta.url),
+    "utf8",
+  );
+
+const PRE_V0147_MIGRATIONS = [
+  "V0014__feature_flags.sql",
+  "V0031__feature_flags_tenant_override_constraint_fix.sql",
+  "V0086__voice_persistence_domain_schema.sql",
+  "V0087__dispatch_resource_reservations.sql",
+  "V0088__voice_runtime_identity_linkage.sql",
+  "V0089__owned_order_aggregate_version.sql",
+  "V0090__dispatch_assignment_reservation_fence.sql",
+  "V0091__dispatch_reservation_commit_invariant.sql",
+  "V0092__voice_booking_command_proof.sql",
+  "V0093__voice_retention_and_legal_hold.sql",
+  "V0106__voice_dialogue_snapshot.sql",
+  "V0120__voice_callback_attempt_details.sql",
+  "V0121__voice_callback_create_receipt.sql",
+  "V0122__voice_contact_role_revision.sql",
+  "V0125__voice_recording_continuation_event.sql",
+  "V0146__voice_pbx_admission_stop.sql",
+] as const;
+
+async function applyBaseSchemasAndMigrations(
+  targetPool: InstanceType<typeof Pool>,
+  migrations: readonly string[],
+) {
+  await targetPool.query(`CREATE SCHEMA ops; CREATE SCHEMA crm; CREATE SCHEMA admin;
+    CREATE FUNCTION admin.touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS
+    $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;`);
+  await targetPool.query(migration("V0011__phase1_runtime_snapshots.sql"));
+  const runtimeColumns = migration(
+    "V0056__multi_taxi_runtime_compliance_closure.sql",
+  );
+  await targetPool.query(
+    runtimeColumns.slice(
+      runtimeColumns.indexOf("ALTER TABLE ops.phase1_owned_orders"),
+      runtimeColumns.indexOf("CREATE INDEX"),
+    ),
+  );
+  for (const name of migrations) {
+    await targetPool.query(migration(name));
+  }
+  await targetPool.query(
+    "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
+  );
+}
+
+describe.skipIf(!connectionString)(
+  "R03 trusted caller evidence (real PostgreSQL)",
+  () => {
+    const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
+    const admin = new Pool({ connectionString });
+    let pool: InstanceType<typeof Pool>;
+    let created = false;
+    const originalEnv = { ...process.env };
+    const bridges: ReturnType<typeof createR03Bridge>[] = [];
+    const database = {
+      isEnabled: () => true,
+      query: (sql: string, values?: unknown[]) => pool.query(sql, values),
+      connect: () => pool.connect(),
+    } as unknown as DatabaseService;
+    const repository = new VoiceBookingRepository(database);
+    const sessionRepository = new VoiceSessionRepository(database);
+    const retention = new VoiceRetentionService();
+    const contacts = new VoiceContactService(sessionRepository, retention);
+    const callbacks = new VoiceCallbackService(
+      sessionRepository,
+      database,
+      contacts,
+    );
+    const confirmation = new VoiceConfirmationService(
+      repository,
+      {} as never,
+      {} as never,
+    );
+    const ports = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(repository, {} as never),
+      undefined,
+      undefined,
+      {
+        sessions: new VoiceSessionService(
+          sessionRepository,
+          undefined,
+          undefined,
+          retention,
+        ),
+        sessionRepository,
+        repository,
+        contacts,
+        confirmation,
+        drafts: {} as never,
+        credential: "external-worker",
+      },
+      undefined,
+      undefined,
+      { callbacks },
+    );
+
+    beforeAll(async () => {
+      process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1";
+      process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY = Buffer.alloc(
+        32,
+        9,
+      ).toString("base64");
+      await admin.query(`CREATE DATABASE ${databaseName}`);
+      created = true;
+      const url = new URL(connectionString!);
+      url.pathname = `/${databaseName}`;
+      pool = new Pool({ connectionString: url.toString() });
+      await applyBaseSchemasAndMigrations(pool, [
+        ...PRE_V0147_MIGRATIONS,
+        "V0147__voice_continuous_llm_multi_task.sql",
+      ]);
+    });
+    afterEach(() => {
+      for (const bridge of bridges.splice(0)) bridge.close();
+    });
+    afterAll(async () => {
+      process.env = originalEnv;
+      if (pool) await pool.end();
+      if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
+      await admin.end();
+    });
+
+    async function fixture(
+      playAudio?: NativeConfirmationReadbackAudioPlayer,
+      transcript = false,
+    ) {
+      const sid = randomUUID(),
+        scopeId = randomUUID(),
+        callId = randomUUID(),
+        lineId = randomUUID(),
+        profileId = randomUUID();
+      await pool.query(
+        "INSERT INTO crm.phase1_call_sessions VALUES ($1,'active',now(),now(),$2::jsonb)",
+        [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
+      );
+      await pool.query(
+        "INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping) VALUES ($1,'r03-brand','test','{}')",
+        [scopeId],
+      );
+      await pool.query(
+        "INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id) VALUES ($1,'test',$2,'r03-brand','test')",
+        [lineId, callId],
+      );
+      await pool.query(
+        "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
+        [profileId],
+      );
+      await pool.query(
+        `INSERT INTO voice.session (voice_session_id,call_id,provider_account_id,provider_call_id,resource_scope_id,line_binding_id,route_profile_id,route_profile_version,dialog_state,media_state,lease_epoch,input_epoch)
+      VALUES ($1,$2,'test',$2,$3,$4,$5,1,'collecting','active',1,0)`,
+        [sid, callId, scopeId, lineId, profileId],
+      );
+      // Real durable caller/contact initialization, unrelated to utterance evidence.
+      await contacts.initializeContacts({
+        voiceSessionId: sid,
+        callerPhone: "0912345678",
+        consentRef: "callback-contact-consent",
+      });
+      async function proposal() {
+        const operationRef = `op_${randomUUID()}`,
+          taskRef = `task_${randomUUID()}`;
+        const intent = await repository.createOrGetTaskIntent({
+          voiceSessionId: sid,
+          taskRef,
+          operationRef,
+          action: "schedule_callback",
+          effect: "schedule_callback",
+          targetResourceType: "callback",
+        });
+        return repository.createProposal({
+          proposalRef: `prop_${randomUUID()}`,
+          voiceSessionId: sid,
+          intentId: intent.intentId,
+          taskRef,
+          operationRef,
+          proposalVersion: 1,
+          effect: "schedule_callback",
+          resourceRefs: [],
+          payload: { callbackWindow: "今天稍後", pendingGoal: "確認接送地址" },
+          payloadHash: createHash("sha256").update(JSON.stringify({ callbackWindow: "今天稍後", pendingGoal: "確認接送地址" })).digest("hex"),
+          resourceVersions: {},
+          policyVersion: "callback-v1",
+          locationEvidenceRefs: [],
+          authoritativeReadback: "請確認安排回撥以更正接送地址。",
+          readbackVersion: "v1",
+          confirmationPurpose: "schedule_callback",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        });
+      }
+      const p = await proposal();
+      const claims: VoiceCapabilityTokenClaims = {
+        iss: "drts_voice_capability_issuer",
+        aud: "voice-tool-gateway",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        servicePrincipalId: "external-worker",
+        voiceSessionId: sid,
+        resourceScopeId: scopeId,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        scopes: ["session_execute"],
+      };
+      const contexts: TrustedExecutionContext[] = [];
+      let mutate: ((request: VoiceToolExecutionRequest) => void) | undefined;
+      // Only authenticated worker HTTP/capability transport is replaced. The
+      // shared strict request contract and production domain ports still run.
+      const api: Pick<
+        VoiceApiClient,
+        | "getSession"
+        | "issueCapability"
+        | "executeToolCall"
+        | "markConfirmationReadbackCompleted"
+      > = {
+        getSession: async () =>
+          ({ session: (await repository.findSessionById(sid))! }) as never,
+        issueCapability: async () => ({
+          token: "external-worker-capability",
+          tokenType: "Bearer",
+          expiresIn: 300,
+          claims,
+        }),
+        executeToolCall: async (_sid, _token, raw) => {
+          const req = voiceToolExecutionRequestSchema.parse(raw);
+          contexts.push(structuredClone(req.trustedContext));
+          mutate?.(req);
+          return ports.executeToolCall(req.toolCall, {
+            claims,
+            trustedContext: req.trustedContext,
+            authorizedOrderIds: [],
+            verifiedCallScope: {
+              lineBindingId: lineId,
+              resourceScope: { brandId: "r03-brand", runtimeMapping: {} },
+            },
+          });
+        },
+        markConfirmationReadbackCompleted: async (_sid, _token, id, meta) => ({
+          armed: await confirmation.markProposalReadbackCompleted({
+            voiceSessionId: sid,
+            confirmationId: id,
+            ...meta,
+          }),
+        }),
+      };
+      const bridge = createR03Bridge(sid, api, playAudio, transcript);
+      bridges.push(bridge);
+      return {
+        sid,
+        p,
+        proposal,
+        bridge,
+        contexts,
+        mutate: (fn?: typeof mutate) => {
+          mutate = fn;
+        },
+        present: async (ref = p.proposalRef) => {
+          const count = bridge.events.length;
+          const result = await bridge.tool({
+            name: "present_confirmation",
+            args: { proposal_ref: ref },
+          });
+          expect(result.outcome).toBe("ok");
+          await bridge.played(count + 1);
+          return result;
+        },
+        respond: (
+          ref = p.proposalRef,
+          decision: "confirm" | "correct" = "confirm",
+        ) =>
+          bridge.tool({
+            name: "respond_to_confirmation",
+            args: { proposal_ref: ref, decision },
+          }),
+        count: async () =>
+          Number(
+            (
+              await pool.query(
+                "SELECT count(*) AS count FROM voice.callback_task WHERE voice_session_id=$1",
+                [sid],
+              )
+            ).rows[0].count,
+          ),
+      };
+    }
+
+    it.each([false, true])(
+      "rejects stale pre-readback speech without consuming, then accepts real post-readback speech at inputEpoch=0 (provider transcript=%s)",
+      async (transcript) => {
+        const f = await fixture(undefined, transcript);
+        f.bridge.speech();
+        f.bridge.silence();
+        await f.present();
+        expect(await f.respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        expect(await f.count()).toBe(0);
+        f.bridge.speech();
+        f.bridge.silence();
+        expect(await f.respond()).toMatchObject({ outcome: "ok" });
+        expect(f.contexts.at(-1)?.inputEpoch).toBe(0);
+        expect((await repository.findSessionById(f.sid))?.inputEpoch).toBe(0);
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("consumed");
+        expect(await f.count()).toBe(1);
+      },
+    );
+
+    it.each(["before", "during", "after", "transcript-only"])(
+      "rejects uncorrelated provider/echo input (%s), then accepts local caller",
+      async (timing) => {
+        let release!: (ok: boolean) => void;
+        const f = await fixture(
+          async () =>
+            new Promise<boolean>((resolve) => {
+              release = resolve;
+            }),
+          true,
+        );
+        if (timing === "before")
+          f.bridge.emit({ kind: "input_speech_started", itemId: "echo" });
+        const presenting = f.present();
+        await expect.poll(() => typeof release).toBe("function");
+        if (timing === "during")
+          f.bridge.emit({ kind: "input_speech_started", itemId: "echo" });
+        release(true);
+        await presenting;
+        if (timing === "after")
+          f.bridge.emit({ kind: "input_speech_started", itemId: "echo" });
+        f.bridge.emit({
+          kind: "input_transcript",
+          itemId: "echo",
+          transcript: "好",
+        });
+        expect(await f.respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(await f.count()).toBe(0);
+        f.bridge.speech();
+        f.bridge.silence();
+        expect(await f.respond()).toMatchObject({ outcome: "ok" });
+        expect(await f.count()).toBe(1);
+      },
+    );
+
+    it.each([undefined, null, -1, 0.5, "0", "1", "invalid"])(
+      "rejects legacy/invalid arming epoch %s and recovers by replaying for new evidence",
+      async (watermark) => {
+        const f = await fixture();
+        await f.present();
+        f.bridge.speech();
+        f.bridge.silence();
+        const row = await repository.findActiveSessionConfirmation(f.sid);
+        await pool.query(
+          "UPDATE voice.confirmation SET evidence=$2::jsonb WHERE confirmation_id=$1",
+          [
+            row!.confirmationId,
+            JSON.stringify(
+              watermark === undefined ? {} : { armedAtInputEpoch: watermark },
+            ),
+          ],
+        );
+        expect(await f.respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        expect(await f.count()).toBe(0);
+        await f.present();
+        expect(await f.respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        f.bridge.speech();
+        f.bridge.silence();
+        expect(await f.respond()).toMatchObject({ outcome: "ok" });
+        expect(await f.count()).toBe(1);
+        const epoch = (
+          await pool.query(
+            "SELECT evidence->'armedAtInputEpoch' AS epoch FROM voice.confirmation WHERE voice_session_id=$1 AND state='consumed'",
+            [f.sid],
+          )
+        ).rows[0].epoch;
+        expect(epoch).toBe(0);
+      },
+    );
+
+    it.each([
+      "absent",
+      "invalid",
+      "wrong-call",
+      "wrong-confirmation",
+      "old-seq",
+      "wrong-generation",
+      "echo",
+      "unbound-ref",
+      "future-epoch",
+    ])(
+      "fails closed for %s evidence without consuming; original worker evidence succeeds",
+      async (failure) => {
+        const f = await fixture();
+        await f.present();
+        f.bridge.speech();
+        f.bridge.silence();
+        f.mutate(({ trustedContext: ctx }) => {
+          const e = ctx.confirmationUtterance!;
+          if (failure === "absent") delete ctx.confirmationUtterance;
+          if (failure === "invalid") e.startedAfterPlaybackSeq = Number.NaN;
+          if (failure === "wrong-call") e.callerLegId = randomUUID();
+          if (failure === "wrong-confirmation") e.confirmationId = randomUUID();
+          if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
+          if (failure === "wrong-generation") e.playbackGeneration += 1;
+          if (failure === "echo") e.echoFiltered = false;
+          if (failure === "unbound-ref")
+            e.sourceUtteranceRef = "never-observed";
+          if (failure === "future-epoch") ctx.inputEpoch += 1;
+        });
+        expect((await f.respond()).outcome).toBe("rejected");
+        expect(await f.count()).toBe(0);
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        f.mutate();
+        expect((await f.respond()).outcome).toBe("ok");
+        expect(await f.count()).toBe(1);
+      },
+    );
+
+    it("rejects evidence replayed from a previous proposal and accepts a new local onset", async () => {
+      const f = await fixture();
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+      expect((await f.respond()).outcome).toBe("ok");
+      const previous = f.contexts.at(-1)!;
+      const next = await f.proposal();
+      await f.present(next.proposalRef);
+      f.mutate(({ trustedContext: ctx }) => {
+        ctx.confirmationUtterance = previous.confirmationUtterance;
+        ctx.sourceUtteranceRefs = previous.sourceUtteranceRefs;
+      });
+      expect((await f.respond(next.proposalRef)).outcome).toBe("rejected");
+      expect(await f.count()).toBe(1);
+      f.mutate();
+      f.bridge.speech();
+      f.bridge.silence();
+      expect((await f.respond(next.proposalRef)).outcome).toBe("ok");
+      expect(await f.count()).toBe(2);
+    });
+
+    it("mid-readback caller correction cancels playback; old confirmation cannot consume; replay recovers", async () => {
+      let release!: (ok: boolean) => void;
+      let signal: AbortSignal | undefined;
+      let hold = true;
+      const f = await fixture(async (_input, s) => {
+        signal = s;
+        return hold
+          ? new Promise<boolean>((resolve) => {
+              release = resolve;
+            })
+          : true;
+      });
+      const presenting = f.present();
+      await expect.poll(() => typeof release).toBe("function");
+      f.bridge.speech();
+      f.bridge.silence();
+      expect(signal?.aborted).toBe(true);
+      release(true);
+      await presenting;
+      expect(f.bridge.events[0]?.event_type).toBe(
+        "confirmation_readback_interrupted",
+      );
+      expect(await f.respond()).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_NOT_ARMED",
+      });
+      expect(await f.count()).toBe(0);
+      const old = await repository.findActiveSessionConfirmation(f.sid);
+      expect((await f.respond(f.p.proposalRef, "correct")).outcome).toBe("ok");
+      expect(
+        (
+          await pool.query(
+            "SELECT state FROM voice.confirmation WHERE confirmation_id=$1",
+            [old!.confirmationId],
+          )
+        ).rows[0].state,
+      ).toBe("invalidated");
+      const corrected = await f.proposal();
+      hold = false;
+      await f.present(corrected.proposalRef);
+      expect((await f.respond(corrected.proposalRef)).outcome).toBe("rejected");
+      f.bridge.speech();
+      f.bridge.silence();
+      expect((await f.respond(corrected.proposalRef)).outcome).toBe("ok");
+      expect(await f.count()).toBe(1);
+    });
+  },
+);

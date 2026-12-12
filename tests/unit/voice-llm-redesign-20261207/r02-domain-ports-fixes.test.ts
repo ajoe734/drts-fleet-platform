@@ -1,3 +1,4 @@
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type {
@@ -293,7 +294,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     expect(createComplaintCase).not.toHaveBeenCalled();
 
     // 3. Real VoiceConfirmationService transaction rolls back when confirmed effect rejects
-    let confirmationState = "awaiting_answer";
+    let confirmationState = "readback_playing";
+    let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     let proposalStatus = "awaiting_confirmation";
     const txRepo = {
       withTransaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
@@ -302,6 +304,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         const fakeTx = {
           query: vi.fn(async (sql: string, params?: unknown[]) => {
             if (sql.includes("UPDATE voice.confirmation")) {
+              if (sql.includes("awaiting_answer")) {
+                confirmationState = "awaiting_answer";
+                playbackMeta = { playbackSequence: Number(params?.[2]), playbackGeneration: Number(params?.[3]) };
+                return { rows: [{ confirmation_id: "conf_tx" }] };
+              }
               confirmationState = "consumed";
             }
             if (
@@ -358,7 +365,9 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         proposalId: "pid_refund_1",
         confirmationPurpose: "execute_policy_refund",
         state: confirmationState,
-        evidence: { armedAtInputEpoch: 0 },
+        evidence: { armedAtInputEpoch: 1 },
+        armedAfterPlaybackSeq: playbackMeta.playbackSequence,
+        playbackGeneration: playbackMeta.playbackGeneration,
       })),
       updateProposalStatus: vi.fn(async (_id: string, status: string) => {
         proposalStatus = status;
@@ -402,12 +411,15 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         } as never,
       },
     );
+    const callerEvidence = await captureR03CallerEvidence(SID, "conf_tx", (meta) => realConfirmService.markProposalReadbackCompleted({ voiceSessionId: SID, confirmationId: "conf_tx", ...meta }));
+    const rollbackContext = makeCtx("exec_rollback", {});
+    Object.assign(rollbackContext.trustedContext, callerEvidence);
     const rollbackResult = await rollbackPorts.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: "prop_refund_1", decision: "confirm" },
       },
-      makeCtx("exec_rollback", {}), // F11 policy removed!
+      rollbackContext, // F11 policy removed!
     );
     expect(rollbackResult.outcome).toBe("rejected");
     expect(rollbackResult.error_code).toBe("REFUND_NOT_ELIGIBLE");

@@ -244,7 +244,9 @@ export class NativeVoiceCallRoute {
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
-  private completedReadback: { confirmationId: string; sequence: number; generation: number } | undefined;
+  private completedReadback:
+    | { confirmationId: string; sequence: number; generation: number }
+    | undefined;
   private confirmationUtterance: NativeConfirmationUtterance | undefined;
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
@@ -895,13 +897,20 @@ export class NativeVoiceCallRoute {
       const signal = AbortSignal.timeout(10_000);
       const toolMeta: NativeVoiceToolCallMeta = {
         sourceUtteranceRefs: [...this.recentCallerUtteranceRefs],
-        ...(this.confirmationUtterance ? { confirmationUtterance: { ...this.confirmationUtterance } } : {}),
+        ...(this.confirmationUtterance
+          ? { confirmationUtterance: { ...this.confirmationUtterance } }
+          : {}),
         playbackGeneration: this.fence.getGeneration(),
         playbackSequence: this.readbackPlaybackSeq,
       };
       let result: VoiceToolExecutionResult;
       try {
-        result = await executeFn(event.proposal, event.callId, signal, toolMeta);
+        result = await executeFn(
+          event.proposal,
+          event.callId,
+          signal,
+          toolMeta,
+        );
       } catch (err) {
         result = {
           tool: event.proposal.name,
@@ -981,7 +990,11 @@ export class NativeVoiceCallRoute {
           this.confirmationUtterance = undefined;
           const confirmationId = result.data.confirmation_id;
           if (typeof confirmationId === "string" && confirmationId.length > 0) {
-            this.completedReadback = { confirmationId, sequence: readbackSequence, generation: readbackGeneration };
+            this.completedReadback = {
+              confirmationId,
+              sequence: readbackSequence,
+              generation: readbackGeneration,
+            };
           }
         }
         try {
@@ -1261,9 +1274,9 @@ export function composeNativeVoiceRoute(
   );
   const hasGeminiVertex = Boolean(
     env.VOICE_NATIVE_GEMINI_PROJECT?.trim() &&
-      (env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() ||
-        env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN?.trim().toLowerCase() ===
-          "true"),
+    (env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() ||
+      env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN?.trim().toLowerCase() ===
+        "true"),
   );
   if (isStrictVoiceMediaEnvironment(env) && !hasOpenAiKey && !hasGeminiVertex) {
     return {
