@@ -105,7 +105,7 @@ describe("per-playback G.711 confirmation echo reference", () => {
     second.dispose();
   });
 
-  it("never treats a missing index or exhausted comparison budget as proof of independent speech", () => {
+  it("requires sufficient waveform variation and compares all offsets despite repeated anchors", () => {
     const impulse = new Int16Array(frame);
     impulse[2] = 10000;
     const sparse = referenceFor(pcm16ToMuLaw(impulse));
@@ -117,10 +117,14 @@ describe("per-playback G.711 confirmation echo reference", () => {
     );
     const repeated = new ConfirmationEchoReference();
     for (let i = 0; i < 220; i++) repeated.recordSent(alternating);
-    // The same short anchor occurs thousands of times. No full frame
-    // matches and the bounded search cannot exclude every such position.
-    const ambiguous = caller.slice();
-    ambiguous.set(muLawToPcm16(alternating).subarray(0, 61));
+    // The same short pattern occurs thousands of times. The complete
+    // comparison excludes an echo even though the first 61 samples match.
+    const partialMatch = caller.slice();
+    partialMatch.set(muLawToPcm16(alternating).subarray(0, 61));
+    expect(repeated.isLikelyEcho(partialMatch)).toBe(false);
+
+    const tone = muLawToPcm16(alternating);
+    const ambiguous = caller.map((sample, i) => sample * 0.9 + tone[i]!);
     expect(repeated.isLikelyEcho(ambiguous)).toBeUndefined();
     repeated.dispose();
   });
@@ -135,5 +139,16 @@ describe("per-playback G.711 confirmation echo reference", () => {
     ref.recordSent(silence);
     expect(ref.isLikelyEcho(caller)).toBeUndefined();
     expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
+  });
+
+  it("fails closed if the bounded scan cannot exclude echo across a dense readback", () => {
+    const ref = new ConfirmationEchoReference();
+    const packet = prompt.subarray(0, frame);
+    for (let i = 0; i < 6 * 8_000; i += frame) ref.recordSent(packet);
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    for (let i = 6 * 8_000; i < 30 * 8_000; i += frame) ref.recordSent(packet);
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    expect(ref.isLikelyEcho(sent.subarray(0, frame))).toBe(true);
+    ref.dispose();
   });
 });
