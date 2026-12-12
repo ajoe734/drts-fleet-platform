@@ -47,7 +47,10 @@ function jsonResponse(data: unknown, status = 200): Response {
   return new Response(
     JSON.stringify({
       data,
-      meta: { requestId: "req-test-001", timestamp: "2026-12-12T02:00:00.000Z" },
+      meta: {
+        requestId: "req-test-001",
+        timestamp: "2026-12-12T02:00:00.000Z",
+      },
     }),
     {
       status,
@@ -128,6 +131,14 @@ function loadFleetPage() {
 }
 
 function loadAdminShell() {
+  const loadRouteContext = createUiModuleLoader(appRoot, {
+    react: React,
+    "@drts/ui-web/canvas-tokens": canvas,
+    "next/navigation": { usePathname: () => activePathname },
+  });
+  const { PLATFORM_ADMIN_ROUTE_REGISTRY } = loadRouteContext<
+    typeof import("../../components/assistant/route-context")
+  >(resolve(appRoot, "components/assistant/route-context.ts"));
   const load = createUiModuleLoader(appRoot, {
     react: React,
     "react/jsx-runtime": jsxRuntime,
@@ -142,45 +153,7 @@ function loadAdminShell() {
       usePathname: () => activePathname,
     },
     "@/components/assistant/route-context": {
-      PLATFORM_ADMIN_ROUTE_REGISTRY: {
-        home: { href: "/" },
-        tenants: { href: "/tenants" },
-        "tenant-governance": { href: "/tenant-governance" },
-        partners: { href: "/partners" },
-        users: { href: "/users" },
-        fleet: { href: "/fleet" },
-        "service-products": { href: "/service-products" },
-        "multi-taxi-authorizations": { href: "/multi-taxi-authorizations" },
-        "vehicle-eligibility": { href: "/vehicle-eligibility" },
-        "fleet-partners": { href: "/fleet-partners" },
-        "supply-review": { href: "/supply-review" },
-        "supply-review-detail": { href: "/supply-review/[submissionId]" },
-        sandbox: { href: "/sandbox" },
-        "service-area-governance": { href: "/service-area-governance" },
-        "sandbox-suspend": { href: "/sandbox/suspend" },
-        "sandbox-compliance": { href: "/platform-admin/compliance" },
-        "sandbox-investigations": { href: "/platform-admin/investigations" },
-        "sandbox-evidence-exports": {
-          href: "/platform-admin/evidence/exports",
-        },
-        "sandbox-legal-holds": { href: "/platform-admin/evidence/legal-holds" },
-        "sandbox-regulatory-reports": {
-          href: "/platform-admin/regulatory-reports",
-        },
-        "p5-disclosure": { href: "/platform-admin/p5/disclosure" },
-        "p5-corrections": { href: "/platform-admin/p5/corrections" },
-        "p5-records": { href: "/platform-admin/p5/records" },
-        "p5-fares": { href: "/platform-admin/p5/fares" },
-        switchboard: { href: "/switchboard" },
-        pricing: { href: "/pricing" },
-        payments: { href: "/payments" },
-        reimbursements: { href: "/payments/reimbursements" },
-        "adapter-registry": { href: "/adapter-registry" },
-        health: { href: "/health" },
-        notices: { href: "/notices" },
-        audit: { href: "/audit" },
-        "feature-flags": { href: "/feature-flags" },
-      },
+      PLATFORM_ADMIN_ROUTE_REGISTRY,
       PlatformAdminAssistantProvider: ({
         children,
       }: {
@@ -881,6 +854,7 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
     expect(links).toContain("/multi-taxi-certificates");
     expect(links).toContain("/p5-ratings");
     expect(links).toContain("/p5-fare-anomalies");
+    expect(links).toContain("/voice-governance");
 
     unmount();
 
@@ -932,7 +906,11 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
     // Detail subpath highlights active link and renders detail breadcrumb
     activeAuthority = {
       actorId: "pa-admin-001",
-      scopes: ["agency:directory:read", "foundation:read", "multi_taxi_ratings:read"],
+      scopes: [
+        "agency:directory:read",
+        "foundation:read",
+        "multi_taxi_ratings:read",
+      ],
     };
     activePathname = "/p5-fare-anomalies/qs-001";
     render(
@@ -947,8 +925,6 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
       .getAllByRole("link")
       .find((el) => el.getAttribute("href") === "/p5-fare-anomalies");
     expect(activeLink?.getAttribute("aria-current")).toBe("page");
-    expect(
-      screen.getByText(tt("adminShell.breadcrumb.detail")),
-    ).toBeTruthy();
+    expect(screen.getByText(tt("adminShell.breadcrumb.detail"))).toBeTruthy();
   }, 20_000);
 });
