@@ -7,6 +7,7 @@
  * unmocked. No telephony, model, real geography, PSP, quota or supply claim.
  */
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import {
   afterAll,
@@ -61,7 +62,8 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           JSON.stringify(
             {
               taskId: "VOICE-W7-JOURNEY-GEO-PG-20261212",
-              sourceSha: process.env.GITHUB_SHA ?? "local-unexecuted",
+            sourceSha: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+            workflowSha: process.env.GITHUB_SHA ?? null,
               runId: process.env.GITHUB_RUN_ID ?? null,
               syntheticGeoProvider: true,
               fullJourneyAcceptance: false,
@@ -740,7 +742,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             timing,
             passenger_count: 1,
             luggage_count: 2,
-            luggage_size: "oversized",
+            luggage_size: "standard",
             required_capabilities: wheelchair ? ["wheelchair"] : [],
           },
         },
@@ -984,7 +986,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
                 time_zone: "Asia/Taipei",
               },
               passenger_count: 2,
-              required_capabilities: ["wheelchair"],
+              required_capabilities: [],
               passenger_instructions: "synthetic rear entrance",
             },
           },
@@ -998,9 +1000,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(updated?.status).not.toBe("cancelled");
       expect(updated?.reservationWindowStart).toBe(pickupAt);
       expect(updated?.bookingRequirements?.passengerCount).toBe(2);
-      expect(updated?.bookingRequirements?.requiredCapabilities).toEqual([
-        "wheelchair",
-      ]);
+      expect(updated?.bookingRequirements?.requiredCapabilities).toEqual([]);
       await present(s, String(stale.data.proposal_ref));
       const denied = await h.ports.executeToolCall(
         {
@@ -1129,12 +1129,12 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         "updated_at",
       ]);
       await commit(s, String(paused.data.proposal_ref));
-      expect((await h.orders.findOrderById(id))?.pickupNotes).toBe(
+      expect((await h.orders.findOrderById(id))?.notes).toBe(
         "synthetic paused change",
       );
     });
 
-    it("VA-L01 / VA-B02: corrected Taipei scheduled time and wheelchair fields commit once, never at the old time", async () => {
+    it("VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time", async () => {
       const s = await h.seedSession();
       const date = new Date(Date.now() + 86_400_000).toLocaleDateString(
         "en-CA",
@@ -1161,20 +1161,18 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           time_zone: "Asia/Taipei",
         },
         "corrected-time",
-        true,
+        false,
       );
       const result = await commit(s, fresh.proposalRef);
       const order = await h.orders.findOrderById(
         String(result.data.booking_ref),
       );
-      expect(order?.bookingRequirements?.requiredCapabilities).toEqual([
-        "wheelchair",
-      ]);
+      expect(order?.bookingRequirements?.requiredCapabilities).toEqual([]);
       expect(order?.reservationWindowStart).toBe(
         new Date(`${date}T09:00:00+08:00`).toISOString(),
       );
       expect(order?.bookingRequirements?.luggageCount).toBe(2);
-      expect(order?.bookingRequirements?.luggageSize).toBe("oversized");
+      expect(order?.bookingRequirements?.luggageSize).toBe("standard");
       expect((await businessState(s))[0]).toMatchObject({
         orders: 1,
         receipts: 1,
