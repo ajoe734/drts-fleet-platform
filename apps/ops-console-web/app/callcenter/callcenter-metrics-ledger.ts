@@ -3,38 +3,7 @@ import {
   STATUS_TONES,
   type ToneRamp,
 } from "@drts/ui-tokens";
-import type { Locale } from "@/lib/translations";
-
-const COST_LEDGER_COPY: Record<
-  Locale,
-  {
-    noCostData: string;
-    noValidIntakes: string;
-    pendingObservationWindow: string;
-    pendingObservationWindowReason: string;
-    noSuccessfulDispatch: string;
-    minutesSuffix: (minutes: string) => string;
-  }
-> = {
-  zh: {
-    noCostData: "N/A (尚無成本資料)",
-    noValidIntakes: "N/A (無受理單)",
-    pendingObservationWindow: "待觀察窗口結算",
-    pendingObservationWindowReason:
-      "需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差 (SA §10.2)",
-    noSuccessfulDispatch: "N/A (無成功派車)",
-    minutesSuffix: (minutes) => `${minutes} 分鐘`,
-  },
-  en: {
-    noCostData: "N/A (no cost data yet)",
-    noValidIntakes: "N/A (no valid intakes)",
-    pendingObservationWindow: "Pending observation window",
-    pendingObservationWindowReason:
-      "Waiting for the fixed observation window to close, to avoid skew from recent calls not yet dispatched (SA §10.2)",
-    noSuccessfulDispatch: "N/A (no successful dispatch)",
-    minutesSuffix: (minutes) => `${minutes} min`,
-  },
-};
+import { t, type Locale } from "../../lib/translations";
 
 export interface UiCostLedgerItem {
   serviceType: string;
@@ -124,7 +93,6 @@ export function deriveCohortMetricsPresentation(
   },
   locale: Locale = "zh",
 ): UiCohortMetricsView {
-  const copy = COST_LEDGER_COPY[locale];
   const coverageRate =
     params.totalRealIngress > 0
       ? (params.callsEnteredAi / params.totalRealIngress) * 100
@@ -154,13 +122,13 @@ export function deriveCohortMetricsPresentation(
   let costPerIntakeStr = "--";
   if (params.validBookingIntakes > 0) {
     if (params.totalCostTwd <= 0) {
-      costPerIntakeStr = copy.noCostData;
+      costPerIntakeStr = t("callcenter.metrics.noCostData", locale);
     } else {
       const costPerIntake = params.totalCostTwd / params.validBookingIntakes;
       costPerIntakeStr = `${costPerIntake.toFixed(2)} TWD`;
     }
   } else {
-    costPerIntakeStr = copy.noValidIntakes;
+    costPerIntakeStr = t("callcenter.metrics.noValidIntakes", locale);
   }
 
   // Cost per successful dispatch: requires observation window closed (SA §10.2)
@@ -170,18 +138,24 @@ export function deriveCohortMetricsPresentation(
 
   if (!params.observationWindowClosed) {
     costStatus = "pending_observation_window";
-    costPerDispatchStr = copy.pendingObservationWindow;
-    pendingReason = copy.pendingObservationWindowReason;
+    costPerDispatchStr = t(
+      "callcenter.metrics.pendingObservationWindow",
+      locale,
+    );
+    pendingReason = t(
+      "callcenter.metrics.pendingObservationWindowReason",
+      locale,
+    );
   } else if (params.driverAcceptedOrders > 0) {
     if (params.totalCostTwd <= 0) {
-      costPerDispatchStr = copy.noCostData;
+      costPerDispatchStr = t("callcenter.metrics.noCostData", locale);
     } else {
       const costPerDispatch =
         params.totalCostTwd / params.driverAcceptedOrders;
       costPerDispatchStr = `${costPerDispatch.toFixed(2)} TWD`;
     }
   } else {
-    costPerDispatchStr = copy.noSuccessfulDispatch;
+    costPerDispatchStr = t("callcenter.metrics.noSuccessfulDispatch", locale);
   }
 
   return {
@@ -210,7 +184,6 @@ export function adaptCohortReportToUiView(
   report: any,
   locale: Locale = "zh",
 ): UiCohortMetricsView {
-  const copy = COST_LEDGER_COPY[locale];
   const windowStart = report?.cohortWindow?.windowStart ?? "";
   const windowEnd = report?.cohortWindow?.windowEnd ?? "";
   const windowLabel =
@@ -234,9 +207,9 @@ export function adaptCohortReportToUiView(
     report?.unattendedEffectiveIntake?.numeratorValidIntakes === 0 ||
     report?.costPerEffectiveIntake?.denominatorValidIntakes === 0
   ) {
-    costPerIntakeStr = copy.noValidIntakes;
+    costPerIntakeStr = t("callcenter.metrics.noValidIntakes", locale);
   } else {
-    costPerIntakeStr = copy.noCostData;
+    costPerIntakeStr = t("callcenter.metrics.noCostData", locale);
   }
 
   let costPerDispatchStr = "--";
@@ -246,7 +219,10 @@ export function adaptCohortReportToUiView(
       : "settled";
 
   if (costStatus === "pending_observation_window") {
-    costPerDispatchStr = copy.pendingObservationWindow;
+    costPerDispatchStr = t(
+      "callcenter.metrics.pendingObservationWindow",
+      locale,
+    );
   } else if (
     report?.costPerSuccessfulDispatch?.cost !== null &&
     report?.costPerSuccessfulDispatch?.cost !== undefined &&
@@ -257,9 +233,9 @@ export function adaptCohortReportToUiView(
     report?.unattendedDispatchCompletion?.numeratorDriverAcceptedUniqueOrders === 0 ||
     report?.costPerSuccessfulDispatch?.denominatorDriverAcceptedOrders === 0
   ) {
-    costPerDispatchStr = copy.noSuccessfulDispatch;
+    costPerDispatchStr = t("callcenter.metrics.noSuccessfulDispatch", locale);
   } else {
-    costPerDispatchStr = copy.noCostData;
+    costPerDispatchStr = t("callcenter.metrics.noCostData", locale);
   }
 
   return {
@@ -371,7 +347,6 @@ export function deriveCallbackSlaPresentation(
   },
   locale: Locale = "zh",
 ): UiCallbackSlaSummary {
-  const copy = COST_LEDGER_COPY[locale];
   const completedWithinSla = Math.max(
     0,
     params.completedCount - params.breachedCount,
@@ -393,9 +368,9 @@ export function deriveCallbackSlaPresentation(
   const avgMins =
     params.averageFirstContactSeconds !== null &&
     params.averageFirstContactSeconds !== undefined
-      ? copy.minutesSuffix(
-          (params.averageFirstContactSeconds / 60).toFixed(1),
-        )
+      ? t("callcenter.metrics.callbackMinutes", locale, {
+          minutes: (params.averageFirstContactSeconds / 60).toFixed(1),
+        })
       : undefined;
 
   return {

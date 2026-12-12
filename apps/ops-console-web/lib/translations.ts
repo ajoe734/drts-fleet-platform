@@ -3513,6 +3513,13 @@ const en = {
   "callcenter.metrics.usageStale.title": "Cost ledger not current",
   "callcenter.metrics.usageStale.body":
     "Cost ledger query failed; the data shown may be stale",
+  "callcenter.metrics.noCostData": "N/A (no cost data yet)",
+  "callcenter.metrics.noValidIntakes": "N/A (no valid intakes)",
+  "callcenter.metrics.pendingObservationWindow": "Pending observation window",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "Waiting for the fixed observation window to close, to avoid skew from recent calls not yet dispatched (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (no successful dispatch)",
+  "callcenter.metrics.callbackMinutes": "{minutes} min",
   "callcenter.kpi.openSessions": "Open call work sessions",
   "callcenter.kpi.pendingCallbacks": "Pending callbacks",
   "callcenter.kpi.recordingGaps": "Recording gaps",
@@ -8106,6 +8113,13 @@ const zh: Record<keyof typeof en, string> = {
   "callcenter.metrics.usageStale.title": "成本 ledger 非最新",
   "callcenter.metrics.usageStale.body":
     "成本明細查詢失敗，顯示的資料可能已過期",
+  "callcenter.metrics.noCostData": "N/A (尚無成本資料)",
+  "callcenter.metrics.noValidIntakes": "N/A (無受理單)",
+  "callcenter.metrics.pendingObservationWindow": "待觀察窗口結算",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差 (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (無成功派車)",
+  "callcenter.metrics.callbackMinutes": "{minutes} 分鐘",
   "callcenter.kpi.openSessions": "進行中的通話工作階段",
   "callcenter.kpi.pendingCallbacks": "待處理回撥",
   "callcenter.kpi.recordingGaps": "錄音缺口",
