@@ -300,6 +300,7 @@ function dockerCopySources(line) {
 
 function validateDockerBoundaries(manifest, files) {
   const forbidden = manifest.dockerPolicy?.forbiddenCopyPrefixes ?? [];
+  const exceptions = manifest.dockerPolicy?.copyExceptions ?? [];
   for (const file of files.filter((candidate) =>
     path.basename(candidate).startsWith("Dockerfile"),
   )) {
@@ -308,7 +309,28 @@ function validateDockerBoundaries(manifest, files) {
       continue;
     }
     const lines = readFileSync(absoluteFile, "utf8").split(/\r?\n/);
-    lines.forEach((line, index) => {
+    const fileExceptions = exceptions.filter(
+      ({ dockerfile }) => dockerfile === file,
+    );
+    let stage;
+    for (const [index, line] of lines.entries()) {
+      const instruction = line.trim();
+      if (/^FROM\s/i.test(instruction)) {
+        stage = instruction.match(
+          /^FROM\s+(?:--\S+\s+)*\S+(?:\s+AS\s+([\w.-]+))?$/i,
+        )?.[1];
+      }
+      // Match the entire instruction so flags, additional sources and ADD
+      // still go through the forbidden-prefix check.
+      if (
+        fileExceptions.some(
+          (exception) =>
+            stage === exception.stage &&
+            instruction === `COPY ${exception.source} ${exception.destination}`,
+        )
+      ) {
+        continue;
+      }
       for (const source of dockerCopySources(line)) {
         const normalized = source.replace(/^\.\//, "").replace(/\/$/, "");
         if (
@@ -322,7 +344,7 @@ function validateDockerBoundaries(manifest, files) {
           );
         }
       }
-    });
+    }
   }
 }
 
