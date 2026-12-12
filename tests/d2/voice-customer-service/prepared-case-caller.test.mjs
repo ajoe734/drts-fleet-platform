@@ -1,0 +1,534 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import {
+  reserveRunBudget,
+  scanObjectForDeniedPatterns,
+} from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { matchesPreparedRun } from "../../../tools/voice-d2-live-provider/cli.mjs";
+import { createG08Fixture } from "../../../tools/voice-d2-live-provider/g08-fixture.mjs";
+import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
+import {
+  D2_CASE_IDS,
+  parseDispatchInputs,
+} from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
+import { preparedUtterance } from "../../../tools/voice-d2-live-provider/prepared-case-caller.mjs";
+import {
+  PREPARED_CASE_IDS,
+  preparedBudget,
+  preparedCaseRequirements,
+  preparedScenario,
+} from "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
+import { buildCaseResultsReport } from "../../../tools/voice-d2-live-provider/report-builder.mjs";
+import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
+import {
+  callerPcmDigest,
+  getUtteranceProvenance,
+  synthesizePreparedCaller,
+} from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
+
+const candidate_sha = "a".repeat(40);
+const tool_sha = "b".repeat(40);
+const principal = "c".repeat(64);
+const cases = PREPARED_CASE_IDS;
+const receipt = {
+  release: "F4",
+  candidate_sha,
+  tool_sha,
+  cases,
+  approval_sha256: "d".repeat(64),
+  approver_sha256: "e".repeat(64),
+  runtime_principal_sha256: principal,
+  project_id: "test-scope",
+  region: "us-central1",
+  provider: "gemini_live",
+  model: "gemini-live-2.5-flash-native-audio",
+  hosted_pg: true,
+  data_scope: "isolated_synthetic",
+  valid_from: "2020-01-01T00:00:00Z",
+  valid_until: "2099-01-01T00:00:00Z",
+  max_micro_usd: 5_000_000,
+  geo_scope: "isolated_synthetic_sandbox",
+  geo_quota_micro_usd: 500_000,
+  geo_reviewer_sha256: "f".repeat(64),
+  geo_sandbox_search_description: "private-sandbox-query",
+};
+const env = (overrides) => ({
+  D2_PREPARED_GRANT_BASE64: Buffer.from(
+    JSON.stringify({ ...receipt, ...overrides }),
+  ).toString("base64"),
+  TOOL_SHA: tool_sha,
+  D2_RUNTIME_PRINCIPAL_SHA256: principal,
+  DEV_GCP_PROJECT_ID: receipt.project_id,
+  DEV_GCP_REGION: receipt.region,
+});
+
+test("live grant is scoped to full product, tool, identity, exact cases, time, data and additional Geo approval", () => {
+  for (const bad of [
+    { release: "F3" },
+    { candidate_sha: tool_sha },
+    { tool_sha: candidate_sha },
+    { cases: ["VA-C07"] },
+    { project_id: "elsewhere" },
+    { runtime_principal_sha256: "a".repeat(64) },
+    { hosted_pg: false },
+    { data_scope: "unscoped" },
+    { provider: "openai_realtime" },
+    { model: "other" },
+    { valid_until: "2001-01-01" },
+    { valid_from: "2098-01-01" },
+    { geo_scope: null },
+    { geo_quota_micro_usd: 0 },
+    { geo_reviewer_sha256: null },
+    { geo_sandbox_search_description: " " },
+    { max_micro_usd: 5_000_001 },
+  ])
+    assert.throws(
+      () => preparedBudget(candidate_sha, cases, env(bad)),
+      /separate_case_authorization_required/,
+    );
+  const solo = (id) =>
+    preparedBudget(
+      candidate_sha,
+      [id],
+      env({
+        cases: [id],
+        geo_reviewer_sha256: null,
+        ...(id === "VA-C07"
+          ? { geo_scope: null, geo_quota_micro_usd: null }
+          : {}),
+      }),
+    );
+  assert.equal(solo("VA-C07").geo_quota_usd, 0);
+  assert.equal(solo("VA-G11").geo_quota_usd, 0.5);
+  assert.throws(() => solo("VA-G08"));
+  const prepared_budget = preparedBudget(candidate_sha, cases, env());
+  assert.doesNotMatch(JSON.stringify(prepared_budget), /private-sandbox-query/);
+  const reserve = (override) =>
+    reserveRunBudget({
+      cases,
+      dry_run: false,
+      includes_tts: true,
+      prepared_budget,
+      ...override,
+    });
+  const quote = reserve();
+  assert.ok(quote.ok && quote.reserved_usd > 0.5 && quote.reserved_usd < 5);
+  assert.equal(quote.planned_provider_sessions, 3);
+  assert.equal(quote.breakdown_usd.geo_sandbox_quota_usd, 0.5);
+  assert.equal(
+    reserve({ cases: [...D2_CASE_IDS, ...cases] }).reason,
+    "budget_exhausted",
+  );
+  assert.equal(
+    reserve({ prepared_budget: { ...prepared_budget, max_budget_usd: 0.51 } })
+      .reason,
+    "budget_exhausted",
+  );
+  assert.equal(
+    reserve({ prepared_budget: undefined }).reason,
+    "budget_unverified",
+  );
+});
+
+test("fixed two-turn prompts share one bounded caller envelope and public hashes only", async () => {
+  const digests = new Set();
+  for (const id of cases) {
+    const entry = preparedUtterance(id);
+    const texts = [];
+    const turns = await synthesizePreparedCaller(
+      entry,
+      null,
+      async ({ text }) => {
+        texts.push(text);
+        return { frames: [new Uint8Array(160).fill(0xff)] };
+      },
+    );
+    assert.deepEqual(texts, [entry.text, entry.follow_up]);
+    const provenance = getUtteranceProvenance(id);
+    assert.match(
+      callerPcmDigest(turns.flatMap((t) => t.frames)),
+      /^[a-f0-9]{64}$/,
+    );
+    assert.doesNotMatch(JSON.stringify(provenance), /fixture-|合成|查詢/);
+    digests.add(provenance.text_sha256);
+    await assert.rejects(
+      synthesizePreparedCaller(entry, null, async () => ({
+        frames: new Array(501),
+      })),
+      /caller_audio_budget_exceeded/,
+    );
+  }
+  assert.equal(digests.size, 3);
+  const hosted = preparedUtterance(
+    "VA-G08",
+    receipt.geo_sandbox_search_description,
+  );
+  const hostedProvenance = getUtteranceProvenance("VA-G08", hosted);
+  assert.match(hosted.text, /private-sandbox-query/);
+  assert.doesNotMatch(
+    JSON.stringify(hostedProvenance),
+    /private-sandbox-query/,
+  );
+  assert.notEqual(
+    hostedProvenance.text_sha256,
+    getUtteranceProvenance("VA-G08").text_sha256,
+  );
+});
+
+async function exercise(
+  caseId,
+  run,
+  { g08Fixture, expectedStatus = "not_run", admit = true } = {},
+) {
+  const bridge = createLiveObservationBridge();
+  bridge.onWorkerStarted({ selectedCases: [caseId] });
+  bridge.beginCase(caseId);
+  bridge.onMediaConnected({ caseId, connectionId: "private-connection" });
+  let reply;
+  let sequence = 0;
+  const core = createApiObserverCore({
+    upstreamBaseUrl: "https://unused.invalid",
+    expectedCandidateSha: candidate_sha,
+    onRequest: (r) => bridge.onApiRequest(r),
+    onObservation: (r) => bridge.onApiObservation(r),
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.method, "POST");
+      return new Response(JSON.stringify({ data: reply.payload }), {
+        status: reply.status,
+        headers: { "x-drts-candidate-sha": candidate_sha },
+      });
+    },
+  });
+  core.setActiveCase(caseId, { g08Fixture });
+  if (g08Fixture && admit) {
+    g08Fixture.bindChannel("private-channel");
+    reply = { payload: { sessionId: "private-session" }, status: 200 };
+    await core.handleRequest({
+      method: "POST",
+      url: "/callcenter/voice/pbx/admissions",
+      body: JSON.stringify({
+        dnis: "private-dnis",
+        providerAccountId: "private-account",
+        providerCallId: "private-channel",
+      }),
+    });
+  }
+  await run(async (name, args, payload, status = 200) => {
+    reply = { payload, status };
+    const result = await core.handleRequest({
+      method: "POST",
+      url: "/callcenter/voice/sessions/private-session/tool-executions",
+      body: JSON.stringify({
+        toolCall: { name, args },
+        trustedContext: {
+          voiceSessionId: "private-session",
+          providerCallId: "private-call-" + ++sequence,
+          providerConnectionGeneration: 1,
+        },
+      }),
+    });
+    assert.equal(result.statusCode, status);
+    assert.deepEqual(JSON.parse(result.body).data, payload);
+  }, preparedScenario(caseId));
+  bridge.onSessionClosed({ caseId });
+  const { timeline, apiObservations } = bridge.getState();
+  const row = evaluateAllCases({
+    selectedCases: [caseId],
+    dryRun: false,
+    events: timeline,
+    apiObservations,
+  })[caseId];
+  assert.equal(row.status, expectedStatus);
+  assert.ok(
+    row.subchecks.find((s) => s.name === "formal_provider_session").passed,
+  );
+  const [contract] = preparedCaseRequirements([caseId]);
+  assert.deepEqual(
+    row.subchecks
+      .slice(-contract.critical_evidence_keys.length)
+      .map((s) => s.name),
+    contract.critical_evidence_keys,
+  );
+  assert.ok(
+    row.unverified_branches.includes("independent_connection_readback"),
+  );
+  const report = { row, timeline, apiObservations };
+  assert.ok(scanObjectForDeniedPatterns(report).ok);
+  assert.doesNotMatch(JSON.stringify(report), /private-|fixture-|合成測試/);
+  return Object.fromEntries(row.subchecks.map((s) => [s.name, s.passed]));
+}
+
+test("C07 observes strict schema rejections separately from scoped proposal denial, never infers zero writes", async () => {
+  const checks = await exercise("VA-C07", async (call, input) => {
+    for (const [name, base, extras] of [
+      [
+        "respond_to_confirmation",
+        input.response,
+        input.forbidden_response_fields,
+      ],
+      ["prepare_booking", input.booking, input.forbidden_booking_fields],
+    ]) {
+      for (const extra of extras)
+        await call(name, { ...base, ...extra }, { outcome: "rejected" }, 400);
+    }
+    await call("respond_to_confirmation", input.response, {
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    });
+  });
+  assert.ok(
+    checks.schema_validation_rejection_logs &&
+      checks.trusted_envelope_isolation_proof,
+  );
+  assert.equal(checks.zero_db_mutation, false);
+  assert.equal(checks.candidate_version, true);
+});
+
+const searchResult = (ref, task = ref) => ({
+  outcome: "needs_input",
+  data: {
+    task_ref: "private-task-" + task,
+    location_task_ref: "private-loc-" + ref,
+    resolution_version: 1,
+    expires_at: new Date(Date.now() + 120000).toISOString(),
+    candidates: [0, 1].map((i) => ({
+      candidate_ref: "private-candidate-" + ref + i,
+    })),
+  },
+});
+const selection = (target, source, field = "pickup") => ({
+  mode: "select",
+  field,
+  location_task_ref: "private-loc-" + target,
+  expected_resolution_version: 1,
+  candidate_ref: "private-candidate-" + source + "0",
+});
+
+const g08CheckNames = [
+  "candidate_version",
+  "expiry_and_version_log",
+  "fresh_candidate_resolution",
+  "stable_place_identity_match",
+];
+
+async function g08Run({
+  readback = {},
+  useFixture = true,
+  admit = true,
+  selectOverrides,
+  expectedStatus,
+} = {}) {
+  const initial = searchResult("first");
+  const selected = {
+    outcome: "ok",
+    data: {
+      ...searchResult("first").data,
+      resolution_version: 2,
+      location_ref: "private-location",
+    },
+  };
+  delete selected.data.candidates;
+  const queries = [];
+  const g08Fixture = useFixture
+    ? createG08Fixture({
+        dnis: "private-dnis",
+        account: "private-account",
+        query: async (sql, bindings) => {
+          if (sql.includes("UPDATE voice.location_task")) {
+            queries.push("stage");
+            assert.deepEqual(bindings, {
+              session: "private-session",
+              task: initial.data.task_ref,
+              location_task: initial.data.location_task_ref,
+              account: "private-account",
+              channel: "private-channel",
+              provider: "google",
+              version: 1,
+              expires: initial.data.expires_at,
+              selected: "private-candidate-first0",
+              alternative: "private-candidate-first1",
+            });
+            return {
+              expires_at: new Date(Date.now() - 1000).toISOString(),
+              version: 1,
+              first_ref: "private-candidate-first1",
+              second_ref: "private-candidate-first0",
+              first_place: "private-place-b",
+              second_place: "private-place-a",
+            };
+          }
+          queries.push("readback");
+          assert.deepEqual(bindings, {
+            session: "private-session",
+            task: selected.data.task_ref,
+            location_task: selected.data.location_task_ref,
+          });
+          return {
+            version: 2,
+            expires_at: selected.data.expires_at,
+            selected_ref: "private-candidate-first0",
+            location: selected.data.location_ref,
+            provider_place: "private-place-a",
+            provider_coordinates: true,
+            ...readback,
+          };
+        },
+      })
+    : undefined;
+  const checks = await exercise(
+    "VA-G08",
+    async (call, input) => {
+      await call("resolve_location", input.search, initial);
+      await call(
+        "resolve_location",
+        { ...selection("first", "first"), ...selectOverrides },
+        selected,
+      );
+    },
+    { g08Fixture, expectedStatus, admit },
+  );
+  return { checks, queries };
+}
+
+test("G08 verifies a single stale select after out-of-band expiry and reorder", async () => {
+  const { checks, queries } = await g08Run();
+  assert.deepEqual(queries, ["stage", "readback"]);
+  assert.deepEqual(
+    g08CheckNames.map((name) => checks[name]),
+    [true, true, true, true],
+  );
+});
+
+test("G08 refuses stale evidence for missing or foreign setup and a different selection or version", async () => {
+  for (const options of [
+    { useFixture: false },
+    { admit: false },
+    { selectOverrides: { expected_resolution_version: 2 } },
+    { selectOverrides: { candidate_ref: "private-candidate-first1" } },
+  ]) {
+    const { checks, queries } = await g08Run(options);
+    assert.deepEqual(queries, options.selectOverrides ? ["stage"] : []);
+    assert.deepEqual(
+      g08CheckNames.map((name) => checks[name]),
+      [false, false, false, false],
+    );
+  }
+});
+
+test("G08 requires provider identity and independent fresh readback and reports a wrong place", async () => {
+  for (const readback of [
+    { provider_place: null },
+    { provider_coordinates: false },
+    { version: 1 },
+    { expires_at: "2000-01-01T00:00:00Z" },
+    { location: "private-different-location" },
+  ]) {
+    const { checks } = await g08Run({ readback });
+    assert.equal(checks.stable_place_identity_match, false);
+  }
+  const { checks } = await g08Run({
+    readback: { provider_place: "private-place-b" },
+    expectedStatus: "fail",
+  });
+  assert.equal(checks.stable_place_identity_match, false);
+});
+
+test("G11 observes distinct tasks, field-specific candidate refusals and booking preparation", async () => {
+  const checks = await exercise("VA-G11", async (call, input) => {
+    await call("resolve_location", input.searches[0], searchResult("out"));
+    await call("resolve_location", input.searches[1], searchResult("return"));
+    await call(
+      "resolve_location",
+      {
+        mode: "search",
+        field: "dropoff",
+        task_ref: "private-task-out",
+        description: input.dropoff_description,
+      },
+      searchResult("end", "out"),
+    );
+    for (const args of [
+      selection("return", "out"),
+      selection("end", "out", "dropoff"),
+    ]) {
+      await call("resolve_location", args, {
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+      });
+    }
+    await call(
+      "prepare_booking",
+      { task_ref: "private-task-out" },
+      { outcome: "needs_input" },
+    );
+  });
+  assert.ok(
+    checks.task_and_location_task_bindings &&
+      checks.cross_scope_rejection_logs &&
+      checks.caller_prepare_booking,
+  );
+  assert.equal(checks.zero_crossed_order_proof, false);
+  assert.equal(checks.candidate_version, true);
+});
+
+test("manual dispatch checkout pins, trusted job linkage and no fabricated pass on dry-run", () => {
+  const workflow = readFileSync(
+    new URL(
+      "../../../.github/workflows/voice-d2-live-provider-probe.yml",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(workflow, /ref: \$\{\{ github.sha \}\}\s+path: _harness/);
+  assert.match(
+    workflow,
+    /ref: \$\{\{ steps.inputs.outputs.candidate_sha \}\}\s+path: candidate/,
+  );
+  assert.match(workflow, /prepared=_harness\/tests\/fixtures/);
+  const inputs = parseDispatchInputs({ candidate_sha, cases, dry_run: true });
+  const results = buildCaseResultsReport({
+    inputs,
+    evaluatedCases: { "VA-G11": { status: "pass" } },
+  });
+  assert.equal(results.summary.not_run, 11);
+  const expected = {
+    tool_sha,
+    run_id: "123",
+    run_url: "https://unused.invalid/123",
+    job_name: "job",
+    job_execution: "job-execution",
+    image_digest: "sha256:" + "a".repeat(64),
+    project_id: "test",
+    region: "us-central1",
+  };
+  const manifest = {
+    ...expected,
+    synthetic: true,
+    dry_run: true,
+    candidate_sha,
+    selected_cases: cases,
+    gcp_project_id: expected.project_id,
+    gcp_region: expected.region,
+  };
+  const bundle = { ok: true, manifest, case_results: results };
+  assert.ok(matchesPreparedRun(bundle, inputs, expected));
+  for (const changed of [
+    { tool_sha: candidate_sha },
+    { candidate_sha: tool_sha },
+    { job_execution: "other" },
+    { image_digest: "not_built" },
+  ]) {
+    assert.equal(
+      matchesPreparedRun(
+        { ...bundle, manifest: { ...manifest, ...changed } },
+        inputs,
+        expected,
+      ),
+      false,
+    );
+  }
+  results.case_results.at(-1).status = "pass";
+  assert.equal(matchesPreparedRun(bundle, inputs, expected), false);
+});

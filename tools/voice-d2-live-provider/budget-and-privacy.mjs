@@ -1,3 +1,4 @@
+import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { createHash } from "node:crypto";
 
 export const MAX_DISPATCH_BUDGET_USD = 5.0;
@@ -69,6 +70,7 @@ export function reserveRunBudget({
   job_memory_gib = 1,
   job_max_seconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
   pricing = CONSERVATIVE_PRICING_SCHEDULE,
+  prepared_budget,
   max_budget_usd = MAX_DISPATCH_BUDGET_USD,
 }) {
   if (!Array.isArray(cases) || cases.length === 0) {
@@ -133,10 +135,30 @@ export function reserveRunBudget({
     };
   }
 
+  const prepared = cases.some((id) => PREPARED_CASE_IDS.includes(id));
+  const geo = cases.some((id) => id === "VA-G08" || id === "VA-G11");
+  if (prepared) {
+    if (
+      !isPositiveFiniteNumber(prepared_budget?.max_budget_usd) ||
+      (geo && !isPositiveFiniteNumber(prepared_budget?.geo_quota_usd))
+    ) {
+      return {
+        ok: false,
+        reason: "budget_unverified",
+        detail_code: "missing_prepared_quota",
+        reserved_usd: null,
+        max_budget_usd,
+      };
+    }
+    max_budget_usd = Math.min(max_budget_usd, prepared_budget.max_budget_usd);
+  }
+  const geoUsd = geo ? prepared_budget.geo_quota_usd : 0;
+
   // Live provider session count: VA-R06 counts as 2 sessions (initial + reconnect).
   // VA-A01 shares the formal main() boot/session trace when combined with other
   // live-session cases, or consumes 1 session when dispatched standalone.
   const liveSessionCaseIds = new Set([
+    ...PREPARED_CASE_IDS,
     "VA-R01",
     "VA-R03",
     "VA-R05",
@@ -261,7 +283,9 @@ export function reserveRunBudget({
   }
 
   const providerSessionsUsd = plannedSessions * perSessionUsd;
-  const reservedUsd = roundUsd(jobComputeUsd + providerSessionsUsd + ttsUsd);
+  const reservedUsd = roundUsd(
+    jobComputeUsd + providerSessionsUsd + ttsUsd + geoUsd,
+  );
 
   if (reservedUsd > max_budget_usd) {
     return {
@@ -274,6 +298,7 @@ export function reserveRunBudget({
         cloud_run_job_compute_usd: roundUsd(jobComputeUsd),
         provider_sessions_usd: roundUsd(providerSessionsUsd),
         tts_synthesis_usd: roundUsd(ttsUsd),
+        ...(geo ? { geo_sandbox_quota_usd: geoUsd } : {}),
       },
       reserved_usd: reservedUsd,
       max_budget_usd,
@@ -292,6 +317,7 @@ export function reserveRunBudget({
       cloud_run_job_compute_usd: roundUsd(jobComputeUsd),
       provider_sessions_usd: roundUsd(providerSessionsUsd),
       tts_synthesis_usd: roundUsd(ttsUsd),
+      ...(geo ? { geo_sandbox_quota_usd: geoUsd } : {}),
     },
     reserved_usd: reservedUsd,
     max_budget_usd,
