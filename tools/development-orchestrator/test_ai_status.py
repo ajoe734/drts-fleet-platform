@@ -303,6 +303,8 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
             self.assertEqual(task["next"], "Missing permission")
             self.assertIsNone(self.decision(state))
             self.assertEqual(state["blockers"], blockers)
+            if observation in {"merge_conflict", "closed"}:
+                self.assertIsNone(task["candidate_review_handoff"])
 
     def test_bus_refreshes_only_exact_typed_candidate_beyond_chair_window(self) -> None:
         import github_bus

@@ -2746,10 +2746,16 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         task.pop("ci_recovery_generation", None)
 
     if task.get("status") == "blocked":
-        # Only an explicit resume transaction may clear blockers. A closed
-        # or conflicting PR also invalidates eligibility for CI-only recovery.
         if ci_status in {"closed", "merge_conflict"}:
-            task["candidate_review_handoff"] = None
+            # Preserve the CI-only wait's handoff through a temporary conflict
+            # so the bus can recheck the same candidate after it clears.
+            identity = candidate_ci_recovery_identity(task)
+            if (
+                ci_status == "closed"
+                or not identity
+                or not candidate_ci_blockers_recoverable(state.get("blockers"), task, identity)
+            ):
+                task["candidate_review_handoff"] = None
     elif task.get("status") == "review" and ci_status not in {"failure", "merge_conflict", "closed"}:
         task["last_update"] = timestamp
         task["next"] = args[1] if len(args) > 1 else f"Candidate {candidate_sha[:12]} is ready for reviewer evidence."

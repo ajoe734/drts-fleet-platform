@@ -4294,6 +4294,53 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual(board["tasks"][-1]["status"], "review")
         self.assertEqual(board["blockers"][0]["status"], "resolved")
 
+    def test_blocked_candidate_is_observed_again_after_transient_merge_conflict(self) -> None:
+        import github_bus
+
+        action = self.block_ci_candidate_beyond_chair_window()
+        bus_state = {}
+
+        def poll():
+            changed = github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, supervisor.load_status(self.config), "acme/fleet",
+            )
+            board = supervisor.load_status(self.config)
+            selected = supervisor.chair_blocked_task_selection(self.config, board)
+            admitted = any(row["task_id"] == self.task["id"] for row in selected)
+            return changed, board, admitted
+
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe) as reads:
+            changed, board, admitted = poll()
+            self.assertTrue(changed)
+            self.assertTrue(admitted)
+            original_blocker = board["blockers"][0]
+
+            self.pr["mergeStateStatus"] = "DIRTY"
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            changed, board, admitted = poll()
+            self.assertTrue(changed)
+            self.assertFalse(admitted)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "merge_conflict")
+            self.assertEqual(board["tasks"][-1]["status"], "blocked")
+            self.assertEqual(board["blockers"][0], original_blocker)
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+            self.pr["mergeStateStatus"] = "CLEAN"
+            reads.reset_mock()
+            changed, board, admitted = poll()
+            self.assertGreater(reads.call_count, 0)
+            self.assertTrue(changed)
+            self.assertTrue(admitted)
+            self.assertEqual(board["tasks"][-1]["candidate_review_handoff"], self.task["candidate_review_handoff"])
+            self.assertEqual(board["blockers"][0], original_blocker)
+            self.assertTrue(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+        board = supervisor.load_status(self.config)
+        task = board["tasks"][-1]
+        self.assertEqual((task["status"], task["ci_status"]), ("review", "success"))
+        self.assertNotIn("reviewed_sha", task)
+        self.assertEqual(board["blockers"][0]["status"], "resolved")
+
     def assert_untouched(self, before: bytes) -> None:
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.runtime_log.exists(), "rejected recovery wrote a Supervisor activity log")
