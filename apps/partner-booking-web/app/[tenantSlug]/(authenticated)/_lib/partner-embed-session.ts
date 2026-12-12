@@ -36,20 +36,18 @@ async function resolvePartnerEmbedSession(
       "Partner entry is unavailable.",
     );
   }
-  // PARTNER-BOOKING-CANCEL-20261209 (R1): a bank-issuer-signed issuerSession
-  // is single-use (strict mode enforces jti replay). Never visible to the
-  // browser (never a query string, never rendered into any href): an
-  // HttpOnly cookie this app set for itself the last time it consumed one,
-  // reused directly here so the bank's one-time token is never
-  // re-presented for a second page load, a reload, or the cancel action.
+  // A fresh signed ingress is authoritative for account switching and
+  // recovery from an expired/revoked cookie. Reuse the cookie only on
+  // subsequent navigation without issuerSession; never fall back to it
+  // when the API rejects a newly supplied signature.
   const cookieToken = await readEmbedSessionCookie(entrySlug);
-  if (cookieToken) {
+  if (cookieToken && !issuerSession) {
     return {
       context,
       session: createPartnerSessionFromAccessToken(cookieToken, entry),
     };
   }
-  if (!partnerUserRef) {
+  if (!partnerUserRef && !issuerSession) {
     throw new PartnerAuthorityError(
       400,
       "PARTNER_USER_REF_REQUIRED",
@@ -58,7 +56,7 @@ async function resolvePartnerEmbedSession(
   }
   const handoff = await createPartnerIngressHandoff({
     entrySlug: entry.entrySlug,
-    partnerUserRef,
+    partnerUserRef: partnerUserRef ?? "",
     ...(issuerSession ? { issuerSession } : {}),
   });
   return {
@@ -138,7 +136,7 @@ export async function loadPartnerEmbedBookingRecord(
     order,
     receipt,
     principal,
-    partnerUserRef: partnerUserRef!,
+    partnerUserRef: partnerUserRef ?? "",
     // Session/key never leaves this server helper except as this opaque
     // Bearer accessToken, which a same-page cancel action may reuse and
     // persist via writeEmbedSessionCookie -- never via a query string/href.
