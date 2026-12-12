@@ -249,6 +249,16 @@ import type { CertificateE04Snapshot } from "../certificate-support/certificate-
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
 
+type DeferredVoiceOrderProjection = {
+  order: OwnedOrderRecord;
+  finalize: () => Promise<void>;
+};
+
+type VoiceOrderMutationPreparer<TResult> = (
+  current: OwnedOrderRecord,
+  currentVersion: number,
+) => { order: OwnedOrderRecord; result: TResult };
+
 type TenantBookingResult = {
   orderId: string;
   bookingId: string;
@@ -4491,8 +4501,18 @@ export class OwnedMobilityService
   async createVoiceOrder(
     order: OwnedOrderRecord,
     context: string,
+    executor?: undefined,
+  ): Promise<OwnedOrderRecord>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
+    executor: OwnedMobilityQueryExecutor | undefined,
+  ): Promise<OwnedOrderRecord | DeferredVoiceOrderProjection>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
     executor?: OwnedMobilityQueryExecutor,
-  ): Promise<OwnedOrderRecord> {
+  ): Promise<OwnedOrderRecord | DeferredVoiceOrderProjection> {
     if (order.bookingQualification) {
       if (!order.bookingRequirements)
         throw new ApiRequestError(
@@ -4541,6 +4561,14 @@ export class OwnedMobilityService
         throw error;
       });
     const committed: OwnedOrderRecord = { ...order, aggregateVersion };
+    // Releasing a nested SAVEPOINT does not commit the caller's transaction.
+    // Hand its projection back to the confirmation's post-COMMIT finalize.
+    if (executor) {
+      return {
+        order: this.cloneOrder(committed),
+        finalize: async () => this.applyAuthoritativeOrder(committed),
+      };
+    }
     this.applyAuthoritativeOrder(committed);
     return this.cloneOrder(committed);
   }
@@ -4553,8 +4581,9 @@ export class OwnedMobilityService
    * order (and an arbitrary `result`), never mutating `this.orders`,
    * `this.dispatchTraceLogs`, an event emitter, or the audit sink.
    *
-   * Those side effects belong in the caller, applied only after this method
-   * resolves -- i.e. only after the CAS write has durably committed. A
+   * Standalone writes publish after their own COMMIT. With an outer executor,
+   * this method only releases a SAVEPOINT and returns the committed-version
+   * order, result and a finalize callback for the caller's post-COMMIT work. A
    * transaction that fails for any reason (stale `aggregateVersion`, a
    * rejected precondition thrown by `prepare`, a dropped DB connection)
    * leaves the in-memory cache, every event, and the audit sink exactly as
@@ -4567,12 +4596,21 @@ export class OwnedMobilityService
   async commitVoiceOrderMutation<TResult>(
     orderId: string,
     context: string,
-    prepare: (
-      current: OwnedOrderRecord,
-      currentVersion: number,
-    ) => { order: OwnedOrderRecord; result: TResult },
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor?: undefined,
+  ): Promise<TResult>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor: OwnedMobilityQueryExecutor | undefined,
+  ): Promise<TResult | (DeferredVoiceOrderProjection & { result: TResult })>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
     executor?: OwnedMobilityQueryExecutor,
-  ): Promise<TResult> {
+  ): Promise<TResult | (DeferredVoiceOrderProjection & { result: TResult })> {
     const repository = this.requireVoiceCapableRepository(context);
     const { order, result } = await repository
       .withTransaction(async (client) => {
@@ -4607,6 +4645,13 @@ export class OwnedMobilityService
         }
         throw error;
       });
+    if (executor) {
+      return {
+        order: this.cloneOrder(order),
+        result,
+        finalize: async () => this.applyAuthoritativeOrder(order),
+      };
+    }
     this.applyAuthoritativeOrder(order);
     return result;
   }
