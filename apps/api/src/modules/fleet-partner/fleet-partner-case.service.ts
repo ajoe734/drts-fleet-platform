@@ -1009,24 +1009,27 @@ export class FleetPartnerCaseService {
       const entries = await this.incidentService.getTimelineForReadback(
         caseItem.id,
       );
-      return entries.map((entry) => ({
-        entryId: entry.entryId,
-        caseId: caseItem.id,
-        at: entry.createdAt,
-        tone: isFleetIncidentReplyEntry(entry) ? "accent" : "warn",
-        t: isFleetIncidentReplyEntry(entry) ? "車行回覆" : entry.action,
-        actor: entry.actor,
-        actorRealm: isFleetIncidentReplyEntry(entry) ? "tenant" : "unknown",
-        body: entry.note,
-        ...(isFleetIncidentReplyEntry(entry) &&
-        entry.fleetReply.attachments.length
-          ? {
-              attachments: entry.fleetReply.attachments.map((item) => ({
-                ...item,
-              })),
-            }
-          : {}),
-      }));
+      return entries.map<FleetCaseTimelineEvent>((entry) => {
+        const reply = isFleetIncidentReplyEntry(entry)
+          ? entry.fleetReply
+          : null;
+        return {
+          entryId: entry.entryId,
+          caseId: caseItem.id,
+          at: entry.createdAt,
+          tone: reply ? "accent" : "warn",
+          t: reply ? "車行回覆" : entry.action,
+          actor: entry.actor,
+          actorRealm: reply ? "tenant" : "unknown",
+          body: entry.note,
+          ...(reply?.attachments.length
+            ? { attachments: reply.attachments.map((item) => ({ ...item })) }
+            : {}),
+          ...(reply
+            ? { presentation: { kind: "fleet_reply", body: reply.content } }
+            : {}),
+        };
+      });
     }
 
     const tl =

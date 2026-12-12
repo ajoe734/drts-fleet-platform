@@ -42,22 +42,26 @@ afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
 });
-async function actualUi() {
-  const flow = await actualOriginalFlow();
+async function actualUi(
+  persisted?: Awaited<ReturnType<typeof actualOriginalFlow>>,
+) {
+  const flow = persisted ?? (await actualOriginalFlow());
+  const fleet = persisted ? flow.makeReplica().fleet : flow.fleet;
   const appRoot = resolve("apps/fleet-partner-portal-web");
+  let locale: "en" | "zh" = "en";
+  const setLocale = (nextLocale: "en" | "zh") => {
+    locale = nextLocale;
+  };
   const getList = vi.fn(async (path: string) =>
     path.endsWith("/timeline")
-      ? flow.fleet.getCaseTimeline(
+      ? fleet.getCaseTimeline(
           "unit-original-fleet-C067",
           flow.created.incidentId,
         )
-      : flow.fleet.listCases("unit-original-fleet-C067"),
+      : fleet.listCases("unit-original-fleet-C067"),
   );
   const get = vi.fn(async () =>
-    flow.fleet.getCaseDetail(
-      "unit-original-fleet-C067",
-      flow.created.incidentId,
-    ),
+    fleet.getCaseDetail("unit-original-fleet-C067", flow.created.incidentId),
   );
   const load = createUiModuleLoader(appRoot, {
     react: React,
@@ -71,7 +75,7 @@ async function actualUi() {
         fleetPartnerId: "unit-original-fleet-C067",
       }),
     },
-    "@/lib/server-locale": { getServerLocale: async () => "en" },
+    "@/lib/server-locale": { getServerLocale: async () => locale },
     "next/navigation": {
       useRouter: () => ({ refresh: vi.fn() }),
       notFound: () => {
@@ -82,7 +86,7 @@ async function actualUi() {
   const { LanguageProvider } = load<{
     LanguageProvider: React.ComponentType<{
       children: React.ReactNode;
-      defaultLocale: "en";
+      defaultLocale: "en" | "zh";
     }>;
   }>(resolve(appRoot, "lib/i18n.tsx"));
   const { CasesTable } = load<{
@@ -99,11 +103,91 @@ async function actualUi() {
     }) => Promise<React.ReactElement>;
   }>(resolve(appRoot, "app/cases/[caseId]/page.tsx")).default;
   const wrap = (element: React.ReactElement) =>
-    render(<LanguageProvider defaultLocale="en">{element}</LanguageProvider>);
-  return { flow, get, getList, CasesTable, data, page, wrap };
+    render(
+      <LanguageProvider defaultLocale={locale}>{element}</LanguageProvider>,
+    );
+  return { flow, fleet, get, getList, CasesTable, data, page, wrap, setLocale };
 }
 
 describe("C067 original Incident actual Fleet UI readback", () => {
+  it("switches locale for a persisted Incident reply without changing its text, actor or attachment", async () => {
+    const flow = await actualOriginalFlow({ durable: true, withStorage: true });
+    const caseId = flow.created.incidentId;
+    const fleetId = "unit-original-fleet-C067";
+    const actor = "unit-fleet-actor";
+    const bytes = Buffer.from("Incident test attachment");
+    const metadata = {
+      fileName: "evidence.txt",
+      fileSize: bytes.length,
+      contentType: "text/plain",
+    };
+    const upload = await flow.fleet.createAttachmentUploadUrl(
+      fleetId,
+      caseId,
+      actor,
+      metadata,
+    );
+    await flow.fleet.uploadAttachmentContent(
+      fleetId,
+      caseId,
+      upload.objectKey,
+      flow.byteStream(bytes),
+      upload.headers["content-type"]!,
+    );
+    const confirmed = await flow.fleet.confirmAttachmentUpload(
+      fleetId,
+      caseId,
+      actor,
+      {
+        ...metadata,
+        attachmentId: upload.attachmentId,
+        objectKey: upload.objectKey,
+      },
+    );
+    const content = "[車行回覆 · quoted] Incident update (附件: evidence.txt)";
+    const receipt = await flow.fleet.submitReply(fleetId, caseId, actor, {
+      content,
+      idempotencyKey: "persisted-incident-locale",
+      attachmentIds: [confirmed.attachmentId],
+    });
+    const rawText = `[車行回覆 · ${fleetId}] ${content} (附件: evidence.txt)`;
+    const h = await actualUi(flow);
+    const timeline = await h.fleet.getCaseTimeline(fleetId, caseId);
+    expect(timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          entryId: receipt.replyId,
+          body: rawText,
+          actor,
+          attachments: [
+            expect.objectContaining({ attachmentId: confirmed.attachmentId }),
+          ],
+        }),
+      ]),
+    );
+
+    for (const [locale, title, realm, attachmentsLabel] of [
+      ["en", "Fleet reply", "Fleet partner", "Attachments"],
+      ["zh", "車行回覆", "車行人員", "附件"],
+    ] as const) {
+      h.setLocale(locale);
+      h.wrap(await h.page({ params: Promise.resolve({ caseId }) }));
+      const row = within(
+        screen.getByText(title, { exact: true }).closest("li")!,
+      );
+      expect(row.getByText(realm)).toBeTruthy();
+      expect(row.getByText(actor)).toBeTruthy();
+      expect(row.getByText(content, { exact: true })).toBeTruthy();
+      expect(row.queryByText(rawText, { exact: true })).toBeNull();
+      expect(
+        within(row.getByRole("group", { name: attachmentsLabel })).getByText(
+          "evidence.txt",
+        ),
+      ).toBeTruthy();
+      cleanup();
+    }
+  });
+
   it("maps the real source's absent SLA to Unknown in the mounted list and links the exact original Incident", async () => {
     const h = await actualUi();
     const result = await h.data.loadCases();
@@ -144,16 +228,16 @@ describe("C067 original Incident actual Fleet UI readback", () => {
       ).toBeGreaterThan(0);
       expect(screen.queryByText("on_track", { exact: true })).toBeNull();
       expect(
-        screen.getByText("STATUS · API-owned").nextElementSibling?.textContent,
+        screen.getByText("Status · API-owned").nextElementSibling?.textContent,
       ).toContain("Open");
       expect(
-        screen.getByText("SLA DUE AT").nextElementSibling?.textContent,
+        screen.getByText("SLA due at").nextElementSibling?.textContent,
       ).toBe("—");
       expect(
-        screen.getByText("RELATED INCIDENT").nextElementSibling?.textContent,
+        screen.getByText("Related incident").nextElementSibling?.textContent,
       ).toBe(h.flow.created.incidentId);
       expect(
-        screen.getByText("incident_created", { exact: true }),
+        screen.getByText("Incident created", { exact: true }),
       ).toBeTruthy();
       expect(
         screen.getByRole("textbox", { name: "Reply content" }),
@@ -195,7 +279,7 @@ describe("C067 original Incident actual Fleet UI readback", () => {
         }),
       );
       expect(
-        screen.getByText("STATUS · API-owned").nextElementSibling?.textContent,
+        screen.getByText("Status · API-owned").nextElementSibling?.textContent,
       ).toContain(label);
       expect(
         (await h.flow.ops.getIncident(h.flow.created.incidentId)).data.item,

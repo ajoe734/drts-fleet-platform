@@ -236,8 +236,8 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
       fireEvent.change(input, {
         target: { value: "Actual reply for case 27" },
       });
-      fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-      await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+      fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+      await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
       expect(fetch).toHaveBeenCalledTimes(1);
       expect(fetch.mock.calls[0]?.[0]).toBe(
         "/control-plane-proxy/fleet-partner/cases/case-real-27/reply",
@@ -271,8 +271,8 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Keep this reply after the failure" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("Reply service unavailable");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Reply failed to send");
     expect(h.refresh).not.toHaveBeenCalled();
     expect(
       screen.getByRole("textbox", { name: "Reply content" }),
@@ -375,7 +375,9 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
     expect(
       screen.queryByRole("link", { name: "Respond", exact: true }),
     ).toBeNull();
-    expect(screen.queryByRole("button", { name: /送出回覆/ })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^Submit reply\b/ }),
+    ).toBeNull();
   });
 
   it("a failed read for a real ID cannot present or submit the unrelated fallback fixture case", async () => {
@@ -394,7 +396,9 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
     ).toBe("/cases");
     expect(screen.queryByText("cmp_0908")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: /送出回覆/ })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^Submit reply\b/ }),
+    ).toBeNull();
   });
 
   it.each([
@@ -415,10 +419,17 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
           caseId: record.id,
           at: "2026-10-13T01:00:00Z",
           tone: "accent",
-          t: "Case received",
-          actor: "Unit operator",
-          actorRealm: "ops",
-          body: "Actual loaded history",
+          t: "車行回覆",
+          actor: "車行負責人",
+          actorRealm: "tenant",
+          body: "[車行回覆 · fleet-unit] Actual loaded history (附件: case-evidence.txt)",
+          attachments: [
+            {
+              attachmentId: "attachment-27",
+              name: "case-evidence.txt",
+              size: "12 B",
+            },
+          ],
         },
       ];
       const attachments = [
@@ -436,7 +447,17 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
           objectKey: "case-export-27/case-evidence.txt",
         },
       ];
-      const h = harness([record], false, { timeline, attachments });
+      const h = harness([record], false, {
+        timeline: timeline.map((entry) => ({
+          ...entry,
+          presentation: {
+            kind: "fleet_reply",
+            body: "Actual loaded history",
+            actorLabel: "fleet_manager",
+          },
+        })),
+        attachments,
+      });
       const fetch = vi.fn();
       const createObjectURL = vi.fn<(blob: Blob | MediaSource) => string>(
         () => "blob:case-export-27",
