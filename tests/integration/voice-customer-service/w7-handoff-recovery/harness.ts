@@ -11,10 +11,10 @@
  *  - No live native voice LLM provider WebSocket (OpenAI / Gemini).
  *  - External SMS OTP provider boundary (`PassengerOtpService` request/verify)
  *    is an in-process deterministic challenge verifier so no real SMS is sent.
- *  - Geo service-area evaluation (`areas.evaluate`) and service-product
- *    lookup (`products`) use deterministic serviceable stubs matching the
- *    precedent in `dbqa-v0147.integration.test.ts` — geo/serviceability is
- *    outside this W7 handoff/recovery suite's surface.
+ *  - Geo service-area evaluation uses a deterministic serviceable result.
+ *    The confirmation path uses the real draft service and an in-memory
+ *    catalog of the two ordinary taxi products. The preaccepted command
+ *    fixture uses deterministic catalog and area lookups.
  *  - Ephemeral synthetic AES-256-GCM snapshot encryption key and HMAC JWT
  *    signing secret are set in `beforeAll` and restored in `afterAll`.
  *
@@ -50,11 +50,14 @@ import { OwnedAutonomousDispatchExecutorService } from "../../../../apps/api/src
 import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import type { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingCommandService,
   type CommitVoiceBooking,
 } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceBookingDraftService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceCallbackService } from "../../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
@@ -726,6 +729,34 @@ export async function createW7PgHarness(
     {} as never,
     {} as never,
   );
+  const products = new ServiceProductService(auditService);
+  for (const serviceProductCode of ["taxi_realtime", "taxi_reservation"] as const) {
+    products.createServiceProduct({
+      serviceProductType: serviceProductCode,
+      displayName: serviceProductCode,
+      timing: serviceProductCode === "taxi_realtime" ? "realtime" : "reservation",
+      active: true,
+      defaultBillingMode: "meter",
+    });
+    products.upsertRuntimeProfilePolicy({
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode,
+      active: true,
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+    });
+  }
+  const bookingAreas: Pick<ServiceAreaService, "evaluate"> = {
+    evaluate: ({ serviceProductType }) => ({
+      decision: "serviceable",
+      serviceProductType,
+      evaluatedAt: new Date().toISOString(),
+      stops: serviceableStops(),
+      serviceAreaCodes: ["TAIPEI_METRO"],
+      geometryVersionRefs: ["geo-w7-v1"],
+      reasonCodes: [],
+      reasonMessages: [],
+    }),
+  };
 
   const domainPorts = new VoiceDomainToolPorts(
     handoffToolPorts,
@@ -736,20 +767,12 @@ export async function createW7PgHarness(
       sessionRepository: sessionRepo,
       contacts: contactService,
       repository: bookingRepo,
-      drafts: {
-        areas: {
-          evaluate: () => ({
-            decision: "serviceable" as const,
-            serviceProductType: "taxi_realtime" as const,
-            evaluatedAt: new Date().toISOString(),
-            stops: serviceableStops(),
-            serviceAreaCodes: ["TAIPEI_METRO"],
-            geometryVersionRefs: ["geo-w7-v1"],
-            reasonCodes: [],
-            reasonMessages: [],
-          }),
-        },
-      } as never,
+      drafts: new VoiceBookingDraftService(
+        bookingRepo,
+        {} as never,
+        bookingAreas as ServiceAreaService,
+        products,
+      ),
       confirmation: confirmationService,
       credential: "w7-test-cred",
       commands: baseCommands,
