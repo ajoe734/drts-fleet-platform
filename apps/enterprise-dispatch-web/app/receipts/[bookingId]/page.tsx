@@ -15,6 +15,7 @@ import { EntPageHead } from "@/components/enterprise-shell";
 import { EnterpriseGatePage } from "@/components/enterprise-state-page";
 import {
   createEnterpriseDispatchSessionClient,
+  ENTERPRISE_DISPATCH_CANCELLATION_REASON,
   formatEnterpriseBookingTime,
   type EnterpriseBookingReceipt,
 } from "@/lib/api-client";
@@ -94,6 +95,10 @@ export default async function ReceiptPage({
         order.status === "cancelled"
       ) {
         switch (order.cancelReason) {
+          case ENTERPRISE_DISPATCH_CANCELLATION_REASON:
+            unavailableExplanation =
+              "receipt.unavailable.enterpriseDispatchCancelled";
+            break;
           case "no_supply_cancelled":
             unavailableExplanation = "receipt.unavailable.noSupplyCancelled";
             break;

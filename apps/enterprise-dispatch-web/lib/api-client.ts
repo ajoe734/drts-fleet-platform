@@ -47,6 +47,10 @@ import { ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP } from "./tenant-api-gap-map";
 
 const DEFAULT_ACTOR_ID = "enterprise-dispatch-web";
 
+// Tenant order snapshots store this reason verbatim for outcome readback.
+export const ENTERPRISE_DISPATCH_CANCELLATION_REASON =
+  "Cancelled from Enterprise Dispatch";
+
 // SR-ENTERPRISE-SEARCH-001: the composable, testable search-query builder
 // lives in ./enterprise-booking-search (no @drts/api-client dependency) so
 // root Vitest can import it directly; re-exported here for callers that

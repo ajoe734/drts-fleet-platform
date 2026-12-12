@@ -26,6 +26,7 @@ import {
   DEFAULT_ENTERPRISE_BOOKING_SEARCH_FILTERS,
   DEFAULT_ENTERPRISE_BOOKING_SEARCH_PAGE_SIZE,
   ENTERPRISE_BOOKING_SEARCH_PAGE_SIZE_OPTIONS,
+  ENTERPRISE_DISPATCH_CANCELLATION_REASON,
   formatEnterpriseBookingTime,
   getEnterpriseDispatchTenantClient,
   hasActiveEnterpriseBookingFilters,
@@ -757,7 +758,7 @@ export function EnterpriseBookingDetail({
       const result = await getEnterpriseDispatchTenantClient(
         tenantId ?? enterpriseTenant.id,
       ).cancelBooking(bookingToCancel.bookingId, {
-        reason: "Cancelled from Enterprise Dispatch",
+        reason: ENTERPRISE_DISPATCH_CANCELLATION_REASON,
       });
       setBooking(result);
     } catch (error) {

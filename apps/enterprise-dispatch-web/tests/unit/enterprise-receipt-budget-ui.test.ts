@@ -269,6 +269,122 @@ it("opens the cancelled trip outcome from booking details", async () => {
 });
 
 it.each([
+  {
+    locale: "en",
+    cancelLabel: "Cancel booking",
+    outcomeLabel: "View trip outcome",
+    outcomeReason:
+      "Trip cancelled through Enterprise Dispatch. Cancelled trips do not have a receipt.",
+  },
+  {
+    locale: "zh",
+    cancelLabel: "取消預約",
+    outcomeLabel: "查看行程結果",
+    outcomeReason: "行程已透過企業派車取消。已取消的行程不提供收據。",
+  },
+] as const)(
+  "shows the recorded Enterprise Dispatch cancellation after clicking Cancel in $locale",
+  async ({ locale, cancelLabel, outcomeLabel, outcomeReason }) => {
+    const load = loadBookingUi(locale);
+    const { LanguageProvider } = load<typeof import("@/lib/i18n")>(
+      resolve(appRoot, "lib/i18n"),
+    );
+    const { EnterpriseBookingDetail } = load<
+      typeof import("@/components/enterprise-booking-lifecycle")
+    >(resolve(appRoot, "components/enterprise-booking-lifecycle"));
+    const { default: ReceiptPage } = load<
+      typeof import("@/app/receipts/[bookingId]/page")
+    >(resolve(appRoot, "app/receipts/[bookingId]/page.tsx"));
+    const booking: contracts.BookingRecord = {
+      ...enterpriseDispatchBookingRecord,
+      status: "active",
+      orderStatus: "created",
+      approvalState: "not_required",
+      cancelableUntil: "2099-01-04T02:00:00Z",
+    };
+    const apiOrigin = "https://enterprise.invalid";
+    const bookingPath = `/api/tenant/bookings/${booking.bookingId}`;
+    const orderPath = `/api/tenant/orders/${booking.orderId}`;
+    const receiptPath = `/receipts/${booking.bookingId}`;
+    let recordedReason: string | null = null;
+    vi.stubEnv("DRTS_API_URL", apiOrigin);
+    vi.stubEnv("NEXT_PUBLIC_API_URL", apiOrigin);
+    vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+    const fetchBooking = vi.fn(
+      async (input: URL | string, init?: RequestInit) => {
+        const path = new URL(input, apiOrigin).pathname.replace(
+          /^\/control-plane-proxy(?=\/)/,
+          "",
+        );
+        const respond = (data: unknown) => Response.json({ data });
+        switch (path) {
+          case "/api/auth/session":
+            return respond({
+              active: true,
+              identity: {
+                realm: "tenant",
+                tenantId: booking.tenantId,
+                scopes: ["tenant:read", "tenant:write"],
+              },
+            });
+          case bookingPath:
+            return respond(booking);
+          case `${bookingPath}/cancel`:
+            expect(init?.method).toBe("POST");
+            recordedReason = JSON.parse(String(init?.body)).reason;
+            booking.status = booking.orderStatus = "cancelled";
+            return respond(booking);
+          case orderPath:
+            return respond({ ...booking, cancelReason: recordedReason });
+          default:
+            return new Response(null, { status: 404 });
+        }
+      },
+    );
+    vi.stubGlobal("fetch", fetchBooking);
+    const wrap = (children: React.ReactNode) =>
+      React.createElement(LanguageProvider, {
+        defaultLocale: locale,
+        children,
+      });
+    const detail = render(
+      wrap(
+        React.createElement(EnterpriseBookingDetail, {
+          bookingId: booking.bookingId,
+          tenantId: booking.tenantId,
+        }),
+      ),
+    );
+    const cancel = await screen.findByRole<HTMLButtonElement>("button", {
+      name: cancelLabel,
+    });
+    expect(cancel.disabled).toBe(false);
+    fireEvent.click(cancel);
+    const outcome = await screen.findByRole("link", { name: outcomeLabel });
+    expect(outcome.getAttribute("href")).toBe(receiptPath);
+    expect(recordedReason).toBe("Cancelled from Enterprise Dispatch");
+    detail.unmount();
+
+    const receipt = render(
+      wrap(
+        await ReceiptPage({
+          params: Promise.resolve({ bookingId: booking.bookingId }),
+        }),
+      ),
+    );
+    const reads = fetchBooking.mock.calls.map(
+      ([input]) => new URL(input, apiOrigin).pathname,
+    );
+    expect(reads).toContain(orderPath);
+    expect(reads).not.toContain(`${bookingPath}/receipt`);
+    expect(
+      receipt.container.querySelector(`a[href="${receiptPath}/download"]`),
+    ).toBeNull();
+    expect(screen.getByText(outcomeReason)).toBeDefined();
+  },
+);
+
+it.each([
   { locale: "en", editLabel: "Edit", placardLabel: "Placard", changed: false },
   { locale: "zh", editLabel: "修改", placardLabel: "舉牌", changed: true },
 ] as const)(

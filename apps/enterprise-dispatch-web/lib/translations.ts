@@ -801,6 +801,8 @@ const en = {
   "receipt.incomplete": "Trip has not been completed",
   "receipt.proofPending": "Awaiting trip proof",
   "receipt.unavailable.cancelled": "Cancelled trips do not have a receipt.",
+  "receipt.unavailable.enterpriseDispatchCancelled":
+    "Trip cancelled through Enterprise Dispatch. Cancelled trips do not have a receipt.",
   "receipt.unavailable.approvalRejected":
     "Approval rejected. Cancelled trips do not have a receipt.",
   "receipt.unavailable.noSupplyCancelled":
@@ -1627,6 +1629,8 @@ const zh: Record<TranslationKey, string> = {
   "receipt.incomplete": "行程尚未完成",
   "receipt.proofPending": "等待行程憑證",
   "receipt.unavailable.cancelled": "已取消的行程不提供收據。",
+  "receipt.unavailable.enterpriseDispatchCancelled":
+    "行程已透過企業派車取消。已取消的行程不提供收據。",
   "receipt.unavailable.approvalRejected": "審批遭拒。已取消的行程不提供收據。",
   "receipt.unavailable.noSupplyCancelled":
     "無可用車輛。已取消的行程不提供收據。",
