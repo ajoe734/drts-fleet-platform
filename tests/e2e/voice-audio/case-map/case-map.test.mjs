@@ -233,6 +233,31 @@ test("D2 profiles retain audio references, protocol, Geo, and isolated side-effe
   }
 });
 
+test("F1 isolates dispatch for confirmed bookings while keeping preview and rejected paths free of the gate", () => {
+  for (const id of ["VA-B06", "VA-L02", "VA-C04", "VA-C06", "VA-C07"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.ok(prerequisites.d2, id);
+    assert.ok(!prerequisites.sandboxes.includes("isolated_dispatch_pool"), id);
+    assert.ok(!unverified_approvals.d2.includes("isolated_dispatch_pool"), id);
+  }
+  const missing = [
+    "VA-B01",
+    "VA-C05",
+    "VA-C08",
+    "VA-C10",
+    "VA-M08",
+    "VA-G09",
+  ].filter((id) => {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    return (
+      !prerequisites.d2 ||
+      !prerequisites.sandboxes.includes("isolated_dispatch_pool") ||
+      !unverified_approvals.d2.includes("isolated_dispatch_pool")
+    );
+  });
+  assert.deepEqual(missing, [], "missing the D2 dispatch gate");
+});
+
 test("ten ordered smoke stages reference only eligible cases and keep D1 assistance distinct", () => {
   assert.deepEqual(
     map.smoke.map(({ order }) => order),

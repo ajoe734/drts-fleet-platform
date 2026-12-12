@@ -109,6 +109,8 @@ const AGENT_SIP_CASES = new Set([
   "VA-H11",
   "VA-H12",
 ]);
+// Include confirmed bookings and other scenarios that exercise dispatch supply.
+// A proposal or confirmation tool alone can also occur on non-committing paths.
 const DISPATCH_CASES = new Set([
   "VA-L01",
   "VA-L04",
@@ -122,12 +124,17 @@ const DISPATCH_CASES = new Set([
   "VA-B11",
   "VA-C02",
   "VA-C03",
+  "VA-C05",
+  "VA-C08",
   "VA-C09",
+  "VA-C10",
   "VA-C11",
   "VA-C12",
   "VA-M01",
   "VA-M02",
   "VA-M07",
+  "VA-M08",
+  "VA-G09",
   "VA-R09",
 ]);
 const OTP_CASES = new Set(["VA-H10", "VA-S01", "VA-S05"]);
