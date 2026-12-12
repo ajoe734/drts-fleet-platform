@@ -19,7 +19,8 @@ const { fixture, d2_profile, coverage, approval_requirements, cases, smoke } =
 - `prerequisites.sandboxes` 彙整各層所需的隔離席位、派遣、退款、驗證或回撥渠道。依執行層的 `unverified_approvals` 選用前置條件。PSP 退款實作適用 B10，B09 應確認零 PSP 退款呼叫。H10 的替代號碼走隔離驗證渠道，S02 確認零不必要 OTP。D2 agent simulator 可提供橋接與媒體 ACK 證據，真人席位與品質仍由原驗收層評估。
 - R02、R04、R07 的 D1 真 DB 路徑使用 `prerequisites.d1_dispatch_outbox` 與 `isolated_dispatch_outbox_only` 核准。以專用且已套 migration 的 PostgreSQL/PostGIS 直接執行 command runner，保持派遣、通知與稽核發布消費者停用。收集交易與 outbox 讀回證據後，在消費者恢復前清理本 run 的建單與 outbox，並確認無待消費工作。若無法維持此隔離，這個 D1 profile 不可執行。
 - 使用完整派遣流程的建單、改派、取消或 outbox 消費子案，在執行前須有 `isolated_dispatch_pool` 核准，涵蓋隔離測試司機／車輛、通知及清理。對照在適用的 D1 真 DB、D2 和 D3 列出這個核准，包括 M05 final holdout 的正式建單子案。M05 的電話 codec、獨立盲評與全體樣本分母仍依原要求。唯讀、純預覽與拒絕子案依本身的前置條件排程。
-- `unverified_approvals` 依 D1–D4 列出尚需核對的授權 key，解說見 `approval_requirements`。D2 明確要求人員評測或獨立審查時列出 `independent_evaluators`，評審角色以原 `required_environment.human_evaluator` 為準。排程端以適用層級、凍結候選和核准回執判斷可執行範圍。這批 live 驗證仍缺核准的隔離 runner、候選專用 provider／Geo／TTS 額度、適用 sandbox 與素材授權。真人 holdout、carrier 與試點各有原授權流程。
+- `unverified_approvals` 依 D1–D4 列出尚需核對的授權 key，解說見 `approval_requirements`。D2 與 D3 明確要求人員評測或獨立審查時列出 `independent_evaluators`，評審角色以原 `required_environment.human_evaluator` 為準。排程端須核對回執涵蓋該執行層、凍結候選 SHA、目標環境與執行窗口。
+- `unverified_approvals.d3` 直接列出 carrier 核准、隔離 runner、音訊來源、live provider 額度及 D3 場景適用的 Geo、派遣、席位、退款、OTP、回撥與評審條件。例如 B10 須核准 PSP sandbox，H10 須核准 OTP 及回撥隔離渠道，G09 須核准 Geo sandbox／場域資料與隔離派遣池。這些 D3 前置條件逐項核對該次執行的回執。M05 的 D3 真人分層另需核准同意與 holdout。試點依原 D4 授權流程。
 - `smoke` 與 `smoke_orders` 供 COMPOSE 按順序選案。這個模組的公開讀取入口為 `loadCaseMap()`，另提供純函式 `buildCaseMap(fixture, acceptanceOwners)` 給離線測試。共同啟動、執行、重試及證據接線由 COMPOSE 負責。
 - 第 9 項的 `smoke[8].d2_variants` 提供獨立的 commit 後 API timeout 變體。以 `reference_case_id` 查閱 R04 的對帳條件，依 `audio_input` 準備有 provenance 的獨立 caller WAV，並核對變體的 D2 profile 與 `unverified_approvals`，包括正式建單的隔離派遣池。變體初始為 `not_run`。R06 為原 D2 provider 斷線案，R04 保持原 D1 義務，從 `d1_support_case_ids` 引用。
 
@@ -44,6 +45,6 @@ const { fixture, d2_profile, coverage, approval_requirements, cases, smoke } =
 timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs
 ```
 
-本模組 26 項離線測試通過。正例逐列對照 fixture 與原 owner，核對 77 案 D2 和交疊義務、D1 建單 outbox 隔離、各適用層的正式派遣核准、smoke 第 9 項變體、獨立評審及 16 案 D3 人聲的原聲學條件。反例涵蓋唯讀、純預覽、拒絕子案、R08 的延遲讀回、R06 的既有收據恢復，以及漏案、重複／非法 ID、owner 偏移、證據鍵或層級錯置、缺電話 codec、不明 Geo 需求及無效音訊引用。
+本模組 30 項離線測試通過。正例逐列核對 fixture 與原 owner、77 案 D2、交疊義務、D1 建單 outbox 隔離、適用層級的派遣及場景核准、smoke 第 9 項變體、獨立評審及 16 案 D3 人聲的原聲學條件。D3 反例涵蓋 B09 的退款送審、S02 的無 OTP 路徑、H01 的轉接等待、B06 的唯讀查詢，以及 G08 僅在 D2 核對 Geo。其他反例涵蓋唯讀、純預覽、拒絕子案、R08 的延遲讀回、R06 的既有收據恢復，以及漏案、重複／非法 ID、owner 偏移、證據鍵或層級錯置、缺電話 codec、不明 Geo 需求及無效音訊引用。
 
 首輪 86 案與 smoke 的執行結果皆為 `not_run`。本次離線驗證涵蓋對照模組。SIP/RTP、provider、正式 DB、副作用、真人評測、carrier 與試點仍待適用 hosted 執行及獨立驗收。
