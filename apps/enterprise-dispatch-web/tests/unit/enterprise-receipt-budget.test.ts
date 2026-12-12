@@ -171,8 +171,8 @@ async function renderReview(
   );
 }
 
-async function loadReceipt(signedIn = true) {
-  const loadUi = loadBookingPage("en", signedIn);
+async function loadReceipt(signedIn = true, locale: "en" | "zh" = "en") {
+  const loadUi = loadBookingPage(locale, signedIn);
   const { default: ReceiptPage } = loadUi<
     typeof import("@/app/receipts/[bookingId]/page")
   >(resolve(appRoot, "app/receipts/[bookingId]/page.tsx"));
@@ -420,6 +420,29 @@ describe("enterprise receipt outcome", () => {
     expect(html).toContain("Cancelled trips do not have a receipt.");
     expect(html).not.toContain("Trip completed");
   });
+
+  it.each([
+    [
+      "en",
+      "Awaiting trip proof",
+      "A receipt is unavailable until the required trip proof is recorded.",
+    ],
+    ["zh", "等待行程憑證", "須補齊所需的行程憑證，才能開立收據。"],
+  ] as const)(
+    "explains the proof pending state in %s",
+    async (locale, heading, explanation) => {
+      mockEnterpriseApi(200, null, {
+        status: "active",
+        orderStatus: "proof_pending",
+      });
+
+      const html = renderToStaticMarkup(await loadReceipt(true, locale));
+
+      expect(html).toContain(heading);
+      expect(html).toContain(explanation);
+      expect(html).not.toContain("2,180");
+    },
+  );
 
   it("does not turn a completed booking quote into a receipt", async () => {
     mockEnterpriseApi(200, null, { status: "completed" });

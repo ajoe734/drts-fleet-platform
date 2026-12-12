@@ -773,9 +773,12 @@ const en = {
     "Arrival time is a system estimate and may change with traffic · this surface does not reassign.",
   "receipt.completed": "Trip completed",
   "receipt.incomplete": "Trip has not been completed",
+  "receipt.proofPending": "Awaiting trip proof",
   "receipt.unavailable.cancelled": "Cancelled trips do not have a receipt.",
   "receipt.unavailable.incomplete":
     "A receipt can only be issued after the trip is complete.",
+  "receipt.unavailable.proofPending":
+    "A receipt is unavailable until the required trip proof is recorded.",
   "receipt.backHistory": "Back to history",
   "receipt.download": "Download receipt PDF",
   "help.contact.call": "Call support",
@@ -1566,8 +1569,10 @@ const zh: Record<TranslationKey, string> = {
   "trip.etaNote": "抵達時間為系統估計，可能因路況變動 · 此通道不負責改派",
   "receipt.completed": "行程已完成",
   "receipt.incomplete": "行程尚未完成",
+  "receipt.proofPending": "等待行程憑證",
   "receipt.unavailable.cancelled": "已取消的行程不提供收據。",
   "receipt.unavailable.incomplete": "行程完成後才能開立收據。",
+  "receipt.unavailable.proofPending": "須補齊所需的行程憑證，才能開立收據。",
   "receipt.backHistory": "返回歷史",
   "receipt.download": "下載收據 PDF",
   "help.contact.call": "撥打客服",

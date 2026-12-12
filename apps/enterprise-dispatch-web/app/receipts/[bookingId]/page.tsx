@@ -72,17 +72,18 @@ export default async function ReceiptPage({
   }
 
   const completed = booking.status === "completed";
-  const cancelled = booking.status === "cancelled";
-  const tripOutcome = completed
-    ? tr("receipt.completed")
-    : cancelled
-      ? tr("status.order.cancelled")
-      : tr("receipt.incomplete");
-  const unavailableExplanation = completed
-    ? tr("receipt.banner.body")
-    : cancelled
-      ? tr("receipt.unavailable.cancelled")
-      : tr("receipt.unavailable.incomplete");
+  let tripOutcome: TranslationKey = "receipt.incomplete";
+  let unavailableExplanation: TranslationKey = "receipt.unavailable.incomplete";
+  if (completed) {
+    tripOutcome = "receipt.completed";
+    unavailableExplanation = "receipt.banner.body";
+  } else if (booking.status === "cancelled") {
+    tripOutcome = "status.order.cancelled";
+    unavailableExplanation = "receipt.unavailable.cancelled";
+  } else if (booking.orderStatus === "proof_pending") {
+    tripOutcome = "receipt.proofPending";
+    unavailableExplanation = "receipt.unavailable.proofPending";
+  }
 
   return (
     <>
@@ -118,7 +119,7 @@ export default async function ReceiptPage({
               />
             </div>
             <h2 style={{ fontSize: 19, fontWeight: 800, margin: "0 0 4px" }}>
-              {tripOutcome}
+              {tr(tripOutcome)}
             </h2>
           </div>
           <div
@@ -165,7 +166,7 @@ export default async function ReceiptPage({
             icon="building"
             style={{ marginTop: 14 }}
             title={tr("receipt.banner.title")}
-            body={unavailableExplanation}
+            body={tr(unavailableExplanation)}
           />
           <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
             <Link
