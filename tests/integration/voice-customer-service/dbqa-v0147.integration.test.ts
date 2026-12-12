@@ -888,20 +888,24 @@ describe.skipIf(!connectionString)(
         {} as never,
         {} as never,
       );
+      const readBar1Session = () =>
+        repository.findSessionById(f1.request.voiceSessionId);
+      const bar1Session = await readBar1Session();
+      if (!bar1Session) throw new Error("Missing VA-R07 barrier 1 session");
       const bar1Ctx: TrustedExecutionContext = {
         voiceSessionId: f1.request.voiceSessionId,
         resourceScopeId: f1.scopeId,
         routeProfileVersion: 1,
         controlOwner: "ai",
         leaseEpoch: 1,
-        sessionVersion: 1,
+        sessionVersion: bar1Session.sessionVersion,
         providerConnectionGeneration: 1,
         providerResponseId: "resp-b1",
         providerCallId: f1.callId,
         executionRef: bar1OpRef,
-        sourceUtteranceRefs: ["utt-b1"],
-        inputEpoch: 1,
-        lastProcessedInputSequence: 1,
+        sourceUtteranceRefs: [],
+        inputEpoch: bar1Session.inputEpoch,
+        lastProcessedInputSequence: bar1Session.lastAppliedControlSequence,
       };
       const presented = await confirmationSvc.presentProposalConfirmation({
         voiceSessionId: f1.request.voiceSessionId,
@@ -924,13 +928,21 @@ describe.skipIf(!connectionString)(
           return armed;
         },
       );
+      const armedSession = await readBar1Session();
+      if (!armedSession) throw new Error("Missing armed VA-R07 session");
 
       await expect(
         confirmationSvc.respondToProposalConfirmation({
           voiceSessionId: f1.request.voiceSessionId,
           proposalRef: bar1Proposal.proposalRef,
           decision: "confirm",
-          trustedContext: { ...bar1Ctx, ...callerEvidence, sessionVersion: 3 },
+          trustedContext: {
+            ...bar1Ctx,
+            ...callerEvidence,
+            inputEpoch: armedSession.inputEpoch,
+            sessionVersion: armedSession.sessionVersion,
+            lastProcessedInputSequence: armedSession.lastAppliedControlSequence,
+          },
           onConfirmed: async () => {
             throw new Error("simulated crash before confirmation commit");
           },
