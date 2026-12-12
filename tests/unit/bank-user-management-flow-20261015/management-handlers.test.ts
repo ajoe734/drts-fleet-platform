@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import jwt from "jsonwebtoken";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
-import type { IdentityContext } from "@drts/contracts";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth/auth.types";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { deepToSnakeCase as snake } from "../../../apps/api/src/common/snake-case.interceptor";
@@ -19,6 +18,7 @@ import {
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { OidcPkceService } from "../../../apps/api/src/modules/auth/oidc-pkce.service";
 import { AuthController } from "../../../apps/api/src/modules/auth/auth.controller";
+import * as contracts from "../../../packages/contracts/src/index";
 import * as controlPlaneAuth from "../../../packages/control-plane-auth/src/index";
 import * as authHandlers from "../../../packages/tenant-auth/src/route-handlers";
 import * as constants from "../../../packages/tenant-auth/src/constants";
@@ -43,6 +43,7 @@ const load = createUiModuleLoader(appRoot, {
   "server-only": {},
   "@drts/ui-tokens": uiTokens,
   // The root CI shard does not build package dist; load the real verifier source.
+  "@drts/contracts": contracts,
   "@drts/control-plane-auth": controlPlaneAuth,
   "next/server": { NextRequest, NextResponse },
   "next/headers": { cookies: async () => ({ get: () => undefined }) },
@@ -203,7 +204,7 @@ async function fixture(roleCode = "tenant_admin") {
         } as never);
         const identity = request.identity!;
         // CurrentIdentity supplies this same verified runtime object to commands.
-        const commandIdentity = identity as unknown as IdentityContext;
+        const commandIdentity = identity as unknown as contracts.IdentityContext;
         let result: unknown;
         if (target.pathname === "/api/auth/session")
           result = controller.getAuthSession(identity);
