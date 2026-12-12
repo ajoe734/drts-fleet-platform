@@ -40,6 +40,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
@@ -441,15 +442,31 @@ describe.skipIf(!connectionString)(
           JSON.stringify(["utt_1"]),
         ],
       );
-      expect(
-        await confirmation.markProposalReadbackCompleted({
-          voiceSessionId: session.sid,
-          confirmationId,
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
-      return { intentId, taskRef, operationRef, proposalRef, confirmationId };
+      const callerEvidence = await captureR03CallerEvidence(
+        session.sid,
+        confirmationId,
+        async (playback) => {
+          const armed = await confirmation.markProposalReadbackCompleted({
+            voiceSessionId: session.sid,
+            confirmationId,
+            ...playback,
+          });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
+      const armedSession = await repository.findSessionById(session.sid);
+      if (!armedSession)
+        throw new Error("Missing armed transaction test session");
+      return {
+        intentId,
+        taskRef,
+        operationRef,
+        proposalRef,
+        confirmationId,
+        callerEvidence,
+        armedSession,
+      };
     }
 
     function makeCtx(
@@ -461,6 +478,7 @@ describe.skipIf(!connectionString)(
         profileId: string;
       },
       executionRef: string,
+      proposal: Awaited<ReturnType<typeof seedProposal>>,
     ) {
       return {
         claims: {
@@ -480,10 +498,11 @@ describe.skipIf(!connectionString)(
           executionRef,
           turnId: "turn_1",
           leaseEpoch: 1,
-          sourceUtteranceRefs: ["utt_1"],
-          inputEpoch: 1,
-          lastProcessedInputSequence: 1,
-          sessionVersion: 1,
+          ...proposal.callerEvidence,
+          inputEpoch: proposal.armedSession.inputEpoch,
+          lastProcessedInputSequence:
+            proposal.armedSession.lastAppliedControlSequence,
+          sessionVersion: proposal.armedSession.sessionVersion,
         } as never,
         authorizedOrderIds: [] as string[],
         verifiedCallScope: {
@@ -547,7 +566,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_a"),
+        makeCtx(session, "r03_a", proposal),
       );
       expect(res.outcome).toBe("ok");
       expect(res.data.effect).toBe("create_booking");
@@ -585,7 +604,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_c"),
+        makeCtx(session, "r03_c", proposal),
       );
       expect(res.outcome).toBe("ok");
       const bookingRef = String(res.data.booking_ref);
@@ -656,7 +675,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
           },
-          makeCtx(session, "r03_b_fault"),
+          makeCtx(session, "r03_b_fault", proposal),
         ),
       ).rejects.toThrow("injected response loss after write");
       fault = undefined;
@@ -680,7 +699,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_b_retry"),
+        makeCtx(session, "r03_b_retry", proposal),
       );
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
@@ -713,7 +732,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
           },
-          makeCtx(session, "r03_b_commit_fault"),
+          makeCtx(session, "r03_b_commit_fault", proposal),
         ),
       ).rejects.toThrow("injected connection loss before write");
       fault = undefined;
@@ -731,7 +750,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
         },
-        makeCtx(session, "r03_b_commit_retry"),
+        makeCtx(session, "r03_b_commit_retry", proposal),
       );
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
@@ -759,7 +778,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(setupSession, "r03_change_rollback_setup"),
+        makeCtx(setupSession, "r03_change_rollback_setup", createProposal),
       );
       expect(created.outcome).toBe("ok");
       const orderId = String(created.data.booking_ref);
@@ -789,7 +808,7 @@ describe.skipIf(!connectionString)(
               decision: "confirm",
             },
           },
-          makeCtx(changeSession, "r03_change_rollback_fault"),
+          makeCtx(changeSession, "r03_change_rollback_fault", changeProposal),
         ),
       ).rejects.toThrow("injected response loss after write");
       fault = undefined;
@@ -822,7 +841,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(changeSession, "r03_change_rollback_retry"),
+        makeCtx(changeSession, "r03_change_rollback_retry", changeProposal),
       );
       expect(retry.outcome).toBe("ok");
       const committed = await pool.query<{
@@ -860,7 +879,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(setupSession, "r03_change_setup"),
+        makeCtx(setupSession, "r03_change_setup", createProposal),
       );
       expect(created.outcome).toBe("ok");
       const orderId = String(created.data.booking_ref);
@@ -888,7 +907,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(changeSession, "r03_change"),
+        makeCtx(changeSession, "r03_change", changeProposal),
       );
       expect(changeRes.outcome).toBe("ok");
       const changeCounts = await counts(changeProposal.intentId);
@@ -930,7 +949,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(staleCancelSession, "r03_cancel_stale"),
+        makeCtx(staleCancelSession, "r03_cancel_stale", staleCancelProposal),
       );
       expect(staleCancelRes.outcome).toBe("rejected");
       expect(staleCancelRes.error_code).toBe("ORDER_VERSION_CHANGED");
@@ -961,7 +980,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        makeCtx(cancelSession, "r03_cancel"),
+        makeCtx(cancelSession, "r03_cancel", cancelProposal),
       );
       expect(cancelRes.outcome).toBe("ok");
       expect(cancelRes.data.status).toBe("cancelled");

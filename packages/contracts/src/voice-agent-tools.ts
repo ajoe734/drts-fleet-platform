@@ -1012,6 +1012,23 @@ export function buildProviderToolCatalog(options?: {
   });
 }
 
+/** Authenticated media-worker metadata; never populated from model tool args.
+ * The caller leg is the worker's admitted voiceSessionId. Playback identity
+ * prevents a ref from authorizing a later readback or a reconnected route. */
+export const nativeConfirmationUtteranceSchema = z
+  .object({
+    sourceUtteranceRef: opaqueRef,
+    callerLegId: opaqueRef,
+    confirmationId: opaqueRef,
+    startedAfterPlaybackSeq: z.number().int().positive().safe(),
+    playbackGeneration: z.number().int().nonnegative().safe(),
+    echoFiltered: z.boolean(),
+  })
+  .strict();
+export type NativeConfirmationUtterance = z.infer<
+  typeof nativeConfirmationUtteranceSchema
+>;
+
 export const trustedExecutionContextSchema = z
   .object({
     voiceSessionId: opaqueRef,
@@ -1026,6 +1043,7 @@ export const trustedExecutionContextSchema = z
     providerCallId: opaqueRef,
     executionRef: opaqueRef,
     sourceUtteranceRefs: z.array(opaqueRef).max(64),
+    confirmationUtterance: nativeConfirmationUtteranceSchema.optional(),
     inputEpoch: z.number().int().nonnegative(),
     lastProcessedInputSequence: z.number().int().nonnegative(),
     confirmationEvidenceRef: opaqueRef.optional(),
@@ -1290,7 +1308,8 @@ function sha256Hex(input: string): string {
       w[i] = view.getUint32(offset + i * 4, false);
     }
     for (let i = 16; i < 64; i += 1) {
-      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s0 =
+        rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
       const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
       w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
     }
@@ -1426,7 +1445,10 @@ export const voiceUtteranceEvidenceSchema = z
     inputSequence: z.number().int().nonnegative(),
     startedAfterPlaybackSeq: z.number().int().nonnegative(),
     echoFiltered: z.boolean(),
-    audioSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    audioSha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     capturedAt: z.string().regex(voiceDatetimeUtcRegex),
   })
   .strict();

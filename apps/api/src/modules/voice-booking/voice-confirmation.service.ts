@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
+  nativeConfirmationUtteranceSchema,
   bookingRequirementsSchema,
   voiceToolErrorCodeSchema,
   type BookingQualification,
@@ -982,11 +983,18 @@ export class VoiceConfirmationService {
     playbackGeneration: number;
   }): Promise<boolean> {
     return this.repository.withTransaction(async (tx) => {
+      // Preserve the rollout watermark, including a genuine inputEpoch=0.
+      // Native speech confirmation uses the worker's local-VAD playback
+      // boundary below: production speech_llm need not advance input_epoch.
       const updated = await tx.query(
         `UPDATE voice.confirmation
          SET state = 'awaiting_answer',
              armed_after_playback_seq = $3,
-             playback_generation = $4
+             playback_generation = $4,
+             evidence = COALESCE(evidence, '{}'::jsonb) || jsonb_build_object(
+               'armedAtInputEpoch',
+               (SELECT input_epoch FROM voice.session WHERE voice_session_id = $2)
+             )
          WHERE confirmation_id = $1
            AND voice_session_id = $2
            AND state = 'readback_playing'
@@ -1215,12 +1223,47 @@ export class VoiceConfirmationService {
       }
       if (
         session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
+        input.trustedContext.inputEpoch !== session.inputEpoch
       ) {
         return {
           ok: false,
           errorCode: "NEWER_INPUT_PENDING",
           message: "A newer caller utterance arrived before confirmation.",
+        };
+      }
+      // R03 F02: epoch is a concurrency fence, not proof of speech onset.
+      // Only the authenticated worker can attest local non-echo caller speech
+      // after this exact completed playback. The gateway strips model args
+      // from trustedContext; missing/legacy metadata must be replayed.
+      const armedAtInputEpoch =
+        active.evidence && typeof active.evidence === "object"
+          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+          : undefined;
+      const evidence = nativeConfirmationUtteranceSchema.safeParse(
+        input.trustedContext.confirmationUtterance,
+      );
+      if (
+        typeof armedAtInputEpoch !== "number" ||
+        !Number.isSafeInteger(armedAtInputEpoch) ||
+        armedAtInputEpoch < 0 ||
+        armedAtInputEpoch > session.inputEpoch ||
+        !evidence.success ||
+        evidence.data.echoFiltered !== true ||
+        evidence.data.callerLegId !== input.voiceSessionId ||
+        input.trustedContext.voiceSessionId !== input.voiceSessionId ||
+        evidence.data.confirmationId !== active.confirmationId ||
+        !input.trustedContext.sourceUtteranceRefs.includes(
+          evidence.data.sourceUtteranceRef,
+        ) ||
+        evidence.data.startedAfterPlaybackSeq !==
+          active.armedAfterPlaybackSeq ||
+        evidence.data.playbackGeneration !== active.playbackGeneration
+      ) {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+          message:
+            "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
         };
       }
 

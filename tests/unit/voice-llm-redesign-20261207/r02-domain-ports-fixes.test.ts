@@ -1,3 +1,4 @@
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type {
@@ -5,6 +6,7 @@ import type {
   TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -125,6 +127,57 @@ function makeOrder(
       driverContactRole: "passenger",
       policyVersion: "scope-v1",
       validationReference: "prop_init",
+    },
+    bookingQualification: {
+      resourceScopeId: SCOPE_ID,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      requestedAt: new Date().toISOString(),
+      timeZone: "Asia/Taipei",
+      timingMode: "on_demand",
+      pickup: {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        address: {
+          address: "台北車站東三門",
+          lat: 25.0478,
+          lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      dropoff: {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        address: {
+          address: "台北市信義區市府路1號",
+          lat: 25.0375,
+          lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_realtime",
+        evaluatedAt: new Date().toISOString(),
+        stops: [],
+        serviceAreaCodes: [],
+        geometryVersionRefs: [],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validUntil: new Date(Date.now() + 110_000).toISOString(),
+      validatedAt: new Date().toISOString(),
     },
     ...overrides,
   };
@@ -293,7 +346,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     expect(createComplaintCase).not.toHaveBeenCalled();
 
     // 3. Real VoiceConfirmationService transaction rolls back when confirmed effect rejects
-    let confirmationState = "awaiting_answer";
+    let confirmationState = "readback_playing";
+    let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     let proposalStatus = "awaiting_confirmation";
     const txRepo = {
       withTransaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
@@ -302,6 +356,14 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         const fakeTx = {
           query: vi.fn(async (sql: string, params?: unknown[]) => {
             if (sql.includes("UPDATE voice.confirmation")) {
+              if (sql.includes("awaiting_answer")) {
+                confirmationState = "awaiting_answer";
+                playbackMeta = {
+                  playbackSequence: Number(params?.[2]),
+                  playbackGeneration: Number(params?.[3]),
+                };
+                return { rows: [{ confirmation_id: "conf_tx" }] };
+              }
               confirmationState = "consumed";
             }
             if (
@@ -358,6 +420,9 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         proposalId: "pid_refund_1",
         confirmationPurpose: "execute_policy_refund",
         state: confirmationState,
+        evidence: { armedAtInputEpoch: 1 },
+        armedAfterPlaybackSeq: playbackMeta.playbackSequence,
+        playbackGeneration: playbackMeta.playbackGeneration,
       })),
       updateProposalStatus: vi.fn(async (_id: string, status: string) => {
         proposalStatus = status;
@@ -401,12 +466,24 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         } as never,
       },
     );
+    const callerEvidence = await captureR03CallerEvidence(
+      SID,
+      "conf_tx",
+      (meta) =>
+        realConfirmService.markProposalReadbackCompleted({
+          voiceSessionId: SID,
+          confirmationId: "conf_tx",
+          ...meta,
+        }),
+    );
+    const rollbackContext = makeCtx("exec_rollback", {});
+    Object.assign(rollbackContext.trustedContext, callerEvidence);
     const rollbackResult = await rollbackPorts.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: { proposal_ref: "prop_refund_1", decision: "confirm" },
       },
-      makeCtx("exec_rollback", {}), // F11 policy removed!
+      rollbackContext, // F11 policy removed!
     );
     expect(rollbackResult.outcome).toBe("rejected");
     expect(rollbackResult.error_code).toBe("REFUND_NOT_ELIGIBLE");
@@ -618,9 +695,23 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     );
     const proposals = new Map<string, Record<string, unknown>>();
     const repo = {
+      findResourceScopeById: vi.fn(async () => ({
+        scopeId: SCOPE_ID,
+        version: 1,
+        status: "active",
+        runtimeMapping: {
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+        },
+      })),
       findSessionById: vi.fn(async () => ({
         voiceSessionId: SID,
+        resourceScopeId: SCOPE_ID,
         callId: CALL_ID,
+        controlOwner: "ai",
+        dialogState: "active",
+        sessionVersion: 1,
+        inputEpoch: 1,
       })),
       findResolvedLocationByRef: vi.fn(async (_sid: string, ref: string) => ({
         address: {
@@ -654,10 +745,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       upsertCallResourceLink,
       appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => ev),
     };
+    const confirmationTx = { query: vi.fn(async () => ({ rows: [] })) };
     const confirmation = {
       respondToProposalConfirmation: vi.fn(async (input) => {
         const p = proposals.get(input.proposalRef)!;
-        const out = await input.onConfirmed?.({}, p, "conf_1");
+        const out = await input.onConfirmed?.(confirmationTx, p, "conf_1");
         return {
           ok: true as const,
           status: "accepted" as const,
@@ -668,6 +760,76 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       }),
     };
 
+    const ownedMobilityMock = {
+      getOrderForRead: vi.fn(async (id: string) => {
+        if (id === ORDER_ID && order.notes === "throw_on_read") {
+          throw new Error("DB read timeout");
+        }
+        return order;
+      }),
+      createVoiceOrder: vi.fn(async () => order),
+      commitVoiceOrderMutation: vi.fn(async (_id, _actor, mutator) => {
+        const res = mutator(order, order.aggregateVersion ?? 1);
+        order = res.order;
+        return res.result;
+      }),
+      cancelOwnedOrder,
+    };
+    const paymentRefundMock = {
+      evaluateVoiceRefundEligibility: vi.fn(async () => ({
+        eligibility: "eligible_auto",
+        reason: "auto",
+        refundableAmountMinor: 100,
+        currency: "TWD",
+        paymentStatus: "paid",
+      })),
+      executeVoicePolicyRefund,
+    };
+
+    // Intentionally-broken draft capability, used only for the F05
+    // create_booking-fails-closed sub-test below.
+    const portsNoDrafts = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(repo as never, {} as never),
+      undefined,
+      undefined,
+      {
+        sessions: {} as never,
+        sessionRepository: {
+          findAssertedCallerPhone: vi.fn(async () => "0912345678"),
+        } as never,
+        contacts: {} as never,
+        repository: repo as never,
+        drafts: {} as never, // Intentionally missing qualifyResolved/areas.evaluate
+        confirmation: confirmation as never,
+        credential: "cred",
+      },
+      undefined,
+      undefined,
+      {
+        ownedMobility: ownedMobilityMock as never,
+        paymentRefund: paymentRefundMock as never,
+      },
+    );
+
+    // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: change_booking (F09
+    // reschedule below) now re-runs the same formal qualification core as
+    // create_booking, so it needs a working `VoiceBookingDraftService`
+    // instead of the intentionally-broken `drafts` above (which is kept
+    // only to exercise the F05 create_booking-fails-closed case). Shares
+    // the same `repo`/`confirmation`/`ownedMobilityMock` so both ports
+    // instances observe the same mutable `order`/`proposals` state.
+    const draftsRepository = {
+      findSessionById: repo.findSessionById,
+      findResourceScopeById: vi.fn(async () => ({
+        scopeId: SCOPE_ID,
+        status: "active",
+        version: 1,
+        runtimeMapping: {
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+        },
+      })),
+    };
     const ports = new VoiceDomainToolPorts(
       new VoiceHandoffToolPorts(repo as never, {} as never),
       undefined,
@@ -679,43 +841,67 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         } as never,
         contacts: {} as never,
         repository: repo as never,
-        drafts: {} as never, // Intentionally missing areas.evaluate
+        drafts: new VoiceBookingDraftService(
+          draftsRepository as never,
+          { resolve: vi.fn() } as never,
+          {
+            evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
+              decision: "serviceable" as const,
+              serviceProductType: cmd.serviceProductType,
+              evaluatedAt: new Date().toISOString(),
+              stops: [
+                {
+                  kind: "pickup" as const,
+                  location: { lat: 25.0478, lng: 121.5191 },
+                  serviceAreaCodes: [],
+                  policyCodes: [],
+                  geometryVersionRefs: [],
+                  decision: "serviceable" as const,
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+                {
+                  kind: "dropoff" as const,
+                  location: { lat: 25.0375, lng: 121.5637 },
+                  serviceAreaCodes: [],
+                  policyCodes: [],
+                  geometryVersionRefs: [],
+                  decision: "serviceable" as const,
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+              ],
+              serviceAreaCodes: [],
+              geometryVersionRefs: [],
+              reasonCodes: [],
+              reasonMessages: [],
+            })),
+          } as never,
+          {
+            prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+            getRuntimeServiceProductByType: vi.fn((type: string) => ({
+              active: true,
+              timing: type === "taxi_reservation" ? "reservation" : "realtime",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            })),
+            assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            })),
+          } as never,
+        ),
         confirmation: confirmation as never,
         credential: "cred",
       },
       undefined,
       undefined,
       {
-        ownedMobility: {
-          getOrderForRead: vi.fn(async (id: string) => {
-            if (id === ORDER_ID && order.notes === "throw_on_read") {
-              throw new Error("DB read timeout");
-            }
-            return order;
-          }),
-          createVoiceOrder: vi.fn(async () => order),
-          commitVoiceOrderMutation: vi.fn(async (_id, _actor, mutator) => {
-            const res = mutator(order, order.aggregateVersion ?? 1);
-            order = res.order;
-            return res.result;
-          }),
-          cancelOwnedOrder,
-        } as never,
-        paymentRefund: {
-          evaluateVoiceRefundEligibility: vi.fn(async () => ({
-            eligibility: "eligible_auto",
-            reason: "auto",
-            refundableAmountMinor: 100,
-            currency: "TWD",
-            paymentStatus: "paid",
-          })),
-          executeVoicePolicyRefund,
-        } as never,
+        ownedMobility: ownedMobilityMock as never,
+        paymentRefund: paymentRefundMock as never,
       },
     );
 
     // F05: create_booking fails closed when drafts.areas.evaluate is missing
-    const bookPrep = await ports.executeToolCall(
+    const bookPrep = await portsNoDrafts.executeToolCall(
       {
         name: "prepare_booking",
         args: {
@@ -727,7 +913,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       },
       makeCtx("f05_no_areas"),
     );
-    const bookCommit = await ports.executeToolCall(
+    const bookCommit = await portsNoDrafts.executeToolCall(
       {
         name: "respond_to_confirmation",
         args: {

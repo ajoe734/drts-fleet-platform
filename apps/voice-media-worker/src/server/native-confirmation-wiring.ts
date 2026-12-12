@@ -35,6 +35,7 @@ export type NativeConfirmationReadbackAudioPlayer = (
     result: VoiceToolExecutionResult;
   },
   signal: AbortSignal,
+  onTransmitted?: (frame: Uint8Array) => void,
 ) => Promise<boolean>;
 
 export interface NativeToolCallExecutorOptions {
@@ -134,6 +135,7 @@ export function createNativeToolCallExecutor(
           sourceUtteranceRefs: meta?.sourceUtteranceRefs
             ? [...meta.sourceUtteranceRefs]
             : [],
+          confirmationUtterance: meta?.confirmationUtterance,
           providerConnectionGeneration: meta?.playbackGeneration ?? 1,
           providerCallId: callId,
         }),
@@ -175,6 +177,7 @@ export function createNativeConfirmationReadbackPlayer(options: {
         result,
       },
       signal,
+      meta?.onReadbackFrameTransmitted,
     );
     if (!played || signal.aborted) return false;
 
@@ -214,6 +217,7 @@ async function sendCarrierFrame(
   sessionId: string,
   frame: Uint8Array,
   signal: AbortSignal,
+  onTransmitted?: (frame: Uint8Array) => void,
 ): Promise<boolean> {
   if (signal.aborted) return false;
   return await new Promise<boolean>((resolve) => {
@@ -222,7 +226,17 @@ async function sendCarrierFrame(
       if (settled) return;
       settled = true;
       signal.removeEventListener("abort", onAbort);
-      resolve(ok);
+      // A synchronous callback and a non-queued return may both signal
+      // success. Record this carrier frame once, never on XOFF or discard.
+      if (ok && !signal.aborted) {
+        try {
+          onTransmitted?.(frame);
+        } catch {
+          resolve(false);
+          return;
+        }
+      }
+      resolve(ok && !signal.aborted);
     };
     const onAbort = () => finish(false);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -287,7 +301,7 @@ export function createPbxConfirmationReadbackAudioPlayer(
     >,
   renderWav: NativeBookingWavRenderer,
 ): NativeConfirmationReadbackAudioPlayer {
-  return async ({ sessionId, text }, signal) => {
+  return async ({ sessionId, text }, signal, onTransmitted) => {
     if (!text.trim() || signal.aborted) return false;
     const wav = await renderWav({ sessionId, text }, signal);
     if (signal.aborted) return false;
@@ -304,7 +318,13 @@ export function createPbxConfirmationReadbackAudioPlayer(
     }
 
     for (const frame of frames) {
-      const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
+      const sent = await sendCarrierFrame(
+        pbxGateway,
+        sessionId,
+        frame,
+        signal,
+        onTransmitted,
+      );
       if (!sent) return false;
     }
 
@@ -401,7 +421,7 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
   const sampleRateHz = options?.sampleRateHz ?? DEFAULT_MULAW_SAMPLE_RATE_HZ;
   const maxBytes = Math.floor((sampleRateHz * maxAudioMs) / 1_000);
 
-  return async ({ sessionId, confirmationId, text }, signal) => {
+  return async ({ sessionId, confirmationId, text }, signal, onTransmitted) => {
     const trimmed = text.trim();
     if (!trimmed || signal.aborted) return false;
 
@@ -558,7 +578,13 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
     }
 
     for (const frame of frames) {
-      const sent = await sendCarrierFrame(pbxGateway, sessionId, frame, signal);
+      const sent = await sendCarrierFrame(
+        pbxGateway,
+        sessionId,
+        frame,
+        signal,
+        onTransmitted,
+      );
       if (!sent) return false;
     }
 

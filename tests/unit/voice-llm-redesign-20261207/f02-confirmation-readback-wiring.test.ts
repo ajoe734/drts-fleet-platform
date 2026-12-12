@@ -84,6 +84,9 @@ function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   view.setUint16(34, 16, true);
   writeAscii(36, "data");
   view.setUint32(40, dataBytes, true);
+  for (let i = 0; i < sampleCount; i++) {
+    view.setInt16(44 + 2 * i, 6000 * Math.sin((2 * Math.PI * i) / 20), true);
+  }
   return new Uint8Array(buf);
 }
 
@@ -91,7 +94,8 @@ function makeSpeechMuLawFrame(amplitude = 14_000): Uint8Array {
   // Valid non-zero G.711 mu-law samples above VAD RMS threshold so local speech onset fires.
   const frame = new Uint8Array(160);
   const byte = amplitude > 8_000 ? 0x1e : 0x5f;
-  frame.fill(byte);
+  for (let i = 0; i < frame.length; i++)
+    frame[i] = i % 34 < 17 ? byte : byte ^ 0x80;
   return frame;
 }
 
@@ -200,6 +204,7 @@ function createRealConfirmationStack() {
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: { armedAtInputEpoch?: number };
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -240,6 +245,7 @@ function createRealConfirmationStack() {
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: {},
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -265,6 +271,7 @@ function createRealConfirmationStack() {
         );
         if (!found) return { rows: [], rowCount: 0 };
         found.state = "awaiting_answer";
+        found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
@@ -395,6 +402,12 @@ function createRealConfirmationStack() {
     controller,
     confirmationService,
     getSessionState: () => sessionState,
+    recordCallerSpeech: () => {
+      sessionState = {
+        ...sessionState,
+        inputEpoch: sessionState.inputEpoch + 1,
+      };
+    },
     getProposal: () => proposal,
     getConfirmations: () => confirmations,
   };
@@ -632,7 +645,9 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     });
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
-    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records local utterance ref + provider item ref -> respond_to_confirmation succeeds!
+    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records a local
+    // non-echo utterance ref; provider events add no confirmation evidence.
+    stack.recordCallerSpeech();
     route.handleInboundAudio(makeSpeechMuLawFrame());
     duplex.emit({
       kind: "input_speech_started",
@@ -653,9 +668,9 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       expect(duplex.submittedResults).toHaveLength(3);
     });
     const finalRefs = capturedTrustedContexts[2]?.sourceUtteranceRefs ?? [];
-    expect(finalRefs.length).toBeGreaterThanOrEqual(2);
+    expect(finalRefs).toHaveLength(1);
     expect(finalRefs[0]).toMatch(/^utt_11111111-/);
-    expect(finalRefs).toContain("item:item_caller_yes_1");
+    expect(finalRefs).not.toContain("item:item_caller_yes_1");
     expect(duplex.submittedResults[2]?.result).toMatchObject({
       tool: "respond_to_confirmation",
       outcome: "ok",

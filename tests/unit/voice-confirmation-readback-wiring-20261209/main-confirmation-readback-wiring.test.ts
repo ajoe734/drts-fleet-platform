@@ -183,6 +183,22 @@ function makeSpeechMuLawFrame(): Uint8Array {
   return frame;
 }
 
+// R03 F02 fixture fix: the local VAD only records a fresh caller-utterance
+// ref on the false->true edge of `inSpeech`
+// (native-voice-route.ts `handleInboundAudio`). Two proposals back-to-back
+// in the same test, each contributing only one speech frame, left
+// `inSpeech` already `true` going into the second proposal's "caller says
+// OK" frame -- it landed on the steady-state branch instead of a new onset,
+// so no new ref was recorded for that confirmation. A silence frame (mu-law
+// 0xff, matching `MULAW_SILENCE_BYTE` in native-confirmation-wiring.ts)
+// between proposals drops `inSpeech` back to `false` first, so each
+// proposal's confirmation frame is again a genuine new-speech onset.
+function makeSilenceMuLawFrame(): Uint8Array {
+  const frame = new Uint8Array(160);
+  frame.fill(0xff);
+  return frame;
+}
+
 function makePcm24kSamples(sampleCount8k = 320): Uint8Array {
   const samples24k = sampleCount8k * 3;
   const buf = Buffer.alloc(samples24k * 2);
@@ -281,6 +297,7 @@ function createRealConfirmationApiClient(
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: Record<string, unknown>;
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -320,6 +337,7 @@ function createRealConfirmationApiClient(
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: JSON.parse(String(params[10])) as Record<string, unknown>,
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -347,6 +365,9 @@ function createRealConfirmationApiClient(
         found.state = "awaiting_answer";
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
+        if (sql.includes("'armedAtInputEpoch'")) {
+          found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
+        }
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
       }
       if (
@@ -559,12 +580,14 @@ function createRealConfirmationApiClient(
         payload: { playbackSequence: number; playbackGeneration: number },
       ) => {
         markReadbackCalls.push({ confirmationId, ...payload });
-        return controller.markConfirmationReadbackCompleted(
+        // VoiceApiClient.request unwraps the controller's success envelope.
+        const { data } = await controller.markConfirmationReadbackCompleted(
           sid,
           confirmationId,
           { authorization: `Bearer ${token}` },
           payload,
         );
+        return data;
       },
     ),
   } as unknown as VoiceApiClient;
@@ -1025,6 +1048,13 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         const out = findOpenAiToolOutput(callTransport, confirmCallId);
         expect(out?.outcome).toBe("ok");
         expect(out?.data.status).toBe("accepted");
+      });
+
+      // End this proposal's "caller says OK" utterance before the next
+      // proposal's readback arms -- see `makeSilenceMuLawFrame` above.
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
       });
     }
 

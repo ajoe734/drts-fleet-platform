@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import {
   VOICE_AGENT_TOOL_REGISTRY,
   type VoiceToolExecutionResult,
+  type NativeConfirmationUtterance,
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
+import { ConfirmationEchoReference } from "../media/confirmation-echo-reference";
 import { VoiceVadEchoGate, muLawToPcm16 } from "../media/audio-codec";
 import {
   VoiceMediaOutputFence,
@@ -76,11 +78,14 @@ export interface NativePbxAudioPort {
 
 export interface NativeVoiceToolCallMeta {
   readonly sourceUtteranceRefs: readonly string[];
+  readonly confirmationUtterance?: NativeConfirmationUtterance;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
 
 export interface NativeConfirmationReadbackMeta {
+  /** Local carrier callback. Never included in the API acknowledgement. */
+  readonly onReadbackFrameTransmitted?: (frame: Uint8Array) => void;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -242,6 +247,16 @@ export class NativeVoiceCallRoute {
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
+  private echoReference: ConfirmationEchoReference | undefined;
+  private completedReadback:
+    | {
+        confirmationId: string;
+        sequence: number;
+        generation: number;
+        currentGeneration: number;
+      }
+    | undefined;
+  private confirmationUtterance: NativeConfirmationUtterance | undefined;
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
@@ -284,6 +299,7 @@ export class NativeVoiceCallRoute {
     this.duplexSession = options.createDuplexSession(this.fence);
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
+      isLikelyEcho: (samples) => this.echoReference?.isLikelyEcho(samples),
     });
     this.unsubscribe = this.duplexSession.onEvent((event) =>
       this.handleDuplexEvent(event),
@@ -354,16 +370,24 @@ export class NativeVoiceCallRoute {
     // of whether this exact frame could be forwarded yet -- it is this
     // route's own turn-taking signal, independent of the provider's
     // connection state.
+    this.expireStaleReadback();
     const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
     if (assessment.speechCandidate && !assessment.likelyEcho) {
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
         this.silentSinceSpeechMs = 0;
         this.inSpeech = true;
+        // A genuine onset itself clears the output fence. Validate ownership
+        // before that clear, retaining the original generation for the API.
+        const readback = this.completedReadback;
         this.handleBargeIn();
+        if (readback && readback === this.completedReadback) {
+          readback.currentGeneration = this.fence.getGeneration();
+        }
         this.startNativeInput(silenceGapMs, frameSeq);
         this.recordCallerUtteranceRef(
           `utt_${this.options.sessionId}_${++this.callerUtteranceSeq}`,
+          assessment.echoChecked,
         );
       } else {
         this.silentSinceSpeechMs = 0;
@@ -676,9 +700,10 @@ export class NativeVoiceCallRoute {
         this.flushPendingInboundAudio();
         return;
       case "input_speech_started":
-        if (event.itemId.trim()) {
-          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
-        }
+        // R03 F02: provider events carry no local echo assessment. Only
+        // handleInboundAudio's non-echo caller onset can supply evidence;
+        // provider arrival time cannot prove onset after readback. Keep
+        // transcript/turn correlation separate from confirmation evidence.
         this.beginProviderInputItem(event.itemId);
         return;
       case "input_speech_stopped":
@@ -686,9 +711,8 @@ export class NativeVoiceCallRoute {
           this.nativeInput.stopped = true;
         return;
       case "input_transcript":
-        if (event.itemId.trim() && event.transcript.trim()) {
-          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
-        }
+        // A pre-readback or echoed item's transcript can arrive after the
+        // playback window closes. It must never repopulate caller refs.
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":
@@ -811,6 +835,7 @@ export class NativeVoiceCallRoute {
         }
         return;
       case "reconnected":
+        this.clearConfirmationReadback();
         this.retireNativeInput();
         this.supersededUnboundEndSeqs.length = 0;
         this.inSpeech = false;
@@ -818,6 +843,7 @@ export class NativeVoiceCallRoute {
         this.abortPendingNativeOutput();
         return;
       case "ended":
+        this.clearConfirmationReadback();
         this.retireNativeInput();
         this.supersededUnboundEndSeqs.length = 0;
         this.inSpeech = false;
@@ -839,7 +865,27 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private recordCallerUtteranceRef(ref: string): void {
+  private clearConfirmationReadback(): void {
+    this.activeReadbackCancel?.abort();
+    this.activeReadbackCancel = undefined;
+    this.echoReference?.dispose();
+    this.echoReference = undefined;
+    this.completedReadback = undefined;
+    this.confirmationUtterance = undefined;
+  }
+
+  private expireStaleReadback(): void {
+    const readback = this.completedReadback;
+    if (
+      readback &&
+      (readback.currentGeneration !== this.fence.getGeneration() ||
+        readback.sequence !== this.readbackPlaybackSeq)
+    ) {
+      this.clearConfirmationReadback();
+    }
+  }
+
+  private recordCallerUtteranceRef(ref: string, echoChecked: boolean): void {
     const trimmed = ref.trim();
     if (!trimmed) return;
     const existingIndex = this.recentCallerUtteranceRefs.indexOf(trimmed);
@@ -847,6 +893,20 @@ export class NativeVoiceCallRoute {
       this.recentCallerUtteranceRefs.splice(existingIndex, 1);
     }
     this.recentCallerUtteranceRefs.push(trimmed);
+    // This method is called only for the admitted caller leg's local VAD
+    // onset (speechCandidate && !likelyEcho), never a provider transcript.
+    const readback = this.completedReadback;
+    this.confirmationUtterance = undefined;
+    if (echoChecked && readback && !this.suppressProviderAudioForReadback) {
+      this.confirmationUtterance = {
+        sourceUtteranceRef: trimmed,
+        callerLegId: this.options.sessionId,
+        confirmationId: readback.confirmationId,
+        startedAfterPlaybackSeq: readback.sequence,
+        playbackGeneration: readback.generation,
+        echoFiltered: true,
+      };
+    }
     if (this.recentCallerUtteranceRefs.length > 8) {
       this.recentCallerUtteranceRefs.splice(
         0,
@@ -876,14 +936,23 @@ export class NativeVoiceCallRoute {
 
     const runOne = async () => {
       const signal = AbortSignal.timeout(10_000);
+      this.expireStaleReadback();
       const toolMeta: NativeVoiceToolCallMeta = {
         sourceUtteranceRefs: [...this.recentCallerUtteranceRefs],
+        ...(this.confirmationUtterance
+          ? { confirmationUtterance: { ...this.confirmationUtterance } }
+          : {}),
         playbackGeneration: this.fence.getGeneration(),
         playbackSequence: this.readbackPlaybackSeq,
       };
       let result: VoiceToolExecutionResult;
       try {
-        result = await executeFn(event.proposal, event.callId, signal, toolMeta);
+        result = await executeFn(
+          event.proposal,
+          event.callId,
+          signal,
+          toolMeta,
+        );
       } catch (err) {
         result = {
           tool: event.proposal.name,
@@ -908,6 +977,18 @@ export class NativeVoiceCallRoute {
       ) {
         this.suppressProviderAudioForReadback = true;
         this.fence.localClear();
+        // R03 F02: this confirmation's readback is about to play -- any
+        // utterance ref recorded before now (e.g. an unrelated earlier "好"
+        // still sitting in the last-8 cache) must never be forwarded as this
+        // confirmation's evidence once it arms. A genuine local-VAD barge-in
+        // during playback re-populates this list via `handleBargeIn`'s own
+        // `recordCallerUtteranceRef` call and always cancels this exact
+        // readback (see below), so clearing here never discards evidence a
+        // later, still-live proposal would need.
+        this.recentCallerUtteranceRefs.length = 0;
+        this.clearConfirmationReadback();
+        const reference = new ConfirmationEchoReference();
+        this.echoReference = reference;
         const readbackSequence = ++this.readbackPlaybackSeq;
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
@@ -916,6 +997,16 @@ export class NativeVoiceCallRoute {
         const readbackMeta: NativeConfirmationReadbackMeta = {
           playbackGeneration: readbackGeneration,
           playbackSequence: readbackSequence,
+          onReadbackFrameTransmitted: (frame) => {
+            if (
+              this.activeReadbackCancel === readbackCancel &&
+              !readbackSignal.aborted &&
+              this.fence.getGeneration() === readbackGeneration &&
+              this.readbackPlaybackSeq === readbackSequence
+            ) {
+              reference.recordSent(frame);
+            }
+          },
         };
         let completed = false;
         try {
@@ -925,7 +1016,8 @@ export class NativeVoiceCallRoute {
             readbackMeta,
           );
           if (
-            readbackCancel.signal.aborted ||
+            readbackSignal.aborted ||
+            this.echoReference !== reference ||
             this.fence.getGeneration() !== readbackGeneration ||
             this.closed
           ) {
@@ -938,6 +1030,30 @@ export class NativeVoiceCallRoute {
             this.activeReadbackCancel = undefined;
           }
           this.suppressProviderAudioForReadback = false;
+        }
+        if (completed) {
+          // R03 F02: drop any ref that might have raced in right at the
+          // tail of playback (e.g. a late, unfiltered provider transcript
+          // event arriving the instant `suppressProviderAudioForReadback`
+          // cleared above) -- only genuinely post-readback caller speech may
+          // ever arm this confirmation's evidence. A playback that was
+          // instead interrupted by a real barge-in never reaches here: that
+          // branch's own fresh utterance ref must survive for the next
+          // proposal to use.
+          this.recentCallerUtteranceRefs.length = 0;
+          this.confirmationUtterance = undefined;
+          const confirmationId = result.data.confirmation_id;
+          if (typeof confirmationId === "string" && confirmationId.length > 0) {
+            this.completedReadback = {
+              confirmationId,
+              sequence: readbackSequence,
+              generation: readbackGeneration,
+              currentGeneration: readbackGeneration,
+            };
+          }
+        }
+        if (!this.completedReadback && this.echoReference === reference) {
+          this.clearConfirmationReadback();
         }
         try {
           this.duplexSession.appendApplicationEvent?.({
@@ -1170,8 +1286,7 @@ export class NativeVoiceCallRoute {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.activeReadbackCancel?.abort();
-    this.activeReadbackCancel = undefined;
+    this.clearConfirmationReadback();
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
     this.inSpeech = false;
@@ -1216,9 +1331,9 @@ export function composeNativeVoiceRoute(
   );
   const hasGeminiVertex = Boolean(
     env.VOICE_NATIVE_GEMINI_PROJECT?.trim() &&
-      (env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() ||
-        env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN?.trim().toLowerCase() ===
-          "true"),
+    (env.VOICE_NATIVE_GEMINI_ACCESS_TOKEN?.trim() ||
+      env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN?.trim().toLowerCase() ===
+        "true"),
   );
   if (isStrictVoiceMediaEnvironment(env) && !hasOpenAiKey && !hasGeminiVertex) {
     return {

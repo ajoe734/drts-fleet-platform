@@ -1,0 +1,1324 @@
+import {
+  createR03Bridge,
+  makeSpeechMuLawFrame,
+  readbackPcm,
+  transmitReadback,
+} from "./bridge-fixture";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+import type {
+  TrustedExecutionContext,
+  VoiceAgentToolCall,
+  VoiceCapabilityTokenClaims,
+  VoiceCapabilityTokenEnvelope,
+  VoiceToolExecutionResult,
+} from "@drts/contracts";
+import type { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
+import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import type { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceDuplexEvent,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import {
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import {
+  NativeVoiceCallRoute,
+  attachNativeVoiceCallBridge,
+  type NativePbxAudioPort,
+  type NativeVoiceCallBridgeSource,
+} from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+
+/** Worker playback-evidence regressions. External PBX/provider and the raw
+ * repository boundary are doubled here; authoritative domain/repository/PG
+ * acceptance runs in r03-confirm-utterance-evidence.integration.test.ts.
+ * Production speech_llm is intentionally modelled with inputEpoch fixed at 0.
+ */
+
+const SESSION_ID = "11111111-1111-4111-8111-111111111111";
+const SCOPE_ID = "22222222-2222-4222-8222-222222222222";
+
+function makeCapabilityEnvelope(token: string): VoiceCapabilityTokenEnvelope {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    token,
+    tokenType: "Bearer",
+    expiresIn: 300,
+    claims: {
+      iss: "drts_voice_capability_issuer",
+      aud: "voice-tool-gateway",
+      exp: nowSec + 300,
+      iat: nowSec,
+      servicePrincipalId: "voice-worker-principal",
+      voiceSessionId: SESSION_ID,
+      resourceScopeId: SCOPE_ID,
+      routeProfileVersion: 1,
+      leaseEpoch: 1,
+      scopes: ["session_execute"],
+    } as VoiceCapabilityTokenClaims,
+  };
+}
+
+function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
+  const dataBytes = sampleCount * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 8_000, true);
+  view.setUint32(28, 16_000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  const samples = readbackPcm(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    view.setInt16(44 + i * 2, samples[i]!, true);
+  }
+  return new Uint8Array(buf);
+}
+
+function createFakeDuplexSession() {
+  const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+  const submittedResults: Array<{
+    callId: string;
+    result: VoiceToolExecutionResult;
+  }> = [];
+  const appendedEvents: Array<Record<string, unknown>> = [];
+
+  const session: NativeAudioDuplexSession = {
+    candidateId: "cand-r03-f02-test",
+    supportsInputTranscript: true,
+    isConnected: () => true,
+    isTerminated: () => false,
+    connect: async () => undefined,
+    reconnect: async () => undefined,
+    sendAudioFrame: vi.fn(),
+    commitInput: vi.fn(),
+    clearInput: vi.fn(),
+    truncate: vi.fn(async () => ({
+      itemId: "item-1",
+      audioEndMs: 0,
+      truncatedAt: "2026-12-10T09:00:00.000Z",
+      reason: "caller_barge_in" as const,
+    })),
+    cancelResponse: vi.fn(),
+    requestResponse: vi.fn(),
+    submitToolResult(callId, result) {
+      submittedResults.push({ callId, result });
+    },
+    appendApplicationEvent(event) {
+      appendedEvents.push(event as unknown as Record<string, unknown>);
+    },
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    terminate: vi.fn(),
+  };
+
+  return {
+    session,
+    submittedResults,
+    appendedEvents,
+    emit(event: NativeVoiceDuplexEvent) {
+      for (const listener of [...listeners]) listener(event);
+    },
+  };
+}
+
+interface StoredProposal {
+  proposalId: string;
+  proposalRef: string;
+  voiceSessionId: string;
+  intentId: string;
+  effect: "create_owned_order";
+  confirmationPurpose: string;
+  proposalVersion: number;
+  readbackVersion: number;
+  authoritativeReadback: string;
+  status: string;
+  expiresAt: string;
+  payloadHash: string;
+}
+
+interface StoredConfirmation {
+  confirmationId: string;
+  voiceSessionId: string;
+  intentId: string;
+  draftVersion: number;
+  action: string;
+  proposalId: string;
+  confirmationPurpose: string;
+  state: string;
+  armedAfterPlaybackSeq: number | null;
+  playbackGeneration: number;
+  decision: string | null;
+  sourceUtteranceRefs: string[];
+  confirmedAt: string | null;
+  expiresAt: string;
+  /** Mirrors the real `voice.confirmation.evidence` jsonb column -- only
+   * `markProposalReadbackCompleted`'s own SQL (simulated below) ever writes
+   * the `armedAtInputEpoch` key into it, exactly like production. */
+  evidence: Record<string, unknown>;
+}
+
+function createRealConfirmationStack() {
+  let sessionState = {
+    voiceSessionId: SESSION_ID,
+    callId: "call-r03-f02-1",
+    resourceScopeId: SCOPE_ID,
+    providerAccountId: "acct-1",
+    callerPhone: "0912345678",
+    routeProfileVersion: 1,
+    controlOwner: "ai" as const,
+    dialogState: "collecting" as const,
+    conversationMode: "active" as const,
+    leaseEpoch: 1,
+    sessionVersion: 3,
+    inputEpoch: 0,
+    lastAppliedControlSequence: 0,
+    pendingInput: false,
+    confirmationState: "none",
+    activeConfirmationId: null as string | null,
+  };
+
+  function proposalPayloadHash(ref: string): string {
+    return createHash("sha256").update(ref).digest("hex");
+  }
+
+  const proposals = new Map<string, StoredProposal>();
+  function seedProposal(
+    ref: string,
+    overrides: Partial<StoredProposal> = {},
+  ): void {
+    proposals.set(ref, {
+      proposalId: `prop-uuid-${ref}`,
+      proposalRef: ref,
+      voiceSessionId: SESSION_ID,
+      intentId: "intent-1",
+      effect: "create_owned_order",
+      confirmationPurpose: "booking",
+      proposalVersion: 1,
+      readbackVersion: 1,
+      authoritativeReadback: "確認從市政府一號搭車前往台北車站北平西路三號嗎？",
+      status: "prepared",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      payloadHash: proposalPayloadHash(ref),
+      ...overrides,
+    });
+  }
+  seedProposal("prop_r03_1");
+
+  const confirmations: StoredConfirmation[] = [];
+
+  const tx = {
+    async query(sql: string, params: unknown[] = []) {
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'invalidated'") &&
+        sql.includes("state IN ('readback_playing', 'awaiting_answer')")
+      ) {
+        for (const c of confirmations) {
+          if (
+            c.voiceSessionId === params[0] &&
+            (c.state === "readback_playing" || c.state === "awaiting_answer")
+          ) {
+            c.state = "invalidated";
+          }
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("INSERT INTO voice.draft_revision")) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("INSERT INTO voice.confirmation")) {
+        confirmations.push({
+          confirmationId: String(params[0]),
+          voiceSessionId: String(params[1]),
+          intentId: String(params[2]),
+          draftVersion: Number(params[3]),
+          action: String(params[4]),
+          proposalId: String(params[12]),
+          confirmationPurpose: String(params[13]),
+          state: "readback_playing",
+          armedAfterPlaybackSeq: null,
+          playbackGeneration: Number(params[14]),
+          decision: null,
+          sourceUtteranceRefs: [],
+          confirmedAt: null,
+          expiresAt: String(params[11]),
+          evidence: {},
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'awaiting_answer'")
+      ) {
+        const confId = String(params[0]);
+        const sid = String(params[1]);
+        const seq = Number(params[2]);
+        const gen = Number(params[3]);
+        const found = confirmations.find(
+          (c) =>
+            c.confirmationId === confId &&
+            c.voiceSessionId === sid &&
+            c.state === "readback_playing",
+        );
+        if (!found) return { rows: [], rowCount: 0 };
+        found.state = "awaiting_answer";
+        found.armedAfterPlaybackSeq = seq;
+        found.playbackGeneration = gen;
+        // Mirrors this task's own new SQL: COALESCE(evidence, '{}'::jsonb)
+        // || jsonb_build_object('armedAtInputEpoch', (SELECT input_epoch
+        // FROM voice.session WHERE voice_session_id = $2)).
+        found.evidence = {
+          ...found.evidence,
+          armedAtInputEpoch: sessionState.inputEpoch,
+        };
+        return { rows: [{ confirmation_id: confId }], rowCount: 1 };
+      }
+      if (
+        sql.includes("UPDATE voice.confirmation") &&
+        sql.includes("SET state = 'consumed'")
+      ) {
+        const confId = String(params[0]);
+        const found = confirmations.find((c) => c.confirmationId === confId);
+        if (found) {
+          found.state = "consumed";
+          found.decision = "confirm";
+          found.sourceUtteranceRefs = JSON.parse(String(params[1])) as string[];
+          found.confirmedAt = String(params[2]);
+        }
+        return { rows: [], rowCount: found ? 1 : 0 };
+      }
+      if (sql.includes("UPDATE voice.session")) {
+        if (sql.includes("confirmation_state = 'readback_playing'")) {
+          sessionState = {
+            ...sessionState,
+            confirmationState: "readback_playing",
+            activeConfirmationId: String(params[1]),
+            sessionVersion: sessionState.sessionVersion + 1,
+          };
+        } else if (sql.includes("confirmation_state = 'awaiting_answer'")) {
+          sessionState = {
+            ...sessionState,
+            confirmationState: "awaiting_answer",
+            sessionVersion: sessionState.sessionVersion + 1,
+          };
+        } else if (sql.includes("confirmation_state = 'consumed'")) {
+          sessionState = {
+            ...sessionState,
+            confirmationState: "consumed",
+            activeConfirmationId: null,
+            sessionVersion: sessionState.sessionVersion + 1,
+          };
+        } else if (sql.includes("confirmation_state = 'invalidated'")) {
+          sessionState = {
+            ...sessionState,
+            confirmationState: "invalidated",
+            activeConfirmationId: null,
+            sessionVersion: sessionState.sessionVersion + 1,
+          };
+        }
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const repo = {
+    isEnabled: () => true,
+    withTransaction: async <T>(fn: (executor: typeof tx) => Promise<T>) =>
+      fn(tx),
+    findSessionById: async (sid: string) =>
+      sid === sessionState.voiceSessionId ? sessionState : null,
+    findProposalByRef: async (ref: string) => proposals.get(ref) ?? null,
+    findIntentById: async () => ({
+      intentId: "intent-1",
+      currentDraftVersion: 1,
+    }),
+    updateProposalStatus: async (id: string, status: string) => {
+      for (const p of proposals.values()) {
+        if (p.proposalId === id) p.status = status;
+      }
+    },
+    findActiveSessionConfirmation: async (sid: string) => {
+      const found = [...confirmations]
+        .reverse()
+        .find(
+          (c) =>
+            c.voiceSessionId === sid &&
+            (c.state === "readback_playing" ||
+              c.state === "awaiting_answer" ||
+              c.state === "accepted"),
+        );
+      return found ?? null;
+    },
+  } as unknown as VoiceBookingRepository;
+
+  const confirmationService = new VoiceConfirmationService(
+    repo,
+    {} as VoiceEvidenceService,
+    {} as VoiceBookingDraftService,
+  );
+
+  return {
+    confirmationService,
+    getSessionState: () => sessionState,
+    getProposal: (ref: string) => proposals.get(ref),
+    addProposal: seedProposal,
+    getConfirmations: () => confirmations,
+    /** Directly injects an `awaiting_answer` confirmation row whose
+     * `evidence` never went through `markProposalReadbackCompleted`'s own
+     * `armedAtInputEpoch` write -- standing in for a pre-rollout/legacy row
+     * (or any other malformed write) that reached this state under code
+     * that predates this task's watermark. Bypasses the normal
+     * present/markCompleted flow entirely, on purpose: the fail-closed gate
+     * must reject this regardless of how such a row came to exist. */
+    seedLegacyAwaitingAnswerConfirmation: (
+      ref: string,
+      evidence: Record<string, unknown>,
+    ): string => {
+      const proposal = proposals.get(ref);
+      if (!proposal) throw new Error(`Unknown proposal ref ${ref}`);
+      proposal.status = "awaiting_confirmation";
+      const confirmationId = `conf-legacy-${ref}`;
+      confirmations.push({
+        confirmationId,
+        voiceSessionId: SESSION_ID,
+        intentId: proposal.intentId,
+        draftVersion: 1,
+        action: proposal.effect,
+        proposalId: proposal.proposalId,
+        confirmationPurpose: proposal.confirmationPurpose,
+        state: "awaiting_answer",
+        armedAfterPlaybackSeq: 1,
+        playbackGeneration: 1,
+        decision: null,
+        sourceUtteranceRefs: [],
+        confirmedAt: null,
+        expiresAt: "2030-01-01T00:00:00.000Z",
+        evidence,
+      });
+      sessionState = {
+        ...sessionState,
+        confirmationState: "awaiting_answer",
+        activeConfirmationId: confirmationId,
+      };
+      return confirmationId;
+    },
+  };
+}
+
+function buildApiClient(
+  stack: ReturnType<typeof createRealConfirmationStack>,
+  capturedTrustedContexts: TrustedExecutionContext[],
+): Pick<
+  VoiceApiClient,
+  | "getSession"
+  | "issueCapability"
+  | "executeToolCall"
+  | "markConfirmationReadbackCompleted"
+> {
+  return {
+    getSession: vi.fn(async () => ({
+      session: stack.getSessionState(),
+    })) as unknown as VoiceApiClient["getSession"],
+    issueCapability: vi.fn(async () => makeCapabilityEnvelope("tok-session-1")),
+    markConfirmationReadbackCompleted: vi.fn(
+      async (_sid, _token, confirmationId, cmd) => {
+        const ok =
+          await stack.confirmationService.markProposalReadbackCompleted({
+            voiceSessionId: SESSION_ID,
+            confirmationId,
+            playbackSequence: cmd.playbackSequence,
+            playbackGeneration: cmd.playbackGeneration,
+          });
+        return {
+          armed: ok,
+          confirmationId,
+          playbackSequence: cmd.playbackSequence,
+          playbackGeneration: cmd.playbackGeneration,
+        };
+      },
+    ),
+    executeToolCall: vi.fn(
+      async (_sid, _token, req): Promise<VoiceToolExecutionResult> => {
+        capturedTrustedContexts.push(req.trustedContext);
+        const call = req.toolCall as VoiceAgentToolCall;
+        if (call.name === "present_confirmation") {
+          const res =
+            await stack.confirmationService.presentProposalConfirmation({
+              voiceSessionId: SESSION_ID,
+              proposalRef: call.args.proposal_ref,
+              trustedContext: req.trustedContext,
+            });
+          if (!res.ok) {
+            return {
+              tool: "present_confirmation",
+              outcome: "rejected",
+              error_code: res.errorCode,
+              error_message: res.message,
+              data: {},
+              correlation_ref: req.trustedContext.executionRef,
+            };
+          }
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: call.args.proposal_ref,
+              confirmation_id: res.confirmationId,
+              readback_playback_id: res.readbackPlaybackId,
+              authoritative_readback: res.proposal.authoritativeReadback,
+              confirmation_state: "readback_playing",
+            },
+            correlation_ref: req.trustedContext.executionRef,
+          };
+        }
+        if (call.name === "respond_to_confirmation") {
+          const res =
+            await stack.confirmationService.respondToProposalConfirmation({
+              voiceSessionId: SESSION_ID,
+              proposalRef: call.args.proposal_ref,
+              decision: call.args.decision,
+              trustedContext: req.trustedContext,
+              onConfirmed: async () => ({ committed: true }),
+            });
+          if (!res.ok) {
+            return {
+              tool: "respond_to_confirmation",
+              outcome: "rejected",
+              error_code: res.errorCode,
+              error_message: res.message,
+              data: {},
+              correlation_ref: req.trustedContext.executionRef,
+            };
+          }
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { status: res.status, confirmation_id: res.confirmationId },
+            correlation_ref: req.trustedContext.executionRef,
+          };
+        }
+        throw new Error(`Unexpected tool ${call.name}`);
+      },
+    ),
+  };
+}
+
+async function waitFor(fn: () => void, timeoutMs = 1_500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      fn();
+      return;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  throw lastErr;
+}
+
+describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trusts post-readback caller evidence", () => {
+  it("rejects (without consuming the proposal) a confirm decision whose only recorded utterance predates this confirmation's own readback, accepts once the caller genuinely speaks after it, and still invalidates on a real mid-readback barge-in", async () => {
+    const stack = createRealConfirmationStack();
+    const duplex = createFakeDuplexSession();
+    const sentFrames: Uint8Array[] = [];
+    const pbx: NativePbxAudioPort = {
+      sendAudio: (_sid, chunk, onTransmitted) => {
+        sentFrames.push(chunk);
+        onTransmitted?.();
+      },
+      flush: vi.fn(),
+    };
+
+    const capturedTrustedContexts: TrustedExecutionContext[] = [];
+    const wavRenderer = vi.fn(async () => makeValidAsteriskWav(320));
+    const pbxAudioPlayer = createPbxConfirmationReadbackAudioPlayer(
+      {
+        sendAudio: (sid, chunk, onTransmitted) =>
+          pbx.sendAudio(sid, chunk, onTransmitted),
+      },
+      wavRenderer,
+    );
+    const apiClient = buildApiClient(stack, capturedTrustedContexts);
+    const executeToolCall = createNativeToolCallExecutor(apiClient);
+    const playConfirmationReadback = createNativeConfirmationReadbackPlayer({
+      voiceApiClient: apiClient,
+      playAudio: pbxAudioPlayer,
+    });
+
+    const route = new NativeVoiceCallRoute({
+      sessionId: SESSION_ID,
+      scopeId: SCOPE_ID,
+      principalId: "native_voice_provider",
+      pbx,
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () => duplex.session,
+      executeToolCall: (toolCall, callId, signal, meta) =>
+        executeToolCall(SESSION_ID, toolCall, callId, signal, meta),
+      playConfirmationReadback: (result, signal, meta) =>
+        playConfirmationReadback(SESSION_ID, result, signal, meta),
+    });
+
+    // --- Step 1: caller says something ("好") well BEFORE any confirmation
+    // is even proposed -- e.g. confirming an unrelated earlier question.
+    route.handleInboundAudio(makeSpeechMuLawFrame());
+    route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+
+    // --- Step 2: present_confirmation is proposed and its readback plays to
+    // completion. The pre-existing stale utterance ref must never reach this
+    // confirmation's own evidence.
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_1",
+      itemId: "item_tool_1",
+      callId: "call_present_1",
+      proposal: {
+        name: "present_confirmation",
+        args: { proposal_ref: "prop_r03_1" },
+      },
+    });
+    await waitFor(() => {
+      expect(duplex.appendedEvents).toHaveLength(1);
+    });
+    expect(duplex.appendedEvents[0]).toMatchObject({
+      event_type: "confirmation_readback_completed",
+      public_projection: { completed: true },
+    });
+    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+    // --- Step 3: respond_to_confirmation(confirm) fires with NO new speech
+    // since the readback finished -- only that stale pre-readback utterance
+    // ever happened. Must be rejected, and the proposal must stay usable.
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_2",
+      itemId: "item_tool_2",
+      callId: "call_respond_stale",
+      proposal: {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      },
+    });
+    await waitFor(() => {
+      expect(duplex.submittedResults).toHaveLength(2);
+    });
+    // Worker-side: the readback-start reset already emptied the evidence
+    // list the stale pre-readback utterance would otherwise still be in.
+    expect(capturedTrustedContexts[1]?.sourceUtteranceRefs).toEqual([]);
+    expect(duplex.submittedResults[1]?.result).toMatchObject({
+      tool: "respond_to_confirmation",
+      outcome: "rejected",
+      error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+    });
+    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+    expect(stack.getProposal("prop_r03_1")?.status).toBe(
+      "awaiting_confirmation",
+    );
+
+    // API-side defense in depth: even if the worker's own hygiene somehow
+    // failed and replayed that exact stale ref straight at the service, the
+    // service's own `armedAtInputEpoch` gate independently rejects it too,
+    // without consuming the proposal.
+    const staleDirect =
+      await stack.confirmationService.respondToProposalConfirmation({
+        voiceSessionId: SESSION_ID,
+        proposalRef: "prop_r03_1",
+        decision: "confirm",
+        trustedContext: {
+          voiceSessionId: SESSION_ID,
+          resourceScopeId: SCOPE_ID,
+          routeProfileVersion: 1,
+          controlOwner: "ai",
+          leaseEpoch: 1,
+          sessionVersion: stack.getSessionState().sessionVersion,
+          providerConnectionGeneration: 1,
+          providerResponseId: "resp_stale",
+          providerCallId: "call_stale",
+          executionRef: "exec_stale",
+          sourceUtteranceRefs: ["utt_stale_pre_readback"],
+          inputEpoch: stack.getSessionState().inputEpoch,
+          lastProcessedInputSequence: 0,
+        },
+      });
+    expect(staleDirect).toMatchObject({
+      ok: false,
+      errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+    });
+    expect(stack.getProposal("prop_r03_1")?.status).toBe(
+      "awaiting_confirmation",
+    );
+    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+    // --- Step 4: the caller genuinely speaks ("好，照這樣") after the
+    // readback finished. Native speech_llm keeps the durable inputEpoch at 0.
+    route.handleInboundAudio(makeSpeechMuLawFrame());
+    duplex.emit({ kind: "input_speech_started", itemId: "item_caller_yes_1" });
+    expect(stack.getSessionState().inputEpoch).toBe(0);
+
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_3",
+      itemId: "item_tool_3",
+      callId: "call_respond_ok",
+      proposal: {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      },
+    });
+    await waitFor(() => {
+      expect(duplex.submittedResults).toHaveLength(3);
+    });
+    const finalRefs = capturedTrustedContexts[2]?.sourceUtteranceRefs ?? [];
+    expect(finalRefs).toEqual([`utt_${SESSION_ID}_2`]);
+    expect(duplex.submittedResults[2]?.result).toMatchObject({
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: { status: "accepted" },
+    });
+    expect(stack.getSessionState().confirmationState).toBe("consumed");
+
+    // --- Step 5: a NEW proposal (e.g. an address correction) is proposed and
+    // the caller genuinely barges in mid-readback -- the old confirmation
+    // mechanics (#3717) must still invalidate exactly as before.
+    stack.addProposal("prop_r03_2", {
+      authoritativeReadback: "確認改到新地址嗎？",
+    });
+    let resolvePlayAudio!: (ok: boolean) => void;
+    let capturedAudioSignal: AbortSignal | undefined;
+    const bargeInApiClient = buildApiClient(stack, capturedTrustedContexts);
+    const bargeInExecuteToolCall =
+      createNativeToolCallExecutor(bargeInApiClient);
+    const bargeInReadback = createNativeConfirmationReadbackPlayer({
+      voiceApiClient: bargeInApiClient,
+      playAudio: async (_input, signal, onTransmitted) => {
+        transmitReadback(onTransmitted);
+        capturedAudioSignal = signal;
+        return await new Promise<boolean>((resolve) => {
+          resolvePlayAudio = resolve;
+        });
+      },
+    });
+    const bargeInDuplex = createFakeDuplexSession();
+    const bargeInRoute = new NativeVoiceCallRoute({
+      sessionId: SESSION_ID,
+      scopeId: SCOPE_ID,
+      principalId: "native_voice_provider",
+      pbx,
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () => bargeInDuplex.session,
+      executeToolCall: (toolCall, callId, signal, meta) =>
+        bargeInExecuteToolCall(SESSION_ID, toolCall, callId, signal, meta),
+      playConfirmationReadback: (result, signal, meta) =>
+        bargeInReadback(SESSION_ID, result, signal, meta),
+    });
+
+    bargeInDuplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_4",
+      itemId: "item_tool_4",
+      callId: "call_present_2",
+      proposal: {
+        name: "present_confirmation",
+        args: { proposal_ref: "prop_r03_2" },
+      },
+    });
+    await waitFor(() => {
+      expect(capturedAudioSignal).toBeDefined();
+    });
+    expect(stack.getSessionState().confirmationState).toBe("readback_playing");
+
+    bargeInRoute.handleInboundAudio(makeSpeechMuLawFrame());
+    expect(capturedAudioSignal?.aborted).toBe(true);
+    resolvePlayAudio(true);
+
+    await waitFor(() => {
+      expect(bargeInDuplex.appendedEvents).toHaveLength(1);
+    });
+    expect(bargeInDuplex.appendedEvents[0]).toMatchObject({
+      event_type: "confirmation_readback_interrupted",
+      public_projection: { completed: false },
+    });
+    // Never armed: markConfirmationReadbackCompleted was never reached for
+    // the interrupted playback, so the slot stays exactly where #3717 left
+    // it -- never silently promoted to awaiting_answer/consumed.
+    expect(stack.getSessionState().confirmationState).toBe("readback_playing");
+
+    route.close();
+    bargeInRoute.close();
+  });
+
+  it.each([
+    "pre-readback onset, delayed transcript",
+    "mid-readback onset, delayed transcript",
+    "post-readback provider-only onset",
+    "post-readback transcript without onset",
+  ])(
+    "never trusts provider evidence without local non-echo caller speech: %s",
+    async (scenario) => {
+      const stack = createRealConfirmationStack();
+      const duplex = createFakeDuplexSession();
+      const pbx: NativePbxAudioPort = { sendAudio: vi.fn(), flush: vi.fn() };
+
+      let resolvePlayAudio!: (ok: boolean) => void;
+      const capturedTrustedContexts: TrustedExecutionContext[] = [];
+      const apiClient = buildApiClient(stack, capturedTrustedContexts);
+      const executeToolCall = createNativeToolCallExecutor(apiClient);
+      const playConfirmationReadback = createNativeConfirmationReadbackPlayer({
+        voiceApiClient: apiClient,
+        playAudio: async (_input, _signal, onTransmitted) => {
+          transmitReadback(onTransmitted);
+          return new Promise<boolean>((resolve) => {
+            resolvePlayAudio = resolve;
+          });
+        },
+      });
+
+      const route = new NativeVoiceCallRoute({
+        sessionId: SESSION_ID,
+        scopeId: SCOPE_ID,
+        principalId: "native_voice_provider",
+        pbx,
+        outputSampleRateHz: 8_000,
+        createDuplexSession: () => duplex.session,
+        executeToolCall: (toolCall, callId, signal, meta) =>
+          executeToolCall(SESSION_ID, toolCall, callId, signal, meta),
+        playConfirmationReadback: (result, signal, meta) =>
+          playConfirmationReadback(SESSION_ID, result, signal, meta),
+      });
+
+      if (scenario === "pre-readback onset, delayed transcript") {
+        duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+      }
+
+      duplex.emit({
+        kind: "tool_proposal",
+        responseId: "resp_1",
+        itemId: "item_tool_1",
+        callId: "call_present_echo",
+        proposal: {
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        },
+      });
+      await waitFor(() => expect(resolvePlayAudio).toBeDefined());
+
+      // A leaked acoustic echo of this route's OWN readback audio reaching the
+      // provider while it is still playing -- the provider reports it as if
+      // it were caller speech, with no echo signal attached at all.
+      if (scenario === "mid-readback onset, delayed transcript") {
+        duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+      }
+
+      resolvePlayAudio(true);
+      await waitFor(() => expect(duplex.appendedEvents).toHaveLength(1));
+      expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+      if (scenario === "post-readback provider-only onset") {
+        duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+      }
+      // Provider transcription is asynchronous: the earlier input item may
+      // finish transcribing only AFTER playback has completed. Arrival time
+      // cannot establish caller onset time or exclude readback echo.
+      duplex.emit({
+        kind: "input_transcript",
+        itemId: "item_echo_leak",
+        transcript: "好",
+      });
+
+      duplex.emit({
+        kind: "tool_proposal",
+        responseId: "resp_2",
+        itemId: "item_tool_2",
+        callId: "call_respond_echo",
+        proposal: {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        },
+      });
+      await waitFor(() => expect(duplex.submittedResults).toHaveLength(2));
+
+      // The echoed provider event must never have been recorded as evidence.
+      expect(capturedTrustedContexts[1]?.sourceUtteranceRefs).toEqual([]);
+      expect(duplex.submittedResults[1]?.result).toMatchObject({
+        tool: "respond_to_confirmation",
+        outcome: "rejected",
+        error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
+      expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+      route.close();
+    },
+  );
+
+  it("rejects a confirm decision against an awaiting_answer slot whose evidence.armedAtInputEpoch is missing or malformed (pre-rollout/legacy row), without consuming the proposal, even though sourceUtteranceRefs is non-empty and the session has no newer pending input", async () => {
+    const legacyCases: Array<{
+      label: string;
+      evidence: Record<string, unknown>;
+    }> = [
+      { label: "key entirely absent", evidence: {} },
+      { label: "negative epoch", evidence: { armedAtInputEpoch: -1 } },
+      { label: "fractional epoch", evidence: { armedAtInputEpoch: 0.5 } },
+      { label: "value is null", evidence: { armedAtInputEpoch: null } },
+      { label: "numeric string zero", evidence: { armedAtInputEpoch: "0" } },
+      { label: "numeric string one", evidence: { armedAtInputEpoch: "1" } },
+      {
+        label: "value is a non-numeric string",
+        evidence: { armedAtInputEpoch: "not-a-number" },
+      },
+    ];
+
+    for (const { evidence } of legacyCases) {
+      const stack = createRealConfirmationStack();
+      stack.seedLegacyAwaitingAnswerConfirmation("prop_r03_1", evidence);
+
+      const result =
+        await stack.confirmationService.respondToProposalConfirmation({
+          voiceSessionId: SESSION_ID,
+          proposalRef: "prop_r03_1",
+          decision: "confirm",
+          trustedContext: {
+            voiceSessionId: SESSION_ID,
+            resourceScopeId: SCOPE_ID,
+            routeProfileVersion: 1,
+            controlOwner: "ai",
+            leaseEpoch: 1,
+            sessionVersion: stack.getSessionState().sessionVersion,
+            providerConnectionGeneration: 1,
+            providerResponseId: "resp_legacy",
+            providerCallId: "call_legacy",
+            executionRef: "exec_legacy",
+            // Non-empty and at/after the session's own current input epoch,
+            // so this exercises the watermark gate specifically -- not the
+            // earlier "empty refs" or "newer input pending" checks.
+            sourceUtteranceRefs: ["item:item_caller_legacy"],
+            inputEpoch: stack.getSessionState().inputEpoch,
+            lastProcessedInputSequence: 0,
+          },
+        });
+
+      expect(result).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
+      expect(stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+      expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+    }
+  });
+
+  it.each(["reconnected", "late-frame"])(
+    "retires a prior playback reference on %s without consuming the proposal",
+    async (scenario) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      let previous: ((audio: Uint8Array) => void) | undefined;
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        async (_input, _signal, sent) => {
+          if (!previous) {
+            previous = sent;
+            transmitReadback(sent);
+          }
+          return true;
+        },
+      );
+      const present = async (expected: number) => {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(expected);
+      };
+      try {
+        await present(1);
+        expect(previous).toBeTypeOf("function");
+        bridge.speech();
+        bridge.silence();
+        if (scenario === "reconnected") {
+          bridge.emit({ kind: "reconnected", attempt: 1 });
+        } else {
+          await present(2);
+        }
+        transmitReadback(previous);
+        bridge.speech();
+        bridge.silence();
+        const response = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(response.outcome).toBe("rejected");
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it.each(["unchanged", "delayed", "attenuated"])(
+    "rejects %s carrier readback echo and then accepts a distinct caller through the bridge",
+    async (variant) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const sent: Uint8Array[] = [];
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_sid, chunk, onTransmitted) => {
+            sent.push(chunk.slice());
+            onTransmitted?.();
+          },
+        },
+        async () => makeValidAsteriskWav(320),
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        expect(bridge.events[0]?.event_type).toBe(
+          "confirmation_readback_completed",
+        );
+        expect(sent).toHaveLength(2);
+        // Take the reference from the real WAV -> carrier path. An offset of
+        // 37 samples forces the echo to straddle two transmitted frames.
+        const first = sent[0]!;
+        const echoed =
+          variant === "delayed"
+            ? Uint8Array.from([...first, ...sent[1]!]).slice(37, 197)
+            : variant === "attenuated"
+              ? pcm16ToMuLaw(
+                  muLawToPcm16(first).map((sample) => Math.round(sample / 2)),
+                )
+              : first;
+        if (variant !== "unchanged") expect(echoed).not.toEqual(first);
+        if (variant === "delayed") bridge.silence();
+        bridge.inbound(echoed);
+        bridge.silence();
+        expect(await respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(stack.getSessionState().confirmationState).toBe(
+          "awaiting_answer",
+        );
+
+        bridge.speech();
+        bridge.silence();
+        expect((await respond()).outcome).toBe("ok");
+        expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
+        expect(stack.getSessionState().confirmationState).toBe("consumed");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it("does not trust a local speech onset if the player acknowledges completion without a transmitted reference", async () => {
+    const stack = createRealConfirmationStack();
+    const contexts: TrustedExecutionContext[] = [];
+    let provideReference = false;
+    const bridge = createR03Bridge(
+      SESSION_ID,
+      buildApiClient(stack, contexts),
+      async (_input, _signal, onTransmitted) => {
+        if (provideReference) transmitReadback(onTransmitted);
+        return true;
+      },
+    );
+    const present = async () => {
+      const count = bridge.events.length;
+      await bridge.tool({
+        name: "present_confirmation",
+        args: { proposal_ref: "prop_r03_1" },
+      });
+      await bridge.played(count + 1);
+    };
+    const confirm = () => {
+      bridge.speech();
+      bridge.silence();
+      return bridge.tool({
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      });
+    };
+    try {
+      await present();
+      expect((await confirm()).outcome).toBe("rejected");
+      expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      expect(stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+      provideReference = true;
+      await present();
+      expect((await confirm()).outcome).toBe("ok");
+      expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
+    } finally {
+      bridge.close();
+    }
+  });
+
+  it.each([undefined, null, -1, 0.5, "0", "invalid"])(
+    "replays after invalid/legacy watermark %s and accepts fresh real caller speech at epoch zero",
+    async (watermark) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+      );
+      const present = async () => {
+        const count = bridge.events.length;
+        expect(
+          (
+            await bridge.tool({
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_r03_1" },
+            })
+          ).outcome,
+        ).toBe("ok");
+        await bridge.played(count + 1);
+      };
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await present();
+        bridge.speech();
+        bridge.silence();
+        stack.getConfirmations().at(-1)!.evidence =
+          watermark === undefined ? {} : { armedAtInputEpoch: watermark };
+        expect(await respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        await present();
+        expect((await respond()).outcome).toBe("rejected");
+        bridge.speech();
+        bridge.silence();
+        expect((await respond()).outcome).toBe("ok");
+        expect(contexts.at(-1)?.inputEpoch).toBe(0);
+        expect(
+          stack.getConfirmations().at(-1)?.evidence.armedAtInputEpoch,
+        ).toBe(0);
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it.each([
+    "absent",
+    "invalid",
+    "wrong-call",
+    "wrong-confirmation",
+    "old-seq",
+    "wrong-generation",
+    "echo",
+    "unbound-ref",
+    "future-epoch",
+  ])(
+    "rejects %s worker metadata and preserves the proposal for valid evidence",
+    async (failure) => {
+      const stack = createRealConfirmationStack();
+      const api = buildApiClient(stack, []);
+      const execute = api.executeToolCall;
+      let mutate = false;
+      api.executeToolCall = async (sid, token, req, signal) => {
+        if (mutate) {
+          const e = req.trustedContext.confirmationUtterance!;
+          if (failure === "absent")
+            delete req.trustedContext.confirmationUtterance;
+          if (failure === "invalid") e.startedAfterPlaybackSeq = Number.NaN;
+          if (failure === "wrong-call") e.callerLegId = "different-session";
+          if (failure === "wrong-confirmation")
+            e.confirmationId = "different-confirmation";
+          if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
+          if (failure === "wrong-generation") e.playbackGeneration += 1;
+          if (failure === "echo") e.echoFiltered = false;
+          if (failure === "unbound-ref")
+            e.sourceUtteranceRef = "never-observed";
+          if (failure === "future-epoch") req.trustedContext.inputEpoch += 1;
+        }
+        return execute(sid, token, req, signal);
+      };
+      const bridge = createR03Bridge(SESSION_ID, api);
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        bridge.speech();
+        bridge.silence();
+        mutate = true;
+        expect((await respond()).outcome).toBe("rejected");
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        mutate = false;
+        expect((await respond()).outcome).toBe("ok");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it("wires the same confirmation flow through the real attachNativeVoiceCallBridge production entry point (fake PBX source + fake duplex session), not just a direct NativeVoiceCallRoute construction", async () => {
+    const stack = createRealConfirmationStack();
+    const duplex = createFakeDuplexSession();
+    const capturedTrustedContexts: TrustedExecutionContext[] = [];
+    const wavRenderer = vi.fn(async () => makeValidAsteriskWav(320));
+    const apiClient = buildApiClient(stack, capturedTrustedContexts);
+    const executeToolCall = createNativeToolCallExecutor(apiClient);
+
+    class FakeBridgeSource extends EventEmitter implements NativePbxAudioPort {
+      sendAudio(
+        _sessionId: string,
+        _chunk: Uint8Array,
+        onTransmitted?: () => void,
+      ): void {
+        onTransmitted?.();
+      }
+      flush(): void {}
+    }
+    const source = new FakeBridgeSource();
+    const playConfirmationReadback = createNativeConfirmationReadbackPlayer({
+      voiceApiClient: apiClient,
+      playAudio: createPbxConfirmationReadbackAudioPlayer(source, wavRenderer),
+    });
+
+    const bridge = attachNativeVoiceCallBridge(
+      source as unknown as NativeVoiceCallBridgeSource,
+      {
+        decision: { enabled: true, reason: "" },
+        createDuplexSession: () => duplex.session,
+        executeToolCall: (sessionId, toolCall, callId, signal, meta) =>
+          executeToolCall(sessionId, toolCall, callId, signal, meta),
+        playConfirmationReadback: (sessionId, result, signal, meta) =>
+          playConfirmationReadback(sessionId, result, signal, meta),
+      },
+    );
+
+    source.emit("media.started", { sessionId: SESSION_ID, format: "ulaw" });
+    source.emit("media.ready", { sessionId: SESSION_ID });
+    source.emit("call.media_attached", { sessionId: SESSION_ID });
+    expect(bridge.get(SESSION_ID)).toBeDefined();
+
+    // Pre-readback stale utterance via the bridge's own audio.inbound path.
+    source.emit("audio.inbound", {
+      sessionId: SESSION_ID,
+      chunk: makeSpeechMuLawFrame(),
+    });
+
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_1",
+      itemId: "item_tool_1",
+      callId: "call_present_bridge",
+      proposal: {
+        name: "present_confirmation",
+        args: { proposal_ref: "prop_r03_1" },
+      },
+    });
+    await waitFor(() => expect(duplex.appendedEvents).toHaveLength(1));
+    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_2",
+      itemId: "item_tool_2",
+      callId: "call_respond_bridge_stale",
+      proposal: {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      },
+    });
+    await waitFor(() => expect(duplex.submittedResults).toHaveLength(2));
+    expect(duplex.submittedResults[1]?.result).toMatchObject({
+      tool: "respond_to_confirmation",
+      outcome: "rejected",
+      error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+    });
+
+    source.emit("audio.inbound", {
+      sessionId: SESSION_ID,
+      chunk: new Uint8Array(160).fill(0xff),
+    });
+    source.emit("audio.inbound", {
+      sessionId: SESSION_ID,
+      chunk: makeSpeechMuLawFrame(),
+    });
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_3",
+      itemId: "item_tool_3",
+      callId: "call_respond_bridge_fresh",
+      proposal: {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      },
+    });
+    await waitFor(() => expect(duplex.submittedResults).toHaveLength(3));
+    expect(duplex.submittedResults[2]?.result.outcome).toBe("ok");
+    expect(stack.getSessionState().inputEpoch).toBe(0);
+    bridge.close();
+  });
+});
