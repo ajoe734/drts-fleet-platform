@@ -29,62 +29,10 @@ import {
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
-/**
- * VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210 (R03 F02 reopened):
- * `respondToProposalConfirmation`'s "confirm" branch only required
- * `sourceUtteranceRefs` to be non-empty, never that the evidence actually
- * started AFTER this confirmation's own readback finished playing, and the
- * worker's own rolling last-8 `recentCallerUtteranceRefs` cache was never
- * cleared at a readback boundary -- so a stale pre-readback utterance (e.g.
- * an unrelated earlier "好") could arm a LATER, unrelated proposal.
- *
- * Base SHA for this gap (line numbers may have moved):
- * 2cbc33560966 -- `apps/api/src/modules/voice-booking/voice-confirmation.service.ts`
- * (`respondToProposalConfirmation`'s confirm branch only checked
- * `sourceUtteranceRefs.length === 0`) and
- * `apps/voice-media-worker/src/server/native-voice-route.ts`
- * (`recentCallerUtteranceRefs`/`recordCallerUtteranceRef`, never reset at a
- * readback boundary, and the provider's own unfiltered
- * `input_speech_started`/`input_transcript` handlers always recorded into it
- * regardless of whether this route's own confirmation-readback audio was
- * currently playing).
- *
- * This suite proves, through the REAL production callers
- * (`NativeVoiceCallRoute`/`attachNativeVoiceCallBridge` +
- * `createNativeToolCallExecutor` from `native-confirmation-wiring.ts`, and
- * the REAL `VoiceConfirmationService.presentProposalConfirmation` /
- * `markProposalReadbackCompleted` / `respondToProposalConfirmation`, never
- * mocked), that:
- *  - an utterance recorded before a confirmation's readback starts can never
- *    arm that confirmation (worker-side reset) and, even if it somehow still
- *    reached the API, the API itself independently rejects it and does not
- *    consume the proposal (API-side `armedAtInputEpoch` gate);
- *  - an utterance that genuinely starts after readback finishes correctly
- *    arms and accepts the confirmation;
- *  - a genuine barge-in mid-readback invalidates the old confirmation,
- *    exactly as before (#3717 confirmation playback/fail-closed behavior is
- *    untouched);
- *  - the provider's own unfiltered `input_speech_started` firing WHILE this
- *    route's own readback audio is playing (a plausible acoustic-echo
- *    report, since that path carries no echo signal of its own) is never
- *    forwarded as confirmation evidence.
- *
- * The only test-side double is the raw Postgres `tx.query` executor
- * `VoiceConfirmationService` issues SQL through (`createRealConfirmationStack`
- * below) -- an in-memory simulation of exactly the statements this service
- * emits, including the one new statement this task adds (the
- * `evidence = COALESCE(evidence, '{}'::jsonb) || jsonb_build_object(
- * 'armedAtInputEpoch', (SELECT input_epoch FROM voice.session ...))`
- * assignment inside `markProposalReadbackCompleted`) -- never a stand-in for
- * the confirmation/evidence logic itself, which always runs for real inside
- * `VoiceConfirmationService`. `sessionState.inputEpoch` is advanced by this
- * suite's own `bumpInputEpoch()` test helper at the exact instant each
- * scenario script says the caller produced a genuine new utterance --
- * standing in for the real, separately-owned `VoiceCallTurnCoordinator` /
- * `resolveInput` durable speech-start watermark
- * (`apps/voice-media-worker/src/server/voice-api-client.ts`'s own doc:
- * "durably advances the speech-start `inputEpoch`") that this worker-level
- * unit test does not re-implement end to end.
+/** Worker playback-evidence regressions. External PBX/provider and the raw
+ * repository boundary are doubled here; authoritative domain/repository/PG
+ * acceptance runs in r03-confirm-utterance-evidence.integration.test.ts.
+ * Production speech_llm is intentionally modelled with inputEpoch fixed at 0.
  */
 
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
@@ -246,7 +194,7 @@ function createRealConfirmationStack() {
     conversationMode: "active" as const,
     leaseEpoch: 1,
     sessionVersion: 3,
-    inputEpoch: 1,
+    inputEpoch: 0,
     lastAppliedControlSequence: 0,
     pendingInput: false,
     confirmationState: "none",
@@ -440,16 +388,6 @@ function createRealConfirmationStack() {
     getProposal: (ref: string) => proposals.get(ref),
     addProposal: seedProposal,
     getConfirmations: () => confirmations,
-    /** Stands in for the durable speech-start watermark a genuine verified
-     * caller utterance would advance via the (separately owned, not
-     * re-implemented here) `VoiceCallTurnCoordinator`/`resolveInput` path --
-     * see this file's own top-of-file doc. */
-    bumpInputEpoch: () => {
-      sessionState = {
-        ...sessionState,
-        inputEpoch: sessionState.inputEpoch + 1,
-      };
-    },
     /** Directly injects an `awaiting_answer` confirmation row whose
      * `evidence` never went through `markProposalReadbackCompleted`'s own
      * `armedAtInputEpoch` write -- standing in for a pre-rollout/legacy row
@@ -731,11 +669,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
     // --- Step 4: the caller genuinely speaks ("好，照這樣") after the
-    // readback finished. `bumpInputEpoch()` stands in for the durable
-    // speech-start watermark this exact utterance would advance for real.
+    // readback finished. Native speech_llm keeps the durable inputEpoch at 0.
     route.handleInboundAudio(makeSpeechMuLawFrame());
     duplex.emit({ kind: "input_speech_started", itemId: "item_caller_yes_1" });
-    stack.bumpInputEpoch();
+    expect(stack.getSessionState().inputEpoch).toBe(0);
 
     duplex.emit({
       kind: "tool_proposal",

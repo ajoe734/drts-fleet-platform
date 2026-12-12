@@ -134,6 +134,7 @@ export function createNativeToolCallExecutor(
           sourceUtteranceRefs: meta?.sourceUtteranceRefs
             ? [...meta.sourceUtteranceRefs]
             : [],
+          confirmationUtterance: meta?.confirmationUtterance,
           providerConnectionGeneration: meta?.playbackGeneration ?? 1,
           providerCallId: callId,
         }),

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   VOICE_AGENT_TOOL_REGISTRY,
   type VoiceToolExecutionResult,
+  type NativeConfirmationUtterance,
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
@@ -76,6 +77,7 @@ export interface NativePbxAudioPort {
 
 export interface NativeVoiceToolCallMeta {
   readonly sourceUtteranceRefs: readonly string[];
+  readonly confirmationUtterance?: NativeConfirmationUtterance;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -242,6 +244,8 @@ export class NativeVoiceCallRoute {
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
+  private completedReadback: { confirmationId: string; sequence: number; generation: number } | undefined;
+  private confirmationUtterance: NativeConfirmationUtterance | undefined;
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
@@ -847,6 +851,19 @@ export class NativeVoiceCallRoute {
       this.recentCallerUtteranceRefs.splice(existingIndex, 1);
     }
     this.recentCallerUtteranceRefs.push(trimmed);
+    // This method is called only for the admitted caller leg's local VAD
+    // onset (speechCandidate && !likelyEcho), never a provider transcript.
+    const readback = this.completedReadback;
+    if (readback && !this.suppressProviderAudioForReadback) {
+      this.confirmationUtterance = {
+        sourceUtteranceRef: trimmed,
+        callerLegId: this.options.sessionId,
+        confirmationId: readback.confirmationId,
+        startedAfterPlaybackSeq: readback.sequence,
+        playbackGeneration: readback.generation,
+        echoFiltered: true,
+      };
+    }
     if (this.recentCallerUtteranceRefs.length > 8) {
       this.recentCallerUtteranceRefs.splice(
         0,
@@ -878,6 +895,7 @@ export class NativeVoiceCallRoute {
       const signal = AbortSignal.timeout(10_000);
       const toolMeta: NativeVoiceToolCallMeta = {
         sourceUtteranceRefs: [...this.recentCallerUtteranceRefs],
+        ...(this.confirmationUtterance ? { confirmationUtterance: { ...this.confirmationUtterance } } : {}),
         playbackGeneration: this.fence.getGeneration(),
         playbackSequence: this.readbackPlaybackSeq,
       };
@@ -917,6 +935,8 @@ export class NativeVoiceCallRoute {
         // readback (see below), so clearing here never discards evidence a
         // later, still-live proposal would need.
         this.recentCallerUtteranceRefs.length = 0;
+        this.confirmationUtterance = undefined;
+        this.completedReadback = undefined;
         const readbackSequence = ++this.readbackPlaybackSeq;
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
@@ -958,6 +978,11 @@ export class NativeVoiceCallRoute {
           // branch's own fresh utterance ref must survive for the next
           // proposal to use.
           this.recentCallerUtteranceRefs.length = 0;
+          this.confirmationUtterance = undefined;
+          const confirmationId = result.data.confirmation_id;
+          if (typeof confirmationId === "string" && confirmationId.length > 0) {
+            this.completedReadback = { confirmationId, sequence: readbackSequence, generation: readbackGeneration };
+          }
         }
         try {
           this.duplexSession.appendApplicationEvent?.({

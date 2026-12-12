@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
+  nativeConfirmationUtteranceSchema,
   bookingRequirementsSchema,
   voiceToolErrorCodeSchema,
   type BookingQualification,
@@ -982,23 +983,9 @@ export class VoiceConfirmationService {
     playbackGeneration: number;
   }): Promise<boolean> {
     return this.repository.withTransaction(async (tx) => {
-      // R03 F02: records, inside the existing free-form `evidence` jsonb
-      // column (never otherwise read by this `speech_llm` flow -- it is only
-      // ever written at `presentProposalConfirmation`'s own proposal-snapshot
-      // creation, so merging a new key here cannot collide with anything),
-      // the session's own durable, echo-filtered speech-start watermark
-      // (`voice.session.input_epoch`, advanced only by a verified local-VAD
-      // non-echo utterance via `beginDialogueInput` -- never by the
-      // provider's own unfiltered `input_speech_started`/`input_transcript`
-      // events) AT THE INSTANT this confirmation slot actually becomes armed.
-      // `respondToProposalConfirmation` below then requires a STRICTLY newer
-      // epoch than this `armedAtInputEpoch` before trusting a `confirm`
-      // decision -- i.e. at least one genuine caller utterance must have
-      // started after this exact readback finished playing. This production
-      // code path is the ONLY place that ever sets `state = 'awaiting_answer'`
-      // (`respondToProposalConfirmation` cannot reach its own confirm branch
-      // otherwise), so `armedAtInputEpoch` is always present for any row a
-      // real confirm decision can ever observe in that state.
+      // Preserve the rollout watermark, including a genuine inputEpoch=0.
+      // Native speech confirmation uses the worker's local-VAD playback
+      // boundary below: production speech_llm need not advance input_epoch.
       const updated = await tx.query(
         `UPDATE voice.confirmation
          SET state = 'awaiting_answer',
@@ -1236,7 +1223,7 @@ export class VoiceConfirmationService {
       }
       if (
         session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
+        input.trustedContext.inputEpoch !== session.inputEpoch
       ) {
         return {
           ok: false,
@@ -1244,55 +1231,32 @@ export class VoiceConfirmationService {
           message: "A newer caller utterance arrived before confirmation.",
         };
       }
-      // R03 F02: `sourceUtteranceRefs` being non-empty only proves SOME
-      // caller utterance was recorded recently -- the worker's own rolling
-      // "last 8" cache does not get cleared by readback timing on its own,
-      // so a stale pre-readback utterance (e.g. an unrelated earlier "好")
-      // could otherwise satisfy the check above even when the caller said
-      // nothing at all after this confirmation's readback finished playing.
-      // `armedAtInputEpoch` was written into `evidence` by
-      // `markProposalReadbackCompleted`, snapshotting the session's own
-      // speech-start watermark AT THE MOMENT this slot became armed;
-      // requiring it to have since advanced proves at least one genuine,
-      // echo-filtered caller utterance started strictly after that boundary
-      // -- the provider's own unfiltered `input_speech_started`/
-      // `input_transcript` events never advance this watermark (only the
-      // worker's local-VAD-gated `beginDialogueInput` path does), so a
-      // provider-reported "speech" during readback playback can never
-      // satisfy this check either, without this service ever needing to
-      // trust a caller-declared `echoFiltered` flag. This is FAIL-CLOSED by
-      // design: a slot without a non-negative integer `armedAtInputEpoch`
-      // -- e.g. a confirmation that reached `awaiting_answer`
-      // under pre-rollout code that never wrote this key, or any other
-      // malformed/legacy row -- is rejected rather than falling back to the
-      // weaker "non-empty `sourceUtteranceRefs`" check above; such a slot
-      // cannot be trusted to have a post-readback watermark at all, and the
-      // caller must obtain a fresh, properly-armed confirmation (a new
-      // `present_confirmation` readback) before a `confirm` decision can be
-      // accepted.
-      const armedAtInputEpochRaw =
-        active.evidence && typeof active.evidence === "object"
-          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
-          : undefined;
-      // Only a genuine JSON number (how a real jsonb-written watermark always
-      // decodes) is accepted -- `null` (e.g. a NULL `voice.session.input_epoch`
-      // at write time), a string, or the key being absent entirely are all
-      // treated as malformed/missing rather than coerced via `Number(...)`,
-      // which would otherwise turn `null` into a trusted `0`.
-      const hasValidWatermark =
-        typeof armedAtInputEpochRaw === "number" &&
-        Number.isSafeInteger(armedAtInputEpochRaw) &&
-        armedAtInputEpochRaw >= 0;
+      // R03 F02: epoch is a concurrency fence, not proof of speech onset.
+      // Only the authenticated worker can attest local non-echo caller speech
+      // after this exact completed playback. The gateway strips model args
+      // from trustedContext; missing/legacy metadata must be replayed.
+      const armedAtInputEpoch = active.evidence?.armedAtInputEpoch;
+      const evidence = nativeConfirmationUtteranceSchema.safeParse(
+        input.trustedContext.confirmationUtterance,
+      );
       if (
-        !hasValidWatermark ||
-        input.trustedContext.inputEpoch <= armedAtInputEpochRaw
+        typeof armedAtInputEpoch !== "number" ||
+        !Number.isSafeInteger(armedAtInputEpoch) ||
+        armedAtInputEpoch < 0 ||
+        armedAtInputEpoch > session.inputEpoch ||
+        !evidence.success ||
+        evidence.data.echoFiltered !== true ||
+        evidence.data.callerLegId !== input.voiceSessionId ||
+        input.trustedContext.voiceSessionId !== input.voiceSessionId ||
+        evidence.data.confirmationId !== active.confirmationId ||
+        !input.trustedContext.sourceUtteranceRefs.includes(evidence.data.sourceUtteranceRef) ||
+        evidence.data.startedAfterPlaybackSeq !== active.armedAfterPlaybackSeq ||
+        evidence.data.playbackGeneration !== active.playbackGeneration
       ) {
         return {
           ok: false,
           errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message: hasValidWatermark
-            ? "Caller utterance started before authoritative readback completed."
-            : "Readback-completion watermark is missing or invalid; replay the confirmation summary before accepting.",
+          message: "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
         };
       }
 

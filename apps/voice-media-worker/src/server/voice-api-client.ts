@@ -94,6 +94,7 @@ export function buildTrustedExecutionContext(input: {
   inputEpoch?: number;
   lastProcessedInputSequence?: number;
   sourceUtteranceRefs?: string[];
+  confirmationUtterance?: TrustedExecutionContext["confirmationUtterance"];
   providerConnectionGeneration?: number;
 }): TrustedExecutionContext {
   return {
@@ -109,6 +110,7 @@ export function buildTrustedExecutionContext(input: {
     providerCallId: input.providerCallId,
     executionRef: input.executionRef ?? `exec_${input.providerCallId}`,
     sourceUtteranceRefs: input.sourceUtteranceRefs ?? [],
+    ...(input.confirmationUtterance ? { confirmationUtterance: { ...input.confirmationUtterance } } : {}),
     inputEpoch: input.inputEpoch ?? 0,
     lastProcessedInputSequence: input.lastProcessedInputSequence ?? 0,
   };

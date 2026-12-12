@@ -1012,6 +1012,19 @@ export function buildProviderToolCatalog(options?: {
   });
 }
 
+/** Authenticated media-worker metadata; never populated from model tool args.
+ * The caller leg is the worker's admitted voiceSessionId. Playback identity
+ * prevents a ref from authorizing a later readback or a reconnected route. */
+export const nativeConfirmationUtteranceSchema = z.object({
+  sourceUtteranceRef: opaqueRef,
+  callerLegId: opaqueRef,
+  confirmationId: opaqueRef,
+  startedAfterPlaybackSeq: z.number().int().positive().safe(),
+  playbackGeneration: z.number().int().nonnegative().safe(),
+  echoFiltered: z.boolean(),
+}).strict();
+export type NativeConfirmationUtterance = z.infer<typeof nativeConfirmationUtteranceSchema>;
+
 export const trustedExecutionContextSchema = z
   .object({
     voiceSessionId: opaqueRef,
@@ -1026,6 +1039,7 @@ export const trustedExecutionContextSchema = z
     providerCallId: opaqueRef,
     executionRef: opaqueRef,
     sourceUtteranceRefs: z.array(opaqueRef).max(64),
+    confirmationUtterance: nativeConfirmationUtteranceSchema.optional(),
     inputEpoch: z.number().int().nonnegative(),
     lastProcessedInputSequence: z.number().int().nonnegative(),
     confirmationEvidenceRef: opaqueRef.optional(),
