@@ -56,6 +56,21 @@ function formatByteSizeLimit(bytes: number): string {
   return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} MiB`;
 }
 
+// The API serializes every response with snake_case keys (SnakeCaseInterceptor),
+// so a response body read off the wire must be camelized before use, same as
+// the shared fleetDocumentRequest helper does.
+function camelizeWireValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(camelizeWireValue);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+        camelizeWireValue(item),
+      ]),
+    );
+  return value;
+}
+
 // The upload-url intent request uses a bespoke fetch (instead of the shared
 // fleetDocumentRequest helper) solely because fleetDocumentRequest discards
 // error.details, and CASE_ATTACHMENT_TOO_LARGE's details.maxSize is the only
@@ -76,7 +91,9 @@ async function createCaseAttachmentUploadIntent(
     ),
     { method: "POST", headers, body: JSON.stringify(metadata) },
   );
-  const payload = (await response.json().catch(() => null)) as {
+  const payload = camelizeWireValue(
+    await response.json().catch(() => null),
+  ) as {
     data?: FleetDocumentUploadIntent & {
       attachmentId: string;
       objectKey: string;

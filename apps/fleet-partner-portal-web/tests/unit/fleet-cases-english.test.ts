@@ -926,6 +926,135 @@ describe("case-reply-composer maps a real attachment-upload error.code to a bili
   );
 });
 
+// Gap 3 (Codex reopen on candidate 9da11198): a legitimate upload's
+// upload-url response is read directly off the wire without translating the
+// API's snake_case fields (upload_url/attachment_id/object_key -- the real
+// SnakeCaseInterceptor serializes every API response this way) into the
+// camelCase fields the rest of the composer/putFleetDocument/confirm flow
+// expects, so intent.uploadUrl was undefined and a valid upload could never
+// complete in either locale. This drives the real uploadAttachment path
+// (executeStagedFleetUpload + putFleetDocument, not mocked) via a real
+// <input type="file"> change event, faking only the three real fetch calls
+// (upload-url POST, content PUT, confirm POST) at the network boundary with
+// the same snake_case shape the live API actually returns.
+describe("case-reply-composer completes a real attachment upload end-to-end with the API's snake_case response", () => {
+  const composerLoad = createComposerLoader({ realUpload: true });
+  const { LanguageProvider } = composerLoad<typeof import("../../lib/i18n")>(
+    resolve(appRoot, "lib/i18n.tsx"),
+  );
+  const { CaseReplyComposer } = composerLoad<
+    typeof import("../../app/cases/[caseId]/case-reply-composer")
+  >(resolve(appRoot, "app/cases/[caseId]/case-reply-composer.tsx"));
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    cleanup();
+    global.fetch = originalFetch;
+  });
+
+  function mockSuccessfulUpload(caseId: string) {
+    const objectKey = `fleet-partner/fleet-unit-test/cases/${caseId}/att-upload-1-proof.pdf`;
+    const uploadUrl = `/api/fleet-partner/cases/${caseId}/attachments/content?objectKey=${encodeURIComponent(objectKey)}`;
+    return vi.fn((url: unknown) => {
+      const href = String(url);
+      if (href.includes("/attachments/upload-url")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: {
+                attachment_id: "att-upload-1",
+                object_key: objectKey,
+                upload_url: uploadUrl,
+                expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+                method: "PUT",
+                headers: { "content-type": "application/octet-stream" },
+              },
+            }),
+            { status: 201 },
+          ),
+        );
+      }
+      if (href.includes("/attachments/content")) {
+        return Promise.resolve(new Response(null, { status: 200 }));
+      }
+      if (href.endsWith("/attachments/confirm")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: {
+                attachment_id: "att-upload-1",
+                object_key: objectKey,
+                case_id: caseId,
+                fleet_partner_id: "fleet-unit-test",
+                name: "proof.pdf",
+                size: "3 B",
+                file_size: 3,
+                content_type: "application/pdf",
+                state: "done",
+                pct: 100,
+                uploaded_at: new Date().toISOString(),
+                uploaded_by: "demo-user",
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: {} }), { status: 200 }),
+      );
+    });
+  }
+
+  it.each(["en", "zh"] as const)(
+    "%s locale uploads a legitimate file through upload-url -> PUT -> confirm instead of failing generically",
+    async (locale) => {
+      const caseDetail = liveCase();
+      const fetchMock = mockSuccessfulUpload(caseDetail.id);
+      global.fetch = fetchMock;
+
+      render(
+        React.createElement(LanguageProvider, {
+          defaultLocale: locale,
+          children: React.createElement(CaseReplyComposer, {
+            caseDetail: caseDetail as any,
+            initialAttachments: [],
+          }),
+        }),
+      );
+
+      const file = new File([new Uint8Array([1, 2, 3])], "proof.pdf", {
+        type: "application/pdf",
+      });
+      fireEvent.change(
+        screen.getByLabelText(t("supply.table.fileName", locale)),
+        { target: { files: [file] } },
+      );
+
+      expect(
+        await screen.findByText(t("cases.reply.attachmentStateDone", locale)),
+      ).toBeTruthy();
+      expect(
+        screen.queryByText(t("cases.reply.attachmentError.unknown", locale)),
+      ).toBeNull();
+      expect(
+        screen.queryByText(t("cases.reply.attachmentStateFailed", locale)),
+      ).toBeNull();
+
+      const calledUrls = fetchMock.mock.calls.map(([url]) => String(url));
+      expect(calledUrls.some((u) => u.includes("/attachments/upload-url"))).toBe(
+        true,
+      );
+      expect(calledUrls.some((u) => u.includes("/attachments/content"))).toBe(
+        true,
+      );
+      expect(calledUrls.some((u) => u.endsWith("/attachments/confirm"))).toBe(
+        true,
+      );
+    },
+  );
+});
+
 describe.skipIf(!hasBaseShaHistory)(
   "regression: these pages were locale-blind at base SHA " + BASE_SHA,
   () => {
