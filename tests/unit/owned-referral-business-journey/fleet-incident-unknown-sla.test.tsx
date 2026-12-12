@@ -12,10 +12,15 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import * as canvas from "../../../packages/ui-web/src/index";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { ComplaintController } from "../../../apps/api/src/modules/complaint/complaint.controller";
+import { ComplaintService } from "../../../apps/api/src/modules/complaint/complaint.service";
 import { DriverSosRepository } from "../../../apps/api/src/modules/driver-sos/driver-sos.repository";
 import { DriverSosService } from "../../../apps/api/src/modules/driver-sos/driver-sos.service";
+import { FleetPartnerCaseService } from "../../../apps/api/src/modules/fleet-partner/fleet-partner-case.service";
 import { IncidentRepository } from "../../../apps/api/src/modules/incident/incident.repository";
 import { IncidentService } from "../../../apps/api/src/modules/incident/incident.service";
+import { fleetStorageFixture } from "../helpers/fleet-document-fixture";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 import { actualOriginalFlow } from "./fleet-incident-test-fixture";
 
@@ -58,9 +63,11 @@ afterEach(() => {
 async function actualUi(
   persisted?: Awaited<ReturnType<typeof actualOriginalFlow>>,
   persistedCaseId?: string,
+  caseReader?: FleetPartnerCaseService,
 ) {
   const flow = persisted ?? (await actualOriginalFlow());
-  const fleet = persisted ? flow.makeReplica().fleet : flow.fleet;
+  const fleet =
+    caseReader ?? (persisted ? flow.makeReplica().fleet : flow.fleet);
   const caseId = persistedCaseId ?? flow.created.incidentId;
   const appRoot = resolve("apps/fleet-partner-portal-web");
   let locale: "en" | "zh" = "en";
@@ -211,121 +218,291 @@ describe("C067 original Incident actual Fleet UI readback", () => {
     }
   });
 
-  it("switches locale for a persisted Driver SOS creation note and exports the original timeline", async () => {
+  it.each([
+    ["default SOS description", undefined],
+    [
+      "manual description resembling a default",
+      "Driver SOS SOS-20261029000000-ABC123 submitted from the driver app.",
+    ],
+  ])(
+    "switches locale for %s and exports the original case",
+    async (_label, description) => {
+      const flow = await actualOriginalFlow({ durable: true });
+      const database = flow.db.database() as NonNullable<
+        ConstructorParameters<typeof DriverSosRepository>[0]
+      >;
+      const audit = flow.auditIO as unknown as ConstructorParameters<
+        typeof DriverSosService
+      >[0];
+      const incidents = new IncidentService(
+        audit,
+        new IncidentRepository(database),
+      );
+      await incidents.onModuleInit();
+      const sos = new DriverSosService(
+        audit,
+        incidents,
+        new DriverSosRepository(database),
+      );
+      const driverId = "unit-original-driver-C067";
+      const { event } = await sos.submitSosEvent(
+        {
+          clientEventId: "11111111-1111-4111-8111-111111111111",
+          eventType: "security_incident",
+          severity: "major",
+          description,
+          originalTriggeredAt: "2026-10-29T00:00:00.000Z",
+          offlineAtTrigger: true,
+        },
+        {
+          authMode: "bootstrap_headers",
+          realm: "driver",
+          actorType: "driver_user",
+          actorId: driverId,
+          tenantId: null,
+          roleFamilies: ["driver"],
+          roles: ["driver_user"],
+          scopes: ["incident:write"],
+          requestId: null,
+        },
+      );
+      const caseId = event.incidentId;
+      const originalDescription =
+        description ??
+        `Driver SOS ${event.eventNo} submitted from the driver app.`;
+      expect(caseId).not.toBe(flow.created.incidentId);
+      const h = await actualUi(flow, caseId);
+      const timeline = await h.fleet.getCaseTimeline(
+        "unit-original-fleet-C067",
+        caseId,
+      );
+      const detail = await h.fleet.getCaseDetail(
+        "unit-original-fleet-C067",
+        caseId,
+      );
+      expect(detail.caseDetail).toMatchObject({ desc: originalDescription });
+      const raw = `Correlated from driver SOS event ${event.eventNo}.`;
+      expect(timeline).toEqual([
+        {
+          entryId: expect.any(String),
+          caseId,
+          at: event.createdAt,
+          tone: "warn",
+          t: "incident_created",
+          actor: driverId,
+          actorRealm: "unknown",
+          body: raw,
+        },
+      ]);
+
+      const createObjectURL = vi.fn<(blob: Blob) => string>(
+        () => "blob:sos-case",
+      );
+      vi.stubGlobal(
+        "URL",
+        class extends URL {
+          static createObjectURL = createObjectURL;
+          static revokeObjectURL = vi.fn();
+        },
+      );
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+        () => {},
+      );
+
+      for (const [locale, title, body, exportLabel] of [
+        ["en", "Incident created", raw, "Export case (JSON)"],
+        [
+          "zh",
+          "事故已建立",
+          `此事故關聯至司機 SOS 事件 ${event.eventNo}。`,
+          "匯出案件（JSON）",
+        ],
+      ] as const) {
+        h.setLocale(locale);
+        const page = await h.page({ params: Promise.resolve({ caseId }) });
+        await act(async () => {
+          h.wrap(page);
+        });
+        const subtitle =
+          locale === "en"
+            ? `Safety · ${originalDescription}`
+            : `安全 · ${description ?? `司機已透過司機 App 送出 SOS ${event.eventNo}。`}`;
+        expect(screen.getByText(subtitle)).toBeTruthy();
+        const row = within(
+          screen.getByText(title, { exact: true }).closest("li")!,
+        );
+        expect(row.getByText(body, { exact: true })).toBeTruthy();
+
+        vi.useFakeTimers();
+        fireEvent.click(screen.getByRole("button", { name: exportLabel }));
+        vi.runOnlyPendingTimers();
+        vi.useRealTimers();
+        const blob = createObjectURL.mock.lastCall?.[0];
+        expect(blob).toBeInstanceOf(Blob);
+        const content = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = reject;
+          reader.readAsText(blob!);
+        });
+        expect(JSON.parse(content)).toEqual({
+          exportedAt: expect.any(String),
+          caseDetail: expect.objectContaining({
+            id: caseId,
+            desc: originalDescription,
+          }),
+          timeline,
+          attachments: [],
+        });
+        createObjectURL.mockClear();
+        cleanup();
+      }
+    },
+  );
+
+  it("switches locale for a persisted dispatch handoff with or without operator notes", async () => {
     const flow = await actualOriginalFlow({ durable: true });
     const database = flow.db.database() as NonNullable<
-      ConstructorParameters<typeof DriverSosRepository>[0]
+      ConstructorParameters<typeof IncidentRepository>[0]
     >;
     const audit = flow.auditIO as unknown as ConstructorParameters<
-      typeof DriverSosService
+      typeof IncidentService
     >[0];
     const incidents = new IncidentService(
       audit,
       new IncidentRepository(database),
     );
     await incidents.onModuleInit();
-    const sos = new DriverSosService(
-      audit,
-      incidents,
-      new DriverSosRepository(database),
-    );
-    const driverId = "unit-original-driver-C067";
-    const description =
-      "Correlated from driver SOS event SOS-20261029000000-ABC123.";
-    const { event } = await sos.submitSosEvent(
-      {
-        clientEventId: "11111111-1111-4111-8111-111111111111",
-        eventType: "security_incident",
-        severity: "major",
-        description,
-        originalTriggeredAt: "2026-10-29T00:00:00.000Z",
-        offlineAtTrigger: true,
-      },
-      {
-        authMode: "bootstrap_headers",
-        realm: "driver",
-        actorType: "driver_user",
-        actorId: driverId,
-        tenantId: null,
-        roleFamilies: ["driver"],
-        roles: ["driver_user"],
-        scopes: ["incident:write"],
-        requestId: null,
-      },
-    );
-    const caseId = event.incidentId;
-    expect(caseId).not.toBe(flow.created.incidentId);
-    const h = await actualUi(flow, caseId);
-    const timeline = await h.fleet.getCaseTimeline(
-      "unit-original-fleet-C067",
-      caseId,
-    );
-    const raw = `Correlated from driver SOS event ${event.eventNo}.`;
-    expect(timeline).toEqual([
-      {
-        entryId: expect.any(String),
-        caseId,
-        at: event.createdAt,
-        tone: "warn",
-        t: "incident_created",
-        actor: driverId,
-        actorRealm: "unknown",
-        body: raw,
-      },
-    ]);
+    const orderId = "unit-original-order-C067";
+    const exceptionReasonCode = "vehicle_unavailable";
+    const operatorNote = `Van unavailable (wheel repair): use the next vehicle on order ${orderId}: confirm.`;
+    const command = {
+      orderId,
+      exceptionReasonCode,
+      severity: "medium" as const,
+      reportedBy: "ops-dispatch",
+    };
+    const annotated = incidents.createFromDispatchException({
+      ...command,
+      exceptionNote: operatorNote,
+    });
+    const unannotated = incidents.createFromDispatchException(command);
+    const manual = await incidents.createIncidentForCommit({
+      title: "Manual incident",
+      description: annotated.description,
+      category: "operational",
+      severity: "medium",
+      reportedBy: command.reportedBy,
+      relatedOrderId: orderId,
+    });
 
-    const createObjectURL = vi.fn<(blob: Blob) => string>(
-      () => "blob:sos-case",
-    );
-    vi.stubGlobal(
-      "URL",
-      class extends URL {
-        static createObjectURL = createObjectURL;
-        static revokeObjectURL = vi.fn();
-      },
-    );
-    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-
-    for (const [locale, title, body, exportLabel] of [
-      ["en", "Incident created", raw, "Export case (JSON)"],
+    for (const [incident, displayZh] of [
       [
-        "zh",
-        "事故已建立",
-        `此事故關聯至司機 SOS 事件 ${event.eventNo}。`,
-        "匯出案件（JSON）",
+        annotated,
+        `訂單 ${orderId} 的派遣異常（${exceptionReasonCode}）：${operatorNote}`,
       ],
+      [
+        unannotated,
+        `已將訂單 ${orderId} 的派遣異常（${exceptionReasonCode}）升級為事故。`,
+      ],
+      [manual, manual.description],
     ] as const) {
-      h.setLocale(locale);
-      const page = await h.page({ params: Promise.resolve({ caseId }) });
-      await act(async () => {
-        h.wrap(page);
-      });
-      expect(screen.getByText(description, { exact: false })).toBeTruthy();
-      const row = within(
-        screen.getByText(title, { exact: true }).closest("li")!,
+      const caseId = incident.incidentId;
+      const h = await actualUi(flow, caseId);
+      const detail = await vi.waitFor(() =>
+        h.fleet.getCaseDetail("unit-original-fleet-C067", caseId),
       );
-      expect(row.getByText(body, { exact: true })).toBeTruthy();
+      expect(detail.caseDetail).toMatchObject({ desc: incident.description });
 
-      vi.useFakeTimers();
-      fireEvent.click(screen.getByRole("button", { name: exportLabel }));
-      vi.runOnlyPendingTimers();
-      vi.useRealTimers();
-      const blob = createObjectURL.mock.lastCall?.[0];
-      expect(blob).toBeInstanceOf(Blob);
-      const content = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = reject;
-        reader.readAsText(blob!);
+      for (const [locale, subtitle] of [
+        ["en", `Operational · ${incident.description}`],
+        ["zh", `營運 · ${displayZh}`],
+      ] as const) {
+        h.setLocale(locale);
+        const page = await h.page({ params: Promise.resolve({ caseId }) });
+        await act(async () => {
+          h.wrap(page);
+        });
+        expect.soft(screen.queryByText(subtitle)).toBeTruthy();
+        cleanup();
+      }
+    }
+  });
+
+  it("switches locale for a complaint escalation while preserving a manually linked incident description", async () => {
+    const flow = await actualOriginalFlow();
+    const audit = new AuditNotificationService();
+    const complaints = new ComplaintService(audit);
+    const incidents = new IncidentService(audit);
+    const controller = new ComplaintController(
+      complaints,
+      incidents,
+      {} as never,
+    );
+    const orderId = "unit-original-order-C067";
+    const reason = "Driver dispute (stage 2): review the callback.";
+    const openComplaint = () =>
+      complaints.createComplaintCase({
+        caseSource: "ops",
+        relatedOrderId: orderId,
+        category: "safety_concern",
+        severity: "normal",
+        description: "Passenger requested a safety review.",
       });
-      expect(JSON.parse(content)).toEqual({
-        exportedAt: expect.any(String),
-        caseDetail: expect.objectContaining({ id: caseId, desc: description }),
-        timeline,
-        attachments: [],
-      });
-      createObjectURL.mockClear();
-      cleanup();
+    const original = openComplaint();
+    const {
+      data: { incident: escalated },
+    } = await controller.escalateToIncident(original.caseNo, {
+      title: "Escalated safety issue",
+      severity: "medium",
+      reason,
+    });
+    const other = openComplaint();
+    const manual = await incidents.createIncidentForCommit({
+      title: "Manual safety issue",
+      description: `Escalated from complaint ${other.caseNo}: ${reason}`,
+      category: "safety",
+      severity: "medium",
+      reportedBy: "ops-dispatch",
+      relatedOrderId: orderId,
+    });
+    await controller.linkIncident(other.caseNo, {
+      incidentId: manual.incidentId,
+    });
+
+    const reader = new FleetPartnerCaseService(
+      complaints,
+      flow.attributionIO as unknown as ConstructorParameters<
+        typeof FleetPartnerCaseService
+      >[1],
+      audit,
+      fleetStorageFixture().storage,
+      undefined,
+      incidents,
+    );
+    for (const [incident, displayZh] of [
+      [escalated, `由申訴案件 ${original.caseNo} 升級：${reason}`],
+      [manual, manual.description],
+    ] as const) {
+      const caseId = incident.incidentId;
+      const h = await actualUi(flow, caseId, reader);
+      const detail = await h.fleet.getCaseDetail(
+        "unit-original-fleet-C067",
+        caseId,
+      );
+      expect(detail.caseDetail).toMatchObject({ desc: incident.description });
+      for (const [locale, subtitle] of [
+        ["en", `Safety · ${incident.description}`],
+        ["zh", `安全 · ${displayZh}`],
+      ] as const) {
+        h.setLocale(locale);
+        const page = await h.page({ params: Promise.resolve({ caseId }) });
+        await act(async () => {
+          h.wrap(page);
+        });
+        expect.soft(screen.queryByText(subtitle), subtitle).toBeTruthy();
+        cleanup();
+      }
     }
   });
 

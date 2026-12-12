@@ -1217,6 +1217,7 @@ export interface FleetCaseTimelineEvent {
   presentation?:
     | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
     | { kind: "complaint_note" }
+    | { kind: "complaint_escalation"; caseNo: string; reason: string }
     | {
         kind: "settlement_dispute_created";
         fleetId: string;

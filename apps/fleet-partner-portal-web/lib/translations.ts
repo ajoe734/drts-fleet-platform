@@ -839,6 +839,8 @@ const en: Dict = {
     "Dispatch exception {reason} on order {order}: {note}",
   "case.detail.description.dispatch":
     "Dispatch exception {reason} escalated from order {order}.",
+  "case.detail.description.complaintEscalation":
+    "Escalated from complaint {caseNo}: {reason}",
   "case.timeline.body.incident_created": "Incident reported by {reporter}.",
   "case.timeline.body.incident_created_from_sos":
     "Correlated from driver SOS event {eventNo}.",
@@ -1757,6 +1759,8 @@ const zh: Dict = {
     "訂單 {order} 的派遣異常（{reason}）：{note}",
   "case.detail.description.dispatch":
     "已將訂單 {order} 的派遣異常（{reason}）升級為事故。",
+  "case.detail.description.complaintEscalation":
+    "由申訴案件 {caseNo} 升級：{reason}",
   "case.timeline.body.incident_created": "事故通報人：{reporter}。",
   "case.timeline.body.incident_created_from_sos":
     "此事故關聯至司機 SOS 事件 {eventNo}。",

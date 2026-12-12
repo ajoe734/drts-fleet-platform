@@ -1469,7 +1469,10 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
       const [{ note: original, entryId }] = dispute.complaintTimelines;
       const repository = sharedComplaintRepository();
       await repository.persistChanges(dispute);
-      const complaints = new ComplaintService(new AuditNotificationService(), repository);
+      const complaints = new ComplaintService(
+        new AuditNotificationService(),
+        repository,
+      );
       await complaints.refreshSettlementCases();
       await complaints.addComplaintCaseNote(caseNo, { note: original });
       await complaints.awaitSettlementPersistence(caseNo);
@@ -1481,7 +1484,9 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         fleetStorageFixture().storage,
       );
       const timeline = await cases.getCaseTimeline(fleetId, caseNo);
-      expect(timeline.find((event) => event.entryId === entryId)?.body).toBe(original);
+      expect(timeline.find((event) => event.entryId === entryId)?.body).toBe(
+        original,
+      );
       const detail = await cases.getCaseDetail(fleetId, caseNo);
       expect(detail.caseDetail.desc).toBe(reason);
 
@@ -1506,26 +1511,47 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         "next/navigation": { useRouter: () => ({ refresh: vi.fn() }) },
       });
       const { LanguageProvider } = load<{
-        LanguageProvider: React.ComponentType<React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>>;
+        LanguageProvider: React.ComponentType<
+          React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>
+        >;
       }>(resolve(appRoot, "lib/i18n.tsx"));
       const { default: page } = load<{
-        default: (props: { params: Promise<{ caseId: string }> }) => Promise<React.ReactElement>;
+        default: (props: {
+          params: Promise<{ caseId: string }>;
+        }) => Promise<React.ReactElement>;
       }>(resolve(appRoot, "app/cases/[caseId]/page.tsx"));
 
       for (const [language, title, body, comment] of [
-        ["zh", "對帳爭議已建立", `車行 ${fleetId} 對對帳單 ${statementId} 提出爭議（${actorId}）：${reason}`, "評論"],
+        [
+          "zh",
+          "對帳爭議已建立",
+          `車行 ${fleetId} 對對帳單 ${statementId} 提出爭議（${actorId}）：${reason}`,
+          "評論",
+        ],
         ["en", "Settlement dispute created", original, "Comment"],
       ] as const) {
         locale = language;
-        const tree = await page({ params: Promise.resolve({ caseId: caseNo }) });
+        const tree = await page({
+          params: Promise.resolve({ caseId: caseNo }),
+        });
         const markup = renderToStaticMarkup(
-          React.createElement(LanguageProvider, { defaultLocale: locale }, tree),
+          React.createElement(
+            LanguageProvider,
+            { defaultLocale: locale },
+            tree,
+          ),
         );
         const rows = markup.match(/<li\b[^>]*>.*?<\/li>/gs) ?? [];
-        const creationRow = rows.find((row) => row.includes(`>${title}</span>`));
+        const creationRow = rows.find((row) =>
+          row.includes(`>${title}</span>`),
+        );
         expect(creationRow).toContain(body);
-        expect(creationRow).not.toContain(locale === "en" ? "Operations" : "營運人員");
-        expect(rows.find((row) => row.includes(`>${comment}</span>`))).toContain(original);
+        expect(creationRow).not.toContain(
+          locale === "en" ? "Operations" : "營運人員",
+        );
+        expect(
+          rows.find((row) => row.includes(`>${comment}</span>`)),
+        ).toContain(original);
       }
     });
 

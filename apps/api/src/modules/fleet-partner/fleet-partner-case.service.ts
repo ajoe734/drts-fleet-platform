@@ -82,6 +82,7 @@ export interface FleetCaseTimelineEvent {
   presentation?:
     | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
     | { kind: "complaint_note" }
+    | { kind: "complaint_escalation"; caseNo: string; reason: string }
     | {
         kind: "settlement_dispute_created";
         fleetId: string;
@@ -113,7 +114,13 @@ function settlementDisputePresentation(
   if (!note.startsWith(prefix) || !note.endsWith(suffix)) return undefined;
   const actorId = note.slice(prefix.length, -suffix.length);
   return actorId
-    ? { kind: "settlement_dispute_created", fleetId, statementId, actorId, reason }
+    ? {
+        kind: "settlement_dispute_created",
+        fleetId,
+        statementId,
+        actorId,
+        reason,
+      }
     : undefined;
 }
 
@@ -719,13 +726,17 @@ export class FleetPartnerCaseService {
         // Deliberately outside the try block above: a real attribution
         // refresh failure here must propagate as itself, not be disguised
         // as "case not found".
-        return { item: await this.mapComplaintToFleetCase(complaint), complaint };
+        return {
+          item: await this.mapComplaintToFleetCase(complaint),
+          complaint,
+        };
       }
     }
 
     if (this.incidentService) {
       try {
-        const incident = await this.incidentService.getIncidentForReadback(caseId);
+        const incident =
+          await this.incidentService.getIncidentForReadback(caseId);
         return { item: await this.mapIncidentToFleetCase(incident), incident };
       } catch (error) {
         if (!(error instanceof ApiRequestError && error.code === "NOT_FOUND"))
@@ -1038,17 +1049,29 @@ export class FleetPartnerCaseService {
     caseId: string,
   ): Promise<FleetCaseTimelineEvent[]> {
     await this.complaintService?.refreshSettlementCases?.();
-    const { item: caseItem, complaint } = await this.resolveCaseSource(caseId);
+    const {
+      item: caseItem,
+      complaint,
+      incident,
+    } = await this.resolveCaseSource(caseId);
     this.assertFleetScope(caseItem, fleetPartnerId);
 
     if (caseItem.type === "incident" && this.incidentService) {
       const entries = await this.incidentService.getTimelineForReadback(
         caseItem.id,
       );
+      const escalation = incident
+        ? await this.getComplaintEscalationPresentation(incident)
+        : undefined;
       return entries.map<FleetCaseTimelineEvent>((entry) => {
         const reply = isFleetIncidentReplyEntry(entry)
           ? entry.fleetReply
           : null;
+        const presentation: FleetCaseTimelineEvent["presentation"] = reply
+          ? { kind: "fleet_reply", body: reply.content }
+          : entry.action === "incident_created"
+            ? escalation
+            : undefined;
         return {
           entryId: entry.entryId,
           caseId: caseItem.id,
@@ -1061,9 +1084,7 @@ export class FleetPartnerCaseService {
           ...(reply?.attachments.length
             ? { attachments: reply.attachments.map((item) => ({ ...item })) }
             : {}),
-          ...(reply
-            ? { presentation: { kind: "fleet_reply", body: reply.content } }
-            : {}),
+          ...(presentation ? { presentation } : {}),
         };
       });
     }
@@ -1188,6 +1209,39 @@ export class FleetPartnerCaseService {
 
     // Sort chronologically
     return [...tl].sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  private async getComplaintEscalationPresentation(
+    incident: IncidentRecord,
+  ): Promise<FleetCaseTimelineEvent["presentation"]> {
+    const caseNo = incident.relatedComplaintCaseNo;
+    if (!caseNo || !this.complaintService) return undefined;
+
+    const prefix = `Escalated from complaint ${caseNo}: `;
+    if (!incident.description.startsWith(prefix)) return undefined;
+    const reason = incident.description.slice(prefix.length);
+    try {
+      const events =
+        await this.complaintService.getComplaintTimelineForOps(caseNo);
+      // A later manual link can carry the same description. Only the
+      // complaint writer's escalation event identifies the originating action.
+      if (
+        events.some(
+          (event) =>
+            event.caseNo === caseNo &&
+            event.action === "escalated_to_incident" &&
+            event.note ===
+              `Escalated to incident ${incident.incidentId}: ${reason}`,
+        )
+      ) {
+        return { kind: "complaint_escalation", caseNo, reason };
+      }
+    } catch (error) {
+      if (!(error instanceof ApiRequestError && error.code === "NOT_FOUND")) {
+        throw error;
+      }
+    }
+    return undefined;
   }
 
   async submitReply(

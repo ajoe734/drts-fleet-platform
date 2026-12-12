@@ -18,7 +18,10 @@ import {
 } from "@/lib/fleet-portal-data.server";
 import { DataSourceNotice, formatFleetCodeLabel } from "@/lib/fleet-portal-ui";
 import { CaseReplyComposer } from "./case-reply-composer";
-import { formatIncidentDescription, formatIncidentTimelineBody } from "./incident-timeline-body";
+import {
+  formatIncidentDescription,
+  formatIncidentTimelineBody,
+} from "./incident-timeline-body";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
 import { getServerLocale } from "@/lib/server-locale";
@@ -78,7 +81,9 @@ function TimelineList({
         const reply =
           presentation?.kind === "fleet_reply" ? presentation : null;
         const dispute =
-          presentation?.kind === "settlement_dispute_created" ? presentation : null;
+          presentation?.kind === "settlement_dispute_created"
+            ? presentation
+            : null;
         const title = formatFleetCodeLabel(
           locale,
           "case.timeline.event",
@@ -89,11 +94,12 @@ function TimelineList({
               : (fleetTimelineTitleCodes.get(e.t) ?? e.t),
           e.t,
         );
-        const actor = isComplaintNote || dispute
-          ? null
-          : reply?.actorLabel === "fleet_manager"
-            ? t("case.timeline.actor.fleetManager", locale)
-            : e.actor;
+        const actor =
+          isComplaintNote || dispute
+            ? null
+            : reply?.actorLabel === "fleet_manager"
+              ? t("case.timeline.actor.fleetManager", locale)
+              : e.actor;
         const actorRealm = isComplaintNote
           ? "unknown"
           : reply
@@ -102,7 +108,11 @@ function TimelineList({
         const body =
           reply?.body ??
           (dispute
-            ? t("case.timeline.body.settlement_dispute_created", locale, dispute)
+            ? t(
+                "case.timeline.body.settlement_dispute_created",
+                locale,
+                dispute,
+              )
             : caseType === "incident"
               ? formatIncidentTimelineBody(e.t, e.body, locale)
               : e.body);
