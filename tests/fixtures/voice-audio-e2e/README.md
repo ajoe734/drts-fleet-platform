@@ -23,14 +23,24 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 
 `validate.mjs [manifest.json]` 以 manifest 所在目錄為素材根目錄，輸出通過的筆數與各真人語層的充足度。seed 重建使用 Ubuntu 24.04 amd64 的 eSpeak NG `1.51+dfsg-12build1`、相同版本的 voice data 和已安裝的 repo Prettier lockfile 版本。可透過 `VOICE_CORPUS_ESPEAK_NG` 指定本機 binary。重建使用 `C.UTF-8`，呼叫 eSpeak 的 WAV 輸出模式。`--check` 在臨時目錄逐位元組比對 manifest 及六個音訊檔並清理，`--write` 用於有意重建素材及更新 manifest。只驗證已提交素材時使用 Node 即可。
 
-| 輸入或操作                                                               | 本輪離線結果                                      |
-| ------------------------------------------------------------------------ | ------------------------------------------------- |
-| 正式 manifest、seed 原檔及轉碼                                           | 通過 3 筆。重建比對 7 個檔案相符                  |
-| 未知 case、其他案例的 turn、錯誤雜湊或時長、合成來源的腳本雜湊遭替換     | 拒絕                                              |
-| 音訊為空檔、全靜音、削波、截斷 WAV，或目標 hash 正確但轉碼內容遭替換     | 拒絕                                              |
-| 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿 | 拒絕                                              |
-| 記憶體測試以合成訊號和測試 adapter 模擬有效、撤回、篡改同意與分區重疊    | 15 項測試通過，涵蓋有效路徑與拒絕路徑             |
-| 對正式 manifest 啟用 `--require-human-holdout`                           | 退出 1，`human_holdout_minima_unmet`，真人 0／130 |
+### TTS 來源核對
+
+`manifest.schema.json` 的 `tts_synthesis` 固定 eSpeak 命令及版本。`validateCorpus` 從案例與輪次指定的來源重算腳本 SHA-256，讀取 WAV 與 PCMU 核對雜湊、格式及轉碼結果。案例、輪次、來源、腳本 SHA-256 和 WAV SHA-256 必須同時符合 [`sources.mjs` 的 `ttsSeeds`](./sources.mjs) 中的同一筆記錄，否則以 `tts_recipe_audio_mismatch` 拒絕整份 manifest。自訂 `assetRoot` 只改變檔案讀取位置。
+
+新增 TTS 種子或更換生成版本時，先用指定工具從權威腳本生成 WAV，核對輸入與輸出的 SHA-256，再更新 `ttsSeeds` 和相應的命令、版本約束。`seed.mjs --write` 會先驗證重建結果再寫入素材，不會從待驗的 manifest 或素材目錄更新可信對照。最後用 `--check` 複驗。
+
+### 離線驗證結果
+
+| 輸入或操作                                                                | 本輪離線結果                                      |
+| ------------------------------------------------------------------------- | ------------------------------------------------- |
+| 正式 manifest、seed 原檔及轉碼                                            | 通過 3 筆。重建比對 7 個檔案相符                  |
+| 未知 case、其他案例的 turn、錯誤雜湊或時長、合成來源的腳本雜湊遭替換      | 拒絕                                              |
+| 音訊為空檔、全靜音、削波、截斷 WAV，或目標 hash 正確但轉碼內容遭替換      | 拒絕                                              |
+| 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿  | 拒絕                                              |
+| VA-L01 保留 TTS 腳本與生成設定，整組 WAV／PCMU 換成 VA-R05 語音或程序噪音 | 兩者皆以 `tts_recipe_audio_mismatch` 拒絕         |
+| 換用未登錄的輪次、修改生成命令或版本，或改動 WAV 後重算雜湊但 PCMU 相同   | 拒絕                                              |
+| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊         | 21 項測試通過                                     |
+| 對正式 manifest 啟用 `--require-human-holdout`                            | 退出 1，`human_holdout_minima_unmet`，真人 0／130 |
 
 ## 給 COMPOSE、SCENARIO 與 RTP 的介面
 
