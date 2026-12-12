@@ -104,6 +104,7 @@ function transport(deterministic, key = "one") {
     atMs,
     ...details,
   });
+  const caller = track("caller");
   const assistant = track("assistant");
   return {
     correlation: {
@@ -157,7 +158,7 @@ function transport(deterministic, key = "one") {
             transcodeProfileSha256: hash("transcode"),
           },
         ],
-        caller: track("caller"),
+        caller,
         assistant,
         callerCaptureStartedMs: 20,
         assistantCaptureStartedMs: 102,
@@ -185,7 +186,15 @@ function transport(deterministic, key = "one") {
         fallback: false,
         events: [
           providerEvent("session_created", 21),
-          providerEvent("input_committed", 41),
+          providerEvent("input_committed", 41, {
+            callerInput: {
+              firstCapturedMs: 20,
+              captureEndedMs: 40,
+              pcmSha256: digestBytes(
+                artifactBytes.get(caller.wav.uri).subarray(44, 44 + 20 * 16),
+              ),
+            },
+          }),
           providerEvent("response_started", 82, { responseIdHash }),
           providerEvent("audio_delta", 92, { responseIdHash }),
           providerEvent("response_completed", 175, { responseIdHash }),
@@ -757,6 +766,120 @@ test("formal API may reject a tool in a 2xx data envelope", async () => {
   );
   assert.equal(result.livePasses, 1);
 });
+
+test("provider credit survives a greeting and a subsequent reconnect with caller input", async () => {
+  const { bundle, pins } = example();
+  const { media, provider } = bundle.cases[0].execution.observed;
+  const sessionIdHash = hash("greeting-session");
+  const responseIdHash = hash("greeting-response");
+  provider.events[0].atMs = 36;
+  provider.events.unshift(
+    { sessionIdHash, atMs: 21, kind: "session_created" },
+    { sessionIdHash, atMs: 23, kind: "response_started", responseIdHash },
+    { sessionIdHash, atMs: 25, kind: "audio_delta", responseIdHash },
+    { sessionIdHash, atMs: 30, kind: "response_completed", responseIdHash },
+    { sessionIdHash, atMs: 35, kind: "disconnected" },
+  );
+  bundle.cases[0].execution.observed.usage.providerSessions = 2;
+  const { assistantOutput } = media;
+  assistantOutput.firstCapturedMs = 142;
+  assistantOutput.pcmSha256 = trackPcmDigest(
+    media,
+    "assistant",
+    142,
+    assistantOutput.captureEndedMs,
+  );
+  resealCases(bundle);
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(result.livePasses, 1);
+
+  // A later caller commit on the reconnected session cannot credit the greeting.
+  Object.assign(assistantOutput, {
+    providerSessionIdHash: sessionIdHash,
+    responseIdHash,
+  });
+  resealCases(bundle);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "missing_correlated_assistant_audio" },
+  );
+});
+
+for (const [name, mutate, code] of [
+  [
+    "a commit and response before the first caller RTP",
+    ({ media, confirmations }) => {
+      media.callerCaptureStartedMs = 140;
+      const [confirmation] = confirmations;
+      confirmation.utterancePcmSha256 = trackPcmDigest(
+        media,
+        "caller",
+        confirmation.utteranceStartedMs,
+        confirmation.utteranceEndedMs,
+      );
+      confirmation.utteranceEvidence = artifact(
+        manifestBytes(utteranceEvidence(confirmation)),
+      );
+    },
+    "provider_input_outside_causal_caller_capture",
+  ],
+  [
+    "ingress sampled after the commit",
+    (_observed, commit) =>
+      (commit.callerInput.captureEndedMs = commit.atMs + 1),
+    "provider_input_outside_causal_caller_capture",
+  ],
+  [
+    "a missing ingress projection",
+    (_observed, commit) => delete commit.callerInput,
+    "invalid_provider_caller_input_identity",
+  ],
+  [
+    "PCM from a different input slice",
+    ({ media }, commit) =>
+      (commit.callerInput.pcmSha256 = trackPcmDigest(media, "caller", 40, 60)),
+    "provider_input_pcm_digest_mismatch",
+  ],
+  [
+    "silent input inside an otherwise audible track",
+    ({ media }, commit) => {
+      commit.atMs = 61;
+      commit.callerInput = {
+        firstCapturedMs: 40,
+        captureEndedMs: 60,
+        pcmSha256: trackPcmDigest(media, "caller", 40, 60),
+      };
+    },
+    "silent_provider_input_wav",
+  ],
+  [
+    "a response created before its own session committed caller audio",
+    ({ provider }, commit) => {
+      const response = provider.events.find(
+        ({ kind }) => kind === "response_started",
+      );
+      response.atMs = commit.atMs - 1;
+      provider.events.sort((left, right) => left.atMs - right.atMs);
+    },
+    "missing_correlated_assistant_audio",
+  ],
+]) {
+  test(`provider credit rejects ${name}`, async () => {
+    const { bundle, pins } = example();
+    const { observed } = bundle.cases[0].execution;
+    const commit = observed.provider.events.find(
+      ({ kind }) => kind === "input_committed",
+    );
+    mutate(observed, commit);
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
 
 const invalidPasses = [
   [

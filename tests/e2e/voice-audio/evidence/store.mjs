@@ -176,10 +176,19 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
-    const { media, confirmations } = record.execution.observed;
+    const { media, confirmations, provider } = record.execution.observed;
     const live = record.evidenceLabel === LIVE;
     const output = media.assistantOutput;
     const segments = { caller: [], assistant: [] };
+    for (const { callerInput } of provider.events) {
+      if (!callerInput) continue;
+      segments.caller.push([
+        callerInput.firstCapturedMs,
+        callerInput.captureEndedMs,
+        callerInput.pcmSha256,
+        "provider_input",
+      ]);
+    }
     if (live) {
       const readbacks = new Map(
         (media.confirmationReadbacks ?? []).map((item) => [

@@ -386,7 +386,16 @@ const providerEvent = shape(
     ),
     atMs: nat,
   },
-  { toolCallIdHash: hash, toolName, responseIdHash: hash },
+  {
+    toolCallIdHash: hash,
+    toolName,
+    responseIdHash: hash,
+    callerInput: shape({
+      firstCapturedMs: nat,
+      captureEndedMs: positive,
+      pcmSha256: hash,
+    }),
+  },
 );
 
 export const observedShape = shape(

@@ -395,7 +395,6 @@ function validateProvider(observed, durationMs, path) {
     if (kind === "session_created") {
       check(!prior, path, "duplicate_provider_session");
       sessions.set(sessionIdHash, {
-        input: false,
         closed: false,
       });
     } else {
@@ -406,11 +405,13 @@ function validateProvider(observed, durationMs, path) {
       );
       switch (kind) {
         case "input_committed":
-          prior.input = true;
+          prior.inputCommittedMs = atMs;
           break;
         case "response_started":
           check(!response, path, "duplicate_provider_response");
-          responses.set(responseKey, { fromCaller: prior.input });
+          responses.set(responseKey, {
+            inputCommittedMs: prior.inputCommittedMs,
+          });
           break;
         case "audio_delta":
           check(
@@ -448,7 +449,7 @@ function validateProvider(observed, durationMs, path) {
       const emission = toolTurns.get(turnId);
       if (kind === "tool_call") {
         check(
-          !emission && prior.input,
+          !emission && prior.inputCommittedMs !== undefined,
           path,
           "duplicate_or_unprompted_provider_tool",
         );
@@ -476,7 +477,7 @@ function validateProvider(observed, durationMs, path) {
     output &&
     responses.get(`${output.providerSessionIdHash}/${output.responseIdHash}`);
   check(
-    captured?.fromCaller &&
+    captured?.inputCommittedMs !== undefined &&
       captured.completed &&
       captured.firstAudioMs <= output.firstCapturedMs &&
       sip.answeredMs + media.firstAssistantAudioMs <= output.firstCapturedMs &&
@@ -487,6 +488,26 @@ function validateProvider(observed, durationMs, path) {
     "missing_correlated_assistant_audio",
   );
   return toolTurns;
+}
+
+function validateProviderCallerInput({ provider, media }, path) {
+  const captureEndMs = media.callerCaptureStartedMs + media.caller.durationMs;
+  for (const { kind, atMs, callerInput } of provider.events) {
+    check(
+      Boolean(callerInput) === (kind === "input_committed"),
+      path,
+      "invalid_provider_caller_input_identity",
+    );
+    if (!callerInput) continue;
+    const { firstCapturedMs, captureEndedMs } = callerInput;
+    check(
+      media.callerCaptureStartedMs <= firstCapturedMs &&
+        firstCapturedMs < captureEndedMs &&
+        captureEndedMs <= Math.min(atMs, captureEndMs),
+      path,
+      "provider_input_outside_causal_caller_capture",
+    );
+  }
 }
 
 function validateConfirmationReadback(
@@ -1009,6 +1030,7 @@ function validateCase(record, entry, row, run, pins, path) {
       "media_only_cannot_claim_semantic_review",
     );
   }
+  validateProviderCallerInput(observed, path);
 }
 
 export function validateBundle({ run, plan, cases }, pins) {
