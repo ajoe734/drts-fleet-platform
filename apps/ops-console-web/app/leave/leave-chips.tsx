@@ -1,4 +1,6 @@
 import React from "react";
+import { useTranslation } from "../../lib/i18n";
+import { LEAVE_OPS_TRANSLATIONS } from "./translations";
 import type { DriverLeaveStatus, DriverLeaveType } from "@drts/contracts";
 import { CanvasPill as Pill, buildCanvasTheme, type CanvasTheme } from "@drts/ui-web";
 import {
@@ -21,6 +23,7 @@ export function OpsLeaveTypeChip({
   type: DriverLeaveType;
   theme?: CanvasTheme;
 }) {
+  const { locale } = useTranslation();
   const meta: OpsLeaveTypeMeta = OPS_LEAVE_TYPE[type] ?? {
     zh: type,
     tone: "neutral",
@@ -29,7 +32,7 @@ export function OpsLeaveTypeChip({
 
   return (
     <Pill theme={theme} tone={meta.tone}>
-      {meta.zh}
+      {LEAVE_OPS_TRANSLATIONS[locale][type] ?? type}
       <span
         style={{
           marginLeft: 4,
@@ -51,6 +54,7 @@ export function OpsLeaveStatusChip({
   status: DriverLeaveStatus;
   theme?: CanvasTheme;
 }) {
+  const { locale } = useTranslation();
   const meta: OpsLeaveStatusMeta = OPS_LEAVE_STATUS[status] ?? {
     zh: status,
     tone: "neutral",
@@ -59,7 +63,7 @@ export function OpsLeaveStatusChip({
 
   return (
     <Pill dot theme={theme} tone={meta.tone}>
-      {meta.zh}
+      {LEAVE_OPS_TRANSLATIONS[locale][status] ?? status}
       <span
         style={{
           marginLeft: 4,
