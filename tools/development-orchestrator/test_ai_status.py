@@ -1038,37 +1038,54 @@ class CandidateLifecycleTest(unittest.TestCase):
 
     @mock.patch.object(ai_status, "append_log")
     def test_started_owner_stays_ineligible_for_review_before_any_receipt(self, _log: mock.Mock) -> None:
+        from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
         from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
 
-        state = self.state()
-        task = self.task(state)
-        state["agents"] = []
-        task["status"] = "todo"
-        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=True):
-            ai_status.command_start(state, [task["id"], "Begin implementation"])
-        self.assertFalse(task.get("worker_outcomes"))
-        self.assertFalse(task.get("candidate_sha"))
-        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_REASSIGN_REOPEN": "1"}, clear=True):
-            with self.assertRaises(SystemExit):
-                ai_status.command_assign(state, [task["id"], "Gemini", "Codex"])
-            ai_status.command_reassign(state, [task["id"], "Gemini", "Claude", "Owner interrupted"])
-            self.assertFalse(task_is_dispatch_eligible_for_agent(task, "Codex", "reviewer"))
-            with self.assertRaises(SystemExit):
-                ai_status.command_reassign(state, [task["id"], "Gemini", "Codex", "Review fallback"])
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        cases = [("start", "todo"), ("progress", "backlog"), ("progress", "todo"), ("progress", "in_progress")]
+        for first_command, initial_status in cases:
+            with self.subTest(first_command=first_command, initial_status=initial_status), tempfile.TemporaryDirectory() as tmp:
+                state = self.state()
+                state["agents"] = []
+                task_id = self.task(state)["id"]
+                self.task(state).update(status=initial_status, eligible_agents={
+                    "owner": ["Codex", "Gemini"], "reviewer": ["Claude", "Codex"],
+                })
 
-        sha = "a" * 40
-        with mock.patch.dict(os.environ, {"AI_NAME": "Gemini", "CANDIDATE_SHA": sha,
-                                         "CANDIDATE_BRANCH": "gemini/repair"}, clear=True), \
-                mock.patch.object(ai_status, "resolve_full_commit_sha", return_value=sha):
-            ai_status.command_handoff(state, [task["id"], "Claude", "Finished repair"])
-        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor"}, clear=True), self.assertRaises(SystemExit):
-            ai_status.command_reassign(state, [task["id"], "Gemini", "Codex", "Move review"])
-        with mock.patch.dict(os.environ, {"AI_NAME": "Codex", "REVIEWED_SHA": sha}, clear=True), self.assertRaises(SystemExit):
-            ai_status.command_approve(state, [task["id"], "Former owner review"])
-        with mock.patch.dict(os.environ, {"AI_NAME": "Claude", "REVIEWED_SHA": sha}, clear=True), \
-                mock.patch.object(ai_status, "git_commit_exists", return_value=True):
-            ai_status.command_approve(state, [task["id"], "Independent review"])
-        self.assertEqual(task["reviewed_sha"], sha)
+                def run(command, actor, *args, **env):
+                    with mock.patch.dict(os.environ, {"AI_NAME": actor, **env}, clear=True):
+                        ai_status.execute_command(command, [task_id, *args])
+
+                with mock.patch.multiple(ai_status, STATUS_FILE=Path(tmp) / "ai-status.json",
+                                         load_state=lambda: copy.deepcopy(state),
+                                         save_state=state.update, sync_all=state.update):
+                    run(first_command, "Codex", "Begin implementation")
+                    task = self.task(state)
+                    self.assertEqual(task["status"], "in_progress")
+                    self.assertFalse(task.get("worker_outcomes"))
+                    self.assertFalse(task.get("candidate_sha"))
+
+                    run("reassign", "Supervisor", "Gemini", "Claude", "Owner quota exhausted",
+                        TASK_REASSIGN_REOPEN="1")
+                    run("handoff", "Gemini", "Claude", "Finished repair",
+                        CANDIDATE_SHA=sha, CANDIDATE_BRANCH="gemini/repair")
+                    task = self.task(state)
+                    before = copy.deepcopy(state)
+                    with self.assertRaisesRegex(SystemExit, "implementation owner"):
+                        run("reassign", "Supervisor", "Gemini", "Codex", "Reviewer quota exhausted")
+                    with self.assertRaisesRegex(SystemExit, "implementation owner"):
+                        run("assign", "Supervisor", "Gemini", "Codex")
+                    with self.assertRaisesRegex(SystemExit, "Only the reviewer"):
+                        run("approve", "Codex", "Former owner review", REVIEWED_SHA=sha)
+                    self.assertEqual(state, before)
+                    self.assertEqual(task["previous_owners"], ["Codex", "Gemini"])
+                    self.assertFalse(task_is_dispatch_eligible_for_agent(task, "Codex", "reviewer"))
+                    target = resolve_dispatch_target(task, {task_id: task}, ReadyDispatchPolicy())
+                    self.assertIsNotNone(target)
+                    self.assertEqual((target.target_agent, target.reason.value), ("Claude", "review_ready_dispatch"))
+
+                    run("approve", "Claude", "Independent review", REVIEWED_SHA=sha)
+                    self.assertEqual((self.task(state)["status"], self.task(state)["reviewed_sha"]), ("integrating", sha))
 
     @mock.patch.object(ai_status, "append_log")
     def test_progress_records_wait_before_an_intervening_scope_change(self, _log: mock.Mock) -> None:
@@ -1169,6 +1186,18 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertNotIn("reviewed_sha", task)
 
     @mock.patch.object(ai_status, "append_log")
+    def test_unstarted_owner_can_swap_roles_with_reviewer(self, _log: mock.Mock) -> None:
+        state = self.state()
+        task = self.task(state)
+        task.update(status="todo", eligible_agents={
+            "owner": ["Codex", "Claude"], "reviewer": ["Codex", "Claude"],
+        })
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_REASSIGN_REOPEN": "1"}, clear=True):
+            ai_status.command_reassign(state, [task["id"], "Claude", "Codex", "Swap before implementation"])
+        self.assertEqual((task["owner"], task["reviewer"], task["status"]), ("Claude", "Codex", "todo"))
+        self.assertNotIn("previous_owners", task)
+
+    @mock.patch.object(ai_status, "append_log")
     def test_supervisor_resume_resolves_blocker_in_same_transaction(self, _log: mock.Mock) -> None:
         state = self.state()
         task = self.task(state)
@@ -1199,6 +1228,7 @@ class CandidateLifecycleTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=True):
                     ai_status.command_progress(state, [task["id"], "Read-only verification in progress"])
                 self.assertEqual(task["next"], "Read-only verification in progress")
+                self.assertNotIn("previous_owners", task)
                 for key in before["tasks"][0]:
                     if key not in {"next", "last_update"}:
                         self.assertEqual(task[key], before["tasks"][0][key], key)

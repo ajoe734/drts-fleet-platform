@@ -2201,6 +2201,11 @@ def validate_candidate_ci_resume(
         raise SystemExit("Candidate CI recovery requires matching successful PR observation")
 
 
+def record_implementation_owner(task: dict[str, Any], actor: str) -> None:
+    # Interactive commands have no worker receipt, and dispatch receipts are bounded.
+    task["previous_owners"] = sorted(implementation_owners(task) | {actor})
+
+
 def command_start(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: start <task-id> <message>")
@@ -2219,8 +2224,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
     timestamp = iso_now()
-    # Start is durable evidence even if the worker exits before a receipt.
-    task["previous_owners"] = sorted(implementation_owners(task) | {actor})
+    record_implementation_owner(task, actor)
     if task.get("candidate_sha"):
         # Explicit owner work requires a fresh handoff, even at the same SHA.
         task["candidate_review_handoff"] = None
@@ -2297,6 +2301,8 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     if task["status"] in {"backlog", "todo", "integrating"}:
         task["status"] = "in_progress"
         clear_candidate_evidence(task)
+    if task["status"] == "in_progress":
+        record_implementation_owner(task, actor)
     task["last_update"] = timestamp
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
@@ -2465,7 +2471,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     clear_candidate_evidence(task)
-    task["previous_owners"] = sorted(implementation_owners(task) | {actor})
+    record_implementation_owner(task, actor)
     task["candidate_generation"] = uuid.uuid4().hex
     task["candidate_sha"] = candidate_sha
     task["candidate_branch"] = candidate_branch
