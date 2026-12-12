@@ -343,7 +343,8 @@ function validateDockerBoundaries(manifest, files) {
           fileExceptions.some(
             (exception) =>
               stage === exception.stage &&
-              instruction === `COPY ${exception.source} ${exception.destination}`,
+              instruction ===
+                `COPY ${exception.source} ${exception.destination}`,
           )
         ) {
           continue;
