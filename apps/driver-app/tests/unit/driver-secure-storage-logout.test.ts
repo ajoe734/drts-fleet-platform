@@ -181,7 +181,7 @@ describe("Driver Secure Storage & Remote Logout UX (IAM-DRV-002)", () => {
 
       expect(recovered).toBe(true);
       expect(getDriverIdentityIssue()).toBe(
-        "此裝置的司機綁定已失效或被撤銷，請重新輸入註冊碼綁定。",
+        "這支手機的司機綁定已失效或被撤銷。請向車隊索取新的啟用通知，重新綁定這支手機。",
       );
       expect(isDriverIdentityProvisioned()).toBe(false);
     });

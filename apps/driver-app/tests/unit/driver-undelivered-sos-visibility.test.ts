@@ -611,6 +611,9 @@ describe("sign-in screen", () => {
         .find(({ props }: { props: { accessibilityLabel?: string } }) => props.accessibilityLabel === "註冊此裝置")!
         .props.onPress();
     expect(screenText()).not.toContain("使用舊版註冊碼");
+    expect(screenText()).toContain(
+      "點選核可簡訊或 Email 裡的啟用連結，或輸入車隊登記的手機號碼和六位數註冊碼",
+    );
 
     await act(async () => field("裝置註冊碼").props.onChangeText("012345"));
     await act(async () => submit());

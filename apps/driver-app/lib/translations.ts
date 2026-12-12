@@ -2640,8 +2640,8 @@ export const DRIVER_UI_MESSAGES = {
     en: "This device or driver identity cannot read platform connection status. Contact dispatch to confirm authorization.",
   },
   m0661: {
-    zhTW: "此裝置的司機綁定已失效或被撤銷，請重新輸入註冊碼綁定。",
-    en: "This device's driver binding is invalid or revoked. Enter a registration code to bind it again.",
+    zhTW: "這支手機的司機綁定已失效或被撤銷。請向車隊索取新的啟用通知，重新綁定這支手機。",
+    en: "This phone's driver registration is no longer valid. Ask your fleet for a new activation message to register this phone again.",
   },
   m0662: {
     zhTW: "此路線由 DRTS 任務管理，可依派遣規則確認或調整。",
@@ -5559,10 +5559,6 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "當前訂單情境",
     en: "Current order context",
   },
-  m1391: {
-    zhTW: "當前連線憑證已失效或被系統撤銷。請輸入車隊發放的新註冊代碼重新綁定此裝置。",
-    en: "The current connection credentials have expired or were revoked. Enter a new fleet-issued registration code to rebind this device.",
-  },
   m1392: {
     zhTW: "綁定帳號",
     en: "Connect account",
@@ -6350,18 +6346,6 @@ export const DRIVER_UI_MESSAGES = {
   m1588: {
     zhTW: "請輸入有效的正數金額。",
     en: "Enter a valid positive amount.",
-  },
-  m1589: {
-    zhTW: "請輸入車隊發放的 6 至 32 位元註冊代碼",
-    en: "Enter the fleet-issued registration code of 6 to 32 characters",
-  },
-  m1590: {
-    zhTW: "請輸入註冊代碼",
-    en: "Enter registration code",
-  },
-  m1591: {
-    zhTW: "請輸入裝置註冊碼。",
-    en: "Enter the device registration code.",
   },
   m1592: {
     zhTW: "請選擇介面語言。",
@@ -7426,10 +7410,6 @@ export const DRIVER_UI_MESSAGES = {
   m1857: {
     zhTW: "重新綁定不會刪除還沒上傳的完單照片。",
     en: "Rebinding will not delete unsent completion photos.",
-  },
-  m1858: {
-    zhTW: "點開核可簡訊或 Email 中的啟用連結，可直接完成裝置註冊。",
-    en: "Tap the activation link in your approval SMS or email to complete device registration directly.",
   },
   m1859: {
     zhTW: "連線不穩，部分功能暫時無法使用",
