@@ -51,7 +51,15 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
 - 修正版 [run 48926234209](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209)
   使用 immutable 組合 `238af5a94f4543cd47a35cffa144adfede414033`，以 9 項通過的
   上游 checkout 為基礎。完整 R03 接收全部 25 個 W7 probes 與 9 個既有 R03 測試，
-  等待 integration 結果與匹配的讀回產物。
+  等待 integration 結果與匹配的讀回產物。2026-12-12 04:45 UTC 查詢時，candidate、
+  Repo classification 和 changes 已通過。[integration job 150494397041](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209/job/150494397041)
+  已建立，仍在佇列，runner ID 為 0，尚無 steps 或 artifact。兩個 W7 測試原始檔與
+  共用 payment harness 的 bytes 均與 owner 分支一致。
+- 觀測時 `dev` 為 `bf3ffc975718e0c32ec2fa07aecda42e7ccb3050`，仍缺 #3783 的專用
+  R03 gate。#3783 與 #3794 仍各自開啟；#3797 為其既有驗證組合。保留這次 hosted
+  SHA 與原 PR，待專用 gate 進入正常 CI，再對 #3817 的候選核對實際 R03 結果。
+  #3811 已提供 C07、G08、G11 的 in-memory 契約回歸，PG 斷言仍使用本索引的
+  hosted 讀回。[#3811 案例與驗收邊界](https://github.com/ajoe734/drts-fleet-platform/blob/d9560b38f42b3bcee06656416ed584d522ca642d/tests/fixtures/voice-no-pbx-acceptance/README.md#f4-handoff-to-existing-d2-harness-3752)
 
 ## 執行與邊界
 
