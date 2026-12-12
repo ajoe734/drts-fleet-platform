@@ -146,6 +146,7 @@ function matchesReadbackWindow(playback, utterance) {
   const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
   const sampleCount = utterance.length / sampleBytes;
   const { mean, centeredEnergy } = pcmStats(utterance);
+  if (centeredEnergy === 0) return false;
   const centeredReply = Float64Array.from(
     { length: sampleCount },
     (_, index) => utterance.readInt16LE(index * sampleBytes) - mean,
@@ -255,7 +256,13 @@ function verifyTrackWav(bytes, claims) {
         "artifact",
         `${kind}_pcm_digest_mismatch`,
       );
-      check(pcmStats(segment).audible, "artifact", `silent_${kind}_wav`);
+      check(
+        kind === "provider_input"
+          ? firstAudibleFrameEndOffset(segment) < segment.length
+          : pcmStats(segment).audible,
+        "artifact",
+        `silent_${kind}_wav`,
+      );
       if (comparison) {
         comparison[claim.direction] = Buffer.from(
           pcm.subarray(comparisonStart ?? start, end),

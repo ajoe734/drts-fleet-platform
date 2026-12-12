@@ -1069,6 +1069,64 @@ for (const [name, mutate, code] of [
   });
 }
 
+for (const [label, inputSample, accepted] of [
+  ["low-level PCMU noise", (index) => (index % 2 === 0 ? 24 : -24), false],
+  [
+    "low-level PCMU noise with a DC offset",
+    (index) => 988 + (index % 2 === 0 ? 24 : -24),
+    false,
+  ],
+  ["an isolated click", (index) => (index === 159 ? 1_980 : 8), false],
+  [
+    "audible input with leading and trailing silence",
+    (index) =>
+      index >= 40 && index < 120 ? (index % 24 < 12 ? 1_980 : -1_980) : 0,
+    true,
+  ],
+]) {
+  test(`provider ingress audibility checks ${label}`, async () => {
+    const { bundle, pins } = example();
+    const { observed } = bundle.cases[0].execution;
+    const { media, provider } = observed;
+    const delivery = provider.events.find(
+      ({ kind }) => kind === "input_delivered",
+    );
+    const { firstCapturedMs, captureEndedMs } = delivery.callerInput;
+    const start = (firstCapturedMs - media.callerCaptureStartedMs) * 8;
+    const end = (captureEndedMs - media.callerCaptureStartedMs) * 8;
+    let silentSamples = 0;
+    media.caller.wav = artifact(
+      wav(media.caller.durationMs, (index) => {
+        const value =
+          index >= start && index < end
+            ? inputSample(index - start)
+            : callerSample(index);
+        if (value === 0) silentSamples++;
+        return value;
+      }),
+    );
+    media.caller.silencePpm = Math.round(
+      (silentSamples * 1_000_000) / (media.caller.durationMs * 8),
+    );
+    delivery.callerInput.pcmSha256 = trackPcmDigest(
+      media,
+      "caller",
+      firstCapturedMs,
+      captureEndedMs,
+    );
+    bindInputDelivery(observed, delivery);
+    resealCases(bundle);
+    const verification = verifyBundleArtifacts(bundle, pins, (uri) =>
+      artifactBytes.get(uri),
+    );
+    if (accepted) {
+      assert.equal((await verification).livePasses, 1);
+    } else {
+      await assert.rejects(verification, { code: "silent_provider_input_wav" });
+    }
+  });
+}
+
 const invalidPasses = [
   [
     "missing return capture",
