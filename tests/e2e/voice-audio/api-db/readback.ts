@@ -3,7 +3,11 @@ import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
 import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
-import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+  type VoiceSessionRecord,
+} from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import type { VoiceAudioFixture } from "./run-fixture";
@@ -20,6 +24,138 @@ interface CreatedBooking {
   operationRef: string;
   orderId: string;
   expectOffer: boolean;
+  /** Exact completed recorder prerequisite, if the fixture used one. */
+  recordingWorkId?: string;
+  close?: {
+    voiceSessionId: string;
+    pbxCarrierLegId: string;
+    recordingId: string;
+    closeEvent: {
+      source: string;
+      sourceEventId: string;
+      eventType: "call.ended" | "session.closed";
+      sequence: number;
+      occurredAt: string;
+      payload: unknown;
+    };
+  };
+}
+
+export async function readHangup(
+  tx: VoiceQueryExecutor,
+  session: Pick<
+    VoiceSessionRecord,
+    | "voiceSessionId"
+    | "callId"
+    | "providerAccountId"
+    | "dialogState"
+    | "mediaState"
+    | "lastAppliedControlSequence"
+    | "sessionVersion"
+  >,
+  brandId: string,
+  {
+    orderId,
+    recordingWorkId,
+    close,
+  }: Pick<CreatedBooking, "orderId" | "recordingWorkId" | "close">,
+) {
+  const { voiceSessionId, callId } = session;
+  // Fetch the entire session's closure set. Filtering to the expected event
+  // or dedupe key here would hide duplicates written under another key.
+  const { rows: events } = await tx.query<{
+    event_id: string;
+    leg_id: string | null;
+    provider_account_id: string | null;
+    source: string;
+    source_event_id: string | null;
+    event_type: string;
+    sequence: string;
+    occurred_at: Date;
+    payload: unknown;
+  }>(
+    `SELECT event_id, leg_id, provider_account_id, source, source_event_id,
+            event_type, sequence::text, occurred_at, payload
+       FROM voice.session_event
+      WHERE voice_session_id = $1 AND event_type IN ('call.ended', 'session.closed')`,
+    [voiceSessionId],
+  );
+  const { rows: work } = await tx.query<{
+    work_id: string;
+    dedupe_key: string;
+    status: string;
+    payload_ref: string | null;
+  }>(
+    `SELECT work_id, dedupe_key, status, payload_ref FROM voice.work_item
+      WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
+    [voiceSessionId],
+  );
+  if (recordingWorkId) {
+    const setup = work.find((row) => row.work_id === recordingWorkId);
+    requireState(
+      setup?.status === "completed" &&
+        setup.dedupe_key === `finalize_recording:ai:${callId}`,
+      "Missing completed pre-booking recorder work",
+    );
+  }
+  const finalizations = work.filter((row) => row.work_id !== recordingWorkId);
+  if (!close) {
+    requireState(
+      session.dialogState !== "closed" &&
+        !events.length &&
+        !finalizations.length,
+      "Unexpected closure before the observed hangup",
+    );
+    return null;
+  }
+
+  const event = events[0];
+  const expected = close.closeEvent;
+  requireState(
+    close.voiceSessionId === voiceSessionId &&
+      session.dialogState === "closed" &&
+      session.mediaState === "ended" &&
+      session.lastAppliedControlSequence === expected.sequence &&
+      events.length === 1 &&
+      event?.event_id &&
+      event.provider_account_id === session.providerAccountId &&
+      event.leg_id === close.pbxCarrierLegId &&
+      event.source === expected.source &&
+      event.source_event_id === expected.sourceEventId &&
+      event.event_type === expected.eventType &&
+      event.sequence === String(expected.sequence) &&
+      event.occurred_at.toISOString() === expected.occurredAt &&
+      isDeepStrictEqual(event.payload, expected.payload),
+    "Expected one matching durable close event",
+  );
+  const item = finalizations[0];
+  let payload: unknown;
+  try {
+    payload = JSON.parse(item?.payload_ref ?? "null");
+  } catch {
+    throw new Error("Invalid finalize_recording payload");
+  }
+  requireState(
+    finalizations.length === 1 &&
+      item?.work_id &&
+      item.dedupe_key === `finalize_recording:ai:${voiceSessionId}` &&
+      isDeepStrictEqual(payload, {
+        voiceSessionId,
+        callId,
+        brandId,
+        linkedOrderId: orderId,
+        recordingId: close.recordingId,
+        closedAt: expected.occurredAt,
+      }),
+    "Expected one matching durable finalize_recording work item",
+  );
+  return {
+    sessionVersion: session.sessionVersion,
+    eventId: event.event_id,
+    sourceEventId: event.source_event_id,
+    workId: item.work_id,
+    dedupeKey: item.dedupe_key,
+  };
 }
 
 interface HandoffObservation {
@@ -226,6 +362,7 @@ export function bindVoiceAudioReadback(
           orderVersion: order.aggregateVersion,
           orderStatus: order.status,
           callState: session.dialogState,
+          hangup: await readHangup(tx, session, fixture.brandId, input),
           dispatchWorkStatus: dispatchWork[0]!.status,
           dispatchJobs: dispatch.dispatchJobs
             .map((job) => ({
@@ -355,15 +492,31 @@ type BookingReadback = Awaited<
 
 export function assertHangupReplay(
   before: BookingReadback,
+  closed: BookingReadback,
   after: BookingReadback,
 ) {
   requireState(
-    before.callState !== "closed" && after.callState === "closed",
+    before.callState !== "closed" &&
+      before.hangup === null &&
+      closed.callState === "closed" &&
+      closed.hangup &&
+      after.callState === "closed" &&
+      after.hangup,
     "Replay must be observed across persisted call closure",
+  );
+  requireState(
+    isDeepStrictEqual(closed.hangup, after.hangup),
+    "Hangup replay changed the close event or finalize_recording work",
   );
   // The comparison happens after real replay through the normal API. A
   // changed receipt, second order, dispatch job, assignment or task fails.
-  if (!isDeepStrictEqual({ ...before, callState: "closed" }, after)) {
+  if (
+    !isDeepStrictEqual(
+      { ...before, callState: "closed", hangup: closed.hangup },
+      closed,
+    ) ||
+    !isDeepStrictEqual(closed, after)
+  ) {
     // Keep discrepancies out of the error text. Rows are returned as safe
     // evidence by createdBooking when the caller needs to diagnose a failure.
     throw new Error(

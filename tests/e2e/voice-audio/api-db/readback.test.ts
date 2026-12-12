@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
-import { assertHangupReplay } from "./readback";
+import { assertHangupReplay, readHangup } from "./readback";
 
 const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   action: "create_owned_order",
@@ -15,6 +15,7 @@ const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   orderVersion: 2,
   orderStatus: "assigned",
   callState: "awaiting_dispatch",
+  hangup: null,
   dispatchWorkStatus: "completed",
   dispatchJobs: [{ id: "job", status: "assigned" }],
   offers: [
@@ -64,20 +65,188 @@ describe("voice audio PostgreSQL guard (offline)", () => {
   });
 });
 
-describe("hangup readback comparison (offline)", () => {
-  const closed = { ...replayFixture, callState: "closed" };
+describe("hangup readback (offline PG row boundary)", () => {
+  const session = {
+    voiceSessionId: "session",
+    callId: "call",
+    providerAccountId: "provider",
+    dialogState: "closed",
+    mediaState: "ended",
+    lastAppliedControlSequence: 5,
+    sessionVersion: 8,
+  };
+  const close = {
+    voiceSessionId: session.voiceSessionId,
+    pbxCarrierLegId: "leg",
+    recordingId: "recording",
+    closeEvent: {
+      source: "media_worker",
+      sourceEventId: "source-1",
+      eventType: "call.ended",
+      sequence: 5,
+      occurredAt: "2026-12-12T00:00:00.000Z",
+      payload: { reason: "caller_hangup" },
+    },
+  } as const;
+  const event = {
+    event_id: "close-1",
+    leg_id: "leg",
+    provider_account_id: "provider",
+    source: "media_worker",
+    source_event_id: "source-1",
+    event_type: "call.ended",
+    sequence: "5",
+    occurred_at: new Date(close.closeEvent.occurredAt),
+    payload: { reason: "caller_hangup" },
+  };
+  const setup = {
+    work_id: "setup",
+    dedupe_key: "finalize_recording:ai:call",
+    status: "completed",
+    payload_ref: null,
+  };
+  const payload = {
+    voiceSessionId: "session",
+    callId: "call",
+    brandId: "brand",
+    linkedOrderId: "order",
+    recordingId: "recording",
+    closedAt: close.closeEvent.occurredAt,
+  };
+  const work = {
+    work_id: "work-1",
+    dedupe_key: "finalize_recording:ai:session",
+    status: "pending",
+    payload_ref: JSON.stringify(payload),
+  };
+  function read(events: unknown[], items: unknown[]) {
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: events })
+      .mockResolvedValueOnce({ rows: items });
+    return readHangup({ query }, session, "brand", {
+      orderId: "order",
+      recordingWorkId: "setup",
+      close,
+    });
+  }
+  const hangup = {
+    sessionVersion: 8,
+    eventId: "close-1",
+    sourceEventId: "source-1",
+    workId: "work-1",
+    dedupeKey: "finalize_recording:ai:session",
+  };
+  it("distinguishes the close work from the completed recorder prerequisite", async () => {
+    await expect(read([event], [work, setup])).resolves.toEqual(hangup);
+  });
+  it.each([
+    { fault: "missing", rows: [] },
+    {
+      fault: "duplicate",
+      rows: [
+        event,
+        {
+          ...event,
+          event_id: "close-2",
+          source_event_id: "source-2",
+          sequence: "6",
+        },
+      ],
+    },
+    {
+      fault: "other source ID",
+      rows: [{ ...event, source_event_id: "source-2" }],
+    },
+    { fault: "other leg", rows: [{ ...event, leg_id: "foreign" }] },
+    { fault: "changed payload", rows: [{ ...event, payload: {} }] },
+  ])("rejects a close event with $fault", async ({ rows }) => {
+    await expect(read(rows, [setup, work])).rejects.toThrow(
+      "matching durable close event",
+    );
+  });
+  it.each([
+    { fault: "missing", rows: [setup] },
+    {
+      fault: "duplicate",
+      rows: [
+        setup,
+        work,
+        { ...work, work_id: "work-2", dedupe_key: "another-key" },
+      ],
+    },
+    {
+      fault: "other key",
+      rows: [setup, { ...work, dedupe_key: "another-key" }],
+    },
+    {
+      fault: "other order",
+      rows: [
+        setup,
+        {
+          ...work,
+          payload_ref: JSON.stringify({ ...payload, linkedOrderId: "foreign" }),
+        },
+      ],
+    },
+    {
+      fault: "other close time",
+      rows: [
+        setup,
+        {
+          ...work,
+          payload_ref: JSON.stringify({ ...payload, closedAt: "other" }),
+        },
+      ],
+    },
+    {
+      fault: "malformed payload",
+      rows: [setup, { ...work, payload_ref: "{" }],
+    },
+  ])("rejects finalize_recording with $fault", async ({ rows }) => {
+    await expect(read([event], rows)).rejects.toThrow("finalize_recording");
+  });
+  it("does not exempt unrelated recorder work", async () => {
+    await expect(
+      read([event], [work, { ...setup, dedupe_key: "foreign" }]),
+    ).rejects.toThrow("pre-booking recorder work");
+  });
+
+  const closed = { ...replayFixture, callState: "closed", hangup };
   it("accepts a closed session with the original durable business identities", () => {
-    expect(() => assertHangupReplay(replayFixture, closed)).not.toThrow();
+    expect(() =>
+      assertHangupReplay(replayFixture, closed, closed),
+    ).not.toThrow();
   });
   it("requires a durably closed call", () => {
-    expect(() => assertHangupReplay(replayFixture, replayFixture)).toThrow(
+    expect(() =>
+      assertHangupReplay(replayFixture, closed, replayFixture),
+    ).toThrow("persisted call closure");
+  });
+  it("requires pre-close evidence", () => {
+    expect(() => assertHangupReplay(closed, closed, closed)).toThrow(
       "persisted call closure",
     );
   });
-  it("requires pre-close evidence", () => {
-    expect(() => assertHangupReplay(closed, closed)).toThrow(
+  it("rejects closed state alone without a durable hangup", () => {
+    const missing = { ...closed, hangup: null };
+    expect(() => assertHangupReplay(replayFixture, missing, missing)).toThrow(
       "persisted call closure",
     );
+  });
+  it.each([
+    { eventId: "close-2" },
+    { sourceEventId: "source-2" },
+    { workId: "work-2" },
+    { dedupeKey: "another-key" },
+    { sessionVersion: 9 },
+  ])("rejects replaced hangup evidence %j", (change) => {
+    expect(() =>
+      assertHangupReplay(replayFixture, closed, {
+        ...closed,
+        hangup: { ...hangup, ...change },
+      }),
+    ).toThrow("changed the close event");
   });
   it.each([
     { operationRef: "another-operation" },
@@ -91,7 +260,7 @@ describe("hangup readback comparison (offline)", () => {
     { driverTasks: [] },
   ])("rejects changed replay evidence %j", (change) => {
     expect(() =>
-      assertHangupReplay(replayFixture, { ...closed, ...change }),
+      assertHangupReplay(replayFixture, closed, { ...closed, ...change }),
     ).toThrow("changed the committed booking or dispatch");
   });
 });

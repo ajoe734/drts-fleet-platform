@@ -222,23 +222,23 @@ export async function verifyBooking(
   );
   const legId = admission.carrierLegId;
   if (!legId) throw new Error("Admission did not create a carrier leg");
+  const recordingId = `recording-${session.callId}`;
   await voice.withTransaction((tx) =>
     runner.enqueueWorkItem(tx, {
       voiceSessionId: sessionId,
       workType: "finalize_recording",
       dedupeKey: `finalize_recording:ai:${session.callId}`,
-      payloadRef: JSON.stringify({
-        recordingId: `recording-${session.callId}`,
-        legId,
-      }),
+      payloadRef: JSON.stringify({ recordingId, legId }),
     }),
   );
-  expect(
-    await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
-  ).toMatchObject({
+  const recording = await runner.runOnce({
+    supportedTypes: ["finalize_recording"],
+  });
+  expect(recording).toMatchObject({
     workType: "finalize_recording",
     success: true,
   });
+  if (!recording?.workId) throw new Error("Missing recorder prerequisite");
 
   const ports = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(
@@ -389,6 +389,7 @@ export async function verifyBooking(
     confirmationId,
     operationRef,
     orderId,
+    recordingWorkId: recording.workId,
   };
   const bookedSnapshot = await readback.createdBooking({
     ...input,
@@ -418,13 +419,31 @@ export async function verifyBooking(
     voiceSessionId: sessionId,
     expectedSessionVersion: current.sessionVersion,
     expectedLeaseEpoch: current.leaseEpoch,
-  };
+    pbxCarrierLegId: legId,
+    recordingId,
+    closeEvent: {
+      source: "media_worker",
+      sourceEventId: randomUUID(),
+      occurredAt: new Date().toISOString(),
+      sequence: current.lastAppliedControlSequence + 1,
+      eventType: "call.ended",
+      payload: { reason: "caller_hangup" },
+    },
+  } as const;
   expect(
-    (await sessionService.closeSessionWithFinalizeRecording(close)).deduped,
-  ).toBe(false);
+    await sessionService.closeSessionWithFinalizeRecording(close),
+  ).toMatchObject({
+    deduped: false,
+    workItemEnqueued: true,
+  });
+  const closedInput = { ...input, expectOffer: true, close };
+  const closed = await readback.createdBooking(closedInput);
   expect(
-    (await sessionService.closeSessionWithFinalizeRecording(close)).deduped,
-  ).toBe(true);
+    await sessionService.closeSessionWithFinalizeRecording(close),
+  ).toMatchObject({
+    deduped: true,
+    workItemEnqueued: false,
+  });
   await expect(callTool(confirm)).rejects.toThrow("voice_session_not_owner");
   const reconciled = await commands.query(
     headers.authorization,
@@ -433,8 +452,8 @@ export async function verifyBooking(
   );
   expect(reconciled?.commandId).toBe(before.receiptId);
   expect(reconciled?.orderId).toBe(orderId);
-  const after = await readback.createdBooking({ ...input, expectOffer: true });
-  assertHangupReplay(before, after);
+  const after = await readback.createdBooking(closedInput);
+  assertHangupReplay(before, closed, after);
   return {
     prePlaybackDenied: true,
     confirmedReplayStable: true,
