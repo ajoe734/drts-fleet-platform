@@ -530,6 +530,15 @@ const en: Dict = {
   "cases.reply.attachmentUploadFailed": "Attachment upload failed",
   "cases.reply.submitFailedFallback": "Reply failed to send",
   "cases.reply.networkError": "Network error, unable to connect",
+  "cases.reply.error.caseClosedNoReply":
+    "This case was closed before the reply was received. Ask Ops to reopen it before replying again.",
+  "cases.reply.error.casePlatformOwned":
+    "This case is attributed to the platform; the fleet cannot reply to it.",
+  "cases.reply.error.caseNotFleetScoped":
+    "This case is not scoped to your fleet and cannot be replied to here.",
+  "cases.reply.error.caseNotFound":
+    "This case no longer exists or has been removed.",
+  "cases.reply.error.validationError": "Reply content cannot be empty.",
   "case.responsibility.pillPrefix": "Attribution · ",
   "case.detail.attributionLabel": "Attribution",
   "case.detail.driverLabel": "Driver",
@@ -1359,6 +1368,14 @@ const zh: Dict = {
   "cases.reply.attachmentUploadFailed": "附件上傳失敗",
   "cases.reply.submitFailedFallback": "回覆送出失敗",
   "cases.reply.networkError": "網路錯誤，無法連線",
+  "cases.reply.error.caseClosedNoReply":
+    "此案件在回覆送達前已被結案，請聯繫 Ops 執行 reopen 後再重新回覆。",
+  "cases.reply.error.casePlatformOwned":
+    "此案件責任歸屬 platform，車行無法回覆。",
+  "cases.reply.error.caseNotFleetScoped":
+    "此案件不在本車行範圍內，無法在此回覆。",
+  "cases.reply.error.caseNotFound": "此案件不存在或已被移除。",
+  "cases.reply.error.validationError": "回覆內容不得為空。",
   "case.responsibility.pillPrefix": "責任歸屬 · ",
   "case.detail.attributionLabel": "責任歸屬",
   "case.detail.driverLabel": "司機",

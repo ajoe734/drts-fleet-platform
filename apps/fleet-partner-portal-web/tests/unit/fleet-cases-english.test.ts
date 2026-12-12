@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -5,8 +6,9 @@ import { execFileSync } from "node:child_process";
 import * as React from "react";
 import { isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import ts from "typescript";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { translations, t } from "../../lib/translations";
 
 // Base SHA the FLEET-PORTAL-CASES-ENGLISH-20261209 gap inventory was taken
@@ -582,6 +584,99 @@ describe("case-reply-composer switches locale via the real component + real Lang
       if (locale === "en") {
         expect(/[一-鿿]/u.test(html)).toBe(false);
       }
+    },
+  );
+});
+
+// Gap: a real reply-submit failure (fetch resolves, but the API responds
+// non-2xx) rendered the API's single-language error.message verbatim --
+// e.g. the real CASE_CLOSED_NO_REPLY text is zh-only -- so the en UI showed
+// Chinese. This renders the real component interactively (fireEvent on the
+// real submit button, not a prop/mock standing in for the submit path) with
+// a stubbed fetch boundary, so only the network edge is faked.
+const RAW_API_CASE_CLOSED_MESSAGE =
+  "案件已 closed 仍嘗試回覆：需請 Ops 執行 reopen 才能再次回覆。";
+
+describe("case-reply-composer maps a real submit-failure error.code to a bilingual message", () => {
+  const composerLoad = createComposerLoader();
+  const { LanguageProvider } = composerLoad<typeof import("../../lib/i18n")>(
+    resolve(appRoot, "lib/i18n.tsx"),
+  );
+  const { CaseReplyComposer } = composerLoad<
+    typeof import("../../app/cases/[caseId]/case-reply-composer")
+  >(resolve(appRoot, "app/cases/[caseId]/case-reply-composer.tsx"));
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    cleanup();
+    global.fetch = originalFetch;
+  });
+
+  async function submitDraft(locale: "en" | "zh") {
+    render(
+      React.createElement(LanguageProvider, {
+        defaultLocale: locale,
+        children: React.createElement(CaseReplyComposer, {
+          caseDetail: liveCase() as any,
+          initialAttachments: [],
+        }),
+      }),
+    );
+    const draft = "We dispatched a replacement driver to the rider.";
+    fireEvent.change(screen.getByLabelText(t("cases.replyContent", locale)), {
+      target: { value: draft },
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: t("cases.reply.submitLabel", locale),
+      }),
+    );
+    return draft;
+  }
+
+  it.each(["en", "zh"] as const)(
+    "%s locale shows the bilingual CASE_CLOSED_NO_REPLY message (not the API's zh-only text) and keeps the draft",
+    async (locale) => {
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "CASE_CLOSED_NO_REPLY",
+              message: RAW_API_CASE_CLOSED_MESSAGE,
+            },
+          }),
+          { status: 409 },
+        ),
+      );
+      const draft = await submitDraft(locale);
+      expect(
+        await screen.findByText(
+          t("cases.reply.error.caseClosedNoReply", locale),
+        ),
+      ).toBeTruthy();
+      expect(screen.queryByText(RAW_API_CASE_CLOSED_MESSAGE)).toBeNull();
+      expect(
+        (screen.getByLabelText(t("cases.replyContent", locale)) as HTMLTextAreaElement)
+          .value,
+      ).toBe(draft);
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
+      }
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale falls back to the generic submit-failed message for an unknown/missing error.code",
+    async (locale) => {
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: { message: "boom" } }), {
+          status: 500,
+        }),
+      );
+      await submitDraft(locale);
+      expect(
+        await screen.findByText(t("cases.reply.submitFailedFallback", locale)),
+      ).toBeTruthy();
     },
   );
 });

@@ -26,6 +26,18 @@ import type {
   FleetCaseAttachmentRecord,
 } from "@/lib/fleet-portal-data.server";
 
+// The API's error.message is written in a single language and is never
+// localized, so only its stable error.code (not the message text) may be
+// shown to the user; unknown/missing codes fall back to a generic
+// current-locale message instead of leaking the raw API text.
+const REPLY_ERROR_CODE_KEYS: Record<string, string> = {
+  CASE_CLOSED_NO_REPLY: "cases.reply.error.caseClosedNoReply",
+  CASE_PLATFORM_OWNED: "cases.reply.error.casePlatformOwned",
+  CASE_NOT_FLEET_SCOPED: "cases.reply.error.caseNotFleetScoped",
+  CASE_NOT_FOUND: "cases.reply.error.caseNotFound",
+  VALIDATION_ERROR: "cases.reply.error.validationError",
+};
+
 interface CaseReplyComposerProps {
   caseDetail: FleetCaseItem;
   initialAttachments: FleetCaseAttachmentRecord[];
@@ -379,8 +391,13 @@ export function CaseReplyComposer({
 
         if (!res.ok) {
           const errData = await res.json().catch(() => null);
+          const errorCode = errData?.error?.code;
+          const errorKey =
+            typeof errorCode === "string"
+              ? REPLY_ERROR_CODE_KEYS[errorCode]
+              : undefined;
           setErrorMessage(
-            errData?.error?.message || t("cases.reply.submitFailedFallback"),
+            t(errorKey ?? "cases.reply.submitFailedFallback"),
           );
           setReplyState("failed");
           return;
