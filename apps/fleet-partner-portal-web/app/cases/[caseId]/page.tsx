@@ -313,12 +313,14 @@ export default async function FleetCaseDetailPage({
   const isClosed = c.status === "closed";
   const isPlatform = c.responsibility === "platform";
   const isUnattributed = c.responsibility === "unattributed";
+  const categoryLabel = formatFleetCodeLabel(locale, "case.category", c.cat);
+  const severityLabel = formatFleetCodeLabel(locale, "case.severity", c.severity);
+  const statusLabel = formatFleetCodeLabel(locale, "case.status", c.status);
   const responsibilityLabel = formatFleetCodeLabel(
     locale,
     "case.responsibility",
     c.responsibility,
   );
-  const status = isClosed ? "closed" : c.status;
   const slaLabel = t(
     c.slaBreach === null
       ? "case.sla.unknown"
@@ -373,10 +375,10 @@ export default async function FleetCaseDetailPage({
               tone={isClosed ? "neutral" : (c.slaTone as any)}
               dot
             >
-              {isClosed ? t("case.status.closed", locale) : slaLabel}
+              {isClosed ? statusLabel : slaLabel}
             </CanvasPill>
             <CanvasPill theme={theme} tone="danger">
-              {formatFleetCodeLabel(locale, "case.severity", c.severity)}
+              {severityLabel}
             </CanvasPill>
             <CanvasPill
               theme={theme}
@@ -386,7 +388,7 @@ export default async function FleetCaseDetailPage({
             </CanvasPill>
           </span>
         }
-        subtitle={`${formatFleetCodeLabel(locale, "case.category", c.cat)} · ${c.desc}`}
+        subtitle={`${categoryLabel} · ${c.desc}`}
         actions={
           <div style={{ display: "flex", gap: 8 }}>
             <CaseExportAction
@@ -501,12 +503,12 @@ export default async function FleetCaseDetailPage({
                   },
                   {
                     k: t("case.detail.field.category", locale),
-                    v: formatFleetCodeLabel(locale, "case.category", c.cat),
+                    v: categoryLabel,
                     mono: true,
                   },
                   {
                     k: t("case.detail.field.severity", locale),
-                    v: formatFleetCodeLabel(locale, "case.severity", c.severity),
+                    v: severityLabel,
                     mono: true,
                   },
                   {
@@ -528,10 +530,10 @@ export default async function FleetCaseDetailPage({
                     v: (
                       <CanvasPill
                         theme={theme}
-                        tone={status === "closed" ? "neutral" : "info"}
+                        tone={isClosed ? "neutral" : "info"}
                         dot
                       >
-                        {t(`case.status.${status}`, locale)}
+                        {statusLabel}
                       </CanvasPill>
                     ),
                   },

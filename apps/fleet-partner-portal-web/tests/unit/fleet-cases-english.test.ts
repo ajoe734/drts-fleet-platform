@@ -230,6 +230,18 @@ function textOf(node: unknown, seen: Set<unknown> = new Set()): string {
     .join("");
 }
 
+function findElement(
+  node: React.ReactNode,
+  matches: (props: Record<string, unknown>) => boolean,
+): React.ReactElement<Record<string, unknown>> | undefined {
+  for (const child of React.Children.toArray(node)) {
+    if (!isValidElement<Record<string, unknown>>(child)) continue;
+    if (matches(child.props)) return child;
+    const match = findElement(child.props.children as React.ReactNode, matches);
+    if (match) return match;
+  }
+}
+
 const load = createLoader();
 
 const FleetCaseErrorsPage = load<typeof import("../../app/cases/errors/page")>(
@@ -508,6 +520,77 @@ describe("case detail page switches locale via the real page + t()", () => {
       expect(text).not.toContain(t("case.category.driver_conduct", other));
       expect(text).not.toContain(t("case.severity.high", other));
       expect(text).not.toContain(t("case.status.under_investigation", other));
+    },
+  );
+
+  it.each([
+    {
+      type: "complaint",
+      cat: "late_arrival",
+      severity: "normal",
+      status: "new",
+      en: ["Late arrival", "Normal", "New"],
+      zh: ["遲到", "一般", "新建"],
+    },
+    {
+      type: "complaint",
+      cat: "settlement_dispute",
+      severity: "normal",
+      status: "assigned",
+      en: ["Settlement dispute", "Normal", "Assigned"],
+      zh: ["對帳爭議", "一般", "已指派"],
+    },
+    {
+      type: "incident",
+      cat: "vehicle_damage",
+      severity: "critical",
+      status: "investigating",
+      en: ["Vehicle damage", "Critical", "Under investigation"],
+      zh: ["車輛損壞", "嚴重", "調查中"],
+    },
+  ] as const)(
+    "switches locale for $cat in the detail header and summary",
+    async ({ en, zh, ...codes }) => {
+      caseDetailFixture.caseDetail = liveCase(
+        codes.type === "incident"
+          ? { ...codes, slaBreach: null, slaDueAt: null }
+          : codes,
+      );
+      for (const [locale, [category, severity, status]] of [
+        ["en", en],
+        ["zh", zh],
+      ] as const) {
+        localeCookieValue = locale;
+        const tree = await FleetCaseDetailPage({
+          params: Promise.resolve({ caseId: "case-2026-0042" }),
+        });
+        const header = findElement(
+          tree,
+          ({ subtitle }) =>
+            typeof subtitle === "string" && subtitle.endsWith(" · late pickup"),
+        );
+        const categoryField = t("case.detail.field.category", locale);
+        type SummaryItem = { k: string; v: React.ReactNode };
+        const summary = findElement(
+          tree,
+          ({ items }) =>
+            Array.isArray(items) &&
+            items.some((item: SummaryItem) => item.k === categoryField),
+        );
+        expect.soft(header?.props.subtitle, locale).toBe(`${category} · late pickup`);
+        expect.soft(textOf(header?.props.title), locale).toContain(severity);
+        const items = summary?.props.items as SummaryItem[] | undefined;
+        const values = ["category", "severity", "status"].map((field) => {
+          const label = t(`case.detail.field.${field}`, locale);
+          const value = items?.find(({ k }) => k === label)?.v;
+          return textOf(
+            isValidElement<{ children?: React.ReactNode }>(value)
+              ? value.props.children
+              : value,
+          );
+        });
+        expect.soft(values, locale).toEqual([category, severity, status]);
+      }
     },
   );
 
