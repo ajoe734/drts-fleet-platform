@@ -5,48 +5,53 @@ import {
   CanvasIcon,
 } from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
+import { getServerLocale } from "@/lib/server-locale";
+import { t, type Locale } from "@/lib/translations";
 
 export const dynamic = "force-dynamic";
 
-const CASE_ERRORS = [
-  {
-    code: "CASE_NOT_FLEET_SCOPED",
-    when: "嘗試開啟非本車行案件",
-    fix: "僅能存取本車行旗下司機 / 車輛案件；案件不在清單中",
-  },
-  {
-    code: "CASE_PLATFORM_OWNED",
-    when: "案件責任歸屬 platform",
-    fix: "唯讀檢視；回覆按鈕停用，車行無法處理 — 見 /cases/cmp_0912",
-  },
-  {
-    code: "CASE_CLOSED_NO_REPLY",
-    when: "案件已 closed 仍嘗試回覆",
-    fix: "需請 Ops 執行 reopen 才能再次回覆",
-  },
-  {
-    code: "CASE_REPLY_SUBMIT_FAILED",
-    when: "回覆送出失敗（網路 / 伺服器錯誤）",
-    fix: "內容不遺失，可直接重試 — 見案件詳情回覆區",
-  },
-  {
-    code: "CASE_REPLY_DUPLICATE",
-    when: "同一 idempotency-key 重複送出回覆",
-    fix: "回傳原始回覆的 receipt，不建立第二筆歷程",
-  },
-  {
-    code: "CASE_ATTACHMENT_UPLOAD_FAILED",
-    when: "附件直傳物件儲存失敗",
-    fix: "該筆附件可個別重試，不影響已送出的回覆文字",
-  },
-  {
-    code: "CASE_ATTACHMENT_TOO_LARGE",
-    when: "附件超過大小限制",
-    fix: "請壓縮或分件上傳，限制由 API 回傳",
-  },
-];
+function caseErrors(locale: Locale) {
+  return [
+    {
+      code: "CASE_NOT_FLEET_SCOPED",
+      when: t("cases.errors.caseNotFleetScoped.when", locale),
+      fix: t("cases.errors.caseNotFleetScoped.fix", locale),
+    },
+    {
+      code: "CASE_PLATFORM_OWNED",
+      when: t("cases.errors.casePlatformOwned.when", locale),
+      fix: t("cases.errors.casePlatformOwned.fix", locale),
+    },
+    {
+      code: "CASE_CLOSED_NO_REPLY",
+      when: t("cases.errors.caseClosedNoReply.when", locale),
+      fix: t("cases.errors.caseClosedNoReply.fix", locale),
+    },
+    {
+      code: "CASE_REPLY_SUBMIT_FAILED",
+      when: t("cases.errors.caseReplySubmitFailed.when", locale),
+      fix: t("cases.errors.caseReplySubmitFailed.fix", locale),
+    },
+    {
+      code: "CASE_REPLY_DUPLICATE",
+      when: t("cases.errors.caseReplyDuplicate.when", locale),
+      fix: t("cases.errors.caseReplyDuplicate.fix", locale),
+    },
+    {
+      code: "CASE_ATTACHMENT_UPLOAD_FAILED",
+      when: t("cases.errors.caseAttachmentUploadFailed.when", locale),
+      fix: t("cases.errors.caseAttachmentUploadFailed.fix", locale),
+    },
+    {
+      code: "CASE_ATTACHMENT_TOO_LARGE",
+      when: t("cases.errors.caseAttachmentTooLarge.when", locale),
+      fix: t("cases.errors.caseAttachmentTooLarge.fix", locale),
+    },
+  ];
+}
 
-export default function FleetCaseErrorsPage() {
+export default async function FleetCaseErrorsPage() {
+  const locale = await getServerLocale();
   const theme = buildFleetTheme();
 
   return (
@@ -65,16 +70,18 @@ export default function FleetCaseErrorsPage() {
           href="/cases"
           style={{ color: theme.accent, textDecoration: "none" }}
         >
-          {"事故 / 申訴"}
+          {t("cases.title", locale)}
         </Link>
         <span style={{ color: theme.textDim }}>/</span>
-        <span style={{ color: theme.text }}>{"錯誤狀態"}</span>
+        <span style={{ color: theme.text }}>
+          {t("cases.errors.breadcrumb", locale)}
+        </span>
       </div>
 
       <CanvasPageHeader
         theme={theme}
-        title={"案件錯誤 / Edge States"}
-        subtitle="R12 · 每個錯誤皆由 API 決定，UI 僅呈現訊息與後續指引"
+        title={t("cases.errors.title", locale)}
+        subtitle={t("cases.errors.subtitle", locale)}
       />
 
       <div
@@ -97,7 +104,7 @@ export default function FleetCaseErrorsPage() {
               textDecoration: "none",
             }}
           >
-            {"← 返回事故 / 申訴列表"}
+            {t("cases.backToIncidentsList", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -108,7 +115,7 @@ export default function FleetCaseErrorsPage() {
               textDecoration: "none",
             }}
           >
-            {"查看附件/歷程讀取狀態"}
+            {t("cases.viewAccessStates", locale)}
           </Link>
         </div>
 
@@ -119,7 +126,7 @@ export default function FleetCaseErrorsPage() {
             gap: 12,
           }}
         >
-          {CASE_ERRORS.map(({ code, when, fix }) => (
+          {caseErrors(locale).map(({ code, when, fix }) => (
             <CanvasCard theme={theme} key={code} padding={14}>
               <div
                 style={{
