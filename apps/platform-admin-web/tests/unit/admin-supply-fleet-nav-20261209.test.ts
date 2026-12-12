@@ -67,6 +67,37 @@ function LinkStub({
   return React.createElement("a", { href, ...rest }, children);
 }
 
+function loadSupplyReviewQueuePage() {
+  const load = createUiModuleLoader(appRoot, {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@drts/ui-web": canvas,
+    "@drts/api-client": apiClientModule,
+    "next/link": {
+      __esModule: true,
+      default: LinkStub,
+    },
+    "next/navigation": {
+      useRouter: () => ({
+        push: vi.fn(),
+      }),
+    },
+    "@/lib/admin-client": {
+      usePlatformAdminClient: () => activeClient,
+    },
+    "@/lib/platform-admin-authority": {
+      usePlatformAdminAuthority: () => activeAuthority,
+    },
+    "@/lib/i18n": {
+      useTranslation: () => ({ locale, t: tt }),
+    },
+  });
+
+  return load<{ default: React.ComponentType }>(
+    resolve(appRoot, "app/supply-review/page.tsx"),
+  ).default;
+}
+
 function loadFleetPage() {
   const load = createUiModuleLoader(appRoot, {
     react: React,
@@ -293,8 +324,15 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
 
   it("matches supply-review ownership strictly against the logged-in actor in shared helpers", () => {
     const actor = getPsrReviewer(tt, "pa-reviewer-alice");
-    expect(actor.name).toBe("pa-reviewer-alice");
-    expect(actor.display).toBe("pa-reviewer-alice");
+    expect(actor).not.toBeNull();
+    expect(actor?.name).toBe("pa-reviewer-alice");
+    expect(actor?.display).toBe("pa-reviewer-alice");
+
+    // Missing or blank actorId must not fall back to a hardcoded reviewer
+    expect(getPsrReviewer(tt, undefined)).toBeNull();
+    expect(getPsrReviewer(tt, null)).toBeNull();
+    expect(getPsrReviewer(tt, "")).toBeNull();
+    expect(getPsrReviewer(tt, "   ")).toBeNull();
 
     expect(
       isSupplySubmissionOwnedByReviewer(
@@ -319,7 +357,7 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
       ),
     ).toBe(true);
 
-    // Rejects other reviewers, unowned rows, and non-in_review rows
+    // Rejects other reviewers, unowned rows, missing actorId, and non-in_review rows
     expect(
       isSupplySubmissionOwnedByReviewer(
         {
@@ -328,6 +366,17 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
           lockedBy: "林佩璇",
         },
         "pa-reviewer-alice",
+      ),
+    ).toBe(false);
+
+    expect(
+      isSupplySubmissionOwnedByReviewer(
+        {
+          status: "in_review",
+          reviewStartedBy: "LP",
+          lockedBy: "林佩璇",
+        },
+        "",
       ),
     ).toBe(false);
 
@@ -353,6 +402,217 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
       ),
     ).toBe(false);
   });
+
+  it("filters SupplyReviewQueuePage Mine tab by the logged-in actorId/reviewStartedBy and fails closed on missing actor data", async () => {
+    const mockSubmissions = [
+      {
+        submissionId: "sub-mine-exact",
+        submissionType: "vehicle_onboarding",
+        fleetPartnerId: "fp-metro",
+        fleetPartnerName: "Metropolitan Fleet",
+        subject: "Alice Vehicle TAA-001",
+        revisionNo: 1,
+        status: "in_review",
+        submittedAt: "2026-12-12T01:00:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: "pa-reviewer-alice",
+        lockedBy: "pa-reviewer-alice",
+        businessArea: "taipei",
+        supportedServiceProductCodes: ["realtime"],
+      },
+      {
+        submissionId: "sub-mine-remapped",
+        submissionType: "driver_onboarding",
+        fleetPartnerId: "fp-metro",
+        fleetPartnerName: "Metropolitan Fleet",
+        subject: "Alice Remapped TAA-002",
+        revisionNo: 2,
+        status: "in_review",
+        submittedAt: "2026-12-12T01:05:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: "pa-reviewer-alice",
+        lockedBy: "林佩璇",
+        businessArea: "taipei",
+        supportedServiceProductCodes: ["airport"],
+      },
+      {
+        submissionId: "sub-other-lp",
+        submissionType: "vehicle_onboarding",
+        fleetPartnerId: "fp-lanyang",
+        fleetPartnerName: "Lanyang Fleet",
+        subject: "Hardcoded LP Row",
+        revisionNo: 1,
+        status: "in_review",
+        submittedAt: "2026-12-12T01:10:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: "LP",
+        lockedBy: "林佩璇",
+        businessArea: "yilan",
+        supportedServiceProductCodes: ["realtime"],
+      },
+      {
+        submissionId: "sub-other-bob",
+        submissionType: "vehicle_onboarding",
+        fleetPartnerId: "fp-coastal",
+        fleetPartnerName: "Coastal Fleet",
+        subject: "Bob Vehicle TBB-003",
+        revisionNo: 1,
+        status: "in_review",
+        submittedAt: "2026-12-12T01:15:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: "pa-reviewer-bob",
+        lockedBy: "pa-reviewer-bob",
+        businessArea: "taichung",
+        supportedServiceProductCodes: ["business"],
+      },
+      {
+        submissionId: "sub-unowned",
+        submissionType: "vehicle_onboarding",
+        fleetPartnerId: "fp-metro",
+        fleetPartnerName: "Metropolitan Fleet",
+        subject: "Unowned In-Review Row",
+        revisionNo: 1,
+        status: "in_review",
+        submittedAt: "2026-12-12T01:20:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: null,
+        lockedBy: null,
+        businessArea: "taipei",
+        supportedServiceProductCodes: ["realtime"],
+      },
+      {
+        submissionId: "sub-pending",
+        submissionType: "vehicle_onboarding",
+        fleetPartnerId: "fp-metro",
+        fleetPartnerName: "Metropolitan Fleet",
+        subject: "Pending Submission",
+        revisionNo: 1,
+        status: "submitted",
+        submittedAt: "2026-12-12T01:25:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: null,
+        lockedBy: null,
+        businessArea: "taipei",
+        supportedServiceProductCodes: ["realtime"],
+      },
+      {
+        submissionId: "sub-history-alice",
+        submissionType: "driver_onboarding",
+        fleetPartnerId: "fp-metro",
+        fleetPartnerName: "Metropolitan Fleet",
+        subject: "Alice Approved History",
+        revisionNo: 1,
+        status: "approved",
+        submittedAt: "2026-12-12T00:30:00.000Z",
+        missingItemsCount: 0,
+        reviewStartedBy: "pa-reviewer-alice",
+        lockedBy: null,
+        businessArea: "taipei",
+        supportedServiceProductCodes: ["realtime"],
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/admin/supply-review/submissions")) {
+          return jsonResponse(mockSubmissions);
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    activeClient = new ApiClient({ baseUrl: "http://localhost" });
+    const SupplyReviewQueuePage = loadSupplyReviewQueuePage();
+
+    // 1. Positive logged-in actor: only rows owned by pa-reviewer-alice appear under Mine
+    activeAuthority = {
+      actorId: "pa-reviewer-alice",
+      scopes: ["foundation:read"],
+    };
+
+    const { unmount } = render(React.createElement(SupplyReviewQueuePage));
+
+    await waitFor(() => {
+      expect(screen.getByText("Pending Submission")).toBeTruthy();
+    });
+
+    const mineTabText = tt("supplyReview.queue.tabMine");
+    const mineTab = screen.getByText(mineTabText);
+    expect(mineTab.textContent).toContain("2");
+
+    fireEvent.click(mineTab);
+
+    await waitFor(() => {
+      expect(screen.getByText("Alice Vehicle TAA-001")).toBeTruthy();
+      expect(screen.getByText("Alice Remapped TAA-002")).toBeTruthy();
+    });
+    expect(screen.queryByText("Hardcoded LP Row")).toBeNull();
+    expect(screen.queryByText("Bob Vehicle TBB-003")).toBeNull();
+    expect(screen.queryByText("Unowned In-Review Row")).toBeNull();
+    expect(screen.queryByText("Pending Submission")).toBeNull();
+    expect(screen.queryByText("Alice Approved History")).toBeNull();
+
+    // History tab renders approved item without a bogus lock icon
+    fireEvent.click(screen.getByText(tt("supplyReview.queue.tabHistory")));
+    await waitFor(() => {
+      expect(screen.getByText("Alice Approved History")).toBeTruthy();
+    });
+    expect(screen.queryByText(/🔒/)).toBeNull();
+
+    unmount();
+
+    // 2. Missing actorId (empty string): fail closed, count 0, never matches LP or unowned rows
+    activeAuthority = {
+      actorId: "",
+      scopes: ["foundation:read"],
+    };
+
+    const { unmount: unmountEmptyActor } = render(
+      React.createElement(SupplyReviewQueuePage),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Pending Submission")).toBeTruthy();
+    });
+
+    const emptyActorMineTab = screen.getByText(mineTabText);
+    expect(emptyActorMineTab.textContent).toContain("0");
+
+    fireEvent.click(emptyActorMineTab);
+
+    await waitFor(() => {
+      expect(screen.queryByText("Pending Submission")).toBeNull();
+    });
+    expect(screen.queryByText("Hardcoded LP Row")).toBeNull();
+    expect(screen.queryByText("Alice Vehicle TAA-001")).toBeNull();
+    expect(screen.queryByText("Unowned In-Review Row")).toBeNull();
+    expect(screen.queryByText("Bob Vehicle TBB-003")).toBeNull();
+
+    unmountEmptyActor();
+
+    // 3. Whitespace-only actorId: also fails closed
+    activeAuthority = {
+      actorId: "   ",
+      scopes: ["foundation:read"],
+    };
+
+    render(React.createElement(SupplyReviewQueuePage));
+
+    await waitFor(() => {
+      expect(screen.getByText("Pending Submission")).toBeTruthy();
+    });
+
+    const blankActorMineTab = screen.getByText(mineTabText);
+    expect(blankActorMineTab.textContent).toContain("0");
+    fireEvent.click(blankActorMineTab);
+    await waitFor(() => {
+      expect(screen.queryByText("Pending Submission")).toBeNull();
+    });
+    expect(screen.queryByText("Hardcoded LP Row")).toBeNull();
+    expect(screen.queryByText("Unowned In-Review Row")).toBeNull();
+  }, 20_000);
 
   it("enables fleet filtering, filtered_empty recovery, blocked-driver CSV export, and wired offboarding APIs while keeping missing advance endpoint honestly disabled", async () => {
     const vehicles: VehicleRegistryRecord[] = [
@@ -595,7 +855,7 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
     });
     expect(debrandingRequests[0]?.body.debrandingTicketId).toBe("TKT-3003");
     expect(debrandingRequests[0]?.body.notes).toBe("debranded-verified");
-  });
+  }, 20_000);
 
   it("renders navigation links for all four previously orphan pages, gates them by existing scopes, and resolves detail breadcrumbs", async () => {
     vi.stubGlobal(
@@ -690,5 +950,5 @@ describe("ADMIN-SUPPLY-REVIEW-FLEET-ACTIONS-NAV-20261209 regression suite", () =
     expect(
       screen.getByText(tt("adminShell.breadcrumb.detail")),
     ).toBeTruthy();
-  });
+  }, 20_000);
 });

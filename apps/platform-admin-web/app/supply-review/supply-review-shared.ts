@@ -18,27 +18,17 @@ export type SupplyReviewActor = {
   role: string;
 };
 
-export const PSR_REVIEWER: SupplyReviewActor = {
-  name: "LP",
-  display: "林佩璇",
-  role: "platform_supply_reviewer",
-};
-
 export function getPsrReviewer(
-  t?: TranslateFn,
+  _t?: TranslateFn,
   actorId?: string | null,
-): SupplyReviewActor {
+): SupplyReviewActor | null {
   const normalizedActorId = actorId?.trim();
-  if (normalizedActorId) {
-    return {
-      name: normalizedActorId,
-      display: normalizedActorId,
-      role: "platform_supply_reviewer",
-    };
+  if (!normalizedActorId) {
+    return null;
   }
   return {
-    name: "LP",
-    display: t ? t("supplyReview.reviewerDisplay") : "林佩璇",
+    name: normalizedActorId,
+    display: normalizedActorId,
     role: "platform_supply_reviewer",
   };
 }
