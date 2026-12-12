@@ -6,6 +6,7 @@ import {
   getPartnerRouteContext,
 } from "@/lib/api-client";
 import {
+  clearRejectedEmbedSessionCookie,
   loadPartnerEmbedBookingRecord,
   partnerReadValue,
   writeEmbedSessionCookie,
@@ -86,12 +87,15 @@ export default async function PartnerReceiptPage({
       } catch (error) {
         // Keep a valid session for the error reload after a business
         // rejection, but never renew an expired or unauthorized token.
-        if (
-          error instanceof PartnerAuthorityError &&
-          error.status !== 401 &&
-          error.status !== 403
-        ) {
-          await writeEmbedSessionCookie(entry.entrySlug, sessionToken);
+        if (error instanceof PartnerAuthorityError) {
+          if (error.status === 401) {
+            await clearRejectedEmbedSessionCookie(
+              entry.entrySlug,
+              sessionToken,
+            );
+          } else if (error.status !== 403) {
+            await writeEmbedSessionCookie(entry.entrySlug, sessionToken);
+          }
         }
         throw error;
       }

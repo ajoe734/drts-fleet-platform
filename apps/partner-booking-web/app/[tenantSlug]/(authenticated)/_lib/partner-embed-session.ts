@@ -144,4 +144,5 @@ export async function loadPartnerEmbedBookingRecord(
   };
 }
 
+export { clearRejectedEmbedSessionCookie } from "./partner-embed-session-cookie";
 export { writeEmbedSessionCookie };

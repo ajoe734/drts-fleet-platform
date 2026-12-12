@@ -10,23 +10,24 @@ vi.mock("@/lib/server-locale", () => ({
   getServerLocale: async () => localeControl.locale,
 }));
 
-// Stands in for the real next/headers-backed cookie jar (which has no
-// request context to attach to when calling these page functions directly
-// in a unit test) with a plain in-memory map, keyed the same way the real
-// module scopes it: one slot per partner entrySlug.
+// Replace the Next request store at its boundary. The actual entry-scoped
+// cookie naming, options and expiration checks still run in the server actions.
 const embedSessionCookieJar = vi.hoisted(() => new Map<string, string>());
 const embedSessionCookieWrites = vi.hoisted(() => vi.fn());
-vi.mock(
-  "@/app/[tenantSlug]/(authenticated)/_lib/partner-embed-session-cookie",
-  () => ({
-    readEmbedSessionCookie: async (entrySlug: string) =>
-      embedSessionCookieJar.get(entrySlug) ?? null,
-    writeEmbedSessionCookie: async (entrySlug: string, accessToken: string) => {
-      embedSessionCookieWrites(entrySlug, accessToken);
-      embedSessionCookieJar.set(entrySlug, accessToken);
+const sessionCookie = "drts_partner_embed_session_sim-cancel";
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => {
+      const value = embedSessionCookieJar.get(name);
+      return value === undefined ? undefined : { name, value };
+    },
+    set: (name: string, value: string, options: { maxAge: number }) => {
+      embedSessionCookieWrites(name, value, options);
+      if (options.maxAge === 0) embedSessionCookieJar.delete(name);
+      else embedSessionCookieJar.set(name, value);
     },
   }),
-);
+}));
 
 afterEach(() => {
   clearPartnerEntryAuthorityCacheForTests();
@@ -432,7 +433,7 @@ describe("partner booking confirmed/receipt cancel action", () => {
       args({ issuerSession: "SIM-bank-signed-session-token" }),
     );
     expect(api.handoffRequests).toHaveLength(1);
-    expect(embedSessionCookieJar.get("sim-cancel")).toBeUndefined();
+    expect(embedSessionCookieJar.get(sessionCookie)).toBeUndefined();
 
     const cancelAction = page.props.cancelAction as (
       formData: FormData,
@@ -454,7 +455,7 @@ describe("partner booking confirmed/receipt cancel action", () => {
     expect(api.cancelRequests[0]!.authorization).toBe(
       "Bearer SIM-cancel-session",
     );
-    expect(embedSessionCookieJar.get("sim-cancel")).toBe("SIM-cancel-session");
+    expect(embedSessionCookieJar.get(sessionCookie)).toBe("SIM-cancel-session");
 
     // The bank's one-time issuerSession was already spent on the read
     // above; this reload carries none at all and must rely on the cookie.
@@ -490,7 +491,7 @@ describe.each([
     "replaces an old cookie rejected with %s using a fresh issuerSession and persists the new session after cancel",
     async (rejectedCookieStatus) => {
       const api = transport({ strict: true, rejectedCookieStatus });
-      embedSessionCookieJar.set("sim-cancel", "SIM-old-cookie");
+      embedSessionCookieJar.set(sessionCookie, "SIM-old-cookie");
       const page = await Page(
         args({
           issuerSession: "SIM-fresh-issuer",
@@ -513,7 +514,9 @@ describe.each([
       expect(api.cancelRequests[0]?.authorization).toBe(
         "Bearer SIM-fresh-session",
       );
-      expect(embedSessionCookieJar.get("sim-cancel")).toBe("SIM-fresh-session");
+      expect(embedSessionCookieJar.get(sessionCookie)).toBe(
+        "SIM-fresh-session",
+      );
       expect(
         renderToStaticMarkup(
           await Page(args({ partnerUserRef: "SIM-account-B" })),
@@ -558,7 +561,7 @@ describe.each([
 
   it("does not turn a missing ref on a cookie read into a literal null link", async () => {
     transport({ strict: true });
-    embedSessionCookieJar.set("sim-cancel", "SIM-cancel-session");
+    embedSessionCookieJar.set(sessionCookie, "SIM-cancel-session");
     const page = await Page({
       params: Promise.resolve({ tenantSlug: "sim-cancel" }),
       searchParams: Promise.resolve({ bookingId: "booking-SIM-cancel" }),
@@ -568,25 +571,53 @@ describe.each([
     expect(html).not.toContain("partnerUserRef=null");
   });
 
-  it.each([401, 403] as const)(
-    "does not renew a session rejected by cancel with %s",
-    async (status) => {
-      const api = transport();
-      embedSessionCookieJar.set("sim-cancel", "SIM-cancel-session");
-      const page = await Page(args());
-      api.failNextCancel(status);
-      expect(await cancel(page)).toContain("cancelError=1");
-      expect(api.cancelRequests).toHaveLength(1);
-      expect(embedSessionCookieWrites).not.toHaveBeenCalled();
-    },
-  );
+  it("expires the rejected entry cookie on 401", async () => {
+    const api = transport();
+    const otherEntryCookie = "drts_partner_embed_session_other-entry";
+    embedSessionCookieJar.set(sessionCookie, "SIM-cancel-session");
+    embedSessionCookieJar.set(otherEntryCookie, "SIM-other-entry");
+    const page = await Page(args());
+    api.failNextCancel(401);
+    expect(await cancel(page)).toContain("cancelError=1");
+    expect(embedSessionCookieWrites).toHaveBeenCalledWith(sessionCookie, "", {
+      path: "/sim-cancel",
+      maxAge: 0,
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+    });
+    expect(embedSessionCookieJar.has(sessionCookie)).toBe(false);
+    expect(embedSessionCookieJar.get(otherEntryCookie)).toBe("SIM-other-entry");
+  });
+
+  it("preserves a newer sign-in when an older action receives 401", async () => {
+    const api = transport();
+    embedSessionCookieJar.set(sessionCookie, "SIM-cancel-session");
+    const olderPage = await Page(args());
+    embedSessionCookieJar.set(sessionCookie, "SIM-fresh-session");
+    api.failNextCancel(401);
+    expect(await cancel(olderPage)).toContain("cancelError=1");
+    expect(embedSessionCookieJar.get(sessionCookie)).toBe("SIM-fresh-session");
+    expect(embedSessionCookieWrites).not.toHaveBeenCalled();
+  });
+
+  it("keeps the session unchanged when a booking action is forbidden", async () => {
+    const api = transport();
+    embedSessionCookieJar.set(sessionCookie, "SIM-cancel-session");
+    const page = await Page(args());
+    api.failNextCancel(403);
+    expect(await cancel(page)).toContain("cancelError=1");
+    expect(api.cancelRequests).toHaveLength(1);
+    expect(embedSessionCookieJar.get(sessionCookie)).toBe("SIM-cancel-session");
+    expect(embedSessionCookieWrites).not.toHaveBeenCalled();
+  });
 
   it("persists a valid signed session after a business rejection so error reload does not replay the issuer token", async () => {
     const api = transport({ strict: true });
     const page = await Page(args({ issuerSession: "SIM-fresh-issuer" }));
     api.failNextCancel(409);
     expect(await cancel(page)).toContain("cancelError=1");
-    expect(embedSessionCookieJar.get("sim-cancel")).toBe("SIM-fresh-session");
+    expect(embedSessionCookieJar.get(sessionCookie)).toBe("SIM-fresh-session");
     expect(
       renderToStaticMarkup(await Page(args({ cancelError: "1" }))),
     ).toContain('data-testid="partner-booking-cancel-error"');
@@ -595,7 +626,7 @@ describe.each([
 
   it("rejects an invalid new signed ingress instead of falling back to a prior valid cookie", async () => {
     const api = transport({ strict: true });
-    embedSessionCookieJar.set("sim-cancel", "SIM-cancel-session");
+    embedSessionCookieJar.set(sessionCookie, "SIM-cancel-session");
     const html = renderToStaticMarkup(
       await Page(args({ issuerSession: "SIM-invalid-issuer" })),
     );

@@ -6,6 +6,16 @@ function embedSessionCookieName(entrySlug: string): string {
   return EMBED_SESSION_COOKIE_PREFIX + entrySlug;
 }
 
+function embedSessionCookieOptions(entrySlug: string, maxAge: number) {
+  return {
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax" as const,
+    maxAge,
+    path: "/" + encodeURIComponent(entrySlug),
+  };
+}
+
 /**
  * PARTNER-BOOKING-CANCEL-20261209 (R1): the embed accessToken this app
  * reuses across read/action/reload for one partner entry's confirmed and
@@ -40,18 +50,27 @@ export async function writeEmbedSessionCookie(
 ): Promise<void> {
   try {
     const store = await cookies();
-    store.set(embedSessionCookieName(entrySlug), accessToken, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "lax",
-      // Mirrors the API's own PARTNER_INGRESS_HANDOFF_EXPIRES_IN; the API
-      // re-verifies the token's own expiry on every call regardless.
-      maxAge: 15 * 60,
-      path: "/" + encodeURIComponent(entrySlug),
-    });
+    store.set(
+      embedSessionCookieName(entrySlug),
+      accessToken,
+      embedSessionCookieOptions(entrySlug, 15 * 60),
+    );
   } catch {
     // See readEmbedSessionCookie: no request store to attach to. The
     // cancel this request is performing still completes; only the "skip
     // minting a new handoff on reload" optimization is unavailable.
+  }
+}
+
+// An action can arrive from an older tab after a newer sign-in. Expire only
+// the credential the API rejected, using the exact path of the original cookie.
+export async function clearRejectedEmbedSessionCookie(
+  entrySlug: string,
+  rejectedToken: string,
+): Promise<void> {
+  const store = await cookies();
+  const name = embedSessionCookieName(entrySlug);
+  if (store.get(name)?.value === rejectedToken) {
+    store.set(name, "", embedSessionCookieOptions(entrySlug, 0));
   }
 }
