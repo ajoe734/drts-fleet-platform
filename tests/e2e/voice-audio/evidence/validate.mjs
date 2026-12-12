@@ -347,15 +347,23 @@ function validateTransport(record, entry, path) {
 }
 
 function validateProvider(observed, durationMs, path) {
-  const { provider, worker, usage, sip } = observed;
+  const { provider, worker, usage, sip, media } = observed;
   ascending(
     provider.events.map((event) => event.atMs),
     path,
   );
   const sessions = new Map();
   const toolTurns = new Map();
+  const responses = new Map();
   for (const event of provider.events) {
-    const { kind, sessionIdHash, atMs, toolCallIdHash } = event;
+    const {
+      kind,
+      sessionIdHash,
+      atMs,
+      toolCallIdHash,
+      toolName,
+      responseIdHash,
+    } = event;
     check(
       atMs >= worker.readyMs &&
         atMs <= durationMs &&
@@ -364,14 +372,22 @@ function validateProvider(observed, durationMs, path) {
       "provider_event_outside_session",
     );
     const prior = sessions.get(sessionIdHash);
+    const responseEvent = [
+      "response_started",
+      "audio_delta",
+      "response_completed",
+    ].includes(kind);
+    check(
+      Boolean(responseIdHash) === responseEvent,
+      path,
+      "invalid_response_identity",
+    );
+    const responseKey = `${sessionIdHash}/${responseIdHash}`;
+    const response = responses.get(responseKey);
     if (kind === "session_created") {
       check(!prior, path, "duplicate_provider_session");
       sessions.set(sessionIdHash, {
         input: false,
-        response: false,
-        responseFromCaller: false,
-        audio: false,
-        completed: false,
         closed: false,
       });
     } else {
@@ -385,18 +401,24 @@ function validateProvider(observed, durationMs, path) {
           prior.input = true;
           break;
         case "response_started":
-          prior.response = true;
-          prior.responseFromCaller = prior.input;
-          prior.audio = false;
+          check(!response, path, "duplicate_provider_response");
+          responses.set(responseKey, { fromCaller: prior.input });
           break;
         case "audio_delta":
-          check(prior.response, path, "audio_without_provider_response");
-          prior.audio = true;
+          check(
+            response && !response.completed,
+            path,
+            "audio_without_provider_response",
+          );
+          response.firstAudioMs ??= atMs;
           break;
         case "response_completed":
-          check(prior.response, path, "completion_without_provider_response");
-          prior.completed ||= prior.audio && prior.responseFromCaller;
-          prior.response = false;
+          check(
+            response && !response.completed,
+            path,
+            "completion_without_provider_response",
+          );
+          response.completed = true;
           break;
         case "disconnected":
         case "session_closed":
@@ -408,7 +430,8 @@ function validateProvider(observed, durationMs, path) {
     }
     const isToolEvent = kind === "tool_call" || kind === "tool_output";
     check(
-      Boolean(toolCallIdHash) === isToolEvent,
+      Boolean(toolCallIdHash) === isToolEvent &&
+        Boolean(toolName) === (kind === "tool_call"),
       path,
       "invalid_tool_event_identity",
     );
@@ -421,7 +444,7 @@ function validateProvider(observed, durationMs, path) {
           path,
           "duplicate_or_unprompted_provider_tool",
         );
-        toolTurns.set(turnId, { calledMs: atMs });
+        toolTurns.set(turnId, { calledMs: atMs, name: toolName });
       } else {
         check(
           emission && emission.outputMs === undefined,
@@ -434,14 +457,24 @@ function validateProvider(observed, durationMs, path) {
   }
   check(
     [...sessions.values()].every((session) => session.closed) &&
-      [...sessions.values()].some(
-        (session) => session.input && session.completed,
-      ) &&
       usage.providerSessions === sessions.size &&
       usage.inputAudioMs > 0 &&
       usage.outputAudioMs > 0,
     path,
     "incomplete_provider_audio",
+  );
+  const output = media.assistantOutput;
+  const captured =
+    output &&
+    responses.get(`${output.providerSessionIdHash}/${output.responseIdHash}`);
+  check(
+    captured?.fromCaller &&
+      captured.completed &&
+      captured.firstAudioMs <= output.firstCapturedMs &&
+      sip.answeredMs + media.firstAssistantAudioMs <= output.firstCapturedMs &&
+      output.firstCapturedMs < sip.endedMs,
+    path,
+    "missing_correlated_assistant_audio",
   );
   return toolTurns;
 }
@@ -510,9 +543,10 @@ function validateBusiness(observed, entry, toolTurns, path) {
     );
     const plannedDelivery = entry.tools[index].delivery;
     check(
-      wire &&
+      wire?.name === tool.name &&
         wire.calledMs <= tool.startedMs &&
         tool.startedMs <= tool.completedMs &&
+        tool.startedMs < sip.endedMs &&
         (plannedDelivery === "fenced_on_hangup"
           ? tool.fencedOutput &&
             wire.outputMs === undefined &&
@@ -522,22 +556,39 @@ function validateBusiness(observed, entry, toolTurns, path) {
       path,
       "missing_same_turn_provider_api_link",
     );
-    const success = ["succeeded", "committed", "replayed"].includes(
-      tool.outcome,
-    );
+    const httpSuccess = tool.status >= 200 && tool.status < 300;
+    const hasEffect = ["committed", "replayed"].includes(tool.outcome);
+    const domainAccepted = [
+      "ok",
+      "needs_input",
+      "needs_confirmation",
+      "pending",
+    ].includes(tool.apiOutcome);
     check(
-      success
-        ? tool.status >= 200 &&
-            tool.status < 300 &&
-            tool.authorization === "allowed"
-        : tool.status >= 400 &&
-            (tool.outcome !== "denied" || tool.authorization === "denied"),
+      Boolean(tool.apiOutcome) === httpSuccess &&
+        (tool.outcome === "denied"
+          ? tool.authorization === "denied" &&
+            (httpSuccess
+              ? ["needs_identity", "rejected"].includes(tool.apiOutcome)
+              : [401, 403, 404].includes(tool.status))
+          : tool.authorization === "allowed" &&
+            (tool.outcome === "failed"
+              ? tool.status >= 400 ||
+                ["rejected", "unavailable"].includes(tool.apiOutcome)
+              : httpSuccess &&
+                (hasEffect ? tool.apiOutcome === "ok" : domainAccepted))),
       path,
       "invalid_api_authorization_or_status",
     );
-    const hasEffect =
-      tool.outcome === "committed" || tool.outcome === "replayed";
     const confirmation = confirms.get(tool.requestIdHash);
+    if (tool.name === "respond_to_confirmation" && tool.apiOutcome === "ok") {
+      check(
+        tool.confirmationDecision &&
+          (tool.confirmationDecision === "confirm") === hasEffect,
+        path,
+        "confirmation_decision_effect_mismatch",
+      );
+    }
     check(
       Boolean(confirmation) ===
         (tool.name === "respond_to_confirmation" &&
@@ -563,6 +614,7 @@ function validateBusiness(observed, entry, toolTurns, path) {
           receipt.proposalIdHash === confirmation.proposalIdHash &&
           receipt.proposalVersion === confirmation.proposalVersion &&
           confirmation.mediaTraceSha256 === media.caller.trace.sha256 &&
+          confirmation.playbackTraceSha256 === media.assistant.trace.sha256 &&
           confirmation.utterancePlaybackGeneration ===
             confirmation.playbackGeneration &&
           confirmation.utterancePlaybackSequence ===
@@ -664,8 +716,14 @@ function validateExtras(observed, entry, path) {
     );
     if (connection) {
       check(
-        connection.agentChannelIdHash !== ari.channelIdHash &&
-          connection.bridgeIdHash === ari.bridgeIdHash &&
+        new Set([
+          ari.channelIdHash,
+          ari.externalMediaIdHash,
+          connection.agentChannelIdHash,
+          connection.relayChannelIdHash,
+        ]).size === 4 &&
+          connection.callerBridgeIdHash === ari.bridgeIdHash &&
+          connection.bridgeIdHash !== ari.bridgeIdHash &&
           sip.answeredMs <= connection.answeredMs &&
           connection.answeredMs < connection.mediaAcknowledgedMs &&
           connection.mediaAcknowledgedMs < sip.endedMs,
@@ -676,20 +734,19 @@ function validateExtras(observed, entry, path) {
   }
 }
 
-function validateAssessments(record, entry, path) {
+function assertionKeys(record) {
   const fixture = fixtureFor(record.caseId);
-  const requiredKeys = [
+  return [
     ...fixture.critical_evidence_keys,
     ...fixture.negative_cases.map((_, index) => `negative_${index + 1}`),
   ];
+}
+
+function validateAssessments(record, entry, path) {
   const assertions = record.assertions ?? [];
-  unique(
-    assertions.map((item) => item.key),
-    path,
-  );
   check(
     assertions.every((item) => item.result === "pass") &&
-      requiredKeys.every((key) => assertions.some((item) => item.key === key)),
+      assertions.length === assertionKeys(record).length,
     path,
     "missing_or_failed_case_assertion",
   );
@@ -737,6 +794,13 @@ function validateCase(record, entry, row, run, pins, path) {
       "reviewer_or_candidate_mismatch",
     );
   }
+  const assertionIds = record.assertions?.map(({ key }) => key) ?? [];
+  unique(assertionIds, path);
+  check(
+    assertionIds.every((key) => assertionKeys(record).includes(key)),
+    path,
+    "unknown_case_assertion",
+  );
   validateState(record, path, live);
   if (!record.execution) return;
   const { observed, startedAt, endedAt, correlation } = record.execution;
@@ -747,6 +811,13 @@ function validateCase(record, entry, row, run, pins, path) {
     row.review?.verdict === "approved",
     path,
     "missing_independent_approval",
+  );
+  check(
+    correlation.callIdHash &&
+      correlation.channelIdHash &&
+      correlation.workerSessionIdHash,
+    path,
+    "missing_call_correlation",
   );
   validateTransport(record, entry, path);
   const toolTurns = validateProvider(
@@ -832,6 +903,7 @@ export function validateBundle({ run, plan, cases }, pins) {
     "invalid_total_cost",
   );
   const budgetExceeded = billedUsdMicros > run.scope.costCeilingUsdMicros;
+  const budgetVerified = casesWithUnverifiedUsage === 0 && !budgetExceeded;
   const evidenceClass = run.scope.evidenceClass;
   // Keep valid failure/blocked evidence even if an observed run exceeded budget.
   check(
@@ -855,9 +927,10 @@ export function validateBundle({ run, plan, cases }, pins) {
     billedUsdMicros,
     casesWithUnverifiedUsage,
     budgetExceeded,
-    livePasses: evidenceClass === LIVE && !budgetExceeded ? counts.pass : 0,
+    budgetVerified,
+    livePasses: evidenceClass === LIVE && budgetVerified ? counts.pass : 0,
     mediaOnlyPasses:
-      evidenceClass === DETERMINISTIC && !budgetExceeded ? counts.pass : 0,
+      evidenceClass === DETERMINISTIC && budgetVerified ? counts.pass : 0,
     pendingLevels: plan.cases
       .map(({ caseId }) => ({
         caseId,

@@ -32,6 +32,33 @@ export function verifyArtifactBytes(reference, bytes) {
   );
 }
 
+// The hosted caller owns storage authentication and uses only the hash URI.
+// Keep resolver failures and external paths out of evidence diagnostics.
+export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
+  const summary = validateBundle(bundle, pins);
+  check(typeof resolveArtifact === "function", "artifact", "resolver_required");
+  const references = new Map();
+  function collect(value) {
+    if (value === null || typeof value !== "object") return;
+    if (Object.hasOwn(value, "uri")) {
+      references.set(value.sha256, { ...value });
+      return;
+    }
+    for (const child of Object.values(value)) collect(child);
+  }
+  collect({ run: bundle.run, cases: bundle.cases });
+  for (const reference of references.values()) {
+    let bytes;
+    try {
+      bytes = await resolveArtifact(reference.uri);
+    } catch {
+      check(false, "artifact", "artifact_unavailable");
+    }
+    verifyArtifactBytes(reference, bytes);
+  }
+  return { ...summary, verifiedArtifactCount: references.size };
+}
+
 async function readManifest(root, kind, sha256) {
   hash(sha256, "sha256");
   const path = filePath(root, kind, sha256);

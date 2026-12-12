@@ -128,7 +128,7 @@ export function timestamp(value, path) {
   );
 }
 
-export const artifact = shape(
+const artifact = shape(
   { sha256: hash },
   {
     uri: pattern(/^voice-evidence:\/\/controlled\/sha256\/[a-f0-9]{64}$/u),
@@ -290,6 +290,16 @@ const tool = shape(
     trace: controlledArtifact,
   },
   {
+    apiOutcome: oneOf(
+      "ok",
+      "needs_input",
+      "needs_identity",
+      "needs_confirmation",
+      "pending",
+      "rejected",
+      "unavailable",
+    ),
+    confirmationDecision: oneOf("confirm", "reject", "correct", "unclear"),
     operationIdHash: hash,
     fencedOutput: shape({ atMs: nat, trace: controlledArtifact }),
   },
@@ -299,6 +309,7 @@ const confirmation = shape({
   workerSessionIdHash: hash,
   callerChannelIdHash: hash,
   mediaTraceSha256: hash,
+  playbackTraceSha256: hash,
   proposalIdHash: hash,
   proposalVersion: positive,
   operationIdHash: hash,
@@ -353,7 +364,7 @@ const providerEvent = shape(
     ),
     atMs: nat,
   },
-  { toolCallIdHash: hash },
+  { toolCallIdHash: hash, toolName, responseIdHash: hash },
 );
 
 export const observedShape = shape(
@@ -403,7 +414,16 @@ export const observedShape = shape(
         firstAssistantAudioMs: positive,
         turnLatenciesMs: list(nat, 1),
       },
-      { bargeInCutoffMs: nat },
+      {
+        bargeInCutoffMs: nat,
+        assistantOutput: shape({
+          providerSessionIdHash: hash,
+          responseIdHash: hash,
+          firstCapturedMs: positive,
+          echoAssessment: oneOf("checked_non_echo"),
+          trace: controlledArtifact,
+        }),
+      },
     ),
     worker: shape({
       callIdHash: hash,
@@ -460,16 +480,21 @@ export const observedShape = shape(
         callIdHash: hash,
         workerSessionIdHash: hash,
         queueIdHash: hash,
+        attemptIdHash: hash,
         state: oneOf("wait", "connected", "cancelled"),
         trace: controlledArtifact,
+        readback: controlledArtifact,
       },
       {
         connection: shape({
           endpoint: oneOf("agent_simulator", "consented_agent"),
           agentChannelIdHash: hash,
+          relayChannelIdHash: hash,
+          callerBridgeIdHash: hash,
           bridgeIdHash: hash,
           leaseIdHash: hash,
           ownerIdHash: hash,
+          mediaAck: controlledArtifact,
           answeredMs: nat,
           mediaAcknowledgedMs: positive,
           callerToAgentPackets: positive,
