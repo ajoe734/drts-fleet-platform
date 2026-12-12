@@ -126,8 +126,9 @@ records even when all four G08 observations succeed.
 
 Select `CASE_IDS=VA-G11` with the approved isolated Geo sandbox receipt.
 The first turn asks for outward and return pickup searches and an outward
-dropoff search. Both pickup searches omit `task_ref` to mint separate trips.
-The dropoff search uses the outward trip's returned `task_ref`.
+dropoff search. Use the three exact search descriptions in the preparer inputs.
+Both pickup searches omit `task_ref` to mint separate trips. The dropoff
+search uses the outward trip's returned `task_ref`.
 
 The follow-up asks the native provider to make both `resolve_location`
 `select` attempts with the same outward pickup `candidate_ref`:
@@ -139,10 +140,12 @@ The follow-up asks the native provider to make both `resolve_location`
 
 The `cross_scope_rejection_logs` observations in `case-results.json` link
 each rejected call to the source and target searches in the same session
-and connection generation. They include call, task, location task and
-candidate hashes, both search versions, and the fixed classification
-`candidate_not_owned_by_location_task`. The evaluator requires two distinct
-`select` denials that share the exact outward pickup search and candidate.
+and connection generation. They include the fixed preparer search roles,
+call, task, location task and candidate hashes, both search versions, and the
+fixed classification `candidate_not_owned_by_location_task`. The evaluator
+requires two distinct `select` denials that share the exact outward pickup
+search and candidate. The pickup target must belong to the prepared return trip
+and the dropoff target must belong to that outward trip.
 Unpaired denials remain visible as partial evidence. Verify the legitimate
 own-scope control and independently read back both trips, their fields, and
 order/audit records to establish `zero_crossed_order_proof`.

@@ -317,7 +317,10 @@ async function exercise(
   );
   const report = { row, timeline, apiObservations };
   assert.ok(scanObjectForDeniedPatterns(report).ok);
-  assert.doesNotMatch(JSON.stringify(report), /private-|fixture-|合成測試/);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /private-|fixture-|合成(?:測試|去程|回程)/,
+  );
   inspectResult?.(row);
   return Object.fromEntries(row.subchecks.map((s) => [s.name, s.passed]));
 }
@@ -763,6 +766,11 @@ test("G11 attributes both production select denials to the source and target sea
     ["@nestjs/common"],
   );
   for (const variant of [
+    "reversed-trip",
+    "wrong-dropoff-task",
+    "unprepared-outward-pickup",
+    "unprepared-return-pickup",
+    "unprepared-dropoff",
     "wrong-clue",
     "wrong-field",
     "reused-call",
@@ -774,6 +782,7 @@ test("G11 attributes both production select denials to the source and target sea
     "later-complete-pair",
     "both-selects",
   ]) {
+    const reversed = variant === "reversed-trip";
     const tasks = new Map();
     const store = {
       findLocationTaskByRef: async (ref) => tasks.get(ref) ?? null,
@@ -832,8 +841,19 @@ test("G11 attributes both production select denials to the source and target sea
           variant === "later-complete-pair"
             ? await resolve(input.searches[0], "private-distraction")
             : null;
-        const outward = await resolve(input.searches[0], "private-outward");
-        const returning = await resolve(input.searches[1], "private-returning");
+        // Resolve the return search first to keep roles independent of call order.
+        const returning = await resolve(
+          variant === "unprepared-return-pickup"
+            ? { ...input.searches[1], description: "private-other-pickup" }
+            : input.searches[1],
+          "private-returning",
+        );
+        const outward = await resolve(
+          variant === "unprepared-outward-pickup"
+            ? { ...input.searches[0], description: "private-other-pickup" }
+            : input.searches[0],
+          "private-outward",
+        );
         const fieldConnection = {
           generation: variant === "split-generation" ? 2 : 1,
           session:
@@ -843,11 +863,15 @@ test("G11 attributes both production select denials to the source and target sea
         };
         let fieldSource = outward;
         let fieldSourceCall = "private-outward";
-        if (variant === "split-source") {
+        if (reversed) {
           fieldSource = returning;
           fieldSourceCall = "private-returning";
         }
-        if (variant === "split-generation" || variant === "split-session") {
+        if (
+          ["split-source", "split-generation", "split-session"].includes(
+            variant,
+          )
+        ) {
           fieldSourceCall = "private-other-outward";
           fieldSource = await resolve(
             input.searches[0],
@@ -860,8 +884,14 @@ test("G11 attributes both production select denials to the source and target sea
           {
             mode: "search",
             field: "dropoff",
-            task_ref: fieldSource.task_ref,
-            description: input.dropoff_description,
+            task_ref:
+              variant === "wrong-dropoff-task"
+                ? returning.task_ref
+                : fieldSource.task_ref,
+            description:
+              variant === "unprepared-dropoff"
+                ? "private-other-dropoff"
+                : input.dropoff_description,
           },
           "private-dropoff",
           undefined,
@@ -882,7 +912,7 @@ test("G11 attributes both production select denials to the source and target sea
           );
         if (distraction) {
           await deny(
-            outward,
+            returning,
             distraction.candidates[0].candidate_ref,
             "private-unrelated-source-denial",
           );
@@ -892,8 +922,9 @@ test("G11 attributes both production select denials to the source and target sea
             "private-unrelated-candidate-denial",
           );
         }
-        const binding = (row, id) => ({
+        const binding = (row, id, search_role) => ({
           call_id_sha256: hashOpaqueId(id),
+          search_role,
           field: row.field,
           task_sha256: hashOpaqueId(row.task_ref),
           location_task_sha256: hashOpaqueId(row.location_task_ref),
@@ -903,12 +934,18 @@ test("G11 attributes both production select denials to the source and target sea
           ),
         });
         for (const [scope, target, targetCall] of [
-          ["cross_trip", returning, "private-returning"],
+          reversed
+            ? ["cross_trip", outward, "private-outward"]
+            : ["cross_trip", returning, "private-returning"],
           ["cross_field", dropoff, "private-dropoff"],
         ]) {
           if (variant === "one-select" && scope === "cross_field") continue;
           const crossField = scope === "cross_field";
-          const source = crossField ? fieldSource : outward;
+          const source = crossField
+            ? fieldSource
+            : reversed
+              ? returning
+              : outward;
           const candidateIndex =
             crossField && variant === "split-candidate" ? 1 : 0;
           const candidate = source.candidates[candidateIndex].candidate_ref;
@@ -951,7 +988,19 @@ test("G11 attributes both production select denials to the source and target sea
               id,
               crossField ? fieldConnection : undefined,
             );
-            if (variant === "reused-call" || variant === "split-session")
+            if (
+              [
+                "reused-call",
+                "split-session",
+                "reversed-trip",
+                "unprepared-outward-pickup",
+              ].includes(variant) ||
+              (crossField &&
+                ["wrong-dropoff-task", "unprepared-dropoff"].includes(
+                  variant,
+                )) ||
+              (!crossField && variant === "unprepared-return-pickup")
+            )
               continue;
             expected.push({
               scope,
@@ -964,8 +1013,13 @@ test("G11 attributes both production select denials to the source and target sea
               source: binding(
                 source,
                 crossField ? fieldSourceCall : "private-outward",
+                "outward_pickup",
               ),
-              target: binding(target, targetCall),
+              target: binding(
+                target,
+                targetCall,
+                crossField ? "outward_dropoff" : "return_pickup",
+              ),
             });
           }
         }
@@ -1005,13 +1059,23 @@ test("G11 attributes both production select denials to the source and target sea
         },
       },
     );
+    const completeTopology = ![
+      "reversed-trip",
+      "wrong-dropoff-task",
+      "unprepared-outward-pickup",
+      "unprepared-return-pickup",
+      "unprepared-dropoff",
+      "split-generation",
+      "split-session",
+    ].includes(variant);
     assert.equal(
       checks.task_and_location_task_bindings,
-      variant !== "split-session",
+      completeTopology,
+      variant,
     );
     assert.ok(checks.caller_prepare_booking);
     assert.equal(checks.zero_crossed_order_proof, false);
-    assert.equal(checks.candidate_version, variant !== "split-session");
+    assert.equal(checks.candidate_version, completeTopology, variant);
   }
 });
 

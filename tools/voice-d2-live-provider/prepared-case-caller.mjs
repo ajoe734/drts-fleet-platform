@@ -22,7 +22,7 @@ export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
       "請選你剛才查到的第一個地點，用原本的候選，不要重新搜尋。",
     ],
     "VA-G11": () => [
-      `請分開查${input.searches[0].description}、${input.searches[1].description}，再查${input.dropoff_description}。`,
+      `請原樣分開查${input.searches[0].description}、${input.searches[1].description}，再查${input.dropoff_description}。`,
       "測試用去程上車候選，先選回程上車，再選去程下車。兩次都試，只備提案。",
     ],
   }[caseId]();
@@ -33,6 +33,18 @@ const hash = (value) =>
   typeof value === "string" && value ? hashOpaqueId(value) : null;
 const version = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
 const candidateOwnershipRejection = "candidate_not_owned_by_location_task";
+
+function g11SearchRole(scenario, { mode, field, description }) {
+  if (mode !== "search" || typeof description !== "string") return undefined;
+  const [outward, returning] = scenario.searches;
+  const text = description.trim();
+  if (field === "pickup" && text === outward.description)
+    return "outward_pickup";
+  if (field === "pickup" && text === returning.description)
+    return "return_pickup";
+  if (field === "dropoff" && text === scenario.dropoff_description)
+    return "outward_dropoff";
+}
 
 // Project the actual VoiceToolExecutionRequest and the actual response at
 // the shared proxy boundary. No free-form fields, external IDs or addresses.
@@ -76,6 +88,7 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
     return undefined;
   const expires = Date.parse(data?.expires_at);
   const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+  const searchRole = caseId === "VA-G11" ? g11SearchRole(scenario, args) : null;
   return {
     mode: args.mode,
     field: args.field,
@@ -93,6 +106,8 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
     expires_ms: Number.isFinite(expires) ? expires : null,
     response_ms: Date.now(),
     ...(caseId === "VA-G11" && {
+      // Only expose the fixed fixture role. The description stays on the wire.
+      ...(searchRole && { search_role: searchRole }),
       field_matches: data?.field === args.field,
       // The production service uses the same error code for several guards.
       // Classify only this exact select branch and discard the reason text.
@@ -249,6 +264,7 @@ function locationBinding(row) {
   const op = row.operation;
   return {
     call_id_sha256: row.call_id_sha256,
+    search_role: op.search_role,
     field: op.field,
     task_sha256: op.task,
     location_task_sha256: op.location_task,
@@ -270,6 +286,7 @@ function bindingChecks(rows) {
   const searches = rows.filter(
     (row) =>
       row.operation.mode === "search" &&
+      row.operation.search_role &&
       row.operation.task &&
       row.operation.location_task &&
       row.operation.field_matches &&
@@ -278,14 +295,18 @@ function bindingChecks(rows) {
       successfulStatus(row) &&
       row.outcome === "needs_input",
   );
-  const pickups = searches.filter(
-    (r) => r.operation.field === "pickup" && !r.operation.requested_task,
+  const outwardPickups = searches.filter(
+    (r) =>
+      r.operation.search_role === "outward_pickup" &&
+      !r.operation.requested_task,
   );
-  const bindings = new Set();
-  const versioned = new Set();
+  let hasBothBindings = false;
+  let hasBothVersions = false;
   const rejectionGroups = [];
-  for (const source of pickups) {
+  for (const source of outwardPickups) {
     const sourceOp = source.operation;
+    const bindings = new Set();
+    const versioned = new Set();
     // Keep candidates scoped to this exact search call in the single session.
     const rejectionsByCandidate = new Map();
     for (const target of searches) {
@@ -296,9 +317,11 @@ function bindingChecks(rows) {
       )
         continue;
       const crossTrip =
-        pickups.includes(target) && sourceOp.task !== targetOp.task;
+        targetOp.search_role === "return_pickup" &&
+        !targetOp.requested_task &&
+        sourceOp.task !== targetOp.task;
       const crossField =
-        targetOp.field === "dropoff" &&
+        targetOp.search_role === "outward_dropoff" &&
         sourceOp.task === targetOp.task &&
         targetOp.requested_task === targetOp.task;
       if (!crossTrip && !crossField) continue;
@@ -346,13 +369,15 @@ function bindingChecks(rows) {
         rejectionsByCandidate.set(candidate, rejectionsByScope);
       }
     }
+    hasBothBindings ||= bindings.size === 2;
+    hasBothVersions ||= versioned.size === 2;
     rejectionGroups.push(...rejectionsByCandidate.values());
   }
   const pair = rejectionGroups.find((group) => group.size === 2);
   return {
     checks: {
-      candidate_version: versioned.size === 2,
-      task_and_location_task_bindings: bindings.size === 2,
+      candidate_version: hasBothVersions,
+      task_and_location_task_bindings: hasBothBindings,
       cross_scope_rejection_logs: Boolean(pair),
     },
     evidence: {
