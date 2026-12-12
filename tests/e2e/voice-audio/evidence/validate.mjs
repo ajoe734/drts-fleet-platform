@@ -304,6 +304,7 @@ function validateTransport(record, entry, path) {
           (track.firstTimestamp + intervals * 160) % 4_294_967_296 &&
         track.durationMs >= track.packets * 20 &&
         track.durationMs <= packetSpanMs &&
+        (track !== media.assistant || track.durationMs === packetSpanMs) &&
         track.silencePpm < 1_000_000 &&
         track.clippedSamples <= track.durationMs * 8 &&
         track.durationMs <= sip.endedMs - sip.inviteMs,
@@ -1039,7 +1040,9 @@ export function validateBundle({ run, plan, cases }, pins) {
     casesWithUnverifiedUsage,
     budgetExceeded,
     budgetVerified,
-    livePasses: evidenceClass === LIVE && budgetVerified ? counts.pass : 0,
+    structuralLivePasses:
+      evidenceClass === LIVE && budgetVerified ? counts.pass : 0,
+    livePasses: 0,
     mediaOnlyPasses:
       evidenceClass === DETERMINISTIC && budgetVerified ? counts.pass : 0,
     pendingLevels: plan.cases

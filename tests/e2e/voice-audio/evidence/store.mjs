@@ -3,11 +3,17 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} from "../../../../apps/voice-media-worker/src/recording/asterisk-wav.ts";
+import {
   check,
   caseShape,
   controlledArtifact,
   digestBytes,
   hash,
+  LIVE,
   manifestBytes,
   planShape,
   runShape,
@@ -32,12 +38,86 @@ export function verifyArtifactBytes(reference, bytes) {
   );
 }
 
+const samplesPerMs = ASTERISK_WAV_SAMPLE_RATE / 1_000;
+const pcmuSaturation = 32_124;
+
+function pcmStats(pcm) {
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  let silentSamples = 0;
+  let clippedSamples = 0;
+  for (
+    let offset = 0;
+    offset < pcm.length;
+    offset += ASTERISK_WAV_SAMPLE_BYTES
+  ) {
+    const sample = pcm.readInt16LE(offset);
+    minimum = Math.min(minimum, sample);
+    maximum = Math.max(maximum, sample);
+    if (sample === 0) silentSamples += 1;
+    if (Math.abs(sample) >= pcmuSaturation) clippedSamples += 1;
+  }
+  // At least one decoded PCMU quantization step of variation.
+  return { audible: maximum - minimum >= 8, silentSamples, clippedSamples };
+}
+
+function verifyReturnWav(bytes, claims) {
+  const data = getAsteriskWavPcm(bytes, "closed");
+  check(data, "artifact", "invalid_assistant_wav");
+  const pcm = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const sampleCount = pcm.length / ASTERISK_WAV_SAMPLE_BYTES;
+  const { audible, silentSamples, clippedSamples } = pcmStats(pcm);
+  check(audible, "artifact", "silent_assistant_wav");
+  const silencePpm = Math.round((silentSamples * 1_000_000) / sampleCount);
+  for (const claim of claims) {
+    check(
+      sampleCount === claim.durationMs * samplesPerMs &&
+        silencePpm === claim.silencePpm &&
+        clippedSamples === claim.clippedSamples,
+      "artifact",
+      "assistant_wav_metrics_mismatch",
+    );
+    for (const [start, end] of claim.readbackOffsets) {
+      check(
+        pcmStats(pcm.subarray(start, end)).audible,
+        "artifact",
+        "silent_confirmation_readback_wav",
+      );
+    }
+  }
+}
+
 // The hosted caller owns storage authentication and uses only the hash URI.
 // Keep resolver failures and external paths out of evidence diagnostics.
 export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   const summary = validateBundle(bundle, pins);
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
+  const returnWavs = new Map();
+  // Snapshot the byte checks alongside the references before awaiting the resolver.
+  for (const record of bundle.cases) {
+    if (record.status !== "pass") continue;
+    const { media } = record.execution.observed;
+    const { wav, durationMs, silencePpm, clippedSamples } = media.assistant;
+    const claims = returnWavs.get(wav.sha256) ?? [];
+    const byteOffset = (atMs) =>
+      (atMs - media.assistantCaptureStartedMs) *
+      samplesPerMs *
+      ASTERISK_WAV_SAMPLE_BYTES;
+    claims.push({
+      durationMs,
+      silencePpm,
+      clippedSamples,
+      readbackOffsets:
+        record.evidenceLabel === LIVE
+          ? (media.confirmationReadbacks ?? []).map((segment) => [
+              byteOffset(segment.firstCapturedMs),
+              byteOffset(segment.captureEndedMs),
+            ])
+          : [],
+    });
+    returnWavs.set(wav.sha256, claims);
+  }
   function collect(value) {
     if (value === null || typeof value !== "object") return;
     if (Object.hasOwn(value, "uri")) {
@@ -55,8 +135,14 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
       check(false, "artifact", "artifact_unavailable");
     }
     verifyArtifactBytes(reference, bytes);
+    const claims = returnWavs.get(reference.sha256);
+    if (claims) verifyReturnWav(bytes, claims);
   }
-  return { ...summary, verifiedArtifactCount: references.size };
+  return {
+    ...summary,
+    livePasses: summary.structuralLivePasses,
+    verifiedArtifactCount: references.size,
+  };
 }
 
 async function readManifest(root, kind, sha256) {

@@ -26,11 +26,37 @@ import { createCorrelationHasher, validateBundle } from "./validate.mjs";
 const id = createCorrelationHasher(Buffer.alloc(32, 17));
 const hash = (name) => id("fixture", name);
 const artifactBytes = new Map();
-function trace(name) {
-  const bytes = Buffer.from(name);
+function artifact(bytes) {
   const ref = artifactRef(digestBytes(bytes));
   artifactBytes.set(ref.uri, bytes);
   return ref;
+}
+const trace = (name) => artifact(Buffer.from(name));
+
+function wav(durationMs, sampleAt) {
+  const samples = durationMs * 8;
+  const bytes = Buffer.alloc(44 + samples * 2);
+  bytes.write("RIFF", 0);
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write("WAVEfmt ", 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8_000, 24);
+  bytes.writeUInt32LE(16_000, 28);
+  bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34);
+  bytes.write("data", 36);
+  bytes.writeUInt32LE(samples * 2, 40);
+  for (let index = 0; index < samples; index += 1) {
+    bytes.writeInt16LE(sampleAt(index), 44 + index * 2);
+  }
+  return bytes;
+}
+
+function assistantSample(index) {
+  if (index >= 160 && index < 320) return 0;
+  return index % 20 < 10 ? 988 : -988;
 }
 const candidateSha = "ab".repeat(20);
 const source = "synthetic_tts";
@@ -47,9 +73,12 @@ function transport(deterministic, key = "one") {
   const track = (direction) => ({
     channelIdHash,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
-    wav: trace(`${key}-${direction}-wav`),
+    wav:
+      direction === "caller"
+        ? trace(`${key}-${direction}-wav`)
+        : artifact(wav(400, assistantSample)),
     durationMs: direction === "caller" ? 60 : 400,
-    silencePpm: 10_000,
+    silencePpm: direction === "caller" ? 10_000 : 50_000,
     clippedSamples: 0,
     packets: direction === "caller" ? 2 : 19,
     payloadBytes: direction === "caller" ? 320 : 3_040,
@@ -451,17 +480,22 @@ function resealCases(bundle) {
   });
 }
 
-test("live booking binds bidirectional audio, confirmation, DB, dispatch and review", () => {
+test("live booking binds bidirectional audio, confirmation, DB, dispatch and review", async () => {
   const { bundle, pins } = example();
   const result = validateBundle(bundle, pins);
   assert.deepEqual(result.counts, { pass: 1, fail: 0, blocked: 0, not_run: 0 });
-  assert.equal(result.livePasses, 1);
+  assert.equal(result.structuralLivePasses, 1);
+  assert.equal(result.livePasses, 0);
   assert.equal(result.mediaOnlyPasses, 0);
   assert.equal(result.denominator, 1);
   assert.equal(result.billedUsdMicros, 25);
   assert.deepEqual(result.pendingLevels, [
     { caseId, levels: ["D3_live_telephony_pstn"] },
   ]);
+  const verified = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(verified.livePasses, 1);
 });
 
 test("a pinned VA-B01 plan cannot omit the required booking branch", () => {
@@ -492,11 +526,17 @@ test("VA-B01 requires dispatch outbox readback for the committed order", () => {
   });
 });
 
-test("deterministic media uses the media-only label and gets zero live credit", () => {
+test("deterministic media uses the media-only label and gets zero live credit", async () => {
   const { bundle, pins } = example({ deterministic: true });
   const result = validateBundle(bundle, pins);
   assert.equal(result.livePasses, 0);
+  assert.equal(result.structuralLivePasses, 0);
   assert.equal(result.mediaOnlyPasses, 1);
+  const verified = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(verified.livePasses, 0);
+  assert.equal(verified.mediaOnlyPasses, 1);
   bundle.cases[0].evidenceLabel = LIVE;
   resealCases(bundle);
   assert.throws(() => validateBundle(bundle, pins), {
@@ -515,7 +555,9 @@ test("formal API may reject a tool in a 2xx data envelope", () => {
   bundle.plan.cases[0].tools[1].outcome = "denied";
   bundle.run.planSha256 = pins.planSha256 = manifestSha256(bundle.plan);
   resealCases(bundle);
-  assert.equal(validateBundle(bundle, pins).livePasses, 1);
+  assert.equal(bundle.cases[0].execution.observed.db.receipts.length, 0);
+  assert.equal(bundle.cases[0].execution.observed.dispatch, undefined);
+  assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
 });
 
 const invalidPasses = [
@@ -656,6 +698,14 @@ const invalidPasses = [
     "missing_confirmation_readback_rtp",
     ({ observed }) => {
       delete observed.media.confirmationReadbacks;
+    },
+  ],
+  [
+    "readback packet capture beyond the claimed playback completion",
+    "unbound_confirmation_readback_rtp",
+    ({ observed }) => {
+      observed.media.confirmationReadbacks[0].captureEndedMs =
+        observed.confirmations[0].playbackEndedMs + 1;
     },
   ],
   [
@@ -885,6 +935,8 @@ test("atomic publication is idempotent, digest-checked and rejects symlinks", as
       publishBundle(root, bundle, pins),
     ]);
     assert.deepEqual(first, second);
+    assert.equal(first.livePasses, 0);
+    assert.equal(first.structuralLivePasses, 1);
     assert.deepEqual(await readdir(join(root, "runs")), [
       `${first.runSha256}.json`,
     ]);
@@ -926,9 +978,10 @@ test("hosted resolver must supply every controlled object, including reviewer re
   const { bundle, pins } = example();
   const receiptUri = bundle.run.cases[0].review.receipt.uri;
   const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
-    artifactBytes.get(uri),
+    Uint8Array.from(artifactBytes.get(uri)),
   );
   assert.ok(result.verifiedArtifactCount > 20);
+  assert.equal(result.livePasses, 1);
   await assert.rejects(
     verifyBundleArtifacts(bundle, pins, (uri) => {
       if (uri === receiptUri) throw new Error("private storage identifier");
@@ -941,6 +994,76 @@ test("hosted resolver must supply every controlled object, including reviewer re
   await assert.rejects(
     verifyBundleArtifacts(bundle, pins, (uri) =>
       uri === receiptUri ? Buffer.from("wrong") : artifactBytes.get(uri),
+    ),
+    { code: "artifact_digest_mismatch" },
+  );
+});
+
+const invalidWavs = [
+  [
+    "digest-matching text",
+    () => Buffer.from("one-assistant-wav"),
+    "invalid_assistant_wav",
+  ],
+  ["empty WAV", () => wav(0, assistantSample), "invalid_assistant_wav"],
+  ["silent WAV", () => wav(400, () => 0), "silent_assistant_wav"],
+  ["constant DC WAV", () => wav(400, () => 988), "silent_assistant_wav"],
+  [
+    "wrong sample rate",
+    () => {
+      const bytes = wav(400, assistantSample);
+      bytes.writeUInt32LE(16_000, 24);
+      bytes.writeUInt32LE(32_000, 28);
+      return bytes;
+    },
+    "invalid_assistant_wav",
+  ],
+  [
+    "duration different from RTP",
+    () => wav(380, assistantSample),
+    "assistant_wav_metrics_mismatch",
+  ],
+  [
+    "undeclared clipping",
+    () => wav(400, (index) => (index === 0 ? 32_124 : assistantSample(index))),
+    "assistant_wav_metrics_mismatch",
+  ],
+  [
+    "silent readback within otherwise audible WAV with matching metrics",
+    () =>
+      wav(400, (index) => {
+        if (index < 320) return 988;
+        if (index >= 340 * 8 && index < 360 * 8) return 0;
+        return assistantSample(index);
+      }),
+    "silent_confirmation_readback_wav",
+  ],
+];
+
+for (const [name, artifactBytesForTest, code] of invalidWavs) {
+  test(`artifact verification rejects ${name}`, async () => {
+    const { bundle, pins } = example();
+    const [record] = bundle.cases;
+    const track = record.execution.observed.media.assistant;
+    track.wav = artifact(artifactBytesForTest());
+    record.semanticReviews[0].assistantWavSha256 = track.wav.sha256;
+    resealCases(bundle);
+    const result = validateBundle(bundle, pins);
+    assert.equal(result.structuralLivePasses, 1);
+    assert.equal(result.livePasses, 0);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
+
+test("return WAV digest is checked before decoding", async () => {
+  const { bundle, pins } = example();
+  const uri = bundle.cases[0].execution.observed.media.assistant.wav.uri;
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (ref) =>
+      ref === uri ? Buffer.from("other WAV bytes") : artifactBytes.get(ref),
     ),
     { code: "artifact_digest_mismatch" },
   );
@@ -975,7 +1098,7 @@ test("formal handoff keeps the caller and agent bridges separate and requires me
     },
   };
   resealCases(bundle);
-  assert.equal(validateBundle(bundle, pins).livePasses, 1);
+  assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
   delete observed.handoff.connection;
   resealCases(bundle);
   assert.throws(() => validateBundle(bundle, pins), {
