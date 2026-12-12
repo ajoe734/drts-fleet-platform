@@ -1,6 +1,6 @@
 {
   "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
-  "observed_at": "2026-12-12T00:53:16+00:00",
+  "observed_at": "2026-12-12T01:02:20.523634+00:00",
   "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
   "baseline_source_sha256": {
     "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
@@ -145,21 +145,25 @@
     "selection": "Unchanged #3783 R03 glob/no-skip gate runs every matching file; full integration workflow, no failed suite exclusions.",
     "scope": "Isolated hosted PostGIS component execution only; preserve original draft #3817 and #3819. This evidence branch is not an owner/reviewer candidate.",
     "last_observation": {
-      "observed_at": "2026-12-12T00:53:16+00:00",
-      "source": "GitHub Actions run jobs and artifacts API; same result at 00:51 and 00:53 UTC",
+      "observed_at": "2026-12-12T01:02:20.523634+00:00",
+      "source": "GitHub Actions REST run/jobs/artifacts API; jobs also independently checked through connected GitHub tool",
       "run_status": "queued",
       "queued_jobs": [
         {
           "id": 150414723621,
           "name": "Repo classification",
           "status": "queued",
-          "conclusion": null
+          "conclusion": null,
+          "runner_name": "",
+          "labels": ["ubuntu-latest"]
         },
         {
           "id": 150414724045,
           "name": "candidate",
           "status": "queued",
-          "conclusion": null
+          "conclusion": null,
+          "runner_name": "",
+          "labels": ["ubuntu-latest"]
         }
       ],
       "other_jobs": {
@@ -170,7 +174,7 @@
       "artifact_count": 0,
       "r03_execution": "not_started: no integration job, test exit status, final JSON reporter or readbacks available; no hosted pass credit",
       "queue_reason": "Not provided by the returned API data; no inference about runner capacity or billing.",
-      "owner_head_and_pr_3817_head": "fab3ae3fb21d5325a9ac9892fcdba9ffcd553329",
+      "owner_head_and_pr_3817_head": "cbf9dc2ba1c0554085ec5f20c3ee3b1a9353a7e6",
       "remote_evidence_branch_head": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
       "continuation_checks": [
         {
@@ -183,7 +187,13 @@
           "exit_status": 0
         }
       ],
-      "next": "Read this exact run to completion; download its small R03 artifact and validate all selected files, 20 exact titles, nonempty independent readbacks and checkout SHA. Fix failures within task scope; never exclude another failing suite. Candidate handoff remains pending."
+      "next": "Read this exact run to completion; download its small R03 artifact and validate all selected files, 20 exact titles, nonempty independent readbacks and checkout SHA. Fix failures within task scope; never exclude another failing suite. Candidate handoff remains pending.",
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-20261212T010220Z.json",
+        "size_bytes": 4496,
+        "sha256": "2857744e59d72a74f0e903b201d2f7e14fa4f4f9f9d2621bb00a41055b55eee1"
+      },
+      "resume_condition": "Original run 48907673101 produces the integration job and final results/artifact. Until then the hosted-evidence gate is externally blocked; preserve its immutable SHA and do not launch duplicate runs or VM services."
     }
   },
   "local_checks": {
@@ -223,5 +233,29 @@
         "exit_status": 0
       }
     ]
-  }
+  },
+  "remaining_fixture_boundaries": [
+    {
+      "case_ids": ["VA-B09", "VA-B10"],
+      "status": "not_implemented; static source inspection only, no added PG credit",
+      "production_path": [
+        "VoiceDomainToolPorts.handlePrepareRefund",
+        "PaymentRefundService.evaluateVoiceRefundEligibility",
+        "PaymentRefundService.executeVoicePolicyRefund",
+        "PaymentRefundRepository.withRefundOrder"
+      ],
+      "official_schema": "infra/migrations/V0115__passenger_payment_core.sql; requires passenger.accounts, passenger.booking_histories and billing.multi_taxi_passenger_payments authorities",
+      "fixture_gap": "Harness wires complaints but not paymentRefund. Need official payment charge/journal fixture and independent billing readbacks; PSP boundary may be synthetic and must be labelled. B09 requires review case plus zero PSP calls; B10 requires key replay, grant/policy rejection and journal/receipt assertions. Never seed a successful refund receipt."
+    },
+    {
+      "case_ids": ["VA-B11"],
+      "status": "not_implemented; static source inspection only, no added PG credit",
+      "production_path": [
+        "VoiceDomainToolPorts.handlePrepareBookingChange",
+        "VoiceDomainToolPorts.handlePrepareBookingCancellation",
+        "VoiceDomainToolPorts.handlePrepareBooking"
+      ],
+      "fixture_gap": "Separate action paths do not supply the required preflight + cancel/rebook fault + persisted partial-success compensation trace fixture. Two successful create probes do not cover this obligation; no assertion that production compensation is absent."
+    }
+  ]
 }

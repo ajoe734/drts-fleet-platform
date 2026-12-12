@@ -33,12 +33,18 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   immutable 組合 SHA `eeb518fdbf633d72ae4c8ed723b2d59e6499a643`，含 20 probes、
   #3783 gate 與 #3794 正式修復。尚未取得 integration job/artifact/exit status。
   只由 GitHub-hosted `postgis/postgis:16-3.4` 執行；未改 workflow 或排除其他失敗檔。
-- 2026-12-12 00:53 UTC 續查：`Repo classification` job `150414723621` 與
+- 2026-12-12 01:02 UTC 續查：`Repo classification` job `150414723621` 與
   `candidate` job `150414724045` 仍為 queued，artifact 數為 0；R03 尚未開始。
   其他 10 個 skipped jobs 是未選用的外部診斷／驗收，不是 R03 assertions。
-  API 未提供排隊原因。索引重驗為 37 案／20 titles、exit 0；owner／PR head
-  仍為 `fab3ae3fb21d5325a9ac9892fcdba9ffcd553329`，evidence branch 仍為上述
+  兩個 jobs 的 `runner_name` 為空，API 未提供排隊原因，不能推斷 billing 或容量。
+  索引重驗為 37 案／20 titles、exit 0；觀測時 owner／PR head
+  為 `cbf9dc2ba1c0554085ec5f20c3ee3b1a9353a7e6`，evidence branch 仍為上述
   immutable SHA。詳見 ledger 的 `active_hosted_dispatch.last_observation`；未交候選。
+
+恢復 hosted 驗證的條件是原 run 產生 integration job 與最終結果／artifact。
+在此之前沒有 JSON reporter、readbacks 或測試退出碼可供核對；不以重複 dispatch
+或本 VM 的 DB 取代。成功時執行下列 validator；失敗時先讀完整 R03 結果，
+修正本 scope 內的失敗，其他 suite 的失敗保留並交 Supervisor 協調。
 
 ## 執行與邊界
 
@@ -73,6 +79,17 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 ```
 
 ## 驗收與未解 finding
+
+B09／B10 的缺口經讀碼定位到 `VoiceDomainToolPorts.handlePrepareRefund` →
+`PaymentRefundService.evaluateVoiceRefundEligibility` 與
+`PaymentRefundRepository.withRefundOrder`；目前 harness 未接入此 domain。
+正式 V0115 的 charge/journal 依賴 passenger accounts、booking histories、PSP tokens
+及 billing payment authority。後續 fixture 必須使用這些正式 migrations 與 repository，
+並明標 PSP stub 邊界，不能 SQL 植入退款收據。B09 尚須確認送審 case 與零 PSP 呼叫；
+B10 尚須確認 journal、同 key 重送、grant／政策變更拒絕與 billing 獨立讀回。
+B11 的 `handlePrepareBookingChange`、`handlePrepareBookingCancellation` 及建單是不同
+action 路徑；目前 probes 沒有先查新方案、兩步故障與持久化補償追蹤的 fixture。
+這是測試覆蓋缺口的靜態定位，不是證明退款或取消重訂正式產品不存在，也不給 PG credit。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                        | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
