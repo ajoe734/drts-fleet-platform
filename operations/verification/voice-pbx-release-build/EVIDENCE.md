@@ -2,7 +2,74 @@
 
 Owner: Codex (reassigned from Codex2). Reviewer: Claude2. Evidence root on the build machine:
 `/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-linked-package-20261212`.
-This file follows the original task; no review candidate has yet been locked.
+This file follows the original task. Candidate identity is supplied through the
+same-SHA handoff; independent review, protected CI and merge remain pending.
+
+## Successful build and package evidence
+
+Both fresh full builds, `codex-build-5` and `codex-build-6`, completed with
+overall exit 0. Every recorded step, including full build, staging, both DRTS
+modules and final pinned-source recheck, exited 0. Both used `--jobs 2`, the
+README's exact input paths, 3600s outer timeout and 1800s compile timeout.
+Their `inputs.json`, `toolchain.log`, `sysroot-inventory.json` and
+`commands.jsonl` preserve the actual commands, versions, digests, sizes and exits.
+
+The current checker passed against both builds with no skipped real-stage
+tests: 40 required loadable modules (38 upstream + 2 DRTS), 16 builtin daemon
+modules, 64 ELF files in dependency closure, 99 DT_NEEDED edges, matching
+build-option ABI `da6642af068ee5e6490c5b1d2cc1d238`, and actual Asterisk
+22.12.0 / pjproject 2.17 / libsrtp 2.6.0 strings and key symbol linkage.
+Each check ran 25 Python tests, including 56 individual negative mutations
+(all 40 required-module removals and 16 other changes), restored the artifacts,
+packaged them and successfully rechecked the extracted runtime archive.
+
+Both runtime archives are **18,532,088 bytes**, SHA256
+`662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22`.
+The comparison exited 0 with `differentEntries: []` and `identical: true`.
+No daemon, module loader, service, call, container or cloud image was run.
+
+Successful commands (run from the assigned task worktree):
+
+```bash
+TOOL=operations/verification/voice-pbx-release-build
+EVIDENCE=/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-linked-package-20261212
+timeout --signal=TERM --kill-after=10s 900s python3 "$TOOL/check.py" \
+  --build "$EVIDENCE/codex-build-5" --output "$EVIDENCE/codex-check-5b"
+# exit 0; verify, negative-tests, package, archive-verify all exit 0
+timeout --signal=TERM --kill-after=10s 900s python3 "$TOOL/check.py" \
+  --build "$EVIDENCE/codex-build-6" --output "$EVIDENCE/codex-check-6" \
+  --compare-package "$EVIDENCE/codex-check-5b/drts-pbx.tar.gz"
+# exit 0; same four steps plus compare all exit 0
+timeout 180s pnpm exec vitest run tests/unit/voice-pbx-release-build/
+# exit 0; 1 wrapper passed (fixture-only run; full-stage tests are above)
+```
+
+Use new output directories for independent review. The full fresh build
+commands are recorded verbatim in each build's `inputs.json` `invocation`
+field; README documents the equivalent reusable command. Per-check evidence is
+`invocation.json`, `commands.jsonl`, `elf-report.json`, `negative-results.json`,
+`negative-tests.log`, `archive-elf-report.json`, `result.json`; the second also
+has `compare.log`. The initial `codex-check-5` is failed evidence: it rejected
+upstream's localized self function as if it had to be a dynamic export.
+`readelf -Ws` and the upstream module macro proved that self functions may be
+LOCAL, while constructors import `ast_module_register/unregister`. The fixed
+checker requires the actual defined self function and registration imports,
+retains its binding/visibility in the report, and has a negative symbol-removal
+test. The custom optional hooks still must be dynamic exports.
+
+| Finding / acceptance                                          | Source / repair                                                                 | Old → final result                                                             | Evidence / exit                                                                   | Remaining limit                                                     |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| UUID static fallback                                          | `build.py:main`, `inputs.lock.json`; pinned shared aliases                      | Old probe 1 → fixed probe 0; complete builds 5/6 passed                        | UUID probe and both build command journals, exit 0                                | Locked Ubuntu amd64 dependency profile                              |
+| Editline static fallback                                      | Same overlay; related dangling development aliases pinned                       | Builds 1/2 make exit 2 → builds 5/6 full build and stage 0                     | Editline probe old 1/fixed 0; full command journals                               | No shared sysroot mutation                                          |
+| OPTIONAL_API disabled                                         | `build.py:main`, `verify.py:verify`; explicit compiler feature plus hook checks | Builds 3/4 custom-build 2 → builds 5/6 custom-build and source-recheck 0       | Full build journals; daemon exports and four recorder hook exports in ELF reports | No runtime hook initialization claim                                |
+| PJ linkage assumption                                         | `verify.py:verify`; daemon dependency and real module imports                   | Earlier source-only/per-module assumption → actual imports/providers verified  | `keyLinkage` and dependency edges in both ELF reports, verify 0                   | Global daemon dependency scope checked statically                   |
+| Localized module self functions                               | `verify.py:verify`; defined self + registration imports                         | `codex-check-5` verify 1 → `codex-check-5b`/`codex-check-6` verify 0           | Failed verify log; final positive/negative logs                                   | No module loading                                                   |
+| Required catalog, dependency, version and ABI refusals        | `RealStagedPackageTests`, actual staged bytes                                   | Source existence alone → 40 required modules + 56 mutations per build verified | 25 tests per build, exit 0, no skips; extracted archive verify 0                  | Static checks only                                                  |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | Build / ELF / package / check entry points                                      | Two fresh full builds → identical archives, entry identities and SHA256        | Both result files and `codex-check-6/compare.log`, exit 0                         | Owner evidence ready for independent acceptance                     |
+| `independent_same_sha_ci_dev_merge`                           | Candidate lifecycle, reviewer Claude2                                           | Pending                                                                        | Candidate SHA / PR recorded by handoff                                            | Independent same-SHA review, protected CI and merge to dev required |
+
+The following continuation and checkpoint ledger retain the original failures
+and repair boundaries; their pending statements describe those checkpoints.
 
 ## Codex continuation, 2026-12-12
 
