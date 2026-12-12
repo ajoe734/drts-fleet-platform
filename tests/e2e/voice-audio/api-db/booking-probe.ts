@@ -1,0 +1,450 @@
+import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import type { VoiceAgentToolCall } from "@drts/contracts";
+import { expect } from "vitest";
+import {
+  VoiceCapabilityGuard,
+  VoiceCapabilityService,
+} from "../../../../apps/api/src/common/auth";
+import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
+import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { CallcenterService } from "../../../../apps/api/src/modules/callcenter/callcenter.service";
+import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
+import { VoiceHandoffQueueService } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
+import { AcademyRepository } from "../../../../apps/api/src/modules/driver-academy/academy.repository";
+import { AcademyService } from "../../../../apps/api/src/modules/driver-academy/academy.service";
+import { DriverLeaveRepository } from "../../../../apps/api/src/modules/driver-leave/driver-leave.repository";
+import { DriverLeaveService } from "../../../../apps/api/src/modules/driver-leave/driver-leave.service";
+import { DriverProfileService } from "../../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { GeoService } from "../../../../apps/api/src/modules/geo/geo.service";
+import { MockGeoProvider } from "../../../../apps/api/src/modules/geo/mock-geo.provider";
+import { VoiceLocationService } from "../../../../apps/api/src/modules/geo/voice-location.service";
+import { OwnedAutonomousDispatchExecutorService } from "../../../../apps/api/src/modules/owned-mobility/owned-autonomous-dispatch-executor.service";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { RegulatoryRegistryRepository } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
+import { RegulatoryRegistryService } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+import { ServiceAreaRepository } from "../../../../apps/api/src/modules/service-area/service-area.repository";
+import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductRepository } from "../../../../apps/api/src/modules/service-product/service-product.repository";
+import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
+import { EligibilityContextResolver } from "../../../../apps/api/src/modules/vehicle-eligibility/eligibility-context-resolver.service";
+import { RuntimeEligibilityEvaluator } from "../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service";
+import { VehicleEligibilityRepository } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
+import { VehicleEligibilityService } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import {
+  createVoiceBookingCommandAccess,
+  VoiceCommandCheckpointAuthority,
+} from "../../../../apps/api/src/modules/voice-booking/voice-booking-command-access";
+import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceBookingDraftService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
+import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceCheckpointRepository } from "../../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
+import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { VoiceConfirmationService } from "../../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import { VoiceContactService } from "../../../../apps/api/src/modules/voice-booking/voice-contact.service";
+import { VoiceDomainToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceEvidenceService } from "../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
+import { VoiceHandoffToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import type { VoicePbxCallAdmissionResult } from "../../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+import type { VoiceAudioDatabaseRun } from "./postgres-run";
+import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
+import type { VoiceAudioFixture } from "./run-fixture";
+
+const { EventEmitter2 } = createRequire(
+  new URL("../../../../apps/api/package.json", import.meta.url),
+)("@nestjs/event-emitter") as {
+  EventEmitter2: new () => ConstructorParameters<
+    typeof OpsDispatchEventsService
+  >[0];
+};
+
+const digest = (value: unknown) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** D1 component probe. Location proposal, caller identity, playback and recorder
+ * inputs are synthetic. Production services own confirmation and all results. */
+export async function verifyBooking(
+  run: VoiceAudioDatabaseRun,
+  fixture: VoiceAudioFixture,
+  admission: VoicePbxCallAdmissionResult,
+) {
+  const { database } = run;
+  const { sessionId } = admission;
+  const voice = new VoiceBookingRepository(database);
+  const sessions = new VoiceSessionRepository(database);
+  const sessionService = new VoiceSessionService(sessions);
+  const session = await sessionService.getSession(sessionId);
+  const auth = new VoiceBookingAuthorizationService(voice);
+  const guard = new VoiceCapabilityGuard(new VoiceCapabilityService(), voice);
+  const headers = { authorization: `Bearer ${admission.lineCapability.token}` };
+  const area = new ServiceAreaService(new ServiceAreaRepository(database));
+  await area.onModuleInit();
+  const audit = new AuditNotificationService();
+  const products = new ServiceProductService(
+    audit,
+    new ServiceProductRepository(database),
+  );
+  await products.onModuleInit();
+  const emitter = new EventEmitter2();
+  const events = new OpsDispatchEventsService(emitter, database);
+  const supply = new RegulatoryRegistryRepository(database);
+  // Peer migration can outlast the production location freshness window.
+  await supply.upsertDriverLocation({
+    driverId: fixture.driverId,
+    ...fixture.pickup,
+    accuracyM: 5,
+    recordedAt: new Date().toISOString(),
+  });
+  const academy = new AcademyService(new AcademyRepository(database));
+  const registry = new RegulatoryRegistryService(
+    events,
+    audit,
+    new DriverProfileService(audit),
+    supply,
+    undefined,
+    academy,
+  );
+  await registry.onModuleInit();
+  expect(
+    registry
+      .listSupplyPairs()
+      .map(({ driverId, vehicleId }) => ({ driverId, vehicleId })),
+  ).toEqual([{ driverId: fixture.driverId, vehicleId: fixture.vehicleId }]);
+  const tasks = new OwnedMobilityTaskEventsService(emitter, database);
+  const orders = new OwnedMobilityRepository(database);
+  const eligibilityRepository = new VehicleEligibilityRepository(database);
+  const eligibility = new VehicleEligibilityService(
+    registry,
+    audit,
+    eligibilityRepository,
+    products,
+  );
+  await eligibility.onModuleInit();
+  const evaluator = new RuntimeEligibilityEvaluator(
+    new EligibilityContextResolver(registry, products, eligibility),
+    audit,
+    eligibilityRepository,
+    academy,
+    new DriverLeaveService(new DriverLeaveRepository(database)),
+  );
+  const mobility = new OwnedMobilityService(
+    registry,
+    audit,
+    new CallcenterService(audit, undefined, voice),
+    tasks,
+    events,
+    orders,
+    undefined,
+    eligibility,
+    products,
+    emitter,
+    evaluator,
+    undefined,
+    undefined,
+    area,
+  );
+  const drafts = new VoiceBookingDraftService(
+    voice,
+    new VoiceLocationService(new GeoService(new MockGeoProvider())),
+    area,
+    products,
+  );
+  const evidence = new VoiceEvidenceService(
+    new VoiceCheckpointRepository(database),
+    voice,
+  );
+  const confirmation = new VoiceConfirmationService(voice, evidence, drafts);
+  const dispatch = new OwnedAutonomousDispatchExecutorService(
+    mobility,
+    orders,
+    tasks,
+    events,
+  );
+  const commands = new VoiceBookingCommandService(
+    voice,
+    evidence,
+    products,
+    area,
+    createVoiceBookingCommandAccess(
+      new VoiceCapabilityService(),
+      guard,
+      voice,
+      new VoiceCommandCheckpointAuthority(voice),
+    ),
+  );
+  const runner = new VoiceCommandRunnerService(
+    commands,
+    orders,
+    dispatch,
+    undefined,
+    undefined,
+    {
+      async finalizeRecording({ scope }) {
+        if (!scope.legId) throw new Error("Missing synthetic carrier leg");
+        const manifest = Buffer.from(JSON.stringify(scope));
+        const endedAt = new Date().toISOString();
+        return {
+          scope: { ...scope, legId: scope.legId },
+          recordingId: scope.recordingId,
+          manifestRef: {
+            objectKey: `synthetic/${scope.recordingId}/manifest`,
+            objectVersion: "1",
+            checksum: createHash("sha256").update(manifest).digest("hex"),
+            byteLength: manifest.byteLength,
+            durableAt: endedAt,
+          },
+          coverage: {
+            startMs: 0,
+            endMs: 1000,
+            channels: ["inbound", "outbound"],
+            closedEventId: randomUUID(),
+            endedAt,
+          },
+          verifiedAt: endedAt,
+        };
+      },
+    },
+  );
+
+  // The provider-free D1 adapter supplies only initial caller/transport inputs.
+  await database.query(
+    `UPDATE crm.phase1_call_sessions
+        SET record = jsonb_set(record, '{callerPhone}', to_jsonb($2::text))
+      WHERE call_id = $1`,
+    [session.callId, "+12025550101"],
+  );
+  const legId = admission.carrierLegId;
+  if (!legId) throw new Error("Admission did not create a carrier leg");
+  await voice.withTransaction((tx) =>
+    runner.enqueueWorkItem(tx, {
+      voiceSessionId: sessionId,
+      workType: "finalize_recording",
+      dedupeKey: `finalize_recording:ai:${session.callId}`,
+      payloadRef: JSON.stringify({
+        recordingId: `recording-${session.callId}`,
+        legId,
+      }),
+    }),
+  );
+  expect(
+    await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
+  ).toMatchObject({
+    workType: "finalize_recording",
+    success: true,
+  });
+
+  const ports = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(
+      voice,
+      new VoiceHandoffService(
+        sessions,
+        sessionService,
+        voice,
+        new VoiceHandoffQueueService(new VoiceHandoffQueueRepository(database)),
+      ),
+    ),
+    undefined,
+    undefined,
+    {
+      sessions: sessionService,
+      sessionRepository: sessions,
+      contacts: new VoiceContactService(sessions),
+      repository: voice,
+      drafts,
+      confirmation,
+      credential: headers.authorization,
+      commands,
+    },
+    undefined,
+    undefined,
+    { ownedMobility: mobility },
+  );
+  const callTool = async (toolCall: VoiceAgentToolCall) => {
+    const current = await sessionService.getSession(sessionId);
+    const gateway = new VoiceToolGatewayService(guard, voice, auth, ports, {
+      headers,
+      deadline: Date.now() + 25_000,
+      signal: new AbortController().signal,
+    });
+    return gateway.executeToolCall({
+      toolCall,
+      trustedContext: {
+        voiceSessionId: sessionId,
+        resourceScopeId: fixture.scopeId,
+        routeProfileVersion: fixture.routeProfileVersion,
+        controlOwner: current.controlOwner,
+        leaseEpoch: current.leaseEpoch,
+        sessionVersion: current.sessionVersion,
+        providerConnectionGeneration: 1,
+        providerResponseId: randomUUID(),
+        providerCallId: session.providerCallId,
+        executionRef: randomUUID(),
+        sourceUtteranceRefs: [randomUUID()],
+        inputEpoch: current.inputEpoch,
+        lastProcessedInputSequence: current.lastAppliedControlSequence,
+      },
+    });
+  };
+
+  const taskRef = randomUUID();
+  const operationRef = `op_${randomUUID()}`;
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  const now = new Date().toISOString();
+  function location(label: string, point: { lat: number; lng: number }) {
+    return {
+      rawText: label,
+      selectedCandidateId: randomUUID(),
+      entranceId: null,
+      resolutionVersion: "v1",
+      validUntil: expiresAt,
+      address: {
+        ...point,
+        address: label,
+        normalizedAddress: label,
+        geocodeConfidence: "exact",
+        resolvedAt: now,
+        coordinateSource: "provider_candidate",
+      },
+    };
+  }
+  const payload = {
+    pickupLocation: location("Synthetic pickup", fixture.pickup),
+    dropoffLocation: location("Synthetic dropoff", fixture.dropoff),
+    timing: { mode: "on_demand" },
+    passengerCount: 1,
+    luggageCount: 0,
+  };
+  const intent = await voice.createOrGetTaskIntent({
+    voiceSessionId: sessionId,
+    taskRef,
+    operationRef,
+    action: "create_owned_order",
+    effect: "create_booking",
+  });
+  const { proposalRef } = await voice.createProposal({
+    voiceSessionId: sessionId,
+    taskRef,
+    operationRef,
+    intentId: intent.intentId,
+    proposalRef: `prop_${randomUUID()}`,
+    proposalVersion: 1,
+    effect: "create_booking",
+    resourceRefs: [],
+    payload,
+    payloadHash: digest(payload),
+    resourceVersions: {},
+    policyVersion: "voice-audio-d1",
+    locationEvidenceRefs: [],
+    authoritativeReadback: "Synthetic pickup and dropoff",
+    readbackVersion: "v1",
+    confirmationPurpose: "create_booking",
+    expiresAt,
+  });
+  const presented = await callTool({
+    name: "present_confirmation",
+    args: { proposal_ref: proposalRef },
+  });
+  const confirmationId = presented.data.confirmation_id;
+  if (presented.outcome !== "ok" || typeof confirmationId !== "string") {
+    throw new Error(
+      `Formal confirmation presentation failed (${presented.error_code ?? "missing ID"})`,
+    );
+  }
+  const confirm = {
+    name: "respond_to_confirmation",
+    args: { proposal_ref: proposalRef, decision: "confirm" },
+  } as const;
+  expect((await callTool(confirm)).error_code).toBe("CONFIRMATION_NOT_ARMED");
+  expect(
+    await commands.query(headers.authorization, sessionId, intent.intentId),
+  ).toBeNull();
+  expect(
+    await confirmation.markProposalReadbackCompleted({
+      voiceSessionId: sessionId,
+      confirmationId,
+      playbackSequence: 1,
+      playbackGeneration: 1,
+    }),
+  ).toBe(true);
+
+  const booked = await callTool(confirm);
+  const orderId = booked.data.booking_ref;
+  if (booked.outcome !== "ok" || typeof orderId !== "string") {
+    throw new Error(
+      `Formal confirmed booking failed (${booked.error_code ?? "missing ID"})`,
+    );
+  }
+  const readback = bindVoiceAudioReadback(run, fixture);
+  const input = {
+    sessionId,
+    intentId: intent.intentId,
+    proposalRef,
+    confirmationId,
+    operationRef,
+    orderId,
+  };
+  const bookedSnapshot = await readback.createdBooking({
+    ...input,
+    expectOffer: false,
+  });
+  expect(bookedSnapshot.dispatchWorkStatus).toBe("pending");
+  expect((await callTool(confirm)).data).toMatchObject({
+    booking_ref: orderId,
+    receipt_status: "succeeded",
+    idempotent_replay: true,
+  });
+  expect(
+    await readback.createdBooking({ ...input, expectOffer: false }),
+  ).toEqual(bookedSnapshot);
+
+  const dispatched = await runner.runOnce({
+    supportedTypes: ["request_dispatch"],
+  });
+  expect(dispatched?.success).toBe(true);
+  expect(dispatched?.commandId).toBe(bookedSnapshot.receiptId);
+  const before = await readback.createdBooking({ ...input, expectOffer: true });
+  expect(before.dispatchJobs).toHaveLength(1);
+  expect(before.offers).toHaveLength(1);
+  expect(before.driverTasks).toHaveLength(1);
+  const current = await sessionService.getSession(sessionId);
+  const close = {
+    voiceSessionId: sessionId,
+    expectedSessionVersion: current.sessionVersion,
+    expectedLeaseEpoch: current.leaseEpoch,
+  };
+  expect(
+    (await sessionService.closeSessionWithFinalizeRecording(close)).deduped,
+  ).toBe(false);
+  expect(
+    (await sessionService.closeSessionWithFinalizeRecording(close)).deduped,
+  ).toBe(true);
+  await expect(callTool(confirm)).rejects.toThrow("voice_session_not_owner");
+  const reconciled = await commands.query(
+    headers.authorization,
+    sessionId,
+    intent.intentId,
+  );
+  expect(reconciled?.commandId).toBe(before.receiptId);
+  expect(reconciled?.orderId).toBe(orderId);
+  const after = await readback.createdBooking({ ...input, expectOffer: true });
+  assertHangupReplay(before, after);
+  return {
+    prePlaybackDenied: true,
+    confirmedReplayStable: true,
+    hangupReplayStable: true,
+    afterCloseReconciliation: true,
+    bookingReadbackSha256: digest(after),
+    receiptVersion: after.receiptVersion,
+    orderVersion: after.orderVersion,
+    dispatchJobCount: after.dispatchJobs.length,
+    offerCount: after.offers.length,
+    driverTaskCount: after.driverTasks.length,
+  };
+}
