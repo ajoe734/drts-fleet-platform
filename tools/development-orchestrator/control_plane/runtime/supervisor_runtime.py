@@ -5218,9 +5218,17 @@ def handle_worker_failure_signal(
         event_id = worker.get("queue_event_id")
         if event_id:
             record = queue_status(state, event_id)
-            if (record.get("status") not in {"completed", "failed"}
-                    and not any(other.get("queue_event_id") == event_id and is_active_worker(other)
-                                for other in state.get("workers", {}).values())):
+            attempts = [item for item in state.get("workers", {}).values()
+                        if item.get("queue_event_id") == event_id]
+            if record.get("status") not in {"completed", "failed"} and all(is_terminal_worker(w) for w in attempts):
+                # Both reconciliation and state reload settle events from their
+                # linked attempts. Return ownership to the queue, including when
+                # an earlier retry left a terminal parent behind. The activity
+                # log retains the run/event link for diagnostics.
+                for attempt in attempts:
+                    attempt["queue_event_id"] = None
+                record.pop("run_id", None)
+                record.pop("processed_at", None)
                 defer_codex_dispatch(record, reason)
         write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
@@ -6034,9 +6042,6 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
         return False
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     for event_id, record in queue_events.items():
-        if record.get("status") == "waiting_capacity" and str(record.get("blocked_reason")).startswith(PREFLIGHT_PREFIX):
-            # A previous, interrupted attempt cannot close the deferred event.
-            continue
         workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
         if not workers:
             continue

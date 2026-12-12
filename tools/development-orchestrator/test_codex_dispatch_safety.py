@@ -197,7 +197,7 @@ class DispatchSafetyTests(unittest.TestCase):
             self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
             self.assertEqual(probe.call_count, 4)
 
-    def _startup_failure(self, *, sibling=False):
+    def _startup_failure(self, *, sibling_status=None):
         self.spawn = self._mock_launch_io()
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
         self.enterContext(mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}))
@@ -211,8 +211,8 @@ class DispatchSafetyTests(unittest.TestCase):
         self.spawn.assert_called_once()
         self.spawn.reset_mock()
         worker = state["workers"][runtime.queue_status(state, "job")["run_id"]]
-        if sibling:
-            state["workers"]["other"] = dict(worker, run_id="other")
+        if sibling_status:
+            state["workers"]["other"] = dict(worker, run_id="other", status=sibling_status)
         Path(worker["log_path"]).write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
         signal = runtime.detect_worker_failure_signal(worker)
         self.assertEqual(runtime.handle_worker_failure_signal(
@@ -284,8 +284,14 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertNotIn("job", state["queue"]["events"])
         self.assertEqual(runtime.load_event_queue(self.config), [])
 
+    def test_startup_failure_with_retried_parent_keeps_queue_ownership(self):
+        state = self._startup_failure(sibling_status="retried")
+        state = self._next_tick(self.config, state)
+        self.assertEqual(state["queue"]["events"]["job"]["status"], "waiting_capacity")
+        self.assertEqual(state["workers"], {})
+
     def test_startup_failure_does_not_redispatch_over_active_sibling(self):
-        state = self._startup_failure(sibling=True)
+        state = self._startup_failure(sibling_status="running")
         state = self._next_tick(self.config, state)
         runtime.process_queue(self.config, state, {})
         self.assertEqual(runtime.queue_status(state, "job")["status"], "started")
