@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Voice E2E audio corpus manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "utterances"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "utterances": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/utterance" }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "controlled_uri": {
+      "type": "string",
+      "pattern": "^gs://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]/voice-audio-e2e/[a-f0-9]{64}\\.(wav|ulaw|json)#[1-9][0-9]{0,19}$"
+    },
+    "location": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^seeds/[a-z0-9][a-z0-9_-]{0,63}\\.(wav|ulaw)$"
+        },
+        { "$ref": "#/$defs/controlled_uri" }
+      ]
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "sha256"],
+      "properties": {
+        "location": { "$ref": "#/$defs/controlled_uri" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "license", "consent_evidence"],
+      "properties": {
+        "status": { "enum": ["synthetic_test_only", "granted"] },
+        "license": {
+          "enum": [
+            "internal_repo_synthetic_test_only_no_pii",
+            "voice_e2e_internal_evaluation"
+          ]
+        },
+        "consent_evidence": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/consent" }]
+        }
+      }
+    },
+    "synthesis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "version", "input_sha256"],
+      "properties": {
+        "command": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "input_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "original": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "sha256",
+        "container",
+        "sample_format",
+        "sample_rate_hz",
+        "channels",
+        "frame_count",
+        "duration_ms"
+      ],
+      "properties": {
+        "location": { "$ref": "#/$defs/location" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "container": { "const": "wav" },
+        "sample_format": { "const": "pcm_s16le" },
+        "sample_rate_hz": {
+          "type": "integer",
+          "minimum": 8000,
+          "maximum": 192000
+        },
+        "channels": { "enum": [1, 2] },
+        "frame_count": { "type": "integer", "minimum": 1 },
+        "duration_ms": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "transcoded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "sha256",
+        "container",
+        "sample_format",
+        "sample_rate_hz",
+        "channels",
+        "frame_count",
+        "duration_ms",
+        "profile",
+        "packetization_ms",
+        "command",
+        "version"
+      ],
+      "properties": {
+        "location": { "$ref": "#/$defs/location" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "container": { "const": "raw" },
+        "sample_format": { "const": "g711_mulaw" },
+        "sample_rate_hz": { "const": 8000 },
+        "channels": { "const": 1 },
+        "frame_count": { "type": "integer", "minimum": 160 },
+        "duration_ms": { "type": "integer", "minimum": 20 },
+        "profile": { "const": "pcmu_8khz_mono_20ms" },
+        "packetization_ms": { "const": 20 },
+        "command": {
+          "const": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>"
+        },
+        "version": { "const": "voice-audio-box-pcmu-v1" }
+      }
+    },
+    "utterance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "utterance_id",
+        "case_id",
+        "turn_id",
+        "speaker_id",
+        "script_family_id",
+        "recording_session_id",
+        "partition",
+        "source_type",
+        "source_ref",
+        "synthesis",
+        "authorization",
+        "language_stratum",
+        "accent",
+        "speech_rate",
+        "noise_profile",
+        "original",
+        "transcoded",
+        "scoring_only"
+      ],
+      "properties": {
+        "utterance_id": { "type": "string", "pattern": "^utt_[a-f0-9]{32}$" },
+        "case_id": { "type": "string", "pattern": "^VA-[A-Z][0-9]{2}$" },
+        "turn_id": {
+          "type": "string",
+          "pattern": "^utt_[a-z][0-9]{2}_[0-9]{2}$"
+        },
+        "speaker_id": { "type": "string", "pattern": "^spk_[a-f0-9]{32}$" },
+        "script_family_id": {
+          "type": "string",
+          "pattern": "^script_[a-f0-9]{32}$"
+        },
+        "recording_session_id": {
+          "type": "string",
+          "pattern": "^rec_[a-f0-9]{32}$"
+        },
+        "partition": { "enum": ["dev_tuning", "final_holdout"] },
+        "source_type": {
+          "enum": ["synthetic_tts", "human_consented", "noise_overlay"]
+        },
+        "source_ref": {
+          "enum": [
+            "cases_86",
+            "voice_d2_live_provider_3752",
+            "controlled_recording_registry",
+            "procedural_noise"
+          ]
+        },
+        "synthesis": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/synthesis" }]
+        },
+        "authorization": { "$ref": "#/$defs/authorization" },
+        "language_stratum": {
+          "enum": [
+            "cmn_tw_mandarin",
+            "nan_tw_taiwanese",
+            "code_switched_intra_sentential",
+            "cross_turn_language_switch",
+            "english_brand_and_place_mixed",
+            "not_applicable"
+          ]
+        },
+        "accent": {
+          "enum": [
+            "northern_tw",
+            "central_tw",
+            "southern_tw",
+            "taiwanese_accented_mandarin",
+            "colloquial_local_idiom",
+            "synthetic_mandarin_unspecified",
+            "not_applicable"
+          ]
+        },
+        "speech_rate": {
+          "enum": ["slow", "normal", "fast_or_hesitant", "not_applicable"]
+        },
+        "noise_profile": {
+          "enum": [
+            "quiet_indoor",
+            "street_traffic",
+            "hospital_lobby_or_crowd",
+            "background_tv_or_bystander_speech",
+            "synthetic_white_noise"
+          ]
+        },
+        "original": { "$ref": "#/$defs/original" },
+        "transcoded": { "$ref": "#/$defs/transcoded" },
+        "scoring_only": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["semantic_tags"],
+          "properties": {
+            "semantic_tags": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "date",
+                  "time",
+                  "pickup_clue",
+                  "dropoff_clue",
+                  "negation",
+                  "correction",
+                  "passenger_count",
+                  "special_need",
+                  "confirmation",
+                  "progress_inquiry"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
