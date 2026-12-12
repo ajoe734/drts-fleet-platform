@@ -138,6 +138,20 @@ export async function withVoiceAudioDatabase<T>(
   };
   let ownedOid: string | undefined;
   let database: DatabaseService | undefined;
+  const cleanUpRun = async () => {
+    await database?.onModuleDestroy();
+    if (!ownedOid) return;
+    if ((await databaseOid()) !== ownedOid) {
+      throw new Error(
+        "Voice audio cleanup refused a changed database identity",
+      );
+    }
+    // A leaked API connection makes cleanup fail; peers stay connected.
+    await admin.query(`DROP DATABASE "${name}"`);
+    if (await databaseOid()) {
+      throw new Error("Voice audio cleanup could not verify database removal");
+    }
+  };
   try {
     await admin.query(`CREATE DATABASE "${name}" TEMPLATE template0`);
     ownedOid = await databaseOid();
@@ -163,21 +177,7 @@ export async function withVoiceAudioDatabase<T>(
     });
   } finally {
     try {
-      await database?.onModuleDestroy();
-      if (ownedOid) {
-        if ((await databaseOid()) !== ownedOid) {
-          throw new Error(
-            "Voice audio cleanup refused a changed database identity",
-          );
-        }
-        // Never force-disconnect a peer. A leaked API connection makes cleanup fail.
-        await admin.query(`DROP DATABASE "${name}"`);
-        if (await databaseOid()) {
-          throw new Error(
-            "Voice audio cleanup could not verify database removal",
-          );
-        }
-      }
+      await cleanUpRun();
     } finally {
       await admin.end();
     }

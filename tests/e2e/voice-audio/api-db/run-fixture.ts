@@ -9,11 +9,21 @@ import { ServiceAreaRepository } from "../../../../apps/api/src/modules/service-
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductRepository } from "../../../../apps/api/src/modules/service-product/service-product.repository";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
-import { VOICE_ADMISSION_STOP_FLAG } from "../../../../apps/api/src/modules/voice-booking/voice-policy.service";
+import type { VoiceRecordingEligibilityPolicy } from "../../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+import { VoicePolicyService } from "../../../../apps/api/src/modules/voice-booking/voice-policy.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 
 /** Synthetic fixture inputs. API and worker processes own all lifecycle outputs. */
-export async function seedVoiceAudioRun(run: VoiceAudioDatabaseRun) {
+export async function seedVoiceAudioRun(
+  run: VoiceAudioDatabaseRun,
+  syntheticRecording?: Pick<
+    VoiceRecordingEligibilityPolicy,
+    | "consentEvidenceRef"
+    | "disclosureTextVersion"
+    | "noticeAudio"
+    | "pairedDisclosureAudio"
+  >,
+) {
   const { database, runId } = run;
   const suffix = runId.replaceAll("-", "");
   const { rows } = await database.query<{ name: string }>(
@@ -26,22 +36,27 @@ export async function seedVoiceAudioRun(run: VoiceAudioDatabaseRun) {
     throw new Error("Voice audio fixture refused an unrelated database");
   }
 
+  const tenantId = randomUUID();
   const fixture = {
     runId,
-    tenantId: randomUUID(),
+    tenantId,
+    // The formal late-tool discard audit uses resourceScopeId as its tenant FK.
+    scopeId: tenantId,
     brandId: `voice-audio-${suffix}`,
     providerAccountId: `audio-pbx-${suffix}`,
     // A synthetic, per-run internal extension (never routed to a trunk).
     dnis: `700${BigInt(`0x${suffix}`).toString(10)}`,
-    lineBindingId: randomUUID(),
     routeProfileId: randomUUID(),
     routeProfileVersion: 1,
     queueId: `queue-${suffix}`,
-    scopeId: randomUUID(),
     areaCode: `AUDIO_${suffix.toUpperCase()}`,
     driverId: `audio-driver-${suffix}`,
     vehicleId: `audio-vehicle-${suffix}`,
     agentId: `audio-agent-${suffix}`,
+    agentEndpoint: `audio_agent_${suffix}`,
+    // The product queue service uses its default logical target for native
+    // handoff. That queue resides inside this run's private database.
+    handoffQueueTarget: "ops-default-queue",
     pickup: { lat: 24.92, lng: 121.23 },
     dropoff: { lat: 24.921, lng: 121.231 },
   };
@@ -102,23 +117,36 @@ export async function seedVoiceAudioRun(run: VoiceAudioDatabaseRun) {
         }),
       ],
     );
-    await tx.query(
-      `INSERT INTO voice.line_binding
-          (line_binding_id, provider_account_id, dnis, brand_id, operating_profile_id, queue_id)
-       VALUES ($1, $2, $3, $4, 'ordinary_taxi', $5)`,
-      [
-        fixture.lineBindingId,
-        fixture.providerAccountId,
-        fixture.dnis,
-        fixture.brandId,
-        fixture.queueId,
-      ],
-    );
-    await tx.query(
-      `INSERT INTO voice.route_profile (profile_id, version, models, languages)
-       VALUES ($1, $2, '{}', '["cmn-TW"]')`,
-      [fixture.routeProfileId, fixture.routeProfileVersion],
-    );
+    const governance = new VoicePolicyService(undefined, database);
+    const line = await governance.upsertLineBindingDurable(tx, {
+      providerAccountId: fixture.providerAccountId,
+      dnis: fixture.dnis,
+      brandId: fixture.brandId,
+      operatingProfileId: "ordinary_taxi",
+      queueId: fixture.queueId,
+    });
+    await governance.publishRouteProfileDurable(tx, {
+      profileId: fixture.routeProfileId,
+      version: fixture.routeProfileVersion,
+      models: {},
+      languages: ["cmn-TW"],
+      retryPolicy: {},
+      capabilities: {},
+      humanFallback: {},
+      recordingPolicy: syntheticRecording
+        ? {
+            ...syntheticRecording,
+            enabled: true,
+            effectiveFrom: started,
+            expiresAt: expires,
+            scope: {
+              brandIds: [fixture.brandId],
+              providerAccountIds: [fixture.providerAccountId],
+              lineBindingIds: [line.lineBindingId],
+            },
+          }
+        : {},
+    });
     const { record: area } = await areas.createServiceArea(
       {
         areaCode: fixture.areaCode,
@@ -198,27 +226,41 @@ export async function seedVoiceAudioRun(run: VoiceAudioDatabaseRun) {
       accuracyM: 5,
       recordedAt: now.toISOString(),
     });
-    await new ServiceProductService(
+    const products = new ServiceProductService(
       audit,
       new ServiceProductRepository(database),
-    ).upsertRuntimeProfilePolicy({
-      runtimeProfileCode: "ordinary_taxi",
-      serviceProductCode: "taxi_realtime",
-      active: true,
-      effectiveFrom: started,
-      effectiveUntil: null,
-    });
-    const unlocked = await tx.query(
-      "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = $1",
-      [VOICE_ADMISSION_STOP_FLAG],
     );
-    if (unlocked.rowCount !== 1) {
-      throw new Error(
-        "Voice audio fixture requires the migrated admission flag",
-      );
+    for (const [serviceProductType, timing] of [
+      ["taxi_realtime", "realtime"],
+      ["taxi_reservation", "reservation"],
+    ] as const) {
+      await products.createServiceProduct({
+        serviceProductType,
+        displayName: serviceProductType,
+        timing,
+        active: true,
+        defaultBillingMode: "meter",
+      });
+      await products.upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: serviceProductType,
+        active: true,
+        effectiveFrom: started,
+        effectiveUntil: null,
+      });
     }
+    await governance.setKillSwitchDurable(tx, {
+      scope: "global",
+      active: false,
+      reason: "Approved isolated voice audio fixture",
+      actorId: fixture.brandId,
+    });
 
-    return { ...fixture, serviceAreaId: area.serviceAreaId };
+    return {
+      ...fixture,
+      lineBindingId: line.lineBindingId,
+      serviceAreaId: area.serviceAreaId,
+    };
   });
 }
 

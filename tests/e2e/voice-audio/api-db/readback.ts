@@ -1,0 +1,372 @@
+import { isDeepStrictEqual } from "node:util";
+import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
+import type { VoiceAudioDatabaseRun } from "./postgres-run";
+import type { VoiceAudioFixture } from "./run-fixture";
+
+function requireState(condition: unknown, problem: string): asserts condition {
+  if (!condition) throw new Error(problem);
+}
+
+interface CreatedBooking {
+  sessionId: string;
+  intentId: string;
+  proposalRef: string;
+  confirmationId: string;
+  operationRef: string;
+  orderId: string;
+  expectOffer: boolean;
+}
+
+interface HandoffObservation {
+  sessionId: string;
+  handoffId: string;
+  initialLease: number;
+  lease: number;
+  queueTarget: string;
+  phase: "queued" | "connecting" | "acknowledged";
+  mediaAckVersion?: number;
+}
+
+export function bindVoiceAudioReadback(
+  run: VoiceAudioDatabaseRun,
+  fixture: VoiceAudioFixture,
+) {
+  requireState(
+    run.runId === fixture.runId,
+    "Voice audio fixture belongs to another run",
+  );
+  const { database } = run;
+  const voice = new VoiceBookingRepository(database);
+  const owned = new OwnedMobilityRepository(database);
+  const authorization = new VoiceBookingAuthorizationService(voice);
+  const queue = new VoiceHandoffQueueRepository(database);
+  const lines = new VoiceLineScopeService(voice);
+
+  async function requireOwnedSession(sessionId: string) {
+    const session = await voice.findSessionById(sessionId);
+    requireState(
+      session &&
+        session.resourceScopeId === fixture.scopeId &&
+        session.providerAccountId === fixture.providerAccountId &&
+        session.lineBindingId === fixture.lineBindingId &&
+        session.routeProfileId === fixture.routeProfileId &&
+        session.routeProfileVersion === fixture.routeProfileVersion,
+      "Voice audio session is outside the run",
+    );
+    const line = await lines.resolveLineScope(fixture);
+    requireState(
+      line.lineBinding.lineBindingId === fixture.lineBindingId &&
+        line.lineBinding.brandId === fixture.brandId &&
+        line.resourceScope.brandId === fixture.brandId &&
+        line.resourceScope.scopeId === fixture.scopeId,
+      "Voice audio line no longer resolves to this run",
+    );
+    return session;
+  }
+
+  return {
+    async createdBooking(input: CreatedBooking) {
+      return database.withTransaction(async (tx) => {
+        await tx.query(
+          "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        );
+        const session = await requireOwnedSession(input.sessionId);
+        const intent = await voice.findIntentById(input.intentId);
+        const proposal = await voice.findProposalByRef(input.proposalRef);
+        const confirmation = await voice.findConfirmationById(
+          input.confirmationId,
+        );
+
+        requireState(
+          intent &&
+            proposal &&
+            confirmation &&
+            intent.voiceSessionId === input.sessionId &&
+            intent.operationRef === input.operationRef &&
+            intent.action === "create_owned_order" &&
+            intent.effect === "create_booking" &&
+            intent.boundOrderId === input.orderId &&
+            proposal.operationRef === input.operationRef &&
+            proposal.effect === "create_booking" &&
+            proposal.voiceSessionId === input.sessionId &&
+            proposal.intentId === intent.intentId &&
+            proposal.status === "consumed" &&
+            confirmation.voiceSessionId === input.sessionId &&
+            confirmation.intentId === intent.intentId &&
+            confirmation.proposalId === proposal.proposalId &&
+            confirmation.state === "consumed" &&
+            confirmation.decision === "confirm" &&
+            confirmation.confirmedAt &&
+            confirmation.draftVersion === intent.currentDraftVersion,
+          "Create booking is missing matching durable confirmation and intent",
+        );
+
+        const scope = await authorization.assertAuthorizedOrderAccess(
+          input.sessionId,
+          fixture.scopeId,
+          input.orderId,
+        );
+        requireState(
+          scope.grantedBy === "session",
+          "Create booking has no session ownership",
+        );
+        const receipt = await voice.findReceiptByActionKey(
+          fixture.brandId,
+          session.callId,
+          intent.intentId,
+          intent.action,
+        );
+        const operation = await voice.findOperationReceiptByExecutionRef(
+          input.sessionId,
+          input.operationRef,
+        );
+        requireState(
+          receipt &&
+            receipt.status === "succeeded" &&
+            receipt.orderId === input.orderId &&
+            operation?.state === "succeeded" &&
+            operation.resourceRef === input.orderId &&
+            operation.receiptVersion === receipt.resultVersion,
+          "Action and execution readbacks disagree with the committed receipt",
+        );
+
+        const dispatch = await owned.loadOrderActionContext({
+          orderId: input.orderId,
+        });
+        const order = dispatch?.orders[0];
+        requireState(
+          dispatch &&
+            order &&
+            order.callId === session.callId &&
+            order.voiceIntentId === intent.intentId &&
+            (order.tenantId === null || order.tenantId === fixture.tenantId) &&
+            order.bookingQualification?.resourceScopeId === fixture.scopeId &&
+            order.bookingQualification.serviceArea.serviceAreaCodes.includes(
+              fixture.areaCode,
+            ) &&
+            order.aggregateVersion &&
+            order.aggregateVersion >= receipt.resultVersion,
+          "Owned order is missing or outside the run scope or service area",
+        );
+
+        const jobIds = new Set(
+          dispatch.dispatchJobs.map((job) => job.dispatchJobId),
+        );
+        const assignments = new Map(
+          dispatch.dispatchAssignments.map((assignment) => [
+            assignment.assignmentId,
+            assignment,
+          ]),
+        );
+        requireState(
+          dispatch.dispatchAssignments.every(
+            (assignment) =>
+              jobIds.has(assignment.dispatchJobId) &&
+              assignment.driverId === fixture.driverId &&
+              assignment.vehicleId === fixture.vehicleId &&
+              dispatch.driverTasks.some(
+                (task) =>
+                  task.taskId === assignment.taskId &&
+                  task.assignmentId === assignment.assignmentId,
+              ),
+          ) &&
+            dispatch.driverTasks.every((task) => {
+              const assignment = assignments.get(task.assignmentId);
+              return (
+                assignment?.taskId === task.taskId &&
+                assignment.dispatchJobId === task.dispatchJobId &&
+                task.driverId === fixture.driverId &&
+                task.vehicleId === fixture.vehicleId
+              );
+            }),
+          "Dispatch assignment or task is outside the run supply pair or has broken links",
+        );
+        const { rows: dispatchWork } = await tx.query<{ status: string }>(
+          "SELECT status FROM voice.work_item WHERE command_id = $1 AND work_type = 'request_dispatch'",
+          [receipt.commandId],
+        );
+        requireState(
+          dispatchWork.length === 1,
+          "Expected one durable voice dispatch work item",
+        );
+        if (input.expectOffer) {
+          requireState(
+            dispatchWork[0]?.status === "completed",
+            "Voice dispatch work has not completed",
+          );
+          requireState(
+            dispatch.dispatchAssignments.some(
+              (assignment) =>
+                assignment.status === "assigned" &&
+                Boolean(assignment.acceptanceDeadline) &&
+                dispatch.driverTasks.some(
+                  (task) =>
+                    task.taskId === assignment.taskId &&
+                    task.status === "pending_acceptance",
+                ),
+            ),
+            "No durable offer and pending driver task found",
+          );
+        }
+
+        return {
+          action: intent.action,
+          intentId: intent.intentId,
+          proposalVersion: proposal.proposalVersion,
+          draftVersion: confirmation.draftVersion,
+          receiptId: receipt.commandId,
+          receiptVersion: receipt.resultVersion,
+          orderId: order.orderId,
+          orderVersion: order.aggregateVersion,
+          orderStatus: order.status,
+          callState: session.dialogState,
+          dispatchWorkStatus: dispatchWork[0]!.status,
+          dispatchJobs: dispatch.dispatchJobs
+            .map((job) => ({
+              id: job.dispatchJobId,
+              status: job.status,
+            }))
+            .sort((a, b) => a.id.localeCompare(b.id)),
+          offers: dispatch.dispatchAssignments
+            .map((assignment) => ({
+              id: assignment.assignmentId,
+              jobId: assignment.dispatchJobId,
+              taskId: assignment.taskId,
+              status: assignment.status,
+              acceptanceDeadline: assignment.acceptanceDeadline ?? null,
+            }))
+            .sort((a, b) => a.id.localeCompare(b.id)),
+          driverTasks: dispatch.driverTasks
+            .map((task) => ({
+              id: task.taskId,
+              assignmentId: task.assignmentId,
+              status: task.status,
+            }))
+            .sort((a, b) => a.id.localeCompare(b.id)),
+        };
+      });
+    },
+
+    async handoff(input: HandoffObservation) {
+      return database.withTransaction(async (tx) => {
+        await tx.query(
+          "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        );
+        const session = await requireOwnedSession(input.sessionId);
+        const item = await queue.find(input.handoffId);
+        requireState(
+          item &&
+            item.voiceSessionId === input.sessionId &&
+            item.callId === session.callId &&
+            item.resourceScopeId === fixture.scopeId &&
+            item.target === input.queueTarget &&
+            item.targetKind === "human_queue" &&
+            session.leaseEpoch === input.lease &&
+            (input.phase === "queued"
+              ? input.lease === input.initialLease
+              : input.lease > input.initialLease),
+          "Handoff queue or lease evidence is missing or outside the run",
+        );
+        if (input.phase === "acknowledged") {
+          requireState(
+            item.status === "connected" &&
+              item.handoffStatus === "connected" &&
+              item.assignedAgentId === fixture.agentId &&
+              session.controlOwner === "human" &&
+              session.conversationMode === "human" &&
+              item.reboundLeaseEpoch === input.lease - 1 &&
+              item.mediaAckAt &&
+              item.mediaAckVersion &&
+              item.mediaAckVersion === input.mediaAckVersion,
+            "Connected handoff is missing the committed human owner and media ACK",
+          );
+        } else {
+          requireState(
+            (input.phase === "queued"
+              ? item.status === "queued" &&
+                item.handoffStatus === "queued" &&
+                !item.assignedAgentId &&
+                session.controlOwner === "ai" &&
+                session.conversationMode === "handoff_wait"
+              : item.status === "bridging" &&
+                item.handoffStatus === "connecting" &&
+                item.reboundLeaseEpoch !== null &&
+                item.reboundLeaseEpoch !== undefined &&
+                item.assignedAgentId === fixture.agentId &&
+                ((session.controlOwner === "coordinator" &&
+                  item.reboundLeaseEpoch === input.lease) ||
+                  (session.controlOwner === "human" &&
+                    item.reboundLeaseEpoch === input.lease - 1))) &&
+              !item.mediaAckAt &&
+              !item.mediaAckVersion,
+            "Handoff state advanced before durable media acknowledgement",
+          );
+        }
+        return {
+          handoffId: item.handoffId,
+          queueStatus: item.status,
+          publicStatus: item.handoffStatus,
+          lease: session.leaseEpoch,
+          reboundLease: item.reboundLeaseEpoch ?? null,
+          owner: session.controlOwner,
+          mediaAckAt: item.mediaAckAt ?? null,
+          mediaAckVersion: item.mediaAckVersion ?? null,
+          sessionVersion: session.sessionVersion,
+        };
+      });
+    },
+
+    // Probe the product authority against a legitimate session with a mismatched
+    // scope. Only an actual 403 from the production service counts.
+    async requireScopeDenied(sessionId: string, foreignScopeId: string) {
+      await requireOwnedSession(sessionId);
+      requireState(
+        foreignScopeId !== fixture.scopeId,
+        "Expected a foreign scope",
+      );
+      try {
+        await authorization.resolveBoundOrderId(sessionId, foreignScopeId);
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          error.getStatus() === 403 &&
+          error.code === "VOICE_SCOPE_DENIED"
+        ) {
+          return { code: error.code, status: 403 };
+        }
+        throw error;
+      }
+      throw new Error(
+        "Product authorization accepted another run's resource scope",
+      );
+    },
+  };
+}
+
+type BookingReadback = Awaited<
+  ReturnType<ReturnType<typeof bindVoiceAudioReadback>["createdBooking"]>
+>;
+
+export function assertHangupReplay(
+  before: BookingReadback,
+  after: BookingReadback,
+) {
+  requireState(
+    after.callState === "closed",
+    "Replay must be observed after persisted call closure",
+  );
+  // The comparison happens after real replay through the normal API. A
+  // changed receipt, second order, dispatch job, assignment or task fails.
+  if (!isDeepStrictEqual({ ...before, callState: "closed" }, after)) {
+    // Keep discrepancies out of the error text. Rows are returned as safe
+    // evidence by createdBooking when the caller needs to diagnose a failure.
+    throw new Error(
+      "Hangup replay changed the committed booking or dispatch readback",
+    );
+  }
+}
