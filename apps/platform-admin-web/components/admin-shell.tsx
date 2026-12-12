@@ -298,6 +298,12 @@ const routes: NavRoute[] = [
     section: "ops",
     labelKey: "adminShell.route.featureFlags",
   },
+  {
+    key: "voice-governance",
+    icon: Radio,
+    section: "ops",
+    labelKey: "adminShell.route.voiceGovernance",
+  },
 ];
 
 function labelFor(locale: Locale, labelKey: string) {
