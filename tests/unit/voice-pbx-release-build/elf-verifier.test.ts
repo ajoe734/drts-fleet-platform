@@ -1,11 +1,20 @@
 import { spawnSync } from "node:child_process";
-import path from "node:path";
 import { expect, test } from "vitest";
 
-test("checks actual ELF parsing and rejects incomplete or incompatible staged packages", () => {
+test("checks offline source pins, ELF parsing and staged package compatibility", () => {
   const result = spawnSync(
     "python3",
-    [path.join(__dirname, "test_elf_verifier.py"), "-v"],
+    [
+      "-B",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      __dirname,
+      "-p",
+      "test_*.py",
+      "-v",
+    ],
     { encoding: "utf8", timeout: 150_000 },
   );
   expect(result.error, result.stderr).toBeUndefined();

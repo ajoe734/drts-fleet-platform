@@ -16,8 +16,25 @@ the authoritative catalog/manifest hashes, the existing dependency sysroot
 profile, and Ubuntu amd64 compiler/header packages. Supply the original tarballs
 at those digests; no network download occurs in this tool. The Asterisk bundled
 pjproject cache uses the supplied verified archive. Source preparation reuses
-#3813's extraction/patch/integrity scripts from the pinned commit, exported by
-`git archive`; the working checkout's older PBX constants are not build inputs.
+#3813's extraction, patch and integrity scripts. The original immutable pin
+`6336b2b94982e5adbe4b02c24221d53a7b130d8c` takes precedence whenever
+available. A squash merge or shallow checkout can omit that intermediate
+commit. In that case the builder resolves the local HEAD once and reads only
+its Git blobs. No working-tree files, archive filters, replacement objects or
+network fetches are used.
+
+Both paths require exactly the locked 28 files under the three input paths,
+all Git mode `100644`, 156051 bytes total and each matching its own SHA256.
+These files were compared byte for byte against #3813 head
+`5b16080500ed6ea410db68c56d89ee337c1caeec`. Any difference stops the build
+before running any of those scripts. The build records both the original
+`lock.sourceCommit` and the actual `resolvedSourceCommit` in `WORK/inputs.json`.
+A checkout predating the matching #3813 sources still requires the original
+pin locally.
+
+Run the isolated Git fixtures and ELF tests from the repository root with
+`timeout 180s python3 -B -m unittest discover -s tests/unit/voice-pbx-release-build -p 'test_*.py' -v`.
+The shallow clone test uses only a small temporary local repository.
 
 The supported build profile is Ubuntu 24.04 amd64, GCC 13.3, binutils 2.42,
 GNU make 4.3 and Python 3.12. `build.py` rejects a changed sysroot or mismatched
