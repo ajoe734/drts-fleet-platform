@@ -6,13 +6,12 @@ single deployable can serve any number of partner brands.
 
 ## Status
 
-**Dev deployment state: PAUSED (2026-08-01).** Both the standalone Partner
-Booking website and the bank-app embed are intentionally unavailable. The
-source, local development commands, routes, and test assets remain preserved
-so a reviewed change can re-enable the surface later. While paused,
-`deploy-dev.yml` does not build, deploy, expose, or smoke this app; the deploy
-rail removes any stale `drts-dev-partner-booking-web` Cloud Run service, and
-domain maintenance does not recreate `book.smarttransport.tw`.
+The shared-dev workflow (`.github/workflows/deploy-dev.yml`) builds and deploys
+`drts-dev-partner-booking-web` to Cloud Run and checks the eligibility route for
+the persisted entry named by `DEV_PARTNER_BOOKING_ENTRY_SLUG`. Unauthenticated
+Cloud Run access defaults to disabled. Use the service URL from the authorized
+deployment run. See `docs/03-runbooks/smarttransport-tw-custom-domains.md` for
+configuration, smoke evidence, and custom domain status.
 
 This app carries the PBK-UI-003 ACME reference funnel baseline and the 2026-06
 credit-card airport transfer release extension:
@@ -21,12 +20,17 @@ credit-card airport transfer release extension:
   `packages/ui-tokens/src/brands.ts` with shared ACME / CONTOSO / FABRIKAM /
   NORTHWIND credit-card airport-transfer issuer templates plus TAILSPIN insurance,
   ADVENTURE travel, and WINGTIP concierge reference templates.
-- The ACME reference funnel (7 screens) now lands in **PBK-UI-003**.
-- The program-specific `card` / `insurance` / `travel` website funnel states
-  live under `/[tenantSlug]/program/site`; banking-app embed identity states
-  live under `/[tenantSlug]/program/embed`.
-- These are dev/reference surfaces. Their availability does not claim that a
-  partner entry has completed pilot or production cutover.
+- `/<entrySlug>/eligibility` and `/<entrySlug>/book` use the existing Partner
+  eligibility and booking APIs. The booking form handles active card airport,
+  insurance replacement vehicle, and travel agency entries subject to their
+  configured eligibility, authentication, and product gates. `confirmed`,
+  `trips`, and `receipt` use persisted records.
+- The standalone cardholder layout and insurance/travel reference states are
+  under `/<entrySlug>/program/site`. The standalone cardholder layout currently
+  lacks a booking submit action and the insurance/travel reference states do
+  not create bookings. Banking-app embed identity states are under
+  `/<entrySlug>/program/embed`. Strict environments require an issuer-signed
+  session for BFF ingress. Pilot and production cutover are tracked separately.
 - Authority-safe negative paths are implemented as direct gate routes in
   **PBK-UI-004**.
 - The cutover policy between this app and the legacy
@@ -41,41 +45,27 @@ credit-card airport transfer release extension:
   bring-up.
 - Every functional surface lives under `/[tenantSlug]/...`. The dynamic
   segment is required — there is no "default tenant" in this app.
-- The PBK-UI-003 ACME reference funnel is served as seven explicit Next.js
-  routes grouped under `app/[tenantSlug]/(public|authenticated)/...`:
-  `landing` (the tenant root), `eligibility`, and `help` sit in
-  `(public)/`; `book`, `confirmed`, `trips`, and `receipt` sit in
-  `(authenticated)/`. Each page renders the shared
-  `PartnerBookingReferenceFunnel` (`@drts/ui-web/partner-booking`) with a fixed
-  `activeScreen`, so the funnel navigator's hrefs map one-to-one onto
-  those routes.
-- `app/[tenantSlug]/layout.tsx` resolves the brand via `lib/brand.ts`. An
-  unknown slug returns `notFound()` so we cannot accidentally render an
-  unbranded experience.
-- Brand records are sourced from `@drts/ui-tokens` `BRAND_TEMPLATES`, including
-  display metadata, support hotline, card-art seed data, and per-brand surface
-  ramps.
-- Credit-card airport-transfer website booking and banking-app embedded
-  hand-off are separate surfaces:
-  `http://localhost:3007/acme` is the PBK-UI-003 ACME reference landing and the
-  route used by the basic deploy smoke;
-  `http://localhost:3007/acme/program/site` is the current dev standalone
-  cardholder website surface rendered by `AirportTransferSite`; and
-  `http://localhost:3007/acme/program/embed` is the bank-app identity hand-off
-  surface. The same pattern works for `contoso`, `fabrikam`, and `northwind`;
-  insurance (`tailspin`) and travel (`adventureworks`) expose the site funnel but do not
-  expose the banking-app embed surface. Do not present the ACME reference
-  landing or these dev routes as evidence of a production partner-entry
-  cutover.
+- The tenant root, `eligibility`, and `help` sit in `(public)/`. The home and
+  help page content uses the persisted entry name and configured program or
+  support contacts. The public home directs passengers to their original
+  partner link for trip history. `book`, `confirmed`, `trips`, and `receipt`
+  sit in `(authenticated)/` and use the Partner booking data plane.
+- `app/[tenantSlug]/layout.tsx` resolves entry branding via
+  `lib/api-client.ts`. `@drts/ui-tokens` supplies theme and reference art.
+  The public pages return 404 for unknown entries and send inactive entries
+  to the inactive gate.
 
 ## Dev / Build / Lint / Typecheck
 
 ```bash
-pnpm --filter @drts/partner-booking-web dev        # http://localhost:3007
 pnpm --filter @drts/partner-booking-web build
 pnpm --filter @drts/partner-booking-web typecheck
 pnpm --filter @drts/partner-booking-web lint
+pnpm --filter @drts/partner-booking-web test
 ```
+
+The development VM is limited to repository checks. Use the existing hosted
+CI workflows for browser and runtime verification.
 
 ### Why port 3007 instead of 3006?
 

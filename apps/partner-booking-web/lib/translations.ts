@@ -197,6 +197,14 @@ const en = {
   "app.title": "Partner Booking",
   "app.description":
     "White-label partner booking surface. Tenant identity is selected via the tenant slug route segment.",
+  "public.home": "Partner booking home",
+  "public.program": "Program {code}",
+  "public.trips": "Your trips",
+  "public.tripsOriginalLink":
+    "Open your original partner booking link to view your trips.",
+  "public.help": "Booking help",
+  "public.helpNoContact": "This partner has not published a support contact.",
+  "public.unavailable": "Partner booking is temporarily unavailable.",
   "root.eyebrow": "Partner Booking · White Label",
   "root.title": "Pick a tenant slug to enter the partner booking funnel.",
   "root.description":
@@ -877,6 +885,13 @@ const zh = {
   "app.title": "合作預約",
   "app.description":
     "DRTS 白標合作預約入口，依合作夥伴路由提供卡友機場接送與其他方案流程。",
+  "public.home": "合作預約首頁",
+  "public.program": "合作方案 {code}",
+  "public.trips": "您的行程",
+  "public.tripsOriginalLink": "請從原本的合作預約連結查看您的行程。",
+  "public.help": "預約協助",
+  "public.helpNoContact": "此合作夥伴尚未公開客服聯絡方式。",
+  "public.unavailable": "合作預約暫時無法使用。",
   "root.eyebrow": "合作預約 · 白標入口",
   "root.title": "選擇合作夥伴入口，進入對應的預約流程。",
   "root.description":
