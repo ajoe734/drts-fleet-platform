@@ -102,13 +102,18 @@ export default async function ReviewBookingPage({
   );
   const costCenterUsed =
     costCenterMode === "required" || costCenterCode.length > 0;
+  let costCenterLabel = costCenterCode;
   let costCenterStatus: TranslationKey = "new.check.pending";
   if (costCenter) {
+    costCenterLabel = `${costCenter.code} · ${costCenter.name}`;
     costCenterStatus = "new.check.valid";
   } else if (costCenterCode) {
-    costCenterStatus = activeCostCenters
-      ? "review.costCenter.noActiveMatch"
-      : "review.costCenter.unverified";
+    if (activeCostCenters) {
+      costCenterStatus = "review.costCenter.noActiveMatch";
+    } else {
+      costCenterLabel = draft.costCenterLabel || costCenterCode;
+      costCenterStatus = "review.costCenter.unverified";
+    }
   }
 
   const hasQuotaCode =
@@ -241,9 +246,7 @@ export default async function ReviewBookingPage({
                 </span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 14, fontWeight: 700 }}>
-                    {costCenter
-                      ? `${costCenter.code} · ${costCenter.name}`
-                      : displayDraftValue(costCenterCode)}
+                    {displayDraftValue(costCenterLabel)}
                   </div>
                   {costCenterBalance ? (
                     <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
