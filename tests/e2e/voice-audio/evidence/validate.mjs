@@ -607,6 +607,15 @@ function validateBusiness(observed, entry, toolTurns, path) {
       "missing_same_turn_provider_api_link",
     );
     const httpSuccess = tool.status >= 200 && tool.status < 300;
+    if (tool.preparedProposal) {
+      check(
+        tool.name === "prepare_booking" &&
+          tool.outcome === "succeeded" &&
+          tool.apiOutcome === "ok",
+        path,
+        "unexpected_prepared_proposal",
+      );
+    }
     if (tool.presentedProposal) {
       check(
         tool.name === "present_confirmation" && tool.apiOutcome === "ok",
@@ -807,25 +816,10 @@ function validateExtras(observed, entry, path) {
 }
 
 function validateImmediateBooking(observed, path) {
-  const { tools, db, dispatch } = observed;
-  // VA-B01 has one successful booking branch. Its fixture's expected_tools
-  // are required in order here, even if the independently pinned plan omits them.
-  const required = fixtureFor("VA-B01").reproducible_inputs.expected_tools;
-  let next = 0;
-  let previousCompletion = 0;
-  for (const tool of tools) {
-    if (tool.name !== required[next] || tool.startedMs < previousCompletion)
-      continue;
-    const outcome =
-      tool.name === "respond_to_confirmation" ? "committed" : "succeeded";
-    if (tool.outcome !== outcome) continue;
-    next += 1;
-    previousCompletion = tool.completedMs;
-  }
+  const { tools, db, dispatch, confirmations, media } = observed;
   const [receipt] = db.receipts;
   check(
-    next === required.length &&
-      db.receipts.length === 1 &&
+    db.receipts.length === 1 &&
       receipt.entityKind === "order" &&
       dispatch?.length === 1 &&
       dispatch[0].outboxWorkIdHash &&
@@ -833,6 +827,39 @@ function validateImmediateBooking(observed, path) {
       dispatch[0].offerIdHash,
     path,
     "missing_required_booking_evidence",
+  );
+
+  // Follow the committed order back to the exact present request that played
+  // its readback. validateBusiness already joins the commit, confirmation and
+  // receipt, and binds the readback to that present result.
+  const confirmation = confirmations.find(
+    (item) => item.requestIdHash === receipt.originatingRequestIdHash,
+  );
+  const readback = media.confirmationReadbacks?.find(
+    (item) => item.playbackIdHash === confirmation?.playbackIdHash,
+  );
+  const present = tools.find(
+    (tool) => tool.requestIdHash === readback?.presentRequestIdHash,
+  );
+  const prepare = tools.find(
+    (tool) =>
+      tool.preparedProposal?.proposalIdHash ===
+        present?.presentedProposal?.proposalIdHash &&
+      tool.preparedProposal?.operationIdHash === receipt.operationIdHash &&
+      tool.preparedProposal.timingMode === "on_demand" &&
+      tool.completedMs <= present.startedMs,
+  );
+  check(
+    prepare &&
+      tools.some(
+        (tool) =>
+          tool.name === "resolve_location" &&
+          tool.outcome === "succeeded" &&
+          tool.apiOutcome === "ok" &&
+          tool.completedMs <= prepare.startedMs,
+      ),
+    path,
+    "unbound_required_booking_proposal",
   );
 }
 

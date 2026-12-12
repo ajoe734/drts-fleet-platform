@@ -301,6 +301,12 @@ const tool = shape(
       "rejected",
       "unavailable",
     ),
+    preparedProposal: shape({
+      proposalIdHash: hash,
+      operationIdHash: hash,
+      effect: oneOf("create_booking"),
+      timingMode: oneOf("on_demand", "scheduled"),
+    }),
     presentedProposal: shape({
       proposalIdHash: hash,
       proposalVersion: positive,

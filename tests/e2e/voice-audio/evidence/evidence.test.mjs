@@ -297,6 +297,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
     observed.tools = [];
     observed.confirmations = [];
     const proposalIdHash = hash("proposal");
+    const operationIdHash = hash("operation");
     const proposalVersion = 2;
     const playbackIdHash = hash("playback");
     observed.db = {
@@ -342,6 +343,14 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         authorization: "allowed",
         trace: trace(name),
       });
+      if (name === "prepare_booking") {
+        observed.tools.at(-1).preparedProposal = {
+          proposalIdHash,
+          operationIdHash,
+          effect: "create_booking",
+          timingMode: "on_demand",
+        };
+      }
       if (name === "present_confirmation") {
         observed.tools.at(-1).presentedProposal = {
           proposalIdHash,
@@ -350,7 +359,6 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         };
       }
       if (outcome !== "committed") continue;
-      const operationIdHash = hash("operation");
       const receiptIdHash = hash("receipt");
       const orderIdHash = hash("order");
       observed.tools.at(-1).operationIdHash = operationIdHash;
@@ -541,6 +549,49 @@ test("VA-B01 requires dispatch outbox readback for the committed order", () => {
     code: "missing_required_booking_evidence",
   });
 });
+
+for (const [name, mutate, code] of [
+  [
+    "a pending prepare projected as succeeded",
+    (prepare) => (prepare.apiOutcome = "pending"),
+    "unexpected_prepared_proposal",
+  ],
+  [
+    "a missing formal prepare projection",
+    (prepare) => delete prepare.preparedProposal,
+    "unbound_required_booking_proposal",
+  ],
+  [
+    "a different prepared proposal",
+    (prepare) =>
+      (prepare.preparedProposal.proposalIdHash = hash("other-proposal")),
+    "unbound_required_booking_proposal",
+  ],
+  [
+    "a different prepared operation",
+    (prepare) =>
+      (prepare.preparedProposal.operationIdHash = hash("other-operation")),
+    "unbound_required_booking_proposal",
+  ],
+  [
+    "a scheduled preparation for an immediate booking",
+    (prepare) => (prepare.preparedProposal.timingMode = "scheduled"),
+    "unbound_required_booking_proposal",
+  ],
+]) {
+  test(`VA-B01 rejects ${name} at the artifact gate`, async () => {
+    const { bundle, pins } = example();
+    const prepare = bundle.cases[0].execution.observed.tools.find(
+      (tool) => tool.name === "prepare_booking",
+    );
+    mutate(prepare);
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
 
 test("deterministic media uses the media-only label and gets zero live credit", async () => {
   const { bundle, pins } = example({ deterministic: true });
