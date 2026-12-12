@@ -3,9 +3,13 @@ import {
   buildEnterpriseBookingCommand,
   createEnterpriseBookingDraft,
   buildEnterpriseBookingPreviewCommand,
+  buildEnterpriseBookingUpdateCommand,
+  createEnterpriseBookingDraftFromRecord,
+  formatDefaultPlacard,
   parseEnterpriseBookingDraft,
   serializeEnterpriseBookingDraft,
 } from "@/lib/enterprise-booking-draft";
+import { enterpriseDispatchBookingRecord } from "../fixtures/dispatch-booking-fixture";
 
 describe("enterprise booking draft", () => {
   it("starts new bookings in a future editable window", () => {
@@ -54,6 +58,45 @@ describe("enterprise booking draft", () => {
     );
 
     expect(parsed).toEqual(initial);
+  });
+
+  it("leaves an authored note containing a non-trailing placard phrase intact", () => {
+    const booking = {
+      ...enterpriseDispatchBookingRecord,
+      notes: "Please ask for 需舉牌「Guest」 at the desk.",
+    };
+    const draft = createEnterpriseBookingDraftFromRecord(booking);
+    expect(draft.notes).toBe(booking.notes);
+    expect(draft.placard).toBe(formatDefaultPlacard(booking.passenger.name));
+    expect(
+      buildEnterpriseBookingUpdateCommand(draft, undefined, {
+        originalBooking: booking,
+      }),
+    ).toEqual({});
+  });
+
+  it("retains a recorded placard on a notes-only edit when it matches today's default", () => {
+    const placard = formatDefaultPlacard(
+      enterpriseDispatchBookingRecord.passenger.name,
+    );
+    const instruction = `需舉牌「${placard}」`;
+    const booking = { ...enterpriseDispatchBookingRecord, notes: instruction };
+    const draft = createEnterpriseBookingDraftFromRecord(booking);
+    expect(draft.notes).toBe("");
+    expect(
+      buildEnterpriseBookingUpdateCommand(draft, undefined, {
+        originalBooking: booking,
+      }),
+    ).toEqual({});
+    expect(
+      buildEnterpriseBookingUpdateCommand(
+        { ...draft, notes: "New meeting point" },
+        undefined,
+        {
+          originalBooking: booking,
+        },
+      ),
+    ).toEqual({ notes: `New meeting point · ${instruction}` });
   });
 
   it("sends tenant master references and the real pickup window for the live quote", () => {

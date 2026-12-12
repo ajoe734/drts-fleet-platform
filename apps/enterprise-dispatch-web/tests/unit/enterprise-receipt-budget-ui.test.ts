@@ -18,29 +18,37 @@ import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/
 import { enterpriseDispatchBookingRecord } from "../fixtures/dispatch-booking-fixture";
 
 const appRoot = resolve(__dirname, "../..");
-const loadUi = createUiModuleLoader(appRoot, {
-  react: React,
-  "react/jsx-runtime": jsxRuntime,
-  "@drts/api-client": apiClient,
-  "@drts/contracts": contracts,
-  "@drts/ui-tokens": uiTokens,
-  "@drts/ui-web": uiWeb,
-  "@drts/ui-web/client": uiWeb,
-  "next/headers": {
-    cookies: async () => ({
-      get: (name: string) =>
-        name === "drts-locale-v2"
-          ? { value: "en" }
-          : name === "drts_tenant_session"
-            ? { value: "signed-session" }
-            : undefined,
-    }),
-  },
-  "next/link": { __esModule: true, default: "a" },
-  "next/navigation": {
-    useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
-  },
-});
+function loadBookingUi(locale: "en" | "zh") {
+  const modules: Record<string, unknown> = {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@drts/api-client": apiClient,
+    "@drts/contracts": contracts,
+    "@drts/ui-tokens": uiTokens,
+    "@drts/ui-web": uiWeb,
+    "@drts/ui-web/client": uiWeb,
+    "next/headers": {
+      cookies: async () => ({
+        get: (name: string) =>
+          name === "drts-locale-v2"
+            ? { value: locale }
+            : name === "drts_tenant_session"
+              ? { value: "signed-session" }
+              : undefined,
+      }),
+    },
+    "next/link": { __esModule: true, default: "a" },
+    "next/navigation": {
+      useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+    },
+  };
+  const load = createUiModuleLoader(appRoot, modules);
+  modules["@/components/booking-form"] = load<
+    typeof import("@/components/booking-form")
+  >(resolve(appRoot, "components/booking-form/index.ts"));
+  return load;
+}
+const loadUi = loadBookingUi("en");
 const { LanguageProvider } = loadUi<typeof import("@/lib/i18n")>(
   resolve(appRoot, "lib/i18n"),
 );
@@ -149,7 +157,9 @@ it.each([
     if (blocked) {
       expect.soft(disabledBeforeClick).toBe(true);
       expect.soft(submit).not.toHaveBeenCalled();
-      expect(button.textContent).toContain("Booking blocked by policy or quota");
+      expect(button.textContent).toContain(
+        "Booking blocked by policy or quota",
+      );
     } else {
       await waitFor(() =>
         expect(submit).toHaveBeenCalledExactlyOnceWith(
@@ -232,6 +242,131 @@ it("renders the English dispatch outcome on the actual history row", async () =>
   );
   expect(await screen.findByText("No available vehicle")).toBeDefined();
 });
+
+it.each([
+  { locale: "en", editLabel: "Edit", placardLabel: "Placard", changed: false },
+  { locale: "zh", editLabel: "修改", placardLabel: "舉牌", changed: true },
+] as const)(
+  "round-trips a saved welcome placard through the $locale editor and confirmation",
+  async ({ locale, editLabel, placardLabel, changed }) => {
+    const load = loadBookingUi(locale);
+    const { LanguageProvider } = load<typeof import("@/lib/i18n")>(
+      resolve(appRoot, "lib/i18n"),
+    );
+    const { EnterpriseBookingDetail } = load<
+      typeof import("@/components/enterprise-booking-lifecycle")
+    >(resolve(appRoot, "components/enterprise-booking-lifecycle"));
+    const { default: NewBookingPage } = load<
+      typeof import("@/app/bookings/new/page")
+    >(resolve(appRoot, "app/bookings/new/page.tsx"));
+    const { default: ReviewBookingPage } = load<
+      typeof import("@/app/bookings/review/page")
+    >(resolve(appRoot, "app/bookings/review/page.tsx"));
+    const notes = "Meet by the lobby. Ask for 張小姐.";
+    const placard = "Guest 「A」";
+    const booking = {
+      ...enterpriseDispatchBookingRecord,
+      reservationWindowStart: "2099-01-05T02:00:00.000Z",
+      reservationWindowEnd: "2099-01-05T03:00:00.000Z",
+      modifiableUntil: "2099-01-05T01:00:00.000Z",
+      costCenter: null,
+      notes: `${notes} · 需舉牌「${placard}」`,
+    };
+    const bookingPath = `/api/tenant/bookings/${booking.bookingId}`;
+    const apiOrigin = "https://enterprise.invalid";
+    const update = vi.fn();
+    vi.stubEnv("DRTS_API_URL", apiOrigin);
+    vi.stubEnv("NEXT_PUBLIC_API_URL", apiOrigin);
+    vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      const path = new URL(input, apiOrigin).pathname.replace(
+        /^\/control-plane-proxy(?=\/)/,
+        "",
+      );
+      const respond = (data: unknown) => Response.json({ data });
+      if (path === bookingPath) {
+        if (init?.method === "PUT") update(JSON.parse(String(init.body)));
+        return respond(booking);
+      }
+      if (path === "/api/auth/session") {
+        return respond({
+          active: true,
+          identity: {
+            realm: "tenant",
+            tenantId: booking.tenantId,
+            scopes: ["tenant:read", "tenant:write"],
+          },
+        });
+      }
+      if (
+        ["passengers", "addresses", "cost-centers"].some(
+          (name) => path === `/api/tenant/${name}`,
+        )
+      ) {
+        return respond({ items: [] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const wrap = (children: React.ReactNode) =>
+      React.createElement(LanguageProvider, {
+        defaultLocale: locale,
+        children,
+      });
+    const detail = render(
+      wrap(
+        React.createElement(EnterpriseBookingDetail, {
+          bookingId: booking.bookingId,
+          tenantId: booking.tenantId,
+        }),
+      ),
+    );
+    const editLink = await screen.findByRole<HTMLAnchorElement>("link", {
+      name: editLabel,
+    });
+    expect(editLink.getAttribute("aria-disabled")).toBe("false");
+    const editParams = Object.fromEntries(new URL(editLink.href).searchParams);
+    detail.unmount();
+
+    const form = render(
+      wrap(await NewBookingPage({ searchParams: Promise.resolve(editParams) })),
+    );
+    expect(screen.getByRole("textbox", { name: /notes/i })).toHaveProperty(
+      "value",
+      notes,
+    );
+    const placardInput = screen.getByRole("textbox", { name: /placard/i });
+    expect(placardInput).toHaveProperty("value", placard);
+    const expectedPlacard = changed ? "Updated Guest" : placard;
+    if (changed)
+      fireEvent.change(placardInput, { target: { value: expectedPlacard } });
+    const reviewLink = form.container.querySelector<HTMLAnchorElement>(
+      '[data-drt-intent="enterprise-review"]',
+    )!;
+    expect(reviewLink.getAttribute("aria-disabled")).not.toBe("true");
+    const reviewParams = Object.fromEntries(
+      new URL(reviewLink.href).searchParams,
+    );
+    form.unmount();
+
+    render(
+      wrap(
+        await ReviewBookingPage({
+          searchParams: Promise.resolve(reviewParams),
+        }),
+      ),
+    );
+    expect(screen.getByText(placardLabel)).toBeDefined();
+    expect(screen.getByText(expectedPlacard)).toBeDefined();
+    expect(screen.getByText(notes)).toBeDefined();
+    expect(screen.queryByText(/需舉牌「/)).toBeNull();
+    fireEvent.click(screen.getByTestId("enterprise-booking-submit"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        changed ? { notes: `${notes} · 需舉牌「${expectedPlacard}」` } : {},
+      ),
+    );
+  },
+);
 
 it("refreshes the actual draft preview when pickup changes", async () => {
   const { EnterpriseBookingForm } = loadUi<

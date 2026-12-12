@@ -675,6 +675,16 @@ export function formatBookingNotesWithPlacard(
   return `${cleanNotes} · ${placardText}`;
 }
 
+function splitStoredBookingNotes(storedNotes: string | null | undefined) {
+  // The API stores a custom placard as a trailing instruction in the notes.
+  const match = /^(?:(.*) · )?需舉牌「(.+)」$/s.exec(storedNotes?.trim() ?? "");
+  const placard = match?.[2]?.trim();
+  return {
+    notes: placard ? (match?.[1] ?? "") : (storedNotes ?? ""),
+    placard,
+  };
+}
+
 export function formatBookingNotesForDisplay(
   storedNotes: string | null | undefined,
   locale: Locale,
@@ -682,10 +692,7 @@ export function formatBookingNotesForDisplay(
   const notes = storedNotes?.trim();
   if (!notes || locale === "zh") return notes;
 
-  // Older records only store the generated placard as a trailing instruction.
-  const match = /^(?:(.*) · )?需舉牌「(.+)」$/s.exec(notes);
-  const userNotes = match?.[1];
-  const placard = match?.[2];
+  const { notes: userNotes, placard } = splitStoredBookingNotes(notes);
   if (!placard) return notes;
 
   const instruction = translate(
@@ -919,11 +926,18 @@ export function buildEnterpriseBookingUpdateCommand(
       const luggageCount = Number.parseInt(draft.luggageCount, 10);
       update.luggageCount = Number.isNaN(luggageCount) ? null : luggageCount;
     }
-    const notes = formatBookingNotesWithPlacard(
-      draft.notes,
-      isCustomPlacard(draft) ? draft.placard?.trim() : undefined,
-    );
-    if ((notes ?? "") !== (original.notes ?? "")) update.notes = notes ?? null;
+    const placardChanged = draft.placard?.trim() !== previous.placard;
+    if (draft.notes.trim() !== previous.notes.trim() || placardChanged) {
+      const placard = placardChanged
+        ? isCustomPlacard(draft)
+          ? draft.placard
+          : undefined
+        : splitStoredBookingNotes(original.notes).placard;
+      const notes = formatBookingNotesWithPlacard(draft.notes, placard);
+      if ((notes ?? "") !== (original.notes?.trim() ?? "")) {
+        update.notes = notes ?? null;
+      }
+    }
     return update;
   }
   const command = buildEnterpriseBookingCommand(draft, now, {
@@ -949,7 +963,7 @@ export function createEnterpriseBookingDraftFromRecord(
 
   const passengerMode =
     record.bookedBy?.name === record.passenger.name ? "self" : "other";
-  const defaultPlacard = formatDefaultPlacard(record.passenger.name);
+  const { notes, placard } = splitStoredBookingNotes(record.notes);
 
   return {
     passengerMode,
@@ -975,12 +989,12 @@ export function createEnterpriseBookingDraftFromRecord(
       record.vehiclePreference ?? undefined,
       "business",
     ),
-    notes: record.notes ?? "",
+    notes,
     airportDirection: record.direction === "dropoff" ? "dropoff" : "pickup",
     terminal: record.terminal ?? "",
     flight: record.flightNo ?? "",
     luggageCount: record.luggageCount?.toString() ?? "",
-    placard: defaultPlacard,
+    placard: placard ?? formatDefaultPlacard(record.passenger.name),
   };
 }
 
