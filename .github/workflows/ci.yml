@@ -754,7 +754,7 @@ jobs:
         env:
           NO_COLOR: '1'
           VOICE_AUDIO_HOSTED_PG: '1'
-          VOICE_AUDIO_PG_CONTROL_URL: postgresql://postgres:voice-audio-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/voice_audio_control
+          VOICE_AUDIO_PG_CONTROL_URL: postgresql://postgres:voice-audio-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/voice_audio_control
         run: |
           umask 077
           scratch="$(mktemp -d)"
