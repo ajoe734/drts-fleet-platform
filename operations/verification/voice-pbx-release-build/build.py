@@ -196,6 +196,9 @@ def main():
                     required.add(dep)
                     pending.append(dep)
     select = [str(source / "menuselect/menuselect"), "--disable-all"]
+    # The paired pilot patch uses Asterisk's optional API for recorder hooks.
+    # --disable-all also disables compiler features, not only modules.
+    select.extend(["--enable", "OPTIONAL_API"])
     for name in sorted(required - builtins):
         select.extend(["--enable", name])
     for name in ("DONT_OPTIMIZE", "BUILD_NATIVE", "BETTER_BACKTRACES", "COMPILE_DOUBLE"):

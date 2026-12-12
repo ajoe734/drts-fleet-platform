@@ -176,7 +176,9 @@ def verify(stage, snapshot, library_dirs):
     if b"\0" + LOCK["asterisk"]["version"].encode() + b"\0" not in daemon.data:
         raise Invalid("Staged daemon Asterisk version mismatch")
     daemon_symbols = {"ast_get_version", "ast_module_register", "ast_drts_carrier_write_swap",
-                      "ast_drts_carrier_write_current", "ast_drts_carrier_write_matches"}
+                      "ast_drts_carrier_write_current", "ast_drts_carrier_write_matches",
+                      "ast_optional_api_provide", "ast_optional_api_unprovide",
+                      "ast_optional_api_use", "ast_optional_api_unuse"}
     if daemon_symbols - daemon.defined():
         raise Invalid("Missing daemon exports: " + str(sorted(daemon_symbols - daemon.defined())))
     roots = [daemon]
@@ -195,6 +197,12 @@ def verify(stage, snapshot, library_dirs):
             raise Invalid("Missing module self export: " + file.name)
         modules[info[0]["name"]] = {**elf.report(), **info[0], "keyExports": [key]}
         roots.append(elf)
+    recorder = next(e for e in roots if e.path.name == "func_drts_paired_recording.so")
+    hooks = {"__ast_drts_paired_recording_" + suffix for suffix in
+             ("is_armed", "written_slot", "leg_departed", "stasis_end")}
+    if not hooks <= recorder.defined() or not {"ast_optional_api_provide", "ast_optional_api_unprovide"} <= recorder.required_symbols():
+        raise Invalid("Missing paired recorder optional API linkage")
+    modules["func_drts_paired_recording"]["keyExports"].extend(sorted(hooks))
     builtin = daemon.module_info()
     if not builtin:
         raise Invalid("Missing daemon builtin module ABI records")
