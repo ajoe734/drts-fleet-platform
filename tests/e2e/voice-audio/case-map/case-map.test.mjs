@@ -306,6 +306,22 @@ test("F1 isolates the D1 booking outbox for replay, timeout, and crash recovery"
   }
 });
 
+test("F1 requires dispatch isolation on overlapping D1 real DB paths", () => {
+  const dispatch = "isolated_dispatch_pool";
+  for (const id of ["VA-B01", "VA-B04", "VA-C05", "VA-R09"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.equal(prerequisites.d1_real_db, true, id);
+    assert.ok(unverified_approvals.d1.includes(dispatch), id);
+    assert.ok(unverified_approvals.d2.includes(dispatch), id);
+    assert.equal(prerequisites.d1_dispatch_outbox, null, id);
+  }
+  for (const id of ["VA-B06", "VA-C04", "VA-R06"]) {
+    const { prerequisites, unverified_approvals } = byId.get(id);
+    assert.equal(prerequisites.d1_real_db, true, id);
+    assert.ok(!unverified_approvals.d1.includes(dispatch), id);
+  }
+});
+
 test("F1 requires the dispatch pool on D3 booking paths and preserves non-committing holdout cases", () => {
   const dispatch = "isolated_dispatch_pool";
   const cohort = byId.get("VA-M05");
@@ -337,7 +353,9 @@ test("F1 smoke 9 gates a separate D2 post-commit timeout variant without changin
     {
       id: "d2_api_timeout_fault_variant",
       reference_case_id: "VA-R04",
+      harness_status: "not_run",
       profile: map.d2_profile.evidence_class,
+      audio_input: { utterance_refs: [], needs_scenario_audio_trigger: true },
       unverified_approvals: [
         "isolated_hosted_runner",
         "audio_provenance",

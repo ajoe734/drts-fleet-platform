@@ -236,7 +236,9 @@ const SMOKE_PLAN = [
       {
         id: "d2_api_timeout_fault_variant",
         reference_case_id: "VA-R04",
+        harness_status: "not_run",
         profile: D2_PROFILE.evidence_class,
+        audio_input: { utterance_refs: [], needs_scenario_audio_trigger: true },
         unverified_approvals: [...D2_EXECUTION_APPROVALS, DISPATCH_POOL],
       },
     ],
@@ -395,6 +397,7 @@ function mapCase(row, smoke) {
 
   const d1Sandboxes = realDb ? [...sharedSandboxes] : [];
   if (d1OutboxOnly) d1Sandboxes.push(DISPATCH_OUTBOX_ONLY);
+  else if (realDb && dispatch) d1Sandboxes.push(DISPATCH_POOL);
   const d2Sandboxes = [];
   if (hasD2 && AGENT_SIP_CASES.has(id)) d2Sandboxes.push("isolated_agent_sip");
   if (hasD2 && dispatch) d2Sandboxes.push(DISPATCH_POOL);
