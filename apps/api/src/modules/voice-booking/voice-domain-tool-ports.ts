@@ -2402,8 +2402,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         validUntil: proposal.expiresAt,
       };
       let created: OwnedOrderRecord;
+      let finalizeCreation: (() => Promise<void>) | undefined;
       try {
-        created = await this.domain.ownedMobility.createVoiceOrder(
+        const result = await this.domain.ownedMobility.createVoiceOrder(
           {
             orderId,
             orderNo: `VOICE-${orderId}`,
@@ -2440,6 +2441,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           "voice-domain-tool-ports:create_booking",
           tx,
         );
+        // As with cancellation, an outer transaction returns staged work;
+        // standalone calls and existing test doubles return the order itself.
+        if ("order" in result) {
+          created = result.order;
+          finalizeCreation = result.finalize;
+        } else {
+          created = result;
+        }
       } catch (err) {
         // Another writer already committed an order for this exact
         // voiceIntentId/callId (SD §7.2/§7.5 unique constraints) -- most
@@ -2546,6 +2555,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return {
         ok: true,
         resourceVersion: String(created.aggregateVersion ?? 1),
+        ...(finalizeCreation ? { finalize: finalizeCreation } : {}),
         data: {
           effect: "create_booking",
           booking_ref: created.orderId,
@@ -2615,8 +2625,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         };
       }
       let updated: OwnedOrderRecord;
+      let finalizeChange: (() => Promise<void>) | undefined;
       try {
-        updated = await this.domain.ownedMobility.commitVoiceOrderMutation(
+        const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
           "voice-domain-tool-ports:change_booking",
           (current, currentVersion) => {
@@ -2741,6 +2752,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           },
           tx,
         );
+        if ("order" in result) {
+          updated = result.order;
+          finalizeChange = result.finalize;
+        } else {
+          updated = result;
+        }
       } catch (err) {
         if (err instanceof ApiRequestError) {
           return {
@@ -2778,6 +2795,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceVersion: String(
           updated.aggregateVersion ?? expectedVersion + 1,
         ),
+        ...(finalizeChange ? { finalize: finalizeChange } : {}),
         data: {
           effect: "change_booking",
           booking_ref: bookingRef,
