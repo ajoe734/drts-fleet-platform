@@ -194,8 +194,11 @@ describe.runIf(
       [orderId],
     );
     const keys = await database.query(
-      "SELECT * FROM ops.idempotency_records WHERE scope = $1 ORDER BY idempotency_key",
-      ["partner_bookings:cancel:" + orderId],
+      "SELECT * FROM ops.idempotency_records WHERE scope = $1 OR scope LIKE $2 ORDER BY scope, idempotency_key",
+      [
+        "partner_bookings:cancel:" + orderId,
+        "partner_bookings:cancel:" + orderId + ":%",
+      ],
     );
     return {
       order: order.rows,
@@ -363,6 +366,40 @@ describe.runIf(
       expect(await snapshot(f.database, f.created.orderId)).toEqual(before);
     },
   );
+
+  it("does not replay the owning passenger's cached result to a different authorized partner-key actor", async () => {
+    const f = await fixture();
+    const command = { reason: "partner_requested_cancel" };
+    const key = "same-key-two-actors";
+    await f
+      .cold()
+      .cancelPartnerBooking(
+        f.tenantId,
+        f.created.bookingId,
+        command,
+        f.owner,
+        undefined,
+        key,
+      );
+    const before = await snapshot(f.database, f.created.orderId);
+    await expect(
+      f.cold().cancelPartnerBooking(
+        f.tenantId,
+        f.created.bookingId,
+        command,
+        {
+          ...f.owner,
+          actorType: "partner_api_key",
+          actorId: "SIM-authorized-partner-key",
+          drtsPassengerId: undefined,
+          roles: ["partner"],
+        },
+        undefined,
+        key,
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "ORDER_NOT_CANCELABLE" });
+    expect(await snapshot(f.database, f.created.orderId)).toEqual(before);
+  });
 
   it.each(["tenant", "partner", "program", "entry", "subject"] as const)(
     "rejects another %s before cancellation and before cached-result replay, preserving all durable state",

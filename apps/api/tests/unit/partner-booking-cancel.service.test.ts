@@ -37,7 +37,9 @@ function defaultReservationWindowEnd(offsetHours = 3): string {
   return new Date(Date.now() + offsetHours * 3600_000).toISOString();
 }
 
-function createOwnedMobilityService(tenantPartnerService: TenantPartnerService) {
+function createOwnedMobilityService(
+  tenantPartnerService: TenantPartnerService,
+) {
   const regulatoryRegistryService = {
     assertCurrentMatchingSuppressionClear: vi.fn(() => undefined),
     prepareMatchingSuppressions: vi.fn(() => undefined),
@@ -147,7 +149,10 @@ describe("OwnedMobilityService.cancelPartnerBooking", () => {
       new AuditNotificationService(),
     );
     const service = createOwnedMobilityService(tenantPartnerService);
-    const { created, identity } = await createCancelablePartnerBooking(service, tenantPartnerService);
+    const { created, identity } = await createCancelablePartnerBooking(
+      service,
+      tenantPartnerService,
+    );
 
     expect(service.getOrder(created.orderId).status).not.toBe("cancelled");
 
@@ -185,7 +190,10 @@ describe("OwnedMobilityService.cancelPartnerBooking", () => {
       new AuditNotificationService(),
     );
     const service = createOwnedMobilityService(tenantPartnerService);
-    const { created } = await createCancelablePartnerBooking(service, tenantPartnerService);
+    const { created } = await createCancelablePartnerBooking(
+      service,
+      tenantPartnerService,
+    );
 
     const otherPartnerIdentity: BootstrapRequestIdentity = {
       authMode: "bootstrap_headers",
@@ -259,6 +267,34 @@ describe("OwnedMobilityService.cancelPartnerBooking", () => {
     // would hit the already-cancelled 409 instead of returning the original
     // success.
     expect(cancelOwnedOrderSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay another authorized actor's cancellation when the key and payload match", async () => {
+    const partners = new TenantPartnerService(new AuditNotificationService());
+    const service = createOwnedMobilityService(partners);
+    const { created, identity } = await createCancelablePartnerBooking(
+      service,
+      partners,
+    );
+    const command = { reason: "passenger_no_show" };
+    await service.cancelPartnerBooking(
+      "tenant-demo-001",
+      created.bookingId,
+      command,
+      identity,
+      undefined,
+      "same-key-two-actors",
+    );
+    await expect(
+      service.cancelPartnerBooking(
+        "tenant-demo-001",
+        created.bookingId,
+        command,
+        { ...identity, actorId: "second-authorized-partner-key" },
+        undefined,
+        "same-key-two-actors",
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "ORDER_NOT_CANCELABLE" });
   });
 
   it("rejects reuse of the same idempotency key with a different payload", async () => {
@@ -370,10 +406,12 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
     }
   });
 
-  function signCancelIssuerSession(overrides: {
-    partnerUserRef?: string;
-    secret?: string;
-  } = {}): string {
+  function signCancelIssuerSession(
+    overrides: {
+      partnerUserRef?: string;
+      secret?: string;
+    } = {},
+  ): string {
     const payload = {
       entrySlug: ENTRY_SLUG,
       partnerUserRef: overrides.partnerUserRef ?? "cardholder-legit-001",

@@ -5558,7 +5558,7 @@ export class OwnedMobilityService
 
     const idempotencyService = this.getIdempotencyService();
     const result = await idempotencyService.execute<BookingRecord>({
-      scope: `partner_bookings:cancel:${order.orderId}`,
+      scope: `partner_bookings:cancel:${order.orderId}:${identity?.actorId ?? ""}`,
       idempotencyKey: resolvedKey,
       tenantId,
       actorId: identity?.actorId ?? null,
