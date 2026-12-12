@@ -33,13 +33,16 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   immutable 組合 SHA `eeb518fdbf633d72ae4c8ed723b2d59e6499a643`，含 20 probes、
   #3783 gate 與 #3794 正式修復。尚未取得 integration job/artifact/exit status。
   只由 GitHub-hosted `postgis/postgis:16-3.4` 執行；未改 workflow 或排除其他失敗檔。
-- 2026-12-12 01:02 UTC 續查：`Repo classification` job `150414723621` 與
+- 2026-12-12 01:16 UTC 續查：`Repo classification` job `150414723621` 與
   `candidate` job `150414724045` 仍為 queued，artifact 數為 0；R03 尚未開始。
   其他 10 個 skipped jobs 是未選用的外部診斷／驗收，不是 R03 assertions。
-  兩個 jobs 的 `runner_name` 為空，API 未提供排隊原因，不能推斷 billing 或容量。
+  前次 REST 觀測兩個 jobs 的 `runner_name` 為空，本次 connected tools 未回傳 runner
+  欄位；兩者均未提供排隊原因，不能推斷 billing 或容量。
   索引重驗為 37 案／20 titles、exit 0；觀測時 owner／PR head
-  為 `cbf9dc2ba1c0554085ec5f20c3ee3b1a9353a7e6`，evidence branch 仍為上述
-  immutable SHA。詳見 ledger 的 `active_hosted_dispatch.last_observation`；未交候選。
+  為 `b8eadb12409b1eaf2e4bca023467811df6676084`，evidence branch 仍為上述
+  immutable SHA。`git fetch origin` 確認 `dev` 已前進至
+  `99ba91118425c5f7846f07d50a43118824ff3b20`；保留原 run 的 SHA，未因 trunk
+  前進而 merge 或改寫。詳見 ledger 的 `active_hosted_dispatch.last_observation`；未交候選。
 
 恢復 hosted 驗證的條件是原 run 產生 integration job 與最終結果／artifact。
 在此之前沒有 JSON reporter、readbacks 或測試退出碼可供核對；不以重複 dispatch

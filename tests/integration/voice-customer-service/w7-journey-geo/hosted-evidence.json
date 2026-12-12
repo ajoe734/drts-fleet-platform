@@ -1,6 +1,6 @@
 {
   "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
-  "observed_at": "2026-12-12T01:02:20.523634+00:00",
+  "observed_at": "2026-12-12T01:16:00Z",
   "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
   "baseline_source_sha256": {
     "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
@@ -145,25 +145,21 @@
     "selection": "Unchanged #3783 R03 glob/no-skip gate runs every matching file; full integration workflow, no failed suite exclusions.",
     "scope": "Isolated hosted PostGIS component execution only; preserve original draft #3817 and #3819. This evidence branch is not an owner/reviewer candidate.",
     "last_observation": {
-      "observed_at": "2026-12-12T01:02:20.523634+00:00",
-      "source": "GitHub Actions REST run/jobs/artifacts API; jobs also independently checked through connected GitHub tool",
+      "observed_at": "2026-12-12T01:16:00Z",
+      "source": "Connected GitHub run/jobs/artifacts tools and PR metadata, plus git fetch origin; raw normalized replies retained locally",
       "run_status": "queued",
       "queued_jobs": [
         {
           "id": 150414723621,
           "name": "Repo classification",
           "status": "queued",
-          "conclusion": null,
-          "runner_name": "",
-          "labels": ["ubuntu-latest"]
+          "conclusion": null
         },
         {
           "id": 150414724045,
           "name": "candidate",
           "status": "queued",
-          "conclusion": null,
-          "runner_name": "",
-          "labels": ["ubuntu-latest"]
+          "conclusion": null
         }
       ],
       "other_jobs": {
@@ -174,8 +170,16 @@
       "artifact_count": 0,
       "r03_execution": "not_started: no integration job, test exit status, final JSON reporter or readbacks available; no hosted pass credit",
       "queue_reason": "Not provided by the returned API data; no inference about runner capacity or billing.",
-      "owner_head_and_pr_3817_head": "cbf9dc2ba1c0554085ec5f20c3ee3b1a9353a7e6",
+      "owner_head_and_pr_3817_head": "b8eadb12409b1eaf2e4bca023467811df6676084",
       "remote_evidence_branch_head": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+      "remote_dev_head": "99ba91118425c5f7846f07d50a43118824ff3b20",
+      "synchronization": "No merge or rewrite while the immutable hosted run is pending. Owner branch is still an anchor, not a candidate; dev movement alone does not invalidate the original run.",
+      "previous_raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-20261212T010220Z.json",
+        "size_bytes": 4496,
+        "sha256": "2857744e59d72a74f0e903b201d2f7e14fa4f4f9f9d2621bb00a41055b55eee1",
+        "limits": "Earlier REST reply contains empty runner_name; current normalized tool replies omit runner metadata. Neither reply states the queue cause. Existing file retained without copying."
+      },
       "continuation_checks": [
         {
           "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py",
@@ -189,9 +193,9 @@
       ],
       "next": "Read this exact run to completion; download its small R03 artifact and validate all selected files, 20 exact titles, nonempty independent readbacks and checkout SHA. Fix failures within task scope; never exclude another failing suite. Candidate handoff remains pending.",
       "raw_observation": {
-        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-20261212T010220Z.json",
-        "size_bytes": 4496,
-        "sha256": "2857744e59d72a74f0e903b201d2f7e14fa4f4f9f9d2621bb00a41055b55eee1"
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-20261212T011600Z.json",
+        "size_bytes": 4172,
+        "sha256": "e0811a9105037808ac262072917032b7666f2ed7bcb8c0e1d6470b0ed05c9e13"
       },
       "resume_condition": "Original run 48907673101 produces the integration job and final results/artifact. Until then the hosted-evidence gate is externally blocked; preserve its immutable SHA and do not launch duplicate runs or VM services."
     }
