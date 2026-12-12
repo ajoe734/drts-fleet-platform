@@ -649,5 +649,27 @@
         "report": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/current-collection.json"
       }
     ]
+  },
+  "repaired_hosted_dispatch": {
+    "observed_at": "2026-12-12T03:39:24.063814+00:00",
+    "checkout_and_workflow_sha": "238af5a94f4543cd47a35cffa144adfede414033",
+    "tested_upstream_parent": "5eef593d939de283595dbe50c89c98d3ae4b632a",
+    "owner_parent": "36c32af94f7a823823be78d9bed4210e1b928308",
+    "branch": "codex/voice-w7-pg-evidence-r3-20261212",
+    "run_id": 48926234209,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209",
+    "status": "queued",
+    "candidate_job_id": 150477299623,
+    "repo_classification_job_id": 150477300879,
+    "integration_job_id": null,
+    "artifact_id": null,
+    "exit_status": null,
+    "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r3-20261212 -f ref=238af5a94f4543cd47a35cffa144adfede414033",
+    "scope": "All R03 files matched by the original workflow: 25 W7 and 9 existing TX/SMS probes. No workflow/product diff from the tested upstream parent.",
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "b99728801753839324201f67bf547d0513213342c8c5e8b8d567c6c47812856f",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "58b10902a0803c0020569c2444c1716f383900954daa3425a4ee81ccb3442e4b",
+      "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "8bcb3804c7bea79b9c29c778d0d10c982d08e44af86fe514414b046e90bb9029"
+    }
   }
 }

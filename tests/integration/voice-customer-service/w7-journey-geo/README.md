@@ -39,6 +39,8 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   W7 通過 13、失敗 7，確認交易 suite 失敗 6，SMS suite 通過 3。
   已下載 [artifact 16594082947](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101/artifacts/16594082947)
   並核對 SHA-256、完整收件檔案、exact titles 與 13 組獨立讀回。失敗 probes 無讀回。
+  其中 C07 的跨 session 確認與零交易、G08 的過期／穩定識別，以及 G11 的
+  去回程、上下車和跨 session 隔離均有通過的部分資料庫斷言。
 - W7 六項於確認時拒絕。正式 `ServiceAreaService.evaluate` 的最小重現確認原座標落在
   `TPE_STATION_PICKUP_BLOCK`，改用同服務區內的可上車 synthetic 座標。L01/B02 第二次
   prepare 的同 task/field 由正式 repository 提升解析版本，fixture 改用讀回版本。
@@ -46,7 +48,10 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
 - 確認交易 suite 的 6 項失敗發生於 `resolveDispatchQueueState` 讀取未初始化的
   `complianceFlags`。上游組合 [run 48904027528](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48904027528)
   的 R03 產物已驗到 6 個 TX 與 3 個 SMS 測試全部通過、零跳過，該次 checkout 未收錄 W7。
-  後續使用含上游修復的新 immutable 組合 SHA 跑全部 25 個 W7 probes 與原 R03 suites。
+- 修正版 [run 48926234209](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209)
+  使用 immutable 組合 `238af5a94f4543cd47a35cffa144adfede414033`，以 9 項通過的
+  上游 checkout 為基礎。完整 R03 接收全部 25 個 W7 probes 與 9 個既有 R03 測試，
+  等待 integration 結果與匹配的讀回產物。
 
 ## 執行與邊界
 
