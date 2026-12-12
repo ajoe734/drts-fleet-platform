@@ -1453,6 +1453,82 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
   });
 
   describe("settlement_dispute cases are untouched by the ordinary-case attribution fix", () => {
+    it("switches locale for the settlement creation event and preserves the same text in a manual note", async () => {
+      const fleetId = "fleet-settlement-locale";
+      const statementId = "statement-locale-001";
+      const actorId = "manager-(west)";
+      const reason = "Two trips missing (week 3): please reconcile.";
+      const dispute = buildSettlementDisputeCase({
+        fleetPartnerId: fleetId,
+        statementId,
+        reason,
+        actorId,
+        at: "2026-12-09T00:00:00.000Z",
+      });
+      const [{ caseNo }] = dispute.complaintCases;
+      const [{ note: original, entryId }] = dispute.complaintTimelines;
+      const repository = sharedComplaintRepository();
+      await repository.persistChanges(dispute);
+      const complaints = new ComplaintService(new AuditNotificationService(), repository);
+      await complaints.refreshSettlementCases();
+      await complaints.addComplaintCaseNote(caseNo, { note: original });
+      await complaints.awaitSettlementPersistence(caseNo);
+
+      const cases = new FleetPartnerCaseService(
+        new ComplaintService(new AuditNotificationService(), repository),
+        undefined,
+        undefined,
+        fleetStorageFixture().storage,
+      );
+      const timeline = await cases.getCaseTimeline(fleetId, caseNo);
+      expect(timeline.find((event) => event.entryId === entryId)?.body).toBe(original);
+      const detail = await cases.getCaseDetail(fleetId, caseNo);
+      expect(detail.caseDetail.desc).toBe(reason);
+
+      const appRoot = resolve("apps/fleet-partner-portal-web");
+      let locale: "en" | "zh" = "en";
+      const load = createUiModuleLoader(appRoot, {
+        react: React,
+        "react/jsx-runtime": jsxRuntime,
+        "@drts/ui-web": canvas,
+        "server-only": {},
+        "@/app/statements/actions": { submitStatementDecision: vi.fn() },
+        "./api-client.server": {
+          getServerFleetPartnerClient: async () => ({
+            client: {
+              get: () => cases.getCaseDetail(fleetId, caseNo),
+              getList: () => cases.getCaseTimeline(fleetId, caseNo),
+            },
+            fleetPartnerId: fleetId,
+          }),
+        },
+        "@/lib/server-locale": { getServerLocale: async () => locale },
+        "next/navigation": { useRouter: () => ({ refresh: vi.fn() }) },
+      });
+      const { LanguageProvider } = load<{
+        LanguageProvider: React.ComponentType<React.PropsWithChildren<{ defaultLocale: "en" | "zh" }>>;
+      }>(resolve(appRoot, "lib/i18n.tsx"));
+      const { default: page } = load<{
+        default: (props: { params: Promise<{ caseId: string }> }) => Promise<React.ReactElement>;
+      }>(resolve(appRoot, "app/cases/[caseId]/page.tsx"));
+
+      for (const [language, title, body, comment] of [
+        ["zh", "對帳爭議已建立", `車行 ${fleetId} 對對帳單 ${statementId} 提出爭議（${actorId}）：${reason}`, "評論"],
+        ["en", "Settlement dispute created", original, "Comment"],
+      ] as const) {
+        locale = language;
+        const tree = await page({ params: Promise.resolve({ caseId: caseNo }) });
+        const markup = renderToStaticMarkup(
+          React.createElement(LanguageProvider, { defaultLocale: locale }, tree),
+        );
+        const rows = markup.match(/<li\b[^>]*>.*?<\/li>/gs) ?? [];
+        const creationRow = rows.find((row) => row.includes(`>${title}</span>`));
+        expect(creationRow).toContain(body);
+        expect(creationRow).not.toContain(locale === "en" ? "Operations" : "營運人員");
+        expect(rows.find((row) => row.includes(`>${comment}</span>`))).toContain(original);
+      }
+    });
+
     it("still derives fleet/responsibility directly from the settlement dispute record, not from order/driver attribution", async () => {
       const dispute = buildSettlementDisputeCase({
         fleetPartnerId: "fleet-settlement-unaffected",

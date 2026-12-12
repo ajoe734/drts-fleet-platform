@@ -77,6 +77,8 @@ function TimelineList({
         const isComplaintNote = presentation?.kind === "complaint_note";
         const reply =
           presentation?.kind === "fleet_reply" ? presentation : null;
+        const dispute =
+          presentation?.kind === "settlement_dispute_created" ? presentation : null;
         const title = formatFleetCodeLabel(
           locale,
           "case.timeline.event",
@@ -87,7 +89,7 @@ function TimelineList({
               : (fleetTimelineTitleCodes.get(e.t) ?? e.t),
           e.t,
         );
-        const actor = isComplaintNote
+        const actor = isComplaintNote || dispute
           ? null
           : reply?.actorLabel === "fleet_manager"
             ? t("case.timeline.actor.fleetManager", locale)
@@ -99,9 +101,11 @@ function TimelineList({
             : e.actorRealm;
         const body =
           reply?.body ??
-          (caseType === "incident"
-            ? formatIncidentTimelineBody(e.t, e.body, locale)
-            : e.body);
+          (dispute
+            ? t("case.timeline.body.settlement_dispute_created", locale, dispute)
+            : caseType === "incident"
+              ? formatIncidentTimelineBody(e.t, e.body, locale)
+              : e.body);
         const tone = isComplaintNote ? "warn" : reply ? "accent" : e.tone;
         const toneColor =
           tone === "success"

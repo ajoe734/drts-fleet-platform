@@ -81,7 +81,40 @@ export interface FleetCaseTimelineEvent {
   // The display projection keeps the original timeline fields available to exports.
   presentation?:
     | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
-    | { kind: "complaint_note" };
+    | { kind: "complaint_note" }
+    | {
+        kind: "settlement_dispute_created";
+        fleetId: string;
+        statementId: string;
+        actorId: string;
+        reason: string;
+      };
+}
+
+type ResolvedFleetCase = {
+  item: FleetCaseItem;
+  complaint?: ComplaintCaseRecord;
+  incident?: IncidentRecord;
+};
+
+function settlementDisputePresentation(
+  complaint: ComplaintCaseRecord | undefined,
+  note: string,
+): FleetCaseTimelineEvent["presentation"] {
+  const fleetId = complaint?.fleetPartnerId;
+  const statementId = complaint?.relatedStatementId;
+  if (!complaint || !fleetId || !statementId) return undefined;
+
+  // The canonical creation event embeds the submitter between known fields.
+  // Use the stored reason as a whole, including any punctuation it contains.
+  const reason = complaint.description;
+  const prefix = `Fleet ${fleetId} disputed statement ${statementId} (`;
+  const suffix = `): ${reason}`;
+  if (!note.startsWith(prefix) || !note.endsWith(suffix)) return undefined;
+  const actorId = note.slice(prefix.length, -suffix.length);
+  return actorId
+    ? { kind: "settlement_dispute_created", fleetId, statementId, actorId, reason }
+    : undefined;
 }
 
 export interface FleetCaseAttachmentRecord {
@@ -644,9 +677,13 @@ export class FleetPartnerCaseService {
   }
 
   private async resolveCase(caseId: string): Promise<FleetCaseItem> {
+    return (await this.resolveCaseSource(caseId)).item;
+  }
+
+  private async resolveCaseSource(caseId: string): Promise<ResolvedFleetCase> {
     const item = this.cases.get(caseId);
     if (item) {
-      return item;
+      return { item };
     }
 
     // Check if complaintService has this case, preferring the canonical Ops
@@ -682,15 +719,14 @@ export class FleetPartnerCaseService {
         // Deliberately outside the try block above: a real attribution
         // refresh failure here must propagate as itself, not be disguised
         // as "case not found".
-        return this.mapComplaintToFleetCase(complaint);
+        return { item: await this.mapComplaintToFleetCase(complaint), complaint };
       }
     }
 
     if (this.incidentService) {
       try {
-        return await this.mapIncidentToFleetCase(
-          await this.incidentService.getIncidentForReadback(caseId),
-        );
+        const incident = await this.incidentService.getIncidentForReadback(caseId);
+        return { item: await this.mapIncidentToFleetCase(incident), incident };
       } catch (error) {
         if (!(error instanceof ApiRequestError && error.code === "NOT_FOUND"))
           throw error;
@@ -1002,7 +1038,7 @@ export class FleetPartnerCaseService {
     caseId: string,
   ): Promise<FleetCaseTimelineEvent[]> {
     await this.complaintService?.refreshSettlementCases?.();
-    const caseItem = await this.resolveCase(caseId);
+    const { item: caseItem, complaint } = await this.resolveCaseSource(caseId);
     this.assertFleetScope(caseItem, fleetPartnerId);
 
     if (caseItem.type === "incident" && this.incidentService) {
@@ -1116,7 +1152,7 @@ export class FleetPartnerCaseService {
                   }
                 : entry.action === "case_note_added"
                   ? { kind: "complaint_note" }
-                  : undefined;
+                  : settlementDisputePresentation(complaint, body);
             tl.push({
               entryId: entry.entryId,
               caseId: caseItem.id,

@@ -831,6 +831,8 @@ const en: Dict = {
   "case.timeline.event.matching_suppression_activated": "Matching paused",
   "case.timeline.event.matching_suppression_extended": "Matching pause extended",
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
+  "case.timeline.body.settlement_dispute_created":
+    "Fleet {fleetId} disputed statement {statementId} ({actorId}): {reason}",
   "case.timeline.body.incident_created": "Incident reported by {reporter}.",
   "case.timeline.body.incident_created_from_sos":
     "Correlated from driver SOS event {eventNo}.",
@@ -1741,6 +1743,8 @@ const zh: Dict = {
   "case.timeline.event.matching_suppression_activated": "已暫停媒合",
   "case.timeline.event.matching_suppression_extended": "已延長暫停媒合",
   "case.timeline.event.matching_suppression_lifted": "已恢復媒合",
+  "case.timeline.body.settlement_dispute_created":
+    "車行 {fleetId} 對對帳單 {statementId} 提出爭議（{actorId}）：{reason}",
   "case.timeline.body.incident_created": "事故通報人：{reporter}。",
   "case.timeline.body.incident_created_from_sos":
     "此事故關聯至司機 SOS 事件 {eventNo}。",
