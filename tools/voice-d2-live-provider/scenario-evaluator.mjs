@@ -1,3 +1,4 @@
+import { evaluateSameTurnResults } from "./same-turn-results.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
 
 /**
@@ -70,8 +71,6 @@ export function evaluateAllCases({
 
     const caseEvents = events.filter((e) => e.case_id === caseId);
     const hasEvent = (type) => caseEvents.some((e) => e.event_type === type);
-    const countEvent = (type) =>
-      caseEvents.filter((e) => e.event_type === type).length;
 
     if (caseId === "VA-R01") {
       if (provider === "gemini_live") {
@@ -141,60 +140,7 @@ export function evaluateAllCases({
     }
 
     if (caseId === "VA-R03") {
-      const r03ApiTools = apiObservations.filter(
-        (o) =>
-          o.case_id === "VA-R03" &&
-          o.kind === "tool_execution" &&
-          (o.tool_name === "get_booking" ||
-            o.tool_name === "search_service_knowledge"),
-      );
-      const hasGetBooking = r03ApiTools.some(
-        (o) => o.tool_name === "get_booking",
-      );
-      const hasKnowledge = r03ApiTools.some(
-        (o) => o.tool_name === "search_service_knowledge",
-      );
-      if (!hasGetBooking || !hasKnowledge) {
-        results[caseId] = {
-          status: "not_run",
-          reason: "no_hosted_evidence",
-          subchecks: [
-            { name: "same_turn_get_booking_observed", passed: hasGetBooking },
-            {
-              name: "same_turn_search_service_knowledge_observed",
-              passed: hasKnowledge,
-            },
-          ],
-          evidence_refs: ["timeline.json#VA-R03"],
-          observed_events_count: caseEvents.length,
-        };
-        continue;
-      }
-      const fastIdx = r03ApiTools.findIndex(
-        (o) => o.tool_name === "search_service_knowledge",
-      );
-      const slowIdx = r03ApiTools.findIndex(
-        (o) => o.tool_name === "get_booking",
-      );
-      const reverseOrder = fastIdx >= 0 && slowIdx >= 0 && fastIdx < slowIdx;
-      const resultsSentCount = countEvent("tool_result_sent");
-      const exactlyTwoResults = resultsSentCount === 2;
-      const ok = reverseOrder && exactlyTwoResults;
-      results[caseId] = {
-        status: ok ? "pass" : "fail",
-        reason: ok
-          ? "verified_reverse_order_readonly_tool_results_without_cancellation"
-          : "reverse_order_or_single_delivery_invariant_failed",
-        subchecks: [
-          { name: "fast_tool_returned_before_slow_tool", passed: reverseOrder },
-          {
-            name: "two_tool_results_sent_once_each",
-            passed: exactlyTwoResults,
-          },
-        ],
-        evidence_refs: ["timeline.json#VA-R03"],
-        observed_events_count: caseEvents.length,
-      };
+      results[caseId] = evaluateSameTurnResults(caseEvents, apiObservations);
       continue;
     }
 
