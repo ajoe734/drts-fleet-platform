@@ -25,9 +25,9 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 
 ### TTS 來源核對
 
-`manifest.schema.json` 的 `tts_synthesis` 固定 eSpeak 命令及版本。`validateCorpus` 從案例與輪次指定的來源重算腳本 SHA-256，讀取 WAV 與 PCMU 核對雜湊、格式及轉碼結果。案例、輪次、來源、腳本 SHA-256 和 WAV SHA-256 必須同時符合 [`sources.mjs` 的 `ttsSeeds`](./sources.mjs) 中的同一筆記錄，否則以 `tts_recipe_audio_mismatch` 拒絕整份 manifest。自訂 `assetRoot` 只改變檔案讀取位置。
+`manifest.schema.json` 的 `tts_synthesis` 固定 eSpeak 命令及版本。`validateCorpus` 從案例與輪次指定的來源重算腳本 SHA-256，讀取 WAV 與 PCMU 核對雜湊、格式及轉碼結果。案例、輪次、來源及腳本、WAV、PCMU 三個 SHA-256 必須符合 [`sources.mjs` 的 `ttsSeeds`](./sources.mjs) 中的同一筆記錄，否則以 `tts_recipe_audio_mismatch` 拒絕整份 manifest。自訂 `assetRoot` 只改變檔案讀取位置。
 
-新增 TTS 種子或更換生成版本時，先用指定工具從權威腳本生成 WAV，核對輸入與輸出的 SHA-256，再更新 `ttsSeeds` 和相應的命令、版本約束。`seed.mjs --write` 會先驗證重建結果再寫入素材，不會從待驗的 manifest 或素材目錄更新可信對照。最後用 `--check` 複驗。
+新增 TTS 種子或更換生成版本時，先用指定工具從權威腳本生成 WAV，以 `wav.mjs` 轉成 PCMU，核對三個 SHA-256，再更新 `ttsSeeds` 和相應的命令、版本約束。`seed.mjs --write` 會先驗證重建結果再寫入素材，不會從待驗的 manifest 或素材目錄更新可信對照。最後用 `--check` 複驗。
 
 ### 離線驗證結果
 
@@ -39,7 +39,9 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿  | 拒絕                                              |
 | VA-L01 保留 TTS 腳本與生成設定，整組 WAV／PCMU 換成 VA-R05 語音或程序噪音 | 兩者皆以 `tts_recipe_audio_mismatch` 拒絕         |
 | 換用未登錄的輪次、修改生成命令或版本，或改動 WAV 後重算雜湊但 PCMU 相同   | 拒絕                                              |
-| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊         | 21 項測試通過                                     |
+| 模擬登記誤收 TTS 或程序噪音為真人，單列、正反順序或補第 130 筆            | 原檔及僅改 WAV 封裝的版本共 24 種情境皆拒絕       |
+| 同份 manifest 混合合成素材與雜湊無重疊的受控測試訊號                      | 通過，僅受控測試訊號計入模擬樣本數                |
+| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊         | 28 項測試通過                                     |
 | 對正式 manifest 啟用 `--require-human-holdout`                            | 退出 1，`human_holdout_minima_unmet`，真人 0／130 |
 
 ## 給 COMPOSE、SCENARIO 與 RTP 的介面
@@ -52,6 +54,8 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 ## 真人同意與 final holdout
 
 在有授權的隔離 hosted 環境由語料管理者匯入。原始音訊、轉碼及去識別同意憑據留在受控儲存。Git manifest 只保留去識別描述、SHA-256 與固定 generation 的受控 `gs://<approved-bucket>/voice-audio-e2e/<sha256>.<wav|ulaw|json>#<generation>`。由管理者沿用跨分區穩定的 opaque speaker、腳本家族及錄音場次 ID，將名稱、聯絡資訊、同意書、識別對照及聲音原檔留在受控環境。
+
+`validateCorpus` 在讀取受控物件前，將所有真人條目的原檔和轉碼雜湊與可信 TTS 種子、依配方重建的噪音及同份 manifest 的全部合成素材比對。任一雜湊相符即拒絕整份 manifest，不回傳播放描述或統計。同分區衝突回報 `human_audio_matches_synthetic:original_sha256` 或 `human_audio_matches_synthetic:transcoded_sha256`。即使只列真人條目，或更改 WAV 封裝但保留相同 PCMU，仍會攔下已知種子。雜湊比對只能辨識已知檔案，錄音來源仍須由受控登記查證。
 
 呼叫端應從可信配置提供 `controlledStore.bucket`，以 `read(uri)` 讀核准 bucket 的指定 generation 並回傳 `Buffer`，以 `isConsentCurrent(evidenceRef, claims)` 查授權登記並確認憑據、逐段同意、範圍及撤回狀態。模組在讀音訊前比對憑據 hash 與下列去識別 JSON claims，再要求登記查驗回傳 `true`。
 
