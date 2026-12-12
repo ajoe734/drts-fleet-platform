@@ -1,5 +1,19 @@
 {
   "sourceCommit": "6336b2b94982e5adbe4b02c24221d53a7b130d8c",
+  "sourceFileSha256": {
+    "infra/gcp/voice-pbx/lib/constants.ts": "c05cbc50ad1671f5fd80e65d33051b64c5b8f03e4c09b356c2539dd3fea2c74e",
+    "infra/gcp/voice-pbx/templates/asterisk-build-manifest.yaml.template": "f4e7651b71b12f23015a34f1166510025043d61f0342ba76ed9e1319daa29b50"
+  },
+  "sysrootProfileSha256": "9921edbdfebdf4ad9d47487d40a7af24c9465be1be8f488fa734c63ef439b5c3",
+  "hostPackages": {
+    "binutils": "2.42-4ubuntu2.11",
+    "gcc-13": "13.3.0-6ubuntu2~24.04.1",
+    "libc6:amd64": "2.39-0ubuntu8.13",
+    "libc6-dev:amd64": "2.39-0ubuntu8.13",
+    "libgcc-13-dev:amd64": "13.3.0-6ubuntu2~24.04.1",
+    "linux-libc-dev:amd64": "6.8.0-155.155",
+    "make": "4.3-4.1build2"
+  },
   "asterisk": {
     "version": "22.12.0",
     "url": "https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-22.12.0.tar.gz",

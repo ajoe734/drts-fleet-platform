@@ -68,6 +68,7 @@ class Elf:
                     self.rpaths += self.cstring(strings, value).split(":")
         self.version_needs = {}
         self.version_defs = set()
+        self.version_def_indices = {}
         strings = self.section_data(self.by_name[".dynstr"]) if ".dynstr" in self.by_name else b""
         section = self.by_name.get(".gnu.version_r")
         if section:
@@ -86,15 +87,25 @@ class Elf:
         if section:
             pos = section[4]
             while True:
-                _, _, _, count, _, aux, next_record = struct.unpack_from("<HHHHIII", self.data, pos)
+                _, _, version_index, count, _, aux, next_record = struct.unpack_from("<HHHHIII", self.data, pos)
                 aux_pos = pos + aux
-                for _ in range(count):
+                for i in range(count):
                     name, next_aux = struct.unpack_from("<II", self.data, aux_pos)
                     self.version_defs.add(self.cstring(strings, name))
+                    if i == 0:
+                        self.version_def_indices[version_index] = self.cstring(strings, name)
                     aux_pos += next_aux
                 if not next_record:
                     break
                 pos += next_record
+        section = self.by_name.get(".gnu.version")
+        for i, symbol in enumerate(self.dynamic_symbols):
+            index = struct.unpack_from("<H", self.data, section[4] + i * 2)[0] if section else 0
+            symbol["versionHidden"] = bool(index & 0x8000)
+            index &= 0x7FFF
+            symbol["version"] = (self.version_def_indices.get(index) if symbol["index"] else
+                                 self.version_needs.get(index, (None, None))[1])
+            symbol["versionFile"] = self.version_needs.get(index, (None, None))[0] if not symbol["index"] else None
 
     @staticmethod
     def cstring(data, offset):
@@ -154,11 +165,8 @@ def verify(stage, snapshot, library_dirs):
     catalogs = catalog((snapshot / SOURCE_PATHS[1]).read_text())
     manifest = (snapshot / SOURCE_PATHS[2]).read_text()
     # Ensure the catalog input is the exact reviewed file, not an edited smaller list.
-    import subprocess
-    for rel in SOURCE_PATHS[1:]:
-        expected = subprocess.run(["git", "show", LOCK["sourceCommit"] + ":" + rel],
-                                  capture_output=True, check=True).stdout
-        if (snapshot / rel).read_bytes() != expected:
+    for rel, expected in LOCK["sourceFileSha256"].items():
+        if identity(snapshot / rel)["sha256"] != expected:
             raise Invalid("Snapshot differs from reviewed manifest/catalog: " + rel)
     if LOCK["asterisk"]["sha256"] not in manifest:
         raise Invalid("Manifest/archive pin mismatch")
@@ -182,7 +190,10 @@ def verify(stage, snapshot, library_dirs):
         info = elf.module_info()
         if len(info) != 1 or info[0]["name"] + ".so" != file.name:
             raise Invalid("Staged module name/metadata mismatch: " + file.name)
-        modules[info[0]["name"]] = {**elf.report(), **info[0]}
+        key = "__internal_" + info[0]["name"] + "_self"
+        if key not in elf.defined():
+            raise Invalid("Missing module self export: " + file.name)
+        modules[info[0]["name"]] = {**elf.report(), **info[0], "keyExports": [key]}
         roots.append(elf)
     builtin = daemon.module_info()
     if not builtin:
@@ -214,6 +225,7 @@ def verify(stage, snapshot, library_dirs):
     closure = {str(e.path): e for e in roots}
     queue = list(roots)
     edges = []
+    direct = {}
     while queue:
         parent = queue.pop()
         resolved = {}
@@ -232,14 +244,24 @@ def verify(stage, snapshot, library_dirs):
                 raise Invalid("Dependency SONAME mismatch: " + str(path))
             resolved[name] = dependency
             edges.append({"from": str(parent.path), "needed": name, "to": str(path)})
+        direct[str(parent.path)] = resolved
         for name, version in parent.version_needs.values():
             if name not in resolved or version not in resolved[name].version_defs:
                 raise Invalid(f"Symbol version unresolved: {parent.path.name}: {name}: {version}")
     exports = set().union(*(e.defined() for e in closure.values()))
+    versioned_exports = {str(e.path): {(s["name"], s["version"]) for s in e.dynamic_symbols
+                                    if s["index"] and s["bind"] in (1, 2, 10) and s["visibility"] in (0, 3)}
+                         for e in closure.values()}
     for elf in closure.values():
         missing = elf.required_symbols() - exports
         if missing:
             raise Invalid(f"Undefined strong symbols: {elf.path.name}: {sorted(missing)}")
+        for symbol in elf.dynamic_symbols:
+            if symbol["index"] or symbol["bind"] != 1 or not symbol["versionFile"]:
+                continue
+            provider = direct[str(elf.path)].get(symbol["versionFile"])
+            if not provider or (symbol["name"], symbol["version"]) not in versioned_exports[str(provider.path)]:
+                raise Invalid(f"Versioned symbol unresolved: {elf.path.name}: {symbol['name']}@{symbol['version']}")
     return {"schemaVersion": 1, "runtimeExecuted": False, "verification": "static ELF only",
             "lock": LOCK, "daemon": daemon.report(), "daemonKeyExports": sorted(daemon_symbols),
             "asteriskVersionFromElf": LOCK["asterisk"]["version"],

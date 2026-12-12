@@ -31,6 +31,21 @@ def identity(path):
     return {"path": str(path), "sha256": digest(path), "bytes": path.stat().st_size}
 
 
+def dependency_profile(sysroot):
+    inventory = [{"file": str(p.relative_to(sysroot)), "sha256": digest(p), "bytes": p.stat().st_size,
+                  "link": str(p.readlink()) if p.is_symlink() else None}
+                 for p in sorted(sysroot.rglob("*")) if p.is_file()]
+    fingerprint = hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if fingerprint != LOCK["sysrootProfileSha256"]:
+        raise ValueError("Unpinned sysroot profile: " + fingerprint)
+    output = subprocess.run(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n", *LOCK["hostPackages"]],
+                            capture_output=True, text=True, check=True).stdout
+    packages = dict(line.split("\t") for line in output.splitlines())
+    if packages != LOCK["hostPackages"]:
+        raise ValueError("Host toolchain/header package versions differ from inputs.lock.json")
+    return inventory, packages
+
+
 def catalog(constants):
     """Read the authoritative exported arrays, never a second hand-written catalog."""
     result = {}
@@ -97,6 +112,7 @@ def main():
             raise ValueError("Archive digest mismatch: " + key)
     sysroot = args.sysroot.resolve(strict=True)
     pkgconfig = args.pkg_config.resolve(strict=True)
+    inventory, packages = dependency_profile(sysroot)
     args.work.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in
            {"MAKEFLAGS", "MFLAGS", "LD_PRELOAD", "LD_LIBRARY_PATH", "CFLAGS", "CPPFLAGS", "LDFLAGS"}}
@@ -117,10 +133,10 @@ def main():
     metadata = {"lock": LOCK, "archives": archives, "sourceInputs": source_inputs,
                 "sysroot": str(sysroot), "pkgConfig": identity(pkgconfig), "jobs": args.jobs,
                 "environment": {k: env[k] for k in ("LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE")},
-                "catalog": catalogs, "runtimeExecuted": False, "hostInstall": False}
+                "catalog": catalogs, "hostPackages": packages, "invocation": sys.argv,
+                "runtimeExecuted": False, "hostInstall": False}
     (args.work / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
     # Inventory existing dependencies in place; no archive/sysroot copies.
-    inventory = [identity(p) for p in sorted(sysroot.rglob("*")) if p.is_file()]
     (args.work / "sysroot-inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
     runner.run("extract-asterisk", ["sh", modules / "extract-pinned-source.sh", archives["asterisk"]["path"], args.work / "source"])
     source = args.work / "source" / ("asterisk-" + LOCK["asterisk"]["version"])
@@ -180,8 +196,11 @@ def main():
         '#define BUILD_HOSTNAME "reproducible"\n#define BUILD_KERNEL "reproducible"\n'
         '#define BUILD_MACHINE "x86_64"\n#define BUILD_OS "Linux"\n'
         '#define BUILD_DATE "2026-12-12 00:00:00 UTC"\n#define BUILD_USER "builder"\n')
-    flags = [f"BUILD_CFLAGS={inc} -ffile-prefix-map={args.work}=/build/drts-pbx",
-             f"BUILD_LDFLAGS={link} -Wl,-rpath,{PREFIX}/lib"]
+    compile_flags = f"{inc} -ffile-prefix-map={args.work}=/build/drts-pbx"
+    link_flags = f"{link} -Wl,-rpath,{PREFIX}/lib"
+    flags = [f"BUILD_CFLAGS={compile_flags}", f"BUILD_LDFLAGS={link_flags}",
+             f"ASTCFLAGS={compile_flags}", f"ASTLDFLAGS={link_flags}",
+             f"PJPROJECT_CFLAGS={compile_flags}", "NOISY_BUILD=yes"]
     runner.run("build", ["make", f"-j{args.jobs}", *flags], source, timeout=1800)
     runner.run("stage", ["make", f"DESTDIR={stage}", *flags, "install"], source, timeout=300)
     runner.run("custom-build", ["make", "-C", modules, f"ASTERISK_SRC={source}",
