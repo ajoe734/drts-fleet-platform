@@ -1,4 +1,5 @@
 import { t, type Locale } from "@/lib/translations";
+import type { FleetCaseItem, FleetCaseTimelineEvent } from "@/lib/fleet-portal-data.server";
 
 // Incident writers persist the action and the formatted note. Use the original
 // event parameters, since the incident's current status and assignee can change.
@@ -85,4 +86,42 @@ export function formatIncidentTimelineBody(
   }
   const template = params.eventNo ? "incident_created_from_sos" : action;
   return t("case.timeline.body." + template, locale, params);
+}
+
+export function formatIncidentDescription(
+  incident: FleetCaseItem,
+  timeline: FleetCaseTimelineEvent[],
+  locale: Locale,
+): string {
+  const { id, desc, relatedOrder: order } = incident;
+  const creation = timeline.find(
+    (event) => event.caseId === id &&
+      (event.t === "incident_created" || event.t === "dispatch_exception_handoff"),
+  );
+  if (creation?.t === "incident_created") {
+    const eventNo = notePatterns.get(creation.t)?.exec(creation.body)?.groups?.eventNo;
+    if (eventNo && desc === `Driver SOS ${eventNo} submitted from the driver app.`) {
+      return t("case.detail.description.driverSos", locale, { eventNo });
+    }
+  }
+
+  if (creation?.t === "dispatch_exception_handoff" && order) {
+    const handoff = `Incident created from dispatch exception on order ${order} (reason: `;
+    if (!creation.body.startsWith(handoff) || !creation.body.endsWith(").")) return desc;
+    const reason = creation.body.slice(handoff.length, -2);
+    if (!reason) return desc;
+
+    const prefix = `Dispatch exception ${reason} on order ${order}: `;
+    if (desc.startsWith(prefix)) {
+      return t("case.detail.description.dispatchWithNote", locale, {
+        order,
+        reason,
+        note: desc.slice(prefix.length),
+      });
+    }
+    if (desc === `Dispatch exception ${reason} escalated from order ${order}.`) {
+      return t("case.detail.description.dispatch", locale, { order, reason });
+    }
+  }
+  return desc;
 }

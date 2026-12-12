@@ -18,7 +18,7 @@ import {
 } from "@/lib/fleet-portal-data.server";
 import { DataSourceNotice, formatFleetCodeLabel } from "@/lib/fleet-portal-ui";
 import { CaseReplyComposer } from "./case-reply-composer";
-import { formatIncidentTimelineBody } from "./incident-timeline-body";
+import { formatIncidentDescription, formatIncidentTimelineBody } from "./incident-timeline-body";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
 import { getServerLocale } from "@/lib/server-locale";
@@ -441,7 +441,7 @@ export default async function FleetCaseDetailPage({
             </CanvasPill>
           </span>
         }
-        subtitle={`${categoryLabel} · ${c.desc}`}
+        subtitle={`${categoryLabel} · ${c.type === "incident" ? formatIncidentDescription(c, timeline, locale) : c.desc}`}
         actions={
           <div style={{ display: "flex", gap: 8 }}>
             <CaseExportAction

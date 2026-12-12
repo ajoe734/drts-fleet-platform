@@ -833,6 +833,12 @@ const en: Dict = {
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
   "case.timeline.body.settlement_dispute_created":
     "Fleet {fleetId} disputed statement {statementId} ({actorId}): {reason}",
+  "case.detail.description.driverSos":
+    "Driver SOS {eventNo} submitted from the driver app.",
+  "case.detail.description.dispatchWithNote":
+    "Dispatch exception {reason} on order {order}: {note}",
+  "case.detail.description.dispatch":
+    "Dispatch exception {reason} escalated from order {order}.",
   "case.timeline.body.incident_created": "Incident reported by {reporter}.",
   "case.timeline.body.incident_created_from_sos":
     "Correlated from driver SOS event {eventNo}.",
@@ -1745,6 +1751,12 @@ const zh: Dict = {
   "case.timeline.event.matching_suppression_lifted": "已恢復媒合",
   "case.timeline.body.settlement_dispute_created":
     "車行 {fleetId} 對對帳單 {statementId} 提出爭議（{actorId}）：{reason}",
+  "case.detail.description.driverSos":
+    "司機已透過司機 App 送出 SOS {eventNo}。",
+  "case.detail.description.dispatchWithNote":
+    "訂單 {order} 的派遣異常（{reason}）：{note}",
+  "case.detail.description.dispatch":
+    "已將訂單 {order} 的派遣異常（{reason}）升級為事故。",
   "case.timeline.body.incident_created": "事故通報人：{reporter}。",
   "case.timeline.body.incident_created_from_sos":
     "此事故關聯至司機 SOS 事件 {eventNo}。",
