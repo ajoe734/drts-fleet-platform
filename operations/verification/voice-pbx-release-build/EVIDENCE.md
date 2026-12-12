@@ -5,6 +5,52 @@ Owner: Codex (reassigned from Codex2). Reviewer: Claude2. Evidence root on the b
 This file follows the original task. Candidate identity is supplied through the
 same-SHA handoff; independent review, protected CI and merge remain pending.
 
+## CI discovery repair, 2026-12-12
+
+Candidate `e4fd713a6cbbc6d8986fb751a02b1af48380db47` failed the CI Python
+discovery gate: the Vitest wrapper invokes the Python suite, but
+`tools/ci/check_test_coverage.py:covered_targets` reads explicit unittest
+commands from workflows. Its actual discovery therefore omitted
+`tests/unit/voice-pbx-release-build/test_elf_verifier.py`.
+The original candidate was reproduced locally with exit 1 and that single
+uncovered file. Anchor `87e51a75c420dbde50e513ff15cef8b66feb9fc9`
+adds the bounded unittest discovery command to the existing `changes`
+job in `.github/workflows/ci-integ.yml`, immediately before its coverage gate.
+No checker exclusion, test rename, build input or native tool changed.
+
+The dispatch had carried a wait for root collaboration to publish this patch.
+Readback found the task branch and PR still at the original candidate; the
+canonical root's workflow diff concerned a separate migration step, not PBX.
+With the workflow now explicitly in this task's write scope, the owner applied
+the existing proposal in the assigned isolated worktree and pushed normally.
+The canonical root was left untouched.
+
+Incremental evidence is under
+`/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-linked-package-20261212/ci-fix-20261212T0254Z/`:
+`recheck.py`, `commands.jsonl`, `readback.json`, original/fixed coverage logs,
+workflow/unit logs, actual ELF reports, negative results and archive comparison.
+Every recorded fixed command exited 0. Coverage collects all 119 tracked Python
+test files; 75 workflow/coverage/partition/classifier contract tests pass.
+The exact new workflow command passes six fixture tests and explicitly skips
+19 real-stage tests when its artifact variables are absent. Scoped Vitest and
+workflow Prettier also pass. A separate run of that same discovery command with
+the recorded `codex-build-6` stage runs all 25 tests with no skips, including
+56 negative mutations; stage restoration is followed by a successful verifier
+run. Both existing build stages pass the current verifier, and both original
+archives still compare identically at the digest below.
+
+This round neither rebuilt nor copied source trees or runtime archives. Tool
+digests match the successful `codex-check-6` invocation; `readback.json` records
+original paths, SHA256 and sizes. The final handoff SHA includes this evidence
+update and the two-line workflow repair. Independent review and hosted CI must
+use that new SHA; the original candidate's failed CI is retained as history.
+
+| Finding / acceptance                                          | Source / repair                                                                            | Old → fixed result                                                                                                                                  | Commands / evidence / exit                                                                                                                                   | Remaining limit                                                                                            |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `CI-PYTHON-DISCOVERY`                                         | `covered_targets`, `collected_files`; explicit PBX unittest step in `ci-integ.yml:changes` | Original candidate coverage exit 1, one omitted PBX test file → repaired anchor coverage exit 0, 119 files collected; exact workflow command exit 0 | `old-coverage.log`, `coverage.log`, `workflow-python.log`; full argv/exits in `commands.jsonl`; 75 contract tests exit 0                                     | Hosted candidate CI pending; fixture-only workflow run skips 19 real-stage tests explicitly                |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | Unchanged build/verify/package/check tools and real-stage tests                            | Prior two fresh successful builds → both stages reverified; all 25 tests / 56 mutations pass; original archives compare identical                   | `readback.json`, `elf-report-{5,6}.json`, `staged-tests.log`, `negative-results.json`, `elf-report-6-restored.json`, `compare-existing-packages.log`; exit 0 | Existing successful build artifacts rechecked; no fresh rebuild this round; independent acceptance pending |
+| `independent_same_sha_ci_dev_merge`                           | New immutable owner handoff to Claude2, PR #3821                                           | Original CI failure addressed locally; new candidate review / CI / merge pending                                                                    | Full candidate identity supplied through handoff after local/remote/PR head equality check                                                                   | Requires independent reviewer, protected CI and dev merge on the new candidate                             |
+
 ## Successful build and package evidence
 
 Both fresh full builds, `codex-build-5` and `codex-build-6`, completed with
