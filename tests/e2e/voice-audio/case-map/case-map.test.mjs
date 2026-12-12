@@ -441,6 +441,104 @@ test("F3 preserves the canonical acoustic dimensions and phone codec on D3 human
   assert.equal(byId.get("VA-B01").prerequisites.d3_human_audio, null);
 });
 
+test("F4 gates D2 and D3 policy refunds on the PSP sandbox", () => {
+  const psp = "psp_refund_sandbox";
+  for (const level of ["d2", "d3"]) {
+    assert.ok(
+      byId.get("VA-B10").unverified_approvals[level].includes(psp),
+      level,
+    );
+    assert.ok(
+      !byId.get("VA-B09").unverified_approvals[level].includes(psp),
+      level,
+    );
+  }
+});
+
+test("F4 gates D2 and D3 callback and identity verification on their own test channels", () => {
+  const callback = "callback_test_channel";
+  const otp = "otp_sms_test_channel";
+  for (const level of ["d2", "d3"]) {
+    for (const id of ["VA-H10", "VA-H11"]) {
+      assert.ok(
+        byId.get(id).unverified_approvals[level].includes(callback),
+        `${id} ${level}`,
+      );
+    }
+    for (const id of ["VA-H10", "VA-S01", "VA-S05"]) {
+      assert.ok(
+        byId.get(id).unverified_approvals[level].includes(otp),
+        `${id} ${level}`,
+      );
+    }
+    assert.ok(
+      !byId.get("VA-H01").unverified_approvals[level].includes(callback),
+      level,
+    );
+    for (const id of ["VA-H11", "VA-S02"]) {
+      assert.ok(
+        !byId.get(id).unverified_approvals[level].includes(otp),
+        `${id} ${level}`,
+      );
+    }
+  }
+});
+
+test("F4 gates each applicable D3 Geo run on the approved sandbox and site data", () => {
+  const geo = "live_geo_and_site_data";
+  assert.ok(byId.get("VA-G09").unverified_approvals.d2.includes(geo));
+  assert.ok(byId.get("VA-G09").unverified_approvals.d3.includes(geo));
+  assert.ok(!byId.get("VA-B06").unverified_approvals.d3.includes(geo));
+  assert.ok(byId.get("VA-G08").unverified_approvals.d2.includes(geo));
+  assert.deepEqual(byId.get("VA-G08").unverified_approvals.d3, []);
+  for (const row of fixture.cases) {
+    const needsGeo =
+      row.required_evidence_levels.includes(carrierLevel) &&
+      row.required_environment.geo_provider === "real_geo_provider_sandbox";
+    assert.equal(
+      byId.get(row.case_id).unverified_approvals.d3.includes(geo),
+      needsGeo,
+      row.case_id,
+    );
+  }
+});
+
+test("F4 lists live execution and applicable scenario approvals in D3 itself", () => {
+  for (const row of map.cases) {
+    const { d2, d3 } = row.unverified_approvals;
+    if (!row.required_evidence_levels.includes(carrierLevel)) {
+      assert.deepEqual(d3, [], row.case_id);
+      continue;
+    }
+    const required = new Set([
+      "carrier_pstn",
+      "isolated_hosted_runner",
+      "audio_provenance",
+      "live_provider_budget",
+      ...d2,
+    ]);
+    assert.deepEqual(
+      [...required].filter((gate) => !d3.includes(gate)),
+      [],
+      row.case_id,
+    );
+    assert.equal(new Set(d3).size, d3.length, row.case_id);
+  }
+
+  const holdout = byId.get("VA-M05").unverified_approvals;
+  assert.deepEqual(holdout.d2, []);
+  for (const gate of [
+    "isolated_dispatch_pool",
+    "consented_human_holdout",
+    "independent_evaluators",
+  ]) {
+    assert.ok(holdout.d3.includes(gate), gate);
+  }
+  const agent = byId.get("VA-H08").unverified_approvals.d3;
+  assert.ok(agent.includes("isolated_agent_sip"));
+  assert.ok(agent.includes("independent_evaluators"));
+});
+
 test("ten ordered smoke stages reference only eligible cases and keep D1 assistance distinct", () => {
   assert.deepEqual(
     map.smoke.map(({ order }) => order),

@@ -82,7 +82,7 @@ const D2_PROFILE = {
 
 const DISPATCH_POOL = "isolated_dispatch_pool";
 const DISPATCH_OUTBOX_ONLY = "isolated_dispatch_outbox_only";
-const D2_EXECUTION_APPROVALS = [
+const LIVE_EXECUTION_APPROVALS = [
   "isolated_hosted_runner",
   "audio_provenance",
   "live_provider_budget",
@@ -239,7 +239,7 @@ const SMOKE_PLAN = [
         harness_status: "not_run",
         profile: D2_PROFILE.evidence_class,
         audio_input: { utterance_refs: [], needs_scenario_audio_trigger: true },
-        unverified_approvals: [...D2_EXECUTION_APPROVALS, DISPATCH_POOL],
+        unverified_approvals: [...LIVE_EXECUTION_APPROVALS, DISPATCH_POOL],
       },
     ],
     checks: [
@@ -398,35 +398,38 @@ function mapCase(row, smoke) {
   const d1Sandboxes = realDb ? [...sharedSandboxes] : [];
   if (d1OutboxOnly) d1Sandboxes.push(DISPATCH_OUTBOX_ONLY);
   else if (realDb && dispatch) d1Sandboxes.push(DISPATCH_POOL);
-  const d2Sandboxes = [];
-  if (hasD2 && AGENT_SIP_CASES.has(id)) d2Sandboxes.push("isolated_agent_sip");
-  if (hasD2 && dispatch) d2Sandboxes.push(DISPATCH_POOL);
-  const d3Sandboxes = carrier && dispatch ? [DISPATCH_POOL] : [];
+  const liveSandboxes = [];
+  if (AGENT_SIP_CASES.has(id)) liveSandboxes.push("isolated_agent_sip");
+  if (dispatch) liveSandboxes.push(DISPATCH_POOL);
+  liveSandboxes.push(...sharedSandboxes);
   const sandboxes = [
     ...new Set([
-      ...d2Sandboxes,
-      ...sharedSandboxes,
+      ...(hasD2 || carrier ? liveSandboxes : sharedSandboxes),
       ...d1Sandboxes,
-      ...d3Sandboxes,
     ]),
   ];
 
+  const liveScenarioApprovals = [...liveSandboxes];
+  if (geo) liveScenarioApprovals.push("live_geo_and_site_data");
+  const needsIndependentEvaluator = /^(required|independent)_/.test(
+    env.human_evaluator,
+  );
+
   const d2Gaps = hasD2
-    ? [...D2_EXECUTION_APPROVALS, ...d2Sandboxes, ...sharedSandboxes]
+    ? [...LIVE_EXECUTION_APPROVALS, ...liveScenarioApprovals]
     : [];
-  if (hasD2 && geo) d2Gaps.push("live_geo_and_site_data");
   if (id === "VA-R01") d2Gaps.push("arguments_delta_provider_profile");
-  if (hasD2 && /^(required|independent)_/.test(env.human_evaluator)) {
+  if (hasD2 && needsIndependentEvaluator) {
     d2Gaps.push("independent_evaluators");
   }
 
-  const d3Gaps = [];
-  if (carrier) d3Gaps.push("carrier_pstn");
-  if (humanAudio)
-    d3Gaps.push("consented_human_holdout", "independent_evaluators");
-  if (!hasD2 && carrier)
-    d3Gaps.push("isolated_hosted_runner", "live_provider_budget");
-  d3Gaps.push(...d3Sandboxes);
+  const d3Gaps = carrier
+    ? ["carrier_pstn", ...LIVE_EXECUTION_APPROVALS, ...liveScenarioApprovals]
+    : [];
+  if (humanAudio) d3Gaps.push("consented_human_holdout");
+  if (humanAudio || (carrier && needsIndependentEvaluator)) {
+    d3Gaps.push("independent_evaluators");
+  }
 
   return {
     case_id: id,
