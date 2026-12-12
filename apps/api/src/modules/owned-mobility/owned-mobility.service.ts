@@ -171,6 +171,7 @@ import type {
 
 import {
   BOOKING_STATUSES,
+  DEFAULT_PRODUCT_TIMEZONE,
   OWNED_ORDER_STATUSES,
   isIso8601InstantWithTimezone,
   PLATFORM_CURRENCY,
@@ -2576,6 +2577,102 @@ export class OwnedMobilityService
     });
   }
 
+  async previewTenantBookingFare(
+    command: CreateTenantBookingCommand,
+    tenantId: string,
+    identity: BootstrapRequestIdentity | null,
+    requestId?: string,
+  ) {
+    if (!identity?.actorId) {
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "AUTH_REQUIRED",
+        "Tenant authentication is required.",
+      );
+    }
+    this.assertTenantAccessScope(tenantId, identity);
+    if (
+      command?.businessDispatchSubtype !== "enterprise_dispatch" ||
+      typeof command.pickup?.address !== "string" ||
+      typeof command.dropoff?.address !== "string" ||
+      typeof command.passenger?.name !== "string" ||
+      typeof command.passenger?.phone !== "string" ||
+      typeof command.reservationWindowEnd !== "string" ||
+      !isIso8601InstantWithTimezone(command.reservationWindowEnd) ||
+      !isIso8601InstantWithTimezone(command.reservationWindowStart) ||
+      Date.parse(command.reservationWindowEnd) <=
+        Date.parse(command.reservationWindowStart) ||
+      [
+        command.pickupAddressId,
+        command.dropoffAddressId,
+        command.passengerId,
+        command.costCenter,
+        command.vehiclePreference,
+      ].some((value) => value != null && typeof value !== "string")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "INVALID_BOOKING_DRAFT",
+        "A valid enterprise booking draft is required.",
+      );
+    }
+    this.requireActiveBookingServiceProduct(command.businessDispatchSubtype);
+    this.assertBookingLeadTime(command.reservationWindowStart);
+    const directory =
+      this.hasTenantMasterReferences(command) &&
+      this.tenantPartnerService?.isPersistenceEnabled()
+        ? await this.tenantPartnerService.readTenantMasterDirectory(tenantId)
+        : undefined;
+    const costCenterCode = this.resolveTenantBookingCostCenter(
+      tenantId,
+      command.costCenter,
+      directory,
+    );
+    const passenger = this.resolveTenantPassengerProfile(
+      tenantId,
+      command.passengerId ?? null,
+      { name: command.passenger.name, phone: command.passenger.phone },
+      directory,
+    );
+    const pickup = this.resolveTenantAddressPayload(
+      tenantId,
+      command.pickupAddressId ?? null,
+      command.pickup,
+      "pickup",
+      directory,
+    );
+    const dropoff = this.resolveTenantAddressPayload(
+      tenantId,
+      command.dropoffAddressId ?? null,
+      command.dropoff,
+      "dropoff",
+      directory,
+    );
+    const { quotedFare } = await this.resolveTenantBookingFareQuote(
+      pickup,
+      dropoff,
+      command.reservationWindowStart,
+      identity,
+      requestId,
+    );
+    const inputSnapshot: TenantApprovalEvaluationInputSnapshot = {
+      costCenterCode,
+      businessDispatchSubtype: command.businessDispatchSubtype,
+      reservationWindowStart: command.reservationWindowStart,
+      reservationWindowEnd: command.reservationWindowEnd,
+      passengerId: passenger.passengerId ?? null,
+      passengerRole: passenger.roles?.[0] ?? null,
+      amountMinor: quotedFare.amountMinor,
+      currency: quotedFare.currency,
+      vehiclePreference: this.normalizeNullableText(command.vehiclePreference),
+      partnerEntrySlug: null,
+      eligibilityVerificationId: null,
+      signoffRequired: command.signoffRequired === true,
+      expenseProofRequired: command.expenseProofRequired === true,
+    };
+    return { quotedFare, inputSnapshot };
+  }
+
   /**
    * Guard is intentionally synchronous (not declared `async`) so that
    * callers without the published-tariff/geo infra wired up (the common
@@ -3317,8 +3414,150 @@ export class OwnedMobilityService
     orderId: string,
     identity?: BootstrapRequestIdentity | null,
   ): Promise<PartnerOrderReceiptRecord> {
-    // Preserve the original async owner check before task/payment authority reads.
-    let order = await this.resolvePersistedOrder(orderId, identity);
+    const initial = await this.resolvePersistedOrder(orderId, identity);
+    const { receipt } = await this.readOwnedOrderReceipt(initial, (snapshot) =>
+      this.assertPartnerOrderIdentityAsync(identity, snapshot),
+    );
+    return receipt;
+  }
+
+  async getTenantBookingReceipt(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    const { order, actualFare, completedAt } =
+      await this.readTenantBookingReceipt(tenantId, bookingId, identity);
+    return {
+      tenantId,
+      bookingId,
+      orderId: order.orderId,
+      actualFare,
+      completedAt,
+    };
+  }
+
+  async getTenantBookingReceiptPdf(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<import("@drts/contracts").ReferralPassengerReceiptPdfDocument> {
+    const { order, actualFare, completedAt } =
+      await this.readTenantBookingReceipt(tenantId, bookingId, identity);
+    const { renderBillingDocumentPdf } =
+      await import("../billing-settlement/billing-document-pdf.renderer");
+    const amount = new Intl.NumberFormat("en-TW", {
+      style: "currency",
+      currency: actualFare.currency,
+      currencyDisplay: "code",
+    }).format(actualFare.amountMinor / 100);
+    const completionTime = new Intl.DateTimeFormat("en-GB", {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone: DEFAULT_PRODUCT_TIMEZONE,
+    }).format(new Date(completedAt));
+    const bytes = await renderBillingDocumentPdf([
+      "DRTS 企業派車乘車明細 / Enterprise trip receipt",
+      "非正式稅務憑證 / Not an official tax receipt",
+      "",
+      `預約 / Booking: ${bookingId}`,
+      `訂單 / Order: ${order.orderNo}`,
+      `乘客 / Passenger: ${order.passenger.name}`,
+      `上車 / Pickup: ${order.pickup.address}`,
+      `下車 / Drop-off: ${order.dropoff.address}`,
+      `完成時間 / Completed (Taipei): ${completionTime}`,
+      `實際車資 / Actual fare: ${amount}`,
+      ...(order.costCenter
+        ? [`成本中心 / Cost center: ${order.costCenter}`]
+        : []),
+    ]);
+    return {
+      orderId: order.orderId,
+      fileName: `receipt-${order.orderId}.pdf`,
+      mimeType: "application/pdf",
+      contentBase64: bytes.toString("base64"),
+      bytes: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      formalTaxReceipt: false,
+    };
+  }
+
+  private async readTenantBookingReceipt(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    if (!identity?.actorId) {
+      throw new ApiRequestError(
+        401,
+        "AUTH_REQUIRED",
+        "Tenant authentication is required.",
+      );
+    }
+    this.assertTenantAccessScope(tenantId, identity);
+    function assertOwnership(
+      order: OwnedOrderRecord | null,
+    ): asserts order is OwnedOrderRecord {
+      if (
+        !order ||
+        order.bookingId !== bookingId ||
+        order.tenantId !== tenantId
+      ) {
+        throw new ApiRequestError(
+          404,
+          "BOOKING_NOT_FOUND",
+          "Booking was not found.",
+        );
+      }
+      if (
+        order.orderSource !== "portal" ||
+        order.orderDomain !== "owned" ||
+        order.serviceBucket !== "business_dispatch" ||
+        order.partnerId ||
+        order.partnerProgramId ||
+        order.partnerEntrySlug
+      ) {
+        throw new ApiRequestError(
+          409,
+          "TENANT_RECEIPT_UNAVAILABLE",
+          "This booking channel does not issue a tenant receipt.",
+        );
+      }
+    }
+    const repository = this.ownedMobilityRepository;
+    if (!repository?.isEnabled()) {
+      throw new ApiRequestError(
+        503,
+        "TENANT_RECEIPT_CONTEXT_UNAVAILABLE",
+        "The persisted receipt context is unavailable.",
+      );
+    }
+    const initial = await repository.findOrderByBookingId(bookingId, tenantId);
+    assertOwnership(initial);
+    const { order, receipt } = await this.readOwnedOrderReceipt(
+      initial,
+      assertOwnership,
+      false,
+    );
+    const actualFare = receipt.completion?.actualFare;
+    const completedAt = receipt.completion?.completedAt;
+    if (!actualFare || !completedAt) {
+      throw new ApiRequestError(
+        409,
+        "TENANT_RECEIPT_UNAVAILABLE",
+        "The actual trip fare or completion time has not been recorded.",
+      );
+    }
+    return { order, actualFare, completedAt };
+  }
+
+  private async readOwnedOrderReceipt(
+    initial: OwnedOrderRecord,
+    assertSnapshot: (order: OwnedOrderRecord) => void | Promise<void>,
+    includePayment = true,
+  ): Promise<{ order: OwnedOrderRecord; receipt: PartnerOrderReceiptRecord }> {
+    let order = initial;
+    const { orderId } = initial;
     let completion: PartnerOrderReceiptRecord["completion"] = null;
     const money = (
       value: MoneyAmount | null | undefined,
@@ -3351,11 +3590,13 @@ export class OwnedMobilityService
       if (!context || !snapshot)
         throw new ApiRequestError(
           HttpStatus.SERVICE_UNAVAILABLE,
-          "PARTNER_RECEIPT_CONTEXT_UNAVAILABLE",
+          includePayment
+            ? "PARTNER_RECEIPT_CONTEXT_UNAVAILABLE"
+            : "TENANT_RECEIPT_CONTEXT_UNAVAILABLE",
           "The persisted receipt context is unavailable.",
         );
       // The aggregate can be fresher than the first read. Use its actual owner.
-      await this.assertPartnerOrderIdentityAsync(identity, snapshot);
+      await assertSnapshot(snapshot);
       order = snapshot;
       if (order.status === "completed") {
         const matchingTasks = context.driverTasks.filter(
@@ -3417,7 +3658,7 @@ export class OwnedMobilityService
       status: null,
       amount: null,
     };
-    if (this.multiTaxiRepository?.isEnabled()) {
+    if (includePayment && this.multiTaxiRepository?.isEnabled()) {
       // Errors intentionally propagate. A failed read is not an empty ledger.
       const ledger =
         await this.multiTaxiRepository.findPassengerPayment(orderId);
@@ -3430,13 +3671,16 @@ export class OwnedMobilityService
         : { availability: "not_recorded", status: null, amount: null };
     }
     return {
-      orderId: order.orderId,
-      bookingId: order.bookingId,
-      orderNo: order.orderNo,
-      orderStatus: order.status,
-      quotedFare: money(order.quotedFare),
-      completion,
-      payment,
+      order,
+      receipt: {
+        orderId: order.orderId,
+        bookingId: order.bookingId,
+        orderNo: order.orderNo,
+        orderStatus: order.status,
+        quotedFare: money(order.quotedFare),
+        completion,
+        payment,
+      },
     };
   }
 
