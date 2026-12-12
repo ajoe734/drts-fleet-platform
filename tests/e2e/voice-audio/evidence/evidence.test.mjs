@@ -103,6 +103,7 @@ function transport(deterministic, key = "one") {
     atMs,
     ...details,
   });
+  const assistant = track("assistant");
   return {
     correlation: {
       attemptIdHash: hash(`${key}-attempt`),
@@ -156,13 +157,17 @@ function transport(deterministic, key = "one") {
           },
         ],
         caller: track("caller"),
-        assistant: track("assistant"),
+        assistant,
         callerCaptureStartedMs: 20,
         assistantCaptureStartedMs: 102,
         assistantOutput: {
           providerSessionIdHash,
           responseIdHash,
           firstCapturedMs: 102,
+          captureEndedMs: 162,
+          pcmSha256: digestBytes(
+            artifactBytes.get(assistant.wav.uri).subarray(44, 44 + 60 * 16),
+          ),
           echoAssessment: "checked_non_echo",
           trace: trace(`${key}-output-alignment`),
         },
@@ -575,6 +580,14 @@ for (const [name, mutate, code] of [
     "unbound_required_booking_proposal",
   ],
   [
+    "a pending prepare without a formal proposal",
+    (prepare) => {
+      delete prepare.preparedProposal;
+      prepare.apiOutcome = "pending";
+    },
+    "unbound_required_booking_proposal",
+  ],
+  [
     "a different prepared proposal",
     (prepare) =>
       (prepare.preparedProposal.proposalIdHash = hash("other-proposal")),
@@ -660,6 +673,25 @@ const invalidPasses = [
     "missing_correlated_assistant_audio",
     ({ observed }) => {
       observed.media.assistantOutput.responseIdHash = hash("other-response");
+    },
+  ],
+  [
+    "provider return beyond the captured RTP track",
+    "missing_correlated_assistant_audio",
+    ({ observed }) => {
+      observed.media.assistantOutput.captureEndedMs = 503;
+    },
+  ],
+  [
+    "provider return claimed over formal confirmation playback",
+    "provider_audio_overlaps_confirmation_readback",
+    ({ observed }) => {
+      const [readback] = observed.media.confirmationReadbacks;
+      Object.assign(observed.media.assistantOutput, {
+        firstCapturedMs: readback.firstCapturedMs,
+        captureEndedMs: readback.captureEndedMs,
+        pcmSha256: readback.pcmSha256,
+      });
     },
   ],
   [
@@ -780,6 +812,7 @@ const invalidPasses = [
       observed.media.assistantCaptureStartedMs = 480;
       observed.media.firstAssistantAudioMs = 470;
       observed.media.assistantOutput.firstCapturedMs = 480;
+      observed.media.assistantOutput.captureEndedMs = 540;
     },
   ],
   [
@@ -1186,6 +1219,66 @@ test("readback PCM digest must match the claimed slice of the retrieved return W
   await assert.rejects(
     verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
     { code: "confirmation_readback_pcm_digest_mismatch" },
+  );
+});
+
+for (const [name, sampleAt, silencePpm, code] of [
+  [
+    "a return WAV with audible readback but silent provider audio",
+    (sample) =>
+      sample >= 340 * 8 && sample < 360 * 8 ? assistantSample(sample) : 0,
+    950_000,
+    "silent_provider_return_wav",
+  ],
+  [
+    "a provider return with silence at its claimed onset",
+    (sample) => (sample < 20 * 8 ? 0 : assistantSample(sample)),
+    100_000,
+    "silent_provider_return_onset",
+  ],
+  [
+    "a provider return with only sub-threshold variation at its claimed onset",
+    (sample) =>
+      sample < 20 * 8 ? (sample % 2 ? 8 : -8) : assistantSample(sample),
+    50_000,
+    "silent_provider_return_onset",
+  ],
+]) {
+  test(`artifact verification rejects ${name}`, async () => {
+    const { bundle, pins } = example();
+    const [record] = bundle.cases;
+    const { media } = record.execution.observed;
+    media.assistant.wav = artifact(wav(400, sampleAt));
+    media.assistant.silencePpm = silencePpm;
+    record.semanticReviews[0].assistantWavSha256 = media.assistant.wav.sha256;
+    for (const segment of [
+      media.assistantOutput,
+      ...media.confirmationReadbacks,
+    ]) {
+      segment.pcmSha256 = trackPcmDigest(
+        media,
+        "assistant",
+        segment.firstCapturedMs,
+        segment.captureEndedMs,
+      );
+    }
+    resealCases(bundle);
+    assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
+
+test("provider PCM digest must match the claimed slice of the return WAV", async () => {
+  const { bundle, pins } = example();
+  const { media } = bundle.cases[0].execution.observed;
+  media.assistantOutput.pcmSha256 = media.confirmationReadbacks[0].pcmSha256;
+  resealCases(bundle);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "provider_return_pcm_digest_mismatch" },
   );
 });
 

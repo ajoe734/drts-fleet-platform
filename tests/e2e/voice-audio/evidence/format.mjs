@@ -449,6 +449,8 @@ export const observedShape = shape(
           providerSessionIdHash: hash,
           responseIdHash: hash,
           firstCapturedMs: positive,
+          captureEndedMs: positive,
+          pcmSha256: hash,
           echoAssessment: oneOf("checked_non_echo"),
           trace: controlledArtifact,
         }),

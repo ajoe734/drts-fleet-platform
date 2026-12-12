@@ -480,7 +480,8 @@ function validateProvider(observed, durationMs, path) {
       captured.completed &&
       captured.firstAudioMs <= output.firstCapturedMs &&
       sip.answeredMs + media.firstAssistantAudioMs <= output.firstCapturedMs &&
-      output.firstCapturedMs <
+      output.firstCapturedMs < output.captureEndedMs &&
+      output.captureEndedMs <=
         media.assistantCaptureStartedMs + media.assistant.durationMs,
     path,
     "missing_correlated_assistant_audio",
@@ -719,6 +720,13 @@ function validateBusiness(observed, entry, toolTurns, path) {
         media,
         sip,
         path,
+      );
+      check(
+        media.assistantOutput.captureEndedMs <=
+          confirmation.playbackStartedMs ||
+          confirmation.playbackEndedMs <= media.assistantOutput.firstCapturedMs,
+        path,
+        "provider_audio_overlaps_confirmation_readback",
       );
       readbacks.delete(confirmation.playbackIdHash);
       confirms.delete(tool.requestIdHash);

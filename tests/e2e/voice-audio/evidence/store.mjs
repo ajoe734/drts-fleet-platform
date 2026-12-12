@@ -45,25 +45,38 @@ export function verifyArtifactBytes(reference, bytes) {
 
 const samplesPerMs = ASTERISK_WAV_SAMPLE_RATE / 1_000;
 const pcmuSaturation = 32_124;
+const frameBytes = 20 * samplesPerMs * ASTERISK_WAV_SAMPLE_BYTES;
+// Match the live-provider ARI loopback observer's non-silent frame threshold.
+const audibleFrameRms = 0.01;
 
 function pcmStats(pcm) {
   let minimum = Infinity;
   let maximum = -Infinity;
   let silentSamples = 0;
   let clippedSamples = 0;
+  let sum = 0;
+  let sumSquares = 0;
   for (
     let offset = 0;
     offset < pcm.length;
     offset += ASTERISK_WAV_SAMPLE_BYTES
   ) {
     const sample = pcm.readInt16LE(offset);
+    sum += sample;
+    sumSquares += sample * sample;
     minimum = Math.min(minimum, sample);
     maximum = Math.max(maximum, sample);
     if (sample === 0) silentSamples += 1;
     if (Math.abs(sample) >= pcmuSaturation) clippedSamples += 1;
   }
-  // At least one decoded PCMU quantization step of variation.
-  return { audible: maximum - minimum >= 8, silentSamples, clippedSamples };
+  const count = pcm.length / ASTERISK_WAV_SAMPLE_BYTES;
+  const variance = sumSquares / count - (sum / count) ** 2;
+  return {
+    audible: maximum - minimum >= 8,
+    normalizedAcRms: Math.sqrt(Math.max(0, variance)) / 32_768,
+    silentSamples,
+    clippedSamples,
+  };
 }
 
 function verifyTrackWav(bytes, claims) {
@@ -90,6 +103,14 @@ function verifyTrackWav(bytes, claims) {
         `${kind}_pcm_digest_mismatch`,
       );
       check(pcmStats(segment).audible, "artifact", `silent_${kind}_wav`);
+      if (kind === "provider_return") {
+        check(
+          pcmStats(segment.subarray(0, frameBytes)).normalizedAcRms >=
+            audibleFrameRms,
+          "artifact",
+          "silent_provider_return_onset",
+        );
+      }
     }
   }
 }
@@ -106,6 +127,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
     if (record.status !== "pass") continue;
     const { media, confirmations } = record.execution.observed;
     const live = record.evidenceLabel === LIVE;
+    const output = media.assistantOutput;
     const segments = {
       caller: live
         ? confirmations.map((item) => [
@@ -124,6 +146,12 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
           ])
         : [],
     };
+    segments.assistant.push([
+      output.firstCapturedMs,
+      output.captureEndedMs,
+      output.pcmSha256,
+      "provider_return",
+    ]);
     for (const direction of ["caller", "assistant"]) {
       const { wav, durationMs, silencePpm, clippedSamples } = media[direction];
       const claims = trackWavs.get(wav.sha256) ?? [];
