@@ -114,7 +114,8 @@ class RealStagedPackageTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        (cls.work / "negative-results.json").write_text(json.dumps(cls.results, indent=2) + "\n")
+        output = Path(os.environ.get("PBX_NEGATIVE_RESULTS", cls.work / "negative-results.json"))
+        output.write_text(json.dumps(cls.results, indent=2) + "\n")
 
     def inspect(self):
         return verify(self.stage, self.snapshot, self.library_dirs)
