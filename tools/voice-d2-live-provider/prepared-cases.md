@@ -18,11 +18,19 @@ CANDIDATE_SHA="$F4_SHA" CASES=VA-C07,VA-G08,VA-G11 DRY_RUN=true \
 
 ## Hosted operator
 
-The hosted owner must verify a signed or named approval before assigning
-`VOICE_D2_PREPARED_GRANT_BASE64` in the protected dev environment. This is
-base64 of UTF-8 JSON. Retain the original approval privately. Use only synthetic
-scenario data and approval metadata. Keep credentials and personal data out of
-the grant.
+The hosted owner must verify a signed or named approval before configuring the
+grant. Encode the UTF-8 JSON as a single line of Base64. Configure that exact
+string as the `VOICE_D2_PREPARED_GRANT_BASE64` GitHub Actions secret in the
+protected `dev` environment. Put the same bytes in a shared dev Secret Manager
+version and set the `VOICE_D2_PREPARED_GRANT_SECRET_VERSION` environment
+variable to its `name:version` with a positive numeric version. Give the Job
+principal read access to that secret. The workflow validates the Actions secret
+in scoped steps and passes only the pinned reference and a checksum to Cloud
+Run. Before starting the live run, the Job requires the injected payload to
+match the checksum from preflight.
+
+Retain the original approval privately. Use only synthetic scenario data and
+approval metadata. Keep credentials and personal data out of the grant.
 
 | Fields                                                                  | Required values                                                                                                                                                                                                                                                  |
 | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -35,8 +43,9 @@ the grant.
 | G11                                                                     | `g11_geo_sandbox_search_descriptions` = three reviewer-approved sandbox queries keyed by `outward_pickup`, `return_pickup`, and `outward_dropoff`, as specified below.                                                                                           |
 
 For C07, add the `c07_fixture` object described below to the approval receipt.
-Configure only the exact authorized selection and remove its receipt when
-finished. Dispatch one approved selection at a time. Set `TOOL_REF` to the
+Configure the exact authorized selection. After the run, remove the Actions
+secret and retire the dedicated Secret Manager version. Dispatch one approved
+selection at a time. Set `TOOL_REF` to the
 reviewed ref resolving to the approved tool SHA. Hosted dry-run still uses
 cloud infrastructure. Live dispatch is reserved for the separately approved
 hosted task. The same command takes `CASE_IDS=VA-C07`, `CASE_IDS=VA-G08`,

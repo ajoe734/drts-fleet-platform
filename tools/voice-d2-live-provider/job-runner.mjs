@@ -13,6 +13,7 @@ import { parseDispatchInputs } from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
   formatSafeStructuredLog,
+  hashOpaqueId,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "./budget-and-privacy.mjs";
@@ -258,6 +259,13 @@ async function runJob() {
     cases: process.env.CASES,
     dry_run: process.env.DRY_RUN ?? "true",
   });
+  if (
+    inputs.prepared_budget &&
+    hashOpaqueId(process.env.D2_PREPARED_GRANT_BASE64) !==
+      process.env.D2_PREPARED_GRANT_SHA256
+  ) {
+    throw new Error("prepared_grant_digest_mismatch");
+  }
 
   const candidateRoot = process.env.D2_CANDIDATE_ROOT || "/app/candidate";
   const workerEntrypoint =
@@ -369,6 +377,8 @@ async function runJob() {
       const observer = fileURLToPath(
         new URL("./c07-provider-observer.mjs", import.meta.url),
       );
+      const workerEnv = { ...process.env };
+      delete workerEnv.D2_PREPARED_GRANT_BASE64;
       let activeC07Fixture;
       const workerChild = spawn(
         process.execPath,
@@ -376,7 +386,7 @@ async function runJob() {
         {
           stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
           env: {
-            ...process.env,
+            ...workerEnv,
             ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
             NODE_ENV: "production",
             DRTS_ENV: "development",
