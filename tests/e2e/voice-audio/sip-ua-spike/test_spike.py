@@ -9,9 +9,9 @@ from pathlib import Path
 
 from audio import (
     FIRST_HZ, INTERRUPT_HZ, RETURN_HZ, SILENCE, count_tone, make_inputs,
-    pcm_to_ulaw, read_wav, sha256, tone, ulaw_to_pcm, write_wav,
+    pcm_to_ulaw, read_wav, sha256, tone, ulaw_to_pcm, verify_ingress, write_wav,
 )
-from verify_capture import FIELDS, summarize_run, validate_trace
+from verify_capture import FIELDS, inspect_package, summarize_run, validate_trace
 
 CALL_ID = sha256(b"test-dialog")
 
@@ -54,6 +54,16 @@ def trace():
     return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
 
 
+def make_package_fixture(path, *, with_timer):
+    with tarfile.open(path, "w:gz") as archive:
+        raw = b'{"asteriskVersion":"22.12.0"}'
+        manifest = tarfile.TarInfo("opt/drts-pbx/share/drts-build.json")
+        manifest.size = len(raw)
+        archive.addfile(manifest, io.BytesIO(raw))
+        if with_timer:
+            archive.addfile(tarfile.TarInfo("opt/drts-pbx/lib/asterisk/modules/res_timing_timerfd.so"))
+
+
 class AudioTests(unittest.TestCase):
     def test_g711_reference_octets(self):
         self.assertEqual(ulaw_to_pcm(bytes.fromhex("ff7f8000")), bytes.fromhex("000000007c7d8482"))
@@ -64,6 +74,25 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(count_tone(pcm, FIRST_HZ), 1)
         self.assertEqual(count_tone(pcm, RETURN_HZ), 0)
         self.assertEqual(count_tone(SILENCE, FIRST_HZ), 0)
+
+    def test_no_return_requires_first_clip_and_rejects_interruption(self):
+        first = tone(FIRST_HZ) * 7
+        verify_ingress(first + SILENCE, suppress_return=True)
+        with self.assertRaisesRegex(ValueError, "first caller WAV missing"):
+            verify_ingress(SILENCE * 7, suppress_return=True)
+        with self.assertRaisesRegex(ValueError, "unexpected second caller WAV"):
+            verify_ingress(first + tone(INTERRUPT_HZ), suppress_return=True)
+
+
+class PackageTests(unittest.TestCase):
+    def test_pkg_version_alone_cannot_supply_duplex_timing(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "pbx.tar.gz"
+            make_package_fixture(path, with_timer=False)
+            with self.assertRaisesRegex(ValueError, "missing an Asterisk timing module"):
+                inspect_package(path)
+            make_package_fixture(path, with_timer=True)
+            self.assertEqual(json.loads(inspect_package(path))["asteriskVersion"], "22.12.0")
 
 
 class TraceTests(unittest.TestCase):
@@ -133,11 +162,7 @@ class TraceTests(unittest.TestCase):
             pcap = path / "sip-rtp.pcap"
             pcap.write_bytes(b"offline fixture, no packets")
             package = path / "pbx.tar.gz"
-            with tarfile.open(package, "w:gz") as archive:
-                raw = b'{"asteriskVersion":"22.12.0"}'
-                manifest = tarfile.TarInfo("opt/drts-pbx/share/drts-build.json")
-                manifest.size = len(raw)
-                archive.addfile(manifest, io.BytesIO(raw))
+            make_package_fixture(package, with_timer=True)
             with self.assertRaisesRegex(ValueError, "second caller WAV missing"):
                 summarize_run(path, pcap, trace(), "a" * 40, package)
             (path / "pbx-ingress.wav").unlink()

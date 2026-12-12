@@ -99,6 +99,17 @@ def count_tone(pcm, hz):
     return sum(has_tone(frame, hz) for frame in frames(pcm))
 
 
+def verify_ingress(pcm, *, suppress_return=False):
+    if count_tone(pcm, FIRST_HZ) < MIN_MARKERS:
+        raise ValueError("first caller WAV missing from PBX ExternalMedia capture")
+    interrupt_markers = count_tone(pcm, INTERRUPT_HZ)
+    if suppress_return:
+        if interrupt_markers:
+            raise ValueError("unexpected second caller WAV during no-return control")
+    elif interrupt_markers < MIN_MARKERS:
+        raise ValueError("second caller WAV missing from PBX ExternalMedia capture")
+
+
 def make_inputs(directory):
     for name, hz in (("caller-first.wav", FIRST_HZ), ("caller-interrupt.wav", INTERRUPT_HZ)):
         write_wav(directory / name, tone(hz) * CALLER_FRAMES)

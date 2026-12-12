@@ -11,7 +11,7 @@ from pathlib import Path
 
 from audio import (
     CALLER_FRAMES, FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RATE, RETURN_HZ, SAMPLES,
-    count_tone, file_sha256, read_wav, sha256, ulaw_to_pcm, write_wav,
+    count_tone, file_sha256, read_wav, sha256, ulaw_to_pcm, verify_ingress, write_wav,
 )
 
 FIELDS = (
@@ -22,6 +22,8 @@ FIELDS = (
 )
 SIGNAL_OUT = ("15061", "15060")
 SIGNAL_IN = SIGNAL_OUT[::-1]
+PBX_PREFIX = "opt/drts-pbx"
+TIMING_MODULES = {"res_timing_timerfd.so", "res_timing_pthread.so"}
 
 
 class EvidenceError(ValueError):
@@ -31,6 +33,17 @@ class EvidenceError(ValueError):
 def require(condition, reason):
     if not condition:
         raise EvidenceError(reason)
+
+
+def inspect_package(package):
+    with tarfile.open(package, "r:gz") as archive:
+        with archive.extractfile(f"{PBX_PREFIX}/share/drts-build.json") as manifest_file:
+            manifest = manifest_file.read()
+        require(json.loads(manifest)["asteriskVersion"] == "22.12.0", "wrong pinned PBX package version")
+        timing_paths = {f"{PBX_PREFIX}/lib/asterisk/modules/{name}" for name in TIMING_MODULES}
+        require(any(member.isfile() and member.name in timing_paths for member in archive),
+                "PBX package missing an Asterisk timing module for duplex chan_websocket")
+    return manifest
 
 
 def trace_rows(pcap):
@@ -158,23 +171,21 @@ def summarize_run(directory, pcap, rows, candidate, package):
     require(all(re.fullmatch(r"[a-f0-9]{64}", peer[key]) for key in peer_keys),
             "missing PBX correlation hashes")
     sent, returned, trace = validate_trace(rows, ua["call_id_sha256"])
-    with tarfile.open(package, "r:gz") as archive:
-        with archive.extractfile("opt/drts-pbx/share/drts-build.json") as manifest_file:
-            manifest = manifest_file.read()
-    require(json.loads(manifest)["asteriskVersion"] == "22.12.0", "wrong pinned PBX package version")
+    manifest = inspect_package(package)
     sources = {
         "caller-first.wav": (FIRST_HZ, CALLER_FRAMES),
         "caller-interrupt.wav": (INTERRUPT_HZ, CALLER_FRAMES),
         "ua-return.wav": (RETURN_HZ, MIN_MARKERS),
-        "pbx-ingress.wav": (FIRST_HZ, MIN_MARKERS),
     }
     for name, (hz, minimum) in sources.items():
         require(count_tone(read_wav(directory / name), hz) >= minimum, f"missing WAV marker: {name}")
-    require(count_tone(read_wav(directory / "pbx-ingress.wav"), INTERRUPT_HZ) >= MIN_MARKERS,
-            "second caller WAV missing from PBX ExternalMedia capture")
+    try:
+        verify_ingress(read_wav(directory / "pbx-ingress.wav"))
+    except ValueError as error:
+        raise EvidenceError(str(error)) from error
     write_wav(directory / "caller-rtp.wav", sent)
     write_wav(directory / "return-rtp.wav", returned)
-    wav_names = (*sources, "caller-rtp.wav", "return-rtp.wav")
+    wav_names = (*sources, "pbx-ingress.wav", "caller-rtp.wav", "return-rtp.wav")
     return {
         "evidence_class": "sip_pbx_media_spike",
         "candidate_sha": candidate,
@@ -194,9 +205,14 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--candidate-sha", required=True)
     parser.add_argument("--pbx-package", required=True, type=Path)
+    parser.add_argument("--preflight-package-only", action="store_true")
     args = parser.parse_args()
     try:
         require(re.fullmatch(r"[a-f0-9]{40}", args.candidate_sha), "expected the full candidate SHA")
+        if args.preflight_package_only:
+            inspect_package(args.pbx_package)
+            print("Pinned PBX package version and timing module verified")
+            return
         pcap = args.directory / "sip-rtp.pcap"
         require(0 < pcap.stat().st_size <= 50 * 1024 * 1024, "PCAP missing or exceeds 50 MiB")
         summary = summarize_run(args.directory, pcap, trace_rows(pcap), args.candidate_sha, args.pbx_package)

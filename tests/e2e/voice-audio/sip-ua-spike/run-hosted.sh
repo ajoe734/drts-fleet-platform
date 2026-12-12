@@ -26,6 +26,8 @@ fi
 for tool in tcpdump tshark python3; do
   command -v "$tool" >/dev/null
 done
+python3 -B "$script_dir/verify_capture.py" "$run_dir" --candidate-sha "$head" \
+  --pbx-package "$package" --preflight-package-only
 mkdir -m 700 -- "$run_dir"
 
 capture_pid=
@@ -76,10 +78,9 @@ capture_pid=
 grep -q '^0 packets dropped by kernel' "$run_dir/capture.log"
 
 if [[ $mode == no-return ]]; then
-  if (( caller_status == 1 && peer_status == 1 )) &&
-      grep -qx 'duplex media: timeout' "$run_dir/caller.log" &&
-      grep -qx 'PBX ExternalMedia did not receive both caller WAV markers' "$run_dir/peer.log"; then
-    echo "No-return control failed at the expected duplex-media wait."
+  if (( caller_status == 1 && peer_status == 0 )) &&
+      grep -qx 'duplex media: timeout' "$run_dir/caller.log"; then
+    echo "No-return control verified first caller WAV ingress and the expected duplex-media timeout."
     exit 0
   fi
   echo "No-return control failed outside the expected media check." >&2

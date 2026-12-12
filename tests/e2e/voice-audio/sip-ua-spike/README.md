@@ -5,8 +5,16 @@
 
 使用 #3813 的 Asterisk 22.12.0 與雙向錄音補丁，以及
 [#3821 的 release package、來源 lock 和 module manifest](../../../../operations/verification/voice-pbx-release-build/README.md)。
-package 的 ELF 驗證屬 build 證據。[#3832](https://github.com/ajoe734/drts-fleet-platform/pull/3832)
-的淺 checkout 來源核對仍由原任務處理，本模組的重跑步驟從已驗證的 package 開始。
+package 的 ELF 驗證屬 build 證據。已查核的 #3821 archive 缺 Asterisk timing
+module。`chan_websocket` 建立雙向 leg 時必須開啟 timing interface，因此此
+archive 無法直接重跑。Hosted 需使用同一固定來源、含相容 timing module、經
+package owner 驗證的 archive。[#3832](https://github.com/ajoe734/drts-fleet-platform/pull/3832)
+的淺 checkout 來源核對仍由原任務處理。
+
+[Asterisk 22.12.0 的 WebSocket channel driver](https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c#L1689-L1695)
+在配置雙向媒體時開啟 timer。[Timing core](https://github.com/asterisk/asterisk/blob/22.12.0/main/timing.c#L115-L143)
+從載入的 timing interface 開啟 timer。
+
 #3752 的 live provider harness 依目前 `dev` 的 `ari-loopback-leg.mjs` 使用 PBX
 協定模擬，本試驗需要真正啟動同一固定版 Asterisk。
 
@@ -63,12 +71,14 @@ PCM 後排入第二段 WAV。SIPp 可用於 signaling/load，baresip 保留作�
 沒有其他 SIP 傳輸、capture 受控、raw 檔案以 runner 存取規則保留。
 工作 VM 可執行下一節的離線檢查。
 
-1. 使用核准的 #3821 archive 及其 SHA-256 以 read-only 原件解包到 runner 的
+1. 使用核准的固定版 archive 及其 SHA-256 以 read-only 原件解包到 runner 的
    私有 staging。根據 `opt/drts-pbx/share/drts-build.json` 核對 daemon、各 module
-   的 digest 和相容的 library closure。用 #3821 package 內的 binary 與 module
+   的 digest 和相容的 library closure。`res_timing_timerfd.so` 或
+   `res_timing_pthread.so` 必須存在於 archive。用同一份 package 內的 binary 與 module
    路徑配置 Asterisk 的 `asterisk.conf`，config／run／log／spool／DB 目錄指向
    該次私有目錄。只在該 staging 的 module 目錄 autoload。執行後保存
-   `core show version`、`module show` 及 package、manifest digest 供比對。
+   `core show version`、`module show`、成功的 `timing test` 及 package、manifest
+   digest 供比對。
 2. 設定以下測試內容，並以該 runner 的既定操作啟動／停止固定版 PBX。以
    專用短期 ARI credential 置入 mode 0600 的 `ari.conf`，並交給測試程序環境
    `VOICE_SPIKE_ARI_PASSWORD`。以下區塊按檔名分別配置。
@@ -137,11 +147,11 @@ timeout -k 5s 60s "$spike/run-hosted.sh" baseline "$SPIKE_EVIDENCE/baseline" "$P
 timeout -k 5s 60s "$spike/run-hosted.sh" no-return "$SPIKE_EVIDENCE/no-return" "$PBX_PACKAGE"
 ```
 
-5. baseline 要退出 0 並寫 `summary.json`。no-return 控制組須看到 caller
-   在 duplex wait 逾時，以及 peer 缺第二段 caller 音訊；script 確認這兩個
-   明確失敗後退出 0。核對兩次跑完的 PBX channel／bridge 清理，保存 runner
-   job、套件識別、實際工具版本和 capture drops 結果。保留 raw PCAP、WAV 和
-   runner logs 在私有 evidence 位置，只提交 SHA-256、受控 URI 與去識別摘要。
+5. baseline 要退出 0 並寫 `summary.json`。no-return 控制組要求 caller 在
+   duplex wait 逾時，且 peer 成功擷取第一段 caller WAV、第二段音訊未出現、
+   channel 與 bridge 清理完成。核對兩次跑完的 PBX 清理，保存 runner job、
+   套件識別、實際工具版本和 capture drops 結果。保留 raw PCAP、WAV 和 runner
+   logs 在私有 evidence 位置，只提交 SHA-256、受控 URI 與去識別摘要。
 
 ## 離線回歸與驗收
 
@@ -154,5 +164,7 @@ git diff --check
 | 驗收鍵 | 原始碼與觸發情境 | 目前結果 | 未驗項 |
 | --- | --- | --- | --- |
 | `ua_selection_and_contract` | `caller.py` 的 `AudioPort` 和 `Call`，以及固定版上游 UA 盤點。 | `test_spike.py` 檢查合成 WAV、PCMU 與事件順序。版本／API 靜態查核完成。 | 三個 UA 的 hosted 重跑、PJSUA2 實際插話、最終選型和契約凍結。 |
-| `hosted_sip_rtp_trace` | `pbx_peer.py` 的 `bridge_call`，`verify_capture.py` 的 `validate_trace`／`summarize_run`。 | 離線正例驗雙向、序號回繞、重疊及六個 WAV hashes。負例拒絕漏 BYE 200、錯 CSeq/codec、缺包、錯 RTP flow、無回程／靜音、無重疊及 PBX ingress 缺第二段。 | `not_run`，缺本卡 runner 授權、固定 PBX runtime 與已核准的私有 capture 位置。 |
-| `same_sha_review_ci_dev_merge` | 以原 task 的 candidate lifecycle 核對完整 SHA。 | 本機檢查與 hosted CI 分別記錄。 | 同一候選的獨立審查、CI 和 dev merge。 |
+| `hosted_sip_rtp_trace` | `pbx_peer.py` 的 `bridge_call`，`verify_capture.py` 的 `validate_trace`／`summarize_run`。 | 離線正例驗雙向、序號回繞、重疊及六個 WAV hashes。負例拒絕漏 BYE 200、錯 CSeq/codec、缺包、錯 RTP flow、無回程／靜音、無重疊及 PBX ingress 缺第二段。 | `not_run`，缺本卡 runner 授權、具 timing module 的固定 PBX runtime 和已核准的私有 capture 位置。 |
+| `same_sha_review_ci_dev_merge` | `tools/ci/check_test_coverage.py` 的 `covered_targets`／`collected_files` 讀取共用 workflow。 | 既有 CI discovery 未收集本模組 `test_spike.py`，覆蓋檢查退出 1。 | Supervisor 須協調現有 CI owner 把以上離線 suite 接入共用 workflow。獨立審查、CI 和 dev merge 待同一候選。 |
+| 固定 PBX package 缺 timing interface | `inspect_package` 驗證 archive 內的 timing module。 | 版本正確但缺 module 的 archive 會在啟動 capture 之前被拒絕。 | 在授權 runner 核對相容 package 及 `timing test`。 |
+| no-return 控制組也會遇到完全無 ingress | `verify_ingress` 分別檢查第一段 WAV 及第二段 marker。 | 控制組接受第一段、無第二段。無第一段或意外第二段均失敗。 | 在 runner 重跑控制組並核對受控 capture。 |

@@ -14,9 +14,8 @@ from uuid import uuid4
 from websockets.asyncio.client import connect
 
 from audio import (
-    FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RETURN_HZ, SAMPLES,
-    count_tone, frames, has_tone, pcm_to_ulaw, sha256, tone,
-    ulaw_to_pcm, write_wav,
+    FIRST_HZ, RETURN_HZ, SAMPLES, frames, has_tone, pcm_to_ulaw, sha256, tone,
+    ulaw_to_pcm, verify_ingress, write_wav,
 )
 
 APP = "media-spike"
@@ -140,8 +139,7 @@ async def run(directory, suppress_return):
             if errors:
                 raise ValueError("ARI cleanup failed for " + ", ".join(errors))
     pcm = b"".join(captured)
-    if min(count_tone(pcm, hz) for hz in (FIRST_HZ, INTERRUPT_HZ)) < MIN_MARKERS:
-        raise ValueError("PBX ExternalMedia did not receive both caller WAV markers")
+    verify_ingress(pcm, suppress_return=suppress_return)
     write_wav(directory / "pbx-ingress.wav", pcm)
     with (directory / "peer.json").open("x") as result:
         json.dump({
