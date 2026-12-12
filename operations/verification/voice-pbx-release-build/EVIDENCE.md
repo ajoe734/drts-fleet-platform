@@ -1,4 +1,39 @@
-# UV-PBX-LINKED-PACKAGE-20261212 evidence
+# Linked PBX staging package evidence
+
+## UV-PBX-PACKAGE-TIMING-20261213
+
+Incremental evidence is under
+`/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-package-timing-20261213/`.
+The original #3821 artifact is `codex-check-5b/drts-pbx.tar.gz` under the
+linked-package evidence root below. It is 18,532,088 bytes and its SHA-256 is
+`662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22`.
+The preflight uses the actual `inspect_package` and `audio.py` from #3850
+`eb6ae108877cf0b70ed72279f9d9f3ed05114b4e`, exported as small source files.
+
+Asterisk 22.12.0 `channels/chan_websocket.c` opens a timer through
+`ast_timer_open` from `main/timing.c`. The channel's `.requires` names
+`res_http_websocket` and `res_websocket_client`. The timing core needs a
+registered interface. `res/res_timing_timerfd.c` registers that interface and
+uses `timerfd_create`, `timerfd_settime` and `timerfd_gettime`. Its native
+`MODULEINFO` declares `timerfd`, which configure detected in the #3821 build.
+The two original pilot arrays still come from the `6336b2b94982e5adbe4b02c24221d53a7b130d8c`
+Git snapshot. `build.py` selects the Linux backend directly in menuselect and
+expands `.requires` for build dependencies. `verify.py` checks the module's
+presence, metadata and timing imports. `package.py` carries its role and ELF
+digest into the staged archive manifest. An incompatible module build-option
+ABI is rejected by the existing module/daemon check. The pinned archive
+establishes source version for the build. A standalone upstream module's
+build-option checksum describes its ABI.
+
+| Finding or acceptance | Source and change | Previous → current result | Commands and evidence | Remaining verification |
+| --- | --- | --- | --- | --- |
+| `required_timing_module` | `build.py:main`, `verify.py:verify`, `package.py:pack`; Python fixtures and `RealStagedPackageTests` | #3821 verifier accepts original 40-module stage. #3850 rejects its archive for missing timing. Current verifier rejects the old stage for missing `res_timing_timerfd.so` and the fixture rejects a symlink substitute. The native menuselect probe changes only the timerfd selection from disabled to enabled. | `verifier-before.log` / `verifier-before.json` exit 0, `preflight-before.log` and `verifier-previous-stage-rejected.log` exit 1 as expected, `menuselect-probe.log` exit 0. Python discovery exit 0 with 7 fixture tests and 21 staged tests skipped. Vitest wrapper exit 0. | Run the staged suite against a fresh build to exercise timing ELF closure, digest, ABI mismatch and missing timerfd imports. Verify the archive with the #3850 preflight. |
+| `reproducible_stage` | Existing `dependency_profile`, native build and `check.py` comparison with the #3821 lock | Both fresh attempts passed the archive and sysroot fingerprint checks, then each exited 1 before compilation. `gcc-13` and `libgcc-13-dev` are `13.3.0-6ubuntu2~24.04.2`; the lock requires `13.3.0-6ubuntu2~24.04.1`. Available #3821 caches contain no matching compiler toolchain. | `build-{1,2}-driver.log`, `build-exits.txt`, `host-packages.diff`; 3600 s bounded builds with the original inputs and two jobs each. | Supervisor to coordinate a matching offline build environment. Two completed builds, archive comparison and a controlled path/digest for `VOICE-E2E-SIP-UA-SPIKE-001` remain pending. |
+| `review_ci_dev_merge` | #3832 original `cbbd5c1ac8c8b5d47e367017759f753ab8de4af8`; staged timing selection and archive checks operate after source export | `git merge-tree --write-tree` composes the changes; #3832 retains its frozen candidate and independent blocker. | `source-pin-merge-tree.log`; local `check_test_coverage.py` exit 0 with 119 files in `ci-test-discovery.log`. | Fresh staging evidence and candidate handoff to Claude2, then same-SHA hosted CI and `dev` merge. |
+
+`#3850` still needs hosted `timing test` and the duplex SIP/RTP capture.
+
+## UV-PBX-LINKED-PACKAGE-20261212
 
 Owner: Codex (reassigned from Codex2). Reviewer: Claude2. Evidence root on the build machine:
 `/home/lupin/workspace/drts-fleet-platform/.local/voice-pbx-linked-package-20261212`.
