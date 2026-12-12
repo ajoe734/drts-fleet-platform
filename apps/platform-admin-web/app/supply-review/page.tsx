@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import React, { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { usePlatformAdminClient } from "@/lib/admin-client";
 import { useTranslation } from "@/lib/i18n";
+import { usePlatformAdminAuthority } from "@/lib/platform-admin-authority";
 import {
   CanvasBanner,
   CanvasBtn,
@@ -20,6 +21,7 @@ import {
   PSR_SUB_STATUS,
   classifySupplyReviewError,
   getPsrReviewer,
+  isSupplySubmissionOwnedByReviewer,
   mapSubmissionToTypeZh,
   type SupplyQueueRow,
 } from "./supply-review-shared";
@@ -68,8 +70,13 @@ export default function SupplyReviewQueuePage() {
   const { t } = useTranslation();
   const router = useRouter();
   const client = usePlatformAdminClient();
+  const authority = usePlatformAdminAuthority();
 
-  const psrReviewer = getPsrReviewer(t);
+  const currentReviewer = useMemo(
+    () => getPsrReviewer(t, authority.actorId),
+    [t, authority.actorId],
+  );
+  const currentActorId = currentReviewer?.name ?? null;
 
   const [activeTab, setActiveTab] = useState<"pending" | "mine" | "history">(
     "pending",
@@ -115,11 +122,16 @@ export default function SupplyReviewQueuePage() {
               : "realtime";
         const missing =
           typeof sub.missingItemsCount === "number" ? sub.missingItemsCount : 0;
+        const reviewStartedBy =
+          typeof sub.reviewStartedBy === "string" && sub.reviewStartedBy.trim()
+            ? sub.reviewStartedBy.trim()
+            : null;
+        const rawLockedBy =
+          typeof sub.lockedBy === "string" && sub.lockedBy.trim()
+            ? sub.lockedBy.trim()
+            : null;
         const lockedBy =
-          sub.lockedBy ||
-          (sub.reviewStartedBy === psrReviewer.name
-            ? psrReviewer.display
-            : null);
+          rawLockedBy || (sub.status === "in_review" ? reviewStartedBy : null);
 
         return {
           id: sub.submissionId,
@@ -137,6 +149,7 @@ export default function SupplyReviewQueuePage() {
             : "—",
           submittedAt: sub.submittedAt || null,
           missing,
+          reviewStartedBy,
           lockedBy,
           area,
           svc,
@@ -184,13 +197,10 @@ export default function SupplyReviewQueuePage() {
 
   const mineCount = useMemo(
     () =>
-      submissions.filter(
-        (r) =>
-          r.status === "in_review" &&
-          (r.lockedBy === psrReviewer.display ||
-            r.lockedBy === psrReviewer.name),
+      submissions.filter((r) =>
+        isSupplySubmissionOwnedByReviewer(r, currentActorId),
       ).length,
-    [submissions, psrReviewer.display, psrReviewer.name],
+    [submissions, currentActorId],
   );
 
   const filteredSubmissions = useMemo(() => {
@@ -198,12 +208,7 @@ export default function SupplyReviewQueuePage() {
       if (activeTab === "pending" && r.status !== "submitted") return false;
       if (
         activeTab === "mine" &&
-        !(
-          r.status === "in_review" &&
-          (r.lockedBy === psrReviewer.display ||
-            r.lockedBy === psrReviewer.name ||
-            !r.lockedBy)
-        )
+        !isSupplySubmissionOwnedByReviewer(r, currentActorId)
       ) {
         return false;
       }
@@ -275,8 +280,7 @@ export default function SupplyReviewQueuePage() {
     areaFilter,
     missingFilter,
     dateFilter,
-    psrReviewer.display,
-    psrReviewer.name,
+    currentActorId,
   ]);
 
   const columns: CanvasTableColumn<SupplyQueueRow & Record<string, unknown>>[] =
