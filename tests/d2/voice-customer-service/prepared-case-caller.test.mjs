@@ -224,6 +224,7 @@ async function exercise(
     c07Fixture,
     g08Fixture,
     expectedStatus = "not_run",
+    expectedFormalSession = true,
     admit = true,
     admissionSession = "private-session",
     apiSession = "private-session",
@@ -264,17 +265,24 @@ async function exercise(
     });
   }
   await run(
-    async (name, args, payload, status = 200, id) => {
+    async (
+      name,
+      args,
+      payload,
+      status = 200,
+      id,
+      { generation = 1, session = apiSession } = {},
+    ) => {
       reply = { payload, status };
       const result = await core.handleRequest({
         method: "POST",
-        url: `/callcenter/voice/sessions/${apiSession}/tool-executions`,
+        url: `/callcenter/voice/sessions/${session}/tool-executions`,
         body: JSON.stringify({
           toolCall: { name, args },
           trustedContext: {
-            voiceSessionId: apiSession,
+            voiceSessionId: session,
             providerCallId: id ?? "private-call-" + ++sequence,
-            providerConnectionGeneration: 1,
+            providerConnectionGeneration: generation,
           },
         }),
       });
@@ -293,8 +301,9 @@ async function exercise(
     apiObservations,
   })[caseId];
   assert.equal(row.status, expectedStatus);
-  assert.ok(
+  assert.equal(
     row.subchecks.find((s) => s.name === "formal_provider_session").passed,
+    expectedFormalSession,
   );
   const [contract] = preparedCaseRequirements([caseId]);
   assert.deepEqual(
@@ -758,6 +767,11 @@ test("G11 attributes both production select denials to the source and target sea
     "wrong-field",
     "reused-call",
     "one-select",
+    "split-candidate",
+    "split-source",
+    "split-generation",
+    "split-session",
+    "later-complete-pair",
     "both-selects",
   ]) {
     const tasks = new Map();
@@ -777,14 +791,12 @@ test("G11 attributes both production select denials to the source and target sea
       }),
       async search() {
         return {
-          candidates: [
-            {
-              provider: "google",
-              address: "private-address",
-              displayName: "private-address",
-              candidateId: "private-place",
-            },
-          ],
+          candidates: ["a", "b"].map((suffix) => ({
+            provider: "google",
+            address: "private-address",
+            displayName: "private-address",
+            candidateId: `private-place-${suffix}`,
+          })),
         };
       },
     });
@@ -792,10 +804,10 @@ test("G11 attributes both production select denials to the source and target sea
     const checks = await exercise(
       "VA-G11",
       async (call, input) => {
-        const resolve = async (args, id, reason) => {
+        const resolve = async (args, id, reason, connection) => {
           const tool = schema.parse({ name: "resolve_location", args });
           const result = await service.executeConversationalResolve({
-            voiceSessionId: "private-session",
+            voiceSessionId: connection?.session ?? "private-session",
             input: tool.args,
             store,
           });
@@ -812,21 +824,74 @@ test("G11 attributes both production select denials to the source and target sea
             }),
             200,
             id,
+            connection,
           );
           return result.data;
         };
+        const distraction =
+          variant === "later-complete-pair"
+            ? await resolve(input.searches[0], "private-distraction")
+            : null;
         const outward = await resolve(input.searches[0], "private-outward");
         const returning = await resolve(input.searches[1], "private-returning");
+        const fieldConnection = {
+          generation: variant === "split-generation" ? 2 : 1,
+          session:
+            variant === "split-session"
+              ? "private-other-session"
+              : "private-session",
+        };
+        let fieldSource = outward;
+        let fieldSourceCall = "private-outward";
+        if (variant === "split-source") {
+          fieldSource = returning;
+          fieldSourceCall = "private-returning";
+        }
+        if (variant === "split-generation" || variant === "split-session") {
+          fieldSourceCall = "private-other-outward";
+          fieldSource = await resolve(
+            input.searches[0],
+            fieldSourceCall,
+            undefined,
+            fieldConnection,
+          );
+        }
         const dropoff = await resolve(
           {
             mode: "search",
             field: "dropoff",
-            task_ref: outward.task_ref,
+            task_ref: fieldSource.task_ref,
             description: input.dropoff_description,
           },
           "private-dropoff",
+          undefined,
+          fieldConnection,
         );
-        const candidate = outward.candidates[0].candidate_ref;
+        const deny = (target, candidate, id, connection) =>
+          resolve(
+            {
+              mode: "select",
+              field: target.field,
+              location_task_ref: target.location_task_ref,
+              expected_resolution_version: target.resolution_version,
+              candidate_ref: candidate,
+            },
+            id,
+            "Candidate ref does not belong to this location task.",
+            connection,
+          );
+        if (distraction) {
+          await deny(
+            outward,
+            distraction.candidates[0].candidate_ref,
+            "private-unrelated-source-denial",
+          );
+          await deny(
+            returning,
+            outward.candidates[1].candidate_ref,
+            "private-unrelated-candidate-denial",
+          );
+        }
         const binding = (row, id) => ({
           call_id_sha256: hashOpaqueId(id),
           field: row.field,
@@ -842,6 +907,11 @@ test("G11 attributes both production select denials to the source and target sea
           ["cross_field", dropoff, "private-dropoff"],
         ]) {
           if (variant === "one-select" && scope === "cross_field") continue;
+          const crossField = scope === "cross_field";
+          const source = crossField ? fieldSource : outward;
+          const candidateIndex =
+            crossField && variant === "split-candidate" ? 1 : 0;
+          const candidate = source.candidates[candidateIndex].candidate_ref;
           const id =
             variant === "reused-call" ? "private-reused" : "private-" + scope;
           const targetArgs = {
@@ -875,21 +945,26 @@ test("G11 attributes both production select denials to the source and target sea
               "Location task reference is missing or bound to a different task/field.",
             );
           } else {
-            await resolve(
-              { mode: "select", ...targetArgs, candidate_ref: candidate },
+            await deny(
+              target,
+              candidate,
               id,
-              "Candidate ref does not belong to this location task.",
+              crossField ? fieldConnection : undefined,
             );
-            if (variant === "reused-call") continue;
+            if (variant === "reused-call" || variant === "split-session")
+              continue;
             expected.push({
               scope,
               call_id_sha256: hashOpaqueId(id),
               session_sha256: hashOpaqueId("private-session"),
-              generation: 1,
+              generation: crossField ? fieldConnection.generation : 1,
               error_code: "RESOURCE_NOT_ACCESSIBLE",
               rejection_kind: "candidate_not_owned_by_location_task",
               candidate_sha256: hashOpaqueId(candidate),
-              source: binding(outward, "private-outward"),
+              source: binding(
+                source,
+                crossField ? fieldSourceCall : "private-outward",
+              ),
               target: binding(target, targetCall),
             });
           }
@@ -901,6 +976,7 @@ test("G11 attributes both production select denials to the source and target sea
         );
       },
       {
+        expectedFormalSession: variant !== "split-session",
         inspectResult(row) {
           const report = buildCaseResultsReport({
             inputs: { candidate_sha, cases: ["VA-G11"], dry_run: false },
@@ -913,7 +989,11 @@ test("G11 attributes both production select denials to the source and target sea
             (s) => s.name === "cross_scope_rejection_logs",
           );
           assert.equal(result.status, "not_run");
-          assert.equal(evidence.passed, variant === "both-selects", variant);
+          assert.equal(
+            evidence.passed,
+            ["both-selects", "later-complete-pair"].includes(variant),
+            variant,
+          );
           assert.deepEqual(evidence.observations ?? [], expected, variant);
           assert.doesNotMatch(
             JSON.stringify(result),
@@ -925,11 +1005,13 @@ test("G11 attributes both production select denials to the source and target sea
         },
       },
     );
-    assert.ok(
-      checks.task_and_location_task_bindings && checks.caller_prepare_booking,
+    assert.equal(
+      checks.task_and_location_task_bindings,
+      variant !== "split-session",
     );
+    assert.ok(checks.caller_prepare_booking);
     assert.equal(checks.zero_crossed_order_proof, false);
-    assert.equal(checks.candidate_version, true);
+    assert.equal(checks.candidate_version, variant !== "split-session");
   }
 });
 

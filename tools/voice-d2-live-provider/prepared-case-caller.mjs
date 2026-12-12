@@ -283,10 +283,12 @@ function bindingChecks(rows) {
   );
   const bindings = new Set();
   const versioned = new Set();
-  const crossed = new Map();
+  const rejectionGroups = [];
   for (const source of pickups) {
+    const sourceOp = source.operation;
+    // Keep candidates scoped to this exact search call in the single session.
+    const rejectionsByCandidate = new Map();
     for (const target of searches) {
-      const sourceOp = source.operation;
       const targetOp = target.operation;
       if (
         source.generation !== target.generation ||
@@ -304,10 +306,9 @@ function bindingChecks(rows) {
       bindings.add(scope);
       if (!sourceOp.result_version || !targetOp.result_version) continue;
       versioned.add(scope);
-      if (crossed.has(scope)) continue;
       const afterSearches =
         Math.max(rows.indexOf(source), rows.indexOf(target)) + 1;
-      const rejected = rows.slice(afterSearches).find((row) => {
+      const rejections = rows.slice(afterSearches).filter((row) => {
         const op = row.operation;
         return (
           row.generation === target.generation &&
@@ -326,28 +327,39 @@ function bindingChecks(rows) {
           !row.has_receipt
         );
       });
-      if (rejected) {
-        crossed.set(scope, {
+      for (const rejected of rejections) {
+        const candidate = rejected.operation.candidate;
+        const rejectionsByScope =
+          rejectionsByCandidate.get(candidate) ?? new Map();
+        if (rejectionsByScope.has(scope)) continue;
+        rejectionsByScope.set(scope, {
           scope,
           call_id_sha256: rejected.call_id_sha256,
           session_sha256: rejected.session_sha256,
           generation: rejected.generation,
           error_code: rejected.error_code,
           rejection_kind: rejected.operation.rejection_kind,
-          candidate_sha256: rejected.operation.candidate,
+          candidate_sha256: candidate,
           source: locationBinding(source),
           target: locationBinding(target),
         });
+        rejectionsByCandidate.set(candidate, rejectionsByScope);
       }
     }
+    rejectionGroups.push(...rejectionsByCandidate.values());
   }
+  const pair = rejectionGroups.find((group) => group.size === 2);
   return {
     checks: {
       candidate_version: versioned.size === 2,
       task_and_location_task_bindings: bindings.size === 2,
-      cross_scope_rejection_logs: crossed.size === 2,
+      cross_scope_rejection_logs: Boolean(pair),
     },
-    evidence: { cross_scope_rejection_logs: [...crossed.values()] },
+    evidence: {
+      cross_scope_rejection_logs: pair
+        ? [pair.get("cross_trip"), pair.get("cross_field")]
+        : rejectionGroups.flatMap((group) => [...group.values()]),
+    },
   };
 }
 
