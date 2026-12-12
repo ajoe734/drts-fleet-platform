@@ -1,0 +1,139 @@
+import { describe, expect, it } from "vitest";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { ConfirmationEchoReference } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
+
+const frame = 160;
+function signal(length: number, frequency: number, overtone: number) {
+  return pcm16ToMuLaw(
+    Int16Array.from({ length }, (_, i) => {
+      const t = (2 * Math.PI * i) / 8_000;
+      return Math.round(
+        6200 * Math.sin(frequency * t) + 2500 * Math.sin(overtone * t),
+      );
+    }),
+  );
+}
+const prompt = signal(frame * 6, 413, 727);
+const caller = muLawToPcm16(signal(frame, 233, 1123));
+const sent = muLawToPcm16(prompt);
+
+function referenceFor(audio: Uint8Array) {
+  const reference = new ConfirmationEchoReference();
+  for (let i = 0; i < audio.length; i += frame)
+    reference.recordSent(audio.subarray(i, i + frame));
+  return reference;
+}
+
+function replay(start: number, gain: number, size = frame) {
+  // The playback reference and returning leg both traverse the real codec.
+  const pcm = Int16Array.from({ length: size }, (_, i) =>
+    Math.round((sent[start + i] ?? 0) * gain + 42 * Math.sin(i * 0.67)),
+  );
+  return muLawToPcm16(pcm16ToMuLaw(pcm));
+}
+
+describe("per-playback G.711 confirmation echo reference", () => {
+  it("rejects the sent frame and re-encoded attenuated, inverted echoes at every delay phase", () => {
+    const ref = referenceFor(prompt);
+    expect(ref.isLikelyEcho(sent.subarray(0, frame))).toBe(true);
+    for (let offset = 0; offset < frame; offset++) {
+      const start = frame + offset;
+      for (const gain of [0.26, -0.63]) {
+        expect(
+          ref.isLikelyEcho(replay(start, gain)),
+          "sample offset " + offset + " gain " + gain,
+        ).toBe(true);
+      }
+    }
+    expect(ref.isLikelyEcho(replay(31, 0.5, 80))).toBe(true);
+    ref.dispose();
+  });
+
+  it("detects partial echoes across a silence-padded beginning or end", () => {
+    const ref = referenceFor(prompt);
+    for (const start of [-131, -41, sent.length - 68, sent.length - 23])
+      expect(ref.isLikelyEcho(replay(start, -0.5))).toBe(true);
+    ref.dispose();
+  });
+
+  it("keeps unrelated speech including a dominant barge-in over a small residual echo", () => {
+    const ref = referenceFor(prompt);
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    const overlap = caller.map((sample, i) => sample + 0.18 * sent[i]!);
+    expect(ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(overlap)))).toBe(false);
+    ref.dispose();
+  });
+
+  it("does not issue a non-echo decision on missing, malformed, silent or constant audio", () => {
+    for (const sample of [0xff, 0x7f, 0x1e, 0xa3]) {
+      const ref = referenceFor(new Uint8Array(frame).fill(sample));
+      expect(ref.isLikelyEcho(caller)).toBeUndefined();
+      ref.dispose();
+    }
+    const ref = new ConfirmationEchoReference();
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    ref.recordSent(prompt.subarray(0, frame));
+    for (const n of [0, 1, 79, 161, 320])
+      expect(ref.isLikelyEcho(new Int16Array(n).fill(5000))).toBeUndefined();
+    for (const level of [0, 3000, -3000])
+      expect(
+        ref.isLikelyEcho(new Int16Array(frame).fill(level)),
+      ).toBeUndefined();
+    ref.recordSent(new Uint8Array(120));
+    ref.recordSent(prompt.subarray(0, frame));
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+  });
+
+  it("owns its samples, isolates readbacks and never exposes raw audio through object fields", () => {
+    const mutable = prompt.slice(0, frame);
+    const first = referenceFor(mutable);
+    const second = referenceFor(pcm16ToMuLaw(caller));
+    mutable.fill(0xff);
+    expect(first.isLikelyEcho(sent.subarray(0, frame))).toBe(true);
+    expect(first.isLikelyEcho(caller)).toBe(false);
+    expect(second.isLikelyEcho(caller)).toBe(true);
+    expect(JSON.stringify(first)).toBe("{}");
+    expect(Object.getOwnPropertyNames(first)).toEqual([]);
+    first.dispose();
+    first.dispose();
+    first.recordSent(prompt.subarray(0, frame));
+    expect(first.isLikelyEcho(caller)).toBeUndefined();
+    expect(second.isLikelyEcho(caller)).toBe(true);
+    second.dispose();
+  });
+
+  it("never treats a missing index or exhausted comparison budget as proof of independent speech", () => {
+    const impulse = new Int16Array(frame);
+    impulse[2] = 10000;
+    const sparse = referenceFor(pcm16ToMuLaw(impulse));
+    expect(sparse.isLikelyEcho(caller)).toBeUndefined();
+    sparse.dispose();
+
+    const alternating = pcm16ToMuLaw(
+      Int16Array.from({ length: frame }, (_, i) => (i % 2 ? -6500 : 6500)),
+    );
+    const repeated = new ConfirmationEchoReference();
+    for (let i = 0; i < 220; i++) repeated.recordSent(alternating);
+    // The same short anchor occurs thousands of times. No full frame
+    // matches and the bounded search cannot exclude every such position.
+    const ambiguous = caller.slice();
+    ambiguous.set(muLawToPcm16(alternating).subarray(0, 61));
+    expect(repeated.isLikelyEcho(ambiguous)).toBeUndefined();
+    repeated.dispose();
+  });
+
+  it("retains early speech for a full 30s playback and retires the entire reference on overflow", () => {
+    const ref = referenceFor(prompt);
+    const silence = new Uint8Array(frame).fill(0xff);
+    for (let i = prompt.length; i < 30 * 8000; i += frame)
+      ref.recordSent(silence);
+    expect(ref.isLikelyEcho(replay(277, -0.45))).toBe(true);
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    ref.recordSent(silence);
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
+  });
+});

@@ -84,6 +84,9 @@ function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   view.setUint16(34, 16, true);
   writeAscii(36, "data");
   view.setUint32(40, dataBytes, true);
+  for (let i = 0; i < sampleCount; i++) {
+    view.setInt16(44 + 2 * i, 6000 * Math.sin((2 * Math.PI * i) / 20), true);
+  }
   return new Uint8Array(buf);
 }
 
@@ -91,7 +94,8 @@ function makeSpeechMuLawFrame(amplitude = 14_000): Uint8Array {
   // Valid non-zero G.711 mu-law samples above VAD RMS threshold so local speech onset fires.
   const frame = new Uint8Array(160);
   const byte = amplitude > 8_000 ? 0x1e : 0x5f;
-  frame.fill(byte);
+  for (let i = 0; i < frame.length; i++)
+    frame[i] = i % 34 < 17 ? byte : byte ^ 0x80;
   return frame;
 }
 
@@ -399,7 +403,10 @@ function createRealConfirmationStack() {
     confirmationService,
     getSessionState: () => sessionState,
     recordCallerSpeech: () => {
-      sessionState = { ...sessionState, inputEpoch: sessionState.inputEpoch + 1 };
+      sessionState = {
+        ...sessionState,
+        inputEpoch: sessionState.inputEpoch + 1,
+      };
     },
     getProposal: () => proposal,
     getConfirmations: () => confirmations,
