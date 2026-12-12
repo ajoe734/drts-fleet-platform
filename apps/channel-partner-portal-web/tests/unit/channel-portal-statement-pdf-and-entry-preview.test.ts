@@ -347,16 +347,23 @@ describe("CHANNEL-PORTAL-STATEMENT-PDF-AND-ENTRY-PREVIEW-20261209", () => {
       );
 
       const html = await renderStatementDetailPage();
-      expect(html).toContain(
-        `/control-plane-proxy/partner/referral/statements/2026-06/artifact`,
-      );
+      const csvLink = html.match(
+        /<a\b[^>]* data-drt-operation="channel-statement-download"[^>]*>/,
+      )?.[0];
+      const pdfLink = html.match(
+        /<a\b[^>]* data-drt-operation="channel-statement-download-pdf"[^>]*>/,
+      )?.[0];
+      const artifactPath =
+        "/control-plane-proxy/partner/referral/statements/2026-06/artifact";
+      expect(csvLink).toContain(`href="${artifactPath}"`);
+      expect(pdfLink).toContain(`href="${artifactPath}?format=pdf"`);
+      expect(csvLink).not.toMatch(/\sdownload(?:[=>\s])/);
+      expect(pdfLink).not.toMatch(/\sdownload(?:[=>\s])/);
       expect(html).toContain(t("referral.statements.downloadArtifact", "zh"));
-      expect(html).toContain(
-        "/control-plane-proxy/partner/referral/statements/2026-06/artifact?format=pdf",
-      );
       expect(html).toContain(t("referral.statements.downloadPdf", "zh"));
       statement.lines = [];
       const empty = await renderStatementDetailPage();
+      expect(empty).toContain('data-drt-operation="channel-statement-download"');
       expect(empty).not.toContain("channel-statement-download-pdf");
       vi.stubGlobal(
         "fetch",

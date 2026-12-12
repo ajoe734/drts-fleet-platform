@@ -25,9 +25,19 @@ export default async function ReferralStatementDetailPage({
   const detail = await loadReferralStatementDetail(period);
   const statement = detail.statement;
   const artifactPath = `/control-plane-proxy/partner/referral/statements/${encodeURIComponent(period)}/artifact`;
-  const formats = statement?.lines.length
-    ? (["csv", "pdf"] as const)
-    : (["csv"] as const);
+  const downloadStyle = {
+    alignItems: "center",
+    background: theme.accent,
+    border: `1px solid ${theme.accent}`,
+    borderRadius: 6,
+    color: "#fff",
+    display: "inline-flex",
+    fontSize: 12,
+    fontWeight: 600,
+    height: 28,
+    padding: "5px 10px",
+    textDecoration: "none",
+  };
   const statusTone =
     statement?.status === "paid"
       ? "success"
@@ -44,41 +54,22 @@ export default async function ReferralStatementDetailPage({
         actions={
           statement && detail.source === "live" ? (
             <span style={{ display: "inline-flex", gap: 8 }}>
-              {formats.map((format) => (
+              <a
+                href={artifactPath}
+                data-drt-operation="channel-statement-download"
+                style={downloadStyle}
+              >
+                {t("referral.statements.downloadArtifact", locale)}
+              </a>
+              {statement.lines.length > 0 && (
                 <a
-                  key={format}
-                  href={
-                    format === "pdf"
-                      ? `${artifactPath}?format=pdf`
-                      : artifactPath
-                  }
-                  data-drt-operation={
-                    format === "pdf"
-                      ? "channel-statement-download-pdf"
-                      : "channel-statement-download"
-                  }
-                  style={{
-                    alignItems: "center",
-                    background: theme.accent,
-                    border: `1px solid ${theme.accent}`,
-                    borderRadius: 6,
-                    color: "#fff",
-                    display: "inline-flex",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    height: 28,
-                    padding: "5px 10px",
-                    textDecoration: "none",
-                  }}
+                  href={`${artifactPath}?format=pdf`}
+                  data-drt-operation="channel-statement-download-pdf"
+                  style={downloadStyle}
                 >
-                  {t(
-                    format === "pdf"
-                      ? "referral.statements.downloadPdf"
-                      : "referral.statements.downloadArtifact",
-                    locale,
-                  )}
+                  {t("referral.statements.downloadPdf", locale)}
                 </a>
-              ))}
+              )}
             </span>
           ) : undefined
         }
