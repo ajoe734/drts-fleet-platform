@@ -56,7 +56,7 @@ const hasPriorCandidateHistory = hasCommit(PRIOR_CANDIDATE_SHA);
 
 let localeCookieValue: string | undefined;
 
-function createLoader() {
+function createLoader(overrides: Record<string, unknown> = {}) {
   const cache = new Map<string, unknown>();
   const Passthrough = () => null;
   const Link = (props: any) => props.children ?? null;
@@ -99,6 +99,7 @@ function createLoader() {
     "./case-reply-composer": { CaseReplyComposer: Passthrough },
     "../case-response-action": { CaseResponseAction: Passthrough },
     "../case-export-action": { CaseExportAction: Passthrough },
+    ...overrides,
   };
   function load<T>(target: string): T {
     const file = [target, `${target}.ts`, `${target}.tsx`].find((path) =>
@@ -338,6 +339,75 @@ describe("cases/access-states page switches locale via the real page + t()", () 
 });
 
 describe("host-access-state card switches locale via the real component + t()", () => {
+  const listHostVehicles = vi.fn();
+  const loadWithHostGateway = createLoader({
+    "./host-auth.server": {
+      getServerHostClient: async () => ({ client: { listHostVehicles } }),
+    },
+  });
+  const { loadHostVehicleDetail } = loadWithHostGateway<
+    typeof import("../../app/host/lib/host-data.server")
+  >(resolve(appRoot, "app/host/lib/host-data.server.ts"));
+
+  async function readHostVehicleFailure(locale: "en" | "zh") {
+    localeCookieValue = locale;
+    const result = await loadHostVehicleDetail("veh-unit-404");
+    if (result.ok) throw new Error("Expected host vehicle lookup to fail");
+    const card = await HostAccessStateCard({
+      theme: {} as any,
+      state: result.accessState,
+      detail: result.error,
+    });
+    return { result, copy: textOf(card) };
+  }
+
+  it.each([
+    ["en", "This vehicle could not be found, or does not belong to you."],
+    ["zh", "找不到此車輛，或該車輛不屬於您名下。"],
+  ] as const)(
+    "%s locale shows the scoped 404 guidance for an empty owned-vehicle list",
+    async (locale, guidance) => {
+      listHostVehicles.mockResolvedValueOnce({
+        items: [],
+        pageInfo: { page: 1, pageSize: 100, totalItems: 0, totalPages: 1 },
+      });
+
+      const { result, copy } = await readHostVehicleFailure(locale);
+
+      expect(result.accessState).toBe("vehicle_not_found");
+      expect(copy).toContain("HOST_VEHICLE_NOT_FOUND (404)");
+      expect(copy).toContain(guidance);
+      expect(copy).not.toContain(result.error);
+    },
+  );
+
+  it.each([
+    ["en", "Please try again later."],
+    ["zh", "請稍後重試。"],
+  ] as const)(
+    "%s locale shows retry guidance for host network and API failures",
+    async (locale, guidance) => {
+      listHostVehicles
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockRejectedValueOnce({
+          code: "HTTP_503",
+          statusCode: 503,
+          apiMessage: "Upstream gateway unavailable",
+        });
+
+      const network = await readHostVehicleFailure(locale);
+      const api = await readHostVehicleFailure(locale);
+
+      expect(network.result.accessState).toBe("fetch_failed");
+      expect(network.copy).toContain(guidance);
+      expect.soft(network.copy).not.toContain("Failed to fetch");
+      expect(api.result.accessState).toBe("fetch_failed");
+      expect(api.copy).toContain(guidance);
+      expect(api.copy).toContain("HTTP_503");
+      expect(api.copy).not.toContain("Upstream gateway unavailable");
+    },
+  );
+
   it.each(["en", "zh"] as const)(
     "%s locale renders the vehicle-not-found copy in that language",
     async (locale) => {

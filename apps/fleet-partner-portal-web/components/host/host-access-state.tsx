@@ -53,6 +53,12 @@ export async function HostAccessStateCard({
 }) {
   const locale = await getServerLocale();
   const copy = buildCopy(locale)[state];
+  // Access states already display their contract codes in the card title.
+  // Keep a coded read failure recognizable while using localized guidance.
+  const errorCode =
+    state === "fetch_failed"
+      ? detail?.match(/^([A-Z][A-Z0-9_]+)(?=: |$)/)?.[1]
+      : undefined;
   return (
     <CanvasCard theme={theme} title={copy.cardTitle}>
       <CanvasEmptyState
@@ -60,13 +66,13 @@ export async function HostAccessStateCard({
         tone={state === "fetch_failed" ? "warn" : "neutral"}
         title={copy.title}
         body={
-          detail ? (
+          errorCode ? (
             <>
               {copy.body}
               <div
                 style={{ marginTop: 6, color: theme.textDim, fontSize: 11 }}
               >
-                {detail}
+                {errorCode}
               </div>
             </>
           ) : (
