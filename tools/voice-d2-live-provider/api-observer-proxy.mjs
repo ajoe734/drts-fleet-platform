@@ -378,6 +378,7 @@ export function createApiObserverCore({
   let activeFaultProfile = faultProfile;
   let activeOnBeforeDelayed = onBeforeDelayedResponse;
   let activeG08Fixture = null;
+  let activeC07Fixture = null;
   let inFlightCount = 0;
   const idleWaiters = new Set();
 
@@ -398,6 +399,7 @@ export function createApiObserverCore({
     const requestFaultProfile = activeFaultProfile;
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
     const requestG08Fixture = activeG08Fixture;
+    const requestC07Fixture = activeC07Fixture;
     const startedAt = Date.now();
 
     try {
@@ -505,19 +507,23 @@ export function createApiObserverCore({
                 : {}),
             };
 
-      if (
-        requestCaseId === "VA-G08" &&
-        requestG08Fixture &&
-        (obs.kind === "pbx_admission" || obs.operation)
-      ) {
+      const fixture =
+        requestCaseId === "VA-C07"
+          ? requestC07Fixture
+          : requestCaseId === "VA-G08"
+            ? requestG08Fixture
+            : null;
+      if (fixture && (obs.kind === "pbx_admission" || obs.operation)) {
         try {
-          const evidence = await requestG08Fixture.observe({
+          const evidence = await fixture.observe({
             observation: obs,
             requestBodyText: reqBodyText,
             responseBodyText: resBytes.toString("utf8"),
             startedAt,
           });
-          if (evidence) obs.g08_readback = evidence;
+          if (evidence)
+            obs[requestCaseId === "VA-C07" ? "c07_readback" : "g08_readback"] =
+              evidence;
         } catch {
           // Keep the upstream response intact and the fixture unverified.
         }
@@ -562,6 +568,7 @@ export function createApiObserverCore({
         faultProfile: nextFaultProfile = null,
         onBeforeDelayedResponse: nextHook = null,
         g08Fixture = null,
+        c07Fixture = null,
       } = {},
     ) {
       activeCaseId =
@@ -569,6 +576,7 @@ export function createApiObserverCore({
       activeFaultProfile = nextFaultProfile;
       activeOnBeforeDelayed = nextHook;
       activeG08Fixture = g08Fixture;
+      activeC07Fixture = c07Fixture;
     },
     getActiveCase: () => activeCaseId,
     async waitForIdle(timeoutMs = 5_000) {

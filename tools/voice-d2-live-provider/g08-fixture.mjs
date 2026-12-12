@@ -55,6 +55,10 @@ const readback = `
 `;
 
 export function hostedG08Query() {
+  return hostedPgFixtureQuery("voice_d2_g08", serviceFile);
+}
+
+export function hostedPgFixtureQuery(service, serviceFile) {
   if (!existsSync(serviceFile)) return null;
   return (sql, bindings = {}) =>
     new Promise((resolve, reject) => {
@@ -74,7 +78,7 @@ export function hostedG08Query() {
         {
           env: {
             PATH: process.env.PATH,
-            PGSERVICE: "voice_d2_g08",
+            PGSERVICE: service,
             PGSERVICEFILE: serviceFile,
             PGCONNECT_TIMEOUT: "2",
             PGOPTIONS: "-c statement_timeout=2000",
@@ -87,7 +91,7 @@ export function hostedG08Query() {
             if (error) throw error;
             resolve(stdout.trim() ? JSON.parse(stdout) : null);
           } catch {
-            reject(new Error("g08_fixture_database_unavailable"));
+            reject(new Error("fixture_database_unavailable"));
           }
         },
       );

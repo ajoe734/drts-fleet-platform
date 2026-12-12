@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
 import { preparedUtterance } from "./prepared-case-caller.mjs";
 import {
@@ -364,30 +365,46 @@ async function runJob() {
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
-      const workerChild = spawn(process.execPath, [workerEntrypoint], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          NODE_ENV: "production",
-          DRTS_ENV: "development",
-          VOICE_MEDIA_PORT: String(workerPort),
-          VOICE_API_BASE_URL: apiProxy.baseUrl,
-          VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
-          VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
-          VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
-          VOICE_PBX_ARI_USERNAME: ariUser,
-          VOICE_PBX_ARI_PASSWORD: ariPass,
-          VOICE_PBX_STASIS_APP_NAME: stasisAppName,
-          VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpoint,
-          VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
-          VOICE_NATIVE_ROUTE_ENABLED: "true",
-          VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
-          VOICE_NATIVE_PROVIDER: provider,
+      const c07Selected = inputs.cases.includes("VA-C07");
+      const observer = fileURLToPath(
+        new URL("./c07-provider-observer.cjs", import.meta.url),
+      );
+      let activeC07Fixture;
+      const workerChild = spawn(
+        process.execPath,
+        [...(c07Selected ? ["--require", observer] : []), workerEntrypoint],
+        {
+          stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
+          env: {
+            ...process.env,
+            ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
+            NODE_ENV: "production",
+            DRTS_ENV: "development",
+            VOICE_MEDIA_PORT: String(workerPort),
+            VOICE_API_BASE_URL: apiProxy.baseUrl,
+            VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
+            VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
+            VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
+            VOICE_PBX_ARI_USERNAME: ariUser,
+            VOICE_PBX_ARI_PASSWORD: ariPass,
+            VOICE_PBX_STASIS_APP_NAME: stasisAppName,
+            VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpoint,
+            VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+            VOICE_NATIVE_ROUTE_ENABLED: "true",
+            VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+            VOICE_NATIVE_PROVIDER: provider,
+          },
         },
-      });
+      );
       // Never leak raw child stdout/stderr to Cloud Logging.
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
+      if (c07Selected) {
+        workerChild.on("message", (row) => {
+          const observation = activeC07Fixture?.projectProviderRejection(row);
+          if (observation) bridge.onProviderSchemaRejection(observation);
+        });
+      }
 
       try {
         // Wait for worker /health 200 and ARI WS attach.
@@ -459,13 +476,28 @@ async function runJob() {
             const prepared = preparedUtterance(
               caseId,
               grant?.geo_sandbox_search_description,
+              grant?.c07_fixture,
             );
             const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
+            const c07Fixture =
+              caseId === "VA-C07"
+                ? await openC07Fixture({
+                    query: hostedC07Query(),
+                    inputs: grant.c07_fixture,
+                    dnis: syntheticDnis,
+                    account: carrierEndpoint,
+                  }).catch(() => null)
+                : null;
             const g08Query = caseId === "VA-G08" ? hostedG08Query() : null;
             const g08Ready =
               caseId !== "VA-G08" ||
               (await g08Query?.("SELECT 1;").catch(() => null)) === 1;
-            if (!utterance || !ttsToken || !g08Ready) {
+            if (
+              !utterance ||
+              !ttsToken ||
+              !g08Ready ||
+              (caseId === "VA-C07" && !c07Fixture)
+            ) {
               fixtureStatus[caseId] = "fixture_unavailable";
               bridge.endCase(caseId);
               continue;
@@ -566,24 +598,30 @@ async function runJob() {
             apiProxy.setActiveCase(caseId, {
               faultProfile,
               g08Fixture,
+              c07Fixture,
               onBeforeDelayedResponse:
                 caseId === "VA-R05" ? triggerBargeInOnce : null,
             });
+            activeC07Fixture = c07Fixture;
 
             const mediaConnected = new Promise((resolve, reject) => {
-              const timer = setTimeout(
-                () => reject(new Error("media_ws_timeout")),
-                15_000,
-              );
-              ariServer.core.once("media_ws_connected", ({ connectionId }) => {
+              const onConnected = ({ connectionId, sessionId }) => {
+                if (c07Fixture && !c07Fixture.acceptsMedia(sessionId)) return;
                 clearTimeout(timer);
+                ariServer.core.off("media_ws_connected", onConnected);
                 resolve(connectionId);
-              });
+              };
+              const timer = setTimeout(() => {
+                ariServer.core.off("media_ws_connected", onConnected);
+                reject(new Error("media_ws_timeout"));
+              }, 15_000);
+              ariServer.core.on("media_ws_connected", onConnected);
             });
 
             const { channelId } = ariServer.core.triggerSyntheticInboundCall({
               dnis: syntheticDnis,
               ani: `synthetic-${caseId.toLowerCase()}`,
+              fixtureChannelId: c07Fixture?.channelId,
             });
             g08Fixture?.bindChannel(channelId);
 
@@ -652,6 +690,7 @@ async function runJob() {
               ariServer.core.hangupSyntheticCall(channelId);
               await apiProxy.waitForIdle(2_000);
               apiProxy.setActiveCase(null);
+              activeC07Fixture = null;
               bridge.onSessionClosed({ caseId });
               bridge.endCase(caseId);
             }

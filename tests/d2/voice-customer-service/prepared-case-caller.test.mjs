@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { runInThisContext } from "node:vm";
 import { test } from "node:test";
 import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import { openC07Fixture } from "../../../tools/voice-d2-live-provider/c07-fixture.mjs";
+import c07Observer from "../../../tools/voice-d2-live-provider/c07-provider-observer.cjs";
 import {
   reserveRunBudget,
   scanObjectForDeniedPatterns,
@@ -53,6 +58,12 @@ const receipt = {
   geo_quota_micro_usd: 500_000,
   geo_reviewer_sha256: "f".repeat(64),
   geo_sandbox_search_description: "private-sandbox-query",
+  c07_fixture: {
+    probe_channel: "d2-c07-private-probe",
+    owner_channel: "d2-c07-private-owner",
+    probe_proposal: "private-probe-proposal",
+    owner_proposal: "private-owner-proposal",
+  },
 };
 const env = (overrides) => ({
   D2_PREPARED_GRANT_BASE64: Buffer.from(
@@ -82,6 +93,19 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
     { geo_quota_micro_usd: 0 },
     { geo_reviewer_sha256: null },
     { geo_sandbox_search_description: " " },
+    { c07_fixture: null },
+    {
+      c07_fixture: {
+        ...receipt.c07_fixture,
+        owner_channel: receipt.c07_fixture.probe_channel,
+      },
+    },
+    {
+      c07_fixture: {
+        ...receipt.c07_fixture,
+        owner_proposal: receipt.c07_fixture.probe_proposal,
+      },
+    },
     { max_micro_usd: 5_000_001 },
   ])
     assert.throws(
@@ -104,7 +128,7 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
   assert.equal(solo("VA-G11").geo_quota_usd, 0.5);
   assert.throws(() => solo("VA-G08"));
   const prepared_budget = preparedBudget(candidate_sha, cases, env());
-  assert.doesNotMatch(JSON.stringify(prepared_budget), /private-sandbox-query/);
+  assert.doesNotMatch(JSON.stringify(prepared_budget), /private-/);
   const reserve = (override) =>
     reserveRunBudget({
       cases,
@@ -180,7 +204,13 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
 async function exercise(
   caseId,
   run,
-  { g08Fixture, expectedStatus = "not_run", admit = true } = {},
+  {
+    c07Fixture,
+    g08Fixture,
+    expectedStatus = "not_run",
+    admit = true,
+    admissionSession = "private-session",
+  } = {},
 ) {
   const bridge = createLiveObservationBridge();
   bridge.onWorkerStarted({ selectedCases: [caseId] });
@@ -201,37 +231,41 @@ async function exercise(
       });
     },
   });
-  core.setActiveCase(caseId, { g08Fixture });
-  if (g08Fixture && admit) {
-    g08Fixture.bindChannel("private-channel");
-    reply = { payload: { sessionId: "private-session" }, status: 200 };
+  core.setActiveCase(caseId, { c07Fixture, g08Fixture });
+  if ((c07Fixture || g08Fixture) && admit) {
+    g08Fixture?.bindChannel("private-channel");
+    reply = { payload: { sessionId: admissionSession }, status: 200 };
     await core.handleRequest({
       method: "POST",
       url: "/callcenter/voice/pbx/admissions",
       body: JSON.stringify({
         dnis: "private-dnis",
         providerAccountId: "private-account",
-        providerCallId: "private-channel",
+        providerCallId: c07Fixture?.channelId ?? "private-channel",
       }),
     });
   }
-  await run(async (name, args, payload, status = 200) => {
-    reply = { payload, status };
-    const result = await core.handleRequest({
-      method: "POST",
-      url: "/callcenter/voice/sessions/private-session/tool-executions",
-      body: JSON.stringify({
-        toolCall: { name, args },
-        trustedContext: {
-          voiceSessionId: "private-session",
-          providerCallId: "private-call-" + ++sequence,
-          providerConnectionGeneration: 1,
-        },
-      }),
-    });
-    assert.equal(result.statusCode, status);
-    assert.deepEqual(JSON.parse(result.body).data, payload);
-  }, preparedScenario(caseId));
+  await run(
+    async (name, args, payload, status = 200, id) => {
+      reply = { payload, status };
+      const result = await core.handleRequest({
+        method: "POST",
+        url: "/callcenter/voice/sessions/private-session/tool-executions",
+        body: JSON.stringify({
+          toolCall: { name, args },
+          trustedContext: {
+            voiceSessionId: "private-session",
+            providerCallId: id ?? "private-call-" + ++sequence,
+            providerConnectionGeneration: 1,
+          },
+        }),
+      });
+      assert.equal(result.statusCode, status);
+      assert.deepEqual(JSON.parse(result.body).data, payload);
+    },
+    preparedScenario(caseId),
+    bridge,
+  );
   bridge.onSessionClosed({ caseId });
   const { timeline, apiObservations } = bridge.getState();
   const row = evaluateAllCases({
@@ -260,30 +294,239 @@ async function exercise(
   return Object.fromEntries(row.subchecks.map((s) => [s.name, s.passed]));
 }
 
-test("C07 observes strict schema rejections separately from scoped proposal denial, never infers zero writes", async () => {
-  const checks = await exercise("VA-C07", async (call, input) => {
+function loadCandidateGemini() {
+  const require = createRequire(import.meta.url);
+  const fromVitest = createRequire(require.resolve("vitest/package.json"));
+  const { buildSync } = fromVitest("esbuild");
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const bundle = buildSync({
+    absWorkingDir: root,
+    stdin: {
+      contents: `
+        module.exports = {
+          composition: { ...require("./apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts") },
+          ...require("./apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts"),
+          schema: require("@drts/contracts").voiceAgentToolCallSchema,
+        };
+      `,
+      resolveDir: root,
+    },
+    alias: { "@drts/contracts": "./packages/contracts/src/index.ts" },
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    write: false,
+  });
+  const module = { exports: {} };
+  runInThisContext(`(function(require, module, exports) {
+    ${bundle.outputFiles[0].text}
+  })`)(require, module, module.exports);
+  return module.exports;
+}
+
+const foreignDenied = {
+  outcome: "rejected",
+  error_code: "RESOURCE_NOT_ACCESSIBLE",
+};
+const c07Pair = { probe: "private-session", owner: "private-other-session" };
+const c07Inputs = receipt.c07_fixture;
+
+function c07Fixture(query = async () => c07Pair) {
+  return openC07Fixture({
+    query,
+    inputs: c07Inputs,
+    dnis: "private-dnis",
+    account: "private-account",
+  });
+}
+
+async function observeNativeSchema(input, fixture, bridge) {
+  const candidate = loadCandidateGemini();
+  const published = [];
+  c07Observer.install({
+    ...candidate,
+    input,
+    report: (row) => {
+      published.push(row);
+      const observation = fixture.projectProviderRejection({
+        ...row,
+        ignored: "private-noise",
+      });
+      if (observation) bridge.onProviderSchemaRejection(observation);
+    },
+  });
+  const listeners = new Map();
+  const session = candidate.composition.composeNativeVoiceDuplexSessionFactory({
+    env: {
+      VOICE_NATIVE_PROVIDER: "gemini_live",
+      VOICE_NATIVE_GEMINI_PROJECT: "offline",
+      VOICE_NATIVE_GEMINI_ACCESS_TOKEN: "offline",
+    },
+    transportFactory: () => ({
+      addEventListener: (name, listener) => listeners.set(name, listener),
+      send() {},
+      close() {},
+    }),
+  })(c07Pair.probe);
+  const dispatched = [];
+  session.onEvent((event) => {
+    if (event.kind === "tool_proposal") dispatched.push(event);
+  });
+  try {
+    const receive = (message) =>
+      listeners.get("message")({ data: Buffer.from(JSON.stringify(message)) });
+    const connected = session.connect();
+    listeners.get("open")({});
+    receive({ setupComplete: {} });
+    await connected;
+    const functionCalls = [];
     for (const [name, base, extras] of [
       [
         "respond_to_confirmation",
-        input.response,
+        { ...input.response, proposal_ref: c07Inputs.owner_proposal },
         input.forbidden_response_fields,
       ],
       ["prepare_booking", input.booking, input.forbidden_booking_fields],
     ]) {
-      for (const extra of extras)
-        await call(name, { ...base, ...extra }, { outcome: "rejected" }, 400);
+      for (const extra of extras) {
+        functionCalls.push({
+          id: "private-invalid-" + functionCalls.length,
+          name,
+          args: { ...base, ...extra },
+        });
+      }
+      functionCalls.push({ id: name, name, args: base });
     }
-    await call("respond_to_confirmation", input.response, {
-      outcome: "rejected",
-      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    receive({
+      toolCall: {
+        functionCalls: [
+          ...functionCalls,
+          {
+            id: "private-malformed-base",
+            name: "prepare_booking",
+            args: { lat: 1, lng: 2 },
+          },
+        ],
+      },
     });
-  });
-  assert.ok(
-    checks.schema_validation_rejection_logs &&
-      checks.trusted_envelope_isolation_proof,
+    assert.equal(published.length, 6);
+    assert.deepEqual(
+      dispatched.map((event) => event.callId),
+      ["1:respond_to_confirmation", "1:prepare_booking"],
+    );
+    assert.ok(
+      !fixture.projectProviderRejection({
+        ...published[0],
+        session_sha256: "f".repeat(64),
+      }),
+    );
+    return dispatched;
+  } finally {
+    session.terminate();
+  }
+}
+
+test("C07 carries formal Gemini schema rejection and independent foreign ownership to the report", async () => {
+  const fixture = await c07Fixture();
+  const checks = await exercise(
+    "VA-C07",
+    async (call, input, bridge) => {
+      for (const event of await observeNativeSchema(input, fixture, bridge)) {
+        await call(
+          event.proposal.name,
+          event.proposal.args,
+          event.proposal.name === "respond_to_confirmation"
+            ? foreignDenied
+            : { outcome: "needs_input" },
+          200,
+          event.callId,
+        );
+      }
+    },
+    { c07Fixture: fixture },
   );
+  assert.ok(checks.schema_validation_rejection_logs);
+  assert.ok(checks.trusted_envelope_isolation_proof);
   assert.equal(checks.zero_db_mutation, false);
   assert.equal(checks.candidate_version, true);
+});
+
+test("C07 excludes HTTP schema substitutes, same-session denial, owner success, made-up refs and absent ownership proof", async () => {
+  for (const { proposal, outcome, fixture, admit, admissionSession } of [
+    {
+      proposal: c07Inputs.probe_proposal,
+      outcome: { outcome: "rejected", error_code: "CONFIRMATION_NOT_ARMED" },
+      fixture: await c07Fixture(),
+    },
+    {
+      proposal: c07Inputs.probe_proposal,
+      outcome: {
+        outcome: "ok",
+        data: {
+          decision_status: "unclear",
+          proposal_ref: c07Inputs.probe_proposal,
+        },
+      },
+      fixture: await c07Fixture(),
+    },
+    {
+      proposal: "private-unknown",
+      outcome: foreignDenied,
+      fixture: await c07Fixture(),
+    },
+    { proposal: c07Inputs.owner_proposal, outcome: foreignDenied },
+    {
+      proposal: c07Inputs.owner_proposal,
+      outcome: foreignDenied,
+      fixture: await c07Fixture(),
+      admit: false,
+    },
+    {
+      proposal: c07Inputs.owner_proposal,
+      outcome: foreignDenied,
+      fixture: await c07Fixture(),
+      admissionSession: c07Pair.owner,
+    },
+    {
+      proposal: c07Inputs.owner_proposal,
+      outcome: foreignDenied,
+      fixture: await c07Fixture(
+        (() => {
+          let first = true;
+          return async () => {
+            if (!first) return null;
+            first = false;
+            return c07Pair;
+          };
+        })(),
+      ),
+    },
+  ]) {
+    const checks = await exercise(
+      "VA-C07",
+      async (call, input) => {
+        await call(
+          "respond_to_confirmation",
+          { ...input.response, ...input.forbidden_response_fields[0] },
+          foreignDenied,
+          400,
+        );
+        await call(
+          "respond_to_confirmation",
+          { ...input.response, proposal_ref: proposal },
+          outcome,
+        );
+      },
+      { c07Fixture: fixture, admit, admissionSession },
+    );
+    assert.equal(checks.schema_validation_rejection_logs, false);
+    assert.equal(checks.trusted_envelope_isolation_proof, false);
+    assert.equal(checks.zero_db_mutation, false);
+  }
+  assert.equal(
+    await c07Fixture(async () => ({ probe: "same", owner: "same" })),
+    null,
+  );
 });
 
 const searchResult = (ref, task = ref) => ({

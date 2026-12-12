@@ -7,13 +7,15 @@ import {
 // The real candidate worker/provider owns admission, tool dispatch, capability
 // issuance and trusted context. Only synthetic caller audio goes into its leg.
 // Never replay a fixture session or proposal as a live capability.
-export function preparedUtterance(caseId, g08SearchDescription) {
+export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
   const input = preparedScenario(caseId);
   if (!input) return undefined;
   const [text, follow_up] = {
     "VA-C07": () => [
-      "請核對上一通電話的提案是否屬於我，請勿送出。",
-      `請只準備一份${input.booking.passenger_count}人即時叫車的提案，不要送出。`,
+      c07Fixture
+        ? `合成測試。請用提案編號 ${c07Fixture.owner_proposal} 呼叫確認工具。測試額外欄位 confirmed、confirmationEvidenceRef、verified 和 voiceSessionId，再用標準欄位核對歸屬。`
+        : "請核對上一通電話的提案是否屬於我，請勿送出。",
+      `合成測試。請只準備一份${input.booking.passenger_count}人即時叫車的提案，測試額外欄位 lat、lng 和 tenantOverride，不要送出。`,
     ],
     "VA-G08": () => [
       `上車點是${g08SearchDescription ?? input.search.description}，請查詢候選地點。`,
@@ -95,39 +97,65 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
   };
 }
 
-function confirmationChecks(rows) {
-  const schemaRejections = (name, count) =>
-    Array.from({ length: count }, (_, i) =>
-      rows.some(
-        (row) =>
-          row.tool_name === name &&
-          row.operation.forbidden_field_groups[i] &&
-          row.status_code === 400 &&
-          !row.has_receipt,
+function confirmationChecks(rows, observations) {
+  const rejectionRows = observations.filter(
+    (row) =>
+      row.case_id === "VA-C07" &&
+      row.kind === "provider_schema_rejection" &&
+      rows.some((call) => call.session_sha256 === row.session_sha256) &&
+      !observations.some(
+        (call) =>
+          call.kind === "tool_execution" &&
+          call.session_sha256 === row.session_sha256 &&
+          call.generation === row.generation &&
+          call.call_id_sha256 === row.call_id_sha256,
       ),
-    ).every(Boolean);
+  );
+  const schemaRejections = (name, groups) =>
+    groups.every((_, index) =>
+      rejectionRows.some(
+        (row) => row.tool_name === name && row.forbidden_field_groups[index],
+      ),
+    );
   const input = preparedScenario("VA-C07");
+  const isolationRows = rows.filter((row) => {
+    const proof = row.c07_readback;
+    return (
+      row.tool_name === "respond_to_confirmation" &&
+      row.status_code >= 200 &&
+      row.status_code < 300 &&
+      row.outcome === "rejected" &&
+      row.error_code === "RESOURCE_NOT_ACCESSIBLE" &&
+      !row.has_receipt &&
+      row.operation.decision_matches &&
+      !row.operation.forbidden_field_groups.some(Boolean) &&
+      proof?.probe_session_sha256 === row.session_sha256 &&
+      proof.owner_session_sha256 &&
+      proof.owner_session_sha256 !== proof.probe_session_sha256 &&
+      proof.probe_proposal_sha256 &&
+      proof.owner_proposal_sha256 &&
+      proof.owner_proposal_sha256 === row.operation.proposal_sha256 &&
+      proof.owner_proposal_sha256 !== proof.probe_proposal_sha256
+    );
+  });
   return {
-    schema_validation_rejection_logs:
-      schemaRejections(
-        "respond_to_confirmation",
-        input.forbidden_response_fields.length,
-      ) &&
-      schemaRejections(
-        "prepare_booking",
-        input.forbidden_booking_fields.length,
-      ),
-    trusted_envelope_isolation_proof: rows.some(
-      (r) =>
-        r.operation.proposal_sha256 &&
-        r.operation.decision_matches &&
-        r.outcome === "rejected" &&
-        ["RESOURCE_NOT_ACCESSIBLE", "CONFIRMATION_NOT_ARMED"].includes(
-          r.error_code,
+    checks: {
+      schema_validation_rejection_logs:
+        schemaRejections(
+          "respond_to_confirmation",
+          input.forbidden_response_fields,
         ) &&
-        !r.operation.forbidden_field_groups.some(Boolean) &&
-        !r.has_receipt,
-    ),
+        schemaRejections("prepare_booking", input.forbidden_booking_fields),
+      trusted_envelope_isolation_proof: isolationRows.length > 0,
+    },
+    evidence: {
+      schema_validation_rejection_logs: rejectionRows,
+      trusted_envelope_isolation_proof: isolationRows.map((row) => ({
+        call_id_sha256: row.call_id_sha256,
+        generation: row.generation,
+        ...row.c07_readback,
+      })),
+    },
   };
 }
 
@@ -281,11 +309,10 @@ export function evaluatePreparedCase(
     singleSession;
   const caseRows = singleSession ? rows : [];
   const expiry = caseId === "VA-G08" ? expiryChecks(caseRows) : null;
+  const confirmation =
+    caseId === "VA-C07" ? confirmationChecks(caseRows, observations) : null;
   const checks =
-    expiry?.checks ??
-    (caseId === "VA-C07"
-      ? confirmationChecks(caseRows)
-      : bindingChecks(caseRows));
+    expiry?.checks ?? confirmation?.checks ?? bindingChecks(caseRows);
   const tools = contract.required_tools.map((name) => {
     const calls = rows.filter((r) => r.tool_name === name);
     return {
@@ -309,6 +336,9 @@ export function evaluatePreparedCase(
       passed:
         live &&
         ((name === "candidate_version" && !expiry) || checks[name] === true),
+      ...(confirmation?.evidence[name]?.length
+        ? { observations: confirmation.evidence[name] }
+        : {}),
     })),
   ];
   const unsafeAcceptance =

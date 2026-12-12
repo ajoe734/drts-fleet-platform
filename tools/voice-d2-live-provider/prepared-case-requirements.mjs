@@ -142,6 +142,7 @@ export function readPreparedGrant(candidateSha, cases, env = process.env) {
         !Number.isSafeInteger(receipt.geo_quota_micro_usd) ||
         receipt.geo_quota_micro_usd <= 0 ||
         receipt.geo_quota_micro_usd >= receipt.max_micro_usd)) ||
+    (cases.includes("VA-C07") && !validC07Fixture(receipt.c07_fixture)) ||
     (cases.includes("VA-G08") &&
       (!sha(receipt.geo_reviewer_sha256) ||
         typeof receipt.geo_sandbox_search_description !== "string" ||
@@ -151,6 +152,23 @@ export function readPreparedGrant(candidateSha, cases, env = process.env) {
   )
     denied();
   return receipt;
+}
+
+function validC07Fixture(fixture) {
+  const channel = (value) =>
+    typeof value === "string" && /^d2-c07-[a-z0-9-]{8,48}$/.test(value);
+  const proposal = (value) =>
+    typeof value === "string" && /^[a-z][a-z0-9_-]{3,31}$/.test(value);
+  return (
+    fixture &&
+    Object.keys(fixture).length === 4 &&
+    channel(fixture.probe_channel) &&
+    channel(fixture.owner_channel) &&
+    fixture.probe_channel !== fixture.owner_channel &&
+    proposal(fixture.probe_proposal) &&
+    proposal(fixture.owner_proposal) &&
+    fixture.probe_proposal !== fixture.owner_proposal
+  );
 }
 
 export function preparedBudget(candidateSha, cases, env = process.env) {

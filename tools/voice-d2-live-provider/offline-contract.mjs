@@ -112,6 +112,7 @@ const EVENT_TYPES = new Set([
   "arguments_complete",
   "tool_dispatched",
   "api_response_received",
+  "provider_schema_rejected",
   "tool_result_sent",
   "operation_accepted",
   "terminal_receipt_observed",
