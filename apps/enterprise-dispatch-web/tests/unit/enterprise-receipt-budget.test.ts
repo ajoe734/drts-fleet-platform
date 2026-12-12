@@ -132,18 +132,29 @@ async function renderReview(
   costCenter = costCenterCode,
   signedIn = true,
   costCenterLabel = costCenter,
+  vehicle?: "sedan" | "van",
 ) {
   const loadUi = loadBookingPage("en", signedIn);
   const { default: ReviewBookingPage } = loadUi<
     typeof import("@/app/bookings/review/page")
   >(resolve(appRoot, "app/bookings/review/page.tsx"));
+  const { LanguageProvider } = loadUi<typeof import("@/lib/i18n")>(
+    resolve(appRoot, "lib/i18n.tsx"),
+  );
   return renderToStaticMarkup(
-    await ReviewBookingPage({
-      searchParams: Promise.resolve({
-        cc: costCenter,
-        ccLabel: costCenterLabel,
-      }),
-    }),
+    React.createElement(
+      LanguageProvider,
+      {
+        defaultLocale: "en",
+        children: await ReviewBookingPage({
+          searchParams: Promise.resolve({
+            cc: costCenter,
+            ccLabel: costCenterLabel,
+            vehicle,
+          }),
+        }),
+      },
+    ),
   );
 }
 
@@ -161,6 +172,29 @@ afterEach(() => {
 });
 
 describe("enterprise booking review and history", () => {
+  it.each(["sedan", "van"] as const)(
+    "does not promise an approval outcome or quota impact when a %s has no authoritative quote",
+    async (vehicle) => {
+      mockEnterpriseApi();
+      const html = await renderReview(
+        costCenterCode,
+        true,
+        "Engineering",
+        vehicle,
+      );
+
+      expect(html).toContain("5,246.75");
+      expect(html).toContain("Fare estimate unavailable");
+      expect(html).toContain("Quota impact unavailable");
+      expect(html).toContain("Approval preview unavailable");
+      expect(html).toContain('data-testid="enterprise-booking-submit"');
+      expect(html).toContain("Submit booking");
+      expect(html).not.toContain("Submit for Approval");
+      expect(html).not.toContain("Reserves 1 ride this trip");
+      expect(html).not.toContain("NT$ 1,500");
+    },
+  );
+
   it("reads the selected cost center's current-period balance with the verified session", async () => {
     const requests = mockEnterpriseApi();
     const html = await renderReview();

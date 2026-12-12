@@ -19,7 +19,7 @@ import { EntParty, EntRoute } from "../../../components/ent-screen-bits";
 import { EntPageHead } from "../../../components/enterprise-shell";
 import {
   formatDefaultPlacard,
-  getEnterpriseBookingPreview,
+  formatReservationWindowLabel,
   getVehicleLabelFromDraft,
   isEnterpriseDraftComplete,
   parseEnterpriseBookingDraft,
@@ -146,7 +146,6 @@ export default async function ReviewBookingPage({
     costCenterBalance = tr("review.quota.unavailable");
   }
 
-  const preview = getEnterpriseBookingPreview(draft, locale);
   const vehicleLabel = getVehicleLabelFromDraft(draft, locale);
   const airportParts = [draft.flight.trim(), draft.terminal.trim()].filter(
     Boolean,
@@ -262,41 +261,23 @@ export default async function ReviewBookingPage({
             <ERow
               t={t}
               k={tr("new.check.fare")}
-              v={preview.estimatedFareLabel}
-              mono
+              v={tr("review.preview.fareUnavailable")}
             />
             <ERow
               t={t}
               k={tr("review.approval.quotaImpact")}
-              v={preview.quotaImpactLabel}
+              v={tr("review.preview.quotaUnavailable")}
             />
             <ERow
               t={t}
               k={tr("new.policy.approval")}
               v={
-                <EPill
-                  t={t}
-                  tone={preview.approvalRequired ? "warn" : "success"}
-                  dot
-                >
-                  {preview.approvalLabel}
+                <EPill t={t} tone="warn" dot>
+                  {tr("review.preview.approvalUnavailable")}
                 </EPill>
               }
               last
             />
-            <div style={{ marginTop: 12 }}>
-              <EBanner
-                t={t}
-                tone={preview.bannerTone}
-                icon={preview.approvalRequired ? "shield" : "check"}
-                title={
-                  preview.approvalRequired
-                    ? tr("review.banner.title")
-                    : tr("new.check.title")
-                }
-                body={preview.bannerBody}
-              />
-            </div>
           </ECard>
 
           <ECard
@@ -380,7 +361,7 @@ export default async function ReviewBookingPage({
               t={t}
               from={draft.pickup}
               to={draft.dropoff}
-              win={preview.reservationWindowLabel}
+              win={formatReservationWindowLabel(draft)}
               airportLabel={airportLabel}
             />
             <div style={{ marginTop: 16 }}>
@@ -449,7 +430,6 @@ export default async function ReviewBookingPage({
               <BookingSubmitButton
                 draft={draft}
                 locale={locale}
-                approvalRequired={preview.approvalRequired}
                 {...(verifiedTenantId ? { tenantId: verifiedTenantId } : {})}
                 {...(bookingId ? { bookingId } : {})}
               />
@@ -465,17 +445,11 @@ export default async function ReviewBookingPage({
                 title={timeValidation.errorMessage}
               >
                 <EBtnContent icon="check">
-                  {preview.approvalRequired
-                    ? resolveCopyByLocale(
-                        locale,
-                        "送出並送審（時間無效）",
-                        "Submit for Approval (Invalid Time)",
-                      )
-                    : resolveCopyByLocale(
-                        locale,
-                        "確認送出（時間無效）",
-                        "Confirm and Submit (Invalid Time)",
-                      )}
+                  {resolveCopyByLocale(
+                    locale,
+                    "確認送出（時間無效）",
+                    "Confirm and Submit (Invalid Time)",
+                  )}
                 </EBtnContent>
               </button>
             )}
