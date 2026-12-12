@@ -2055,12 +2055,28 @@ export class OwnedMobilityService
       "dropoff",
       directory,
     );
-    const passenger = this.resolveTenantPassengerProfile(
+    const resolvedPassenger = this.resolveTenantPassengerProfile(
       tenantId,
       command.passengerId ?? null,
       command.passenger,
       directory,
     );
+    // PARTNER-BOOKING-CANCEL-20261209 (R4): the card-embed/travel/insurance
+    // booking BFF never supplies command.passenger.passengerId, so without
+    // this the order has no durable owner and assertPartnerOrderIdentityAsync
+    // cannot tell this passenger's booking apart from any other referral
+    // passenger sharing the same entry/program/tenant. The verified identity
+    // (never the browser-supplied command body) is the only trustworthy
+    // source for that binding.
+    const passenger =
+      !resolvedPassenger.passengerId &&
+      identity?.realm === "partner" &&
+      identity.actorType === "referral_passenger"
+        ? {
+            ...resolvedPassenger,
+            passengerId: identity.drtsPassengerId ?? identity.actorId ?? null,
+          }
+        : resolvedPassenger;
 
     const now = new Date().toISOString();
     const orderId = randomUUID();
@@ -5612,6 +5628,70 @@ export class OwnedMobilityService
       requestId,
     );
     return this.mapOrderToBooking(cancelled);
+  }
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209: `partner/bookings` only exposed
+   * create/list/get; this gives the partner ingress the same cancel path
+   * `tenant/bookings` already has, plus the partner-ownership check so a
+   * partner identity cannot cancel another partner's booking.
+   *
+   * The ownership check runs unconditionally, before the idempotency key is
+   * ever consulted, so an idempotency key cannot be used to replay a cancel
+   * against a booking the presented identity does not own. When an
+   * `Idempotency-Key` is presented, the same key/actor/path/payload (03
+   * API error contracts §3.2.6) replays the original result instead of
+   * re-running `cancelOwnedOrder`, so a lost-response retry does not hit the
+   * already-cancelled 409 for a booking the caller never actually heard
+   * back about.
+   */
+  async cancelPartnerBooking(
+    tenantId: string,
+    bookingId: string,
+    command: CancelOwnedOrderCommand,
+    identity: BootstrapRequestIdentity | null | undefined,
+    requestId?: string,
+    idempotencyKeyHeader?: string,
+  ): Promise<BookingRecord> {
+    this.assertNonBlank(tenantId, "tenantId");
+    await this.resolvePersistedTenantBooking(tenantId, bookingId, identity);
+    const order = this.requireBookingOrder(bookingId, tenantId);
+    this.assertPartnerCancelOwnership(identity, order);
+    const resolvedKey = idempotencyKeyHeader?.trim() || undefined;
+    if (!resolvedKey) {
+      const cancelled = await this.cancelOwnedOrder(
+        order.orderId,
+        command,
+        requestId,
+      );
+      return this.mapOrderToBooking(cancelled);
+    }
+
+    const idempotencyService = this.getIdempotencyService();
+    // IdempotencyRepository indexes scope/key; actorId metadata alone does
+    // not isolate an authorized partner key from the owning passenger.
+    const result = await idempotencyService.execute<BookingRecord>({
+      scope: `partner_bookings:cancel:${order.orderId}:${identity?.actorId ?? ""}`,
+      idempotencyKey: resolvedKey,
+      tenantId,
+      actorId: identity?.actorId ?? null,
+      requestPath: `/partner/bookings/${bookingId}/cancel`,
+      required: false,
+      payload: {
+        tenantId,
+        bookingId,
+        reason: command.reason ?? null,
+      },
+      execute: async () => {
+        const cancelled = await this.cancelOwnedOrder(
+          order.orderId,
+          command,
+          requestId,
+        );
+        return { data: this.mapOrderToBooking(cancelled), statusCode: 200 };
+      },
+    });
+    return result.data;
   }
 
   applyManualFareOverride(
@@ -18086,6 +18166,39 @@ export class OwnedMobilityService
     }
 
     if (mismatch) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "PARTNER_SCOPE_MISMATCH",
+        "Partner API key or referral passenger cannot access resources of another entry, tenant, or passenger.",
+      );
+    }
+  }
+
+  /**
+   * PARTNER-BOOKING-CANCEL-20261209 (R4): assertPartnerOrderIdentityAsync only
+   * compares the passenger subject when *both* the identity and the order
+   * carry a passengerId, so an order with no recorded owner (every order
+   * created before the create-time stamp above, or by any other path that
+   * never set passenger.passengerId) passes that check for any
+   * referral_passenger sharing the same entry/program/tenant -- letting one
+   * passenger cancel another passenger's booking. Cancel is destructive, so
+   * an owner-less order fails closed here instead of trusting partner/entry
+   * scope alone; a partner_api_key identity (the partner's own backend
+   * credential, not a single end-user) is unaffected.
+   */
+  private assertPartnerCancelOwnership(
+    identity: BootstrapRequestIdentity | null | undefined,
+    order: OwnedOrderRecord,
+  ) {
+    if (
+      !identity ||
+      identity.realm !== "partner" ||
+      identity.actorType !== "referral_passenger"
+    ) {
+      return;
+    }
+    const passengerId = identity.drtsPassengerId ?? identity.actorId;
+    if (!passengerId || order.passenger?.passengerId !== passengerId) {
       throw new ApiRequestError(
         HttpStatus.FORBIDDEN,
         "PARTNER_SCOPE_MISMATCH",
