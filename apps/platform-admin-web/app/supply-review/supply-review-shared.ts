@@ -24,12 +24,42 @@ export const PSR_REVIEWER: SupplyReviewActor = {
   role: "platform_supply_reviewer",
 };
 
-export function getPsrReviewer(t?: TranslateFn): SupplyReviewActor {
+export function getPsrReviewer(
+  t?: TranslateFn,
+  actorId?: string | null,
+): SupplyReviewActor {
+  const normalizedActorId = actorId?.trim();
+  if (normalizedActorId) {
+    return {
+      name: normalizedActorId,
+      display: normalizedActorId,
+      role: "platform_supply_reviewer",
+    };
+  }
   return {
     name: "LP",
     display: t ? t("supplyReview.reviewerDisplay") : "林佩璇",
     role: "platform_supply_reviewer",
   };
+}
+
+export function isSupplySubmissionOwnedByReviewer(
+  row: Pick<SupplyQueueRow, "status" | "lockedBy" | "reviewStartedBy">,
+  actorId?: string | null,
+): boolean {
+  if (row.status !== "in_review") {
+    return false;
+  }
+  const normalizedActorId = actorId?.trim();
+  if (!normalizedActorId) {
+    return false;
+  }
+  const starter = row.reviewStartedBy?.trim();
+  if (starter) {
+    return starter === normalizedActorId;
+  }
+  const lockOwner = row.lockedBy?.trim();
+  return Boolean(lockOwner && lockOwner === normalizedActorId);
 }
 
 export interface StatusMeta {
@@ -86,6 +116,7 @@ export interface SupplyQueueRow {
   at: string;
   submittedAt: string | null;
   missing: number;
+  reviewStartedBy?: string | null;
   lockedBy: string | null;
   area: string;
   svc: string;
