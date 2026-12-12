@@ -16,6 +16,7 @@ import sys
 import time
 import traceback
 from collections.abc import Iterable
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from adapters import build_adapter
+from adapters.codex import PREFLIGHT_PREFIX, note_startup_failure, preflight
 from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
@@ -188,6 +190,9 @@ from control_plane.usecases.chair_review_policy import (
 )
 from common import (
     AI_GUIDE_PATH,
+    DEFAULT_CONFIG_PATH,
+    LOCAL_CONFIG_PATH,
+    resolve_path,
     ROOT as CANONICAL_ROOT,
     ROTATION_FALLBACK_SLOT,
     ROTATION_PRIMARY_SLOT,
@@ -2120,7 +2125,9 @@ def extract_prompt_text(command: list[str]) -> str | None:
         index = command.index("-p")
         if index + 1 < len(command):
             return str(command[index + 1])
-    if len(command) >= 2 and command[0] == "codex" and command[1] == "exec":
+    if len(command) >= 5 and command[1] == "--ask-for-approval" and command[3] == "exec":
+        return str(command[-1])
+    if len(command) >= 2 and Path(command[0]).name == "codex" and command[1] == "exec":
         return str(command[-1])
     return None
 
@@ -2420,6 +2427,13 @@ def start_worker_for_request(
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
     result = adapter.deliver(request)
     if not result.ok:
+        if (result.error or "").startswith(PREFLIGHT_PREFIX):
+            record = queue_status(state, event_id_for_log) if event_id_for_log else {}
+            if record.get("blocked_reason") != result.error:
+                write_activity_log(config, {"type": "worker_dispatch_deferred", "task_id": request.task_id,
+                                            "provider": request.provider, "queue_event_id": event_id_for_log,
+                                            "message": result.error})
+            return False, result.error, None
         write_activity_log(
             config,
             {
@@ -2502,6 +2516,12 @@ def start_worker_for_request(
         },
     )
     return True, worker_run_id, result.as_dict()
+
+
+def defer_codex_dispatch(record: dict[str, Any], reason: str) -> None:
+    retry_at = datetime.now(timezone.utc) + timedelta(seconds=60)
+    record.update(status="waiting_capacity", error=reason, blocked_reason=reason,
+                  next_retry_at=retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"))
 
 
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
@@ -2591,6 +2611,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
+            if (outcome or "").startswith(PREFLIGHT_PREFIX):
+                defer_codex_dispatch(record, outcome)
+                changed = True
+                continue
             deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
@@ -5041,7 +5065,7 @@ def retry_due_workers(
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
         else:
-            if str(outcome or "").startswith("resource_admission:"):
+            if str(outcome or "").startswith(("resource_admission:", PREFLIGHT_PREFIX)):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
@@ -5182,6 +5206,26 @@ def handle_worker_failure_signal(
 ) -> tuple[bool, bool]:
     """Apply a detected provider failure and report (handled, changed)."""
     failure_reason = failure_signal.reason
+    if failure_signal.source == "codex_startup":
+        if live:
+            return False, False
+        metadata = worker.get("metadata") or {}
+        note_startup_failure(metadata, failure_reason)
+        reason = (f"{PREFLIGHT_PREFIX} CLI {metadata.get('codex_version', 'unknown')} "
+                  f"{failure_reason} (model {metadata.get('codex_model') or 'default'})")
+        worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
+                      last_event_at=utc_now(), last_evidence_ref=record_worker_evidence(config, worker, reason))
+        event_id = worker.get("queue_event_id")
+        if event_id:
+            record = queue_status(state, event_id)
+            if (record.get("status") not in {"completed", "failed"}
+                    and not any(other.get("queue_event_id") == event_id and is_active_worker(other)
+                                for other in state.get("workers", {}).values())):
+                defer_codex_dispatch(record, reason)
+        write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
+                                    "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
+                                    "queue_event_id": event_id, "message": reason})
+        return True, True
     failure = classify_worker_failure(config, worker, failure_reason)
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
         return False, False
@@ -5990,6 +6034,9 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
         return False
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     for event_id, record in queue_events.items():
+        if record.get("status") == "waiting_capacity" and str(record.get("blocked_reason")).startswith(PREFLIGHT_PREFIX):
+            # A previous, interrupted attempt cannot close the deferred event.
+            continue
         workers = [worker for worker in state.get("workers", {}).values() if worker.get("queue_event_id") == event_id]
         if not workers:
             continue
@@ -9807,10 +9854,91 @@ def run_once(
     return result.changed
 
 
+def _config_revision(paths: tuple[Path, ...]) -> tuple:
+    result = []
+    for path in paths:
+        try:
+            info = path.stat()
+            result.append((info.st_ino, info.st_mtime_ns, info.st_size))
+        except OSError:
+            result.append(None)
+    return tuple(result)
+
+
+def _validate_model_reload(current: dict, candidate: dict) -> list[str]:
+    # Build the only permitted diff from the trusted running configuration.
+    # Never execute a new binary, change accounts or alter permissions on reload.
+    expected = deepcopy(current)
+    changed = []
+    for name, provider in expected.get("providers", {}).items():
+        if provider.get("delivery_mode") != "codex" or not isinstance(provider.get("codex"), dict):
+            continue
+        settings = candidate["providers"][name]["codex"]
+        model = settings.get("model")
+        if model != provider["codex"].get("model"):
+            if not isinstance(model, str) or not model.strip() or model != model.strip():
+                raise ValueError("invalid model")
+            provider["codex"]["model"] = model
+            changed.append(name)
+    # Dict equality alone treats 1 as True and 0 as False.
+    if json.dumps(expected, sort_keys=True) != json.dumps(candidate, sort_keys=True):
+        raise RuntimeError("restart required")
+    for name in changed:
+        settings = expected["providers"][name]["codex"]
+        _, _, _, error = preflight(settings, settings["model"], config_path(current, "status_file").parent)
+        if error:
+            raise ValueError(error)
+    return changed
+
+
+class ModelReload:
+    """Watch the same two inputs as load_config, only between supervisor ticks."""
+
+    def __init__(self, config_file: str | None):
+        self.config_file = config_file
+        self.paths = (resolve_path(config_file) or DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH)
+        self.applied = self.observed = _config_revision(self.paths)
+        self.retry_at = 0.0
+        self.last_error = ""
+
+    def poll(self, current: dict) -> dict:
+        revision = _config_revision(self.paths)
+        if revision != self.observed:
+            self.observed, self.retry_at, self.last_error = revision, 0.0, ""
+            return current  # require two stable observations across ticks
+        if revision == self.applied or time.monotonic() < self.retry_at:
+            return current
+        error = ""
+        try:
+            if any(old and not new for old, new in zip(self.applied, revision)):
+                raise ValueError("missing configuration")
+            candidate = load_config(self.config_file, strict_document=True)
+            changed = _validate_model_reload(current, candidate)
+            if revision != _config_revision(self.paths):
+                return current
+        except RecursionError:
+            error = "Invalid or incomplete configuration."
+        except RuntimeError:
+            error = "Change outside Codex model settings requires supervisor restart."
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            error = str(exc) if str(exc).startswith(PREFLIGHT_PREFIX) else "Invalid or incomplete configuration."
+        if error:
+            self.retry_at = time.monotonic() + 60
+            if error != self.last_error:
+                console_log(f"Keeping current configuration. {error}", quiet=False)
+                self.last_error = error
+            return current
+        self.applied = revision
+        if changed:
+            console_log(f"Reloaded Codex models for future workers on {', '.join(changed)}.", quiet=False)
+        return candidate
+
+
 def main() -> int:
     global SUPERVISOR_LOG_QUIET
     args = parse_args()
     SUPERVISOR_LOG_QUIET = args.quiet
+    reload_models = ModelReload(args.config)
     config = load_config(args.config)
     manage_pid_file = not args.once
     if manage_pid_file:
@@ -9869,6 +9997,7 @@ def main() -> int:
             return 0
         while True:
             time.sleep(poll_interval)
+            config = reload_models.poll(config)
             guarded_tick(
                 watch=not args.no_watch,
                 replay=False,

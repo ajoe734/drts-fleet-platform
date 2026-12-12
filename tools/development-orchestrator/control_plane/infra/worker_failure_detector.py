@@ -428,6 +428,43 @@ def detect_failure_signal_in_lines(lines: list[str]) -> WorkerFailureSignal | No
     return fallback
 
 
+def _codex_startup_failure(lines: list[str]) -> WorkerFailureSignal | None:
+    # An argv error precedes the JSON stream. A model rejection ends the
+    # first turn, before any tool call, assistant output or successful turn.
+    if not lines or len(lines) > 64:
+        return None
+    first = next((line.strip() for line in lines if line.strip() and not line.startswith("warning: ")), "")
+    if re.match(r"(?i)^error: (unknown configuration field |unexpected argument )", first):
+        return WorkerFailureSignal("rejected a CLI option or configuration field", "codex_startup", False)
+    try:
+        last = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if not isinstance(last, dict) or last.get("type") != "turn.failed":
+        return None
+    error = last.get("error")
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not re.match(
+        r"^The '[^']+' model is not supported when using Codex\b", message
+    ):
+        return None
+    for line in lines[:-1]:
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") in {"thread.started", "turn.started", "error"}:
+            continue
+        item = event.get("item")
+        if event.get("type") != "item.completed" or not isinstance(item, dict) or item.get("type") != "error":
+            return None
+    return WorkerFailureSignal("rejected the selected model at startup", "codex_startup", False)
+
+
 def detect_worker_failure_signal(worker: dict[str, Any]) -> WorkerFailureSignal | None:
     log_path_value = worker.get("log_path")
     if not log_path_value:
@@ -439,6 +476,10 @@ def detect_worker_failure_signal(worker: dict[str, Any]) -> WorkerFailureSignal 
         lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return None
+    if worker.get("mode") == "codex":
+        startup = _codex_startup_failure(lines)
+        if startup:
+            return startup
     return detect_failure_signal_in_lines(lines)
 
 
