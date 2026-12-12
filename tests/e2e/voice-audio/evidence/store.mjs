@@ -186,16 +186,37 @@ function matchesReadbackWindow(playback, utterance) {
 function containsReadbackReplay(playback, utterance) {
   if (matchesReadbackWindow(playback, utterance)) return true;
 
-  // Compare the sustained core as well. A quiet edge with a single peak
-  // can extend a reply beyond the captured playback window.
   const start = audibleEdgeOffset(utterance);
   const end = utterance.length - audibleEdgeOffset(utterance, true);
   const core = utterance.subarray(start, end);
-  return (
+  if (
     core.length < utterance.length &&
     firstAudibleFrameEndOffset(core) < core.length &&
     matchesReadbackWindow(playback, core)
-  );
+  ) {
+    return true;
+  }
+
+  // A click can touch the replay without making its own edge audible. Allow
+  // a cut only before the discarded edge reaches the full-frame energy floor.
+  const lastStart = firstAudibleFrameEndOffset(utterance);
+  if (lastStart === utterance.length) return false;
+  const firstEnd =
+    utterance.length - firstAudibleFrameEndOffset(utterance, true);
+  const sampleBytes = ASTERISK_WAV_SAMPLE_BYTES;
+  // Earlier starts add samples outside the first audible frame. One frame of
+  // starts suffices to find an audible subwindow of a contiguous replay.
+  const firstStart = Math.max(0, lastStart - frameBytes + sampleBytes);
+  for (let cut = firstStart; cut <= lastStart; cut += sampleBytes) {
+    const rest = utterance.subarray(cut);
+    const audibleEnd = firstAudibleFrameEndOffset(rest);
+    if (audibleEnd === rest.length) continue;
+    const end = Math.max(firstEnd, cut + audibleEnd + sampleBytes);
+    if (matchesReadbackWindow(playback, utterance.subarray(cut, end))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function expectedUtteranceEvidence(item, readback) {

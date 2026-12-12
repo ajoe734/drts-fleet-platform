@@ -1861,6 +1861,7 @@ for (const [
   paddingSample = 0,
   clickSample = 0,
   leadingPadding = false,
+  adjacentClick = false,
 ] of [
   ["an exact readback replay", 0, 20, 1, 0],
   ["a zero-padded readback replay", 0, 20, 1, 12],
@@ -1887,8 +1888,33 @@ for (const [
     1_980,
     true,
   ],
+  ["a readback replay with a stronger disjoint click", 0, 20, 1, 14, 8, 3_900],
+  [
+    "a readback replay with a stronger adjacent tail click",
+    0,
+    20,
+    1,
+    14,
+    8,
+    3_900,
+    false,
+    true,
+  ],
+  [
+    "an attenuated readback replay with a stronger adjacent leading click",
+    0,
+    20,
+    0.5,
+    14,
+    8,
+    3_900,
+    true,
+    true,
+  ],
+  ["a replay with an independently audible caller reply", 0, 20, 1, 14, null],
 ]) {
-  test(`artifact verification rejects ${label} as confirmation`, async () => {
+  const accepts = paddingSample === null;
+  test(`artifact verification ${accepts ? "accepts" : "rejects"} ${label} as confirmation`, async () => {
     const { bundle, pins } = example();
     const [record] = bundle.cases;
     const { media, confirmations } = record.execution.observed;
@@ -1922,10 +1948,13 @@ for (const [
       );
     }
     for (let offset = 0; offset < paddingMs * 16; offset += 2) {
-      callerWav.writeInt16LE(paddingSample, paddingStart + offset);
+      const sample =
+        paddingSample ?? callerSample((paddingStart + offset - 44) / 2);
+      callerWav.writeInt16LE(sample, paddingStart + offset);
     }
     if (clickSample) {
-      const clickOffset = leadingPadding ? 0 : paddingMs * 16 - 2;
+      const clickOffset =
+        leadingPadding !== adjacentClick ? 0 : paddingMs * 16 - 2;
       callerWav.writeInt16LE(clickSample, paddingStart + clickOffset);
     }
     media.caller.wav = artifact(callerWav);
@@ -1945,10 +1974,16 @@ for (const [
       manifestBytes(utteranceEvidence(confirmation, readback)),
     );
     resealCases(bundle);
-    await assert.rejects(
-      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
-      { code: "echoed_confirmation_readback" },
+    const verification = verifyBundleArtifacts(bundle, pins, (uri) =>
+      artifactBytes.get(uri),
     );
+    if (accepts) {
+      assert.equal((await verification).livePasses, 1);
+    } else {
+      await assert.rejects(verification, {
+        code: "echoed_confirmation_readback",
+      });
+    }
   });
 }
 
