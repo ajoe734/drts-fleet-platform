@@ -8,6 +8,7 @@ import {
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
 } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { resolvePublicHandoffStatus } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import type { VoiceAudioFixture } from "./run-fixture";
@@ -410,45 +411,58 @@ export function bindVoiceAudioReadback(
               : input.lease > input.initialLease),
           "Handoff queue or lease evidence is missing or outside the run",
         );
-        if (input.phase === "acknowledged") {
+        // PBX bridge completion commits both raw statuses before media activation.
+        // Only the service projection can expose that bridge as connected.
+        const publicStatus = resolvePublicHandoffStatus(item);
+        const noAck = item.mediaAckAt == null && item.mediaAckVersion == null;
+        const humanBridge =
+          item.status === "connected" &&
+          item.handoffStatus === "connected" &&
+          item.assignedAgentId === fixture.agentId &&
+          session.controlOwner === "human" &&
+          item.reboundLeaseEpoch === input.lease - 1 &&
+          item.reboundLeaseEpoch > input.initialLease;
+        if (input.phase === "queued") {
           requireState(
-            item.status === "connected" &&
-              item.handoffStatus === "connected" &&
-              item.assignedAgentId === fixture.agentId &&
-              session.controlOwner === "human" &&
-              session.conversationMode === "human" &&
-              item.reboundLeaseEpoch === input.lease - 1 &&
-              item.mediaAckAt &&
-              item.mediaAckVersion &&
-              item.mediaAckVersion === input.mediaAckVersion,
-            "Connected handoff is missing the committed human owner and media ACK",
+            item.status === "queued" &&
+              item.handoffStatus === "queued" &&
+              publicStatus === "queued" &&
+              !item.assignedAgentId &&
+              session.controlOwner === "ai" &&
+              session.conversationMode === "handoff_wait" &&
+              noAck,
+            "Handoff is not waiting in the unassigned queue",
+          );
+        } else if (input.phase === "connecting") {
+          const takeover =
+            item.status === "bridging" &&
+            item.handoffStatus === "connecting" &&
+            item.assignedAgentId === fixture.agentId &&
+            session.controlOwner === "coordinator" &&
+            item.reboundLeaseEpoch === input.lease;
+          requireState(
+            (takeover || humanBridge) &&
+              session.conversationMode === "connecting" &&
+              publicStatus === "connecting" &&
+              noAck,
+            "Handoff state is inconsistent before durable media acknowledgement",
           );
         } else {
           requireState(
-            (input.phase === "queued"
-              ? item.status === "queued" &&
-                item.handoffStatus === "queued" &&
-                !item.assignedAgentId &&
-                session.controlOwner === "ai" &&
-                session.conversationMode === "handoff_wait"
-              : item.status === "bridging" &&
-                item.handoffStatus === "connecting" &&
-                item.reboundLeaseEpoch !== null &&
-                item.reboundLeaseEpoch !== undefined &&
-                item.assignedAgentId === fixture.agentId &&
-                ((session.controlOwner === "coordinator" &&
-                  item.reboundLeaseEpoch === input.lease) ||
-                  (session.controlOwner === "human" &&
-                    item.reboundLeaseEpoch === input.lease - 1))) &&
-              !item.mediaAckAt &&
-              !item.mediaAckVersion,
-            "Handoff state advanced before durable media acknowledgement",
+            humanBridge &&
+              session.conversationMode === "human" &&
+              publicStatus === "connected" &&
+              item.mediaAckAt &&
+              item.mediaAckVersion != null &&
+              item.mediaAckVersion > 0 &&
+              item.mediaAckVersion === input.mediaAckVersion,
+            "Connected handoff is missing the committed human owner and media ACK",
           );
         }
         return {
           handoffId: item.handoffId,
           queueStatus: item.status,
-          publicStatus: item.handoffStatus,
+          publicStatus,
           lease: session.leaseEpoch,
           reboundLease: item.reboundLeaseEpoch ?? null,
           owner: session.controlOwner,

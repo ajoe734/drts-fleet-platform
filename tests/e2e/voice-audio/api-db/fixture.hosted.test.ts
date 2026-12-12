@@ -330,6 +330,18 @@ async function verifyHandoff(
     expectedLeaseEpoch: session.leaseEpoch,
   });
   await expect(
+    readback.handoff({
+      ...observed,
+      phase: "connecting",
+      lease: takeover.reboundLeaseEpoch,
+    }),
+  ).resolves.toMatchObject({
+    owner: "coordinator",
+    queueStatus: "bridging",
+    publicStatus: "connecting",
+    reboundLease: session.leaseEpoch + 1,
+  });
+  await expect(
     service.recordMediaActivationAck({
       voiceSessionId: sessionId,
       handoffRef,
@@ -371,7 +383,14 @@ async function verifyHandoff(
     phase: "connecting",
     lease: human.leaseEpoch,
   });
-  expect(preAck.mediaAckVersion).toBeNull();
+  expect(preAck).toMatchObject({
+    owner: "human",
+    queueStatus: "connected",
+    publicStatus: "connecting",
+    reboundLease: takeover.reboundLeaseEpoch,
+    mediaAckAt: null,
+    mediaAckVersion: null,
+  });
   await service.recordMediaActivationAck({
     voiceSessionId: sessionId,
     handoffRef,
@@ -384,6 +403,7 @@ async function verifyHandoff(
     lease: human.leaseEpoch,
     mediaAckVersion: 1,
   });
+  expect(acked.publicStatus).toBe("connected");
   const booking = await verifyBooking(
     run,
     fixture,
