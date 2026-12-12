@@ -1,5 +1,7 @@
 # W7 非閘門模擬／Replay 預檢報告與 Shared Dev 真實憑證盤點（F2）
 
+> **環境後續更新（ChatGPT，2026-12-09 R03）：**本文件Section B屬原時間切片；[最新部署複驗](voice-llm-redesign-progress-reverification-20261209-r03.md#63-最近完成的部署worker成功當次native未啟用)已觀察internal key mount、SMS驗證true與passenger真OTP成功，native兩旗標仍false。Section A的D1_replay_non_gating定位維持，不能替代真電話／真人混語；Gemini的#3692 workload identity交付已合併、新部署仍待結果，不應把API key視為所有路徑唯一前提。
+
 - **日期**：2026-12-09（Asia/Taipei）
 - **對應產品基線**：**`F2`**（`7d9ce081a90d29c5b3683b668270a64cee49ed98`）
 - **誠實邊界聲明**：

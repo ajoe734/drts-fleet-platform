@@ -1,5 +1,7 @@
 # VCS-DBQA-001：凍結候選 F2 真 PostgreSQL / PostGIS 16 與 V0147 驗收證據報告
 
+> **後續實測複驗（ChatGPT，2026-12-09 R03）：**已實讀[#3688 hosted job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413/job/148053860424)與[f0查核基準dev job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48294017370/job/148271484274)，本文件新增suite均為5 passed／0 skipped。下文寫作時的local skip保留歷史；本輪未取得獨立DB簽核。實際caller覆蓋限制與後續要求見[R03第6節](voice-llm-redesign-progress-reverification-20261209-r03.md#6-ci真-db部署已經驗到什麼)。
+
 - **任務**：`VCS-DBQA-001`（W7 — 凍結候選的真 DB migration／競態／收據驗證）
 - **日期**：2026-12-09（Asia/Taipei）
 - **綁定候選**：**`F2`**（產品基線 `7d9ce081a90d29c5b3683b668270a64cee49ed98`，取代原 `F` `527724b19293821ee38ed7005c2158102cbfa33c`；見 [release-candidate.md](./voice-customer-service-release-candidate.md)）

@@ -1,0 +1,45 @@
+{
+  "sha": "f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5",
+  "runtime": "v24.22.3",
+  "evidence": "production_helpers_with_unused_module_loading_dependencies_stubbed",
+  "actualProductionFunctions": [
+    "composeVoiceMediaProviders",
+    "createRuntimeConfirmationWavRenderer",
+    "computeVoiceRuntimeReadiness"
+  ],
+  "source_sha256": {
+    "server": "51f666e1e3dc3f76be018e87308215e4b1e52d5580944c7e2dd6d85a47b45aa5",
+    "composition": "1e03ec79a6a6c6065aa8f4b0133533aa9c84b6e8cd1e9a96bbdccd006ad33c01",
+    "renderer": "6a00b181928a3d76a51be4f32fd1a0e8ef06fa179119d1149c916b4f78422a03"
+  },
+  "rows": [
+    {
+      "env": {
+        "NODE_ENV": "production",
+        "DRTS_ENV": "development"
+      },
+      "legacyCompositionCapable": false,
+      "rendererPresent": false,
+      "readinessProductionCapable": true
+    },
+    {
+      "env": {
+        "NODE_ENV": "production",
+        "DRTS_ENV": "production"
+      },
+      "legacyCompositionCapable": false,
+      "rendererPresent": false,
+      "readinessProductionCapable": true
+    },
+    {
+      "env": {
+        "NODE_ENV": "development",
+        "VOICE_MEDIA_PROVIDER_NAME": "sandbox"
+      },
+      "legacyCompositionCapable": false,
+      "rendererPresent": false,
+      "readinessProductionCapable": true
+    }
+  ],
+  "limits": "No main/server, API, PBX, DB, native provider, renderer TTS, or sockets started; readiness capability inputs hypothetical true. No application logic copied."
+}

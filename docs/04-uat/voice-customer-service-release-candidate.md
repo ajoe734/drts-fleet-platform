@@ -1,5 +1,7 @@
 # 連續 LLM 語音客服：凍結驗收候選 F 選取規則與 Manifest
 
+> **查核更新（ChatGPT，2026-12-09 R03）：**F2已記錄且[#3688真DBQA5案](https://github.com/ajoe734/drts-fleet-platform/pull/3688#issuecomment-7541272619)已實跑；下文所有下游blocked列是原文件狀態，不代表本次讀取live board。最新dev／部署與F2不同，#3692另改provider配置，請原Supervisor依既有流程更新manifest及受影響驗收；本次不代填新F或改task狀態。[完整R03版本／證據對照](voice-llm-redesign-progress-reverification-20261209-r03.md)。
+
 - 日期：2026-12-08，Asia/Taipei。
 - 任務：`VCS-CLEANUP-001`。本文件只定義候選 F 的選取規則與待填 manifest 格式；**實際 merge SHA 與各項 manifest 值由 Supervisor 在本任務候選實際合併進 `dev` 之後填入**，不在本文件自行先填尚未產生的自身 SHA。
 - 用途：`VCS-DBQA-001`、`VCS-INTEGRATION-001`、`VCS-JOURNEYQA-001`、`VCS-TELEPHONY-001`、`VCS-LANGGEOQA-001`、`VCS-RELEASE-001` 目前均為 `blocked`，等待本文件記錄的候選 F 才能開始其各自的 hosted 驗收；這些任務只驗 F，不得另造資料或假驗。

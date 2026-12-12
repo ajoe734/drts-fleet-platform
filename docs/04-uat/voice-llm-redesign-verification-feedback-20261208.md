@@ -1,7 +1,9 @@
 # 連續 LLM 語音客服：開發修正、異議回覆與 ChatGPT 複驗
 
-- 日期：2026-12-08（Asia/Taipei）。
-- 原驗證者：**ChatGPT（OpenAI，本次對話主審）**。
+- 初版日期：2026-12-08；最新複驗更新：2026-12-09（Asia/Taipei）。
+- 原驗證者與本輪複驗者：**ChatGPT（OpenAI，本次對話主審）**。
+- 最新複驗：[VOICE-LLM-VERIFY-20261209-R03 第三輪報告](voice-llm-redesign-progress-reverification-20261209-r03.md)；固定深入查核SHA為f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5，另核對最新4f2bae1be87d5a7aac64e8a7a7e8983dfe5b22a5的#3692增量，沿 [PR #3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675) 更新。
+- 前輪複驗：[`VOICE-LLM-VERIFY-20261208-R02` 第二輪完整報告](voice-llm-redesign-progress-reverification-20261208-r02.md)；產品查核固定 `56aa5fa16f571559016e13d3b6448fb303658cfc`，另核對 `fd1c40e9c56d534b9ba2c860fcae99f939cc51b3` 的 QUERY 增量；PR／run 快照 2026-12-08 21:38:13。
 - 原驗證文件：[`VOICE-LLM-VERIFY-20261208` 完整報告](voice-llm-redesign-completion-audit-20261208.md)，[交付 PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631)。
 - 原始已發布紀錄：[報告首次交付版本 `6d5e1828088cc198b4944ecc297f441dd145e0da`](https://github.com/ajoe734/drts-fleet-platform/blob/6d5e1828088cc198b4944ecc297f441dd145e0da/docs/04-uat/voice-llm-redesign-completion-audit-20261208.md)。F01–F14 的產品依據固定於 `f9ce8667831d729ad844510eee87c0a773b56713`，發布前覆核 `cadf21166810ca7fd0fcf067faeecbb0344bd28d`。
 - 使用者交辦：明確記錄由 ChatGPT 驗證，讓開發團隊據以繼續修正；若有不同意見，請寫成文件回饋給 ChatGPT。
@@ -20,32 +22,61 @@
 2. **選擇回覆類型。**「接受並修正／部分同意／有異議／補驗收證據」只是書面立場，不是新任務狀態。初始空白不代表團隊已同意或正在修復。
 3. **提交版本化文件。**可直接使用原 task review artifact，或在 `docs/04-uat/` 新增 `voice-llm-verification-response-<finding-or-group>-<date>-rNN.md`。相關 findings 可在同一份文件回覆，不要求一項一個 PR。依第 5 節模板填寫，PR 說明附文件連結及完整候選 SHA。
 4. **由單一整合者更新第 3 節索引。**各 owner 可平行撰寫各自回覆／測試資料，避免多人同時改共用索引與 `voice-domain-tool-ports.ts`、`server.ts`、contracts、migrations。沿原 write scopes 與 COMPOSE 協調整合，保留每輪候選。
-5. **提交給 ChatGPT 複驗。**在 [PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631) 的討論中附回覆文件連結、候選完整 SHA、相關 PR 及希望重查的 F 編號；由專案負責人或既有協作流程把這些連結帶入下一次 ChatGPT 查核。文件提交本身不建立自動監看或即時通知機制。
+5. **提交給 ChatGPT 複驗。**在 [PR #3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675) 的討論中附回覆文件連結、候選完整 SHA、相關 PR 及希望重查的 F 編號；由專案負責人或既有協作流程把這些連結帶入下一次 ChatGPT 查核。文件提交本身不建立自動監看或即時通知機制。
 
 本次所說的「繼續修正」沿用已授權的原開發流程，不要求每項先取得 ChatGPT 同意才開始。複驗記錄也不能冒充原正式 reviewer 的 approve 或 Supervisor 的完成判定。
 
 ## 3. F01–F14 回覆與複驗索引
 
-**初始化說明：**以下「尚未提交／尚未複驗」表示這份索引尚未收錄開發團隊的版本化回覆，不代表已核對所有 live 開發進度。表中任務是原計畫的映射，不是本輪新增派工。
+### 3.1 最新 R03（2026-12-09）
 
-| Finding 與原判讀 | 對應原 VCS 任務 | 團隊回覆／證據文件 | 修正或反證候選完整 SHA／PR | ChatGPT 複驗紀錄 |
+以下是ChatGPT對固定f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5的實際複驗，並已核對發布前4f2bae的#3692增量；新provider交付已merge，原F02核心缺口未改。第3.2節保留R02歷史，**不得再以R02未修項或當時open PR描述現在**。完整caller、修復信用、剩餘觸發條件、診斷與CI/deployment證據見 [R03](voice-llm-redesign-progress-reverification-20261209-r03.md)。本表是review證據索引，不是live task board。
+
+| Finding | 原任務／本輪交付與回覆依據 | ChatGPT R03 結果與必要後續 |
+| --- | --- | --- |
+| F01 正式 native 入口 | TRANSPORT／COMPOSE／OPENAI／GEMINI；#3644、#3684；已合併[#3692](https://github.com/ajoe734/drts-fleet-platform/pull/3692) | main hosted access已接；新readiness仍漏confirmation player；真provider/native部署驗收待證。 |
+| F02 自然確認 | CONFIRM／AUDIO／COMPOSE；[#3669](https://github.com/ajoe734/drts-fleet-platform/pull/3669)已merge；[F02回覆](voice-llm-verification-response-f02-20261208-r01.md) | PBX boundary、source refs、endpoint已修；標準main renderer仍undefined，bounded probe重現；可信utterance gate未接正式caller。 |
+| F03 排程 | AUDIO／COMPOSE；#3656；[F03回覆](voice-llm-verification-response-f03-20261208-r01.md) | 原priorReads／prevTail修復保留；R02七情境為歷史結果，真provider取消／重連旅程仍待驗。 |
+| F04 身分／歷史訂單 | AUTH／QUERY／CALLBACK；[#3678](https://github.com/ajoe734/drts-fleet-platform/pull/3678) | 真OTP與durable challenge/contact已修；新來電OTP後仍未依權威身分解析歷史資源。 |
+| F05 建單／預約 | ORDERCORE／BOOK／COMPOSE；#3674/#3678/#3680 | canonical預約時間與區域拒絕已修；正式qualification仍硬組，create effect未入dispatch/notify/audit outbox。 |
+| F06 確認／effect／receipt | CONFIRM／STATE／ORDERCORE／DBQA；#3678/#3688；[DBQA](voice-customer-service-dbqa-evidence-f2-20261209.md) | recovered replay與拒絕rollback已修；正式effect仍有獨立tx／intent-link未傳executor。真PG5案通過，但未覆蓋這條consumer的跨層故障。 |
+| F07 人工接手 | HANDOFF／PBX／COMPOSE；[#3668](https://github.com/ajoe734/drts-fleet-platform/pull/3668)已merge；[F07回覆](voice-llm-verification-response-f07-20261208-r01.md) | takeover新lease/version/attempt、gateway rebind、token/recovery已修；真席位雙向音訊及恢復待驗。 |
+| F08 回撥 | CALLBACK／AUTH／HANDOFF；#3673/#3678 | 正式executor/SAVEPOINT已修；首次recipient consent未綁，已有A改B存在讀回B、實際用A的靜態路徑。 |
+| F09 修改／取消 | CHANGE／ORDERCORE；#3678/#3681 | change CAS/預約欄位與cancel讀失敗拒絕已修；修改再資格、取消confirmed version/fee鎖內比較未閉合。 |
+| F10 客服案件 | CASE／AUTH；#3671/#3678；[domain回覆](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | ownership、await、audit及stable commandIdentity有正式caller；保留原修復，受共通F06與完整案件旅程待驗限制。 |
+| F11 退款 | REFUND／AUTH／CASE；#3682/#3685；[F11回覆](voice-llm-verification-response-f11-refund-20261208-r02.md) | grant-before-disclosure與當下policy缺失拒絕已修，PSP journal/readback保留；真語音至PSP/receipt及partial送審範圍需分開驗。 |
+| F12 多資源工作台 | UI／STATE／COMPOSE；#3660；[F12回覆](voice-llm-verification-response-f12-20261208-r01.md) | 原API reader/writer/UI已修；同通多單＋案件＋人工接手及上游收據待完整驗收。 |
+| F13 模糊位置 | GEO／LANGGEOQA；#3649；Google live smoke已有 | 無證據會needs_input正確；Google producer缺正式關係／入口／停靠等metadata，真地點待驗。 |
+| F14 國台語混語 | LANGUAGE／EVAL／LANGGEOQA；#3653/#3662；[corpus](../../tests/fixtures/voice-customer-service/stratified-corpus-plan.json) | 分層規格存在，真人音檔仍0；130是最低holdout規劃，不是已驗數量。 |
+
+團隊正式回覆及後續進展：[12/09 08:12 的27/33快照](https://github.com/ajoe734/drts-fleet-platform/pull/3675#issuecomment-7535529692)、[#3688真PG5/5與待獨立簽核](https://github.com/ajoe734/drts-fleet-platform/pull/3688#issuecomment-7541272619)。本輪不代替獨立reviewer核准，亦未更改任何原回覆者的立場。第9節的修正分工回到原VCS任務；若有反證請按第5節模板回覆R03具體段落。
+
+### 3.2 R02 歷史複驗（2026-12-08）
+
+**2026-12-08 R02 更新：**團隊已提交書面回覆並合併多項修正；初版索引的「尚未提交」只代表當時未收錄，不能再用來描述目前開發進度。以下由 **ChatGPT 實際複驗**後更新，詳細方法、固定 source links、可重現附件與未驗範圍都在 [R02](voice-llm-redesign-progress-reverification-20261208-r02.md)。表內「已修」限定所列程式缺口，不是原任務 done 或 86 案驗收完成。
+
+共同受審版本 **R02-base = `56aa5fa16f571559016e13d3b6448fb303658cfc`**；新增 QUERY 版本為 **`fd1c40e9c56d534b9ba2c860fcae99f939cc51b3`**。open PR 各自列出完整 head，不冒充已合併；下列文件只索引實際開發回覆，不替作者預填同意範圍。
+
+| Finding 與原判讀 | 對應原 VCS 任務 | 團隊回覆／證據文件 | 修正或反證版本／PR | ChatGPT R02 複驗紀錄 |
 | --- | --- | --- | --- | --- |
-| F01：main 缺 native transport 組合；靜態核對 | VCS-TRANSPORT-001、VCS-COMPOSE-001、VCS-OPENAI-001、VCS-GEMINI-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F02：自然確認回讀與來源未接；靜態核對 | VCS-CONFIRM-001、VCS-AUDIO-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F03：MR／RMR 工具排程卡住；已有限動態重現 | VCS-AUDIO-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F04：OTP 跨 request 與聯絡資料／資源解析；靜態核對 | VCS-AUTH-001、VCS-QUERY-001、VCS-CALLBACK-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F05：建單／預約與正式 qualification 不符；靜態核對 | VCS-ORDERCORE-001、VCS-BOOK-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F06：確認／effect／receipt、DB 狀態與去重；靜態核對 | VCS-CONFIRM-001、VCS-STATE-001、VCS-ORDERCORE-001、VCS-DBQA-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F07：handoff_wait、reservation 與 lease 不一致；靜態核對 | VCS-HANDOFF-001、VCS-PBX-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F08：回撥持久化、時段與排隊取代；靜態核對 | VCS-CALLBACK-001、VCS-AUTH-001、VCS-HANDOFF-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F09：改單漏欄位、取消費用／版本未重驗；靜態核對 | VCS-CHANGE-001、VCS-ORDERCORE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F10：案件補件 ownership 與持久完成時點；靜態核對 | VCS-CASE-001、VCS-AUTH-001 | [F10 R01（Antigravity）](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md#f10--回覆輪次-r01)；VCS-CASE-001 範圍複核：`isCaseAuthorizedForSession`／`captureAudit` 持久時點改用真實 `ComplaintService`+`ComplaintRepository`（僅 DB client/pool 為替身）動態驗證於 `tests/unit/voice-customer-service/case.test.ts`，5/5 通過 | `e61dbb35eaf18c95a00401f3f2a40e7f0712b996`（PR #3657，已併入 `dev`）；VCS-CASE-001 複核候選見本任務 handoff 完整 SHA | 尚未複驗 |
-| F11：退款 grant／policy 提交時未重驗；靜態核對 | VCS-REFUND-001、VCS-AUTH-001、VCS-CASE-001 | [F11 R01（Antigravity）](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md#f11--回覆輪次-r01)；[F11 R02（Claude，`VCS-REFUND-001` owner 專屬子項）](voice-llm-verification-response-f11-refund-20261208-r02.md)：在 R01 已修的 `voice-domain-tool-ports.ts`/`payment-refund.service.ts` 基礎上，於本任務 write_scopes 新增獨立可測 `voice-refund-tools.ts`（`VoiceRefundToolPort`/effect handler，供 `VCS-COMPOSE-001` 整併）與 `tests/unit/voice-customer-service/refund.test.ts`（36 tests，VA-B09/B10/B12、VA-C09、VA-R04、VA-S01、VA-S03）；另指出現行上線路徑在查 `refund_access` 之前先揭露 eligibility/付款狀態的殘留揭露面，待 COMPOSE 採用本輪順序 | `e61dbb35eaf18c95a00401f3f2a40e7f0712b996`（PR #3657）；本輪候選 `claude/vcs-refund-001`，完整 SHA 見本任務 handoff 的 `CANDIDATE_SHA` | 尚未複驗 |
-| F12：多單 UI 的 API reader／writer 未收斂；靜態核對 | VCS-UI-001、VCS-STATE-001、VCS-COMPOSE-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F13：相對位置與可上車條件未閉合；靜態核對 | VCS-GEO-001、VCS-LANGGEOQA-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
-| F14：國台語理解／輸出缺分層實測證據；尚未證實 | VCS-LANGUAGE-001、VCS-EVAL-001、VCS-LANGGEOQA-001 | 尚未提交 | 尚未提交 | 尚未複驗 |
+| F01：main 缺 native transport 組合；靜態核對 | VCS-TRANSPORT-001、VCS-COMPOSE-001、VCS-OPENAI-001、VCS-GEMINI-001 | main／transport [#3644](https://github.com/ajoe734/drts-fleet-platform/pull/3644) 程式交付；未見獨立 F01 回覆文件 | R02-base；[#3644](https://github.com/ajoe734/drts-fleet-platform/pull/3644) | 原 main hosted-access 缺口已修；真啟用及 strict readiness 仍待收斂。 |
+| F02：自然確認回讀與來源未接；靜態核對 | VCS-CONFIRM-001、VCS-AUDIO-001、VCS-COMPOSE-001 | [F02 R01 候選](https://github.com/ajoe734/drts-fleet-platform/blob/d69bea76085d3f05404a0be146ac3ca50e8cc110/docs/04-uat/voice-llm-verification-response-f02-20261208-r01.md) | [#3669](https://github.com/ajoe734/drts-fleet-platform/pull/3669) open；`d69bea76085d3f05404a0be146ac3ca50e8cc110` | 正式 dev 回讀／來源仍未接；候選有 main player／播放邊界及 CI 缺口，未通過。 |
+| F03：MR／RMR 工具排程卡住；已有限動態重現 | VCS-AUDIO-001、VCS-COMPOSE-001 | [F03 R01](voice-llm-verification-response-f03-20261208-r01.md) | [#3656](https://github.com/ajoe734/drts-fleet-platform/pull/3656) merged；final head `d99c53146eef2624a2656296abc223f6a448f645`；R02-base | 原排程死結已消除，production class 7 個有限情境通過；不等於真電話／完整取消驗收。 |
+| F04：OTP 跨 request 與聯絡資料／資源解析；靜態核對 | VCS-AUTH-001、VCS-QUERY-001、VCS-CALLBACK-001 | AUTH [#3648](https://github.com/ajoe734/drts-fleet-platform/pull/3648) 程式交付；正式 caller 另由 ChatGPT 複驗 | R02-base；[#3648](https://github.com/ajoe734/drts-fleet-platform/pull/3648) | 舊 handler 未呼叫 OTP，Map 跨 request 遺失；新 AUTH 仍需正式綁定及持久 challenge。 |
+| F05：建單／預約與正式 qualification 不符；靜態核對 | VCS-ORDERCORE-001、VCS-BOOK-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | [#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657) merged；final head `56178b324e3582fea3cb8e265843a093faada82f`；R02-base | 假電話、必填欄位與 scheduled validator 已修；qualification／canonical 預約時間未完成。 |
+| F06：確認／effect／receipt、DB 狀態與去重；靜態核對 | VCS-CONFIRM-001、VCS-STATE-001、VCS-ORDERCORE-001、VCS-DBQA-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | R02-base；[#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657)／[#3640](https://github.com/ajoe734/drts-fleet-platform/pull/3640)／[#3651](https://github.com/ajoe734/drts-fleet-platform/pull/3651) | 合法 proposal 狀態等已修；新發現 recovered receipt 再 effect（有限重現），交易與 receipt 未收斂。 |
+| F07：handoff_wait、reservation 與 lease 不一致；靜態核對 | VCS-HANDOFF-001、VCS-PBX-001、VCS-COMPOSE-001 | [F07 R01 候選](https://github.com/ajoe734/drts-fleet-platform/blob/9dea646ba4a6f6d3589369bd067843cc90d157e5/docs/04-uat/voice-llm-verification-response-f07-20261208-r01.md) | [#3668](https://github.com/ajoe734/drts-fleet-platform/pull/3668) open；`9dea646ba4a6f6d3589369bd067843cc90d157e5` | reserve 接受 handoff_wait 已修；worker 未綁新 lease／attempt；候選 CI 未通過。 |
+| F08：回撥持久化、時段與排隊取代；靜態核對 | VCS-CALLBACK-001、VCS-AUTH-001、VCS-HANDOFF-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | R02-base；[#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657) | 前置條件、時間窗與 durable 方法改善；巢狀 session 鎖及 contact revision／consent 未收斂。 |
+| F09：改單漏欄位、取消費用／版本未重驗；靜態核對 | VCS-CHANGE-001、VCS-ORDERCORE-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md) | R02-base；[#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657) | 行李／capabilities、未知費用已修；取消 read 失敗仍 effect（有限重現），版本／費用／改期資格未完整。 |
+| F10：案件補件 ownership 與持久完成時點；靜態核對 | VCS-CASE-001、VCS-AUTH-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md)；VCS-CASE-001 範圍複核：`isCaseAuthorizedForSession`／`captureAudit` 持久時點改用真實 `ComplaintService`+`ComplaintRepository`（僅 DB client/pool 為替身）動態驗證於 `tests/unit/voice-customer-service/case.test.ts`，5/5 通過 | R02-base；[#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657)（`e61dbb35eaf18c95a00401f3f2a40e7f0712b996`）／`VCS-CASE-001`（[#3671](https://github.com/ajoe734/drts-fleet-platform/pull/3671)） | 原 ownership／等待持久提交缺陷已修；共用 F06 replay／receipt 及完整旅程仍待驗。 |
+| F11：退款 grant／policy 提交時未重驗；靜態核對 | VCS-REFUND-001、VCS-AUTH-001、VCS-CASE-001 | [Domain R01](voice-llm-verification-response-f05-f06-f08-f11-20261208-r01.md)；[F11 R02（Claude，`VCS-REFUND-001` owner 專屬子項）](voice-llm-verification-response-f11-refund-20261208-r02.md)：在 R01 已修的 `voice-domain-tool-ports.ts`/`payment-refund.service.ts` 基礎上，於本任務 write_scopes 新增獨立可測 `voice-refund-tools.ts`（`VoiceRefundToolPort`/effect handler，供 `VCS-COMPOSE-001` 整併）與 `tests/unit/voice-customer-service/refund.test.ts`（36 tests，VA-B09/B10/B12、VA-C09、VA-R04、VA-S01、VA-S03）；另指出現行上線路徑在查 `refund_access` 之前先揭露 eligibility/付款狀態的殘留揭露面，待 COMPOSE 採用本輪順序 | R02-base；[#3657](https://github.com/ajoe734/drts-fleet-platform/pull/3657)（`e61dbb35eaf18c95a00401f3f2a40e7f0712b996`）／`VCS-REFUND-001`（[#3682](https://github.com/ajoe734/drts-fleet-platform/pull/3682)） | 真 scoped grant 重驗已修；政策撤除仍 fallback 舊上限（有限重現），提交邊界未收斂。 |
+| F12：多單 UI 的 API reader／writer 未收斂；靜態核對 | VCS-UI-001、VCS-STATE-001、VCS-COMPOSE-001 | [F12 R01](voice-llm-verification-response-f12-20261208-r01.md) | [#3660](https://github.com/ajoe734/drts-fleet-platform/pull/3660) merged；merge `2bb72f360e9c698e13e9a373c2c5e01aa7d6dd28`；R02-base | 正式 API reader／writer 多資源投影已修；多單＋案件＋人工交接及權威 receipt 完整旅程待驗。 |
+| F13：相對位置與可上車條件未閉合；靜態核對 | VCS-GEO-001、VCS-LANGGEOQA-001 | GEO [#3649](https://github.com/ajoe734/drts-fleet-platform/pull/3649) 程式與測試交付；未見獨立 F13 回覆文件 | R02-base；[#3649](https://github.com/ajoe734/drts-fleet-platform/pull/3649) | 描述與條件檢查改善；真 Geo producer 未提供正向 fixture 的 verified metadata，真場域待驗。 |
+| F14：國台語理解／輸出缺分層實測證據；尚未證實 | VCS-LANGUAGE-001、VCS-EVAL-001、VCS-LANGGEOQA-001 | LANGUAGE [#3662](https://github.com/ajoe734/drts-fleet-platform/pull/3662)、EVAL [#3653](https://github.com/ajoe734/drts-fleet-platform/pull/3653) 程式／評估規格交付 | R02-base；[#3662](https://github.com/ajoe734/drts-fleet-platform/pull/3662)／[#3653](https://github.com/ajoe734/drts-fleet-platform/pull/3653) | 理解／輸出分開記錄正確；尚無可取得的真人混語與獨立輸出品質驗收，corpus 快照仍 0。 |
 
-精確原始碼、影響、應保留的實作與最低 VA 情境均在 [原報告第 3 節](voice-llm-redesign-completion-audit-20261208.md#3-正式路徑缺口)。這些最低回歸不取代原任務的全部 required_acceptance；個別 finding 消除也不等於 86 個 VA 案例通過。
+團隊提交與合併紀錄：[PR #3631 回覆](https://github.com/ajoe734/drts-fleet-platform/pull/3631#issuecomment-7516657694)。本輪沒有改寫開發者的 R01 歷史文件；原文件「待 ChatGPT 複驗」欄位的最新結果以此索引及 R02 為準。原 F01/F03/F10/F12 不應再被描述為完全未處理，剩餘子項與新整合回歸亦不能被修復摘要蓋掉。
+
+精確原始碼、修復信用、影響與重驗條件見 [R02 第 3 節](voice-llm-redesign-progress-reverification-20261208-r02.md#3-f01f14-第二輪逐項判定)；完整 33 任務及 86 案責任也在 R02。原始報告與 probe 保留供版本比較，不代表最新現況。
 
 ## 4. 什麼樣的回覆足以複驗
 
@@ -130,4 +161,4 @@ F03 原 [probe](evidence/voice-llm-redesign-20261208-scheduler-probe.mjs) 與 [J
 5. **不混用完成層級。**ChatGPT 複驗、正式 reviewer approve、CI、merge、部署與 D2–D4 實測分列。單一 finding 結案不等於原任務 done，更不等於 86 個 VA 案例或整套客服已完成。
 6. **必要時修訂主報告。**在主報告加入日期、複驗文件與候選連結，明示哪些判讀已被新證據更新；保留初次查核的版本邊界。若仍有產品語意衝突，沿原協作規則處理，其他無依賴修正繼續。
 
-本文件交付時沒有替團隊預填修正承諾，也沒有任何虛構的 ChatGPT 複驗通過紀錄。後續以實際提交的文件、候選和證據持續更新。
+初版未替團隊預填承諾；ChatGPT依實際回覆、程式與診斷更新第3節，最新為R03，R02保留歷史。後續修正或異議請引用R03具體子項與完整候選SHA，保留已修信用，不以新摘要抹去未解項。
