@@ -1609,7 +1609,9 @@ export class VoiceBookingRepository {
     if (res.rows[0]) return mapProposalRow(res.rows[0]);
     const existing = await this.findProposalByRef(input.proposalRef, db);
     if (!existing) {
-      throw new Error(`Proposal conflict readback failed: ${input.proposalRef}`);
+      throw new Error(
+        `Proposal conflict readback failed: ${input.proposalRef}`,
+      );
     }
     return existing;
   }
@@ -1831,6 +1833,15 @@ export class VoiceBookingRepository {
     return res.rows[0] ? mapLocationTaskRow(res.rows[0]) : null;
   }
 
+  /** Returns the resolved location evidence for `locationRef`, enriched with
+   * the server's own `pickup_plan`/`operational_status` columns so callers
+   * (VOICE-R03-QUALIFICATION-REQUALIFY-20261210) can refuse a `needs_input`/
+   * `ineligible` location before it reaches `prepare_booking`/
+   * `prepare_booking_change`, and can validate a caller-stated
+   * `pickup_point_ref` against the server's own pickup-plan selection
+   * instead of trusting the caller's ref blind. `operationalStatus`/
+   * `pickupPlan` are additive fields alongside the existing resolved
+   * address payload; callers that only read `.address` are unaffected. */
   async findResolvedLocationByRef(
     voiceSessionId: string,
     locationRef: string,
@@ -1839,20 +1850,56 @@ export class VoiceBookingRepository {
     if (!this.isEnabled()) return null;
     const res = await (executor ?? this.requireDatabase()).query<{
       resolved_location: Record<string, unknown> | null;
+      pickup_plan: Record<string, unknown> | null;
+      operational_status: string | null;
       expires_at: string | Date | null;
     }>(
-      `SELECT resolved_location, expires_at
+      `SELECT resolved_location, pickup_plan, operational_status, expires_at
        FROM voice.location_task
        WHERE voice_session_id = $1 AND location_ref = $2
        LIMIT 1`,
       [voiceSessionId, locationRef],
     );
     const row = res.rows[0];
-    if (!row?.resolved_location) return null;
-    if (row.expires_at && Date.parse(String(row.expires_at)) <= Date.now()) {
+    if (!row?.resolved_location || row.operational_status !== "eligible")
+      return null;
+    if (
+      !row.expires_at ||
+      !Number.isFinite(Date.parse(String(row.expires_at))) ||
+      Date.parse(String(row.expires_at)) <= Date.now()
+    ) {
       return null;
     }
-    return row.resolved_location;
+    return {
+      ...row.resolved_location,
+      pickupPlan: row.pickup_plan ?? null,
+      operationalStatus: row.operational_status ?? null,
+    };
+  }
+
+  async findResolvedPickupByPointRef(
+    voiceSessionId: string,
+    pickupPointRef: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isEnabled()) return null;
+    const result = await (executor ?? this.requireDatabase()).query<{
+      location_ref: string;
+    }>(
+      `SELECT location_ref FROM voice.location_task
+       WHERE voice_session_id = $1 AND field = 'pickup'
+         AND pickup_plan->>'pickupPointRef' = $2
+         AND operational_status = 'eligible' AND expires_at > now()
+       ORDER BY updated_at DESC LIMIT 1`,
+      [voiceSessionId, pickupPointRef],
+    );
+    return result.rows[0]
+      ? this.findResolvedLocationByRef(
+          voiceSessionId,
+          result.rows[0].location_ref,
+          executor,
+        )
+      : null;
   }
 
   async bindIntentResource(
@@ -2055,9 +2102,7 @@ export class VoiceBookingRepository {
         `Failed to append application event after retries: ${input.eventRef}`,
       );
     };
-    return executor
-      ? run(executor)
-      : this.withTransaction((tx) => run(tx));
+    return executor ? run(executor) : this.withTransaction((tx) => run(tx));
   }
 
   async listApplicationEvents(
@@ -3127,14 +3172,23 @@ function mapApplicationEventRow(
 
 const PORT_TASK_KIND_MAP: Readonly<
   Record<
-    "booking" | "booking_change" | "booking_cancel" | "customer_case" | "refund" | "callback" | "inquiry",
+    | "booking"
+    | "booking_change"
+    | "booking_cancel"
+    | "customer_case"
+    | "refund"
+    | "callback"
+    | "inquiry",
     { action: string; effect: VoiceProposalEffect }
   >
 > = {
   booking: { action: "create_owned_order", effect: "create_booking" },
   booking_change: { action: "change_booking", effect: "change_booking" },
   booking_cancel: { action: "cancel_booking", effect: "cancel_booking" },
-  customer_case: { action: "create_customer_case", effect: "create_customer_case" },
+  customer_case: {
+    action: "create_customer_case",
+    effect: "create_customer_case",
+  },
   refund: { action: "execute_policy_refund", effect: "execute_policy_refund" },
   callback: { action: "schedule_callback", effect: "schedule_callback" },
   inquiry: { action: "service_inquiry", effect: "create_customer_case" },
@@ -3156,11 +3210,14 @@ const PORT_RESOURCE_TYPE_MAP: Readonly<
 function mapOperationReceiptRow(
   row: QueryResultRow,
 ): VoiceOperationReceiptView | null {
-  const receiptStatus = row.receipt_status
-    ? String(row.receipt_status)
-    : null;
-  const intentStatus = row.intent_status ? String(row.intent_status) : "drafting";
-  if (!receiptStatus && (intentStatus === "drafting" || intentStatus === "qualified")) {
+  const receiptStatus = row.receipt_status ? String(row.receipt_status) : null;
+  const intentStatus = row.intent_status
+    ? String(row.intent_status)
+    : "drafting";
+  if (
+    !receiptStatus &&
+    (intentStatus === "drafting" || intentStatus === "qualified")
+  ) {
     return null;
   }
   const state: VoiceOperationReceiptView["state"] =
@@ -3288,7 +3345,8 @@ export function createVoiceStatePersistencePort(
       );
       if (existing) {
         return {
-          taskRef: existing.taskRef ?? input.taskRef ?? `task_${existing.intentId}`,
+          taskRef:
+            existing.taskRef ?? input.taskRef ?? `task_${existing.intentId}`,
           created: false,
         };
       }
