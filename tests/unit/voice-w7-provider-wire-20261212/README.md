@@ -17,7 +17,10 @@ only. Keep the callback synchronous and short. Each immutable event contains
 an independent connection digest and a sequence starting at one.
 
 - `argument_delta` and `arguments_complete` identify provider protocol
-  events. A done frame can contain invalid JSON or invalid tool arguments.
+  events. OpenAI argument events require a non-empty item ID and a
+  non-negative integer output index. A done frame can contain invalid JSON
+  or invalid tool arguments. Gemini calls with omitted or null `args` are
+  observed as complete, matching the adapter's empty-object default.
   Join the actual execution boundary by call ID before assessing VA-R01.
   Replayed wire events remain visible even where dispatch deduplicates them.
 - `tool_result_sent` means the socket accepted a send. It does not confirm

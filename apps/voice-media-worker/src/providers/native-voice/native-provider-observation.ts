@@ -187,7 +187,8 @@ export function createNativeProviderProjection(
       if (!object(item) || !identifier(item.id) || !tool(item.name)) continue;
       if (outbound) {
         if (object(item.response)) sent(item.id, item.name);
-      } else if (object(item.args)) {
+      } else if (object(item.args ?? {})) {
+        // The Gemini adapter treats omitted or null args as an empty object.
         complete(item.id, { tool_name: item.name });
       }
     }

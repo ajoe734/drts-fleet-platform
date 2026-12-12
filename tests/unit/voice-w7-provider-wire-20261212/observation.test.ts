@@ -16,6 +16,24 @@ import {
   vertex,
 } from "./memory";
 
+async function connectGemini() {
+  const { factory, url, sockets } = fixture(vertex);
+  const session = new GeminiLiveDuplexSession(factory, {
+    url,
+    headers,
+    voice: "Aoede",
+    model:
+      "projects/offline-project/locations/us-central1/publishers/google/models/offline-model",
+  });
+  onTestFinished(() => session.terminate());
+  const connected = session.connect();
+  const socket = sockets[0]!;
+  socket.open();
+  socket.frame({ setupComplete: {} });
+  await connected;
+  return { session, socket };
+}
+
 it("isolates a broken internal projection from socket delivery and shutdown", async () => {
   const socket = new MemorySocket();
   const transport = new FramedNetworkTransport(
@@ -46,24 +64,11 @@ it("isolates a broken internal projection from socket delivery and shutdown", as
 
 it("accepts a complete Gemini call on the actual adapter without claiming a delta, response ID or dispatcher execution", async () => {
   const { events } = collect();
-  const { factory, url, sockets } = fixture(vertex);
-  const session = new GeminiLiveDuplexSession(factory, {
-    url,
-    headers,
-    voice: "Aoede",
-    model:
-      "projects/offline-project/locations/us-central1/publishers/google/models/offline-model",
-  });
-  onTestFinished(() => session.terminate());
+  const { session, socket } = await connectGemini();
   const proposals: string[] = [];
   session.onEvent((event) => {
     if (event.kind === "tool_proposal") proposals.push(event.callId);
   });
-  const connected = session.connect();
-  const socket = sockets[0]!;
-  socket.open();
-  socket.frame({ setupComplete: {} });
-  await connected;
   socket.frame(delta);
   const id = "gemini-wire-call";
   const call = {
@@ -98,6 +103,66 @@ it("accepts a complete Gemini call on the actual adapter without claiming a delt
   expect(
     JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0].id,
   ).toBe(id);
+});
+
+it("observes Gemini empty arguments accepted by the adapter and pairs each result with its wire call", async () => {
+  const { events } = collect();
+  const { session, socket } = await connectGemini();
+  const proposals: Array<{ callId: string; args: unknown }> = [];
+  session.onEvent((event) => {
+    if (event.kind === "tool_proposal") {
+      proposals.push({ callId: event.callId, args: event.proposal.args });
+    }
+  });
+  const name = "list_bookings";
+  socket.frame({
+    toolCall: {
+      functionCalls: [[], "{}", 42, false].map((args, index) => ({
+        id: `malformed-${index}`,
+        name,
+        args,
+      })),
+    },
+  });
+  expect(proposals).toEqual([]);
+  expect(events.map((event) => event.event_type)).toEqual([
+    "provider_connected",
+  ]);
+
+  const calls = [
+    { id: "omitted-args", name },
+    { id: "null-args", name, args: null },
+    { id: "empty-object", name, args: {} },
+  ];
+  socket.frame({ toolCall: { functionCalls: calls } });
+  expect(proposals).toEqual(
+    calls.map(({ id }) => ({ callId: "1:" + id, args: {} })),
+  );
+  for (const { callId } of proposals) {
+    session.submitToolResult(callId, {
+      tool: name,
+      outcome: "ok",
+      data: {},
+      correlation_ref: "synthetic-empty-args",
+    });
+  }
+  expect(events.slice(1)).toMatchObject([
+    ...calls.map(({ id }) => ({
+      event_type: "arguments_complete",
+      call_id_sha256: digest(id),
+      tool_name: name,
+    })),
+    ...calls.map(({ id }) => ({
+      event_type: "tool_result_sent",
+      call_id_sha256: digest(id),
+      tool_name: name,
+    })),
+  ]);
+  expect(
+    socket.sent
+      .slice(-calls.length)
+      .map((sent) => JSON.parse(sent).toolResponse.functionResponses[0].id),
+  ).toEqual(calls.map(({ id }) => id));
 });
 
 it("projects only approved primitive metadata and never leaks arbitrary frame or credential content", () => {
