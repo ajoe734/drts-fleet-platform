@@ -1773,7 +1773,28 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
 
     it("VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once", async () => {
       const f = await cancelRebookFixture();
-      await present(f.s, f.replacement.proposalRef);
+      const slot = await present(f.s, f.replacement.proposalRef);
+      const confirmationQuery =
+        "SELECT state, armed_after_playback_seq::text, playback_generation FROM voice.confirmation WHERE confirmation_id=$1 AND proposal_id=$2";
+      const confirmationParams = [
+        slot.confirmationId,
+        f.replacement.proposalId,
+      ];
+      const armed = await read(
+        "B11 replacement confirmation after readback",
+        confirmationQuery,
+        confirmationParams,
+      );
+      expect(armed).toEqual([
+        {
+          state: "awaiting_answer",
+          armed_after_playback_seq: "42",
+          playback_generation: 1,
+        },
+      ]);
+      const completedEventQuery =
+        "SELECT event_type FROM voice.application_event WHERE voice_session_id=$1 AND operation_ref=$2 AND event_type='create_booking_completed'";
+      const completedEventParams = [f.s.sid, f.replacement.operationRef];
       const retry = () =>
         h.ports.executeToolCall(
           {
@@ -1813,6 +1834,15 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         outcome: "ok",
         data: { status: "drafting", resource_ref: null },
       });
+      observations.push({
+        label: "B11 public replacement operation after rollback",
+        rows: [
+          {
+            status: operation.data.status,
+            resource_ref: operation.data.resource_ref,
+          },
+        ],
+      });
       expect(
         await read(
           "B11 durable replacement draft has no bound order",
@@ -1827,7 +1857,12 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           [f.id],
         ),
       ).toEqual(f.cancelledRows);
-      expect(await h.counts(f.replacement.intentId)).toEqual({
+      const rolledBack = await h.counts(f.replacement.intentId);
+      observations.push({
+        label: "B11 replacement counts after rollback",
+        rows: [rolledBack],
+      });
+      expect(rolledBack).toEqual({
         orders: 0,
         links: 0,
         receipts: 0,
@@ -1835,16 +1870,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       });
       expect(
         await read(
-          "B11 failed replacement confirmation remains armed",
-          "SELECT state FROM voice.confirmation WHERE proposal_id=$1",
-          [f.replacement.proposalId],
+          "B11 failed replacement confirmation still awaits the same answer",
+          confirmationQuery,
+          confirmationParams,
         ),
-      ).toEqual([{ state: "armed" }]);
+      ).toEqual(armed);
       expect(
         await read(
           "B11 failed replacement has no completed event",
-          "SELECT event_type FROM voice.application_event WHERE voice_session_id=$1 AND operation_ref=$2 AND event_type='create_booking_completed'",
-          [f.s.sid, f.replacement.operationRef],
+          completedEventQuery,
+          completedEventParams,
         ),
       ).toEqual([]);
       const recovered = await retry();
@@ -1857,13 +1892,33 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         state: "succeeded",
         resourceRef: newId,
       });
-      expect((await retry()).data.booking_ref).toBe(newId);
-      expect(await h.counts(f.replacement.intentId)).toEqual({
+      const replay = await retry();
+      expect(replay).toMatchObject({
+        outcome: "ok",
+        data: { booking_ref: newId },
+      });
+      observations.push({
+        label: "B11 same-proposal retry and replay booking refs",
+        rows: [{ retry: newId, replay: replay.data.booking_ref }],
+      });
+      const committed = await h.counts(f.replacement.intentId);
+      observations.push({
+        label: "B11 replacement counts after retry and replay",
+        rows: [committed],
+      });
+      expect(committed).toEqual({
         orders: 1,
         links: 1,
         receipts: 1,
         audits: 1,
       });
+      expect(
+        await read(
+          "B11 replacement emits one completion event after retry and replay",
+          completedEventQuery,
+          completedEventParams,
+        ),
+      ).toEqual([{ event_type: "create_booking_completed" }]);
       expect(await businessState(f.s)).toEqual([
         { orders: 2, receipts: 2, links: 2, consumed: 3 },
       ]);
