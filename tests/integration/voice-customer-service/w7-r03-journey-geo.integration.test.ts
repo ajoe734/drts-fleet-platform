@@ -22,6 +22,7 @@ import {
 import {
   voiceAgentToolCallSchema,
   type GeocodeCandidate,
+  type GeoPoint,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
 import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
@@ -131,7 +132,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         h.repository.invalidateProposalsForTask(sid, task),
     };
 
-    function candidate(id: string): GeocodeCandidate {
+    function candidate(id: string, location: GeoPoint): GeocodeCandidate {
       return {
         candidateId: `provider-${id}`,
         providerCandidateId: `provider-${id}`,
@@ -139,14 +140,14 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         provider: "google",
         displayName: `synthetic-${id}`,
         address: `synthetic-${id}`,
-        location: { lat: 25.0478, lng: 121.517 },
+        location,
         confidence: "exact",
         metadata: { curbsideStopAllowed: true },
       };
     }
 
-    function geoHarness() {
-      let candidates = [candidate("A"), candidate("B")];
+    function geoHarness(location = { lat: 25.0478, lng: 121.517 }) {
+      let candidates = [candidate("A", location), candidate("B", location)];
       let identityOverride: string | undefined;
       const resolve = vi.fn(async (req: { placeId?: string | null }) => ({
         provider: "google",
@@ -154,8 +155,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         address: {
           address: `synthetic-${req.placeId}`,
           normalizedAddress: `synthetic-${req.placeId}`,
-          lat: 25.0478,
-          lng: 121.517,
+          ...location,
           placeId: identityOverride ?? req.placeId,
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
@@ -740,7 +740,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       task: string = randomUUID(),
       wheelchair = false,
     ) {
-      const g = geoHarness();
+      // Keep the booking fixture inside TAIPEI_CORE and clear of its seeded
+      // pickup restriction. The geo-only probes keep their original point.
+      const g = geoHarness({ lat: 25.06, lng: 121.52 });
       const refs: string[] = [];
       for (const field of ["pickup", "dropoff"] as const) {
         const row = await search(g, s, task, field);
@@ -748,10 +750,10 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           mode: "select",
           field,
           location_task_ref: row.locationTaskRef,
-          expected_resolution_version: 1,
+          expected_resolution_version: row.resolutionVersion,
           candidate_ref: String(row.candidates[0]!.candidate_ref),
         });
-        expect(selected.outcome).toBe("ok");
+        expect(selected.outcome, JSON.stringify(selected)).toBe("ok");
         refs.push(String(selected.data.location_ref));
       }
       const result = await h.ports.executeToolCall(
@@ -770,7 +772,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         },
         h.makeCtx(s, randomUUID()),
       );
-      expect(result.outcome).toBe("ok");
+      expect(result.outcome, result.error_message).toBe("ok");
       return (await h.repository.findProposalByRef(
         String(result.data.proposal_ref),
       ))!;
@@ -785,7 +787,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         },
         h.makeCtx(s, randomUUID()),
       );
-      expect(result.outcome).toBe("ok");
+      expect(result.outcome, result.error_message).toBe("ok");
       return result;
     }
 

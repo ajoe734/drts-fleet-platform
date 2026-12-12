@@ -7,8 +7,9 @@
 目前有 25 個正式 domain/repository PG probes，對應 37 案的部分資料庫義務。
 新增的 3 個退款 probes 與 2 個 B11 獨立取消／重訂 probes 均尚未 hosted 執行。
 B11 的跨產品可售性 preflight、正式複合流程及持久化補償追蹤仍缺證據；各案保留具體限制。
-只有 VA-L04 的 multi-order fence/link projection 有可沿用的歷史 hosted 證據，
-其餘新斷言仍為 `not_run`。原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
+逐案測試的 `hosted_r03_original_20` 欄對應舊組合 run 的精確 title 結果，
+只有 13 個通過的 probes 有獨立資料庫讀回。現行修正版尚待 hosted 驗證。
+原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
 只能證明讀取與 linking guard，不能當作第二次產品建單成功。
 本組新增的兩單 probe 兩次都走正式 prepare/confirm/transaction，沒有 SQL 植入成功收據。
 
@@ -32,21 +33,20 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
 - 已用原 workflow 的 `workflow_dispatch` 啟動
   [run 48907673101](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101)，
   immutable 組合 SHA `eeb518fdbf633d72ae4c8ed723b2d59e6499a643`，含 20 probes、
-  #3783 gate 與 #3794 正式修復。integration job `150451275645` 已建立但仍 queued，無 artifact/exit status。
-  只由 GitHub-hosted `postgis/postgis:16-3.4` 執行；未改 workflow 或排除其他失敗檔。
-- 本輪續查：classification `150414723621`、candidate `150414724045` 與
-  `changes` job `150435375693` 已成功；integration `150451275645` queued，
-  runner 尚未分配、steps 為空，artifact 仍為 0。
-  10 個 skipped jobs 是未選用的外部診斷／驗收，不是 R03 assertions。
-  API 未提供排隊原因。小型原始回覆及 digest 見 ledger。
-- 上述 immutable run 只含舊 20 probes。本輪新增退款與 B11 測試後，不得用它宣稱目前
-  25 probes 全數通過。原 run 保留不動，可用 `--source-ref` 驗證其原始版本；
-  新測試需後續新 immutable 組合 SHA 的完整 R03 hosted 結果。未重複 dispatch。
-
-恢復 hosted 驗證的條件是原 integration job 實際執行並產生最終結果／artifact。
-在此之前沒有 JSON reporter、readbacks 或測試退出碼可供核對；不以重複 dispatch
-或本 VM 的 DB 取代。成功時以其精確 source-ref 執行下列 validator；失敗時先讀完整 R03 結果，
-修正本 scope 內的失敗，其他 suite 的失敗保留並交 Supervisor 協調。
+  #3783 gate 與 #3794 修復。GitHub-hosted integration job
+  [150451275645](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101/job/150451275645)
+  已完成，R03 exit 1。PostgreSQL 16.4、PostGIS 3.4.3；29 項中 16 通過、13 失敗、0 跳過。
+  W7 通過 13、失敗 7，確認交易 suite 失敗 6，SMS suite 通過 3。
+  已下載 [artifact 16594082947](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101/artifacts/16594082947)
+  並核對 SHA-256、完整收件檔案、exact titles 與 13 組獨立讀回。失敗 probes 無讀回。
+- W7 六項於確認時拒絕。正式 `ServiceAreaService.evaluate` 的最小重現確認原座標落在
+  `TPE_STATION_PICKUP_BLOCK`，改用同服務區內的可上車 synthetic 座標。L01/B02 第二次
+  prepare 的同 task/field 由正式 repository 提升解析版本，fixture 改用讀回版本。
+  兩項修正均待匹配的 hosted 執行結果。
+- 確認交易 suite 的 6 項失敗發生於 `resolveDispatchQueueState` 讀取未初始化的
+  `complianceFlags`。上游組合 [run 48904027528](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48904027528)
+  的 R03 產物已驗到 6 個 TX 與 3 個 SMS 測試全部通過、零跳過，該次 checkout 未收錄 W7。
+  後續使用含上游修復的新 immutable 組合 SHA 跑全部 25 個 W7 probes 與原 R03 suites。
 
 ## 執行與邊界
 
@@ -73,8 +73,8 @@ refund grant、prepare/confirm、PaymentRefundService／Repository、ComplaintSe
 python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py
 ```
 
-取得 hosted artifact 後，用下列方式核對 exact titles、全部 R03 檔案、zero skips、
-原 20 組非空 readbacks、實際版本及當時 test/harness 內容一致性：
+下列命令會核對原 run 的 exact titles、全部 R03 檔案、13 組通過的讀回及當時
+test/harness 版本，並因該次 R03 失敗回傳 exit 1：
 
 ```sh
 python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py \
@@ -125,11 +125,11 @@ SQL 錯誤會拋出，並非本案指定的競態 error envelope；draft 狀態�
 | B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`；新增 W7 B09 probe                                                  | 舊 anchor 無 probe → 新增 1 probe；scoped checks exit 0，hosted 未執行                      | synthetic PSP／gateway；需新 25-probe hosted SHA                                             |
 | B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115；新增 W7 B10 2 probes                                                                          | 舊 anchor 無 probe → journal／receipt／replay／grant／policy assertions；hosted 未執行      | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
 | B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`；正式 ports／confirmation／repositories                                              | 前 anchor 無 B11 probe → 新增 2 probe；local checks 見 ledger，PG 未執行                    | 仍缺跨產品可售性、正式複合 preflight／持久化補償追蹤；不是產品修復                           |
-| 指定兩單取消                                     | W7 suite：`VA-L06 / VA-B04 / VA-C12`；`VoiceDomainToolPorts.handlePrepareBookingCancellation` / `OwnedMobilityService.cancelOwnedOrder` | 已增最小 probe；只取消 14:00，09:00 全列及原 create receipts 不變；hosted 待跑              | 無 assigned task/quota，不能證明釋放；取消狀態由 committed intent 投影，非新 command_receipt |
+| 指定兩單取消                                     | W7 suite：`VA-L06 / VA-B04 / VA-C12`；`VoiceDomainToolPorts.handlePrepareBookingCancellation` / `OwnedMobilityService.cancelOwnedOrder` | 原 run 在建單 fixture 受阻，未到取消的業務斷言；修正版待 hosted                             | 無 assigned task/quota，不能證明釋放；取消狀態由 committed intent 投影，非新 command_receipt |
 | 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                                  | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
-| G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask`         | 順序式 CAS/失效有 probe；尚無 hosted 結果                                                   | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
-| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                        | 原 20-probe dispatch 已啟動；目前 25 probes 尚無 pass credit                                | 等待完整 hosted 結果與 artifact，再逐案更新；F4 仍須重跑                                     |
-| `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                           | 尚未 handoff、review 或 merge                                                               | 原 PR 未包含上游 production repair；組合實證不替代同 candidate review/CI/正常 dev merge      |
+| G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask`         | 原 run 的順序式 CAS/失效 probe 通過，附 SQL 讀回                                            | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
+| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                        | 原 20-probe run 部分通過，完整 R03 exit 1；修正版 25 probes 待執行                          | 等待新組合 hosted 結果與 artifact，再逐案更新；F4 仍須重跑                                   |
+| `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                           | 尚未 handoff、review 或 merge                                                               | 上游修復與同 candidate review、CI、正常 dev merge 待完成                                     |
 
 先前 20-probe 本機 checks：scoped TypeScript、ESLint 與索引核對 exit 0；Vitest 載入
 20 tests / 20 skipped（exit 0，只證明收集與缺 URL 時不連 DB）；`git diff --check` exit 0。

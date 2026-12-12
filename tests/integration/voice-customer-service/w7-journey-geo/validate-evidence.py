@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check traceability, optionally verify hosted component results (never full VA pass)."""
 import argparse
+from collections import Counter
 import fnmatch
 import hashlib
 import json
@@ -99,19 +100,27 @@ def main():
     for suite in suites:
         matches = [path for path in expected_files if suite["name"] == path or suite["name"].endswith("/" + path)]
         require(len(matches) == 1, "Unexpected/missing R03 suite file")
-        require(suite["status"] == "passed" and suite["assertionResults"], "Failed/empty R03 suite")
+        require(suite["assertionResults"], f"Empty R03 suite: {matches[0]}")
         actual_files.extend(matches)
+        print(f"{matches[0]}: {dict(sorted(Counter(a['status'] for a in suite['assertionResults']).items()))}")
     require(len(actual_files) == len(expected_files) and set(actual_files) == set(expected_files), "R03 result file set mismatch")
-    assertions = [a for suite in suites for a in suite["assertionResults"]]
-    require(report.get("success") is True and assertions, "Hosted report failed/empty")
-    require(all(a["status"] == "passed" for a in assertions), "Hosted report has failed/skipped/pending/todo cases")
-    own = [s for s in suites if s["name"].endswith("/" + str(TEST.relative_to(ROOT)))]
+    own = [suite for suite, path in zip(suites, actual_files) if path == str(TEST.relative_to(ROOT))]
     require(len(own) == 1, "Missing or duplicate W7 suite")
     results = own[0]["assertionResults"]
     require(len(results) == len(titles) and {a["title"] for a in results} == set(titles), "W7 exact assertion identity mismatch")
     observations = back["outcomes"]
     require(len(observations) == len(titles) and {o["test"] for o in observations} == set(titles), "Missing/duplicate test readbacks")
-    require(all(o["readbacks"] for o in observations), "Missing independent readbacks")
+    readbacks_by_title = {o["test"]: o["readbacks"] for o in observations}
+    passed = [a for a in results if a["status"] == "passed"]
+    require(all(readbacks_by_title[a["title"]] for a in passed), "Missing independent readbacks for passed probes")
+    print(f"{len(passed)} W7 passed probe titles have independent readbacks; checkout={args.checkout_sha}, run={args.run_id}.")
+    assertions = [a for suite in suites for a in suite["assertionResults"]]
+    require(
+        report.get("success") is True
+        and all(suite["status"] == "passed" for suite in suites)
+        and all(a["status"] == "passed" for a in assertions),
+        "Full R03 gate failed: report contains failed/skipped/pending/todo results.",
+    )
     # afterEach can see provisional states; JSON reporter is final status authority.
     print(f"Hosted components verified: {len(results)} passed, zero skipped; checkout={args.checkout_sha}, run={args.run_id}.")
     if args.source_ref:
