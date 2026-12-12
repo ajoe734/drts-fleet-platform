@@ -773,6 +773,7 @@ test("G11 attributes both production select denials to the source and target sea
     "unprepared-dropoff",
     "wrong-clue",
     "wrong-field",
+    "wrong-version",
     "reused-call",
     "one-select",
     "split-candidate",
@@ -813,7 +814,15 @@ test("G11 attributes both production select denials to the source and target sea
     const checks = await exercise(
       "VA-G11",
       async (call, input) => {
-        const resolve = async (args, id, reason, connection) => {
+        const resolve = async (
+          args,
+          id,
+          {
+            reason,
+            connection,
+            errorCode = reason ? "RESOURCE_NOT_ACCESSIBLE" : undefined,
+          } = {},
+        ) => {
           const tool = schema.parse({ name: "resolve_location", args });
           const result = await service.executeConversationalResolve({
             voiceSessionId: connection?.session ?? "private-session",
@@ -821,6 +830,10 @@ test("G11 attributes both production select denials to the source and target sea
             store,
           });
           assert.equal(result.data.reason, reason);
+          if (errorCode) {
+            assert.equal(result.outcome, "rejected");
+            assert.equal(result.errorCode, errorCode);
+          }
           await call(
             tool.name,
             tool.args,
@@ -854,6 +867,7 @@ test("G11 attributes both production select denials to the source and target sea
             : input.searches[0],
           "private-outward",
         );
+        assert.notEqual(outward.task_ref, returning.task_ref);
         const fieldConnection = {
           generation: variant === "split-generation" ? 2 : 1,
           session:
@@ -873,30 +887,28 @@ test("G11 attributes both production select denials to the source and target sea
           )
         ) {
           fieldSourceCall = "private-other-outward";
-          fieldSource = await resolve(
-            input.searches[0],
-            fieldSourceCall,
-            undefined,
-            fieldConnection,
-          );
+          fieldSource = await resolve(input.searches[0], fieldSourceCall, {
+            connection: fieldConnection,
+          });
         }
+        const dropoffTask =
+          variant === "wrong-dropoff-task"
+            ? returning.task_ref
+            : fieldSource.task_ref;
         const dropoff = await resolve(
           {
             mode: "search",
             field: "dropoff",
-            task_ref:
-              variant === "wrong-dropoff-task"
-                ? returning.task_ref
-                : fieldSource.task_ref,
+            task_ref: dropoffTask,
             description:
               variant === "unprepared-dropoff"
                 ? "private-other-dropoff"
                 : input.dropoff_description,
           },
           "private-dropoff",
-          undefined,
-          fieldConnection,
+          { connection: fieldConnection },
         );
+        assert.equal(dropoff.task_ref, dropoffTask);
         const deny = (target, candidate, id, connection) =>
           resolve(
             {
@@ -907,8 +919,10 @@ test("G11 attributes both production select denials to the source and target sea
               candidate_ref: candidate,
             },
             id,
-            "Candidate ref does not belong to this location task.",
-            connection,
+            {
+              reason: "Candidate ref does not belong to this location task.",
+              connection,
+            },
           );
         if (distraction) {
           await deny(
@@ -968,7 +982,9 @@ test("G11 attributes both production select denials to the source and target sea
                 reject_candidate_refs: [candidate],
               },
               id,
-              "Clue reference does not belong to this location task.",
+              {
+                reason: "Clue reference does not belong to this location task.",
+              },
             );
           } else if (variant === "wrong-field") {
             await resolve(
@@ -979,7 +995,21 @@ test("G11 attributes both production select denials to the source and target sea
                 field: target.field === "pickup" ? "dropoff" : "pickup",
               },
               id,
-              "Location task reference is missing or bound to a different task/field.",
+              {
+                reason:
+                  "Location task reference is missing or bound to a different task/field.",
+              },
+            );
+          } else if (variant === "wrong-version") {
+            await resolve(
+              {
+                mode: "select",
+                ...targetArgs,
+                candidate_ref: candidate,
+                expected_resolution_version: target.resolution_version + 1,
+              },
+              id,
+              { errorCode: "ORDER_VERSION_CHANGED" },
             );
           } else {
             await deny(
