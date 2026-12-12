@@ -69,6 +69,7 @@ const D2_PROFILE = {
   provider: "live_openai_realtime_or_gemini_live",
   database: "formal_api_and_migrated_postgresql_postgis",
   carrier_pstn_required: false,
+  dispatch_supply_when_needed: "isolated_test_drivers_and_vehicles",
 };
 
 const APPROVAL_REQUIREMENTS = {
@@ -267,7 +268,9 @@ function validateSource(fixture, owners) {
       exception
         ? levels.length === exception.length &&
             exception.every((level) => levels.includes(level))
-        : levels.includes(D2_LIVE),
+        : levels.includes(D2_LIVE) &&
+            !levels.includes(D4_PILOT) &&
+            (!levels.includes(D3_HUMAN_AUDIO) || levels.includes(D3_CARRIER)),
       `canonical_layer_mismatch:${id}`,
     );
     if (levels.includes(D2_LIVE)) d2Count++;
@@ -289,6 +292,15 @@ function validateSource(fixture, owners) {
         ].includes(env.psp_payment),
       `invalid_required_environment:${id}`,
     );
+    if (levels.includes(D3_HUMAN_AUDIO)) {
+      const strata = row.stratification;
+      requireValue(
+        [strata?.language_stratum, strata?.holdout_partition].every(
+          (value) => typeof value === "string" && TOKEN.test(value),
+        ),
+        `invalid_human_audio_stratification:${id}`,
+      );
+    }
   }
   requireValue(d2Count === 77, "expected_77_original_d2_cases");
 }
@@ -377,6 +389,8 @@ function mapCase(row, smoke) {
       d3_carrier_pstn: carrier,
       d3_human_audio: humanAudio
         ? {
+            language_stratum: row.stratification.language_stratum,
+            holdout_partition: row.stratification.holdout_partition,
             evaluation:
               id === "VA-M06"
                 ? "native_taiwanese_output_blind_review"
@@ -386,7 +400,17 @@ function mapCase(row, smoke) {
       d4_pilot_cutover: pilot,
     },
     unverified_approvals: {
-      d1: realDb ? ["isolated_hosted_runner"] : [],
+      d1: realDb
+        ? [
+            "isolated_hosted_runner",
+            ...sandboxes.filter(
+              (sandbox) =>
+                sandbox === "psp_refund_sandbox" ||
+                sandbox === "otp_sms_test_channel" ||
+                sandbox === "callback_test_channel",
+            ),
+          ]
+        : [],
       d2: d2Gaps,
       d3: d3Gaps,
       d4: pilot ? ["pilot_cutover", "live_provider_budget"] : [],

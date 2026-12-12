@@ -1,0 +1,382 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { buildCaseMap, loadCaseMap } from "./case-map.mjs";
+
+const fixtureBytes = readFileSync(
+  new URL(
+    "../../../fixtures/voice-customer-service/cases-86.json",
+    import.meta.url,
+  ),
+);
+const fixture = JSON.parse(fixtureBytes.toString("utf8"));
+const { acceptance_case_owners: owners } = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+
+const map = loadCaseMap();
+const byId = new Map(map.cases.map((row) => [row.case_id, row]));
+const d2Level = "D2_formal_composition_live_provider";
+const carrierLevel = "D3_live_telephony_pstn";
+const humanAudioLevel = "D3_human_audio_stratified";
+const pilotLevel = "D4_pilot_cutover";
+
+test("the production loader preserves all canonical identities and obligations", () => {
+  assert.equal(
+    map.fixture.sha256,
+    createHash("sha256").update(fixtureBytes).digest("hex"),
+  );
+  assert.equal(byId.size, fixture.governance.total_cases);
+  assert.equal(map.cases.length, 86);
+  assert.deepEqual(map.coverage.group_counts, fixture.summary.group_counts);
+  const counts = {};
+  for (const source of fixture.cases) {
+    const row = byId.get(source.case_id);
+    assert.equal(row.group, source.group, row.case_id);
+    counts[row.group] = (counts[row.group] ?? 0) + 1;
+    assert.equal(
+      row.full_acceptance_owner,
+      source.full_acceptance_owner,
+      row.case_id,
+    );
+    assert.equal(row.full_acceptance_owner, owners[row.case_id], row.case_id);
+    assert.deepEqual(
+      row.critical_evidence_keys,
+      source.critical_evidence_keys,
+      row.case_id,
+    );
+    assert.deepEqual(
+      row.required_evidence_levels,
+      source.required_evidence_levels,
+      row.case_id,
+    );
+    assert.deepEqual(
+      row.required_environment,
+      source.required_environment,
+      row.case_id,
+    );
+    assert.equal(row.harness_status, "not_run", row.case_id);
+    for (const key of [
+      "title",
+      "reproducible_inputs",
+      "expected_effects",
+      "negative_cases",
+      "initial_status",
+    ]) {
+      assert.equal(Object.hasOwn(row, key), false, `${row.case_id}:${key}`);
+    }
+  }
+  assert.deepEqual(counts, fixture.summary.group_counts);
+  assert.deepEqual(map.coverage.evidence_level_counts, {
+    D1_contract_unit: 78,
+    D1_real_db: 55,
+    [d2Level]: 77,
+    [carrierLevel]: 67,
+    [humanAudioLevel]: 16,
+    [pilotLevel]: 2,
+  });
+});
+
+test("initializing a map preserves a pre-existing recorded status and is repeatable", () => {
+  const input = structuredClone(fixture);
+  input.cases[0].initial_status = "passed";
+  const before = structuredClone(input);
+  const first = buildCaseMap(input, owners);
+  assert.deepEqual(first, buildCaseMap(input, owners));
+  assert.equal(first.cases[0].harness_status, "not_run");
+  first.cases[0].critical_evidence_keys.pop();
+  first.smoke[0].checks.pop();
+  assert.deepEqual(
+    buildCaseMap(input, owners).cases[0].critical_evidence_keys,
+    before.cases[0].critical_evidence_keys,
+  );
+  assert.deepEqual(buildCaseMap(input, owners).smoke[0], map.smoke[0]);
+  assert.deepEqual(input, before);
+});
+
+test("77 D2 routes and nine exceptions preserve overlapping D1, D3 and D4 requirements", () => {
+  assert.equal(map.cases.filter((row) => row.prerequisites.d2).length, 77);
+  assert.deepEqual(
+    map.cases
+      .filter((row) => !row.prerequisites.d2)
+      .map((row) => row.case_id)
+      .sort(),
+    [
+      "VA-A03",
+      "VA-A06",
+      "VA-A07",
+      "VA-A08",
+      "VA-M05",
+      "VA-R02",
+      "VA-R04",
+      "VA-R07",
+      "VA-R08",
+    ],
+  );
+  assert.deepEqual(byId.get("VA-A03").unverified_approvals, {
+    d1: [],
+    d2: [],
+    d3: [],
+    d4: [],
+  });
+  assert.equal(byId.get("VA-R04").prerequisites.d1_real_db, true);
+  assert.equal(
+    byId.get("VA-A06").required_environment.database,
+    "hosted_postgres_postgis_with_seed_legacy_data",
+  );
+  assert.equal(byId.get("VA-M05").prerequisites.d3_carrier_pstn, true);
+  assert.equal(
+    byId.get("VA-M05").prerequisites.d3_human_audio.holdout_partition,
+    "final_holdout",
+  );
+  for (const id of ["VA-A07", "VA-A08"]) {
+    const row = byId.get(id);
+    assert.equal(row.prerequisites.d4_pilot_cutover, true);
+    assert.deepEqual(row.required_evidence_levels, [pilotLevel]);
+    assert.ok(row.unverified_approvals.d4.includes("pilot_cutover"));
+  }
+  const overlap = byId.get("VA-B01");
+  assert.equal(overlap.prerequisites.d1_real_db, true);
+  assert.ok(overlap.prerequisites.d2);
+  assert.equal(overlap.prerequisites.d3_carrier_pstn, true);
+  assert.ok(overlap.unverified_approvals.d3.includes("carrier_pstn"));
+  assert.ok(!overlap.unverified_approvals.d2.includes("carrier_pstn"));
+  const language = byId.get("VA-M06");
+  assert.ok(language.prerequisites.d2);
+  assert.equal(
+    language.prerequisites.d3_human_audio.evaluation,
+    "native_taiwanese_output_blind_review",
+  );
+  assert.ok(
+    language.unverified_approvals.d3.includes("consented_human_holdout"),
+  );
+  assert.ok(
+    !language.unverified_approvals.d2.includes("consented_human_holdout"),
+  );
+  for (const id of [
+    "VA-C07",
+    "VA-G08",
+    "VA-G11",
+    "VA-R01",
+    "VA-R03",
+    "VA-A02",
+  ]) {
+    assert.ok(byId.get(id).prerequisites.d2, id);
+    assert.equal(byId.get(id).prerequisites.d3_carrier_pstn, false, id);
+  }
+  assert.equal(map.d2_profile.carrier_pstn_required, false);
+});
+
+test("D2 profiles retain audio references, protocol, Geo, and isolated side-effect gates", () => {
+  assert.deepEqual(map.d2_profile.rtp, {
+    codec: "PCMU",
+    clock_hz: 8000,
+    channels: 1,
+    packetization_ms: 20,
+  });
+  const booking = byId.get("VA-B01");
+  assert.deepEqual(booking.prerequisites.d2.audio_input, {
+    utterance_refs: ["utt_b01_01", "utt_b01_02"],
+    needs_scenario_audio_trigger: false,
+  });
+  assert.ok(booking.prerequisites.sandboxes.includes("isolated_dispatch_pool"));
+  const stream = byId.get("VA-R01");
+  assert.deepEqual(stream.prerequisites.d2.audio_input, {
+    utterance_refs: [],
+    needs_scenario_audio_trigger: true,
+  });
+  assert.deepEqual(stream.prerequisites.d2.provider_protocol_features, [
+    "tool_arguments_delta",
+    "tool_arguments_done",
+  ]);
+  assert.ok(
+    stream.unverified_approvals.d2.includes("arguments_delta_provider_profile"),
+  );
+  for (const id of ["VA-G04", "VA-G08", "VA-G11"]) {
+    assert.ok(
+      byId.get(id).unverified_approvals.d2.includes("live_geo_and_site_data"),
+    );
+  }
+  assert.ok(
+    byId.get("VA-H08").prerequisites.sandboxes.includes("isolated_agent_sip"),
+  );
+  assert.ok(
+    byId
+      .get("VA-H10")
+      .prerequisites.sandboxes.includes("callback_test_channel"),
+  );
+  assert.ok(
+    byId.get("VA-H10").prerequisites.sandboxes.includes("otp_sms_test_channel"),
+  );
+  assert.ok(
+    byId.get("VA-B10").prerequisites.sandboxes.includes("psp_refund_sandbox"),
+  );
+  assert.ok(
+    !byId.get("VA-B09").prerequisites.sandboxes.includes("psp_refund_sandbox"),
+  );
+  assert.ok(
+    !byId
+      .get("VA-S02")
+      .prerequisites.sandboxes.includes("otp_sms_test_channel"),
+  );
+  for (const row of map.cases) {
+    for (const gap of Object.values(row.unverified_approvals).flat()) {
+      assert.ok(map.approval_requirements[gap], `${row.case_id}:${gap}`);
+    }
+  }
+});
+
+test("ten ordered smoke stages reference only eligible cases and keep D1 assistance distinct", () => {
+  assert.deepEqual(
+    map.smoke.map(({ order }) => order),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  );
+  assert.deepEqual(
+    map.smoke.map(({ id }) => id),
+    [
+      "sip_basic",
+      "booking_happy_path",
+      "dispatch_readback",
+      "barge_in",
+      "ambiguous_location",
+      "mixed_language",
+      "handoff",
+      "hangup_recovery",
+      "provider_api_fault",
+      "reservation_change_cancel",
+    ],
+  );
+  assert.deepEqual(map.smoke[0].d2_case_ids, []);
+  assert.deepEqual(byId.get("VA-B01").smoke_orders, [2, 3]);
+  assert.deepEqual(map.smoke[8].d1_support_case_ids, ["VA-R04"]);
+  assert.deepEqual(byId.get("VA-R04").smoke_orders, [9]);
+  assert.deepEqual(byId.get("VA-M05").smoke_orders, []);
+  for (const step of map.smoke) {
+    assert.equal(step.harness_status, "not_run");
+    for (const id of step.d2_case_ids) {
+      assert.ok(byId.get(id).prerequisites.d2, id);
+      assert.ok(byId.get(id).smoke_orders.includes(step.order), id);
+    }
+    for (const id of step.d1_support_case_ids) {
+      assert.equal(byId.get(id).prerequisites.d2, null, id);
+      assert.equal(byId.get(id).prerequisites.d1_real_db, true, id);
+    }
+  }
+});
+
+const mutations = [
+  ["missing case", (input) => input.cases.pop(), /expected_86_cases/],
+  [
+    "duplicate ID",
+    (input) => {
+      input.cases[1].case_id = "VA-L01";
+    },
+    /duplicate_case_id:VA-L01/,
+  ],
+  [
+    "noncanonical ID",
+    (input) => {
+      input.cases[0].case_id = "VA-L10";
+    },
+    /invalid_case_id:row_1/,
+  ],
+  [
+    "wrong group",
+    (input) => {
+      input.cases[0].group = "VA-H";
+    },
+    /invalid_group:VA-L01/,
+  ],
+  [
+    "owner reassignment",
+    (input) => {
+      input.cases[0].full_acceptance_owner = "VCS-TELEPHONY-001";
+    },
+    /canonical_owner_mismatch:VA-L01/,
+  ],
+  [
+    "empty evidence keys",
+    (input) => {
+      input.cases[0].critical_evidence_keys = [];
+    },
+    /invalid_critical_evidence_keys:VA-L01/,
+  ],
+  [
+    "repeated evidence key",
+    (input) => {
+      input.cases[0].critical_evidence_keys.push("candidate_version");
+    },
+    /invalid_critical_evidence_keys:VA-L01/,
+  ],
+  [
+    "unknown evidence level",
+    (input) => {
+      input.cases[0].required_evidence_levels.push("D2_mock");
+    },
+    /invalid_evidence_levels:VA-L01/,
+  ],
+  [
+    "D2 population drift",
+    (input) => {
+      input.cases[0].required_evidence_levels =
+        input.cases[0].required_evidence_levels.filter(
+          (level) => level !== d2Level,
+        );
+      input.cases
+        .find((row) => row.case_id === "VA-M05")
+        .required_evidence_levels.push(d2Level);
+    },
+    /canonical_layer_mismatch:VA-L01/,
+  ],
+  [
+    "D4 promoted into D2",
+    (input) => {
+      input.cases
+        .find((row) => row.case_id === "VA-A07")
+        .required_evidence_levels.push(d2Level);
+    },
+    /canonical_layer_mismatch:VA-A07/,
+  ],
+  [
+    "stratified lane without its carrier obligation",
+    (input) => {
+      const row = input.cases.find((item) => item.case_id === "VA-M06");
+      row.required_evidence_levels = row.required_evidence_levels.filter(
+        (level) => level !== carrierLevel,
+      );
+    },
+    /canonical_layer_mismatch:VA-M06/,
+  ],
+  [
+    "unknown Geo requirement",
+    (input) => {
+      input.cases[0].required_environment.geo_provider =
+        "unrecognized_geo_policy";
+    },
+    /invalid_required_environment:VA-L01/,
+  ],
+  [
+    "invalid audio reference",
+    (input) => {
+      input.cases[0].reproducible_inputs.turns_or_steps.find(
+        (step) => step.source_utterance_ref,
+      ).source_utterance_ref = "../private.wav";
+    },
+    /invalid_utterance_refs:VA-L01/,
+  ],
+];
+
+for (const [name, mutate, error] of mutations) {
+  test(`rejects ${name}`, () => {
+    const input = structuredClone(fixture);
+    mutate(input);
+    assert.throws(() => buildCaseMap(input, owners), error);
+  });
+}
