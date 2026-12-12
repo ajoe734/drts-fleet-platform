@@ -113,7 +113,17 @@ def main():
     sysroot = args.sysroot.resolve(strict=True)
     pkgconfig = args.pkg_config.resolve(strict=True)
     inventory, packages = dependency_profile(sysroot)
+    uuid = Path('/lib/x86_64-linux-gnu/libuuid.so.1').resolve(strict=True)
+    if digest(uuid) != LOCK['hostLibrarySha256']['libuuid.so.1']:
+        raise ValueError('Unpinned host libuuid.so.1')
     args.work.mkdir()
+    # The reused header sysroot has a dangling libuuid.so development link.
+    # Give only that library a private, pinned shared-link alias, so -luuid
+    # cannot silently fall back to the sysroot's non-PIC static archive.
+    # Never repair/mutate the shared dependency sysroot in place.
+    link_overlay = args.work / 'link-libs'
+    link_overlay.mkdir()
+    (link_overlay / 'libuuid.so').symlink_to(uuid)
     env = {k: v for k, v in os.environ.items() if k not in
            {"MAKEFLAGS", "MFLAGS", "LD_PRELOAD", "LD_LIBRARY_PATH", "CFLAGS", "CPPFLAGS", "LDFLAGS"}}
     env.update({"LC_ALL": "C", "TZ": "UTC", "SOURCE_DATE_EPOCH": "1797033600", "ZERO_AR_DATE": "1"})
@@ -134,6 +144,7 @@ def main():
                 "sysroot": str(sysroot), "pkgConfig": identity(pkgconfig), "jobs": args.jobs,
                 "environment": {k: env[k] for k in ("LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE")},
                 "catalog": catalogs, "hostPackages": packages, "invocation": sys.argv,
+                "hostLibraries": [identity(uuid)],
                 "runtimeExecuted": False, "hostInstall": False}
     (args.work / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
     # Inventory existing dependencies in place; no archive/sysroot copies.
@@ -147,7 +158,7 @@ def main():
     stage.mkdir()
     inc = f"-I{sysroot}/usr/include -I{sysroot}/usr/include/x86_64-linux-gnu -I{sysroot}/usr/include/libxml2"
     lib = sysroot / "usr/lib/x86_64-linux-gnu"
-    link = f"-L{lib} -Wl,-rpath-link,{lib}"
+    link = f"-L{link_overlay} -L{lib} -Wl,-rpath-link,{lib}"
     env.update({"CPPFLAGS": inc, "LDFLAGS": link, "PKG_CONFIG": str(pkgconfig)})
     runner.run("srtp-configure", [srtp / "configure", "--prefix=" + PREFIX, "--enable-openssl",
                                 f"CFLAGS=-O2 -g -fPIC -ffile-prefix-map={args.work}=/build/drts-pbx"], srtp)
