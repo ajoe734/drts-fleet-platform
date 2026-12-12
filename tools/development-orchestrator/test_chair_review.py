@@ -94,6 +94,41 @@ class ChairmanFlowTests(unittest.TestCase):
         parent["external_gate"] = False
         self.assertEqual(supervisor.blocked_task_triage_action({"tasks": [parent]}, parent), ("create_unblock_task", None))
 
+    def test_unchanged_owner_wait_reaches_chair_once_until_scope_or_dependency_changes(self) -> None:
+        task = {"id": "WAIT-13", "status": "in_progress", "owner": "Codex", "reviewer": "Claude",
+                "write_scopes": ["src/a"], "depends_on": ["FIX-13"]}
+        upstream = {"id": "FIX-13", "status": "done"}
+        status = {"tasks": [task, upstream]}
+        entry = {"agent_id": "codex", "task_id": task["id"], "count": 2,
+                 "fingerprint": supervisor.material_task_fingerprint(task, {"FIX-13": upstream})}
+        state = {"progress_streaks": {"WAIT-13:codex": entry}}
+
+        def digest():
+            return supervisor.operational_review_fingerprint(status, {}, state)
+
+        def message():
+            return supervisor.build_chair_review_message(
+                {"paths": {}}, reason="operational_review", markdown_path=Path("review.md"),
+                json_path=Path("review.json"), approval_state={}, state=state, status=status,
+            )
+
+        baseline = digest()
+        self.assertNotIn("WAIT-13", message())
+        entry["count"] = 3
+        escalated = digest()
+        self.assertNotEqual(baseline, escalated)
+        self.assertIn("WAIT-13", message())
+        task["next"] = "Waiting again"
+        entry["count"] = 26
+        self.assertEqual(digest(), escalated)
+        task["write_scopes"].append("src/b")
+        self.assertEqual(digest(), baseline)
+        self.assertNotIn("WAIT-13", message())
+        task["write_scopes"].pop()
+        upstream["status"] = "review"
+        entry["fingerprint"] = supervisor.material_task_fingerprint(task, {"FIX-13": upstream})
+        self.assertNotIn("WAIT-13", message())
+
     def test_chair_review_message_includes_provider_health_context(self) -> None:
         message = supervisor.build_chair_review_message(
             {
@@ -4209,6 +4244,26 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.runtime_log.exists(), "rejected recovery wrote a Supervisor activity log")
         self.assertFalse(self.board_log.exists(), "rejected recovery wrote a board activity log")
+
+    def test_chair_context_keeps_unrelated_or_stale_blockers_open(self) -> None:
+        from control_plane.domain.chair_policy import candidate_ci_recovery_identity
+        from control_plane.runtime.supervisor_runtime import candidate_ci_recovery_context
+
+        identity = candidate_ci_recovery_identity(self.task)
+        typed = {"kind": "candidate_ci", "candidate_ci_identity": identity}
+        original = self.board["blockers"][0]
+        self.board["blockers"] = [{**original, **typed}, {**original, **typed, "message": "Second CI observation"}]
+        self.assertEqual(candidate_ci_recovery_context(self.board, self.task)["open_blockers"], 2)
+        for additional in (
+            original,
+            {**original, "kind": "external_gate"},
+            {**original, **typed, "candidate_ci_identity": {**identity, "candidate_generation": "old"}},
+        ):
+            with self.subTest(additional=additional):
+                two_ci_rows = self.board["blockers"]
+                self.board["blockers"] = [*two_ci_rows, additional]
+                self.assertIsNone(candidate_ci_recovery_context(self.board, self.task))
+                self.board["blockers"] = two_ci_rows
 
     def test_actual_chair_path_uses_real_GH_classifier_and_temp_board_writer(self) -> None:
         import github_bus

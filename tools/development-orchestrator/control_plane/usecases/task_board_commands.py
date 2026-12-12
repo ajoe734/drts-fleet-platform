@@ -133,7 +133,8 @@ class TaskBoardCommandExecutor:
                             "role": os.environ.get("ORCH_DISPATCH_ROLE", ""),
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
-                            "summary": str(args[-1]), "at": task.get("last_update")}
+                            "summary": str(args[1] if command in {"progress", "blocker"} else args[-1]),
+                            "at": task.get("last_update")}
         # Bound task history; one receipt per run, newer entries survive restart.
         while len(receipts) > 32:
             receipts.pop(next(iter(receipts)))

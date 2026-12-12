@@ -20,6 +20,21 @@ reference it at handoff; use the lifecycle below without extra transitions.
 
 Never call `done` directly. Never use branch-only, a merged commit message, or a stale CI run as a substitute for candidate evidence.
 
+For a failed source candidate, verify the PR head and the failure before choosing a route.
+
+- For a confirmed upstream fix already tracked by an unfinished implementation task, use
+  `ai-status.sh progress <id> "<evidence>" --wait-for-task <upstream-id> [<another-id> ...]`.
+  This adds ordinary dependencies and keeps the failed CI evidence. When they finish, the owner
+  verifies the candidate again. Do this before calling `start`, which clears the original handoff.
+- For a rerun of an unapproved candidate where CI is the only obstacle, use
+  `ai-status.sh blocker <id> "<evidence>" <reviewer> --candidate-ci`. Use the assigned reviewer's
+  actual agent name. The Chair must verify the same PR, branch, SHA, generation, original handoff
+  and successful CI. Multiple blockers must all explicitly identify that candidate. Recovery
+  returns it for independent review and grants no approval.
+- For missing write access or a different blocker, use a normal `blocker` with the exact files
+  and evidence. Never infer dependencies from status text. Three consecutive progress reports
+  with unchanged task state surface the wait for Chair review without granting extra access.
+
 During `acceptance` or after `done`, owner `progress` reports behave as `note`:
 they update the message while preserving the candidate, review, CI, merge,
 acceptance evidence and outstanding gates. `start` rejects those states so a

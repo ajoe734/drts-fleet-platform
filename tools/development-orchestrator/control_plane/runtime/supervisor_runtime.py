@@ -72,6 +72,7 @@ from control_plane.domain.unblock_resolution import (
 from control_plane.domain.chair_policy import (
     CANDIDATE_CI_RECOVERED,
     MERGED_ACCEPTANCE_RESUME_ACTION_KEYS,
+    candidate_ci_blockers_recoverable,
     candidate_ci_recovery_identity,
     normalize_review_defaults as normalize_domain_review_defaults,
     open_blocker_fingerprint,
@@ -4930,7 +4931,9 @@ def consume_progress_outcome(
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
-        streak = record_progress_streak(state, worker, material_task_fingerprint(task, task_map or {}), current)
+        fingerprint = material_task_fingerprint(task, task_map or {})
+        worker["progress_fingerprint"] = fingerprint
+        streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
@@ -5756,7 +5759,8 @@ def poll_workers(
             and not worker_matches_current_assignment(config, worker, task_map)
         )
         priority_escalation = (
-            worker.get("queue_event_id")
+            alive
+            and worker.get("queue_event_id")
             and current_mode == "execution"
             and worker.get("status") in active_worker_statuses
             and higher_priority_ready_task_exists(config, worker, task_map, state=state, active_statuses=active_worker_statuses)
@@ -6254,6 +6258,12 @@ def higher_priority_ready_task_exists(
     agent_id = normalize_agent_id(str(worker.get("agent_id") or worker.get("provider") or ""))
     agent_name = display_name_for(config, agent_id)
     current_task_id = str(worker.get("task_id") or "")
+    # A review takes the next free slot. Killing an owner between push
+    # and handoff loses the review request. Read the live task because
+    # the owner may have started from todo since the dispatch snapshot.
+    current_task = task_map.get(current_task_id) or {}
+    if worker.get("status") == "running" and current_task.get("status") == "in_progress":
+        return False
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
     schema = config.get("schema", {})
@@ -6291,6 +6301,10 @@ def higher_priority_ready_task_exists(
         if candidate_priority is None or candidate_priority >= current_priority:
             continue
         if not task_is_dispatch_eligible_for_agent(task, agent_name):
+            continue
+        if state is not None and redispatch_is_deferred(
+            state.get("workers", {}), task_id, agent_name, task=task, tasks_by_id=task_map
+        ):
             continue
         if state is not None and task_waiting_on_chair_reassignment(
             state,
@@ -6455,11 +6469,10 @@ def candidate_ci_recovery_context(status: dict[str, Any], task: dict[str, Any]) 
     identity = candidate_ci_recovery_identity(task)
     if identity is None:
         return None
-    fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), str(task.get("id") or ""))
-    # Narrow variant: exactly one open blocker. With 0 or 2+ the task has no
-    # explicit CI-recovery route (blockers carry no typed kind to pick from).
-    if open_count != 1:
+    blockers = status.get("blockers")
+    if not candidate_ci_blockers_recoverable(blockers, task, identity):
         return None
+    fingerprint, open_count = open_blocker_fingerprint(blockers, str(task.get("id") or ""))
     return {**identity, "blocker_fingerprint": fingerprint, "open_blockers": open_count}
 
 
@@ -6511,7 +6524,7 @@ CHAIR_CI_RECOVERY_RESERVE = 2
 
 def candidate_ci_recovery_ready(record: dict[str, Any]) -> bool:
     """Structurally explicit-positive: eligible recovery context (identity,
-    retained handoff, exactly one open blocker) whose board CI evidence is
+    retained handoff, a recoverable blocker set) whose board CI evidence is
     success for that exact candidate. No free text is inspected."""
     recovery = record.get("candidate_ci_recovery")
     task = record.get("task") or {}
@@ -6971,6 +6984,32 @@ def _chair_review_summary_lines(
     return approval_lines, failure_lines, provider_lines, dispatchable_provider_lines, dispatch_pause_lines, blocked_task_lines
 
 
+def repeated_owner_waits(
+    status: dict[str, Any] | None, state: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Surface a stable wait once per material state through ordinary chair review."""
+    records = state.get("progress_streaks") or {}
+    if not records:
+        return []
+    tasks = {row["id"]: row for row in (status or {}).get("tasks", [])
+             if isinstance(row, dict) and row.get("id")}
+    waits = []
+    for entry in records.values():
+        if not isinstance(entry, dict) or int(entry.get("count") or 0) < 3:
+            continue
+        task = tasks.get(entry.get("task_id"))
+        if not task or task.get("status") != "in_progress" or task.get("external_gate"):
+            continue
+        if not task.get("owner") or normalize_agent_id(task["owner"]) != entry.get("agent_id"):
+            continue
+        if not dependencies_satisfied(task, tasks, {"done"}):
+            continue
+        fingerprint = material_task_fingerprint(task, tasks)
+        if fingerprint == entry.get("fingerprint"):
+            waits.append((task["id"], fingerprint))
+    return sorted(waits)
+
+
 def build_chair_review_message(
     config: dict[str, Any],
     *,
@@ -6996,6 +7035,14 @@ def build_chair_review_message(
         provider_report=provider_report,
         status=status,
     )
+    waits = repeated_owner_waits(status, state)
+    wait_notice = ""
+    if waits:
+        wait_notice = (
+            "\n\nRepeated owner progress with unchanged task state (3+):\n"
+            + ", ".join(task_id for task_id, _ in waits)
+            + "\n請查核最新回報、寫入範圍與上游修復。列出具體待解事項，勿僅憑次數改派、擴權或放行。"
+        )
     machine_truth_lines: list[str] = []
     for label, key in (
         ("ai-status", "status_file"),
@@ -7062,7 +7109,7 @@ def build_chair_review_message(
         "- `dispatch_now` 只能對 machine truth 已符合派工條件的非 blocked 任務觸發。\n"
         "- `create_unblock_task` 只能用在下方 Dependency-ready blocked tasks；它會建立 task-scoped unblock child task，不會直接把 parent 從 blocked 改成 todo/done。\n"
         "- `resume_parent_task` 一般只能用在已經有 completed unblock child 的 blocked parent；它會把 parent 轉回可派工狀態，讓 owner 繼續主線執行。\n"
-        "- 唯一例外：摘要標示 `ci_recovery=eligible` 的 blocked task（僅限剛好一個 open blocker），若你實際確認唯一剩餘阻礙是原交審 candidate 的 CI 且已恢復，可明確輸出 `resume_parent_task` 並附 `resume_basis=candidate_ci_recovered`、`resume_status=in_progress`、摘要中的完整 `candidate_sha` / `candidate_generation` / `pr_url` / `blocker_fingerprint` 與具體 reason，不需新 helper。Supervisor 會重讀同 PR/head/branch 的 own-workflow CI 並比對 open blocker 集合，只沿原 handoff 恢復獨立 review；這不批准 Source、不適用仍有其他未解 blocker，普通 note 不會執行此動作。\n"
+        "- 唯一例外：摘要標示 `ci_recovery=eligible` 的 blocked task（單一舊格式 open blocker，或所有 open blockers 都明確綁在同一 candidate 的 CI），若你實際確認所有剩餘阻礙只涉及原交審 candidate 的 CI 且已恢復，可明確輸出 `resume_parent_task` 並附 `resume_basis=candidate_ci_recovered`、`resume_status=in_progress`、摘要中的完整 `candidate_sha` / `candidate_generation` / `pr_url` / `blocker_fingerprint` 與具體 reason，不需新 helper。Supervisor 會重讀同 PR/head/branch 的 own-workflow CI 並比對 open blocker 集合，只沿原 handoff 恢復獨立 review；這不批准 Source、不適用仍有其他未解 blocker，普通 note 不會執行此動作。\n"
         "- 另一對等例外：摘要標示 `merged_acceptance=eligible` 的 blocked task（該行帶 `open_blockers=0` 或 `open_blockers=1`、已獨立 review、同 SHA own CI 成功、已 merge、仍有 outstanding required acceptance keys）。若 `open_blockers=1`，你必須實際確認那一個 open blocker 是唯一剩餘阻礙；若 `open_blockers=0`，代表這個已 merge 的任務目前沒有任何 open blocker（原 blocker 已 resolved 或原本就沒有），不需要、也不要去確認或捏造一個不存在的 blocker，`blocker_fingerprint` 在這種情況下就是既有的空集合 fingerprint，照樣原樣抄錄即可。兩種 open_blockers 值都可明確輸出 `resume_parent_task` 並附 `resume_basis=merged_runtime_acceptance_ready`、`resume_status=acceptance`、以及摘要中那一行完整的 `candidate_sha` / `candidate_generation` / `merge_sha` / `candidate_branch` / `owner` / `reviewer` / `required_acceptance`（字串陣列）/ `depends_on`（字串陣列，可為空）/ `blocker_fingerprint` 與具體 reason，不需新 helper、不要附 `pr_url`、`helper` 或 `open_blockers`。這九項必須原樣抄自同一行摘要，任何一項與 Supervisor 重讀的現況不符都會整個拒絕、零殘留，不會改用重讀到的新值。Supervisor 會在既有 taskboard lock 下重新核對這個完整快照，只讓原 owner/reviewer 繼續記錄 required acceptance；這不核准任何 acceptance key、不寫 evidence、不適用 `open_blockers` 為 2 或以上（仍有其他未解 blocker）或尚未 merge 的任務。\n"
         "- `wait_for_parent_resolution` 表示 helper 明確保留 blocked，或主任务又回報了更新的阻塞；舊 helper done 不能再次恢復派工。保留阻塞與 next，具體落實剩餘 routing/產品修復後由 Supervisor 明確 resume，不要重建同一 helper 或只重試 owner。若同一行另有 `merged_acceptance=eligible`，舊 helper 歷史照舊不動，唯一可選的是上述明確 merged acceptance resume（不建新 helper、不經舊 helper resume）；不選則保持原狀。\n"
         "- 理由延期（不建 helper、也不給該任務任何 action）只限下方摘要中預期 `action=create_unblock_task`、且本輪沒有自己 `task_actions` 的被選中 blocked task，並且必須符合下列其一：(1) governance artifact 或 lineage 深度已達上限、recursion guard 會拒絕替它建 child 的既有 helper/治理列；(2) 它預設的穩定 helper ID（`<TASK-ID>-UNBLOCK-<KIND>`）已保留在 board 上或 archive 裡；(3) 其他一般任務，只有在同一份 JSON 同時帶有一個與某個被選中任務現況完全吻合的明確 `resume_parent_task`（`resume_basis=candidate_ci_recovered` 或 `merged_runtime_acceptance_ready`）的 mixed batch 裡才可延期。此外的一般任務（包括看起來只差真人 operator、已有人追蹤或已在 blocked_by / recommended_focus 評論過的）都不構成豁免，仍須輸出 `create_unblock_task`。這不是「所有 blocked 列都可延期」，也不要為此新建 helper-of-helper、history 或 archive 任務。mixed batch 裡的明確 resume 只要與現況不符（stale 或 malformed），整批會在任何動作前被拒絕，其中的延期一併失效。\n"
@@ -7086,6 +7133,7 @@ def build_chair_review_message(
         + "\n".join(approval_lines)
         + "\n\nRepeated failure loops:\n"
         + "\n".join(failure_lines)
+        + wait_notice
         + "\n\nProvider lane pauses / degraded lanes:\n"
         + "\n".join(provider_lines)
         + "\n\nDispatch-capable lanes (not paused; may still be busy):\n"
@@ -7155,6 +7203,7 @@ def operational_review_fingerprint(
     )
     payload = json.dumps(
         {
+            "repeated_owner_waits": repeated_owner_waits(status, state),
             "tasks": tasks,
             "approvals": sorted(
                 str(item.get("id") or item.get("task_id") or "")
@@ -8538,9 +8587,10 @@ def apply_chair_candidate_ci_resume_action(
     # Bind the Chair's observation: the same candidate on the same PR it saw.
     if any(action.get(key) != identity[key] for key in ("candidate_sha", "candidate_generation", "pr_url")):
         return False
-    fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
-    if open_count != 1 or action.get("blocker_fingerprint") != fingerprint:
+    recovery = candidate_ci_recovery_context(status, parent)
+    if recovery is None or action.get("blocker_fingerprint") != recovery["blocker_fingerprint"]:
         return False
+    fingerprint = recovery["blocker_fingerprint"]
     repo = infer_repo_slug(config, {})
     pr = bound_task_pr(parent, identity["candidate_branch"], identity["candidate_sha"])
     if not repo or not pr:
@@ -8626,7 +8676,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # Zero or one open blocker: a merged candidate whose runtime evidence has
     # landed may carry no open blocker at all. The exact fingerprint (the
     # empty-set digest for zero) still binds the Chair's view to both rereads;
-    # two or more stay rejected. candidate_ci_recovery_context keeps exactly one.
+    # two or more stay rejected for this acceptance route.
     fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
     if open_count > 1:
         return None
@@ -9413,7 +9463,9 @@ def dispatch_ready_tasks(
                 task_id = str(task.get(task_id_field) or "")
                 if not task_id:
                     continue
-                if redispatch_is_deferred(state.get("workers", {}), task_id, target_agent):
+                if redispatch_is_deferred(
+                    state.get("workers", {}), task_id, target_agent, task=task, tasks_by_id=task_map
+                ):
                     continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)

@@ -3141,6 +3141,33 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
         resume_at = supervisor.parse_runtime_timestamp(worker["redispatch_after"])
         return int((resume_at - now).total_seconds())
 
+    def test_corrected_scope_or_completed_dependency_releases_only_matching_wait(self) -> None:
+        state: dict[str, Any] = {"workers": {}, "queue": {"events": {}}}
+        config = {"ready_dispatcher": {"enabled": True}, "agents": {
+            "codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}}}
+        task = self._task(status="in_progress", write_scopes=["one", "two"])
+        now = datetime.now(timezone.utc)
+        worker = self._attempt(state, 0, task, now)
+        state["workers"]["done"] = worker
+        upstream = {"id": "NAV", "status": "in_progress", "owner": "Claude"}
+        with (
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [task, upstream]}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as wake,
+        ):
+            task.update(next="another summary", write_scopes=["two", "one"])
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            wake.assert_not_called()
+            task["write_scopes"].append("three")
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            wake.assert_called_once()
+            task["depends_on"] = ["NAV"]
+            state["workers"]["second"] = self._attempt(state, 1, task, now + timedelta(seconds=1))
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            upstream["status"] = "done"
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            self.assertEqual(wake.call_count, 2)
+
     def test_unchanged_progress_doubles_the_wait(self) -> None:
         state: dict[str, Any] = {}
         now = self.START

@@ -188,6 +188,93 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                 mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda value: value):
             ai_status.command_handoff(state, [task["id"], "Claude2", "Original owner handoff"])
 
+    def test_ci_wait_uses_existing_dispatch_gate_without_losing_candidate(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        self.reconcile(state, "failure", PR_URL=FROZEN_C073_TASK["pr_url"])
+        task = state["tasks"][0]
+        task["depends_on"] = ["OLD"]
+        upstream = {"id": "NAV", "status": "integrating", "owner": "Gemini", "depends_on": []}
+        state["tasks"].append(upstream)
+        before = copy.deepcopy(task)
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=True):
+            ai_status.command_progress(state, [task["id"], "Needs upstream fix", "--wait-for-task", "NAV"])
+        self.assertIsNone(self.decision(state))
+        self.assertEqual(task["depends_on"], ["OLD", "NAV"])
+        self.assertEqual(state["blockers"], [])
+        for key in ("candidate_review_handoff", "candidate_sha", "candidate_generation", "ci_status", "ci_sha"):
+            self.assertEqual(task[key], before[key])
+        upstream["status"] = "done"
+        self.assertEqual(self.decision(state).target_agent, "Claude")
+        self.assertEqual(task["ci_status"], "failure")
+        self.assertNotIn("reviewed_sha", task)
+
+    def test_stale_owner_cannot_record_wait_or_ci_blocker_on_newer_candidate(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        self.reconcile(state, "failure", PR_URL=FROZEN_C073_TASK["pr_url"])
+        task = state["tasks"][0]
+        state["tasks"].append({"id": "NAV", "status": "in_progress"})
+        original = copy.deepcopy(state)
+        env = {"AI_NAME": "Claude", "ORCH_RUN_ID": "old-run",
+               "ORCH_DISPATCH_CANDIDATE_SHA": task["candidate_sha"],
+               "ORCH_DISPATCH_CANDIDATE_GENERATION": "old-generation"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(SystemExit):
+                ai_status.command_progress(state, [task["id"], "CI wait", "--wait-for-task", "NAV"])
+            with self.assertRaises(SystemExit):
+                ai_status.command_blocker(state, [task["id"], "CI rerun", task["reviewer"], "--candidate-ci"])
+        self.assertEqual(state, original)
+
+    def test_ci_wait_rejects_unsafe_edges_atomically(self) -> None:
+        for scenario in ("cycle", "missing", "self", "done", "external", "blocked", "approval", "release", "stale"):
+            with self.subTest(scenario=scenario):
+                state = self.state()
+                task = state["tasks"][0]
+                tid = task["id"]
+                dep = {"id": "NAV", "status": "integrating", "depends_on": []}
+                state["tasks"] += [dep, {"id": "NESTED", "status": "todo", "depends_on": [tid]}]
+                target = {"missing": "MISSING", "self": tid}.get(scenario, "NAV")
+                if scenario == "cycle":
+                    dep["depends_on"] = ["NESTED"]
+                if scenario == "done":
+                    dep["status"] = "done"
+                if scenario == "external":
+                    task["external_gate"] = True
+                if scenario == "blocked":
+                    task["status"] = "blocked"
+                if scenario == "approval":
+                    state["blockers"].append({"task_id": tid, "status": "open"})
+                if scenario == "release":
+                    task["task_class"] = "release"
+                if scenario == "stale":
+                    task["ci_sha"] = "0" * 40
+                before = copy.deepcopy(state)
+                with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=True), self.assertRaises(SystemExit):
+                    ai_status.command_progress(state, [tid, "Needs upstream fix", "--wait-for-task", target])
+                self.assertEqual(state, before)
+
+    def test_reviewer_fallback_never_selects_previous_implementation_owner(self) -> None:
+        from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
+
+        state = self.state()
+        task = state["tasks"][0]
+        task["worker_outcomes"] = {}
+        task["eligible_agents"] = {"owner": ["Codex", "Claude"], "reviewer": ["Claude2", "Claude", "Gemini"]}
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_REASSIGN_REOPEN": "1"}, clear=True):
+            ai_status.command_reassign(state, [task["id"], "Codex", "Claude2", "Owner quota exhausted"])
+            self.assertFalse(task_is_dispatch_eligible_for_agent(task, "Claude", "reviewer"))
+            self.assertTrue(task_is_dispatch_eligible_for_agent(task, "Gemini", "reviewer"))
+            before = copy.deepcopy(state)
+            with self.assertRaises(SystemExit):
+                ai_status.command_reassign(state, [task["id"], "Codex", "Claude", "Reviewer quota exhausted"])
+            self.assertEqual(state, before)
+        legacy = {"status": "review", "owner": "Codex2", "worker_outcomes": {
+            "r1": {"agent": "Codex", "role": "owner", "command": "system-block"},
+            "r2": {"agent": "Gemini", "role": "reviewer", "command": "reopen"}}}
+        self.assertFalse(task_is_dispatch_eligible_for_agent(legacy, "Codex", "reviewer"))
+        self.assertTrue(task_is_dispatch_eligible_for_agent(legacy, "Gemini", "reviewer"))
+
     def test_new_handoff_failure_then_ci_recovery_survives_receipt_pruning(self) -> None:
         for ci in ("queued", "running", "success"):
             state = self.state()
@@ -1328,6 +1415,28 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
         resumed = [row for row in logs if row["type"] == "blocked_task_resumed"]
         self.assertEqual([row.get("resume_basis") for row in resumed], ["candidate_ci_recovered"])
         self.assertFalse(any(row["type"] in {"candidate_approved", "handoff"} for row in logs))
+
+    def test_multiple_owner_recorded_ci_blockers_restore_review(self) -> None:
+        self.state["blockers"] = []
+        self.path.write_text(json.dumps(self.state))
+        for message in ("Original CI failure", "Same candidate failed its rerun"):
+            self.execute("blocker", message, "Gemini", "--candidate-ci", env={
+                **self.env, "AI_NAME": "Pi",
+            })
+        state = json.loads(self.path.read_text())
+        state["blockers"].append({**state["blockers"][0], "task_id": "OTHER-TASK"})
+        self.path.write_text(json.dumps(state))
+        fingerprint, count = self.fingerprint_of(state["blockers"], self.task["id"])
+        self.assertEqual(count, 2)
+        self.execute("resume-blocked", "in_progress", "Chair observed successful CI for the retained handoff", env={
+            **self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
+        })
+        state = json.loads(self.path.read_text())
+        self.assertEqual(state["tasks"][0]["status"], "review")
+        self.assertEqual([row["status"] for row in state["blockers"]], ["resolved", "resolved", "open"])
+        resumed = [json.loads(line) for line in self.log.read_text().splitlines()
+                   if '"blocked_task_resumed"' in line]
+        self.assertEqual(len(resumed[0]["resolved_open_blockers"]), 2)
 
     def test_stale_generation_invalid_handoff_failure_and_wrong_actor_do_not_write(self) -> None:
         for kind in ("generation", "handoff", "failure", "branch", "head", "pr", "owner", "external_gate",
