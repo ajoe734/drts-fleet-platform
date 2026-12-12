@@ -24,8 +24,9 @@
  * §0.7): `voice.proposal`/`voice.confirmation` rows are hand-seeded via SQL
  * instead of driving `prepare_booking`/`present_confirmation` (those belong
  * to VoiceBookingDraftService/geo qualification, a different task's
- * surface); `this.booking.drafts.areas.evaluate` is a passthrough stub for
- * the same reason, matching the precedent in dbqa-v0147's own harness. Real
+ * surface). The dispatch case supplies a test media-adapter receipt to the
+ * real recording finalizer. The external supply registry returns zero candidates.
+ * The service-area evaluator qualifies the stops. Real
  * `VoiceConfirmationService`, `VoiceBookingRepository`, `OwnedMobilityService`
  * /`OwnedMobilityRepository`, and `VoiceBookingCommandService` run unmocked
  * against real schema through `VoiceDomainToolPorts.executeToolCall`.
@@ -34,12 +35,12 @@
  * `UV_BOOKING_TEST_DATABASE_URL`. Skipped runs never constitute acceptance
  * evidence for this task.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { OwnedOrderRecord } from "@drts/contracts";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
@@ -114,6 +115,17 @@ async function applyBaseSchemasAndMigrations(
       runtimeColumns.indexOf("CREATE INDEX"),
     ),
   );
+  // Dispatch hydrates the order and its latest disclosure before matching.
+  await targetPool.query(
+    runtimeColumns.slice(
+      runtimeColumns.indexOf(
+        "CREATE TABLE IF NOT EXISTS ops.passenger_dispatch_disclosure_snapshots",
+      ),
+      runtimeColumns.indexOf(
+        "CREATE TABLE IF NOT EXISTS ops.passenger_ride_access_tokens",
+      ),
+    ),
+  );
   for (const name of migrations) {
     await targetPool.query(migration(name));
   }
@@ -125,7 +137,7 @@ async function applyBaseSchemasAndMigrations(
 describe.skipIf(!connectionString)(
   "VOICE-R03-CONFIRM-TX-DISPATCH-20261210 real PostgreSQL acceptance",
   () => {
-    const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
+    let databaseName: string;
     const admin = new Pool({ connectionString });
     let pool: InstanceType<typeof Pool>;
     let created = false;
@@ -135,6 +147,7 @@ describe.skipIf(!connectionString)(
     let fault:
       | { matches: (sql: string) => boolean; after?: boolean }
       | undefined;
+    let attemptedOrderId: string | undefined;
 
     const database = {
       isEnabled: () => true,
@@ -145,6 +158,9 @@ describe.skipIf(!connectionString)(
           get(target, prop) {
             if (prop === "query") {
               return async (sql: string, values?: unknown[]) => {
+                if (sql.includes("INSERT INTO ops.phase1_owned_orders")) {
+                  attemptedOrderId = String(values?.[0]);
+                }
                 const injected = fault?.matches(sql) ? fault : undefined;
                 if (injected) fault = undefined;
                 if (injected && !injected.after) {
@@ -178,7 +194,7 @@ describe.skipIf(!connectionString)(
     // quota or candidate-selection paths, only confirm-time tx atomicity and
     // that a committed order enters the dispatch work-item pipeline.
     const service = new OwnedMobilityService(
-      { listVehicles: () => [] } as never,
+      { listVehicles: () => [], getEligibleCandidates: () => [] } as never,
       auditService,
       {
         registerRecordingAttachmentListener: () => undefined,
@@ -204,7 +220,39 @@ describe.skipIf(!connectionString)(
       {} as never,
       {} as never,
     );
-    const runner = new VoiceCommandRunnerService(commands, orders, dispatchExecutor);
+    const runner = new VoiceCommandRunnerService(
+      commands,
+      orders,
+      dispatchExecutor,
+      undefined,
+      undefined,
+      {
+        async finalizeRecording({ scope }) {
+          if (!scope.legId) throw new Error("Missing test recorder leg");
+          const manifest = Buffer.from(JSON.stringify(scope));
+          const endedAt = new Date().toISOString();
+          return {
+            scope: { ...scope, legId: scope.legId },
+            recordingId: scope.recordingId,
+            manifestRef: {
+              objectKey: `test-recordings/${scope.recordingId}/manifest`,
+              objectVersion: "1",
+              checksum: createHash("sha256").update(manifest).digest("hex"),
+              byteLength: manifest.byteLength,
+              durableAt: endedAt,
+            },
+            coverage: {
+              startMs: 0,
+              endMs: 1000,
+              channels: ["inbound", "outbound"],
+              closedEventId: `test-closure-${scope.callId}`,
+              endedAt,
+            },
+            verifiedAt: endedAt,
+          };
+        },
+      },
+    );
     const confirmation = new VoiceConfirmationService(
       repository,
       {} as never,
@@ -219,25 +267,7 @@ describe.skipIf(!connectionString)(
         sessionRepository,
         contacts: {} as never,
         repository,
-        // Service-area qualification belongs to a different task's surface
-        // (geo/draft draft qualification); this fix is about confirm-time
-        // tx atomicity and dispatch wiring, not serviceability. Stubbed as a
-        // passthrough "always serviceable", same precedent as dbqa-v0147's
-        // own `areas.evaluate` stub.
-        drafts: {
-          areas: {
-            evaluate: () => ({
-              decision: "serviceable" as const,
-              serviceProductType: "taxi_realtime" as const,
-              evaluatedAt: new Date().toISOString(),
-              stops: [],
-              serviceAreaCodes: [],
-              geometryVersionRefs: [],
-              reasonCodes: [],
-              reasonMessages: [],
-            }),
-          },
-        } as never,
+        drafts: { areas: new ServiceAreaService() } as never,
         confirmation,
         credential: "test-cred",
         commands,
@@ -247,24 +277,33 @@ describe.skipIf(!connectionString)(
       { ownedMobility: service },
     );
 
-    beforeAll(async () => {
+    beforeEach(async () => {
+      attemptedOrderId = undefined;
+      databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
+      created = false;
       await admin.query(`CREATE DATABASE ${databaseName}`);
       created = true;
       const url = new URL(connectionString!);
       url.pathname = `/${databaseName}`;
-      pool = new Pool({ connectionString: url.toString() });
+      pool = new Pool({
+        connectionString: url.toString(),
+        options: "-c lock_timeout=2000",
+      });
       await applyBaseSchemasAndMigrations(pool, [
         ...PRE_V0147_MIGRATIONS,
         "V0147__voice_continuous_llm_multi_task.sql",
       ]);
     });
 
-    afterAll(async () => {
-      if (pool) await pool.end();
-      if (created && admin) {
+    afterEach(async () => {
+      if (created) {
+        await pool.end();
         await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
       }
-      if (admin) await admin.end();
+    });
+
+    afterAll(async () => {
+      await admin.end();
     });
 
     function place(address: string, lat: number, lng: number) {
@@ -286,32 +325,48 @@ describe.skipIf(!connectionString)(
       };
     }
 
-    async function seedSession() {
+    function createPayload() {
+      return {
+        pickupLocation: place("測試上車點", 25.055, 121.525),
+        dropoffLocation: place("松山機場", 25.0697, 121.5522),
+        timing: { mode: "on_demand" },
+        passengerCount: 1,
+        luggageCount: 0,
+      };
+    }
+
+    async function seedSession(existing?: {
+      scopeId: string;
+      lineId: string;
+      profileId: string;
+    }) {
       fault = undefined;
       const sid = randomUUID();
-      const scopeId = randomUUID();
+      const scopeId = existing?.scopeId ?? randomUUID();
       const callId = `call_${randomUUID()}`;
-      const lineId = randomUUID();
-      const profileId = randomUUID();
+      const lineId = existing?.lineId ?? randomUUID();
+      const profileId = existing?.profileId ?? randomUUID();
       const brandId = `brand_${scopeId}`;
       await pool.query(
         "INSERT INTO crm.phase1_call_sessions VALUES ($1,'active',now(),now(),$2::jsonb)",
         [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
       );
-      await pool.query(
-        `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
+      if (!existing) {
+        await pool.query(
+          `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
          VALUES ($1,$2,'test','{}'::jsonb)`,
-        [scopeId, brandId],
-      );
-      await pool.query(
-        `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
+          [scopeId, brandId],
+        );
+        await pool.query(
+          `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
          VALUES ($1,'test-provider',$2,$3,'test')`,
-        [lineId, callId, brandId],
-      );
-      await pool.query(
-        "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
-        [profileId],
-      );
+          [lineId, callId, brandId],
+        );
+        await pool.query(
+          "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
+          [profileId],
+        );
+      }
       await pool.query(
         `INSERT INTO voice.session (
           voice_session_id,call_id,provider_account_id,provider_call_id,resource_scope_id,
@@ -320,15 +375,12 @@ describe.skipIf(!connectionString)(
          ) VALUES ($1,$2,'test-provider',$2,$3,$4,$5,1,'confirming','active','ai',1,'awaiting_answer',1)`,
         [sid, callId, scopeId, lineId, profileId],
       );
-      return { sid, scopeId, callId, brandId };
+      return { sid, scopeId, lineId, profileId, callId, brandId };
     }
 
     async function seedProposal(
       session: { sid: string; callId: string },
-      effect:
-        | "create_booking"
-        | "change_booking"
-        | "cancel_booking",
+      effect: "create_booking" | "change_booking" | "cancel_booking",
       payload: Record<string, unknown>,
       options?: { confirmationPurpose?: string },
     ) {
@@ -377,7 +429,7 @@ describe.skipIf(!connectionString)(
           snapshot_hash,readback_playback_id,input_epoch,media_epoch,control_sequence,lease_epoch,
           evidence,state,expires_at,proposal_id,confirmation_purpose,source_utterance_refs
          ) VALUES ($1,$2,$3,1,'create_owned_order','speech_llm','hash-r03',$4,0,0,1,1,
-          '{}'::jsonb,'awaiting_answer',$5,$6,$7,$8::jsonb)`,
+          '{}'::jsonb,'readback_playing',$5,$6,$7,$8::jsonb)`,
         [
           confirmationId,
           session.sid,
@@ -389,19 +441,33 @@ describe.skipIf(!connectionString)(
           JSON.stringify(["utt_1"]),
         ],
       );
+      expect(
+        await confirmation.markProposalReadbackCompleted({
+          voiceSessionId: session.sid,
+          confirmationId,
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
       return { intentId, taskRef, operationRef, proposalRef, confirmationId };
     }
 
     function makeCtx(
-      session: { sid: string; scopeId: string; brandId: string },
+      session: {
+        sid: string;
+        scopeId: string;
+        brandId: string;
+        lineId: string;
+        profileId: string;
+      },
       executionRef: string,
     ) {
       return {
         claims: {
           voiceSessionId: session.sid,
           resourceScopeId: session.scopeId,
-          lineBindingId: "line_1",
-          routeProfileId: "route_1",
+          lineBindingId: session.lineId,
+          routeProfileId: session.profileId,
           routeProfileVersion: 1,
           leaseEpoch: 1,
           servicePrincipalId: "ai-principal-r03",
@@ -421,11 +487,33 @@ describe.skipIf(!connectionString)(
         } as never,
         authorizedOrderIds: [] as string[],
         verifiedCallScope: {
-          lineBindingId: "line_1",
+          lineBindingId: session.lineId,
           resourceScope: { brandId: session.brandId, runtimeMapping: {} },
         },
         signal: new AbortController().signal,
       };
+    }
+
+    async function finalizeCallRecording(session: {
+      sid: string;
+      callId: string;
+    }) {
+      const recordingId = `recording-${session.callId}`;
+      await repository.withTransaction((tx) =>
+        runner.enqueueWorkItem(tx, {
+          voiceSessionId: session.sid,
+          workType: "finalize_recording",
+          dedupeKey: `finalize_recording:ai:${session.callId}`,
+          payloadRef: JSON.stringify({ recordingId, legId: "test-caller-leg" }),
+        }),
+      );
+      expect(
+        await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
+      ).toMatchObject({
+        workType: "finalize_recording",
+        success: true,
+      });
+      return recordingId;
     }
 
     async function counts(intentId: string) {
@@ -447,35 +535,36 @@ describe.skipIf(!connectionString)(
 
     it("(a) create_booking confirm commits under a tight lock_timeout instead of waiting on its own lock across connections", async () => {
       const session = await seedSession();
-      const proposal = await seedProposal(session, "create_booking", {
-        pickupLocation: place("台北車站", 25.0478, 121.517),
-        dropoffLocation: place("松山機場", 25.0697, 121.5522),
-        timing: { mode: "on_demand" },
-        passengerCount: 1,
-        luggageCount: 0,
-      });
-      // The fixed call path only ever runs bindIntentResource/
-      // upsertCallResourceLink/createVoiceOrder on the *same* connection
-      // already holding the voice.session row lock (SAVEPOINT, not a second
-      // BEGIN), so a tight lock_timeout on that connection never matters --
-      // there is no second connection waiting on anyone. Setting it this low
-      // is the regression guard: the old cross-connection FK wait would have
-      // hit this and failed with 55P03 well before 2s elapsed.
-      const client = await pool.connect();
-      try {
-        await client.query("SET lock_timeout = '2000ms'");
-        const res = await ports.executeToolCall(
-          {
-            name: "respond_to_confirmation",
-            args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
-          },
-          makeCtx(session, "r03_a"),
-        );
-        expect(res.outcome).toBe("ok");
-        expect(res.data.effect).toBe("create_booking");
-      } finally {
-        client.release();
-      }
+      const proposal = await seedProposal(
+        session,
+        "create_booking",
+        createPayload(),
+      );
+      // Every pool connection uses the two-second lock timeout, including
+      // the transaction under test and any second connection it opens.
+      const res = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
+        },
+        makeCtx(session, "r03_a"),
+      );
+      expect(res.outcome).toBe("ok");
+      expect(res.data.effect).toBe("create_booking");
+      const unrecorded = await service.getOrderForRead(
+        String(res.data.booking_ref),
+      );
+      expect(unrecorded?.recordingId).toBeNull();
+      expect(unrecorded?.complianceFlags).toContain("recording_pending");
+      expect(unrecorded?.complianceFlags).not.toContain("recording_bound");
+      const finalizedId = await finalizeCallRecording(session);
+      const lateBound = await service.getOrderForRead(
+        String(res.data.booking_ref),
+      );
+      expect(lateBound.recordingId).toBe(finalizedId);
+      expect(lateBound.complianceFlags).toContain("recording_bound");
+      expect(lateBound.complianceFlags).not.toContain("recording_pending");
+      expect(lateBound.queueFamily).not.toBe("recording_gate_queue");
       const c = await counts(proposal.intentId);
       expect(c.orders).toBe(1);
       expect(c.links).toBe(1);
@@ -485,13 +574,12 @@ describe.skipIf(!connectionString)(
 
     it("(c) create_booking writes a succeeded receipt and enqueues request_dispatch/notify_booking_result/publish_booking_audit in the same commit", async () => {
       const session = await seedSession();
-      const proposal = await seedProposal(session, "create_booking", {
-        pickupLocation: place("台北車站", 25.0478, 121.517),
-        dropoffLocation: place("松山機場", 25.0697, 121.5522),
-        timing: { mode: "on_demand" },
-        passengerCount: 1,
-        luggageCount: 0,
-      });
+      const recordingId = await finalizeCallRecording(session);
+      const proposal = await seedProposal(
+        session,
+        "create_booking",
+        createPayload(),
+      );
       const res = await ports.executeToolCall(
         {
           name: "respond_to_confirmation",
@@ -501,6 +589,10 @@ describe.skipIf(!connectionString)(
       );
       expect(res.outcome).toBe("ok");
       const bookingRef = String(res.data.booking_ref);
+      const recorded = await service.getOrderForRead(bookingRef);
+      expect(recorded?.recordingId).toBe(recordingId);
+      expect(recorded?.complianceFlags).toContain("recording_bound");
+      expect(recorded?.complianceFlags).not.toContain("recording_pending");
 
       const receipt = await pool.query<{
         command_id: string;
@@ -527,23 +619,17 @@ describe.skipIf(!connectionString)(
         ].sort(),
       );
 
-      // Drain just the request_dispatch item. Zero seeded vehicle supply
-      // means the dispatch *matching* outcome is expected to come back
-      // unsuccessful here (covered by the dispatch-specific suites); what
-      // this proves is that the work item correctly resolves
-      // commandId -> receipt -> orderId and reaches the real dispatch
-      // executor, instead of the order silently never being picked up at
-      // all (the original bug).
+      // A genuine zero-supply dispatch completes the work item and records
+      // the attempted match. Any unrelated executor failure fails this case.
       const drained = await runner.runOnce({
         supportedTypes: ["request_dispatch"],
       });
-      expect(drained?.workType).toBe("request_dispatch");
-      expect(drained?.commandId).toBe(commandId);
-      if (drained?.success === false) {
-        expect(drained.error).not.toMatch(/Missing commandId/);
-        expect(drained.error).not.toMatch(/Committed booking order unavailable/);
-        expect(drained.error).not.toMatch(/Automatic dispatch executor is unavailable/);
-      }
+      expect(drained, drained?.error).toMatchObject({
+        workType: "request_dispatch",
+        commandId,
+        success: true,
+        result: { status: "no_supply", orderId: bookingRef, candidateCount: 0 },
+      });
 
       const dispatchJob = await pool.query(
         "SELECT count(*)::int AS n FROM ops.phase1_dispatch_jobs WHERE order_id = $1",
@@ -553,14 +639,13 @@ describe.skipIf(!connectionString)(
     });
 
     it("(b) a fault after the call_resource_link insert rolls back the whole attempt -- no orphan order/link/receipt, confirmation stays awaiting_answer, and the retry commits exactly once", async () => {
+      const beforeOrders = service.listOrders();
       const session = await seedSession();
-      const proposal = await seedProposal(session, "create_booking", {
-        pickupLocation: place("台北車站", 25.0478, 121.517),
-        dropoffLocation: place("松山機場", 25.0697, 121.5522),
-        timing: { mode: "on_demand" },
-        passengerCount: 1,
-        luggageCount: 0,
-      });
+      const proposal = await seedProposal(
+        session,
+        "create_booking",
+        createPayload(),
+      );
       fault = {
         matches: (sql) => sql.includes("INSERT INTO voice.call_resource_link"),
         after: true,
@@ -573,13 +658,16 @@ describe.skipIf(!connectionString)(
           },
           makeCtx(session, "r03_b_fault"),
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow("injected response loss after write");
       fault = undefined;
 
       const afterFault = await counts(proposal.intentId);
       expect(afterFault.orders).toBe(0);
       expect(afterFault.links).toBe(0);
       expect(afterFault.receipts).toBe(0);
+      expect(attemptedOrderId).toBeDefined();
+      expect(service.listOrders()).toEqual(beforeOrders);
+      expect(() => service.getOrder(attemptedOrderId!)).toThrow();
 
       const confirmationState = await pool.query<{ state: string }>(
         "SELECT state FROM voice.confirmation WHERE intent_id = $1",
@@ -599,17 +687,22 @@ describe.skipIf(!connectionString)(
       expect(afterRetry.orders).toBe(1);
       expect(afterRetry.links).toBe(1);
       expect(afterRetry.receipts).toBe(1);
+      expect(
+        service.getOrder(String(retry.data.booking_ref)).aggregateVersion,
+      ).toBe(1);
+      expect(
+        service.listOrders().filter((order) => order.callId === session.callId),
+      ).toHaveLength(1);
     });
 
     it("(b) a fault on the outer COMMIT rolls back the whole attempt the same way", async () => {
+      const beforeOrders = service.listOrders();
       const session = await seedSession();
-      const proposal = await seedProposal(session, "create_booking", {
-        pickupLocation: place("台北車站", 25.0478, 121.517),
-        dropoffLocation: place("松山機場", 25.0697, 121.5522),
-        timing: { mode: "on_demand" },
-        passengerCount: 1,
-        luggageCount: 0,
-      });
+      const proposal = await seedProposal(
+        session,
+        "create_booking",
+        createPayload(),
+      );
       fault = {
         matches: (sql) => sql.trim() === "COMMIT",
         after: false,
@@ -622,13 +715,16 @@ describe.skipIf(!connectionString)(
           },
           makeCtx(session, "r03_b_commit_fault"),
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow("injected connection loss before write");
       fault = undefined;
 
       const afterFault = await counts(proposal.intentId);
       expect(afterFault.orders).toBe(0);
       expect(afterFault.links).toBe(0);
       expect(afterFault.receipts).toBe(0);
+      expect(attemptedOrderId).toBeDefined();
+      expect(service.listOrders()).toEqual(beforeOrders);
+      expect(() => service.getOrder(attemptedOrderId!)).toThrow();
 
       const retry = await ports.executeToolCall(
         {
@@ -640,55 +736,150 @@ describe.skipIf(!connectionString)(
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
       expect(afterRetry.orders).toBe(1);
+      expect(
+        service.getOrder(String(retry.data.booking_ref)).aggregateVersion,
+      ).toBe(1);
+      expect(
+        service.listOrders().filter((order) => order.callId === session.callId),
+      ).toHaveLength(1);
+    });
+
+    it("(d) a link fault after change_booking updates the order rolls back DB and synchronous projections to v1; retry publishes v2", async () => {
+      const setupSession = await seedSession();
+      const createProposal = await seedProposal(
+        setupSession,
+        "create_booking",
+        createPayload(),
+      );
+      const created = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: createProposal.proposalRef,
+            decision: "confirm",
+          },
+        },
+        makeCtx(setupSession, "r03_change_rollback_setup"),
+      );
+      expect(created.outcome).toBe("ok");
+      const orderId = String(created.data.booking_ref);
+      const beforeOrder = service.getOrder(orderId);
+      expect(beforeOrder.aggregateVersion).toBe(1);
+
+      const changeSession = await seedSession(setupSession);
+      const changeProposal = await seedProposal(
+        changeSession,
+        "change_booking",
+        {
+          bookingRef: orderId,
+          expectedAggregateVersion: 1,
+          changes: { passenger_instructions: "請在側門等候" },
+        },
+      );
+      fault = {
+        matches: (sql) => sql.includes("INSERT INTO voice.call_resource_link"),
+        after: true,
+      };
+      await expect(
+        ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: changeProposal.proposalRef,
+              decision: "confirm",
+            },
+          },
+          makeCtx(changeSession, "r03_change_rollback_fault"),
+        ),
+      ).rejects.toThrow("injected response loss after write");
+      fault = undefined;
+
+      const rolledBack = await pool.query<{
+        aggregate_version: number;
+        record: { notes: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [orderId],
+      );
+      expect(rolledBack.rows[0]!.aggregate_version).toBe(1);
+      expect(rolledBack.rows[0]!.record.notes).toBe(beforeOrder.notes);
+      expect(service.getOrder(orderId)).toEqual(beforeOrder);
+      expect(
+        service.listOrders().find((order) => order.orderId === orderId),
+      ).toEqual(beforeOrder);
+      expect((await counts(changeProposal.intentId)).links).toBe(0);
+      const confirmationState = await pool.query<{ state: string }>(
+        "SELECT state FROM voice.confirmation WHERE intent_id = $1",
+        [changeProposal.intentId],
+      );
+      expect(confirmationState.rows[0]!.state).toBe("awaiting_answer");
+
+      const retry = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: changeProposal.proposalRef,
+            decision: "confirm",
+          },
+        },
+        makeCtx(changeSession, "r03_change_rollback_retry"),
+      );
+      expect(retry.outcome).toBe("ok");
+      const committed = await pool.query<{
+        aggregate_version: number;
+        record: { notes: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [orderId],
+      );
+      expect(committed.rows[0]!.aggregate_version).toBe(2);
+      expect(committed.rows[0]!.record.notes).toBe("請在側門等候");
+      expect(service.getOrder(orderId)).toMatchObject({
+        aggregateVersion: 2,
+        notes: "請在側門等候",
+      });
+      expect(
+        service.listOrders().filter((order) => order.orderId === orderId),
+      ).toHaveLength(1);
+      expect((await counts(changeProposal.intentId)).links).toBe(1);
     });
 
     it("(d)/(e) change_booking and cancel_booking commit their intent/link atomically with the mutation; a stale confirmed version is rejected instead of crashing", async () => {
-      // Seed a baseline order directly through the real create path (setup,
-      // not the behavior under test) so change/cancel have something to act
-      // on.
+      // Create a qualified order, then use subsequent calls in the same scope.
       const setupSession = await seedSession();
-      const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
-      const nowIso = new Date().toISOString();
-      const baseline = await service.createVoiceOrder(
-        {
-          orderId,
-          orderNo: `VOICE-${orderId}`,
-          orderDomain: "owned",
-          orderSource: "phone",
-          serviceBucket: "standard_taxi",
-          dispatchSemantics: "realtime",
-          businessDispatchSubtype: null,
-          runtimeProfileCode: "ordinary_taxi",
-          serviceProductCode: "taxi_realtime",
-          timingMode: "on_demand",
-          reservationWindowStart: null,
-          reservationWindowEnd: null,
-          operatingAuthorizationId: null,
-          brandId: setupSession.brandId,
-          callId: setupSession.callId,
-          voiceIntentId: randomUUID(),
-          customerConfirmationId: randomUUID(),
-          bookingActor: { type: "voice_agent", voiceSessionId: setupSession.sid },
-          pickup: { address: "台北車站", lat: 25.0478, lng: 121.517 },
-          dropoff: { address: "松山機場", lat: 25.0697, lng: 121.5522 },
-          passenger: { name: "Voice Caller", phone: "0912345678" },
-          luggageCount: 0,
-          status: "created",
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        } as unknown as OwnedOrderRecord,
-        "r03-test-setup",
+      const createProposal = await seedProposal(
+        setupSession,
+        "create_booking",
+        createPayload(),
       );
-      expect(baseline.aggregateVersion).toBe(1);
+      const created = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: createProposal.proposalRef,
+            decision: "confirm",
+          },
+        },
+        makeCtx(setupSession, "r03_change_setup"),
+      );
+      expect(created.outcome).toBe("ok");
+      const orderId = String(created.data.booking_ref);
+      expect((await service.getOrderForRead(orderId))?.aggregateVersion).toBe(
+        1,
+      );
 
       // change_booking: passenger_instructions is the simplest field to move
       // without touching location resolution.
-      const changeSession = await seedSession();
-      const changeProposal = await seedProposal(changeSession, "change_booking", {
-        bookingRef: orderId,
-        expectedAggregateVersion: 1,
-        changes: { passenger_instructions: "請在側門等候" },
-      });
+      const changeSession = await seedSession(setupSession);
+      const changeProposal = await seedProposal(
+        changeSession,
+        "change_booking",
+        {
+          bookingRef: orderId,
+          expectedAggregateVersion: 1,
+          changes: { passenger_instructions: "請在側門等候" },
+        },
+      );
       const changeRes = await ports.executeToolCall(
         {
           name: "respond_to_confirmation",
@@ -707,13 +898,20 @@ describe.skipIf(!connectionString)(
         [orderId],
       );
       expect(afterChange.rows[0]!.aggregate_version).toBe(2);
+      // The new call may adjust this booking, but its recording belongs to
+      // that call alone. Finishing it cannot rebind the original booking.
+      await finalizeCallRecording(changeSession);
+      const afterOtherCall = await service.getOrderForRead(orderId);
+      expect(afterOtherCall.recordingId).toBeNull();
+      expect(afterOtherCall.complianceFlags).toContain("recording_pending");
+      expect(afterOtherCall.aggregateVersion).toBe(2);
 
       // (e) cancel_booking with a stale expectedAggregateVersion: the
       // customer confirmed against v2, but a confirmation-tool client that
       // thinks the order is still at v1 must be rejected -- cleanly, not by
       // an uncaught ApiRequestError crashing the tool call (the gap this
       // task also closes).
-      const staleCancelSession = await seedSession();
+      const staleCancelSession = await seedSession(setupSession);
       const staleCancelProposal = await seedProposal(
         staleCancelSession,
         "cancel_booking",
@@ -744,13 +942,17 @@ describe.skipIf(!connectionString)(
 
       // Re-confirm against the current (v2) version succeeds and commits
       // the cancellation, intent bind, and call_resource_link atomically.
-      const cancelSession = await seedSession();
-      const cancelProposal = await seedProposal(cancelSession, "cancel_booking", {
-        bookingRef: orderId,
-        reason: "改期",
-        expectedAggregateVersion: 2,
-        feeKnown: false,
-      });
+      const cancelSession = await seedSession(setupSession);
+      const cancelProposal = await seedProposal(
+        cancelSession,
+        "cancel_booking",
+        {
+          bookingRef: orderId,
+          reason: "改期",
+          expectedAggregateVersion: 2,
+          feeKnown: false,
+        },
+      );
       const cancelRes = await ports.executeToolCall(
         {
           name: "respond_to_confirmation",
