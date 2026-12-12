@@ -65,7 +65,9 @@ describe("enterprise booking draft", () => {
       ...enterpriseDispatchBookingRecord,
       notes: "Please ask for 需舉牌「Guest」 at the desk.",
     };
-    const draft = createEnterpriseBookingDraftFromRecord(booking);
+    const draft = createEnterpriseBookingDraftFromRecord(booking, {
+      separatePlacard: true,
+    });
     expect(draft.notes).toBe(booking.notes);
     expect(draft.placard).toBe(formatDefaultPlacard(booking.passenger.name));
     expect(
@@ -81,7 +83,9 @@ describe("enterprise booking draft", () => {
     );
     const instruction = `需舉牌「${placard}」`;
     const booking = { ...enterpriseDispatchBookingRecord, notes: instruction };
-    const draft = createEnterpriseBookingDraftFromRecord(booking);
+    const draft = createEnterpriseBookingDraftFromRecord(booking, {
+      separatePlacard: true,
+    });
     expect(draft.notes).toBe("");
     expect(
       buildEnterpriseBookingUpdateCommand(draft, undefined, {

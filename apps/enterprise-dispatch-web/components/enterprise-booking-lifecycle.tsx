@@ -694,7 +694,7 @@ export function EnterpriseBookingDetail({
   const editHref = useMemo(
     () =>
       booking
-        ? `/bookings/new?${serializeEnterpriseBookingDraft(createEnterpriseBookingDraftFromRecord(booking)).toString()}&bookingId=${encodeURIComponent(booking.bookingId)}`
+        ? `/bookings/new?${serializeEnterpriseBookingDraft(createEnterpriseBookingDraftFromRecord(booking, { separatePlacard: true })).toString()}&bookingId=${encodeURIComponent(booking.bookingId)}`
         : "#",
     [booking],
   );

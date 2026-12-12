@@ -837,7 +837,9 @@ export function buildEnterpriseBookingUpdateCommand(
 ): UpdateTenantBookingCommand {
   if (options?.originalBooking) {
     const original = options.originalBooking;
-    const previous = createEnterpriseBookingDraftFromRecord(original);
+    const previous = createEnterpriseBookingDraftFromRecord(original, {
+      separatePlacard: true,
+    });
     const update: UpdateTenantBookingCommand = {};
     // This editor has no service/program selector. In particular, its create
     // defaults must never turn an existing Partner booking into enterprise.
@@ -956,6 +958,7 @@ export function buildEnterpriseBookingUpdateCommand(
 
 export function createEnterpriseBookingDraftFromRecord(
   record: BookingRecord,
+  options?: { separatePlacard?: boolean },
 ): EnterpriseBookingDraftForm {
   const { date, time } = getReservationWallClockFields(
     record.reservationWindowStart,
@@ -963,7 +966,9 @@ export function createEnterpriseBookingDraftFromRecord(
 
   const passengerMode =
     record.bookedBy?.name === record.passenger.name ? "self" : "other";
-  const { notes, placard } = splitStoredBookingNotes(record.notes);
+  const { notes, placard } = options?.separatePlacard
+    ? splitStoredBookingNotes(record.notes)
+    : { notes: record.notes ?? "", placard: undefined };
 
   return {
     passengerMode,
