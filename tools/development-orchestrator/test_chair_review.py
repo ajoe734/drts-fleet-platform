@@ -4289,6 +4289,63 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual([(row["type"], row["resume_basis"]) for row in runtime_rows],
                          [("chair_parent_resume_applied", "candidate_ci_recovered")])
 
+    def test_new_cli_scope_blocker_stays_open_after_candidate_ci_succeeds(self) -> None:
+        import github_bus
+        from control_plane.domain.chair_policy import candidate_ci_recovery_identity, open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        task_id = self.task["id"]
+        message = "Missing write scope for tools/new_file.py"
+        self.task["status"] = "in_progress"
+        self.board["blockers"] = []
+        self.path.write_text(json.dumps(self.board))
+        result = run_task_board_command(self.config, "blocker", [task_id, message, "Codex"],
+                                        environ={"AI_NAME": "Pi"})
+        self.assertTrue(result.ok, result.error)
+
+        board = supervisor.load_status(self.config)
+        task = board["tasks"][0]
+        fingerprint = open_blocker_fingerprint(board["blockers"], task_id)[0]
+        action = {**self.action, "blocker_fingerprint": fingerprint}
+        before = self.path.read_bytes()
+        before_log = self.board_log.read_bytes()
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe) as reads:
+            observation = github_bus.candidate_pr_observation("acme/fleet", 31)
+            self.assertTrue(github_bus.candidate_ci_recovery_observation_succeeded(observation)[0])
+            reads.reset_mock()
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            reads.assert_not_called()
+
+        record = supervisor.chair_blocked_task_selection(self.config, board)[0]
+        self.assertIsNone(record["candidate_ci_recovery"])
+        # The board transaction must also reject a decision that reaches it
+        # with matching candidate, blocker snapshot and positive CI evidence.
+        result = run_task_board_command(
+            self.config, "resume-blocked", [task_id, "in_progress", action["reason"]],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_RESUME_BASIS": action["resume_basis"],
+                "TASK_RESUME_CANDIDATE_IDENTITY_JSON": json.dumps(candidate_ci_recovery_identity(task)),
+                "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
+                "TASK_RESUME_CHAIR_PR_URL": task["pr_url"],
+                "TASK_RESUME_DEPENDS_ON_JSON": "[]",
+                "TASK_RESUME_DEPENDENCY_DONE_STATUSES": '["done"]',
+                "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                "CANDIDATE_BRANCH": task["candidate_branch"],
+                "PR_URL": task["pr_url"],
+                "CANDIDATE_CI_STATUS": "success",
+            },
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("Candidate CI recovery requires", result.error)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.board_log.read_bytes(), before_log)
+        self.assertFalse(self.runtime_log.exists())
+        blocker = board["blockers"][0]
+        self.assertEqual((task["status"], blocker["status"], blocker["kind"], blocker["message"]),
+                         ("blocked", "open", "general", message))
+
     def test_recovery_reserve_admits_own_workflow_success_past_skipped_and_neutral(self) -> None:
         import github_bus
         from control_plane.domain.chair_policy import open_blocker_fingerprint

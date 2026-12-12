@@ -78,8 +78,8 @@ def candidate_ci_blockers_recoverable(
 ) -> bool:
     """Keep the explicit single legacy-blocker route and require positive proof for a set.
 
-    Every typed record must describe the retained candidate on the exact PR.
-    Missing records and mixed sets cannot prove that CI is the only obstacle.
+    Current writers label general blockers explicitly. Every open typed row
+    must be a CI blocker bound to the retained candidate on the exact PR.
     """
     rows = open_task_blockers(blockers, str(task.get("id") or ""))
     if len(rows) == 1 and "kind" not in rows[0] and "candidate_ci_identity" not in rows[0]:

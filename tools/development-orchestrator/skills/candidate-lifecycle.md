@@ -29,10 +29,14 @@ For a failed source candidate, verify the PR head and the failure before choosin
 - For a rerun of an unapproved candidate where CI is the only obstacle, use
   `ai-status.sh blocker <id> "<evidence>" <reviewer> --candidate-ci`. Use the assigned reviewer's
   actual agent name. The Chair must verify the same PR, branch, SHA, generation, original handoff
-  and successful CI. Multiple blockers must all explicitly identify that candidate. Recovery
-  returns it for independent review and grants no approval.
+  and successful runs of the candidate's own workflows. The Chair's reserved review slots use
+  the same CI criterion, and apply checks it again against GitHub. Every new open blocker on
+  this route must explicitly identify the same CI candidate. The historical single untyped
+  blocker remains eligible for explicit review. Recovery returns the candidate for independent
+  review and grants no approval.
 - For missing write access or a different blocker, use a normal `blocker` with the exact files
-  and evidence. Never infer dependencies from status text. Three consecutive progress reports
+  and evidence. The task stays blocked on that issue after candidate CI recovers. Never infer
+  dependencies from status text. Three consecutive progress reports
   with unchanged task state surface the wait for Chair review without granting extra access.
 
 During `acceptance` or after `done`, owner `progress` reports behave as `note`:

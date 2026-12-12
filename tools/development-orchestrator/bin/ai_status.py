@@ -1242,6 +1242,7 @@ def apply_unblock_parent_resolution(
                 "waiting_for": parent_waiting_for,
                 "message": parent_message,
                 "status": "open",
+                "kind": "general",
                 "created_at": timestamp,
             }
         )
@@ -2186,7 +2187,7 @@ def validate_candidate_ci_resume(
     fingerprint, _ = open_blocker_fingerprint(blockers, task_id)
     if not candidate_ci_blockers_recoverable(blockers, task, identity):
         raise SystemExit(
-            "Candidate CI recovery requires exactly one open blocker without a type, "
+            "Candidate CI recovery requires exactly one open blocker from the legacy untyped format, "
             "or open blockers all bound to the same CI candidate"
         )
     if os.environ.get("TASK_RESUME_BLOCKER_FINGERPRINT", "").strip() != fingerprint:
@@ -2539,8 +2540,9 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
             "waiting_for": waiting_for,
             "message": message,
             "status": "open",
+            "kind": "candidate_ci" if ci_identity else "general",
             "created_at": timestamp,
-            **({"kind": "candidate_ci", "candidate_ci_identity": ci_identity} if ci_identity else {}),
+            **({"candidate_ci_identity": ci_identity} if ci_identity else {}),
         }
     )
     append_log({"ts": timestamp, "agent": actor, "type": "blocker", "task_id": task_id, "message": f"Blocked on {waiting_for}: {message}"})
