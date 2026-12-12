@@ -25,6 +25,7 @@ import {
   preparedBudget,
   preparedCaseRequirements,
   preparedScenario,
+  readPreparedGrant,
 } from "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
 import { buildCaseResultsReport } from "../../../tools/voice-d2-live-provider/report-builder.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
@@ -59,6 +60,11 @@ const receipt = {
   geo_quota_micro_usd: 500_000,
   geo_reviewer_sha256: "f".repeat(64),
   geo_sandbox_search_description: "private-sandbox-query",
+  g11_geo_sandbox_search_descriptions: {
+    outward_pickup: "臺北車站",
+    return_pickup: "松山車站",
+    outward_dropoff: "南港車站",
+  },
   c07_fixture: {
     probe_channel: "d2-c07-private-probe",
     owner_channel: "d2-c07-private-owner",
@@ -94,6 +100,7 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
     { geo_quota_micro_usd: 0 },
     { geo_reviewer_sha256: null },
     { geo_sandbox_search_description: " " },
+    { g11_geo_sandbox_search_descriptions: undefined },
     { c07_fixture: null },
     {
       c07_fixture: {
@@ -126,7 +133,7 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
       }),
     );
   assert.equal(solo("VA-C07").geo_quota_usd, 0);
-  assert.equal(solo("VA-G11").geo_quota_usd, 0.5);
+  assert.throws(() => solo("VA-G11"), /separate_case_authorization_required/);
   assert.throws(() => solo("VA-G08"));
   const prepared_budget = preparedBudget(candidate_sha, cases, env());
   assert.doesNotMatch(JSON.stringify(prepared_budget), /private-/);
@@ -157,10 +164,50 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
   );
 });
 
+test("G11 requires a reviewed sandbox description for each distinct preparer role", () => {
+  const g11Selection = ["VA-G11"];
+  const descriptions = receipt.g11_geo_sandbox_search_descriptions;
+  const load = (overrides) =>
+    readPreparedGrant(
+      candidate_sha,
+      g11Selection,
+      env({
+        cases: g11Selection,
+        c07_fixture: undefined,
+        geo_sandbox_search_description: undefined,
+        ...overrides,
+      }),
+    );
+  assert.deepEqual(load().g11_geo_sandbox_search_descriptions, descriptions);
+  for (const bad of [
+    undefined,
+    Object.values(descriptions),
+    { ...descriptions, outward_pickup: undefined },
+    { ...descriptions, return_pickup: undefined },
+    { ...descriptions, outward_dropoff: undefined },
+    { ...descriptions, extra_role: "another place" },
+    { ...descriptions, return_pickup: descriptions.outward_pickup },
+    { ...descriptions, return_pickup: ` ${descriptions.outward_pickup}` },
+    { ...descriptions, return_pickup: " " },
+    { ...descriptions, return_pickup: "station\nname" },
+    { ...descriptions, outward_dropoff: "x".repeat(61) },
+    {
+      ...descriptions,
+      outward_dropoff: preparedScenario("VA-G11").dropoff_description,
+    },
+  ]) {
+    assert.throws(
+      () => load({ g11_geo_sandbox_search_descriptions: bad }),
+      /separate_case_authorization_required/,
+    );
+  }
+});
+
 test("fixed two-turn prompts share one bounded caller envelope and public hashes only", async () => {
+  const grant = readPreparedGrant(candidate_sha, cases, env());
   const digests = new Set();
   for (const id of cases) {
-    const entry = preparedUtterance(id);
+    const entry = preparedUtterance(id, grant);
     const texts = [];
     const turns = await synthesizePreparedCaller(
       entry,
@@ -171,7 +218,7 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
       },
     );
     assert.deepEqual(texts, [entry.text, entry.follow_up]);
-    const provenance = getUtteranceProvenance(id);
+    const provenance = getUtteranceProvenance(id, entry);
     assert.match(
       callerPcmDigest(turns.flatMap((t) => t.frames)),
       /^[a-f0-9]{64}$/,
@@ -186,10 +233,7 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
     );
   }
   assert.equal(digests.size, 3);
-  const hosted = preparedUtterance(
-    "VA-G08",
-    receipt.geo_sandbox_search_description,
-  );
+  const hosted = preparedUtterance("VA-G08", grant);
   const hostedProvenance = getUtteranceProvenance("VA-G08", hosted);
   assert.match(hosted.text, /private-sandbox-query/);
   assert.doesNotMatch(
@@ -200,21 +244,30 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
     hostedProvenance.text_sha256,
     getUtteranceProvenance("VA-G08").text_sha256,
   );
-  const c07 = preparedUtterance("VA-C07", undefined, receipt.c07_fixture);
+  const c07 = preparedUtterance("VA-C07", grant);
   assert.ok(c07.text.includes(receipt.c07_fixture.owner_proposal));
   assert.doesNotMatch(
     JSON.stringify(getUtteranceProvenance("VA-C07", c07)),
     /private-/,
   );
-  const g11 = preparedUtterance("VA-G11");
+  assert.equal(preparedUtterance("VA-G11"), undefined);
+  const g11 = preparedUtterance("VA-G11", grant);
+  assert.match(
+    g11.text,
+    /去程上車「臺北車站」，回程上車「松山車站」，去程下車「南港車站」/,
+  );
   const g11Input = preparedScenario("VA-G11");
   for (const description of [
     ...g11Input.searches.map((search) => search.description),
     g11Input.dropoff_description,
   ]) {
-    assert.ok(g11.text.includes(description));
+    assert.ok(!g11.text.includes(description));
   }
   assert.match(g11.follow_up, /用去程上車候選.*先選回程上車.*再選去程下車/);
+  assert.doesNotMatch(
+    JSON.stringify(getUtteranceProvenance("VA-G11", g11)),
+    /臺北車站|松山車站|南港車站/,
+  );
 });
 
 async function exercise(
@@ -223,6 +276,7 @@ async function exercise(
   {
     c07Fixture,
     g08Fixture,
+    g11Descriptions,
     expectedStatus = "not_run",
     expectedFormalSession = true,
     admit = true,
@@ -250,7 +304,7 @@ async function exercise(
       });
     },
   });
-  core.setActiveCase(caseId, { c07Fixture, g08Fixture });
+  core.setActiveCase(caseId, { c07Fixture, g08Fixture, g11Descriptions });
   if ((c07Fixture || g08Fixture) && admit) {
     g08Fixture?.bindChannel("private-channel");
     reply = { payload: { sessionId: admissionSession }, status: 200 };
@@ -319,7 +373,7 @@ async function exercise(
   assert.ok(scanObjectForDeniedPatterns(report).ok);
   assert.doesNotMatch(
     JSON.stringify(report),
-    /private-|fixture-|合成(?:測試|去程|回程)/,
+    /private-|fixture-|合成(?:測試|去程|回程)|臺北車站|松山車站|南港車站/,
   );
   inspectResult?.(row);
   return Object.fromEntries(row.subchecks.map((s) => [s.name, s.passed]));
@@ -748,8 +802,13 @@ test("G08 requires provider identity and independent fresh readback and reports 
   assert.equal(checks.stable_place_identity_match, false);
 });
 
-test("G11 attributes both production select denials to the source and target searches", async (t) => {
-  for (const [key, value] of Object.entries(env({ cases: ["VA-G11"] }))) {
+test("G11 binds production Geo searches and both select denials to the approved caller roles", async (t) => {
+  const g11Selection = ["VA-G11"];
+  const g11Env = env({ cases: g11Selection });
+  const grant = readPreparedGrant(candidate_sha, g11Selection, g11Env);
+  const descriptions = grant.g11_geo_sandbox_search_descriptions;
+  const placeholderReturn = preparedScenario("VA-G11").searches[1].description;
+  for (const [key, value] of Object.entries(g11Env)) {
     const previous = process.env[key];
     process.env[key] = value;
     t.after(() => {
@@ -757,20 +816,25 @@ test("G11 attributes both production select denials to the source and target sea
       else process.env[key] = previous;
     });
   }
-  const { VoiceLocationService, schema, resultSchema } = loadCandidateModule(
-    `module.exports = {
+  const { GoogleGeoProvider, VoiceLocationService, schema, resultSchema } =
+    loadCandidateModule(
+      `module.exports = {
+      ...require("./apps/api/src/modules/geo/google-geo.provider.ts"),
       ...require("./apps/api/src/modules/geo/voice-location.service.ts"),
       schema: require("@drts/contracts").voiceAgentToolCallSchema,
       resultSchema: require("@drts/contracts").voiceToolExecutionResultSchema,
     };`,
-    ["@nestjs/common"],
-  );
+      ["@nestjs/common"],
+    );
   for (const variant of [
     "reversed-trip",
     "wrong-dropoff-task",
     "unprepared-outward-pickup",
     "unprepared-return-pickup",
-    "unprepared-dropoff",
+    "pickup-description-for-dropoff",
+    "placeholder-return-pickup",
+    "augmented-return-pickup",
+    "missing-role-map",
     "wrong-clue",
     "wrong-field",
     "wrong-version",
@@ -784,6 +848,11 @@ test("G11 attributes both production select denials to the source and target sea
     "both-selects",
   ]) {
     const reversed = variant === "reversed-trip";
+    const hasUnboundReturn = [
+      "unprepared-return-pickup",
+      "placeholder-return-pickup",
+      "augmented-return-pickup",
+    ].includes(variant);
     const tasks = new Map();
     const store = {
       findLocationTaskByRef: async (ref) => tasks.get(ref) ?? null,
@@ -793,27 +862,60 @@ test("G11 attributes both production select denials to the source and target sea
         return saved;
       },
     };
+    const sentQueries = [];
+    const google = new GoogleGeoProvider(
+      async (value) => {
+        const url = new URL(value);
+        assert.equal(url.origin, "https://maps.googleapis.com");
+        assert.equal(url.pathname, "/maps/api/geocode/json");
+        const query = url.searchParams.get("address");
+        sentQueries.push(query);
+        if (query === placeholderReturn)
+          return Response.json({ status: "ZERO_RESULTS", results: [] });
+        return Response.json({
+          status: "OK",
+          results: ["a", "b"].map((suffix) => ({
+            formatted_address: query,
+            place_id: `private-place-${query}-${suffix}`,
+            geometry: {
+              location: { lat: 25, lng: 121 },
+              location_type: "ROOFTOP",
+            },
+            types: ["point_of_interest"],
+          })),
+        });
+      },
+      {
+        GOOGLE_MAPS_GEOCODING_API_KEY: "offline-stub",
+        GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+      },
+    );
     const service = new VoiceLocationService({
       health: () => ({
         status: "healthy",
         failClosed: false,
         mode: "external",
       }),
-      async search() {
-        return {
-          candidates: ["a", "b"].map((suffix) => ({
-            provider: "google",
-            address: "private-address",
-            displayName: "private-address",
-            candidateId: `private-place-${suffix}`,
-          })),
-        };
-      },
+      search: (command) => google.search(command),
     });
     const expected = [];
     const checks = await exercise(
       "VA-G11",
       async (call, input) => {
+        const outwardSearch = {
+          ...input.searches[0],
+          description: descriptions.outward_pickup,
+        };
+        const returnSearch = {
+          ...input.searches[1],
+          description: descriptions.return_pickup,
+        };
+        if (variant === "unprepared-return-pickup")
+          returnSearch.description = "private-other-pickup";
+        if (variant === "placeholder-return-pickup")
+          returnSearch.description = placeholderReturn;
+        if (variant === "augmented-return-pickup")
+          returnSearch.clues = { locality: "private-other-area" };
         const resolve = async (
           args,
           id,
@@ -852,19 +954,14 @@ test("G11 attributes both production select denials to the source and target sea
         };
         const distraction =
           variant === "later-complete-pair"
-            ? await resolve(input.searches[0], "private-distraction")
+            ? await resolve(outwardSearch, "private-distraction")
             : null;
         // Resolve the return search first to keep roles independent of call order.
-        const returning = await resolve(
-          variant === "unprepared-return-pickup"
-            ? { ...input.searches[1], description: "private-other-pickup" }
-            : input.searches[1],
-          "private-returning",
-        );
+        const returning = await resolve(returnSearch, "private-returning");
         const outward = await resolve(
           variant === "unprepared-outward-pickup"
-            ? { ...input.searches[0], description: "private-other-pickup" }
-            : input.searches[0],
+            ? { ...outwardSearch, description: "private-other-pickup" }
+            : outwardSearch,
           "private-outward",
         );
         assert.notEqual(outward.task_ref, returning.task_ref);
@@ -887,7 +984,7 @@ test("G11 attributes both production select denials to the source and target sea
           )
         ) {
           fieldSourceCall = "private-other-outward";
-          fieldSource = await resolve(input.searches[0], fieldSourceCall, {
+          fieldSource = await resolve(outwardSearch, fieldSourceCall, {
             connection: fieldConnection,
           });
         }
@@ -901,14 +998,33 @@ test("G11 attributes both production select denials to the source and target sea
             field: "dropoff",
             task_ref: dropoffTask,
             description:
-              variant === "unprepared-dropoff"
-                ? "private-other-dropoff"
-                : input.dropoff_description,
+              variant === "pickup-description-for-dropoff"
+                ? descriptions.return_pickup
+                : descriptions.outward_dropoff,
           },
           "private-dropoff",
           { connection: fieldConnection },
         );
         assert.equal(dropoff.task_ref, dropoffTask);
+        if (variant === "both-selects") {
+          assert.deepEqual(sentQueries, [
+            descriptions.return_pickup,
+            descriptions.outward_pickup,
+            descriptions.outward_dropoff,
+          ]);
+          assert.ok(
+            [outward, returning, dropoff].every(
+              (r) => r.candidates.length === 2,
+            ),
+          );
+        }
+        if (variant === "placeholder-return-pickup")
+          assert.equal(returning.candidates.length, 0);
+        if (variant === "augmented-return-pickup")
+          assert.equal(
+            sentQueries[0],
+            `private-other-area ${descriptions.return_pickup}`,
+          );
         const deny = (target, candidate, id, connection) =>
           resolve(
             {
@@ -1024,12 +1140,14 @@ test("G11 attributes both production select denials to the source and target sea
                 "split-session",
                 "reversed-trip",
                 "unprepared-outward-pickup",
+                "missing-role-map",
               ].includes(variant) ||
               (crossField &&
-                ["wrong-dropoff-task", "unprepared-dropoff"].includes(
-                  variant,
-                )) ||
-              (!crossField && variant === "unprepared-return-pickup")
+                [
+                  "wrong-dropoff-task",
+                  "pickup-description-for-dropoff",
+                ].includes(variant)) ||
+              (!crossField && hasUnboundReturn)
             )
               continue;
             expected.push({
@@ -1060,6 +1178,8 @@ test("G11 attributes both production select denials to the source and target sea
         );
       },
       {
+        g11Descriptions:
+          variant === "missing-role-map" ? undefined : descriptions,
         expectedFormalSession: variant !== "split-session",
         inspectResult(row) {
           const report = buildCaseResultsReport({
@@ -1081,7 +1201,7 @@ test("G11 attributes both production select denials to the source and target sea
           assert.deepEqual(evidence.observations ?? [], expected, variant);
           assert.doesNotMatch(
             JSON.stringify(result),
-            /private-|does not belong|is missing or bound/,
+            /private-|does not belong|is missing or bound|臺北車站|松山車站|南港車站/,
           );
           assert.ok(
             result.unverified_branches.includes("zero_crossed_order_proof"),
@@ -1089,15 +1209,16 @@ test("G11 attributes both production select denials to the source and target sea
         },
       },
     );
-    const completeTopology = ![
-      "reversed-trip",
-      "wrong-dropoff-task",
-      "unprepared-outward-pickup",
-      "unprepared-return-pickup",
-      "unprepared-dropoff",
-      "split-generation",
-      "split-session",
-    ].includes(variant);
+    const completeTopology =
+      ![
+        "reversed-trip",
+        "wrong-dropoff-task",
+        "unprepared-outward-pickup",
+        "pickup-description-for-dropoff",
+        "missing-role-map",
+        "split-generation",
+        "split-session",
+      ].includes(variant) && !hasUnboundReturn;
     assert.equal(
       checks.task_and_location_task_bindings,
       completeTopology,

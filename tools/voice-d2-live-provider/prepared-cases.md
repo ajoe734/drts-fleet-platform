@@ -24,14 +24,15 @@ base64 of UTF-8 JSON. Retain the original approval privately. Use only synthetic
 scenario data and approval metadata. Keep credentials and personal data out of
 the grant.
 
-| Fields                                                                  | Required values                                                                                                                                                                                                                                                                                                                   |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release`, `candidate_sha`, `tool_sha`, `cases`                         | `F4`, full product SHA, full workflow SHA, exact ordered array of dispatched IDs                                                                                                                                                                                                                                                  |
-| `approval_sha256`, `approver_sha256`, `runtime_principal_sha256`        | Lowercase 64-hex digests for approval, named approver and trimmed workload principal                                                                                                                                                                                                                                              |
-| `project_id`, `region`, `provider`, `model`                             | Current verified shared dev target, `gemini_live`, `gemini-live-2.5-flash-native-audio`                                                                                                                                                                                                                                           |
-| `hosted_pg`, `data_scope`, `valid_from`, `valid_until`, `max_micro_usd` | true, `isolated_synthetic`, ISO timestamps, approved integer per-run cap up to 5000000                                                                                                                                                                                                                                            |
-| G08 or G11                                                              | `geo_scope` = `isolated_synthetic_sandbox` and `geo_quota_micro_usd` = externally enforced sandbox quota in positive integer micro-USD, reserved in full against the same cap                                                                                                                                                     |
-| G08                                                                     | `geo_reviewer_sha256` = lowercase 64-hex digest of named geographic reviewer. `geo_sandbox_search_description` = reviewer-approved synthetic pickup query of up to 60 characters for the real Google Geo sandbox. The query must yield two distinct stable place IDs and allow selection of the first candidate as a taxi pickup. |
+| Fields                                                                  | Required values                                                                                                                                                                                                                                                  |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `release`, `candidate_sha`, `tool_sha`, `cases`                         | `F4`, full product SHA, full workflow SHA, exact ordered array of dispatched IDs                                                                                                                                                                                 |
+| `approval_sha256`, `approver_sha256`, `runtime_principal_sha256`        | Lowercase 64-hex digests for approval, named approver and trimmed workload principal                                                                                                                                                                             |
+| `project_id`, `region`, `provider`, `model`                             | Current verified shared dev target, `gemini_live`, `gemini-live-2.5-flash-native-audio`                                                                                                                                                                          |
+| `hosted_pg`, `data_scope`, `valid_from`, `valid_until`, `max_micro_usd` | true, `isolated_synthetic`, ISO timestamps, approved integer per-run cap up to 5000000                                                                                                                                                                           |
+| G08 or G11                                                              | `geo_scope` = `isolated_synthetic_sandbox`, `geo_reviewer_sha256` = lowercase 64-hex digest of the named geographic reviewer, and `geo_quota_micro_usd` = externally enforced sandbox quota in positive integer micro-USD, reserved in full against the same cap |
+| G08                                                                     | `geo_sandbox_search_description` = reviewer-approved synthetic pickup query of up to 60 characters for the real Google Geo sandbox. The query must yield two distinct stable place IDs and allow selection of the first candidate as a taxi pickup.              |
+| G11                                                                     | `g11_geo_sandbox_search_descriptions` = three reviewer-approved sandbox queries keyed by `outward_pickup`, `return_pickup`, and `outward_dropoff`, as specified below.                                                                                           |
 
 For C07, add the `c07_fixture` object described below to the approval receipt.
 Configure only the exact authorized selection and remove its receipt when
@@ -125,10 +126,28 @@ records even when all four G08 observations succeed.
 ### G11 hosted caller
 
 Select `CASE_IDS=VA-G11` with the approved isolated Geo sandbox receipt.
-The first turn asks for outward and return pickup searches and an outward
-dropoff search. Use the three exact search descriptions in the preparer inputs.
-Both pickup searches omit `task_ref` to mint separate trips. The dropoff
-search uses the outward trip's returned `task_ref`.
+In its protected grant, set `g11_geo_sandbox_search_descriptions` to this
+object and replace each example value with the named reviewer's approved query.
+
+```json
+{
+  "outward_pickup": "<approved outward pickup query>",
+  "return_pickup": "<approved return pickup query>",
+  "outward_dropoff": "<approved outward dropoff query>"
+}
+```
+
+Each description must be distinct, trimmed, at most 60 characters, and free of
+control characters. Use short, clearly spoken names that each yield a candidate
+in the approved Google Geo sandbox. Retain that review with the private grant.
+The preparer fixture still supplies the scenario roles and source hash. The
+first audio turn uses the grant descriptions verbatim, and the API observer
+recognizes those descriptions in the corresponding search fields. Send each
+description as `description` with `clues` omitted or empty so the Geo query
+matches the approval. Both pickup searches omit `task_ref` to mint separate
+trips. The dropoff search uses the outward trip's returned `task_ref`.
+Public artifacts carry role labels and hashes. The approved descriptions stay
+in the grant and private caller and tool traffic.
 
 The follow-up asks the native provider to make both `resolve_location`
 `select` attempts with the same outward pickup `candidate_ref`:
