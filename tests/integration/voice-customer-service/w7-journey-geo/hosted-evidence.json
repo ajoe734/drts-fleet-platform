@@ -1,0 +1,977 @@
+{
+  "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
+  "observed_at": "2026-12-12T05:51:51+00:00",
+  "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
+  "baseline_source_sha256": {
+    "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
+    "apps/api/src/modules/voice-booking/voice-booking.repository.ts": "9f3fece20b773e3aef7709b6fa84b85ec5efccb4dc63c83302e8b38fad9d82c2",
+    "apps/api/src/modules/voice-booking/voice-confirmation.service.ts": "747bc75480a23bb52d3157da0fb117b72365b5f9ac2ab50fbca88405cc9e80bf",
+    "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts": "6b9230db6923246d670ef8674309f1303b610aaa39a4ef477a1ffc3f2714459a",
+    "apps/api/src/modules/geo/voice-location.service.ts": "bc49cd4de1218a4fc6e90598b3934fb221470476420e4d8ae88f7f2accdeffd1",
+    "apps/api/src/modules/owned-mobility/owned-mobility.service.ts": "7a1af37d2b8c2fddcd534df63d0da93bd7cbbd07752bddacdda480d5a2e6c53f",
+    "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts": "af3ae4e9ec6dac241428722fd5c1800b9e6de33a936a5aa1d6bbf6a6c2824d94",
+    "infra/migrations/V0147__voice_continuous_llm_multi_task.sql": "07cba50f186ddc5dac94201fceb2774db9ac3e9eb6c9156b690907ec37e7c46e"
+  },
+  "historical_runs": [
+    {
+      "id": "f2-compose",
+      "checkout_sha": "7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "run_head_sha": "7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "run_id": 48190712412,
+      "job_id": 147919748304,
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412",
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412/job/147919748304",
+      "artifact_id": 16231453900,
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412/artifacts/16231453900",
+      "artifact_name": "voice-customer-service-compose-7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "container": "postgis/postgis:16-3.4",
+      "test_source_path": "tests/integration/voice-customer-service/compose.integration.test.ts",
+      "test_source_sha256": "296127179723afa3a99797272b87a5df97cb3332af8cc133faaa6d32fbe05dbc",
+      "source_matches_current": true,
+      "command": "pnpm exec vitest run tests/integration/voice-customer-service/compose.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-customer-service-compose/postgres-results.json",
+      "exit_status": 0,
+      "exit_status_basis": "Hosted test step and integration job completed success; raw JSON success=true and no pending/failed/todo assertions.",
+      "assertion_counts": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "raw_zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-f2-compose.zip",
+        "sha256": "54bce92bfa830b7b43cb904081b5ebbcbb29196601df77352afa193357db8bd7",
+        "size_bytes": 898
+      },
+      "raw_job_log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-f2-hosted-source.log",
+        "sha256": "6baf016c3d34f5a1a236d1dcc390e38f5a3cad77d1f5b2d35a491ae70d5287fa",
+        "size_bytes": 589390
+      },
+      "credit_boundary": "Only L04 multi-order fence/link projection; SQL-cloned second order/receipt is NOT second product command success.",
+      "assertion_titles": [
+        "resolveVoiceOrderFence returns both orders bound to one call once a second create_owned_order intent lands (V0147 cutover)",
+        "CallcenterService.linkOrderToExistingSession projects both AI-bound orders onto the human-facing call session (formal_callcenter_multi_resource_projection)",
+        "an ordinary single-order caller keeps the pre-cutover guard: a different order is still rejected without allowAdditionalOrder"
+      ]
+    },
+    {
+      "id": "dbqa-v0147",
+      "checkout_sha": "b7c4698fa877facc6e85df415d5e8ed342e71a72",
+      "run_head_sha": "0831d52db54b3509f71f9bd084944bf42933e2d2",
+      "run_id": 48230547413,
+      "job_id": 148053860424,
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413",
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413/job/148053860424",
+      "artifact_id": 16248673968,
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413/artifacts/16248673968",
+      "artifact_name": "voice-customer-service-dbqa-b7c4698fa877facc6e85df415d5e8ed342e71a72",
+      "container": "postgis/postgis:16-3.4",
+      "test_source_path": "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+      "test_source_sha256": "d0e0feacd990a403ce8bf4f1bc0ea55f0cacd758c7738811755c94a58645e4c4",
+      "source_matches_current": true,
+      "command": "pnpm exec vitest run tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-customer-service-dbqa/postgres-results.json",
+      "exit_status": 0,
+      "exit_status_basis": "Hosted test step and integration job completed success; raw JSON success=true and no pending/failed/todo assertions.",
+      "assertion_counts": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "raw_zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-dbqa-source.zip",
+        "sha256": "62dd2193e17a9e9414eb27fef552525ddf7e3494dd12e622757c37cdda4d7c69",
+        "size_bytes": 1883
+      },
+      "raw_job_log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-dbqa-hosted-source.log",
+        "sha256": "1236a2e842d38d647d47f554e05f6f4d1bbf1f6eb2436cb6cc81d44152221cd7",
+        "size_bytes": 601270
+      },
+      "credit_boundary": "VA-A06/R02/R04/R07/R08 regression evidence only, no direct pass credit for the 37 written cases.",
+      "assertion_titles": [
+        "VA-A06: legacy pre-V0147 migration dry run preserves row counts, backfills V0147 links, drops single-order call indexes, and keeps per-action dedup",
+        "VA-R02: stable actionKey and V0147 executionRef dedup prevent duplicate side effects across retries and reconnected provider calls",
+        "VA-R04: post-commit timeout is reconciled via get_operation_status without issuing a duplicate key",
+        "VA-R07: 3 crash barriers across confirmation consumption and order commit leave zero orphan consumption or duplicate orders (F06)",
+        "VA-R08: stale v1 query/mutation cannot overwrite v2 state while preserving original action receipt"
+      ]
+    }
+  ],
+  "pending_composition": {
+    "pr": 3819,
+    "head_sha": "9de025c2f5909cb3a608529091b7bcef34521c1f",
+    "merge_ref_sha_at_observation": "6ea1c44cceda7c8a72dde8452b7ddb13176b4955",
+    "integration_run_id": 48906375961,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48906375961",
+    "status": "queued",
+    "integration_job_id": null,
+    "artifact_id": null,
+    "exit_status": null,
+    "w7_probe_count": 19,
+    "test_source_commit": "9817deb5306fc63510f09c6162d62098f9cbd8b4",
+    "upstream_commits": {
+      "3783": "c46350998d9318752b531acbf0a2521da6f6682e",
+      "3794": "eb5fb4f8eca7eb65a1edd2f758e65c0b926a58d7"
+    },
+    "limits": "Draft PR events are owner checkpoints: candidate job will set run_full_ci=false, so this queued PR event is NOT a pending PG run. Preserve its original SHA; use the explicit workflow_dispatch below."
+  },
+  "required_acceptance": {
+    "case_indexed_hosted_postgis_component_evidence": "pending: run 48926234209 has 22 W7 passes with independent readbacks, three W7 failures after partial readbacks and nine existing passes, zero skips, full R03 exit 1. Production cancellation version finding remains open.",
+    "independent_candidate_review_ci_and_dev_merge": "pending: original draft PR #3817; production cancellation repair and upstream normal CI dependencies are outstanding. No candidate handoff, independent review, same-candidate CI or dev merge."
+  },
+  "schema_boundary": "Isolated database uses official V0011/V0056 runtime columns, V0014/V0031 and V0086..V0147 curated voice migrations, V0036 geofence and V0145 knowledge; not the full migration-chain rollout. See postgres-harness.ts for exact order and V0056 slice. Refund probes reuse PaymentPostgresHarness full production db-apply and migration-ledger checks in another disposable database, using a synthetic PSP and gateway authorization boundary.",
+  "verification_policy": "JSON reporter final status is authoritative; afterEach readback status may be provisional. Require matching checkout and exact probe titles with nonempty readbacks. No full-case/D2/D3/F4 promotion.",
+  "active_hosted_dispatch": {
+    "branch": "codex/voice-w7-pg-evidence-r2-20261212",
+    "checkout_and_workflow_sha": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+    "parents": [
+      "9de025c2f5909cb3a608529091b7bcef34521c1f",
+      "9834230c966ca0867fb25dad534d6b7577b27477"
+    ],
+    "run_id": 48907673101,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101",
+    "event": "workflow_dispatch",
+    "status": "integration_completed_failure",
+    "integration_job_id": 150451275645,
+    "artifact_id": 16594082947,
+    "exit_status": 1,
+    "w7_probe_count": 20,
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "8a7404e67b843fab78e508d4d78eb043ee7c621b00f49ff0c1482e2e1d1e7e31",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "c63cd32109d17f67dd29f34aa6fee836cd5f9d53a8cf36ac372de53da8a0e9db"
+    },
+    "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r2-20261212 -f ref=eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+    "selection": "Unchanged #3783 R03 glob/no-skip gate runs every matching file; full integration workflow, no failed suite exclusions.",
+    "scope": "Isolated hosted PostGIS component execution only; preserve original draft #3817 and #3819. This evidence branch is not an owner/reviewer candidate.",
+    "last_observation": {
+      "observed_at": "2026-12-12T02:26:17.229871+00:00",
+      "source": "GitHub REST run/jobs/artifacts API; git fetch origin",
+      "run_status": "queued",
+      "integration_job": {
+        "id": 150451275645,
+        "name": "integration",
+        "status": "queued",
+        "conclusion": null,
+        "runner_name": "",
+        "started_at": "2026-12-12T02:19:21Z"
+      },
+      "completed_jobs": [
+        {
+          "id": 150414723621,
+          "name": "Repo classification",
+          "conclusion": "success"
+        },
+        {
+          "id": 150414724045,
+          "name": "candidate",
+          "conclusion": "success"
+        },
+        {
+          "id": 150435375693,
+          "name": "changes",
+          "conclusion": "success"
+        }
+      ],
+      "queued_job_count": 14,
+      "unselected_optional_jobs_skipped": 10,
+      "artifact_count": 0,
+      "r03_execution": "not_started: integration job queued with no runner assigned, no steps/results/exit status or readbacks; no PG credit",
+      "queue_reason": "API does not supply the reason; empty runner_name and runner_id=0 only show assignment state.",
+      "owner_head_and_pr_3817_head": "b1eed08cffd06b1c0e43f40d589fd647a6f11b74",
+      "remote_dev_head": "7bc90ecbeb2412583ae652f5c9d718cbfeef2765",
+      "synchronization": "Original immutable evidence SHA retained. Current 25 probes need a subsequent new immutable full R03 composition after original run finishes. No duplicate dispatch or VM service.",
+      "previous_raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-refund-round.json",
+        "size_bytes": 4966,
+        "sha256": "99e39ebfbcea0e97d0589e884c63131bab4711028d06ad7403c170ffe4054c4f"
+      },
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-observation-b11-round.json",
+        "size_bytes": 7901,
+        "sha256": "39479cccb4714a025c276b26680f3123260215d2803459065137a01bdda3dc9b"
+      },
+      "resume_condition": "Read original run48907673101 final full R03 JSON/readbacks/artifact and validate with --source-ref eeb518fdbf633d72ae4c8ed723b2d59e6499a643. Repair in-scope failures; retain/report other-suite failures. Then run all 25 current probes on a new immutable composition; no exclusions."
+    },
+    "result": {
+      "evidence_id": "r03-original-20",
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101/job/150451275645",
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48907673101/artifacts/16594082947",
+      "container": "postgis/postgis:16-3.4",
+      "runner": "GitHub Actions 1000643137",
+      "started_at": "2026-12-12T03:01:00Z",
+      "completed_at": "2026-12-12T03:02:22Z",
+      "run_summary_status_at_read": "queued; conclusion null. The integration job and R03 step have terminal failure statuses.",
+      "checkout_sha": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+      "workflow_sha": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+      "database_metadata": {
+        "postgres_version": "16.4 (Debian 16.4-1.pgdg110+2)",
+        "postgis_version": "POSTGIS=\"3.4.3 e365945\" [EXTENSION] PGSQL=\"160\" GEOS=\"3.9.0-CAPI-1.16.2\" PROJ=\"7.2.1 NETWORK_ENABLED=OFF URL_ENDPOINT=https://cdn.proj.org USER_WRITABLE_DIRECTORY=/var/lib/postgresql/.local/share/proj DATABASE_PATH=/usr/share/proj/proj.db\" LIBXML=\"2.9.10\" LIBJSON=\"0.15\" LIBPROTOBUF=\"1.3.3\" WAGYU=\"0.5.0 (Internal)\"",
+        "isolated_database": "voice_r03_47682eaf37a74c1eabeaac9597944f79"
+      },
+      "command": "pnpm exec vitest run \"${files[@]}\" --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json",
+      "environment": "UV_BOOKING_TEST_DATABASE_URL points to the hosted isolated PostGIS service.",
+      "exit_status_basis": "Hosted R03 test step failure; job log reports process exit code 1.",
+      "expected_test_files": [
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+        "tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts",
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
+      ],
+      "assertion_counts": {
+        "passed": 16,
+        "failed": 13,
+        "skipped": 0
+      },
+      "suite_counts": {
+        "r03-confirm-tx-dispatch.integration.test.ts": {
+          "failed": 6
+        },
+        "r03-sms-booking-result.integration.test.ts": {
+          "passed": 3
+        },
+        "w7-r03-journey-geo.integration.test.ts": {
+          "passed": 13,
+          "failed": 7
+        }
+      },
+      "w7_tests": {
+        "VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates": {
+          "status": "passed",
+          "readback_labels": [
+            "refined clues and CAS",
+            "stale CAS does not overwrite",
+            "independent business counts"
+          ]
+        },
+        "VA-G08: expired candidate revalidates stable identity after provider reorder and persists fresh location": {
+          "status": "passed",
+          "readback_labels": ["stable identity and new expiry"]
+        },
+        "VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location": {
+          "status": "passed",
+          "readback_labels": ["identity mismatch no write"]
+        },
+        "VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite": {
+          "status": "passed",
+          "readback_labels": [
+            "all tasks before denials",
+            "all tasks after denials",
+            "independent business counts"
+          ]
+        },
+        "VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately": {
+          "status": "passed",
+          "readback_labels": [
+            "product-specific eligibility",
+            "product-specific eligibility",
+            "independent business counts"
+          ]
+        },
+        "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing": {
+          "status": "passed",
+          "readback_labels": [
+            "confirmation before forged input",
+            "confirmation after forged input",
+            "independent business counts"
+          ]
+        },
+        "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes": {
+          "status": "passed",
+          "readback_labels": ["independent business counts"]
+        },
+        "VA-C08: presenting a second proposal invalidates only the previous active slot": {
+          "status": "passed",
+          "readback_labels": [
+            "single active slot",
+            "independent business counts"
+          ]
+        },
+        "VA-C10: proposal expiry is persisted and cannot consume the awaiting slot": {
+          "status": "passed",
+          "readback_labels": ["expiry persisted", "independent business counts"]
+        },
+        "VA-C11: mismatched confirmation purpose cannot consume booking slot": {
+          "status": "passed",
+          "readback_labels": ["independent business counts"]
+        },
+        "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources": {
+          "status": "passed",
+          "readback_labels": ["independent business counts"]
+        },
+        "VA-S05: changed control owner/lease blocks new confirmation without consuming prior state": {
+          "status": "passed",
+          "readback_labels": ["independent business counts"]
+        },
+        "VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language": {
+          "status": "passed",
+          "readback_labels": ["corpus fixture and returned identity"]
+        },
+        "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status": {
+          "status": "failed",
+          "readback_labels": []
+        },
+        "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation": {
+          "status": "failed",
+          "readback_labels": []
+        }
+      },
+      "raw_files": {
+        "r03.zip": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/r03.zip",
+          "size_bytes": 8068,
+          "sha256": "a47e08a6c5c5cc1c90c992499e04f4c0e5e836c94b76a9bcfc84cd92b31b7234"
+        },
+        "postgres-results.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/postgres-results.json",
+          "size_bytes": 27887,
+          "sha256": "049be3b15a9be20b8e6b85f56a3195479720c52bd66b197f0b9b721e163acfb3"
+        },
+        "w7-journey-geo-readbacks.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/w7-journey-geo-readbacks.json",
+          "size_bytes": 32914,
+          "sha256": "84d748fb44b3625b531cdbf2f4328a14872a980f14473d2b4dbb074232ca063d"
+        },
+        "expected-files.txt": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/expected-files.txt",
+          "size_bytes": 249,
+          "sha256": "7bc0d31c80be8115c0438b52e7929fbbadc69468242edd049bcf826dbf73171a"
+        },
+        "job-excerpt.log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/job-excerpt.log",
+          "size_bytes": 1064,
+          "sha256": "d5fef4fc5f5c9f6d9755c907a683e3bfcfd3300494996e5493b7ce00d28ba0d2"
+        },
+        "validator.log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/validator.log",
+          "size_bytes": 604,
+          "sha256": "5f9b0d665e4710c6a20a040164cc75d38c602a30a399d048b5a113bb2cca86a5"
+        }
+      },
+      "validator_exit_status": 1,
+      "validator_result": "Exact original source, complete file set, 20 test titles and 13 nonempty passed SQL readbacks confirmed; full R03 gate rejected the 13 failures."
+    }
+  },
+  "local_checks": {
+    "source_commit": "9834230c966ca0867fb25dad534d6b7577b27477",
+    "test_source_sha256": "8a7404e67b843fab78e508d4d78eb043ee7c621b00f49ff0c1482e2e1d1e7e31",
+    "checks": [
+      {
+        "command": "timeout 120 pnpm exec tsc -p tests/integration/voice-customer-service/w7-journey-geo/tsconfig.json --noEmit",
+        "exit_status": 0,
+        "log_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-scoped-tsc-round2.log"
+      },
+      {
+        "command": "timeout 120 pnpm exec eslint tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts --max-warnings=0",
+        "exit_status": 0,
+        "log_path": null
+      },
+      {
+        "command": "env -u UV_BOOKING_TEST_DATABASE_URL -u DATABASE_URL timeout 120 pnpm exec vitest run tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.json",
+        "exit_status": 0,
+        "passed": 0,
+        "skipped": 20,
+        "log_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.log",
+        "result_path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-collection-round2.json",
+        "limits": "Collection/import only, no PostgreSQL connection or acceptance."
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py",
+        "exit_status": 0,
+        "result": "37 exact specs / 20 exact titles; no hosted credit"
+      },
+      {
+        "command": "timeout 30 pnpm exec prettier --check <all task TS/JSON/Markdown files>",
+        "exit_status": 0
+      },
+      {
+        "command": "git diff --check",
+        "exit_status": 0
+      }
+    ]
+  },
+  "remaining_fixture_boundaries": [
+    {
+      "case_ids": ["VA-B09", "VA-B10"],
+      "status": "implemented_not_run: three new probes; no hosted PG credit",
+      "production_path": [
+        "VoiceDomainToolPorts.handlePrepareRefund",
+        "PaymentRefundService.evaluateVoiceRefundEligibility",
+        "PaymentRefundService.executeVoicePolicyRefund",
+        "PaymentRefundRepository.withRefundOrder"
+      ],
+      "official_schema": "infra/migrations/V0115__passenger_payment_core.sql; requires passenger.accounts, passenger.booking_histories and billing.multi_taxi_passenger_payments authorities",
+      "fixture_gap": "PaymentRefundService now wired using shared full-migration PaymentPostgresHarness database. Probes cover review-only zero PSP, journal/billing synthetic receipt and replay, grant revocation and tightened policy. Still no live PSP, caller OTP, all-state matrix, policy-version rollout or crash between payment/voice transactions."
+    },
+    {
+      "case_ids": ["VA-B11"],
+      "status": "implemented_not_run: two separate-action probes; no added PG credit",
+      "production_path": [
+        "VoiceDomainToolPorts.handlePrepareBookingChange",
+        "VoiceDomainToolPorts.handlePrepareBookingCancellation",
+        "VoiceDomainToolPorts.handlePrepareBooking"
+      ],
+      "fixture_gap": "New same-product probes cover preview zero writes, independent cancellation/rebook operation projections, SQL transport failure rollback of rebook and explicit same-proposal retry/replay. Still no nine-seat/wheelchair cross-product availability, supply preflight, product-enforced composite workflow, allowed commit-race error envelope or persisted compensation tracking. Draft/armed state is not a compensation receipt; no compensation record was fabricated."
+    }
+  ],
+  "refund_probe_round": {
+    "previous_anchor": "855a5f283ab67cf418cb3d7190b1d7e3bb0309dd",
+    "change": "Three probes close B09/B10 fixture implementation gaps, not a product fix or a hosted pass. Full current suite: 23 tests / 36 partially mapped cases / B11 still missing.",
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "173628aa7ae33bf6f1f3f3c2bf2b47650bef0e1e02c4b5cc94b0ec9a6a5f177a",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "b39c523748206b0ceb42bdfcb2336a1994ca487f515847d19c9c722fc6a3e2dc",
+      "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "8bcb3804c7bea79b9c29c778d0d10c982d08e44af86fe514414b046e90bb9029",
+      "apps/api/src/modules/passenger-app/payment/payment-refund.service.ts": "fed4c1df920b3443072939e66659940e8d4388e5ec51abd76499b4a8204e049c",
+      "apps/api/src/modules/passenger-app/payment/payment-refund.repository.ts": "67656ddc7619bbb1f95d76800425a5066e38d97f74a6eba685caab32e741e3e5",
+      "apps/api/src/modules/passenger-app/payment/payment-charge.repository.ts": "859e3d810071b35380a87594cd71dcfe539493342c46bbbb984a7329a6763ee9",
+      "infra/migrations/V0115__passenger_payment_core.sql": "74914ab997a57dca6b48ec3d70ce3c5e428f7922767a8266df9fcf94f8b2b6a6"
+    },
+    "historical_execution_boundary": "run48907673101 remains original 20-probe source. --source-ref validates only that committed index/test/harness. It never gives the three new probes credit.",
+    "local_checks": [
+      {
+        "command": "timeout 120 pnpm exec tsc -p tests/integration/voice-customer-service/w7-journey-geo/tsconfig.json --noEmit",
+        "exit_status": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-refund-final-tsc.log",
+          "size_bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      {
+        "command": "timeout 120 pnpm exec eslint tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts --max-warnings=0",
+        "exit_status": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-refund-final-eslint.log",
+          "size_bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      {
+        "command": "env -u UV_BOOKING_TEST_DATABASE_URL -u DATABASE_URL -u PASSENGER_APP_TEST_DATABASE_URL timeout 120 pnpm exec vitest run tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.local/w7-journey-geo-refund-collection.json",
+        "exit_status": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-refund-collection.log",
+          "size_bytes": 514,
+          "sha256": "42897a9729259f8afe1e51ef1d2506579b980593bc33db6984b11dbe77148220"
+        },
+        "passed": 0,
+        "skipped": 23,
+        "limits": "Collection only; all DB URLs removed. No PostgreSQL executed or hosted credit."
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py",
+        "exit_status": 0,
+        "result": "37 specification rows / 23 exact titles; no PG credit"
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py --source-ref eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+        "exit_status": 0,
+        "result": "Preserved 37-row/20-title historical source index only, no hosted artifact yet"
+      },
+      {
+        "command": "git diff --check",
+        "exit_status": 0
+      }
+    ],
+    "hosted_status": "not_run; preserve original run until it finishes, then create new immutable composition for current source; no candidate yet",
+    "initial_compile_findings": "First scoped tsc correctly rejected explicit undefined for exactOptionalPropertyTypes and result.errorCode instead of contract error_code; both corrected. Final successful checks below supersede those implementation errors.",
+    "new_probe_execution_status": "not_run: scoped compile/lint/collection checks cannot execute PG assertions on this VM"
+  },
+  "b11_component_round": {
+    "previous_anchor": "95f0743b8118dcc4ff4c98096e41fbef59144660",
+    "change": "Two same-product separate-action DB probes added; 25 total probes mapped to partial obligations for all 37 cases. Coverage addition, not a product fix or a hosted pass.",
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "a4785777c7f9c8abc31d762d1d8bfca57fada931ea2118790ee816a93aa79e96",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "58b10902a0803c0020569c2444c1716f383900954daa3425a4ee81ccb3442e4b",
+      "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
+      "apps/api/src/modules/voice-booking/voice-confirmation.service.ts": "747bc75480a23bb52d3157da0fb117b72365b5f9ac2ab50fbca88405cc9e80bf",
+      "apps/api/src/modules/voice-booking/voice-booking.repository.ts": "9f3fece20b773e3aef7709b6fa84b85ec5efccb4dc63c83302e8b38fad9d82c2",
+      "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts": "21924c0d1c2772a10ea76ac33c670179853640becab3ad4333a66d004f0461d4",
+      "infra/migrations/V0147__voice_continuous_llm_multi_task.sql": "07cba50f186ddc5dac94201fceb2774db9ac3e9eb6c9156b690907ec37e7c46e"
+    },
+    "source_findings": {
+      "VoiceDomainToolPorts.handlePrepareBooking": "Persists a proposal; does not evaluate supply/cross-product availability during prepare. Harness-chosen order of calls cannot prove product-enforced preflight.",
+      "VoiceDomainToolPorts.handleRespondToConfirmation": "Generic SQL transport errors propagate; only ConfirmedEffectRejectedError records a failed intent/event. Fixture asserts the actual draft status, not a synthetic failed/pending receipt.",
+      "VoiceBookingRepository.mapOperationReceiptRow": "Drafting/qualified intent without physical receipt maps to null; get_operation_status falls back to persisted intent.status.",
+      "V0147 / upsertCallResourceLink": "Links unique by session/type/resource, so original cancel and replacement yield two links, not three. Cancellation projection is distinct from physical create receipts."
+    },
+    "execution_status": "not_run; hosted PG required",
+    "acceptance_limits": "New same-product probes cover preview zero writes, independent cancellation/rebook operation projections, SQL transport failure rollback of rebook and explicit same-proposal retry/replay. Still no nine-seat/wheelchair cross-product availability, supply preflight, product-enforced composite workflow, allowed commit-race error envelope or persisted compensation tracking. Draft/armed state is not a compensation receipt; no compensation record was fabricated.",
+    "local_checks": [
+      {
+        "command": "timeout 120 pnpm exec tsc -p tests/integration/voice-customer-service/w7-journey-geo/tsconfig.json --noEmit",
+        "exit_status": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-b11-tsc.log",
+          "size_bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      {
+        "command": "timeout 120 pnpm exec eslint tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts --max-warnings=0",
+        "exit_status": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-b11-eslint.log",
+          "size_bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      {
+        "command": "env -u UV_BOOKING_TEST_DATABASE_URL -u DATABASE_URL -u PASSENGER_APP_TEST_DATABASE_URL timeout 120 pnpm exec vitest run tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-b11-collection.json",
+        "exit_status": 0,
+        "passed": 0,
+        "skipped": 25,
+        "failed": 0,
+        "log": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-b11-collection.log",
+          "size_bytes": 508,
+          "sha256": "1c793337b0a535bb9c37201510832064b6ee2e0c4268e5dd820f2e9d9a868793"
+        },
+        "report": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-b11-collection.json",
+          "size_bytes": 10891,
+          "sha256": "f1dc3699632effb8e871930d8951212257a04d0ecae6e7b7e9362cc9acc6ee3d"
+        },
+        "limits": "Collection only, no DB URLs and no PG connection or hosted credit"
+      },
+      {
+        "command": "timeout 30 pnpm exec prettier --check <five changed task files>",
+        "exit_status": 0
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py",
+        "exit_status": 0,
+        "result": "37 exact specification rows / 25 exact probe titles; no PG credit"
+      },
+      {
+        "command": "python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py --source-ref eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+        "exit_status": 0,
+        "result": "Preserved historical 37 rows / 20 titles; no hosted artifact yet"
+      },
+      {
+        "command": "git diff --check",
+        "exit_status": 0
+      }
+    ],
+    "validated_source_commit": "b1eed08cffd06b1c0e43f40d589fd647a6f11b74",
+    "static_check_corrections": "Before PG execution, source inspection corrected draft intent receipt projection to null (get_operation_status drafting) and unique resource link count to 2. These were fixture-authoring corrections, not old-candidate product defect reproductions.",
+    "required_acceptance": {
+      "case_indexed_hosted_postgis_component_evidence": "pending: original 20-probe integration queued; current 25 probes not hosted",
+      "independent_candidate_review_ci_and_dev_merge": "pending: no candidate handoff or same-SHA review/merge; Claude2 remains reviewer"
+    }
+  },
+  "hosted_fixture_repair": {
+    "source_before": "eeb518fdbf633d72ae4c8ed723b2d59e6499a643",
+    "findings": [
+      {
+        "trigger": "Positive booking confirmation uses same point as geo-only fixture",
+        "reproduction": "Six W7 probes rejected at commit. Standalone production ServiceAreaService.evaluate rejects the old pickup point with PICKUP_NOT_ALLOWED for both realtime and reservation, and accepts the replacement point.",
+        "source": "ServiceAreaService DEFAULT_STOP_POLICIES TPE_STATION_PICKUP_BLOCK; VoiceDomainToolPorts.executeConfirmedProposalEffect",
+        "repair": "Booking fixture alone uses 25.06,121.52; geo-only fixtures and product geofence checks are retained.",
+        "offline_reproduction": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/fixture-service-area.log",
+          "size_bytes": 289,
+          "sha256": "07813b9673ffebabbfcdc5c55737a7d5cefc3f22bfcd7d883584d642832e87e0"
+        }
+      },
+      {
+        "trigger": "Timing correction searches the same session/task/field a second time",
+        "reproduction": "W7 L01/B02 failed on second prepare. Historical search returned the existing task with a newer version; fixture submitted expected version 1.",
+        "source": "VoiceLocationService.executeConversationalResolve search/select; VoiceBookingRepository.upsertLocationTask ON CONFLICT (voice_session_id, task_ref, field)",
+        "repair": "Use the repository-returned resolutionVersion; keep the original timing task and confirmation assertions."
+      },
+      {
+        "trigger": "Existing R03 confirmation/dispatch suite TypeError after creating a partial order",
+        "reproduction": "6 of 6 failed at resolveDispatchQueueState (undefined complianceFlags); injected transaction faults were masked by the same earlier error.",
+        "source": "VoiceDomainToolPorts.executeConfirmedProposalEffect -> OwnedMobilityService.createVoiceOrder -> cloneOrder -> resolveDispatchQueueState",
+        "repair_boundary": "Reuse independently owned typed order/projection composition from PR #3797; no W7 product-code or workflow edits.",
+        "upstream_hosted": {
+          "branch_head": "4b5da97179cdac5f6ea2c75003fbabdd4da90db8",
+          "checkout_sha": "5eef593d939de283595dbe50c89c98d3ae4b632a",
+          "run_id": 48904027528,
+          "job_id": 150449382050,
+          "artifact_id": 16594838816,
+          "status": "6 TX passed + 3 SMS passed, 0 skipped; no W7 files in this checkout",
+          "raw_zip": {
+            "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/upstream-r03.zip",
+            "size_bytes": 1666,
+            "sha256": "7be521fc5b23713b20de7f743cce381085ce0aa9484be79f7e0bbac007fec4ed"
+          }
+        }
+      }
+    ],
+    "candidate_exit_status": null,
+    "limits": "Fixture checks and earlier passed observations do not grant credit to the current unreleased checkout; full R03 requires a new immutable composition.",
+    "repaired_test_source_sha256": "b99728801753839324201f67bf547d0513213342c8c5e8b8d567c6c47812856f",
+    "local_checks": [
+      {
+        "check": "scoped TypeScript --noEmit",
+        "exit_status": 0
+      },
+      {
+        "check": "scoped ESLint --max-warnings=0",
+        "exit_status": 0
+      },
+      {
+        "check": "scoped Prettier and git diff --check",
+        "exit_status": 0
+      },
+      {
+        "check": "current validator index",
+        "exit_status": 0,
+        "rows": 37,
+        "titles": 25
+      },
+      {
+        "check": "Vitest collection without UV_BOOKING_TEST_DATABASE_URL",
+        "exit_status": 0,
+        "skipped": 25,
+        "postgres_credit": false,
+        "report": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48907673101/current-collection.json"
+      }
+    ]
+  },
+  "repaired_hosted_dispatch": {
+    "observed_at": "2026-12-12T03:39:24.063814+00:00",
+    "checkout_and_workflow_sha": "238af5a94f4543cd47a35cffa144adfede414033",
+    "tested_upstream_parent": "5eef593d939de283595dbe50c89c98d3ae4b632a",
+    "owner_parent": "36c32af94f7a823823be78d9bed4210e1b928308",
+    "branch": "codex/voice-w7-pg-evidence-r3-20261212",
+    "run_id": 48926234209,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209",
+    "status": "integration_completed_failure",
+    "candidate_job_id": 150477299623,
+    "repo_classification_job_id": 150477300879,
+    "integration_job_id": 150494397041,
+    "artifact_id": 16599977141,
+    "exit_status": 1,
+    "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r3-20261212 -f ref=238af5a94f4543cd47a35cffa144adfede414033",
+    "scope": "All R03 files matched by the original workflow: 25 W7 and 9 existing TX/SMS probes. No workflow/product diff from the tested upstream parent.",
+    "source_sha256": {
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "b99728801753839324201f67bf547d0513213342c8c5e8b8d567c6c47812856f",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "58b10902a0803c0020569c2444c1716f383900954daa3425a4ee81ccb3442e4b",
+      "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "8bcb3804c7bea79b9c29c778d0d10c982d08e44af86fe514414b046e90bb9029"
+    },
+    "queue_observation": {
+      "observed_at": "2026-12-12T04:45:14Z",
+      "candidate_conclusion": "success",
+      "repo_classification_conclusion": "success",
+      "changes_job_id": 150485663928,
+      "changes_conclusion": "success",
+      "integration_job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209/job/150494397041",
+      "integration_status": "queued",
+      "integration_runner_id": 0,
+      "integration_step_count": 0,
+      "artifact_count": 0,
+      "raw_delta": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209-queue-2026-12-12T044514Z.json",
+        "size_bytes": 1624,
+        "sha256": "a4c8ad8fd543cf247f5258b34b60f0de7857a623b631fe46ef8bad210da87f45"
+      },
+      "owner_source_comparison_sha": "b768c9f89f90b4d9c3313945095588eacb2110f0",
+      "checks": "Current W7 suite and both harness files identical to the immutable checkout. Scoped tsc, ESLint, Prettier, index and git diff --check returned 0. Historical validator returned 1 as expected with 13 passing W7 titles and independent readbacks.",
+      "dev_sha": "bf3ffc975718e0c32ec2fa07aecda42e7ccb3050",
+      "normal_ci_gate_present_on_dev": false,
+      "upstream_open_prs": [3783, 3794, 3797]
+    },
+    "completed_at": "2026-12-12T05:18:40Z",
+    "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209/job/150494397041",
+    "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209/artifacts/16599977141",
+    "runner_id": 1000643738,
+    "workflow_sha": "238af5a94f4543cd47a35cffa144adfede414033",
+    "container": "postgis/postgis:16-3.4",
+    "database_metadata": {
+      "postgres_version": "16.4 (Debian 16.4-1.pgdg110+2)",
+      "postgis_version": "POSTGIS=\"3.4.3 e365945\" [EXTENSION] PGSQL=\"160\" GEOS=\"3.9.0-CAPI-1.16.2\" PROJ=\"7.2.1 NETWORK_ENABLED=OFF URL_ENDPOINT=https://cdn.proj.org USER_WRITABLE_DIRECTORY=/var/lib/postgresql/.local/share/proj DATABASE_PATH=/usr/share/proj/proj.db\" LIBXML=\"2.9.10\" LIBJSON=\"0.15\" LIBPROTOBUF=\"1.3.3\" WAGYU=\"0.5.0 (Internal)\"",
+      "isolated_database": "voice_r03_265e27af4b3d431eaac6990d33dd8448"
+    },
+    "postgres_command": "pnpm exec vitest run \"${files[@]}\" --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json",
+    "file_collection": "files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts)",
+    "exit_status_basis": "Hosted R03 Vitest step and integration job failed; job log exit 1; reporter 34 total, 31 passed, 3 failed, 0 pending, 0 todo.",
+    "suite_counts": {
+      "r03-confirm-tx-dispatch.integration.test.ts": {
+        "passed": 6
+      },
+      "r03-sms-booking-result.integration.test.ts": {
+        "passed": 3
+      },
+      "w7-r03-journey-geo.integration.test.ts": {
+        "passed": 22,
+        "failed": 3
+      }
+    },
+    "w7_probe_outcomes": {
+      "VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates": {
+        "status": "passed",
+        "readback_labels": [
+          "refined clues and CAS",
+          "stale CAS does not overwrite",
+          "independent business counts"
+        ]
+      },
+      "VA-G08: expired candidate revalidates stable identity after provider reorder and persists fresh location": {
+        "status": "passed",
+        "readback_labels": ["stable identity and new expiry"]
+      },
+      "VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location": {
+        "status": "passed",
+        "readback_labels": ["identity mismatch no write"]
+      },
+      "VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite": {
+        "status": "passed",
+        "readback_labels": [
+          "all tasks before denials",
+          "all tasks after denials",
+          "independent business counts"
+        ]
+      },
+      "VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately": {
+        "status": "passed",
+        "readback_labels": [
+          "product-specific eligibility",
+          "product-specific eligibility",
+          "independent business counts"
+        ]
+      },
+      "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing": {
+        "status": "passed",
+        "readback_labels": [
+          "confirmation before forged input",
+          "confirmation after forged input",
+          "independent business counts"
+        ]
+      },
+      "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes": {
+        "status": "passed",
+        "readback_labels": ["independent business counts"]
+      },
+      "VA-C08: presenting a second proposal invalidates only the previous active slot": {
+        "status": "passed",
+        "readback_labels": ["single active slot", "independent business counts"]
+      },
+      "VA-C10: proposal expiry is persisted and cannot consume the awaiting slot": {
+        "status": "passed",
+        "readback_labels": ["expiry persisted", "independent business counts"]
+      },
+      "VA-C11: mismatched confirmation purpose cannot consume booking slot": {
+        "status": "passed",
+        "readback_labels": ["independent business counts"]
+      },
+      "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources": {
+        "status": "passed",
+        "readback_labels": ["independent business counts"]
+      },
+      "VA-S05: changed control owner/lease blocks new confirmation without consuming prior state": {
+        "status": "passed",
+        "readback_labels": ["independent business counts"]
+      },
+      "VA-B09: real refund eligibility submits one review case with operation link and zero PSP refunds": {
+        "status": "passed",
+        "readback_labels": [
+          "refund full-migration database; synthetic PSP and gateway authorization boundary",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "refund review case and committed operation independently linked",
+          "durable refund review operation receipt",
+          "independent refund charge, billing and journal readback"
+        ]
+      },
+      "VA-B10: confirmed policy refund persists synthetic PSP receipt and one journal key across replay": {
+        "status": "passed",
+        "readback_labels": [
+          "refund full-migration database; synthetic PSP and gateway authorization boundary",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "refund intent and resource receipt"
+        ]
+      },
+      "VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities": {
+        "status": "passed",
+        "readback_labels": [
+          "refund full-migration database; synthetic PSP and gateway authorization boundary",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "revoked-grant: zero committed refund intents or resource receipts",
+          "revoked-grant: confirmation remains unconsumed after rejected effect",
+          "refund full-migration database; synthetic PSP and gateway authorization boundary",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "independent refund charge, billing and journal readback",
+          "tightened-policy: zero committed refund intents or resource receipts",
+          "tightened-policy: confirmation remains unconsumed after rejected effect"
+        ]
+      },
+      "VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language": {
+        "status": "passed",
+        "readback_labels": ["corpus fixture and returned identity"]
+      },
+      "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts": {
+        "status": "passed",
+        "readback_labels": [
+          "order/receipt before reads",
+          "read has no order writes",
+          "original receipt retained"
+        ]
+      },
+      "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation": {
+        "status": "passed",
+        "readback_labels": [
+          "order before preview",
+          "independent business counts",
+          "preview has no confirmation",
+          "order after preview",
+          "independent business counts",
+          "actual preview policy and fee (not a brand-policy matrix)"
+        ]
+      },
+      "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation": {
+        "status": "passed",
+        "readback_labels": ["change/stale cancellation actual durable intents"]
+      },
+      "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied": {
+        "status": "passed",
+        "readback_labels": [
+          "real case booking association",
+          "timeline after append",
+          "timeline after replay"
+        ]
+      },
+      "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time": {
+        "status": "passed",
+        "readback_labels": ["independent business counts"]
+      },
+      "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status": {
+        "status": "failed",
+        "readback_labels": [
+          "original create receipts before cancellation",
+          "early order before cancellation",
+          "only later order cancelled"
+        ]
+      },
+      "VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts": {
+        "status": "failed",
+        "readback_labels": [
+          "B11 original order before replacement preview",
+          "independent business counts",
+          "B11 previews do not silently cancel original",
+          "independent business counts",
+          "B11 independently committed cancellation"
+        ]
+      },
+      "VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once": {
+        "status": "failed",
+        "readback_labels": [
+          "B11 original order before replacement preview",
+          "independent business counts",
+          "B11 previews do not silently cancel original",
+          "independent business counts",
+          "B11 independently committed cancellation"
+        ]
+      },
+      "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation": {
+        "status": "passed",
+        "readback_labels": [
+          "durable receipt",
+          "dispatch/notify/audit outbox",
+          "durable receipt",
+          "dispatch/notify/audit outbox",
+          "independent business counts"
+        ]
+      }
+    },
+    "raw_files": {
+      "r03.zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/r03.zip",
+        "size_bytes": 15973,
+        "sha256": "964c0594f4516cd2d09b0ca42545a12ed8353ed07141563cc3834a361ed5f08f"
+      },
+      "job-selected.log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/job-selected.log",
+        "size_bytes": 99344,
+        "sha256": "c33dc498c697dbd948f142ca8b27078c984073c0e9fb080759089086d9b6583b"
+      },
+      "validator.log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/validator.log",
+        "size_bytes": 604,
+        "sha256": "029e52f8a17e57dc587ac5cc34cf0e020847cca05ee481b841eb1ce81abbadbb"
+      },
+      "expected-files.txt": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/artifact/expected-files.txt",
+        "size_bytes": 249,
+        "sha256": "7bc0d31c80be8115c0438b52e7929fbbadc69468242edd049bcf826dbf73171a"
+      },
+      "postgres-results.json": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/artifact/postgres-results.json",
+        "size_bytes": 19709,
+        "sha256": "e50ce820474808d02a5cd2fbaff0a0522ec169014dfbe7a0575a71a9b708771c"
+      },
+      "w7-journey-geo-readbacks.json": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/artifact/w7-journey-geo-readbacks.json",
+        "size_bytes": 171930,
+        "sha256": "51e1bf9a9735518d798965dc4e2b5e1a5fc5ee93aed70471c1454322b51805c0"
+      }
+    },
+    "validator_exit_status": 1,
+    "validator_result": "Complete R03 file set, exact 25 W7 titles and independent readbacks for 22 passes verified; full gate rejected 3 failures.",
+    "credit_boundary": "Historical checkout component evidence only. W7 assertions after each first failure were not reached; no draft PR candidate CI or frozen F4 credit."
+  },
+  "cancellation_version_finding": {
+    "state": "observed_in_hosted_postgis_production_repair_pending",
+    "contract": "docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md §7.5: authoritative row and monotonic aggregateVersion; cancellation participates in UoW/version protection.",
+    "minimal_reproduction": "Create a cancellable booking at v1 through formal voice confirmation. Prepare cancellation bound to v1, confirm, and SELECT status, aggregate_version and record->>'aggregateVersion' from ops.phase1_owned_orders by its booking_ref.",
+    "expected": "Cancelled target row advances from v1 to v2 in the same transaction; no other order changes.",
+    "actual": "Cancellation reports success and persists status cancelled, but SQL column and B11 JSON record remain v1. The other scheduled order remains created v1 in the narrow list projection.",
+    "rows_by_failed_probe": {
+      "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status": [
+        {
+          "status": "cancelled",
+          "aggregate_version": 1
+        },
+        {
+          "status": "created",
+          "aggregate_version": 1
+        }
+      ],
+      "VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts": [
+        {
+          "status": "cancelled",
+          "aggregate_version": 1
+        }
+      ],
+      "VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once": [
+        {
+          "status": "cancelled",
+          "aggregate_version": 1
+        }
+      ]
+    },
+    "source": "VoiceDomainToolPorts.executeConfirmedProposalEffect rechecks version/fee under the OwnedMobilityService.cancelOwnedOrder row lock. The cancellation persistOrderWorkflow path calls OwnedMobilityRepository.persistChangesWithExecutor, whose order upsert does not write aggregate_version. The dedicated updateOrderWithCas path advances SQL and JSON versions.",
+    "repair_boundary": "Supervisor coordination for product-code ownership. Target the persisted cancellation UoW, including combined transaction, version/source-of-truth and post-commit projection, while preserving locks, release, stale guard and idempotency. W7 write scopes cover tests and evidence only.",
+    "probe_followup": "Retain the v2 assertion as a failing check, but use a soft assertion for version alone so later cancellation/receipt and replacement/fault assertions also execute.",
+    "dev_sha_at_observation": "0a3b4e97df6aaa6b9ec0e686647b0d02b536624b",
+    "normal_r03_gate_present_on_dev": false
+  }
+}
