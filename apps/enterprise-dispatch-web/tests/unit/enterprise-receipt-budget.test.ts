@@ -142,19 +142,16 @@ async function renderReview(
     resolve(appRoot, "lib/i18n.tsx"),
   );
   return renderToStaticMarkup(
-    React.createElement(
-      LanguageProvider,
-      {
-        defaultLocale: "en",
-        children: await ReviewBookingPage({
-          searchParams: Promise.resolve({
-            cc: costCenter,
-            ccLabel: costCenterLabel,
-            vehicle,
-          }),
+    React.createElement(LanguageProvider, {
+      defaultLocale: "en",
+      children: await ReviewBookingPage({
+        searchParams: Promise.resolve({
+          cc: costCenter,
+          ccLabel: costCenterLabel,
+          vehicle,
         }),
-      },
-    ),
+      }),
+    }),
   );
 }
 
