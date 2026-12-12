@@ -129,7 +129,9 @@ export function CaseReplyComposer({
 
   const handleDownload = async (attachment: FleetCaseAttachmentRecord) => {
     try {
-      setDownloadNotice(`正在獲取「${attachment.name}」的授權下載連結…`);
+      setDownloadNotice(
+        t("cases.reply.downloadFetching", { name: attachment.name }),
+      );
       const data = await fleetDocumentRequest<{
         downloadUrl: string;
         expiresAt: string;
@@ -137,11 +139,13 @@ export function CaseReplyComposer({
         `/api/fleet-partner/cases/${caseDetail.id}/attachments/${attachment.attachmentId}/read-url`,
       );
       setDownloadNotice(
-        `已核發授權下載連結（有效期至 ${new Date(data.expiresAt).toLocaleTimeString()}）`,
+        t("cases.reply.downloadReady", {
+          time: new Date(data.expiresAt).toLocaleTimeString(),
+        }),
       );
       window.location.assign(fleetDocumentProxyPath(data.downloadUrl));
     } catch {
-      setDownloadNotice("授權回讀失敗：網路錯誤");
+      setDownloadNotice(t("cases.reply.downloadFailed"));
     }
   };
 
@@ -271,7 +275,7 @@ export function CaseReplyComposer({
             confirmed.state !== "done" ||
             !confirmed.attachmentId
           ) {
-            throw new Error("附件確認讀回無效");
+            throw new Error(t("cases.reply.attachmentConfirmInvalid"));
           }
           await Promise.resolve(router.refresh());
           if (!isOperationActive()) return;
@@ -298,7 +302,11 @@ export function CaseReplyComposer({
           item.attachmentId === temporaryId ? { ...item, state: "fail" } : item,
         ),
       );
-      setErrorMessage(error instanceof Error ? error.message : "附件上傳失敗");
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : t("cases.reply.attachmentUploadFailed"),
+      );
     } finally {
       if (operationEpochs.current.get(temporaryId) === opEpoch) {
         inFlightUploads.current.delete(temporaryId);
@@ -371,7 +379,9 @@ export function CaseReplyComposer({
 
         if (!res.ok) {
           const errData = await res.json().catch(() => null);
-          setErrorMessage(errData?.error?.message || "回覆送出失敗");
+          setErrorMessage(
+            errData?.error?.message || t("cases.reply.submitFailedFallback"),
+          );
           setReplyState("failed");
           return;
         }
@@ -390,7 +400,7 @@ export function CaseReplyComposer({
           return;
         }
         setErrorMessage(
-          err instanceof Error ? err.message : "網路錯誤，無法連線",
+          err instanceof Error ? err.message : t("cases.reply.networkError"),
         );
         setReplyState("failed");
       }
@@ -400,8 +410,8 @@ export function CaseReplyComposer({
   return (
     <CanvasCard
       theme={theme}
-      title={"回覆處理 · Reply"}
-      subtitle="回覆內容、可回覆狀態與錯誤代碼皆由 API 決定"
+      title={t("cases.reply.cardTitle")}
+      subtitle={t("cases.reply.cardSubtitle")}
     >
       {isPlatform ? (
         <div style={{ marginBottom: 12 }}>
@@ -409,8 +419,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="info"
             icon="lock"
-            title={"唯讀檢視 · CASE_PLATFORM_OWNED"}
-            body="責任歸屬 platform，回覆按鈕停用，車行無法處理。如認為責任歸屬有誤，請聯繫 Ops 申請重新歸屬。"
+            title={t("cases.reply.platformOwnedTitle")}
+            body={t("cases.reply.platformOwnedBody")}
           />
         </div>
       ) : isClosed ? (
@@ -419,8 +429,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="info"
             icon="lock"
-            title={"已結案 · CASE_CLOSED_NO_REPLY"}
-            body="closed 案件不得再回覆。如需追加說明，請聯繫 Ops 申請 reopen；reopen 後才會重新開放回覆與附件上傳。"
+            title={t("cases.reply.closedTitle")}
+            body={t("cases.reply.closedBody")}
           />
         </div>
       ) : isUnattributed ? (
@@ -443,8 +453,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="success"
             icon="check"
-            title={"回覆已送出 · CASE_REPLY_RECEIVED"}
-            body="已寫入案件歷程，Ops 可即時回讀。回覆以 idempotency-key 去重：重複送出同一操作只回傳原始收據，不會建立第二筆。"
+            title={t("cases.reply.sentTitle")}
+            body={t("cases.reply.sentBody")}
           />
           <div
             style={{
@@ -455,7 +465,7 @@ export function CaseReplyComposer({
               marginBottom: 6,
             }}
           >
-            {"已送出回覆（唯讀）"}
+            {t("cases.reply.sentReadOnlyLabel")}
           </div>
           <div
             style={{
@@ -489,8 +499,8 @@ export function CaseReplyComposer({
                 theme={theme}
                 tone="info"
                 icon="clock"
-                title={"回覆送出中"}
-                body="請勿重複點擊「送出回覆」；送出完成前按鈕維持停用。"
+                title={t("cases.reply.submittingTitle")}
+                body={t("cases.reply.submittingBody")}
               />
             </div>
           )}
@@ -500,11 +510,8 @@ export function CaseReplyComposer({
                 theme={theme}
                 tone="danger"
                 icon="warn"
-                title={"回覆送出失敗 · CASE_REPLY_SUBMIT_FAILED"}
-                body={
-                  errorMessage ||
-                  "內容未遺失，可直接重試；重試沿用同一 idempotency-key，不會建立重複回覆。"
-                }
+                title={t("cases.reply.failedTitle")}
+                body={errorMessage || t("cases.reply.failedBodyFallback")}
                 actions={
                   <CanvasBtn
                     theme={theme}
@@ -512,7 +519,7 @@ export function CaseReplyComposer({
                     icon="arrow"
                     onClick={handleSubmit}
                   >
-                    {"重試送出"}
+                    {t("cases.reply.retrySubmit")}
                   </CanvasBtn>
                 }
               />
@@ -520,9 +527,9 @@ export function CaseReplyComposer({
           )}
           <CanvasField
             theme={theme}
-            label="回覆內容 · reply"
+            label={t("cases.replyContent")}
             required
-            hint="回覆將寫入案件歷程，Ops 可即時回讀。"
+            hint={t("cases.reply.fieldHint")}
           >
             <textarea
               id="case-reply-content"
@@ -544,7 +551,7 @@ export function CaseReplyComposer({
                 boxSizing: "border-box",
                 opacity: replyState === "submitting" ? 0.6 : 1,
               }}
-              placeholder={"說明已完成的處置與後續預防措施…"}
+              placeholder={t("cases.reply.placeholder")}
             />
           </CanvasField>
           <div
@@ -566,8 +573,11 @@ export function CaseReplyComposer({
                   : {}),
                 riskLevel: "medium",
               }}
-              label={replyState === "submitting" ? "送出中…" : "送出回覆"}
-              en="respond"
+              label={
+                replyState === "submitting"
+                  ? t("cases.reply.submittingLabel")
+                  : t("cases.reply.submitLabel")
+              }
               icon={replyState === "submitting" ? "clock" : "check"}
               onClick={handleSubmit}
             />
@@ -585,8 +595,8 @@ export function CaseReplyComposer({
         }}
       >
         {isReadOnlyOwnership
-          ? "附件 · attachments（唯讀）"
-          : "附件 · attachments"}
+          ? t("cases.reply.attachmentsHeadingReadOnly")
+          : t("cases.reply.attachmentsHeading")}
       </div>
 
       {downloadNotice && (
@@ -620,10 +630,10 @@ export function CaseReplyComposer({
                 : "warn";
           const label =
             file.state === "done"
-              ? "已上傳"
+              ? t("cases.reply.attachmentStateDone")
               : file.state === "uploading"
-                ? "上傳中"
-                : "上傳失敗";
+                ? t("cases.reply.attachmentStateUploading")
+                : t("cases.reply.attachmentStateFailed");
 
           return (
             <div
@@ -700,7 +710,7 @@ export function CaseReplyComposer({
                 {label}
               </span>
               {file.state === "done" && (
-                <span title={"授權回讀（簽章由 API 核發）"}>
+                <span title={t("cases.reply.downloadTooltip")}>
                   <CanvasBtn
                     theme={theme}
                     size="xs"
@@ -708,7 +718,7 @@ export function CaseReplyComposer({
                     icon="download"
                     onClick={() => handleDownload(file)}
                   >
-                    {"下載"}
+                    {t("cases.reply.downloadLabel")}
                   </CanvasBtn>
                 </span>
               )}
@@ -716,8 +726,7 @@ export function CaseReplyComposer({
                 <FleetActionButton
                   size="xs"
                   icon="arrow"
-                  label="重試"
-                  en="retry"
+                  label={t("cases.reply.retryLabel")}
                   descriptor={
                     isClosed
                       ? {
@@ -774,8 +783,7 @@ export function CaseReplyComposer({
               riskLevel: "low",
             }}
             icon="audit"
-            label="新增附件"
-            en="attach"
+            label={t("cases.reply.addAttachment")}
             onClick={handleAddAttachment}
           />
         </div>
@@ -790,8 +798,8 @@ export function CaseReplyComposer({
         }}
       >
         {isClosed
-          ? "案件已 closed，附件唯讀，僅授權回讀，不可再上傳或重試。"
-          : "附件上傳失敗不影響已送出的回覆內容，可個別重試。回覆以 idempotency-key 去重：同一次操作重複送出只保留第一筆，UI 不自行判斷重複。"}
+          ? t("cases.reply.closedAttachmentsNotice")
+          : t("cases.reply.attachmentsFooterNotice")}
       </div>
     </CanvasCard>
   );

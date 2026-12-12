@@ -2,7 +2,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
+import * as React from "react";
 import { isValidElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { translations, t } from "../../lib/translations";
@@ -14,12 +16,31 @@ import { translations, t } from "../../lib/translations";
 // (breadcrumb, scope banner, summary/timeline card titles, linked entities).
 const BASE_SHA = "f0cc6fb1115e9faf3c0ccaacb9253621e7e0ddf5";
 
+// CI checks out this repo with actions/checkout@v4's default depth (1 commit),
+// so BASE_SHA's history is not fetched there and `git show <BASE_SHA>:...`
+// below would fail the whole suite rather than exercise the regression. Gate
+// on the commit actually being present so the default run only depends on
+// the current production components; re-run with full history (e.g. a local
+// clone or `git fetch --unshallow`) to re-exercise the historical proof.
+function hasCommit(sha: string): boolean {
+  try {
+    execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], {
+      cwd: appRoot,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Follows the existing fleet-portal-no-fixture-fallback-pages.test.ts
 // server-component harness: compile the real TSX with React's automatic
 // runtime and mock only framework/API boundaries and leaf UI components, so
 // assertions exercise the real page/component functions and the real t().
 const appRoot = resolve(import.meta.dirname, "../..");
 const requireExternal = createRequire(resolve(appRoot, "package.json"));
+const hasBaseShaHistory = hasCommit(BASE_SHA);
 
 let localeCookieValue: string | undefined;
 
@@ -406,7 +427,168 @@ describe("case detail page switches locale via the real page + t()", () => {
   );
 });
 
-describe("regression: these pages were locale-blind at base SHA " + BASE_SHA, () => {
+// case-reply-composer.tsx is a "use client" component with hooks (useState/
+// useRef), so unlike the server-component tree above it can't be invoked as
+// a plain function via textOf() -- React's hook dispatcher is only set up
+// during a real render pass. This loads the real component plus the real
+// LanguageProvider/useTranslation/translations through the same
+// transpile-and-require harness, replacing only the Next router, the
+// upload network boundary, the theme builder, and the design-system leaf
+// components (as minimal stand-ins that still render their title/body/
+// label/children props and the real <textarea>), then renders it with
+// react-dom/server so hooks run for real.
+function createComposerLoader() {
+  const cache = new Map<string, unknown>();
+  const text = (...children: React.ReactNode[]) =>
+    React.createElement(React.Fragment, null, ...children);
+  const mocks: Record<string, unknown> = {
+    "next/navigation": { useRouter: () => ({ refresh: () => {} }) },
+    "@drts/ui-web": {
+      CanvasCard: ({ title, subtitle, children }: any) =>
+        text(
+          React.createElement("h2", null, title),
+          subtitle ? React.createElement("p", null, subtitle) : null,
+          children,
+        ),
+      CanvasBanner: ({ title, body, actions }: any) =>
+        text(
+          title ? React.createElement("strong", null, title) : null,
+          body ? React.createElement("div", null, body) : null,
+          actions ?? null,
+        ),
+      CanvasField: ({ label, hint, children }: any) =>
+        text(
+          React.createElement("label", null, label),
+          children,
+          hint ? React.createElement("div", null, hint) : null,
+        ),
+      CanvasBtn: ({ children, onClick }: any) =>
+        React.createElement("button", { onClick }, children),
+      CanvasIcon: () => null,
+    },
+    "../../../lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
+    "@/lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
+    "../../../lib/fleet-document-upload": {
+      executeStagedFleetUpload: async () => {},
+      fleetDocumentRequest: async () => ({}),
+      fleetMutationHeaders: (init: any) => init?.headers ?? {},
+      fleetDocumentProxyPath: (url: string) => url,
+      putFleetDocument: async () => {},
+    },
+  };
+  function load<T>(target: string): T {
+    const file = [target, `${target}.ts`, `${target}.tsx`].find((path) =>
+      existsSync(path),
+    );
+    if (!file) throw new Error(`Missing test module: ${target}`);
+    if (cache.has(file)) return cache.get(file) as T;
+    const source = readFileSync(file, "utf8");
+    const output = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    }).outputText;
+    const mod = { exports: {} };
+    cache.set(file, mod.exports);
+    const localRequire = (id: string): unknown => {
+      if (Object.hasOwn(mocks, id)) return mocks[id];
+      if (id.endsWith(".css")) return {};
+      if (id.startsWith("@/")) return load(resolve(appRoot, id.slice(2)));
+      if (id.startsWith(".")) return load(resolve(dirname(file), id));
+      return requireExternal(id);
+    };
+    new Function("require", "module", "exports", output)(
+      localRequire,
+      mod,
+      mod.exports,
+    );
+    cache.set(file, mod.exports);
+    return mod.exports as T;
+  }
+  return load;
+}
+
+describe("case-reply-composer switches locale via the real component + real LanguageProvider", () => {
+  const composerLoad = createComposerLoader();
+  const { LanguageProvider } = composerLoad<typeof import("../../lib/i18n")>(
+    resolve(appRoot, "lib/i18n.tsx"),
+  );
+  const { CaseReplyComposer } = composerLoad<
+    typeof import("../../app/cases/[caseId]/case-reply-composer")
+  >(resolve(appRoot, "app/cases/[caseId]/case-reply-composer.tsx"));
+
+  function renderComposer(
+    locale: "en" | "zh",
+    caseDetail: Record<string, unknown>,
+  ) {
+    return renderToStaticMarkup(
+      React.createElement(LanguageProvider, {
+        defaultLocale: locale,
+        children: React.createElement(CaseReplyComposer, {
+          caseDetail: caseDetail as any,
+          initialAttachments: [],
+        }),
+      }),
+    );
+  }
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the replyable (open, fleet) card title, field and submit copy in that language",
+    (locale) => {
+      const html = renderComposer(locale, liveCase());
+      expect(html).toContain(t("cases.reply.cardTitle", locale));
+      expect(html).toContain(t("cases.reply.cardSubtitle", locale));
+      expect(html).toContain(t("cases.replyContent", locale));
+      expect(html).toContain(t("cases.reply.fieldHint", locale));
+      expect(html).toContain(t("cases.reply.placeholder", locale));
+      expect(html).toContain(t("cases.reply.submitLabel", locale));
+      expect(html).toContain(t("cases.reply.attachmentsHeading", locale));
+      expect(html).toContain(t("cases.reply.addAttachment", locale));
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(html)).toBe(false);
+      }
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the closed (CASE_CLOSED_NO_REPLY) banner and attachments notice in that language",
+    (locale) => {
+      const html = renderComposer(locale, liveCase({ status: "closed" }));
+      expect(html).toContain(t("cases.reply.closedTitle", locale));
+      expect(html).toContain(t("cases.reply.closedBody", locale));
+      expect(html).toContain(t("cases.reply.closedAttachmentsNotice", locale));
+      expect(html).not.toContain(t("cases.reply.submitLabel", locale));
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(html)).toBe(false);
+      }
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the platform-owned read-only banner and attachments heading in that language",
+    (locale) => {
+      const html = renderComposer(
+        locale,
+        liveCase({ responsibility: "platform" }),
+      );
+      expect(html).toContain(t("cases.reply.platformOwnedTitle", locale));
+      expect(html).toContain(t("cases.reply.platformOwnedBody", locale));
+      expect(html).toContain(
+        t("cases.reply.attachmentsHeadingReadOnly", locale),
+      );
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(html)).toBe(false);
+      }
+    },
+  );
+});
+
+describe.skipIf(!hasBaseShaHistory)(
+  "regression: these pages were locale-blind at base SHA " + BASE_SHA,
+  () => {
   afterEach(() => {
     delete process.env.FLEET_REGRESSION_SOURCE_REF;
   });
@@ -464,4 +646,5 @@ describe("regression: these pages were locale-blind at base SHA " + BASE_SHA, ()
     expect(text).toContain("車行可見範圍 · fleet-scoped");
     expect(text).not.toContain(t("case.detail.scopeBannerTitle", "en"));
   });
-});
+  },
+);

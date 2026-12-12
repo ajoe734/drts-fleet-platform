@@ -482,6 +482,54 @@ const en: Dict = {
   "cases.accessStates.timelineReadFailedBody":
     "The history service is temporarily unavailable; Ops owner information remains available in the case summary.",
   "cases.accessStates.refresh": "Refresh",
+  "cases.reply.cardTitle": "Reply",
+  "cases.reply.cardSubtitle":
+    "Reply content, availability and error codes are all decided by the API",
+  "cases.reply.platformOwnedTitle": "Read-only · CASE_PLATFORM_OWNED",
+  "cases.reply.platformOwnedBody":
+    "Responsibility is attributed to platform; the reply button is disabled and the fleet cannot handle it. If you believe the attribution is wrong, contact Ops to request reattribution.",
+  "cases.reply.closedTitle": "Closed · CASE_CLOSED_NO_REPLY",
+  "cases.reply.closedBody":
+    "Closed cases cannot be replied to. For additional notes, contact Ops to request a reopen; replies and attachment uploads only reopen after that.",
+  "cases.reply.sentTitle": "Reply sent · CASE_REPLY_RECEIVED",
+  "cases.reply.sentBody":
+    "Recorded in the case history; Ops can read it back immediately. Replies are deduplicated by idempotency key: resubmitting the same operation only returns the original receipt and never creates a second entry.",
+  "cases.reply.sentReadOnlyLabel": "Reply sent (read-only)",
+  "cases.reply.submittingTitle": "Sending reply",
+  "cases.reply.submittingBody":
+    "Do not click “Submit reply” again; the button stays disabled until sending completes.",
+  "cases.reply.failedTitle": "Reply failed to send · CASE_REPLY_SUBMIT_FAILED",
+  "cases.reply.failedBodyFallback":
+    "Content was not lost; you can retry directly. Retrying reuses the same idempotency key, so it will not create a duplicate reply.",
+  "cases.reply.retrySubmit": "Retry send",
+  "cases.reply.fieldHint":
+    "The reply is written to the case history; Ops can read it back immediately.",
+  "cases.reply.placeholder":
+    "Describe the resolution already taken and follow-up prevention measures…",
+  "cases.reply.submitLabel": "Submit reply",
+  "cases.reply.submittingLabel": "Sending…",
+  "cases.reply.attachmentsHeading": "Attachments",
+  "cases.reply.attachmentsHeadingReadOnly": "Attachments (read-only)",
+  "cases.reply.downloadFetching":
+    "Fetching the authorized download link for “{name}”…",
+  "cases.reply.downloadReady":
+    "Authorized download link issued (valid until {time})",
+  "cases.reply.downloadFailed": "Authorization read-back failed: network error",
+  "cases.reply.downloadTooltip": "Authorized read-back (signature issued by the API)",
+  "cases.reply.downloadLabel": "Download",
+  "cases.reply.attachmentStateDone": "Uploaded",
+  "cases.reply.attachmentStateUploading": "Uploading",
+  "cases.reply.attachmentStateFailed": "Upload failed",
+  "cases.reply.retryLabel": "Retry",
+  "cases.reply.addAttachment": "Add attachment",
+  "cases.reply.closedAttachmentsNotice":
+    "The case is closed; attachments are read-only, authorized read-back only — no further uploads or retries.",
+  "cases.reply.attachmentsFooterNotice":
+    "Attachment upload failures do not affect an already-sent reply and can be retried individually. Replies are deduplicated by idempotency key: resending the same operation keeps only the first entry — the UI does not judge duplicates itself.",
+  "cases.reply.attachmentConfirmInvalid": "Attachment confirmation read-back was invalid",
+  "cases.reply.attachmentUploadFailed": "Attachment upload failed",
+  "cases.reply.submitFailedFallback": "Reply failed to send",
+  "cases.reply.networkError": "Network error, unable to connect",
   "case.responsibility.pillPrefix": "Attribution · ",
   "case.detail.attributionLabel": "Attribution",
   "case.detail.driverLabel": "Driver",
@@ -1268,6 +1316,49 @@ const zh: Dict = {
   "cases.accessStates.timelineReadFailedBody":
     "歷程服務暫時無法回應，Ops owner 資訊仍保留於案件摘要。",
   "cases.accessStates.refresh": "重新整理",
+  "cases.reply.cardTitle": "回覆處理",
+  "cases.reply.cardSubtitle": "回覆內容、可回覆狀態與錯誤代碼皆由 API 決定",
+  "cases.reply.platformOwnedTitle": "唯讀檢視 · CASE_PLATFORM_OWNED",
+  "cases.reply.platformOwnedBody":
+    "責任歸屬 platform，回覆按鈕停用，車行無法處理。如認為責任歸屬有誤，請聯繫 Ops 申請重新歸屬。",
+  "cases.reply.closedTitle": "已結案 · CASE_CLOSED_NO_REPLY",
+  "cases.reply.closedBody":
+    "closed 案件不得再回覆。如需追加說明，請聯繫 Ops 申請 reopen；reopen 後才會重新開放回覆與附件上傳。",
+  "cases.reply.sentTitle": "回覆已送出 · CASE_REPLY_RECEIVED",
+  "cases.reply.sentBody":
+    "已寫入案件歷程，Ops 可即時回讀。回覆以 idempotency-key 去重：重複送出同一操作只回傳原始收據，不會建立第二筆。",
+  "cases.reply.sentReadOnlyLabel": "已送出回覆（唯讀）",
+  "cases.reply.submittingTitle": "回覆送出中",
+  "cases.reply.submittingBody":
+    "請勿重複點擊「送出回覆」；送出完成前按鈕維持停用。",
+  "cases.reply.failedTitle": "回覆送出失敗 · CASE_REPLY_SUBMIT_FAILED",
+  "cases.reply.failedBodyFallback":
+    "內容未遺失，可直接重試；重試沿用同一 idempotency-key，不會建立重複回覆。",
+  "cases.reply.retrySubmit": "重試送出",
+  "cases.reply.fieldHint": "回覆將寫入案件歷程，Ops 可即時回讀。",
+  "cases.reply.placeholder": "說明已完成的處置與後續預防措施…",
+  "cases.reply.submitLabel": "送出回覆",
+  "cases.reply.submittingLabel": "送出中…",
+  "cases.reply.attachmentsHeading": "附件",
+  "cases.reply.attachmentsHeadingReadOnly": "附件（唯讀）",
+  "cases.reply.downloadFetching": "正在獲取「{name}」的授權下載連結…",
+  "cases.reply.downloadReady": "已核發授權下載連結（有效期至 {time}）",
+  "cases.reply.downloadFailed": "授權回讀失敗：網路錯誤",
+  "cases.reply.downloadTooltip": "授權回讀（簽章由 API 核發）",
+  "cases.reply.downloadLabel": "下載",
+  "cases.reply.attachmentStateDone": "已上傳",
+  "cases.reply.attachmentStateUploading": "上傳中",
+  "cases.reply.attachmentStateFailed": "上傳失敗",
+  "cases.reply.retryLabel": "重試",
+  "cases.reply.addAttachment": "新增附件",
+  "cases.reply.closedAttachmentsNotice":
+    "案件已 closed，附件唯讀，僅授權回讀，不可再上傳或重試。",
+  "cases.reply.attachmentsFooterNotice":
+    "附件上傳失敗不影響已送出的回覆內容，可個別重試。回覆以 idempotency-key 去重：同一次操作重複送出只保留第一筆，UI 不自行判斷重複。",
+  "cases.reply.attachmentConfirmInvalid": "附件確認讀回無效",
+  "cases.reply.attachmentUploadFailed": "附件上傳失敗",
+  "cases.reply.submitFailedFallback": "回覆送出失敗",
+  "cases.reply.networkError": "網路錯誤，無法連線",
   "case.responsibility.pillPrefix": "責任歸屬 · ",
   "case.detail.attributionLabel": "責任歸屬",
   "case.detail.driverLabel": "司機",
