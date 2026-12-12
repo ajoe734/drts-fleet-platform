@@ -29,6 +29,13 @@ interface CaseDetailPageProps {
   params: Promise<{ caseId: string }>;
 }
 
+// The Fleet timeline API sends these system titles alongside incident action codes.
+const fleetTimelineTitleCodes = new Map([
+  ["車行回覆", "fleet_reply"],
+  ["評論", "comment"],
+  ["對帳爭議已建立", "settlement_dispute_created"],
+]);
+
 function TimelineList({
   events,
   theme,
@@ -63,6 +70,12 @@ function TimelineList({
       }}
     >
       {events.map((e, i) => {
+        const title = formatFleetCodeLabel(
+          locale,
+          "case.timeline.event",
+          fleetTimelineTitleCodes.get(e.t) ?? e.t,
+          e.t,
+        );
         const toneColor =
           e.tone === "success"
             ? theme.success
@@ -131,7 +144,7 @@ function TimelineList({
                     color: theme.text,
                   }}
                 >
-                  {e.t}
+                  {title}
                 </span>
                 <span
                   style={{

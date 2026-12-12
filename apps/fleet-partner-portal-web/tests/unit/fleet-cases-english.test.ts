@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FleetCaseTimelineEvent } from "../../lib/fleet-portal-data.server";
 import { translations, t } from "../../lib/translations";
 
 // Base SHA the FLEET-PORTAL-CASES-ENGLISH-20261209 gap inventory was taken
@@ -148,7 +149,7 @@ function createLoader(overrides: Record<string, unknown> = {}) {
 
 let caseDetailFixture: {
   caseDetail: Record<string, unknown> | null;
-  timeline: Record<string, unknown>[];
+  timeline: FleetCaseTimelineEvent[];
   attachments: unknown[];
   source: "live" | "fallback";
   error: string | null;
@@ -647,7 +648,9 @@ describe("case detail page switches locale via the real page + t()", () => {
             Array.isArray(items) &&
             items.some((item: SummaryItem) => item.k === categoryField),
         );
-        expect.soft(header?.props.subtitle, locale).toBe(`${category} · late pickup`);
+        expect
+          .soft(header?.props.subtitle, locale)
+          .toBe(`${category} · late pickup`);
         expect.soft(textOf(header?.props.title), locale).toContain(severity);
         const items = summary?.props.items as SummaryItem[] | undefined;
         const values = ["category", "severity", "status"].map((field) => {
@@ -694,6 +697,97 @@ describe("case detail page switches locale via the real page + t()", () => {
       expect(title).toContain(
         `${t("case.responsibility.pillPrefix", locale)} ${responsibility}`,
       );
+    },
+  );
+
+  it.each([
+    {
+      type: "complaint",
+      cat: "settlement_dispute",
+      severity: "normal",
+      status: "assigned",
+      entries: [
+        {
+          title: "對帳爭議已建立",
+          en: "Settlement dispute created",
+          zh: "對帳爭議已建立",
+          body: "March statement disputed",
+          actorRealm: "ops",
+        },
+        {
+          title: "車行回覆",
+          en: "Fleet reply",
+          zh: "車行回覆",
+          body: "Customer contacted",
+          actorRealm: "tenant",
+        },
+        {
+          title: "評論",
+          en: "Comment",
+          zh: "評論",
+          body: "Ops reviewed the reply",
+          actorRealm: "ops",
+        },
+      ],
+    },
+    {
+      type: "incident",
+      cat: "vehicle_damage",
+      severity: "critical",
+      status: "investigating",
+      entries: [
+        {
+          title: "incident_created",
+          en: "Incident created",
+          zh: "事故已建立",
+          body: "Damage reported",
+          actorRealm: "unknown",
+        },
+        {
+          title: "legacy_action",
+          en: "legacy_action",
+          zh: "legacy_action",
+          body: "Historical note",
+          actorRealm: "unknown",
+        },
+      ],
+    },
+  ] as const)(
+    "switches locale for $type timeline headings while preserving event data",
+    async ({ entries, ...codes }) => {
+      const caseId = "case-2026-0042";
+      const actor = "車行團隊 A";
+      const at = "2026-12-12T10:00:00Z";
+      caseDetailFixture.caseDetail = liveCase(codes);
+      caseDetailFixture.timeline = entries.map(
+        ({ title, body, actorRealm }, index) => ({
+          entryId: `evt-${index + 1}`,
+          caseId,
+          at,
+          t: title,
+          body,
+          actor,
+          actorRealm,
+          tone: actorRealm === "tenant" ? "accent" : "warn",
+        }),
+      );
+
+      for (const locale of ["en", "zh"] as const) {
+        localeCookieValue = locale;
+        const tree = await FleetCaseDetailPage({
+          params: Promise.resolve({ caseId }),
+        });
+        const timeline = findElement(
+          tree,
+          ({ events }) => events === caseDetailFixture.timeline,
+        );
+        const markup = renderToStaticMarkup(timeline ?? null);
+        const doc = new DOMParser().parseFromString(markup, "text/html");
+        const rows = Array.from(doc.querySelectorAll("ol > li"));
+        expect.soft(rows.map((row) => row.textContent), locale).toEqual(
+          entries.map((entry) => `${entry[locale]}${at}${actor}${entry.body}`),
+        );
+      }
     },
   );
 });
