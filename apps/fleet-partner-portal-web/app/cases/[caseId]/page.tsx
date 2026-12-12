@@ -478,9 +478,9 @@ export default async function FleetCaseDetailPage({
                 theme={theme}
                 cols={3}
                 items={[
-                  { k: "CASE", v: c.id, mono: true },
+                  { k: t("case.detail.field.caseId", locale), v: c.id, mono: true },
                   {
-                    k: "TYPE",
+                    k: t("case.detail.field.type", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
@@ -490,9 +490,21 @@ export default async function FleetCaseDetailPage({
                       </CanvasPill>
                     ),
                   },
-                  { k: "OPENED", v: c.openedAt, mono: true },
-                  { k: "CATEGORY", v: c.cat, mono: true },
-                  { k: "SEVERITY", v: c.severity, mono: true },
+                  {
+                    k: t("case.detail.field.openedAt", locale),
+                    v: c.openedAt,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.category", locale),
+                    v: c.cat,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.severity", locale),
+                    v: c.severity,
+                    mono: true,
+                  },
                   {
                     k: t("case.detail.attributionLabel", locale),
                     v: (
@@ -508,7 +520,7 @@ export default async function FleetCaseDetailPage({
                     ),
                   },
                   {
-                    k: "STATUS · API-owned",
+                    k: t("case.detail.field.status", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
@@ -522,23 +534,27 @@ export default async function FleetCaseDetailPage({
                     ),
                   },
                   {
-                    k: "SLA STATUS",
+                    k: t("case.detail.field.slaStatus", locale),
                     v:
                       c.slaBreach === null
                         ? t("case.sla.unknown", locale)
                         : c.slaBreachedAt
-                          ? "breached"
-                          : "on_track",
+                          ? t("case.sla.breached", locale)
+                          : t("case.sla.on_track", locale),
                     mono: true,
                   },
-                  { k: "SLA DUE AT", v: c.slaDueAt ?? "—", mono: true },
                   {
-                    k: "SLA BREACHED AT",
+                    k: t("case.detail.field.slaDueAt", locale),
+                    v: c.slaDueAt ?? "—",
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.slaBreachedAt", locale),
                     v: c.slaBreachedAt || "—",
                     mono: true,
                   },
                   {
-                    k: "REOPENS",
+                    k: t("case.detail.field.reopens", locale),
                     v:
                       c.reopenCount === null
                         ? "—"
@@ -551,9 +567,12 @@ export default async function FleetCaseDetailPage({
                     v: `${c.driver} (${c.driverId})`,
                     mono: true,
                   },
-                  { k: "ASSIGNEE · Ops", v: c.assignee },
                   {
-                    k: "RELATED ORDER",
+                    k: t("case.detail.field.assignee", locale),
+                    v: c.assignee,
+                  },
+                  {
+                    k: t("case.detail.field.relatedOrder", locale),
                     v: (
                       <span style={{ color: theme.accent }}>
                         {c.relatedOrder} →
@@ -561,7 +580,7 @@ export default async function FleetCaseDetailPage({
                     ),
                   },
                   {
-                    k: "RELATED CALL",
+                    k: t("case.detail.field.relatedCall", locale),
                     v: c.relatedCall ? (
                       <span style={{ color: theme.accent }}>
                         {c.relatedCall} →
@@ -604,31 +623,38 @@ export default async function FleetCaseDetailPage({
               initialAttachments={attachments}
             />
 
-            <CanvasCard theme={theme} title={"Linked entities"}>
+            <CanvasCard
+              theme={theme}
+              title={t("case.detail.linkedEntitiesTitle", locale)}
+            >
               <CanvasDL
                 theme={theme}
                 cols={1}
                 items={[
-                  { k: "RELATED ORDER", v: c.relatedOrder, mono: true },
                   {
-                    k: "RELATED CALL SESSION",
+                    k: t("case.detail.field.relatedOrder", locale),
+                    v: c.relatedOrder,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.relatedCallSession", locale),
                     v: c.relatedCall || "—",
                     mono: true,
                   },
                   {
-                    k: "RELATED INCIDENT",
+                    k: t("case.detail.field.relatedIncident", locale),
                     v:
                       c.type === "incident"
                         ? c.id
                         : t("case.detail.notEscalated", locale),
                   },
                   {
-                    k: "DRIVER",
+                    k: t("case.detail.driverLabel", locale),
                     v: `${c.driverId} ${c.driver}`,
                     mono: true,
                   },
                   {
-                    k: "FLEET PARTNER",
+                    k: t("case.detail.field.fleetPartner", locale),
                     v: c.fleetPartnerId || "METRO_FLEET",
                     mono: true,
                   },

@@ -38,6 +38,14 @@ const REPLY_ERROR_CODE_KEYS: Record<string, string> = {
   VALIDATION_ERROR: "cases.reply.error.validationError",
 };
 
+// Attachment failures are tracked separately from the reply-submit banner so
+// an upload error (e.g. selecting an oversized file) never overwrites or is
+// overwritten by an unrelated reply submit failure message.
+const ATTACHMENT_ERROR_CODE_KEYS: Record<string, string> = {
+  CASE_CLOSED_NO_REPLY: "cases.reply.attachmentError.caseClosedNoReply",
+  CASE_ATTACHMENT_TOO_LARGE: "cases.reply.attachmentError.tooLarge",
+};
+
 interface CaseReplyComposerProps {
   caseDetail: FleetCaseItem;
   initialAttachments: FleetCaseAttachmentRecord[];
@@ -57,6 +65,9 @@ export function CaseReplyComposer({
   const [attachments, setAttachments] =
     useState<FleetCaseAttachmentRecord[]>(initialAttachments);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [attachmentErrorMessage, setAttachmentErrorMessage] = useState<
+    string | null
+  >(null);
   const [sentContent, setSentContent] = useState<string | null>(null);
   const pendingReply = useRef<{
     caseId: string;
@@ -118,6 +129,7 @@ export function CaseReplyComposer({
     pendingReply.current = null;
     setSentContent(null);
     setErrorMessage(null);
+    setAttachmentErrorMessage(null);
     setDownloadNotice(null);
   }
   if (
@@ -208,7 +220,7 @@ export function CaseReplyComposer({
       ...previous.filter((item) => item.attachmentId !== temporaryId),
       pending,
     ]);
-    setErrorMessage(null);
+    setAttachmentErrorMessage(null);
     const metadata = {
       fileName: file.name,
       fileSize: file.size,
@@ -314,10 +326,16 @@ export function CaseReplyComposer({
           item.attachmentId === temporaryId ? { ...item, state: "fail" } : item,
         ),
       );
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t("cases.reply.attachmentUploadFailed"),
+      const errorCode =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      const errorKey =
+        typeof errorCode === "string"
+          ? ATTACHMENT_ERROR_CODE_KEYS[errorCode]
+          : undefined;
+      setAttachmentErrorMessage(
+        t(errorKey ?? "cases.reply.attachmentError.unknown"),
       );
     } finally {
       if (operationEpochs.current.get(temporaryId) === opEpoch) {
@@ -615,6 +633,18 @@ export function CaseReplyComposer({
           ? t("cases.reply.attachmentsHeadingReadOnly")
           : t("cases.reply.attachmentsHeading")}
       </div>
+
+      {attachmentErrorMessage && (
+        <div style={{ marginBottom: 8 }}>
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("cases.reply.attachmentUploadFailed")}
+            body={attachmentErrorMessage}
+          />
+        </div>
+      )}
 
       {downloadNotice && (
         <div

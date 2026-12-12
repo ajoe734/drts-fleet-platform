@@ -369,6 +369,46 @@ describe("case detail page switches locale via the real page + t()", () => {
     },
   );
 
+  // Gap: the summary-card field labels (OPENED, CATEGORY, ASSIGNEE · Ops,
+  // etc.) and the "Linked entities" card (title, RELATED CALL SESSION,
+  // DRIVER, ...) were passed as fixed English string literals to CanvasDL/
+  // CanvasCard, so they rendered in English even under the zh locale (and
+  // vice versa, since there was no per-locale copy at all).
+  it.each(["en", "zh"] as const)(
+    "%s locale renders the summary-card field labels and the linked-entities card in that language",
+    async (locale) => {
+      localeCookieValue = locale;
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("case.detail.field.caseId", locale));
+      expect(text).toContain(t("case.detail.field.type", locale));
+      expect(text).toContain(t("case.detail.field.openedAt", locale));
+      expect(text).toContain(t("case.detail.field.category", locale));
+      expect(text).toContain(t("case.detail.field.severity", locale));
+      expect(text).toContain(t("case.detail.field.status", locale));
+      expect(text).toContain(t("case.detail.field.slaStatus", locale));
+      expect(text).toContain(t("case.detail.field.slaDueAt", locale));
+      expect(text).toContain(t("case.detail.field.slaBreachedAt", locale));
+      expect(text).toContain(t("case.detail.field.reopens", locale));
+      expect(text).toContain(t("case.detail.field.assignee", locale));
+      expect(text).toContain(t("case.detail.field.relatedOrder", locale));
+      expect(text).toContain(t("case.detail.field.relatedCall", locale));
+      expect(text).toContain(t("case.detail.linkedEntitiesTitle", locale));
+      expect(text).toContain(
+        t("case.detail.field.relatedCallSession", locale),
+      );
+      expect(text).toContain(t("case.detail.field.fleetPartner", locale));
+      const other = locale === "en" ? "zh" : "en";
+      expect(text).not.toContain(t("case.detail.linkedEntitiesTitle", other));
+      expect(text).not.toContain(t("case.detail.field.assignee", other));
+      expect(text).not.toContain(
+        t("case.detail.field.relatedCallSession", other),
+      );
+    },
+  );
+
   it.each(["en", "zh"] as const)(
     "%s locale renders the not-escalated linked-entity label for a complaint case",
     async (locale) => {
@@ -439,7 +479,7 @@ describe("case detail page switches locale via the real page + t()", () => {
 // components (as minimal stand-ins that still render their title/body/
 // label/children props and the real <textarea>), then renders it with
 // react-dom/server so hooks run for real.
-function createComposerLoader() {
+function createComposerLoader(opts: { realUpload?: boolean } = {}) {
   const cache = new Map<string, unknown>();
   const text = (...children: React.ReactNode[]) =>
     React.createElement(React.Fragment, null, ...children);
@@ -470,14 +510,22 @@ function createComposerLoader() {
     },
     "../../../lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
     "@/lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
-    "../../../lib/fleet-document-upload": {
+  };
+  // The real submit-failure tests above only exercise the reply POST, which
+  // the component sends via a bare global.fetch call. Attachment uploads go
+  // through lib/fleet-document-upload's executeStagedFleetUpload, so a
+  // probe for an attachment-upload error.code needs the REAL helper (not
+  // this stub) wired to the real uploadAttachment flow; only the fetch
+  // network boundary underneath it is faked by the caller.
+  if (!opts.realUpload) {
+    mocks["../../../lib/fleet-document-upload"] = {
       executeStagedFleetUpload: async () => {},
       fleetDocumentRequest: async () => ({}),
       fleetMutationHeaders: (init: any) => init?.headers ?? {},
       fleetDocumentProxyPath: (url: string) => url,
       putFleetDocument: async () => {},
-    },
-  };
+    };
+  }
   function load<T>(target: string): T {
     const file = [target, `${target}.ts`, `${target}.tsx`].find((path) =>
       existsSync(path),
@@ -677,6 +725,118 @@ describe("case-reply-composer maps a real submit-failure error.code to a bilingu
       expect(
         await screen.findByText(t("cases.reply.submitFailedFallback", locale)),
       ).toBeTruthy();
+    },
+  );
+});
+
+// Gap: an attachment-upload failure's catch block stored the API's raw,
+// single-language error.message into the SAME errorMessage state the
+// reply-submit-failed banner reads, so in the en UI it could both (a) leak
+// the API's zh-only text and (b) silently overwrite an unrelated reply
+// failure's already-localized message. This drives the real uploadAttachment
+// path (not a mocked helper) with only the fetch network boundary faked, via
+// a real <input type="file"> change event and a real oversized File, after
+// a real reply submit has already failed -- so both banners must coexist.
+const RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE =
+  "附件超過大小限制（上限 10 MiB），請壓縮或分件上傳。";
+
+describe("case-reply-composer maps a real attachment-upload error.code to a bilingual message", () => {
+  const composerLoad = createComposerLoader({ realUpload: true });
+  const { LanguageProvider } = composerLoad<typeof import("../../lib/i18n")>(
+    resolve(appRoot, "lib/i18n.tsx"),
+  );
+  const { CaseReplyComposer } = composerLoad<
+    typeof import("../../app/cases/[caseId]/case-reply-composer")
+  >(resolve(appRoot, "app/cases/[caseId]/case-reply-composer.tsx"));
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    cleanup();
+    global.fetch = originalFetch;
+  });
+
+  it.each(["en", "zh"] as const)(
+    "%s locale shows a bilingual attachment-too-large message without overwriting an existing reply-failed banner",
+    async (locale) => {
+      global.fetch = vi.fn((url: unknown) => {
+        const href = String(url);
+        if (href.includes("/attachments/upload-url")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "CASE_ATTACHMENT_TOO_LARGE",
+                  message: RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE,
+                },
+              }),
+              { status: 400 },
+            ),
+          );
+        }
+        if (href.endsWith("/reply")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { message: "boom" } }), {
+              status: 500,
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ data: {} }), { status: 200 }),
+        );
+      });
+
+      render(
+        React.createElement(LanguageProvider, {
+          defaultLocale: locale,
+          children: React.createElement(CaseReplyComposer, {
+            caseDetail: liveCase() as any,
+            initialAttachments: [],
+          }),
+        }),
+      );
+      const draft = "We dispatched a replacement driver to the rider.";
+      fireEvent.change(screen.getByLabelText(t("cases.replyContent", locale)), {
+        target: { value: draft },
+      });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: t("cases.reply.submitLabel", locale),
+        }),
+      );
+      expect(
+        await screen.findByText(t("cases.reply.submitFailedFallback", locale)),
+      ).toBeTruthy();
+
+      const oversized = new File(
+        [new Uint8Array(10 * 1024 * 1024 + 1)],
+        "proof.pdf",
+        { type: "application/pdf" },
+      );
+      fireEvent.change(
+        screen.getByLabelText(t("supply.table.fileName", locale)),
+        { target: { files: [oversized] } },
+      );
+
+      expect(
+        await screen.findByText(
+          t("cases.reply.attachmentError.tooLarge", locale),
+        ),
+      ).toBeTruthy();
+      expect(
+        screen.queryByText(RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE),
+      ).toBeNull();
+      // The reply-submit failure's own banner must still show its own
+      // (unrelated) message, not have been clobbered by the attachment error.
+      expect(
+        screen.getByText(t("cases.reply.submitFailedFallback", locale)),
+      ).toBeTruthy();
+      expect(
+        (screen.getByLabelText(t("cases.replyContent", locale)) as HTMLTextAreaElement)
+          .value,
+      ).toBe(draft);
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
+      }
     },
   );
 });
