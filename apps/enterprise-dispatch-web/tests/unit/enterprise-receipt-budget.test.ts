@@ -196,6 +196,36 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("enterprise booking detail session", () => {
+  it.each([
+    ["en", 503, "Service is temporarily degraded"],
+    ["zh", 503, "服務暫時降級"],
+    ["en", 401, "Sign-in required again"],
+  ] as const)(
+    "renders the %s gate for session API status %i",
+    async (locale, status, title) => {
+      vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
+      vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+      const fetchSession = vi.fn(async () => apiResponse(null, status));
+      vi.stubGlobal("fetch", fetchSession);
+      const loadUi = loadBookingPage(locale);
+      const { default: BookingDetailPage } = loadUi<
+        typeof import("@/app/bookings/[bookingId]/page")
+      >(resolve(appRoot, "app/bookings/[bookingId]/page.tsx"));
+      const page = await BookingDetailPage({
+        params: Promise.resolve({ bookingId }),
+      });
+      const html = renderToStaticMarkup(await page.type(page.props));
+
+      expect(html).toContain(title);
+      expect(fetchSession).toHaveBeenCalledExactlyOnceWith(
+        new URL("https://enterprise.invalid/api/auth/session"),
+        expect.objectContaining({ cache: "no-store" }),
+      );
+    },
+  );
+});
+
 describe("enterprise booking review and history", () => {
   it.each(["sedan", "van"] as const)(
     "does not promise an approval outcome or quota impact when a %s has no authoritative quote",

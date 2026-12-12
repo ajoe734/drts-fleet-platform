@@ -17,7 +17,11 @@ export default async function BookingDetailPage({
     cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
   );
   if (!verified.session) {
-    return <EnterpriseGatePage kind="auth-required" />;
+    return (
+      <EnterpriseGatePage
+        kind={verified.status === 503 ? "degraded" : "auth-required"}
+      />
+    );
   }
 
   return (
