@@ -422,6 +422,21 @@ describe("enterprise receipt outcome", () => {
   });
 
   it.each([
+    ["en", "no_supply", "No available vehicle"],
+    ["zh", "dispatch_timeout", "派車逾時"],
+  ] as const)(
+    "shows the actual dispatch outcome in %s when the order is %s",
+    async (locale, orderStatus, heading) => {
+      mockEnterpriseApi(200, null, { status: "active", orderStatus });
+
+      const html = renderToStaticMarkup(await loadReceipt(true, locale));
+
+      expect(html).toContain(`>${heading}</h2>`);
+      expect(html).not.toContain("2,180");
+    },
+  );
+
+  it.each([
     [
       "en",
       "Awaiting trip proof",

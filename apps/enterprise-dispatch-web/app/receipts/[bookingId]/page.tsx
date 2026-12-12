@@ -83,6 +83,8 @@ export default async function ReceiptPage({
   } else if (booking.orderStatus === "proof_pending") {
     tripOutcome = "receipt.proofPending";
     unavailableExplanation = "receipt.unavailable.proofPending";
+  } else if (booking.orderStatus) {
+    tripOutcome = `status.order.${booking.orderStatus}`;
   }
 
   return (
