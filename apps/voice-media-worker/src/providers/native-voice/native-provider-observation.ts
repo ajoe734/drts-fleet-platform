@@ -142,7 +142,15 @@ export function createNativeProviderProjection(
       }
       return;
     }
-    if (!identifier(frame.response_id) || !identifier(frame.call_id)) return;
+    if (
+      !identifier(frame.response_id) ||
+      !identifier(frame.call_id) ||
+      !identifier(frame.item_id) ||
+      typeof frame.output_index !== "number" ||
+      !Number.isInteger(frame.output_index) ||
+      frame.output_index < 0
+    )
+      return;
     const turn = digest(connection + ":" + frame.response_id);
     if (
       frame.type === "response.function_call_arguments.delta" &&

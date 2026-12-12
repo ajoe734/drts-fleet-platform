@@ -282,6 +282,51 @@ it("does not attribute a reused call ID to a guessed provider turn", () => {
   expect(events.at(-1)).not.toHaveProperty("provider_turn_sha256");
 });
 
+it("ignores malformed OpenAI argument envelopes without losing the original result turn", () => {
+  const { events } = collect();
+  const { socket, transport } = fixture().connect();
+  const received = vi.fn();
+  transport.addEventListener("message", received);
+  const completed = { ...done(delta.call_id), output_index: 1 };
+  socket.frame({ ...delta, output_index: 1 });
+  socket.frame(completed);
+
+  const malformed = [
+    { item_id: undefined },
+    { item_id: "" },
+    { item_id: 42 },
+    { output_index: undefined },
+    { output_index: "0" },
+    { output_index: -1 },
+    { output_index: 0.5 },
+  ];
+  for (const overrides of malformed) {
+    socket.frame({ ...delta, ...overrides });
+    socket.frame({
+      ...completed,
+      response_id: "another-response",
+      event_id: "another-event",
+      ...overrides,
+    });
+  }
+  transport.send(output(delta.call_id));
+
+  expect(received).toHaveBeenCalledTimes(2 + malformed.length * 2);
+  expect(events.map((event) => event.event_type)).toEqual([
+    "provider_connected",
+    "argument_delta",
+    "arguments_complete",
+    "tool_result_sent",
+  ]);
+  const turn = digest(events[0]!.connection_sha256 + ":" + delta.response_id);
+  for (const event of events.slice(1)) {
+    expect(event).toMatchObject({
+      call_id_sha256: digest(delta.call_id),
+      provider_turn_sha256: turn,
+    });
+  }
+});
+
 it("never reports a rejected send, and preserves grant, expiry, endpoint, revocation and Vertex setup checks", () => {
   const { events } = collect();
   const denied = fixture(openAI, false);
