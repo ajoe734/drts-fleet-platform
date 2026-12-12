@@ -204,6 +204,47 @@ describe("enterprise booking review and history", () => {
   });
 });
 
+describe("enterprise booking submission", () => {
+  it("submits a van booking without turning the approval preview into a completion signature", async () => {
+    vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
+    const fetchBooking = vi.fn<typeof fetch>(async () =>
+      apiResponse({ bookingId, orderId: "order-eng", status: "created" }),
+    );
+    vi.stubGlobal("fetch", fetchBooking);
+    const loadUi = loadBookingPage("en");
+    const { submitEnterpriseBookingDraft } = loadUi<
+      typeof import("@/app/bookings/review/booking-submit-button")
+    >(resolve(appRoot, "app/bookings/review/booking-submit-button.tsx"));
+    const { createEnterpriseBookingDraft } = loadUi<
+      typeof import("@/lib/enterprise-booking-draft")
+    >(resolve(appRoot, "lib/enterprise-booking-draft.ts"));
+    const clickNow = new Date("2026-12-10T01:00:00.000Z");
+    const router = { push: vi.fn(), refresh: vi.fn() };
+
+    await submitEnterpriseBookingDraft({
+      draft: { ...createEnterpriseBookingDraft("en", clickNow), vehicle: "van" },
+      tenantId: "tenant-eng",
+      idempotencyKey: "enterprise-van-booking",
+      clickNow,
+      router,
+    });
+
+    expect(fetchBooking).toHaveBeenCalledExactlyOnceWith(
+      "https://enterprise.invalid/api/tenant/bookings",
+      expect.objectContaining({ method: "POST", body: expect.any(String) }),
+    );
+    const body = JSON.parse(String(fetchBooking.mock.calls[0]?.[1]?.body));
+    expect(body).toMatchObject({
+      businessDispatchSubtype: "enterprise_dispatch",
+      vehiclePreference: "van",
+    });
+    expect(body).not.toHaveProperty("signoffRequired");
+    expect(router.push).toHaveBeenCalledWith(
+      expect.stringContaining(`/bookings/submitted?bookingId=${bookingId}`),
+    );
+  });
+});
+
 describe("enterprise receipt outcome", () => {
   it("uses the authenticated booking read for an active trip", async () => {
     const requests = mockEnterpriseApi(200, null, { status: "active" });

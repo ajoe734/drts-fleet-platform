@@ -671,7 +671,6 @@ export function buildEnterpriseBookingCommand(
   const reservationWindowEnd = new Date(
     reservationWindowStart.getTime() + 30 * 60 * 1000,
   );
-  const preview = getEnterpriseBookingPreview(draft, "zh");
   const luggageCount = Number.parseInt(draft.luggageCount, 10);
   const passengerName =
     draft.passengerMode === "self"
@@ -719,7 +718,6 @@ export function buildEnterpriseBookingCommand(
     },
     costCenter: draft.costCenterCode,
     vehiclePreference: draft.vehicle,
-    signoffRequired: preview.approvalRequired,
     direction: draft.airportDirection,
     ...(draft.flight.trim() ? { flightNo: draft.flight.trim() } : {}),
     ...(draft.terminal.trim() ? { terminal: draft.terminal.trim() } : {}),
