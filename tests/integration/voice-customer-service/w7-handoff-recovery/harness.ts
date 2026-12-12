@@ -20,15 +20,17 @@
  *
  * Never falls back to generic `DATABASE_URL`; callers must provide explicit
  * `UV_BOOKING_TEST_DATABASE_URL`. Never inserts raw SQL final receipts to fake
- * product outcomes: every order, receipt, handoff, callback, identity grant,
- * confirmation, dialogue snapshot, and audit row is written by real production
- * services/repositories and independently read back from PostgreSQL.
+ * product outcomes. A command precondition may seed a confirmed draft,
+ * checkpoint and journal entry. Acceptance and execution still go through
+ * the production services. The seed is not evidence of a live readback.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { Pool, PoolClient } from "pg";
 import type {
+  BookingQualification,
+  BookingRequirements,
   OwnedOrderRecord,
   TrustedExecutionContext,
   VoiceCapabilityScope,
@@ -149,13 +151,14 @@ const ORDERED_VOICE_MIGRATIONS = [
   "V0147__voice_continuous_llm_multi_task.sql",
 ] as const;
 
-export const DEFAULT_VOICE_CAPABILITY_SCOPES: readonly VoiceCapabilityScope[] = [
-  "session_execute",
-  "order_read_bound",
-  "handoff_request",
-  "knowledge_search",
-  "address_resolve",
-];
+export const DEFAULT_VOICE_CAPABILITY_SCOPES: readonly VoiceCapabilityScope[] =
+  [
+    "session_execute",
+    "order_read_bound",
+    "handoff_request",
+    "knowledge_search",
+    "address_resolve",
+  ];
 
 export const WORKLOAD_IDENTITY: NonNullable<
   Parameters<VoiceCapabilityService["issue"]>[0]
@@ -205,7 +208,12 @@ export interface DeterministicOtpStub {
     ip: string,
   ) => Promise<{ challenge: string }>;
   verify: (
-    payload: { provider: string; target: string; code: string; challenge: string },
+    payload: {
+      provider: string;
+      target: string;
+      code: string;
+      challenge: string;
+    },
     actor: unknown,
   ) => Promise<{ ok: true }>;
 }
@@ -275,8 +283,11 @@ export interface W7PgHarness {
   close: () => Promise<void>;
 }
 
-export async function applyW7SchemaAndMigrations(targetPool: Pool): Promise<void> {
+export async function applyW7SchemaAndMigrations(
+  targetPool: Pool,
+): Promise<void> {
   await targetPool.query(`
+    CREATE EXTENSION IF NOT EXISTS postgis;
     CREATE SCHEMA IF NOT EXISTS core;
     CREATE SCHEMA IF NOT EXISTS ops;
     CREATE SCHEMA IF NOT EXISTS crm;
@@ -327,6 +338,221 @@ export async function applyW7SchemaAndMigrations(targetPool: Pool): Promise<void
   await targetPool.query(
     "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
   );
+}
+
+export async function seedW7Session(
+  activePool: { query(sql: string, args: unknown[]): Promise<unknown> },
+  options?: {
+    brandId?: string;
+    callerPhone?: string;
+    dialogState?: string;
+    conversationMode?: string;
+    providerCallId?: string;
+    withCarrierLeg?: boolean;
+  },
+): Promise<SeededSession> {
+  const voiceSessionId = randomUUID();
+  const callId = `call-w7-${randomUUID().slice(0, 12)}`;
+  const providerAccountId = "prov-w7-01";
+  const providerCallId = options?.providerCallId ?? callId;
+  const brandId = options?.brandId ?? "brand-w7";
+  const scopeId = randomUUID();
+  const lineBindingId = randomUUID();
+  const routeProfileId = randomUUID();
+  const callerPhone = options?.callerPhone ?? "0900000111";
+  const dialogState = options?.dialogState ?? "collecting";
+  const conversationMode = options?.conversationMode ?? "active";
+
+  // AuditLogRepository FKs tenant_id -> core.tenants(tenant_id).
+  await activePool.query(
+    "INSERT INTO core.tenants (tenant_id) VALUES ($1) ON CONFLICT DO NOTHING",
+    [scopeId],
+  );
+  // VoiceSessionRepository.findAssertedCallerPhone reads the CRM record.
+  await activePool.query(
+    `INSERT INTO crm.phase1_call_sessions (call_id, status, started_at, updated_at, record)
+       VALUES ($1, 'active', now(), now(), $2::jsonb)`,
+    [callId, JSON.stringify({ callId, callerPhone })],
+  );
+  // The same operator brand serves isolated operating units. V0086 permits
+  // just one active resource scope per brand and operating unit.
+  await activePool.query(
+    `INSERT INTO voice.resource_scope (scope_id, brand_id, operating_unit_id, granted_by, runtime_mapping)
+       VALUES ($1, $2, $4, 'w7-test', $3::jsonb)`,
+    [
+      scopeId,
+      brandId,
+      JSON.stringify({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      }),
+      `w7-${scopeId}`,
+    ],
+  );
+  await activePool.query(
+    `INSERT INTO voice.line_binding (line_binding_id, provider_account_id, dnis, brand_id, operating_profile_id)
+       VALUES ($1, $2, $3, $4, 'w7-test')`,
+    [lineBindingId, providerAccountId, `dnis-${callId}`, brandId],
+  );
+  await activePool.query(
+    `INSERT INTO voice.route_profile (profile_id, version, models, languages)
+       VALUES ($1, 1, '{}', '["cmn-TW"]')`,
+    [routeProfileId],
+  );
+  await activePool.query(
+    `INSERT INTO voice.session (
+         voice_session_id, call_id, provider_account_id, provider_call_id,
+         resource_scope_id, line_binding_id, route_profile_id, route_profile_version,
+         dialog_state, conversation_mode, media_state, control_owner,
+         lease_epoch, confirmation_state, last_applied_control_sequence, input_epoch, last_resolved_input_epoch,
+         recording_state
+       ) VALUES (
+         $1, $2, $3, $4,
+         $5, $6, $7, 1,
+         $8, $9, 'active', 'ai',
+         1, 'absent', 1, 1, 1,
+         'capturing'
+       )`,
+    [
+      voiceSessionId,
+      callId,
+      providerAccountId,
+      providerCallId,
+      scopeId,
+      lineBindingId,
+      routeProfileId,
+      dialogState,
+      conversationMode,
+    ],
+  );
+
+  if (options?.withCarrierLeg) {
+    await activePool.query(
+      `INSERT INTO voice.call_leg (
+           leg_id, voice_session_id, provider_account_id, provider_leg_id, leg_role, started_at
+         ) VALUES ($1, $2, $3, $4, 'inbound_carrier', now())`,
+      [randomUUID(), voiceSessionId, providerAccountId, providerCallId],
+    );
+  }
+
+  return {
+    voiceSessionId,
+    callId,
+    providerAccountId,
+    providerCallId,
+    brandId,
+    scopeId,
+    lineBindingId,
+    routeProfileId,
+    callerPhone,
+  };
+}
+
+function serviceableStops(): BookingQualification["serviceArea"]["stops"] {
+  return (["pickup", "dropoff"] as const).map((kind) => ({
+    kind,
+    location:
+      kind === "pickup"
+        ? { lat: 25.0478, lng: 121.517 }
+        : { lat: 25.0339, lng: 121.5645 },
+    decision: "serviceable",
+    serviceAreaCodes: ["TAIPEI_METRO"],
+    geometryVersionRefs: ["geo-w7-v1"],
+    policyCodes: ["policy-w7-v1"],
+    reasonCodes: [],
+    reasonMessages: [],
+  }));
+}
+
+export function buildW7BookingSnapshot(
+  session: SeededSession,
+  options?: Parameters<W7PgHarness["prepareFormalBookingCommand"]>[1],
+) {
+  const timingMode = options?.timingMode ?? "on_demand";
+  const isScheduled = timingMode === "scheduled";
+  const serviceProductCode = isScheduled ? "taxi_reservation" : "taxi_realtime";
+  const nowIso = new Date().toISOString();
+  const requestedAtIso =
+    options?.requestedAtIso ??
+    (isScheduled
+      ? new Date(Date.now() + 24 * 3_600_000).toISOString()
+      : nowIso);
+  const validUntil = new Date(Date.now() + 600_000).toISOString();
+  const passengerPhone = options?.passengerPhone ?? session.callerPhone;
+
+  const snapshot: {
+    bookingRequirements: BookingRequirements;
+    bookingQualification: BookingQualification;
+    pickupNotes: string;
+  } = {
+    bookingRequirements: {
+      policyVersion: "voice-v1:1:policy-w7-v1:product-w7-v1",
+      validationReference: randomUUID(),
+      passengerCount: 1,
+      luggageCount: 1,
+      luggageSize: "standard" as const,
+      requiredCapabilities: [] as const,
+      bookerContact: { name: "測試乘客", phone: passengerPhone },
+      passengerContact: { name: "測試乘客", phone: passengerPhone },
+      driverContactRole: "passenger" as const,
+    },
+    bookingQualification: {
+      resourceScopeId: session.scopeId,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi" as const,
+      serviceProductCode,
+      requestedAt: requestedAtIso,
+      timeZone: "Asia/Taipei" as const,
+      timingMode,
+      pickup: {
+        rawText: "台北市中正區忠孝西路一段49號",
+        entranceId: null,
+        selectedCandidateId: "cand-pickup-w7",
+        resolutionVersion: "geo-w7-v1",
+        validUntil,
+        address: {
+          address: "台北市中正區忠孝西路一段49號",
+          normalizedAddress: "台北市中正區忠孝西路一段49號",
+          lat: 25.0478,
+          lng: 121.517,
+          coordinateSource: "provider_candidate" as const,
+          geocodeConfidence: "exact",
+          resolvedAt: nowIso,
+        },
+      },
+      dropoff: {
+        rawText: "台北市信義區市府路45號",
+        entranceId: null,
+        selectedCandidateId: "cand-dropoff-w7",
+        resolutionVersion: "geo-w7-v1",
+        validUntil,
+        address: {
+          address: "台北市信義區市府路45號",
+          normalizedAddress: "台北市信義區市府路45號",
+          lat: 25.0339,
+          lng: 121.5645,
+          coordinateSource: "provider_candidate" as const,
+          geocodeConfidence: "exact",
+          resolvedAt: nowIso,
+        },
+      },
+      serviceArea: {
+        decision: "serviceable" as const,
+        serviceProductType: serviceProductCode,
+        evaluatedAt: nowIso,
+        stops: serviceableStops(),
+        serviceAreaCodes: ["TAIPEI_METRO"],
+        geometryVersionRefs: ["geo-w7-v1"],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validatedAt: nowIso,
+      validUntil,
+    },
+    pickupNotes: "W7 synthetic test",
+  };
+
+  return snapshot;
 }
 
 export async function createW7PgHarness(
@@ -516,7 +742,7 @@ export async function createW7PgHarness(
             decision: "serviceable" as const,
             serviceProductType: "taxi_realtime" as const,
             evaluatedAt: new Date().toISOString(),
-            stops: [],
+            stops: serviceableStops(),
             serviceAreaCodes: ["TAIPEI_METRO"],
             geometryVersionRefs: ["geo-w7-v1"],
             reasonCodes: [],
@@ -545,102 +771,8 @@ export async function createW7PgHarness(
     },
   );
 
-  async function seedSession(options?: {
-    brandId?: string;
-    callerPhone?: string;
-    dialogState?: string;
-    conversationMode?: string;
-    providerCallId?: string;
-    withCarrierLeg?: boolean;
-  }): Promise<SeededSession> {
-    const voiceSessionId = randomUUID();
-    const callId = `call-w7-${randomUUID().slice(0, 12)}`;
-    const providerAccountId = "prov-w7-01";
-    const providerCallId = options?.providerCallId ?? callId;
-    const brandId = options?.brandId ?? "brand-w7";
-    const scopeId = randomUUID();
-    const lineBindingId = randomUUID();
-    const routeProfileId = `profile-w7-${randomUUID().slice(0, 8)}`;
-    const callerPhone = options?.callerPhone ?? "0900000111";
-    const dialogState = options?.dialogState ?? "collecting";
-    const conversationMode = options?.conversationMode ?? "active";
-
-    // AuditLogRepository FKs tenant_id -> core.tenants(tenant_id).
-    await activePool.query(
-      "INSERT INTO core.tenants (tenant_id) VALUES ($1) ON CONFLICT DO NOTHING",
-      [scopeId],
-    );
-    await activePool.query(
-      `INSERT INTO voice.resource_scope (scope_id, brand_id, product_scope, status, runtime_mapping)
-       VALUES ($1, $2, 'general_taxi', 'active', $3::jsonb)`,
-      [
-        scopeId,
-        brandId,
-        JSON.stringify({
-          runtimeProfileCode: "ordinary_taxi",
-          serviceProductCode: "taxi_realtime",
-        }),
-      ],
-    );
-    await activePool.query(
-      `INSERT INTO voice.line_binding (line_binding_id, provider_account_id, dnis, brand_id, operating_profile_id)
-       VALUES ($1, $2, $3, $4, 'w7-test')`,
-      [lineBindingId, providerAccountId, `dnis-${callId}`, brandId],
-    );
-    await activePool.query(
-      `INSERT INTO voice.route_profile (profile_id, version, models, languages)
-       VALUES ($1, 1, '{}', '["cmn-TW"]')`,
-      [routeProfileId],
-    );
-    await activePool.query(
-      `INSERT INTO voice.session (
-         voice_session_id, call_id, provider_account_id, provider_call_id,
-         resource_scope_id, line_binding_id, route_profile_id, route_profile_version,
-         caller_phone, dialog_state, conversation_mode, media_state, control_owner,
-         lease_epoch, confirmation_state, last_applied_control_sequence, input_epoch,
-         recording_state
-       ) VALUES (
-         $1, $2, $3, $4,
-         $5, $6, $7, 1,
-         $8, $9, $10, 'active', 'ai',
-         1, 'none', 1, 1,
-         'recording'
-       )`,
-      [
-        voiceSessionId,
-        callId,
-        providerAccountId,
-        providerCallId,
-        scopeId,
-        lineBindingId,
-        routeProfileId,
-        callerPhone,
-        dialogState,
-        conversationMode,
-      ],
-    );
-
-    if (options?.withCarrierLeg) {
-      await activePool.query(
-        `INSERT INTO voice.call_leg (
-           leg_id, voice_session_id, provider_account_id, provider_leg_id, leg_role, started_at
-         ) VALUES ($1, $2, $3, $4, 'inbound_carrier', now())`,
-        [randomUUID(), voiceSessionId, providerAccountId, providerCallId],
-      );
-    }
-
-    return {
-      voiceSessionId,
-      callId,
-      providerAccountId,
-      providerCallId,
-      brandId,
-      scopeId,
-      lineBindingId,
-      routeProfileId,
-      callerPhone,
-    };
-  }
+  const seedSession: W7PgHarness["seedSession"] = (options) =>
+    seedW7Session(activePool, options);
 
   async function prepareFormalBookingCommand(
     session: SeededSession,
@@ -659,79 +791,8 @@ export async function createW7PgHarness(
     const eventId = randomUUID();
     const taskRef = options?.taskRef ?? `task_${intentId.slice(0, 12)}`;
     const operationRef = options?.operationRef ?? `op_${intentId.slice(0, 12)}`;
-    const timingMode = options?.timingMode ?? "on_demand";
-    const isScheduled = timingMode === "scheduled";
-    const serviceProductCode = isScheduled
-      ? "taxi_reservation"
-      : "taxi_realtime";
-    const nowIso = new Date().toISOString();
-    const requestedAtIso =
-      options?.requestedAtIso ??
-      (isScheduled
-        ? new Date(Date.now() + 24 * 3_600_000).toISOString()
-        : nowIso);
-    const validUntil = new Date(Date.now() + 600_000).toISOString();
-    const passengerPhone = options?.passengerPhone ?? session.callerPhone;
-
-    const snapshot = {
-      bookingRequirements: {
-        isSelfBooking: true,
-        passengerCount: 1,
-        luggageCount: 1,
-        luggageSize: "standard" as const,
-        requiredCapabilities: [] as const,
-        bookerContact: { name: "測試乘客", phone: passengerPhone },
-        passengerContact: { name: "測試乘客", phone: passengerPhone },
-        driverContactRole: "passenger" as const,
-      },
-      bookingQualification: {
-        resourceScopeId: session.scopeId,
-        scopeVersion: 1,
-        runtimeProfileCode: "ordinary_taxi" as const,
-        serviceProductCode,
-        requestedAt: requestedAtIso,
-        timeZone: "Asia/Taipei" as const,
-        timingMode,
-        pickup: {
-          selectedCandidateId: "cand-pickup-w7",
-          resolutionVersion: "geo-w7-v1",
-          validUntil,
-          address: {
-            address: "台北市中正區忠孝西路一段49號",
-            normalizedAddress: "台北市中正區忠孝西路一段49號",
-            lat: 25.0478,
-            lng: 121.517,
-            coordinateSource: "provider_candidate" as const,
-          },
-        },
-        dropoff: {
-          selectedCandidateId: "cand-dropoff-w7",
-          resolutionVersion: "geo-w7-v1",
-          validUntil,
-          address: {
-            address: "台北市信義區市府路45號",
-            normalizedAddress: "台北市信義區市府路45號",
-            lat: 25.0339,
-            lng: 121.5645,
-            coordinateSource: "provider_candidate" as const,
-          },
-        },
-        serviceArea: {
-          decision: "serviceable" as const,
-          serviceProductType: serviceProductCode,
-          evaluatedAt: nowIso,
-          stops: [],
-          serviceAreaCodes: ["TAIPEI_METRO"],
-          geometryVersionRefs: ["geo-w7-v1"],
-          reasonCodes: [],
-          reasonMessages: [],
-        },
-        validatedAt: nowIso,
-        validUntil,
-      },
-      pickupNotes: "W7 synthetic test",
-    };
-
+    const snapshot = buildW7BookingSnapshot(session, options);
+    const validUntil = snapshot.bookingQualification.validUntil;
     const snapshotHash = voiceSnapshotHash(snapshot);
 
     // Ensure session has confirmation_state='accepted' for formal command accept
@@ -742,13 +803,18 @@ export async function createW7PgHarness(
     );
     const nextSeq = seqRes.rows[0]?.next_seq ?? 2;
 
-    await activePool.query(
+    const armed = await activePool.query(
       `UPDATE voice.session
-       SET confirmation_state = 'accepted',
+       SET confirmation_state = 'accepted', dialog_state = 'confirming',
            last_applied_control_sequence = GREATEST(last_applied_control_sequence, $2)
-       WHERE voice_session_id = $1`,
+       WHERE voice_session_id = $1 AND commit_status = 'none' AND control_owner = 'ai'
+         AND conversation_mode = 'active' AND dialog_state <> 'closed'`,
       [session.voiceSessionId, nextSeq],
     );
+    if (armed.rowCount !== 1)
+      throw new Error(
+        "Command fixture requires a live, uncommitted AI session",
+      );
     await activePool.query(
       `INSERT INTO voice.intent (
          intent_id, voice_session_id, current_draft_version, action,
@@ -782,7 +848,9 @@ export async function createW7PgHarness(
       [
         checkpointId,
         session.callId,
-        createHash("sha256").update(`${session.callId}:${intentId}`).digest("hex"),
+        createHash("sha256")
+          .update(`${session.callId}:${intentId}`)
+          .digest("hex"),
         JSON.stringify({ snapshotHash, readbackPlaybackId: playbackId }),
       ],
     );
@@ -821,7 +889,7 @@ export async function createW7PgHarness(
     );
 
     const authority = {
-      servicePrincipalId: WORKLOAD_IDENTITY.principalId!,
+      actorId: WORKLOAD_IDENTITY.actorId,
       brandId: session.brandId,
       resourceScopeId: session.scopeId,
       providerAccountId: session.providerAccountId,
@@ -837,9 +905,9 @@ export async function createW7PgHarness(
         bookingRepo.findRecordingCheckpointById(checkpointId),
     };
     const products = {
-      getRuntimeServiceProductByType: () => ({
+      getRuntimeServiceProductByType: (code: string) => ({
         active: true,
-        timing: isScheduled ? "scheduled" : "realtime",
+        timing: code === "taxi_reservation" ? "scheduled" : "realtime",
         updatedAt: "product-w7-v1",
       }),
       assertRuntimeProfileServiceProductActive: () => ({
@@ -1047,9 +1115,7 @@ export async function createW7PgHarness(
   };
 }
 
-function restoreEnv(
-  saved: Record<string, string | undefined>,
-): void {
+function restoreEnv(saved: Record<string, string | undefined>): void {
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) {
       delete process.env[key];

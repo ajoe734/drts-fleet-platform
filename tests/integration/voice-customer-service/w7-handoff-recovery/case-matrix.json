@@ -63,7 +63,11 @@
           "VoiceHandoffQueueService",
           "VoiceHandoffQueueRepository"
         ],
-        "tables_read_back": ["voice.identity_grant", "voice.handoff", "voice.session"],
+        "tables_read_back": [
+          "voice.identity_grant",
+          "voice.handoff",
+          "voice.session"
+        ],
         "anti_regression_assertions": [
           "Unverified caller with 0 voice.identity_grant rows is NOT blocked from request_handoff",
           "Persisted handoff status is queued (never prematurely connected) with media_ack_at IS NULL",
@@ -123,7 +127,11 @@
     {
       "case_id": "VA-H04",
       "full_acceptance_owner": "VCS-TELEPHONY-001",
-      "component_trace_tasks": ["VCS-QUERY-001", "VCS-HANDOFF-001", "VCS-UI-001"],
+      "component_trace_tasks": [
+        "VCS-QUERY-001",
+        "VCS-HANDOFF-001",
+        "VCS-UI-001"
+      ],
       "component_trace_is_not_full_pass": true,
       "existing_hosted_pg_overlap": [],
       "new_w7_pg_test": {
@@ -136,11 +144,15 @@
           "VoiceDomainToolPorts",
           "VoiceBookingAuthorizationService"
         ],
-        "tables_read_back": ["ops.phase1_owned_orders", "voice.proposal", "voice.session"],
+        "tables_read_back": [
+          "ops.phase1_owned_orders",
+          "voice.proposal",
+          "voice.session"
+        ],
         "anti_regression_assertions": [
           "get_operation_status, get_booking, and get_handoff_status all succeed during handoff_wait (no premature F07 fence)",
           "prepare_booking_cancellation, prepare_booking_change, prepare_customer_case, and booking_access verification return HANDOFF_WAIT_ACTIVE",
-          "Original order stays at aggregate_version=1 and status='created' with 0 new voice.proposal rows"
+          "Original order stays at aggregate_version=1 and status='ready_for_dispatch' with 0 new voice.proposal rows"
         ],
         "hosted_pg_execution_status": "pending_candidate_hosted_ci"
       },
@@ -166,7 +178,11 @@
           "VoiceConfirmationService",
           "OwnedMobilityService.commitVoiceOrderMutation"
         ],
-        "tables_read_back": ["voice.handoff", "ops.phase1_owned_orders", "voice.session"],
+        "tables_read_back": [
+          "voice.handoff",
+          "ops.phase1_owned_orders",
+          "voice.session"
+        ],
         "anti_regression_assertions": [
           "Assigned queue item reports ringing and can_cancel=true before takeover",
           "cancel_handoff marks handoff cancelled/abandoned, restores active/ai, and NEVER cancels the existing order",
@@ -262,7 +278,11 @@
           "VoiceHandoffService.recordMediaActivationAck",
           "VoiceBookingAuthorizationService.listAuthorizedOrderIds"
         ],
-        "tables_read_back": ["voice.handoff", "voice.session", "voice.command_receipt"],
+        "tables_read_back": [
+          "voice.handoff",
+          "voice.session",
+          "voice.command_receipt"
+        ],
         "anti_regression_assertions": [
           "Same single voice.handoff row rebinds rebound_lease_epoch=2 and advances human lease_epoch=3",
           "getHandoffStatus stays connecting/mediaAcked=false until durable recordMediaActivationAck persists media_ack_at & media_ack_version",
@@ -324,7 +344,11 @@
     {
       "case_id": "VA-H10",
       "full_acceptance_owner": "VCS-TELEPHONY-001",
-      "component_trace_tasks": ["VCS-AUTH-001", "VCS-CALLBACK-001", "VCS-UI-001"],
+      "component_trace_tasks": [
+        "VCS-AUTH-001",
+        "VCS-CALLBACK-001",
+        "VCS-UI-001"
+      ],
       "component_trace_is_not_full_pass": true,
       "existing_hosted_pg_overlap": [
         {
@@ -368,7 +392,11 @@
     {
       "case_id": "VA-H11",
       "full_acceptance_owner": "VCS-TELEPHONY-001",
-      "component_trace_tasks": ["VCS-HANDOFF-001", "VCS-CALLBACK-001", "VCS-UI-001"],
+      "component_trace_tasks": [
+        "VCS-HANDOFF-001",
+        "VCS-CALLBACK-001",
+        "VCS-UI-001"
+      ],
       "component_trace_is_not_full_pass": true,
       "existing_hosted_pg_overlap": [
         {
@@ -389,7 +417,11 @@
           "VoiceHandoffService.beginTakeover",
           "VoiceCallbackService.createCallbackDurable"
         ],
-        "tables_read_back": ["voice.handoff", "voice.callback_task", "voice.session"],
+        "tables_read_back": [
+          "voice.handoff",
+          "voice.callback_task",
+          "voice.session"
+        ],
         "anti_regression_assertions": [
           "When beginTakeover wins first, replacement callback confirmation fails closed and writes 0 voice.callback_task rows",
           "When replacement callback wins first, voice.handoff is cancelled, voice.callback_task=1, and late beginTakeover rejects with VOICE_HANDOFF_INVALID_STATE",
@@ -405,7 +437,11 @@
     {
       "case_id": "VA-H12",
       "full_acceptance_owner": "VCS-TELEPHONY-001",
-      "component_trace_tasks": ["VCS-HANDOFF-001", "VCS-PBX-001", "VCS-COMPOSE-001"],
+      "component_trace_tasks": [
+        "VCS-HANDOFF-001",
+        "VCS-PBX-001",
+        "VCS-COMPOSE-001"
+      ],
       "component_trace_is_not_full_pass": true,
       "existing_hosted_pg_overlap": [
         {
