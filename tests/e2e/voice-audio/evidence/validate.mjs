@@ -312,7 +312,13 @@ function validateTransport(record, entry, path) {
     );
   }
   check(
-    media.firstAssistantAudioMs < sip.endedMs - sip.answeredMs,
+    media.assistantCaptureStartedMs >= sip.answeredMs &&
+      media.assistantCaptureStartedMs + media.assistant.durationMs <=
+        sip.endedMs &&
+      sip.answeredMs + media.firstAssistantAudioMs >=
+        media.assistantCaptureStartedMs &&
+      sip.answeredMs + media.firstAssistantAudioMs <
+        media.assistantCaptureStartedMs + media.assistant.durationMs,
     path,
     "invalid_first_audio_latency",
   );
@@ -469,11 +475,43 @@ function validateProvider(observed, durationMs, path) {
       captured.completed &&
       captured.firstAudioMs <= output.firstCapturedMs &&
       sip.answeredMs + media.firstAssistantAudioMs <= output.firstCapturedMs &&
-      output.firstCapturedMs < sip.endedMs,
+      output.firstCapturedMs <
+        media.assistantCaptureStartedMs + media.assistant.durationMs,
     path,
     "missing_correlated_assistant_audio",
   );
   return toolTurns;
+}
+
+function validateConfirmationReadback(
+  confirmation,
+  readback,
+  present,
+  media,
+  sip,
+  path,
+) {
+  check(
+    present?.name === "present_confirmation" &&
+      present.outcome === "succeeded" &&
+      present.apiOutcome === "ok" &&
+      present.presentedProposal?.proposalIdHash ===
+        confirmation.proposalIdHash &&
+      present.presentedProposal.proposalVersion ===
+        confirmation.proposalVersion &&
+      present.completedMs <= confirmation.playbackStartedMs &&
+      readback.playbackGeneration === confirmation.playbackGeneration &&
+      readback.playbackSequence === confirmation.playbackSequence &&
+      readback.firstCapturedMs >=
+        sip.answeredMs + media.firstAssistantAudioMs &&
+      readback.firstCapturedMs >= confirmation.playbackStartedMs &&
+      readback.captureEndedMs > readback.firstCapturedMs &&
+      readback.captureEndedMs <= confirmation.playbackEndedMs &&
+      readback.captureEndedMs <=
+        media.assistantCaptureStartedMs + media.assistant.durationMs,
+    path,
+    "unbound_confirmation_readback_rtp",
+  );
 }
 
 function validateBusiness(observed, entry, toolTurns, path) {
@@ -501,6 +539,18 @@ function validateBusiness(observed, entry, toolTurns, path) {
   );
   const confirms = new Map(
     confirmations.map((item) => [item.requestIdHash, item]),
+  );
+  const apiRequests = new Map(tools.map((tool) => [tool.requestIdHash, tool]));
+  const readbacks = new Map(
+    (media.confirmationReadbacks ?? []).map((item) => [
+      item.playbackIdHash,
+      item,
+    ]),
+  );
+  check(
+    readbacks.size === (media.confirmationReadbacks?.length ?? 0),
+    path,
+    "duplicate_confirmation_readback",
   );
   check(
     receipts.size === db.receipts.length &&
@@ -554,6 +604,13 @@ function validateBusiness(observed, entry, toolTurns, path) {
       "missing_same_turn_provider_api_link",
     );
     const httpSuccess = tool.status >= 200 && tool.status < 300;
+    if (tool.presentedProposal) {
+      check(
+        tool.name === "present_confirmation" && tool.apiOutcome === "ok",
+        path,
+        "unexpected_presented_proposal",
+      );
+    }
     const hasEffect = ["committed", "replayed"].includes(tool.outcome);
     const domainAccepted = [
       "ok",
@@ -612,6 +669,8 @@ function validateBusiness(observed, entry, toolTurns, path) {
           receipt.proposalVersion === confirmation.proposalVersion &&
           confirmation.mediaTraceSha256 === media.caller.trace.sha256 &&
           confirmation.playbackTraceSha256 === media.assistant.trace.sha256 &&
+          confirmation.utterancePlaybackIdHash ===
+            confirmation.playbackIdHash &&
           confirmation.utterancePlaybackGeneration ===
             confirmation.playbackGeneration &&
           confirmation.utterancePlaybackSequence ===
@@ -621,13 +680,24 @@ function validateBusiness(observed, entry, toolTurns, path) {
           confirmation.playbackEndedMs < confirmation.utteranceStartedMs &&
           confirmation.utteranceStartedMs < confirmation.utteranceEndedMs &&
           confirmation.utteranceEndedMs < sip.endedMs &&
-          confirmation.utteranceEndedMs <= tool.startedMs &&
+          confirmation.utteranceEndedMs <= wire.calledMs &&
           tool.startedMs <= confirmation.decidedMs &&
           confirmation.decidedMs < confirmation.expiresMs &&
           confirmation.decidedMs <= receipt.committedMs,
         path,
         "stale_echoed_unbound_or_incomplete_confirmation",
       );
+      const readback = readbacks.get(confirmation.playbackIdHash);
+      check(readback, path, "missing_confirmation_readback_rtp");
+      validateConfirmationReadback(
+        confirmation,
+        readback,
+        apiRequests.get(readback.presentRequestIdHash),
+        media,
+        sip,
+        path,
+      );
+      readbacks.delete(confirmation.playbackIdHash);
       confirms.delete(tool.requestIdHash);
     } else if (tool.outcome === "committed") {
       check(
@@ -639,7 +709,9 @@ function validateBusiness(observed, entry, toolTurns, path) {
   }
 
   check(
-    confirms.size === 0 && requestGroups.size === receipts.size,
+    confirms.size === 0 &&
+      readbacks.size === 0 &&
+      requestGroups.size === receipts.size,
     path,
     "unbound_confirmation_or_receipt",
   );

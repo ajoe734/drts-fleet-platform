@@ -301,6 +301,10 @@ const tool = shape(
       "rejected",
       "unavailable",
     ),
+    presentedProposal: shape({
+      proposalIdHash: hash,
+      proposalVersion: positive,
+    }),
     confirmationDecision: oneOf("confirm", "reject", "correct", "unclear"),
     operationIdHash: hash,
     fencedOutput: shape({ atMs: nat, trace: controlledArtifact }),
@@ -323,6 +327,7 @@ const confirmation = shape({
   playbackCompletion: oneOf("caller_leg_audible"),
   expiresMs: positive,
   utteranceIdHash: hash,
+  utterancePlaybackIdHash: hash,
   utterancePlaybackGeneration: positive,
   utterancePlaybackSequence: positive,
   utteranceStartedMs: positive,
@@ -418,6 +423,18 @@ export const observedShape = shape(
       },
       {
         bargeInCutoffMs: nat,
+        assistantCaptureStartedMs: nat,
+        confirmationReadbacks: list(
+          shape({
+            presentRequestIdHash: hash,
+            playbackIdHash: hash,
+            playbackGeneration: positive,
+            playbackSequence: positive,
+            firstCapturedMs: nat,
+            captureEndedMs: positive,
+            trace: controlledArtifact,
+          }),
+        ),
         assistantOutput: shape({
           providerSessionIdHash: hash,
           responseIdHash: hash,

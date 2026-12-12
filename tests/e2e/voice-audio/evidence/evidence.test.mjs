@@ -48,17 +48,17 @@ function transport(deterministic, key = "one") {
     channelIdHash,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
     wav: trace(`${key}-${direction}-wav`),
-    durationMs: 60,
+    durationMs: direction === "caller" ? 60 : 400,
     silencePpm: 10_000,
     clippedSamples: 0,
-    packets: 2,
-    payloadBytes: 320,
+    packets: direction === "caller" ? 2 : 19,
+    payloadBytes: direction === "caller" ? 320 : 3_040,
     payloadType: 0,
     ssrcHash: hash(`${key}-${direction}-ssrc`),
     firstSequence: 65_535,
-    lastSequence: 1,
+    lastSequence: direction === "caller" ? 1 : 18,
     firstTimestamp: 4_294_967_136,
-    lastTimestamp: 160,
+    lastTimestamp: direction === "caller" ? 160 : 2_880,
     lostPackets: 1,
     jitterUs: 200,
     trace: trace(`${key}-${direction}-packets`),
@@ -123,6 +123,7 @@ function transport(deterministic, key = "one") {
         ],
         caller: track("caller"),
         assistant: track("assistant"),
+        assistantCaptureStartedMs: 102,
         assistantOutput: {
           providerSessionIdHash,
           responseIdHash,
@@ -266,6 +267,8 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
     ];
     observed.tools = [];
     observed.confirmations = [];
+    const proposalIdHash = hash("proposal");
+    const proposalVersion = 2;
     observed.db = {
       namespaceHash: scope.runNamespaceHash,
       workerSessionIdHash,
@@ -309,13 +312,30 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         authorization: "allowed",
         trace: trace(name),
       });
+      if (name === "present_confirmation") {
+        observed.tools.at(-1).presentedProposal = {
+          proposalIdHash,
+          proposalVersion,
+        };
+      }
       if (outcome !== "committed") continue;
       const operationIdHash = hash("operation");
-      const proposalIdHash = hash("proposal");
       const receiptIdHash = hash("receipt");
       const orderIdHash = hash("order");
+      const playbackIdHash = hash("playback");
       observed.tools.at(-1).operationIdHash = operationIdHash;
       observed.tools.at(-1).confirmationDecision = "confirm";
+      observed.media.confirmationReadbacks = [
+        {
+          presentRequestIdHash: hash("request-present_confirmation"),
+          playbackIdHash,
+          playbackGeneration: 3,
+          playbackSequence: 12,
+          firstCapturedMs: startedMs - 58,
+          captureEndedMs: startedMs - 38,
+          trace: trace("rtp-readback-segment"),
+        },
+      ];
       observed.confirmations.push({
         requestIdHash,
         workerSessionIdHash,
@@ -323,19 +343,20 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         mediaTraceSha256: observed.media.caller.trace.sha256,
         playbackTraceSha256: observed.media.assistant.trace.sha256,
         proposalIdHash,
-        proposalVersion: 2,
+        proposalVersion,
         operationIdHash,
-        playbackIdHash: hash("playback"),
+        playbackIdHash,
         playbackGeneration: 3,
         playbackSequence: 12,
         playbackStartedMs: startedMs - 70,
-        playbackEndedMs: startedMs - 40,
+        playbackEndedMs: startedMs - 35,
         playbackCompletion: "caller_leg_audible",
         expiresMs: 675,
         utteranceIdHash: hash("utterance"),
+        utterancePlaybackIdHash: playbackIdHash,
         utterancePlaybackGeneration: 3,
         utterancePlaybackSequence: 12,
-        utteranceStartedMs: startedMs - 39,
+        utteranceStartedMs: startedMs - 34,
         utteranceEndedMs: startedMs - 5,
         source: "caller_leg_inbound_rtp",
         echoAssessment: "checked_non_echo",
@@ -356,7 +377,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         committedMs: startedMs + 10,
         readback: trace("receipt"),
         proposalIdHash,
-        proposalVersion: 2,
+        proposalVersion,
       });
       entry.dispatch = "offer";
       observed.dispatch = [
@@ -450,6 +471,7 @@ test("a pinned VA-B01 plan cannot omit the required booking branch", () => {
   bundle.plan.cases[0].dispatch = "none";
   observed.tools = [];
   observed.confirmations = [];
+  delete observed.media.confirmationReadbacks;
   observed.db.receipts = [];
   delete observed.dispatch;
   observed.provider.events = observed.provider.events.filter(
@@ -595,6 +617,52 @@ const invalidPasses = [
     "stale_echoed_unbound_or_incomplete_confirmation",
     ({ observed }) => {
       observed.confirmations[0].playbackTraceSha256 = hash("other-track");
+    },
+  ],
+  [
+    "utterance bound to another playback ID with the same counters",
+    "stale_echoed_unbound_or_incomplete_confirmation",
+    ({ observed }) => {
+      observed.confirmations[0].utterancePlaybackIdHash =
+        hash("other-playback");
+    },
+  ],
+  [
+    "confirmation claiming completion before the first return RTP",
+    "unbound_confirmation_readback_rtp",
+    ({ observed }) => {
+      Object.assign(observed.confirmations[0], {
+        playbackStartedMs: 15,
+        playbackEndedMs: 27,
+        utteranceStartedMs: 28,
+        utteranceEndedMs: 40,
+      });
+      Object.assign(observed.media.confirmationReadbacks[0], {
+        firstCapturedMs: 16,
+        captureEndedMs: 26,
+      });
+    },
+  ],
+  [
+    "confirmation using a different proposal version from the formal present result",
+    "unbound_confirmation_readback_rtp",
+    ({ observed }) => {
+      observed.tools.find(({ name }) => name === "present_confirmation")
+        .presentedProposal.proposalVersion--;
+    },
+  ],
+  [
+    "confirmation without a captured playback segment",
+    "missing_confirmation_readback_rtp",
+    ({ observed }) => {
+      delete observed.media.confirmationReadbacks;
+    },
+  ],
+  [
+    "confirmation with an expired answer",
+    "stale_echoed_unbound_or_incomplete_confirmation",
+    ({ observed }) => {
+      observed.confirmations[0].expiresMs = observed.confirmations[0].decidedMs;
     },
   ],
   [
