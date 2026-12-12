@@ -1,0 +1,176 @@
+import { pathToFileURL } from "node:url";
+
+export const D2_CASE_IDS = Object.freeze([
+  "VA-R01",
+  "VA-R03",
+  "VA-R05",
+  "VA-R06",
+  "VA-A01",
+  "VA-A02",
+  "VA-A04",
+  "VA-A05",
+]);
+
+// All errors crossing the public runner boundary are fixed codes. Inputs,
+// provider exceptions, transcripts and identity values never enter a diagnostic.
+function requireValue(condition, code) {
+  if (!condition) throw new Error(code);
+}
+
+export function parseDispatchInputs({ candidate_sha, cases, dry_run = true }) {
+  requireValue(
+    typeof candidate_sha === "string" &&
+      /^[a-f0-9]{40}$/.test(candidate_sha) &&
+      candidate_sha.length === 40,
+    "invalid_candidate_sha",
+  );
+  const requested = typeof cases === "string" ? cases.split(",") : cases;
+  requireValue(
+    Array.isArray(requested) && requested.length > 0,
+    "invalid_case_list",
+  );
+  const unique = new Set();
+  for (const input of requested) {
+    requireValue(typeof input === "string", "invalid_case_list");
+    const id = input.trim();
+    requireValue(D2_CASE_IDS.includes(id), "invalid_case_list");
+    unique.add(id);
+  }
+  requireValue(
+    dry_run === true ||
+      dry_run === false ||
+      dry_run === "true" ||
+      dry_run === "false",
+    "invalid_dry_run",
+  );
+  return {
+    candidate_sha,
+    cases: [...unique],
+    dry_run: dry_run === true || dry_run === "true",
+  };
+}
+
+const NOT_RUN_REASONS = new Set([
+  "dry_run",
+  "no_hosted_evidence",
+  "missing_iam",
+  "budget_unverified",
+  "budget_exhausted",
+  "fixture_unavailable",
+  "provider_protocol_has_no_arguments_delta",
+  "provider_unavailable",
+  "missing_database",
+  "schema_mismatch",
+]);
+
+// Keep all eight rows in the companion output, including cases omitted by the
+// operator. This function never creates a provider pass, synthetic interaction
+// count, artifact receipt or cohort denominator from a dispatch request.
+export function buildNotRunCaseResults(inputs, reason = "no_hosted_evidence") {
+  const selected = parseDispatchInputs(inputs);
+  requireValue(NOT_RUN_REASONS.has(reason), "invalid_not_run_reason");
+  return {
+    candidate_sha: selected.candidate_sha,
+    synthetic: true,
+    dry_run: selected.dry_run,
+    case_results: D2_CASE_IDS.map((case_id) => ({
+      case_id,
+      status: "not_run",
+      reason: selected.cases.includes(case_id) ? reason : "not_selected",
+      evidence_refs: [],
+    })),
+  };
+}
+
+const EVENT_TYPES = new Set([
+  "worker_started",
+  "session_opened",
+  "provider_setup_acknowledged",
+  "argument_delta",
+  "arguments_complete",
+  "tool_dispatched",
+  "api_response_received",
+  "tool_result_sent",
+  "operation_accepted",
+  "terminal_receipt_observed",
+  "caller_interrupted",
+  "output_fenced",
+  "provider_disconnected",
+  "session_reconnected",
+  "snapshot_loaded",
+  "proposal_revalidated",
+  "stale_generation_rejected",
+  "audio_output_observed",
+  "handoff_event_observed",
+  "configuration_rejected",
+  "session_closed",
+]);
+const EVENT_FIELDS = new Set([
+  "case_id",
+  "event_type",
+  "elapsed_ms",
+  "correlation_sha256",
+  "generation",
+]);
+
+// Validate the public timeline projection only. The hosted collector must hash
+// opaque identifiers before calling this function. A valid envelope only
+// describes its shape; a case verdict still needs independently observed events.
+export function validateEvidenceEvent(event) {
+  requireValue(
+    event !== null && typeof event === "object" && !Array.isArray(event),
+    "invalid_evidence_event",
+  );
+  requireValue(
+    Object.keys(event).every((key) => EVENT_FIELDS.has(key)),
+    "invalid_evidence_event",
+  );
+  requireValue(
+    D2_CASE_IDS.includes(event.case_id) &&
+      EVENT_TYPES.has(event.event_type) &&
+      Number.isSafeInteger(event.elapsed_ms) &&
+      event.elapsed_ms >= 0 &&
+      event.elapsed_ms <= 15 * 60 * 1000,
+    "invalid_evidence_event",
+  );
+  requireValue(
+    event.correlation_sha256 === undefined ||
+      (typeof event.correlation_sha256 === "string" &&
+        event.correlation_sha256.length === 64 &&
+        /^[a-f0-9]{64}$/.test(event.correlation_sha256)),
+    "invalid_evidence_event",
+  );
+  requireValue(
+    event.generation === undefined ||
+      (Number.isSafeInteger(event.generation) && event.generation >= 0),
+    "invalid_evidence_event",
+  );
+  // Return only validated primitive fields, never caller-controlled JSON
+  // serialization hooks, prototypes or unrelated properties.
+  return {
+    case_id: event.case_id,
+    event_type: event.event_type,
+    elapsed_ms: event.elapsed_ms,
+    ...(event.correlation_sha256 === undefined
+      ? {}
+      : { correlation_sha256: event.correlation_sha256 }),
+    ...(event.generation === undefined ? {} : { generation: event.generation }),
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  try {
+    const inputs = parseDispatchInputs({
+      candidate_sha: process.env.CANDIDATE_SHA,
+      cases: process.env.CASES,
+      dry_run: process.env.DRY_RUN,
+    });
+    process.stdout.write(JSON.stringify(inputs) + "\n");
+  } catch (error) {
+    process.stderr.write(error.message + "\n");
+    process.exitCode = 2;
+  }
+}
