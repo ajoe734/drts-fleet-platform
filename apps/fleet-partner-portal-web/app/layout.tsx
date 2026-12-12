@@ -47,10 +47,18 @@ export default async function RootLayout({
       requestHeaders.get("x-host-partner-id")?.trim() ||
       process.env.DRTS_HOST_PARTNER_ID?.trim(),
     );
+  const env = normalizeServerRuntimeEnv(process.env.DRTS_ENV);
+  // The document demo ("文件示範 · SIMULATION") is a scoped, clearly-labelled
+  // local simulation (see app/demo). Require an explicit opt-in in a known
+  // non-production tier; absent or invalid deployment configuration hides it.
   const fleetNav = hostOnly
     ? []
-    : buildFleetPortalNav(locale, await loadNavBadges());
-  const env = normalizeServerRuntimeEnv(process.env.DRTS_ENV);
+    : buildFleetPortalNav(locale, await loadNavBadges(), {
+        demoEnabled:
+          process.env.FLEET_DOCUMENT_DEMO_ENABLED === "true" &&
+          env !== "production" &&
+          env !== "unknown",
+      });
 
   return (
     <html lang={locale}>

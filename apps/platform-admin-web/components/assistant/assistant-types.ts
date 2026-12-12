@@ -241,6 +241,7 @@ export type PlatformAdminRouteKey =
   | "notices"
   | "audit"
   | "feature-flags"
+  | "voice-governance"
   | "sandbox-compliance"
   | "sandbox-compliance-trip-detail"
   | "sandbox-investigations"

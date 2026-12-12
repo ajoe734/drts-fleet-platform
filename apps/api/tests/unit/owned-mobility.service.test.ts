@@ -1279,6 +1279,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1319,6 +1320,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1651,6 +1653,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "HQ", lat: 25.033, lng: 121.5654 },
@@ -4198,6 +4201,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -8906,6 +8910,313 @@ describe("normal airport booking uses the preview route authority", () => {
     expect(() =>
       service.dispatchOrder(booking.orderId, { mode: "auto" }),
     ).toThrowError(ApiRequestError);
+  });
+});
+
+describe("declared airport intent across create, update and persisted legacy reads", () => {
+  it.each([undefined, null, "", "sideways"])(
+    "rejects missing or invalid airport intent %s before creation even without a map service",
+    async (direction) => {
+      const { service, auditNotificationService } =
+        createOwnedMobilityService();
+      const command = {
+        ...airportRouteBookingCommand(
+          "dropoff",
+          AIRPORT_ROUTE_SIM_HOME,
+          AIRPORT_ROUTE_SIM_AIRPORT,
+        ),
+        direction,
+      };
+      await expect(
+        Promise.resolve().then(() =>
+          service.createTenantBooking(command as never, "tenant-demo-001"),
+        ),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        response: { error: { details: { field: "direction" } } },
+      });
+      expect(service.listOrders()).toEqual([]);
+      expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps direction optional for non-airport bookings", async () => {
+    const { service } = createOwnedMobilityService();
+    const command = airportRouteBookingCommand(
+      "dropoff",
+      AIRPORT_ROUTE_SIM_HOME,
+      AIRPORT_ROUTE_SIM_AIRPORT,
+    );
+    Reflect.deleteProperty(command, "direction");
+    const booking = await service.createTenantBooking(
+      { ...command, businessDispatchSubtype: "enterprise_dispatch" },
+      "tenant-demo-001",
+    );
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+  });
+
+  it("rejects a real direction change against the original airport endpoint authority and leaves the old order atomic", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service, auditNotificationService } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    const traceBefore = service.listDispatchTrace(booking.orderId);
+    auditNotificationService.recordAuditLog.mockClear();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          direction: "dropoff",
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "AIRPORT_DROPOFF_REQUIRED" });
+    expect(service.getOrder(booking.orderId)).toEqual(before);
+    expect(service.listDispatchTrace(booking.orderId)).toEqual(traceBefore);
+    expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates a real route change and retains the old spatial snapshot and audit lineage", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+      direction: "dropoff",
+      pickup: { address: "SIM city stop", ...AIRPORT_ROUTE_SIM_HOME },
+      dropoff: { address: "SIM airport stop", ...AIRPORT_ROUTE_SIM_AIRPORT },
+    });
+    const after = service.getOrder(booking.orderId);
+    expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+    expect(after.spatialAudit?.snapshotId).not.toBe(
+      before.spatialAudit?.snapshotId,
+    );
+    expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+      before.spatialAudit,
+    );
+    expect(after.spatialAudit?.stops).toMatchObject([
+      { kind: "pickup", location: AIRPORT_ROUTE_SIM_HOME },
+      { kind: "dropoff", location: AIRPORT_ROUTE_SIM_AIRPORT },
+    ]);
+    expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+      "serviceable",
+    );
+    // Returned lineage must not alias the authoritative historical record.
+    after.spatialAudit!.previousSnapshots![0]!.reasonCodes.push(
+      "MUTATED_HISTORY",
+    );
+    expect(
+      service.getOrder(booking.orderId).spatialAudit?.previousSnapshots?.[0]
+        ?.reasonCodes,
+    ).not.toContain("MUTATED_HISTORY");
+  });
+
+  it("does not reinterpret a notes-only legacy update or identical resent normalized stops", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    const snapshot = structuredClone(stored.spatialAudit);
+    const evaluate = vi.spyOn(areas, "evaluateAirportTransferRoute");
+    const updated = await service.updateTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      {
+        notes: "legacy notes remain legal",
+        pickup: { ...stored.pickup, address: `  ${stored.pickup.address}  ` },
+        dropoff: { ...stored.dropoff },
+      },
+    );
+    expect(updated.notes).toBe("legacy notes remain legal");
+    expect(updated.direction).toBeNull();
+    expect(service.getOrder(booking.orderId).spatialAudit).toEqual(snapshot);
+    expect(evaluate).not.toHaveBeenCalled();
+    const gate = service
+      .getOrder(booking.orderId)
+      .complianceGates?.find(
+        (candidate) => candidate.gateType === "service_area",
+      );
+    expect(gate).toMatchObject({
+      state: "blocked",
+      overrideAllowed: false,
+      overrideActors: [],
+      missingItems: ["airport_transfer_direction"],
+    });
+    expect(gate?.impacts).toContainEqual(
+      expect.objectContaining({ stage: "dispatch", effect: "blocked" }),
+    );
+    expect(() =>
+      service.dispatchOrder(booking.orderId, { mode: "auto" }),
+    ).toThrowError(ApiRequestError);
+  });
+
+  it("reads a directionless persisted airport order without a snapshot and requires declared intent before route changes", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    stored.spatialAudit = null;
+    expect(() => service.getOrder(booking.orderId)).not.toThrow();
+    expect(() =>
+      service.getTenantBooking("tenant-demo-001", booking.bookingId),
+    ).not.toThrow();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          dropoff: {
+            address: "different city stop",
+            ...AIRPORT_ROUTE_SIM_OTHER_CITY,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      response: { error: { details: { field: "direction" } } },
+    });
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+    const cancelled = await service.cancelTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      { reason: "legacy normal cancellation" },
+    );
+    expect(cancelled.status).toBe("cancelled");
+  });
+});
+
+describe("airport route updates use the current effective-window clock", () => {
+  it("rejects a changed route after the formerly valid airport identity expires", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveUntil: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      vi.setSystemTime(new Date("2030-01-01T02:00:00.000Z"));
+      await expect(
+        Promise.resolve().then(() =>
+          service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+            pickup: {
+              address: "SIM changed city pickup",
+              lat: 25.034,
+              lng: 121.565,
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "AIRPORT_REFERENCE_NOT_CONFIGURED" });
+      expect(service.getOrder(booking.orderId)).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("accepts explicitly resolved stops against an airport identity newly effective at update time", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveFrom: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          pickup: { address: "SIM unresolved city" },
+          dropoff: { address: "SIM unresolved airport" },
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      const evaluationAt = "2030-01-01T02:00:00.000Z";
+      vi.setSystemTime(new Date(evaluationAt));
+      await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+        pickup: { address: "SIM resolved city", ...AIRPORT_ROUTE_SIM_HOME },
+        dropoff: {
+          address: "SIM resolved airport",
+          ...AIRPORT_ROUTE_SIM_AIRPORT,
+        },
+      });
+      const after = service.getOrder(booking.orderId);
+      expect(after.createdAt).toBe(before.createdAt);
+      expect(after.spatialAudit?.capturedAt).toBe(evaluationAt);
+      expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+      expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+        "serviceable",
+      );
+      expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+        before.spatialAudit,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

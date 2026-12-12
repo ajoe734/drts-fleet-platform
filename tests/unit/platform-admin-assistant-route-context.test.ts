@@ -27,11 +27,12 @@ import type {
 import type { PlatformAdminAssistantPageBridge } from "../../apps/platform-admin-web/components/assistant/route-context";
 
 describe("Platform Admin route registry", () => {
-  it("registers exactly the 37 current platform-admin routes", () => {
+  it("registers exactly the 38 current platform-admin routes", () => {
     // 23 existing platform-admin routes plus 9 sandbox compliance /
-    // investigation surfaces, 3 P5 back-office surfaces, and 2 supply-review routes.
-    expect(PLATFORM_ADMIN_ROUTES).toHaveLength(37);
-    expect(new Set(PLATFORM_ADMIN_ROUTE_KEYS).size).toBe(37);
+    // investigation surfaces, 3 P5 back-office surfaces, 2 supply-review routes,
+    // and 1 voice-governance surface.
+    expect(PLATFORM_ADMIN_ROUTES).toHaveLength(38);
+    expect(new Set(PLATFORM_ADMIN_ROUTE_KEYS).size).toBe(38);
   });
 
   it("has a unique, valid descriptor per route key", () => {
@@ -203,6 +204,25 @@ describe("acceptance-named routes", () => {
     expect(ctx.routeKey).toBe("feature-flags");
     expect(ctx.warnings.map((w) => w.code)).toContain(
       "platform_write_authority",
+    );
+  });
+
+  it("/voice-governance → manual tier, governance tabs, and write/legal-hold warnings", () => {
+    const ctx = buildRouteContext("/voice-governance");
+    expect(ctx.routeKey).toBe("voice-governance");
+    expect(ctx.refreshTier).toBe("manual");
+    expect(ctx.activeTab).toBe("kill-switches");
+    expect(ctx.availableTabs).toEqual([
+      "kill-switches",
+      "knowledge",
+      "lines",
+      "retention",
+    ]);
+    expect(ctx.warnings.map((w) => w.code)).toContain(
+      "platform_write_authority",
+    );
+    expect(ctx.warnings.map((w) => w.code)).toContain(
+      "legal_hold_evidence_governance",
     );
   });
 });

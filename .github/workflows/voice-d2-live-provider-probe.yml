@@ -1,0 +1,436 @@
+name: Voice D2 Live Provider Probe (VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211)
+
+# Manual workflow_dispatch only. Never triggers on push or schedule, and never
+# modifies deploy-dev.yml, existing Cloud Run services, or production data.
+# Synthetic loopback audio validates transport/scheduler/composition behavior
+# only and NEVER satisfies F14 human audio strata or live PSTN acceptance.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: "Full 40-character lowercase hex candidate commit SHA to verify"
+        required: true
+        type: string
+      cases:
+        description: "Comma-separated allowlist subset of the 8 VCS-INTEGRATION-001 cases"
+        required: false
+        default: "VA-R01,VA-R03,VA-R05,VA-R06,VA-A01,VA-A02,VA-A04,VA-A05"
+        type: string
+      dry_run:
+        description: "true = validate config/IAM/schema/image/Job round-trip with 0 provider sessions; false = live synthetic provider run (<= US$5 worst-case cap)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: voice-d2-live-provider-probe
+  cancel-in-progress: false
+
+env:
+  DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+  DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+  DEV_GCP_CLOUDSQL_INSTANCE: ${{ vars.DEV_GCP_CLOUDSQL_INSTANCE }}
+  DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
+  DEV_GCP_RUNTIME_SERVICE_ACCOUNT_SECRET: ${{ secrets.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
+  DEV_WIF_PROVIDER: ${{ secrets.DEV_WIF_PROVIDER }}
+  DEV_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+  DEV_ARTIFACT_PROJECT_ID: ${{ vars.DEV_ARTIFACT_PROJECT_ID }}
+  DEV_ARTIFACT_REGION: ${{ vars.DEV_ARTIFACT_REGION }}
+  DEV_ARTIFACT_REPOSITORY: ${{ vars.DEV_ARTIFACT_REPOSITORY }}
+  DEV_SECRET_PREFIX: ${{ vars.DEV_SECRET_PREFIX }}
+  DEV_GCP_API_SERVICE: ${{ vars.DEV_GCP_API_SERVICE }}
+  DEV_VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER }}
+  VOICE_D2_SYNTHETIC_DNIS: ${{ vars.VOICE_D2_SYNTHETIC_DNIS }}
+  VOICE_PBX_CARRIER_ENDPOINT_NAME: ${{ vars.VOICE_PBX_CARRIER_ENDPOINT_NAME }}
+  VOICE_PBX_STASIS_APP_NAME: ${{ vars.VOICE_PBX_STASIS_APP_NAME }}
+
+jobs:
+  voice-d2-probe:
+    name: Hosted D2 Live Provider Probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: dev
+
+    steps:
+      - name: Checkout harness tool ref
+        uses: actions/checkout@v4
+        with:
+          path: _harness
+          fetch-depth: 1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Mask sensitive principals and validate dispatch inputs
+        id: inputs
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CASES: ${{ inputs.cases }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          # Mask principals and optional sensitive fixture values before invoking node/gcloud.
+          for sensitive_val in \
+            "${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR:-}" \
+            "${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_SECRET:-}" \
+            "${DEV_WIF_SERVICE_ACCOUNT:-}" \
+            "${DEV_WIF_PROVIDER:-}" \
+            "${VOICE_D2_SYNTHETIC_DNIS:-}"; do
+            if [[ -n "$sensitive_val" ]]; then
+              printf '::add-mask::%s\n' "$sensitive_val"
+            fi
+          done
+
+          validated_json="$(node _harness/tools/voice-d2-live-provider/offline-contract.mjs)"
+          candidate_sha="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.candidate_sha);')"
+          cases_csv="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.cases.join(","));')"
+          dry_run_str="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(d.dry_run));')"
+          tool_sha="$(git -C _harness rev-parse HEAD)"
+
+          {
+            echo "candidate_sha=${candidate_sha}"
+            echo "cases=${cases_csv}"
+            echo "dry_run=${dry_run_str}"
+            echo "tool_sha=${tool_sha}"
+            echo "job_name=voice-d2-probe-${GITHUB_RUN_ID}"
+            echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout immutable candidate SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.candidate_sha }}
+          path: candidate
+          fetch-depth: 1
+
+      - name: Verify candidate checkout SHA and resolve dev target
+        id: target
+        run: |
+          set -euo pipefail
+
+          actual_sha="$(git -C candidate rev-parse HEAD)"
+          if [[ "$actual_sha" != "${{ steps.inputs.outputs.candidate_sha }}" ]]; then
+            echo "::error::Checked-out candidate SHA mismatch."
+            exit 1
+          fi
+
+          project_id="${DEV_GCP_PROJECT_ID:-}"
+          region="${DEV_GCP_REGION:-}"
+          cloudsql="${DEV_GCP_CLOUDSQL_INSTANCE:-}"
+          runtime_sa="${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR:-${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_SECRET:-}}"
+          deployer_sa="${DEV_WIF_SERVICE_ACCOUNT:-}"
+          artifact_project="${DEV_ARTIFACT_PROJECT_ID:-$project_id}"
+          artifact_region="${DEV_ARTIFACT_REGION:-$region}"
+          artifact_repo="${DEV_ARTIFACT_REPOSITORY:-drts}"
+          secret_prefix="${DEV_SECRET_PREFIX:-drts-dev}"
+          api_service="${DEV_GCP_API_SERVICE:-drts-dev-api}"
+
+          if [[ -n "$runtime_sa" ]]; then printf '::add-mask::%s\n' "$runtime_sa"; fi
+          if [[ -n "$deployer_sa" ]]; then printf '::add-mask::%s\n' "$deployer_sa"; fi
+
+          if [[ -z "$project_id" || "$project_id" == "nodal-alloy-503700-s3" ]]; then
+            echo "::error::Refusing missing or suspended historical GCP project."
+            exit 1
+          fi
+          if [[ -z "$region" || -z "$runtime_sa" || -z "$deployer_sa" || -z "${DEV_WIF_PROVIDER:-}" ]]; then
+            echo "::error::Missing required DEV_GCP_* or DEV_WIF_* configuration."
+            exit 1
+          fi
+          if [[ "$runtime_sa" == "$deployer_sa" ]]; then
+            echo "::error::Cloud Run runtime SA must not equal GitHub deployer SA."
+            exit 1
+          fi
+
+          deployer_sha="$(PRINCIPAL_VALUE="$deployer_sa" node _harness/tools/voice-d2-live-provider/cli.mjs hash-principal)"
+          runtime_sha="$(PRINCIPAL_VALUE="$runtime_sa" node _harness/tools/voice-d2-live-provider/cli.mjs hash-principal)"
+
+          {
+            echo "project_id=${project_id}"
+            echo "region=${region}"
+            echo "cloudsql=${cloudsql}"
+            echo "runtime_sa=${runtime_sa}"
+            echo "registry=${artifact_region}-docker.pkg.dev/${artifact_project}/${artifact_repo}"
+            echo "secret_prefix=${secret_prefix}"
+            echo "api_service=${api_service}"
+            echo "deployer_principal_sha256=${deployer_sha}"
+            echo "runtime_principal_sha256=${runtime_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run offline budget reservation and static candidate inspection
+        id: preflight
+        env:
+          CANDIDATE_SHA: ${{ steps.inputs.outputs.candidate_sha }}
+          CASES: ${{ steps.inputs.outputs.cases }}
+          DRY_RUN: ${{ steps.inputs.outputs.dry_run }}
+          DEV_GCP_PROJECT_ID: ${{ steps.target.outputs.project_id }}
+          DEV_GCP_REGION: ${{ steps.target.outputs.region }}
+          D2_CANDIDATE_ROOT: candidate
+          VOICE_NATIVE_PROVIDER: ${{ env.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
+          D2_PREFLIGHT_OUT: .artifacts/preflight.json
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts
+          set +e
+          node _harness/tools/voice-d2-live-provider/cli.mjs preflight
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=budget_unverified" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to GCP via existing dev WIF
+        if: steps.preflight.outputs.ok == 'true'
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ steps.target.outputs.project_id }}
+
+      - name: Set up Cloud SDK
+        if: steps.preflight.outputs.ok == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ steps.target.outputs.project_id }}
+
+      - name: Check GCP IAM and service prerequisites (read-only; never grants IAM)
+        if: steps.preflight.outputs.ok == 'true'
+        id: iam_check
+        run: |
+          set -euo pipefail
+          project_id="${{ steps.target.outputs.project_id }}"
+          region="${{ steps.target.outputs.region }}"
+          api_service="${{ steps.target.outputs.api_service }}"
+          missing=()
+
+          # Verify Cloud Run Job list permission (proxy for Cloud Run Admin / Jobs access).
+          if ! gcloud run jobs list --project "$project_id" --region "$region" --limit 1 >/dev/null 2>&1; then
+            missing+=("deployer_missing_cloud_run_jobs_permission")
+          fi
+
+          # Resolve existing dev API URL (read-only).
+          api_url="$(gcloud run services describe "$api_service" --project "$project_id" --region "$region" --format='value(status.url)' 2>/dev/null || true)"
+          if [[ -z "$api_url" ]]; then
+            missing+=("deployer_missing_cloud_run_service_read_or_api_absent")
+          fi
+
+          # Check Vertex AI API enablement.
+          vertex_enabled="false"
+          if gcloud services list --enabled --project "$project_id" --filter="config.name:aiplatform.googleapis.com" --format="value(config.name)" 2>/dev/null | grep -qx "aiplatform.googleapis.com"; then
+            vertex_enabled="true"
+          elif [[ "${{ steps.inputs.outputs.dry_run }}" != "true" ]]; then
+            missing+=("vertex_ai_api_not_enabled")
+          fi
+
+          # Resolve optional voice-media-worker secret mounts via existing metadata-only helper.
+          secret_mounts=""
+          if [[ -x candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh ]]; then
+            mount_out="$(candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh "${{ steps.target.outputs.secret_prefix }}" "$project_id" || true)"
+            secret_mounts="$(printf '%s\n' "$mount_out" | awk -F= '/^secret_mounts=/{print $2}')"
+          fi
+
+          missing_csv="$(IFS=,; echo "${missing[*]:-}")"
+          {
+            echo "api_url=${api_url}"
+            echo "vertex_enabled=${vertex_enabled}"
+            echo "secret_mounts=${secret_mounts}"
+            echo "missing_permissions=${missing_csv}"
+            if [[ -z "$missing_csv" ]]; then
+              echo "ok=true"
+            else
+              echo "ok=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure Docker for Artifact Registry
+        if: steps.preflight.outputs.ok == 'true' && steps.iam_check.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          host="$(echo "${{ steps.target.outputs.registry }}" | cut -d/ -f1)"
+          gcloud auth configure-docker "$host" --quiet
+
+      - name: Set up Docker Buildx
+        if: steps.preflight.outputs.ok == 'true' && steps.iam_check.outputs.ok == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push candidate D2 harness image on GitHub runner (no Cloud Build)
+        if: steps.preflight.outputs.ok == 'true' && steps.iam_check.outputs.ok == 'true'
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: candidate
+          file: _harness/tools/voice-d2-live-provider/probe.Containerfile
+          build-contexts: |
+            harness=_harness/tools/voice-d2-live-provider
+            fixtures=candidate/tests/fixtures/voice-customer-service
+          push: true
+          tags: |
+            ${{ steps.target.outputs.registry }}/voice-d2-live-provider-harness:${{ steps.inputs.outputs.candidate_sha }}-${{ github.run_id }}
+          cache-from: type=gha,scope=voice-d2-live-provider-harness
+          cache-to: type=gha,scope=voice-d2-live-provider-harness,mode=min
+
+      - name: Deploy and execute ephemeral Cloud Run Job
+        if: steps.preflight.outputs.ok == 'true' && steps.iam_check.outputs.ok == 'true'
+        id: run_job
+        env:
+          RUNTIME_SA: ${{ steps.target.outputs.runtime_sa }}
+          VOICE_D2_SYNTHETIC_DNIS_VAL: ${{ env.VOICE_D2_SYNTHETIC_DNIS }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUNTIME_SA:-}" ]]; then printf '::add-mask::%s\n' "$RUNTIME_SA"; fi
+          if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then printf '::add-mask::%s\n' "$VOICE_D2_SYNTHETIC_DNIS_VAL"; fi
+
+          project_id="${{ steps.target.outputs.project_id }}"
+          region="${{ steps.target.outputs.region }}"
+          job_name="${{ steps.inputs.outputs.job_name }}"
+          image_ref="${{ steps.target.outputs.registry }}/voice-d2-live-provider-harness@${{ steps.build.outputs.digest }}"
+          secret_mounts="${{ steps.iam_check.outputs.secret_mounts }}"
+          api_url="${{ steps.iam_check.outputs.api_url }}"
+          cloudsql="${{ steps.target.outputs.cloudsql }}"
+
+          env_vars="^@^NODE_ENV=production@DRTS_ENV=development@CANDIDATE_SHA=${{ steps.inputs.outputs.candidate_sha }}@TOOL_SHA=${{ steps.inputs.outputs.tool_sha }}@CASES=${{ steps.inputs.outputs.cases }}@DRY_RUN=${{ steps.inputs.outputs.dry_run }}@IMAGE_DIGEST=${{ steps.build.outputs.digest }}@GITHUB_RUN_ID=${{ github.run_id }}@GITHUB_RUN_URL=${{ steps.inputs.outputs.run_url }}@DEV_GCP_PROJECT_ID=${project_id}@DEV_GCP_REGION=${region}@VOICE_API_BASE_URL=${api_url}@VOICE_API_WORKLOAD_AUDIENCE=${api_url}@VOICE_NATIVE_PROVIDER=${DEV_VOICE_NATIVE_PROVIDER:-gemini_live}@VOICE_NATIVE_GEMINI_PROJECT=${project_id}@VOICE_NATIVE_GEMINI_LOCATION=${region}@VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-2.5-flash-native-audio@VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN=true"
+          if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then
+            env_vars="${env_vars}@VOICE_D2_SYNTHETIC_DNIS=${VOICE_D2_SYNTHETIC_DNIS_VAL}"
+          fi
+          if [[ -n "${VOICE_PBX_CARRIER_ENDPOINT_NAME:-}" ]]; then
+            env_vars="${env_vars}@VOICE_PBX_CARRIER_ENDPOINT_NAME=${VOICE_PBX_CARRIER_ENDPOINT_NAME}"
+          fi
+          if [[ -n "${VOICE_PBX_STASIS_APP_NAME:-}" ]]; then
+            env_vars="${env_vars}@VOICE_PBX_STASIS_APP_NAME=${VOICE_PBX_STASIS_APP_NAME}"
+          fi
+
+          extra_flags=()
+          if [[ -n "$secret_mounts" ]]; then
+            extra_flags+=(--set-secrets "$secret_mounts")
+          fi
+          if [[ -n "$cloudsql" ]]; then
+            extra_flags+=(--set-cloudsql-instances "$cloudsql")
+          fi
+
+          set +e
+          gcloud run jobs deploy "$job_name" \
+            --project "$project_id" \
+            --region "$region" \
+            --image "$image_ref" \
+            --service-account "$RUNTIME_SA" \
+            --cpu 1 \
+            --memory 1Gi \
+            --tasks 1 \
+            --max-retries 0 \
+            --task-timeout 900 \
+            --set-env-vars "$env_vars" \
+            "${extra_flags[@]}" \
+            --quiet
+          deploy_rc=$?
+          set -e
+          if [[ $deploy_rc -ne 0 ]]; then
+            echo "status=deploy_failed" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=missing_iam" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          execution="$(gcloud run jobs execute "$job_name" --project "$project_id" --region "$region" --async --format='value(metadata.name)')"
+          echo "execution=${execution}" >> "$GITHUB_OUTPUT"
+
+          for _ in $(seq 1 90); do
+            state="$(gcloud run jobs executions describe "$execution" --project "$project_id" --region "$region" --format=json \
+              | node -e 'const s=(JSON.parse(require("fs").readFileSync(0,"utf8")).status)||{}; console.log((Number(s.failedCount)||0)>0?"failed":(Number(s.succeededCount)||0)>0?"succeeded":"running");')"
+            if [[ "$state" == "succeeded" || "$state" == "failed" ]]; then
+              echo "status=${state}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "status=timeout" >> "$GITHUB_OUTPUT"
+
+      - name: Collect sanitized Job bundle (strictly allowlisted channel; no raw Cloud Logging download)
+        if: always() && steps.inputs.outcome == 'success'
+        id: collect
+        env:
+          CANDIDATE_SHA: ${{ steps.inputs.outputs.candidate_sha }}
+          CASES: ${{ steps.inputs.outputs.cases }}
+          DRY_RUN: ${{ steps.inputs.outputs.dry_run }}
+          TOOL_SHA: ${{ steps.inputs.outputs.tool_sha }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest || 'not_built' }}
+          GITHUB_RUN_URL: ${{ steps.inputs.outputs.run_url }}
+          D2_JOB_NAME: ${{ steps.inputs.outputs.job_name }}
+          D2_JOB_EXECUTION: ${{ steps.run_job.outputs.execution || 'not_executed' }}
+          DEV_GCP_PROJECT_ID: ${{ steps.target.outputs.project_id }}
+          DEV_GCP_REGION: ${{ steps.target.outputs.region }}
+          D2_CANDIDATE_ROOT: candidate
+          D2_ARTIFACT_DIR: .artifacts/voice-d2
+          D2_JOB_BUNDLE_PATH: .artifacts/job-sanitized-bundle.json
+          D2_DEPLOYER_PRINCIPAL_SHA256: ${{ steps.target.outputs.deployer_principal_sha256 }}
+          D2_RUNTIME_PRINCIPAL_SHA256: ${{ steps.target.outputs.runtime_principal_sha256 }}
+          D2_MISSING_PERMISSIONS: ${{ steps.iam_check.outputs.missing_permissions }}
+          D2_BLOCKER_REASON: ${{ steps.preflight.outputs.blocker_reason || steps.run_job.outputs.blocker_reason || (steps.iam_check.outputs.ok == 'false' && 'missing_iam') || (steps.inputs.outputs.dry_run == 'true' && 'dry_run') || 'no_hosted_evidence' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/voice-d2
+
+          if [[ -n "${{ steps.run_job.outputs.execution }}" ]]; then
+            for _ in $(seq 1 12); do
+              payload="$(gcloud logging read \
+                "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${D2_JOB_NAME}\" AND labels.\"run.googleapis.com/execution_name\"=\"${D2_JOB_EXECUTION}\" AND jsonPayload.d2_harness_channel=\"sanitized_bundle\"" \
+                --project "$DEV_GCP_PROJECT_ID" --limit 1 --format=json 2>/dev/null \
+                | node -e 'const e=JSON.parse(require("fs").readFileSync(0,"utf8")||"[]"); if(e[0]&&e[0].jsonPayload){process.stdout.write(JSON.stringify(e[0].jsonPayload));}' || true)"
+              if [[ -n "$payload" ]]; then
+                printf '%s\n' "$payload" > "$D2_JOB_BUNDLE_PATH"
+                break
+              fi
+              sleep 5
+            done
+          fi
+
+          node _harness/tools/voice-d2-live-provider/cli.mjs collect
+
+      - name: Upload verified D2 artifact bundle (7-day retention)
+        if: always() && steps.inputs.outcome == 'success' && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-d2-${{ steps.inputs.outputs.candidate_sha }}-${{ github.run_id }}
+          path: |
+            .artifacts/voice-d2/manifest.json
+            .artifacts/voice-d2/case-results.json
+            .artifacts/voice-d2/cohort-report.json
+            .artifacts/voice-d2/timeline.json
+            .artifacts/voice-d2/caller-matrix.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Cancel active execution and delete ephemeral Cloud Run Job
+        if: always() && steps.auth.outcome == 'success' && steps.target.outputs.project_id != ''
+        run: |
+          set -euo pipefail
+          project_id="${{ steps.target.outputs.project_id }}"
+          region="${{ steps.target.outputs.region }}"
+          job_name="${{ steps.inputs.outputs.job_name }}"
+          execution="${{ steps.run_job.outputs.execution || '' }}"
+
+          if [[ -n "$execution" ]]; then
+            gcloud run jobs executions cancel "$execution" \
+              --project "$project_id" \
+              --region "$region" \
+              --quiet >/dev/null 2>&1 || true
+          fi
+          if gcloud run jobs describe "$job_name" --project "$project_id" --region "$region" >/dev/null 2>&1; then
+            gcloud run jobs delete "$job_name" \
+              --project "$project_id" \
+              --region "$region" \
+              --quiet
+          fi

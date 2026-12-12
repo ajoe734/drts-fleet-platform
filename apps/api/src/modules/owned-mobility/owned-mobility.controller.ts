@@ -437,6 +437,30 @@ export class OwnedMobilityController {
     );
   }
 
+  @Post("partner/bookings/:bookingId/cancel")
+  @RequireRealms("partner")
+  @RequireScopes("partner:book")
+  async cancelPartnerBooking(
+    @Param("bookingId") bookingId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
+  ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelPartnerBooking(
+        this.requireTenantId(tenantId),
+        bookingId,
+        command,
+        identity,
+        requestId,
+        idempotencyKey,
+      ),
+      requestId,
+    );
+  }
+
   @Get("partner/orders/:orderId")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async getPartnerOrder(

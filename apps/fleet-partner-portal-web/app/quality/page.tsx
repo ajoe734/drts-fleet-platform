@@ -1,4 +1,9 @@
-import { CanvasCard, CanvasKPI, CanvasPageHeader } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  CanvasCard,
+  CanvasKPI,
+  CanvasPageHeader,
+} from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { loadQuality } from "@/lib/fleet-portal-data.server";
 import { DataSourceNotice } from "@/lib/fleet-portal-ui";
@@ -10,7 +15,7 @@ export const dynamic = "force-dynamic";
 export default async function FleetQualityPage() {
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const { metrics, source } = await loadQuality();
+  const { metrics, source, error } = await loadQuality();
 
   return (
     <>
@@ -27,11 +32,22 @@ export default async function FleetQualityPage() {
           gap: 16,
         }}
       >
-        <DataSourceNotice
-          theme={theme}
-          source={source}
-          body={t("data.fixtureNotice", locale)}
-        />
+        {error ? (
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("shell.api.down", locale)}
+            body={error}
+          />
+        ) : null}
+        {!error && source === "fallback" ? (
+          <DataSourceNotice
+            theme={theme}
+            source={source}
+            body={t("data.fixtureNotice", locale)}
+          />
+        ) : null}
         <div
           style={{
             display: "grid",

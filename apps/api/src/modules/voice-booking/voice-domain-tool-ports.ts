@@ -19,6 +19,7 @@ import {
   type ConversationalLocationTaskState,
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
+import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -52,6 +53,7 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
+import { readFinalizedCallRecording } from "./voice-recording-context";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
@@ -2401,45 +2403,89 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         validatedAt: nowIso,
         validUntil: proposal.expiresAt,
       };
+      const finalizedRecording =
+        tx && typeof tx.query === "function"
+          ? await readFinalizedCallRecording(tx, callId)
+          : null;
+      const boundRecording =
+        finalizedRecording &&
+        finalizedRecording.recordingId.trim().length > 0 &&
+        finalizedRecording.recordingEvidenceRef.trim().length > 0
+          ? {
+              recordingId: finalizedRecording.recordingId.trim(),
+              recordingEvidenceRef:
+                finalizedRecording.recordingEvidenceRef.trim(),
+            }
+          : null;
+      const confirmationMetadata = {
+        brandId,
+        resourceScopeId: context.claims.resourceScopeId,
+        customerConfirmationId: confirmationId,
+        bookingActor: {
+          type: "voice_agent" as const,
+          voiceSessionId: sid,
+          principalId: context.claims.servicePrincipalId,
+        },
+      };
+      const order: OwnedOrderRecord &
+        typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
+        ...newVoiceOrderDefaults(),
+        ...confirmationMetadata,
+        orderId,
+        orderNo: `VOICE-${orderId}`,
+        orderDomain: "owned",
+        orderSource: "phone",
+        serviceBucket: "standard_taxi",
+        dispatchSemantics: isScheduled ? "reservation" : "realtime",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: qualification.serviceProductCode,
+        timingMode: timing.mode,
+        reservationWindowStart,
+        reservationWindowEnd,
+        operatingAuthorizationId: null,
+        callId,
+        voiceIntentId: proposal.intentId,
+        aggregateVersion: 1,
+        recordingId: boundRecording?.recordingId ?? null,
+        ...(boundRecording
+          ? { recordingEvidenceRef: boundRecording.recordingEvidenceRef }
+          : {}),
+        pickup: pickupLoc.address,
+        dropoff: dropoffLoc.address,
+        passenger: requirements.passengerContact,
+        luggageCount: requirements.luggageCount,
+        notes:
+          typeof payload.passengerInstructions === "string"
+            ? payload.passengerInstructions
+            : typeof payload.pickupNotes === "string"
+              ? payload.pickupNotes
+              : null,
+        bookingQualification: qualification,
+        bookingRequirements: requirements,
+        complianceFlags: [
+          boundRecording ? "recording_bound" : "recording_pending",
+        ],
+        status: "created",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
       let created: OwnedOrderRecord;
+      let finalizeCreation: (() => Promise<void>) | undefined;
       try {
-        created = await this.domain.ownedMobility.createVoiceOrder(
-          {
-            orderId,
-            orderNo: `VOICE-${orderId}`,
-            orderDomain: "owned",
-            orderSource: "phone",
-            serviceBucket: "standard_taxi",
-            dispatchSemantics: isScheduled ? "reservation" : "realtime",
-            businessDispatchSubtype: null,
-            runtimeProfileCode: "ordinary_taxi",
-            serviceProductCode: qualification.serviceProductCode,
-            timingMode: timing.mode,
-            reservationWindowStart,
-            reservationWindowEnd,
-            operatingAuthorizationId: null,
-            brandId,
-            callId,
-            voiceIntentId: proposal.intentId,
-            customerConfirmationId: confirmationId,
-            bookingActor: {
-              type: "voice_agent",
-              voiceSessionId: sid,
-              principalId: context.claims.servicePrincipalId,
-            },
-            pickup: pickupLoc.address,
-            dropoff: dropoffLoc.address,
-            passenger: requirements.passengerContact,
-            luggageCount: requirements.luggageCount,
-            bookingQualification: qualification,
-            bookingRequirements: requirements,
-            status: "created",
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          } as unknown as OwnedOrderRecord,
+        const result = await this.domain.ownedMobility.createVoiceOrder(
+          order,
           "voice-domain-tool-ports:create_booking",
           tx,
         );
+        // As with cancellation, an outer transaction returns staged work;
+        // standalone calls and existing test doubles return the order itself.
+        if ("order" in result) {
+          created = result.order;
+          finalizeCreation = result.finalize;
+        } else {
+          created = result;
+        }
       } catch (err) {
         // Another writer already committed an order for this exact
         // voiceIntentId/callId (SD §7.2/§7.5 unique constraints) -- most
@@ -2546,6 +2592,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return {
         ok: true,
         resourceVersion: String(created.aggregateVersion ?? 1),
+        ...(finalizeCreation ? { finalize: finalizeCreation } : {}),
         data: {
           effect: "create_booking",
           booking_ref: created.orderId,
@@ -2615,8 +2662,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         };
       }
       let updated: OwnedOrderRecord;
+      let finalizeChange: (() => Promise<void>) | undefined;
       try {
-        updated = await this.domain.ownedMobility.commitVoiceOrderMutation(
+        const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
           "voice-domain-tool-ports:change_booking",
           (current, currentVersion) => {
@@ -2741,6 +2789,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           },
           tx,
         );
+        if ("order" in result) {
+          updated = result.order;
+          finalizeChange = result.finalize;
+        } else {
+          updated = result;
+        }
       } catch (err) {
         if (err instanceof ApiRequestError) {
           return {
@@ -2778,6 +2832,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceVersion: String(
           updated.aggregateVersion ?? expectedVersion + 1,
         ),
+        ...(finalizeChange ? { finalize: finalizeChange } : {}),
         data: {
           effect: "change_booking",
           booking_ref: bookingRef,

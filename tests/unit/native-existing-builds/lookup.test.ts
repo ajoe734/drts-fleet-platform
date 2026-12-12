@@ -385,31 +385,42 @@ with zipfile.ZipFile(base / "unsigned.apk", "w", zipfile.ZIP_DEFLATED) as z:
   return signedApkPath;
 }
 
+type IosFixtureOptions = {
+  profile?: Record<string, unknown>;
+  signed?: Record<string, unknown>;
+  corruptSignature?: boolean;
+};
+
 function createSignedIosIpa(
   tempDir: string,
   bundleId = "com.cctechsupport.drts.driver",
+  options: IosFixtureOptions = {},
+  fixtureSignerDir = tempDir,
 ): string {
   const signedIpaPath = path.join(tempDir, "signed-driver.ipa");
   execFileSync(
     "python3",
     [
       "-c",
-      `import hashlib, pathlib, plistlib, struct, subprocess, sys, zipfile
+      `import hashlib, json, pathlib, plistlib, struct, subprocess, sys, zipfile
 
 base = pathlib.Path(sys.argv[1])
 bundle_id = sys.argv[2]
+options = json.loads(sys.argv[4])
 
-key_pem = base / "ios-key.pem"
-cert_pem = base / "ios-cert.pem"
-cert_der = base / "ios-cert.der"
-subprocess.run([
-    "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
-    "-keyout", str(key_pem), "-out", str(cert_pem), "-days", "365",
-    "-subj", "/C=US/O=Shangchih Tsai/OU=2DACZBWJCS/CN=Apple Distribution: Shangchih Tsai (2DACZBWJCS)"
-], check=True, capture_output=True)
-subprocess.run([
-    "openssl", "x509", "-in", str(cert_pem), "-outform", "DER", "-out", str(cert_der)
-], check=True, capture_output=True)
+signer_dir = pathlib.Path(sys.argv[5])
+key_pem = signer_dir / "ios-key.pem"
+cert_pem = signer_dir / "ios-cert.pem"
+cert_der = signer_dir / "ios-cert.der"
+if signer_dir == base:
+    subprocess.run([
+        "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key_pem), "-out", str(cert_pem), "-days", "365",
+        "-subj", "/C=US/O=Shangchih Tsai/OU=2DACZBWJCS/CN=Apple Distribution: Shangchih Tsai (2DACZBWJCS)"
+    ], check=True, capture_output=True)
+    subprocess.run([
+        "openssl", "x509", "-in", str(cert_pem), "-outform", "DER", "-out", str(cert_der)
+    ], check=True, capture_output=True)
 
 info_obj = {
     "CFBundleIdentifier": bundle_id,
@@ -452,6 +463,7 @@ profile_obj = {
 }
 profile_plist_path = base / "profile-in.plist"
 prov_der_path = base / "embedded.mobileprovision"
+profile_obj["Entitlements"].update(options.get("profile", {}))
 profile_plist_path.write_bytes(plistlib.dumps(profile_obj))
 subprocess.run([
     "openssl", "cms", "-sign", "-binary", "-nodetach",
@@ -464,6 +476,7 @@ entitlements_obj = {
     "com.apple.developer.team-identifier": "2DACZBWJCS",
     "get-task-allow": False,
 }
+entitlements_obj.update(options.get("signed", {}))
 ent_xml = plistlib.dumps(entitlements_obj)
 ent_blob = struct.pack(">II", 0xFADE7171, 8 + len(ent_xml)) + ent_xml
 
@@ -532,7 +545,10 @@ superblob = (
     + ent_blob
     + cms_blob
 )
-macho_full = bytes(macho_header) + superblob
+macho_full = bytearray(macho_header) + superblob
+if options.get("corruptSignature"):
+    # Corrupt the synthetic detached signature after signing.
+    macho_full[-1] ^= 1
 
 with zipfile.ZipFile(sys.argv[3], "w", zipfile.ZIP_DEFLATED) as z:
     prefix = "Payload/DRTSDriverApp.app/"
@@ -545,6 +561,8 @@ with zipfile.ZipFile(sys.argv[3], "w", zipfile.ZIP_DEFLATED) as z:
       tempDir,
       bundleId,
       signedIpaPath,
+      JSON.stringify(options),
+      fixtureSignerDir,
     ],
     { stdio: "ignore" },
   );
@@ -718,6 +736,97 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
       true,
     );
     expect(ipaResult.code_directories[0].all_executable_pages_match).toBe(true);
+  }, 30000);
+
+  const domainKey = "com.apple.developer.associated-domains";
+  const links = "applinks:rider.example.test";
+  const credentials = "webcredentials:rider.example.test";
+
+  function inspectDomainFixture(options: IosFixtureOptions) {
+    // Keep generated credentials and archives isolated from the shared lookup fixture.
+    const dir = fs.mkdtempSync(path.join(suiteTempDir, "domain-case-"));
+    const ipa = createSignedIosIpa(dir, undefined, options, suiteTempDir);
+    return JSON.parse(
+      execFileSync("python3", [INSPECT_SCRIPT, "IOS", ipa], {
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    );
+  }
+
+  it.each([
+    ["wildcard string", "*"],
+    ["wildcard list", ["*"]],
+    ["explicit list", [links]],
+    ["subset of an explicit list", [credentials, links]],
+  ] as const)(
+    "accepts associated domains authorized by a %s",
+    (_, allowed) => {
+      const result = inspectDomainFixture({
+        profile: { [domainKey]: allowed },
+        signed: { [domainKey]: [links] },
+      });
+      expect(result.signature_verified).toBe(true);
+      expect(
+        result.profile_consistency.signed_entitlement_values_match_profile[
+          domainKey
+        ],
+      ).toBe(true);
+    },
+    30000,
+  );
+
+  it.each([
+    ["missing profile key", {}, [links]],
+    ["unauthorized domain", { [domainKey]: [credentials] }, [links]],
+    ["partial glob", { [domainKey]: ["applinks:rider.*"] }, [links]],
+    ["malformed profile list", { [domainKey]: ["*", 42] }, [links]],
+    ["empty signed list", { [domainKey]: "*" }, []],
+    ["signed scalar", { [domainKey]: "*" }, links],
+    ["signed wildcard", { [domainKey]: "*" }, ["*"]],
+    ["malformed signed entry", { [domainKey]: "*" }, [42]],
+    ["invalid service", { [domainKey]: "*" }, ["https://rider.example.test"]],
+    [
+      "wildcard App Clip domain",
+      { [domainKey]: "*" },
+      ["appclips:*.example.test"],
+    ],
+  ] as const)(
+    "rejects associated domains with %s",
+    (_, profile, signed) => {
+      expect(() =>
+        inspectDomainFixture({ profile, signed: { [domainKey]: signed } }),
+      ).toThrow(/entitlements do not match provisioning profile/);
+    },
+    30000,
+  );
+
+  it.each([
+    ["application-identifier", "OTHER.example.test"],
+    ["com.apple.developer.team-identifier", "OTHERTEAM"],
+    ["aps-environment", "development"],
+    ["get-task-allow", true],
+  ] as const)(
+    "still requires exact %s with a wildcard associated-domains profile",
+    (key, mismatch) => {
+      expect(() =>
+        inspectDomainFixture({
+          profile: { [domainKey]: "*" },
+          signed: { [domainKey]: [links], [key]: mismatch },
+        }),
+      ).toThrow(/entitlements do not match provisioning profile/);
+    },
+    30000,
+  );
+
+  it("rejects a damaged synthetic CMS signature even for authorized associated domains", () => {
+    expect(() =>
+      inspectDomainFixture({
+        profile: { [domainKey]: "*" },
+        signed: { [domainKey]: [links] },
+        corruptSignature: true,
+      }),
+    ).toThrow(/CMS/i);
   }, 30000);
 
   it("produces a non-confidential receipt with zero URLs when both 11/22 Driver builds finish and pass signature inspection", async () => {

@@ -275,9 +275,26 @@ export default async function FleetCaseDetailPage({
   const { caseDetail: c, timeline, attachments, source, error } = detailResult;
 
   if (!c) {
+    // An explicit read failure must show an honest error, never fall
+    // through to another case's fixture; a genuinely missing case (live API,
+    // no error) is a real 404.
+    if (error) {
+      return (
+        <div style={{ padding: 24 }}>
+          <CanvasEmptyState
+            theme={theme}
+            tone="warn"
+            title={t("cases.detailUnavailable", locale)}
+            body={t("cases.detailUnavailableBody", locale)}
+            action={<Link href="/cases">{t("cases.backToList", locale)}</Link>}
+          />
+        </div>
+      );
+    }
     notFound();
   }
-  if (source !== "live" || error || c.id !== caseId) {
+  if (source !== "live" || c.id !== caseId) {
+    // Defensive: a live response must always match the requested caseId.
     return (
       <div style={{ padding: 24 }}>
         <CanvasEmptyState
