@@ -297,6 +297,7 @@ function createRealConfirmationApiClient(
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: Record<string, unknown>;
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -336,6 +337,7 @@ function createRealConfirmationApiClient(
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: JSON.parse(String(params[10])) as Record<string, unknown>,
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -363,6 +365,9 @@ function createRealConfirmationApiClient(
         found.state = "awaiting_answer";
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
+        if (sql.includes("'armedAtInputEpoch'")) {
+          found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
+        }
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
       }
       if (
@@ -575,12 +580,14 @@ function createRealConfirmationApiClient(
         payload: { playbackSequence: number; playbackGeneration: number },
       ) => {
         markReadbackCalls.push({ confirmationId, ...payload });
-        return controller.markConfirmationReadbackCompleted(
+        // VoiceApiClient.request unwraps the controller's success envelope.
+        const { data } = await controller.markConfirmationReadbackCompleted(
           sid,
           confirmationId,
           { authorization: `Bearer ${token}` },
           payload,
         );
+        return data;
       },
     ),
   } as unknown as VoiceApiClient;

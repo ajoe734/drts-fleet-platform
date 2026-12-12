@@ -18,6 +18,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type {
   TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
@@ -910,20 +911,26 @@ describe.skipIf(!connectionString)(
       expect(presented.ok).toBe(true);
       if (!presented.ok) throw new Error("unreachable");
 
-      const armed = await confirmationSvc.markProposalReadbackCompleted({
-        voiceSessionId: f1.request.voiceSessionId,
-        confirmationId: presented.confirmationId,
-        playbackSequence: 2,
-        playbackGeneration: 1,
-      });
-      expect(armed).toBe(true);
+      const callerEvidence = await captureR03CallerEvidence(
+        f1.request.voiceSessionId,
+        presented.confirmationId,
+        async (playback) => {
+          const armed = await confirmationSvc.markProposalReadbackCompleted({
+            voiceSessionId: f1.request.voiceSessionId,
+            confirmationId: presented.confirmationId,
+            ...playback,
+          });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
 
       await expect(
         confirmationSvc.respondToProposalConfirmation({
           voiceSessionId: f1.request.voiceSessionId,
           proposalRef: bar1Proposal.proposalRef,
           decision: "confirm",
-          trustedContext: { ...bar1Ctx, sessionVersion: 3 },
+          trustedContext: { ...bar1Ctx, ...callerEvidence, sessionVersion: 3 },
           onConfirmed: async () => {
             throw new Error("simulated crash before confirmation commit");
           },

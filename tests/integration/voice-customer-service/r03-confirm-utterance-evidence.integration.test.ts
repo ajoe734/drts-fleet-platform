@@ -85,7 +85,7 @@ async function applyBaseSchemasAndMigrations(
 
 describe.skipIf(!connectionString)(
   "R03 trusted caller evidence (real PostgreSQL)",
-  { timeout: 15_000, hookTimeout: 30_000 },
+  { timeout: 15_000 },
   () => {
     const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
     const admin = new Pool({ connectionString });
@@ -154,7 +154,7 @@ describe.skipIf(!connectionString)(
         ...PRE_V0147_MIGRATIONS,
         "V0147__voice_continuous_llm_multi_task.sql",
       ]);
-    });
+    }, 30_000);
     afterEach(() => {
       for (const bridge of bridges.splice(0)) bridge.close();
     });
@@ -163,7 +163,7 @@ describe.skipIf(!connectionString)(
       if (pool) await pool.end();
       if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
       await admin.end();
-    });
+    }, 30_000);
 
     async function fixture(
       playAudio?: NativeConfirmationReadbackAudioPlayer,
