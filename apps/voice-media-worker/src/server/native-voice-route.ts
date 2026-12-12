@@ -676,19 +676,10 @@ export class NativeVoiceCallRoute {
         this.flushPendingInboundAudio();
         return;
       case "input_speech_started":
-        // R03 F02: unlike `handleInboundAudio`'s own local-VAD onset check
-        // (`!assessment.likelyEcho`), the provider's own `input_speech_started`
-        // carries no echo signal at all -- while this route's own confirmation
-        // readback audio is playing (`suppressProviderAudioForReadback`), a
-        // leaked/acoustic echo of that exact audio reaching the provider could
-        // otherwise be recorded as if it were trustworthy caller evidence.
-        // Never record (never treat as confirmation evidence) a provider
-        // speech event during that window; the turn-tracking below still runs
-        // unconditionally, since barge-in/transcript correlation is unrelated
-        // to whether this instant can arm a confirmation.
-        if (event.itemId.trim() && !this.suppressProviderAudioForReadback) {
-          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
-        }
+        // R03 F02: provider events carry no local echo assessment. Only
+        // handleInboundAudio's non-echo caller onset can supply evidence;
+        // provider arrival time cannot prove onset after readback. Keep
+        // transcript/turn correlation separate from confirmation evidence.
         this.beginProviderInputItem(event.itemId);
         return;
       case "input_speech_stopped":
@@ -696,13 +687,8 @@ export class NativeVoiceCallRoute {
           this.nativeInput.stopped = true;
         return;
       case "input_transcript":
-        if (
-          event.itemId.trim() &&
-          event.transcript.trim() &&
-          !this.suppressProviderAudioForReadback
-        ) {
-          this.recordCallerUtteranceRef(`item:${event.itemId.trim()}`);
-        }
+        // A pre-readback or echoed item's transcript can arrive after the
+        // playback window closes. It must never repopulate caller refs.
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":

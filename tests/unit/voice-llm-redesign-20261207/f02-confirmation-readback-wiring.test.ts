@@ -638,7 +638,8 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
     });
     expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
-    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records local utterance ref + provider item ref -> respond_to_confirmation succeeds!
+    // 4. Caller speaks ("好，照這樣") -> handleInboundAudio records a local
+    // non-echo utterance ref; provider events add no confirmation evidence.
     stack.recordCallerSpeech();
     route.handleInboundAudio(makeSpeechMuLawFrame());
     duplex.emit({
@@ -660,9 +661,9 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       expect(duplex.submittedResults).toHaveLength(3);
     });
     const finalRefs = capturedTrustedContexts[2]?.sourceUtteranceRefs ?? [];
-    expect(finalRefs.length).toBeGreaterThanOrEqual(2);
+    expect(finalRefs).toHaveLength(1);
     expect(finalRefs[0]).toMatch(/^utt_11111111-/);
-    expect(finalRefs).toContain("item:item_caller_yes_1");
+    expect(finalRefs).not.toContain("item:item_caller_yes_1");
     expect(duplex.submittedResults[2]?.result).toMatchObject({
       tool: "respond_to_confirmation",
       outcome: "ok",

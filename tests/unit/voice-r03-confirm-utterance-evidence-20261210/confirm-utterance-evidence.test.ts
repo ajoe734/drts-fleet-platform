@@ -643,6 +643,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     // --- Step 1: caller says something ("好") well BEFORE any confirmation
     // is even proposed -- e.g. confirming an unrelated earlier question.
     route.handleInboundAudio(makeSpeechMuLawFrame());
+    route.handleInboundAudio(new Uint8Array(160).fill(0xff));
 
     // --- Step 2: present_confirmation is proposed and its readback plays to
     // completion. The pre-existing stale utterance ref must never reach this
@@ -750,7 +751,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       expect(duplex.submittedResults).toHaveLength(3);
     });
     const finalRefs = capturedTrustedContexts[2]?.sourceUtteranceRefs ?? [];
-    expect(finalRefs).toContain("item:item_caller_yes_1");
+    expect(finalRefs).toEqual([`utt_${SESSION_ID}_2`]);
     expect(duplex.submittedResults[2]?.result).toMatchObject({
       tool: "respond_to_confirmation",
       outcome: "ok",
@@ -824,7 +825,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     bargeInRoute.close();
   });
 
-  it("never treats the provider's own unfiltered input_speech_started as confirmation evidence while this route's readback audio is playing (no echo signal on that path)", async () => {
+  it.each([
+    "pre-readback onset, delayed transcript",
+    "mid-readback onset, delayed transcript",
+    "post-readback provider-only onset",
+    "post-readback transcript without onset",
+  ])("never trusts provider evidence without local non-echo caller speech: %s", async (scenario) => {
     const stack = createRealConfirmationStack();
     const duplex = createFakeDuplexSession();
     const pbx: NativePbxAudioPort = { sendAudio: vi.fn(), flush: vi.fn() };
@@ -854,6 +860,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         playConfirmationReadback(SESSION_ID, result, signal, meta),
     });
 
+    if (scenario === "pre-readback onset, delayed transcript") {
+      duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+    }
+
     duplex.emit({
       kind: "tool_proposal",
       responseId: "resp_1",
@@ -869,16 +879,25 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     // A leaked acoustic echo of this route's OWN readback audio reaching the
     // provider while it is still playing -- the provider reports it as if
     // it were caller speech, with no echo signal attached at all.
-    duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+    if (scenario === "mid-readback onset, delayed transcript") {
+      duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+    }
+
+    resolvePlayAudio(true);
+    await waitFor(() => expect(duplex.appendedEvents).toHaveLength(1));
+    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+
+    if (scenario === "post-readback provider-only onset") {
+      duplex.emit({ kind: "input_speech_started", itemId: "item_echo_leak" });
+    }
+    // Provider transcription is asynchronous: the earlier input item may
+    // finish transcribing only AFTER playback has completed. Arrival time
+    // cannot establish caller onset time or exclude readback echo.
     duplex.emit({
       kind: "input_transcript",
       itemId: "item_echo_leak",
       transcript: "好",
     });
-
-    resolvePlayAudio(true);
-    await waitFor(() => expect(duplex.appendedEvents).toHaveLength(1));
-    expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
 
     duplex.emit({
       kind: "tool_proposal",
