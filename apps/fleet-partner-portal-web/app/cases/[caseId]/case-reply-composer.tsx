@@ -519,7 +519,7 @@ export function CaseReplyComposer({
         setSentContent(intent.body.content);
         setReplyState("sent");
         router.refresh();
-      } catch (err) {
+      } catch {
         if (
           pendingReply.current !== intent ||
           !mountedRef.current ||
@@ -528,9 +528,12 @@ export function CaseReplyComposer({
         ) {
           return;
         }
-        setErrorMessage(
-          err instanceof Error ? err.message : t("cases.reply.networkError"),
-        );
+        // Everything reaching this catch is a transport-layer rejection from
+        // the fetch() call itself (e.g. TypeError: Failed to fetch) -- the
+        // API never throws into here, it always resolves a Response -- so
+        // err.message is unlocalized browser/runtime text, not a message
+        // meant for display.
+        setErrorMessage(t("cases.reply.networkError"));
         setReplyState("failed");
       }
     });

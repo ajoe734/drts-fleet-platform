@@ -44,6 +44,16 @@ const appRoot = resolve(import.meta.dirname, "../..");
 const requireExternal = createRequire(resolve(appRoot, "package.json"));
 const hasBaseShaHistory = hasCommit(BASE_SHA);
 
+// Candidate b2a3ded9e1db (the HEAD this round's Codex reopen reviewed) still
+// had two gaps: case-reply-composer's catch-block treated every transport
+// rejection as if it were a pre-localized Error (showing the raw
+// "Failed to fetch" text instead of the bilingual network-error message),
+// and the case detail page's type/category/severity/status summary+header
+// values rendered the API's wire codes verbatim instead of going through
+// formatFleetCodeLabel/t() like the case list already does.
+const PRIOR_CANDIDATE_SHA = "b2a3ded9e1dba474b51ebebe4b144fba1270f1ce";
+const hasPriorCandidateHistory = hasCommit(PRIOR_CANDIDATE_SHA);
+
 let localeCookieValue: string | undefined;
 
 function createLoader() {
@@ -78,7 +88,11 @@ function createLoader() {
       CanvasPill: Passthrough,
     },
     "@/lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
-    "@/lib/fleet-portal-ui": { DataSourceNotice: Passthrough },
+    // Not stubbed: app/cases/[caseId]/page.tsx's case/category/severity/
+    // status labels go through the real formatFleetCodeLabel + dictionary
+    // lookup here (CanvasBanner/CanvasPill underneath it are already
+    // Passthrough above), so the regression below exercises the real
+    // lookup rather than a mocked constant.
     "@/lib/fleet-portal-data.server": {
       loadCaseDetail: () => loadCaseDetailMock(),
     },
@@ -467,6 +481,35 @@ describe("case detail page switches locale via the real page + t()", () => {
       expect(text).toContain(t("cases.backToIncidentsList", locale));
     },
   );
+
+  // Gap: the header pills and summary-card rows showed c.type/c.cat/
+  // c.severity/status straight off the API ("complaint", "driver_conduct",
+  // "high", "under_investigation") instead of the translated label the case
+  // list already renders for the same codes via formatFleetCodeLabel
+  // (components/portal-tables.tsx:553-634).
+  it.each(["en", "zh"] as const)(
+    "%s locale renders case type/category/severity/status wire codes as their translated labels in the header and summary card",
+    async (locale) => {
+      localeCookieValue = locale;
+      caseDetailFixture.caseDetail = liveCase({
+        cat: "driver_conduct",
+        severity: "high",
+        status: "under_investigation",
+      });
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const text = textOf(tree);
+      expect(text).toContain(t("case.type.complaint", locale));
+      expect(text).toContain(t("case.category.driver_conduct", locale));
+      expect(text).toContain(t("case.severity.high", locale));
+      expect(text).toContain(t("case.status.under_investigation", locale));
+      const other = locale === "en" ? "zh" : "en";
+      expect(text).not.toContain(t("case.category.driver_conduct", other));
+      expect(text).not.toContain(t("case.severity.high", other));
+      expect(text).not.toContain(t("case.status.under_investigation", other));
+    },
+  );
 });
 
 // case-reply-composer.tsx is a "use client" component with hooks (useState/
@@ -532,7 +575,17 @@ function createComposerLoader(opts: { realUpload?: boolean } = {}) {
     );
     if (!file) throw new Error(`Missing test module: ${target}`);
     if (cache.has(file)) return cache.get(file) as T;
-    const source = readFileSync(file, "utf8");
+    const ref = process.env.FLEET_REGRESSION_SOURCE_REF;
+    const source = ref
+      ? execFileSync(
+          "git",
+          [
+            "show",
+            `${ref}:apps/fleet-partner-portal-web/${file.slice(appRoot.length + 1)}`,
+          ],
+          { cwd: appRoot, encoding: "utf8" },
+        )
+      : readFileSync(file, "utf8");
     const output = ts.transpileModule(source, {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
@@ -725,6 +778,30 @@ describe("case-reply-composer maps a real submit-failure error.code to a bilingu
       expect(
         await screen.findByText(t("cases.reply.submitFailedFallback", locale)),
       ).toBeTruthy();
+    },
+  );
+
+  // Gap: the catch block showed `err.message` for ANY Error, not just a
+  // pre-localized one -- but the only thing that ever throws into this catch
+  // is the fetch() call itself, so every real case is a transport rejection
+  // (e.g. the browser's TypeError("Failed to fetch")) whose message is raw,
+  // unlocalized runtime text, not something meant for display.
+  it.each(["en", "zh"] as const)(
+    "%s locale shows the bilingual network-error message (not the raw fetch rejection text) when the transport itself fails",
+    async (locale) => {
+      global.fetch = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      const draft = await submitDraft(locale);
+      expect(
+        await screen.findByText(t("cases.reply.networkError", locale)),
+      ).toBeTruthy();
+      expect(screen.queryByText("Failed to fetch")).toBeNull();
+      expect(
+        (screen.getByLabelText(t("cases.replyContent", locale)) as HTMLTextAreaElement)
+          .value,
+      ).toBe(draft);
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
+      }
     },
   );
 });
@@ -1115,5 +1192,78 @@ describe.skipIf(!hasBaseShaHistory)(
     expect(text).toContain("車行可見範圍 · fleet-scoped");
     expect(text).not.toContain(t("case.detail.scopeBannerTitle", "en"));
   });
+  },
+);
+
+describe.skipIf(!hasPriorCandidateHistory)(
+  "regression: candidate " + PRIOR_CANDIDATE_SHA + " still leaked raw codes/text",
+  () => {
+    const originalFetch = global.fetch;
+
+    afterEach(() => {
+      delete process.env.FLEET_REGRESSION_SOURCE_REF;
+      cleanup();
+      global.fetch = originalFetch;
+    });
+
+    it("case detail page at the prior candidate SHA showed raw wire codes instead of translated labels", async () => {
+      const historicalLoad = createLoader();
+      process.env.FLEET_REGRESSION_SOURCE_REF = PRIOR_CANDIDATE_SHA;
+      const HistoricalDetailPage = historicalLoad<
+        typeof import("../../app/cases/[caseId]/page")
+      >(resolve(appRoot, "app/cases/[caseId]/page.tsx")).default;
+      localeCookieValue = "zh";
+      caseDetailFixture.caseDetail = liveCase({
+        cat: "driver_conduct",
+        severity: "high",
+        status: "under_investigation",
+      });
+      const text = textOf(
+        await HistoricalDetailPage({
+          params: Promise.resolve({ caseId: "case-2026-0042" }),
+        }),
+      );
+      expect(text).toContain("driver_conduct");
+      expect(text).toContain("under_investigation");
+      expect(text).not.toContain(t("case.category.driver_conduct", "zh"));
+      expect(text).not.toContain(t("case.status.under_investigation", "zh"));
+    });
+
+    it("case-reply-composer at the prior candidate SHA leaked the raw fetch rejection text instead of the bilingual network-error message", async () => {
+      const historicalComposerLoad = createComposerLoader();
+      process.env.FLEET_REGRESSION_SOURCE_REF = PRIOR_CANDIDATE_SHA;
+      const { LanguageProvider: HistoricalLanguageProvider } =
+        historicalComposerLoad<typeof import("../../lib/i18n")>(
+          resolve(appRoot, "lib/i18n.tsx"),
+        );
+      const { CaseReplyComposer: HistoricalComposer } =
+        historicalComposerLoad<
+          typeof import("../../app/cases/[caseId]/case-reply-composer")
+        >(resolve(appRoot, "app/cases/[caseId]/case-reply-composer.tsx"));
+      global.fetch = vi
+        .fn()
+        .mockRejectedValue(new TypeError("Failed to fetch"));
+      render(
+        React.createElement(HistoricalLanguageProvider, {
+          defaultLocale: "zh",
+          children: React.createElement(HistoricalComposer, {
+            caseDetail: liveCase() as any,
+            initialAttachments: [],
+          }),
+        }),
+      );
+      fireEvent.change(screen.getByLabelText(t("cases.replyContent", "zh")), {
+        target: { value: "draft" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: t("cases.reply.submitLabel", "zh"),
+        }),
+      );
+      expect(await screen.findByText("Failed to fetch")).toBeTruthy();
+      expect(
+        screen.queryByText(t("cases.reply.networkError", "zh")),
+      ).toBeNull();
+    });
   },
 );

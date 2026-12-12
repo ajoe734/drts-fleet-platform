@@ -16,7 +16,7 @@ import {
   type FleetCaseTimelineEvent,
   type FleetCaseTimelineAttachment,
 } from "@/lib/fleet-portal-data.server";
-import { DataSourceNotice } from "@/lib/fleet-portal-ui";
+import { DataSourceNotice, formatFleetCodeLabel } from "@/lib/fleet-portal-ui";
 import { CaseReplyComposer } from "./case-reply-composer";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
@@ -358,7 +358,7 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone={c.type === "incident" ? "danger" : "warn"}
             >
-              {c.type}
+              {formatFleetCodeLabel(locale, "case.type", c.type)}
             </CanvasPill>
             <CanvasPill
               theme={theme}
@@ -366,13 +366,13 @@ export default async function FleetCaseDetailPage({
               dot
             >
               {isClosed
-                ? "closed"
+                ? t("case.status.closed", locale)
                 : c.slaBreach === null
                   ? t("case.sla.unknown", locale)
                   : c.slaLabel}
             </CanvasPill>
             <CanvasPill theme={theme} tone="danger">
-              {c.severity}
+              {formatFleetCodeLabel(locale, "case.severity", c.severity)}
             </CanvasPill>
             <CanvasPill
               theme={theme}
@@ -382,7 +382,7 @@ export default async function FleetCaseDetailPage({
             </CanvasPill>
           </span>
         }
-        subtitle={`${c.cat} · ${c.desc}`}
+        subtitle={`${formatFleetCodeLabel(locale, "case.category", c.cat)} · ${c.desc}`}
         actions={
           <div style={{ display: "flex", gap: 8 }}>
             <CaseExportAction
@@ -486,7 +486,7 @@ export default async function FleetCaseDetailPage({
                         theme={theme}
                         tone={c.type === "incident" ? "danger" : "warn"}
                       >
-                        {c.type}
+                        {formatFleetCodeLabel(locale, "case.type", c.type)}
                       </CanvasPill>
                     ),
                   },
@@ -497,12 +497,12 @@ export default async function FleetCaseDetailPage({
                   },
                   {
                     k: t("case.detail.field.category", locale),
-                    v: c.cat,
+                    v: formatFleetCodeLabel(locale, "case.category", c.cat),
                     mono: true,
                   },
                   {
                     k: t("case.detail.field.severity", locale),
-                    v: c.severity,
+                    v: formatFleetCodeLabel(locale, "case.severity", c.severity),
                     mono: true,
                   },
                   {
@@ -527,9 +527,7 @@ export default async function FleetCaseDetailPage({
                         tone={status === "closed" ? "neutral" : "info"}
                         dot
                       >
-                        {c.type === "incident"
-                          ? t(`case.status.${status}`, locale)
-                          : status}
+                        {t(`case.status.${status}`, locale)}
                       </CanvasPill>
                     ),
                   },
