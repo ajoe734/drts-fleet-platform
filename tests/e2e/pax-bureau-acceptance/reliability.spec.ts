@@ -419,8 +419,7 @@ test("original drafts, lost acknowledgement, payment methods and a second device
     await step(
       "UC02 a separate device performs real OTP and recovers the original account, methods and order",
       async () => {
-        const cooldownRemaining =
-          contactPhoneVerifiedAt + 60_000 - Date.now();
+        const cooldownRemaining = contactPhoneVerifiedAt + 60_000 - Date.now();
         if (cooldownRemaining > 0) await pax.waitForTimeout(cooldownRemaining);
         const device = await roleBrowser(
           browser,
@@ -464,13 +463,20 @@ test("original drafts, lost acknowledgement, payment methods and a second device
           "IDEMPOTENCY_KEY_REUSED",
         );
         const other = await roleBrowser(browser, "pax", contexts, progress);
-        // The wrong-code account has never verified a code or agreed to terms.
-        // Its first legitimate login still uses ordinary OTP and real consent.
-        const otherPassengerId = await loginPassenger(
-          other,
-          bureauPhone("wrong"),
-        );
+        const otherPhone = bureauPhone("crossAccount");
+        // This case needs its own dedicated identity: it previously reused
+        // the OTP-lockout case's "wrong" phone, which raced that case's
+        // resend-cooldown OTP request and failed with 429 (shared run
+        // 48748650488). This account has never verified a code or agreed to
+        // terms; its first legitimate login still uses ordinary OTP and real
+        // consent.
+        const otherPassengerId = await loginPassenger(other, otherPhone);
         expect(otherPassengerId).not.toBe(passengerId);
+        // Shared runs set REQUIRE_SMS_VERIFICATION=true; without a verified
+        // contact phone the booking attempt below fails closed with 400
+        // PASSENGER_PHONE_REQUIRED before it ever reaches the real
+        // cross-account quote-ownership check (shared run 48748650488).
+        await verifyRehearsalContactPhone(other, otherPhone);
         const refused = await other.request.post(
           `${PAX}/api/passenger-app/rides`,
           {

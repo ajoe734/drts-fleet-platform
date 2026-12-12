@@ -3513,6 +3513,13 @@ const en = {
   "callcenter.metrics.usageStale.title": "Cost ledger not current",
   "callcenter.metrics.usageStale.body":
     "Cost ledger query failed; the data shown may be stale",
+  "callcenter.metrics.noCostData": "N/A (no cost data yet)",
+  "callcenter.metrics.noValidIntakes": "N/A (no valid intakes)",
+  "callcenter.metrics.pendingObservationWindow": "Pending observation window",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "Waiting for the fixed observation window to close, to avoid skew from recent calls not yet dispatched (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (no successful dispatch)",
+  "callcenter.metrics.callbackMinutes": "{minutes} min",
   "callcenter.kpi.openSessions": "Open call work sessions",
   "callcenter.kpi.pendingCallbacks": "Pending callbacks",
   "callcenter.kpi.recordingGaps": "Recording gaps",
@@ -4765,6 +4772,13 @@ const en = {
     "Online reports reach the duty console within p95 ≤ 5 seconds · Critical events remain visible · The first acknowledgement determines the duty owner",
   "sos.queue.tableTitle": "SOS queue",
   "sos.common.loading": "Loading...",
+  "sos.common.retry": "Retry",
+  "sos.board.loadError":
+    "The dispatch board could not be loaded. Check the backend connection and retry.",
+  "sos.records.loadError":
+    "The audit records could not be loaded. Check the backend connection and retry.",
+  "sos.trips.loadError":
+    "The trips could not be loaded. Check the backend connection and retry.",
   "sos.notice.acknowledged": "Duty acknowledged",
   "sos.notice.acknowledgedBody":
     "{actor} has acknowledged duty for this SOS incident.",
@@ -8099,6 +8113,13 @@ const zh: Record<keyof typeof en, string> = {
   "callcenter.metrics.usageStale.title": "成本 ledger 非最新",
   "callcenter.metrics.usageStale.body":
     "成本明細查詢失敗，顯示的資料可能已過期",
+  "callcenter.metrics.noCostData": "N/A (尚無成本資料)",
+  "callcenter.metrics.noValidIntakes": "N/A (無受理單)",
+  "callcenter.metrics.pendingObservationWindow": "待觀察窗口結算",
+  "callcenter.metrics.pendingObservationWindowReason":
+    "需等待固定觀察窗口結束，避免最近來電尚未派車造成偏差 (SA §10.2)",
+  "callcenter.metrics.noSuccessfulDispatch": "N/A (無成功派車)",
+  "callcenter.metrics.callbackMinutes": "{minutes} 分鐘",
   "callcenter.kpi.openSessions": "進行中的通話工作階段",
   "callcenter.kpi.pendingCallbacks": "待處理回撥",
   "callcenter.kpi.recordingGaps": "錄音缺口",
@@ -9334,6 +9355,10 @@ const zh: Record<keyof typeof en, string> = {
     "線上通報 p95 ≤ 5 秒送達值班端 · 重大事件以持續警示顯示 · 先確認者取得處理權",
   "sos.queue.tableTitle": "SOS 佇列",
   "sos.common.loading": "載入中...",
+  "sos.common.retry": "重試",
+  "sos.board.loadError": "無法載入派車看板，請檢查後端連線並重試。",
+  "sos.records.loadError": "無法載入營運紀錄，請檢查後端連線並重試。",
+  "sos.trips.loadError": "無法載入行程，請檢查後端連線並重試。",
   "sos.notice.acknowledged": "已確認接手",
   "sos.notice.acknowledgedBody": "{actor} 已取得此 SOS 事件的處理權。",
   "sos.notice.alreadyOwnedTitle": "First-writer-wins",

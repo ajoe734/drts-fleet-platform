@@ -52,6 +52,7 @@ export type TenantBookingValidationMessages = {
   costCenterRequired: string;
   reservationWindowInvalid: string;
   reservationWindowOrder: string;
+  directionRequired: string;
   flightNoRequired: string;
   bookedByPairRequired: string;
   onsiteContactPairRequired: string;
@@ -76,6 +77,8 @@ export const DEFAULT_TENANT_BOOKING_VALIDATION_MESSAGES: TenantBookingValidation
       "Reservation window start and end must be valid date-time values.",
     reservationWindowOrder:
       "Reservation window end must be after the reservation window start.",
+    directionRequired:
+      "Choose pickup or dropoff for airport transfer bookings.",
     flightNoRequired: "Flight number is required for airport pickup bookings.",
     bookedByPairRequired:
       "Provide both booked-by name and email, or leave both blank.",
@@ -166,6 +169,8 @@ export function isMissingRequiredBookingFields(
   requireCostCenter: boolean,
 ) {
   return (
+    (draft.businessDispatchSubtype === "credit_card_airport_transfer" &&
+      !draft.direction) ||
     !draft.reservationWindowStart ||
     !draft.reservationWindowEnd ||
     !hasText(draft.passengerName) ||
@@ -280,6 +285,13 @@ export function getTenantBookingFieldErrors(
 
   if (
     draft.businessDispatchSubtype === "credit_card_airport_transfer" &&
+    draft.direction !== "pickup" &&
+    draft.direction !== "dropoff"
+  ) {
+    errors.direction = messages.directionRequired;
+  }
+  if (
+    draft.businessDispatchSubtype === "credit_card_airport_transfer" &&
     draft.direction === "pickup" &&
     !hasText(draft.flightNo)
   ) {
@@ -342,6 +354,15 @@ export function buildTenantBookingCreateCommand(params: {
   passengers: TenantPassengerRecord[];
 }): CreateTenantBookingCommand {
   const { draft, passengers } = params;
+  if (
+    draft.businessDispatchSubtype === "credit_card_airport_transfer" &&
+    draft.direction !== "pickup" &&
+    draft.direction !== "dropoff"
+  ) {
+    throw new Error(
+      DEFAULT_TENANT_BOOKING_VALIDATION_MESSAGES.directionRequired,
+    );
+  }
   const passengerRoles =
     passengers.find((row) => row.passengerId === draft.selectedPassengerId)
       ?.roles ?? undefined;

@@ -39,8 +39,9 @@ def main():
     require(os.environ.get("DEV_GCP_PROJECT_ID") == "drts-dev-devcc-20260825"
             and os.environ.get("DEV_GCP_REGION") == "us-central1", "Live target differs")
     phones = json.loads(os.environ.get("PAX_BUREAU_PHONES", "{}"))
-    keys = {"consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching"}
-    require(isinstance(phones, dict) and set(phones) == keys, "Allocate all eight case identities")
+    keys = {"consent", "wrong", "resend", "expiry", "returning", "trip", "reliability", "matching",
+            "crossAccount"}
+    require(isinstance(phones, dict) and set(phones) == keys, "Allocate all nine case identities")
     # Bureau-shared-run-reserved block 0900000100-0900000999 (PAX-BUREAU-
     # SYNTHETIC-POOL-20261209), disjoint from the deploy-dev rehearsal block
     # 0900000000-0900000099, so a bureau run can never collide with a

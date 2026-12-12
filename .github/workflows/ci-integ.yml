@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       bureau_phones:
-        description: "JSON: eight distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching"
+        description: "JSON: nine distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount"
         required: false
         default: ""
         type: string
@@ -1122,6 +1122,8 @@ jobs:
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py' -v
+      - name: Verify linked PBX ELF inspector unit tests
+        run: timeout --signal=TERM --kill-after=10s 180s python3 -m unittest discover -s tests/unit/voice-pbx-release-build -p 'test_*.py' -v
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - id: filter
@@ -2254,6 +2256,18 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which can return 403 Forbidden during apt-get update. Isolate only that
+          # unrelated external APT source so Playwright installs Chromium deps from
+          # Ubuntu packages without altering any Ubuntu repository or test step.
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+              sudo mv "$src" "${src}.disabled"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+          fi
           pnpm exec playwright install --with-deps chromium
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts
