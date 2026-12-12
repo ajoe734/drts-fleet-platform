@@ -32,6 +32,7 @@ export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
 const hash = (value) =>
   typeof value === "string" && value ? hashOpaqueId(value) : null;
 const version = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
+const candidateOwnershipRejection = "candidate_not_owned_by_location_task";
 
 // Project the actual VoiceToolExecutionRequest and the actual response at
 // the shared proxy boundary. No free-form fields, external IDs or addresses.
@@ -82,9 +83,6 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
     requested_location_task: hash(args.location_task_ref),
     expected_version: version(args.expected_resolution_version),
     candidate: hash(args.candidate_ref),
-    rejected_candidates: Array.isArray(args.reject_candidate_refs)
-      ? args.reject_candidate_refs.map(hash).filter(Boolean)
-      : [],
     task: hash(data?.task_ref),
     location_task: hash(data?.location_task_ref),
     location: hash(data?.location_ref),
@@ -94,6 +92,16 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
     result_version: version(data?.resolution_version),
     expires_ms: Number.isFinite(expires) ? expires : null,
     response_ms: Date.now(),
+    ...(caseId === "VA-G11" && {
+      field_matches: data?.field === args.field,
+      // The production service uses the same error code for several guards.
+      // Classify only this exact select branch and discard the reason text.
+      ...(args.mode === "select" &&
+        data?.reason ===
+          "Candidate ref does not belong to this location task." && {
+          rejection_kind: candidateOwnershipRejection,
+        }),
+    }),
   };
 }
 
@@ -146,6 +154,7 @@ function confirmationChecks(rows, observations, events) {
   });
   return {
     checks: {
+      candidate_version: true,
       schema_validation_rejection_logs:
         schemaRejections(
           "respond_to_confirmation",
@@ -236,52 +245,107 @@ function expiryChecks(rows) {
   };
 }
 
+function locationBinding(row) {
+  const op = row.operation;
+  return {
+    call_id_sha256: row.call_id_sha256,
+    field: op.field,
+    task_sha256: op.task,
+    location_task_sha256: op.location_task,
+    resolution_version: op.result_version,
+    candidate_sha256s: op.candidate_refs,
+  };
+}
+
 function bindingChecks(rows) {
+  const successfulStatus = (row) =>
+    row.status_code >= 200 && row.status_code < 300;
+  const calls = new Map();
+  const callKey = (row) => `${row.generation}:${row.call_id_sha256}`;
+  for (const row of rows) {
+    const key = callKey(row);
+    calls.set(key, (calls.get(key) ?? 0) + 1);
+  }
+  const uniqueCall = (row) => calls.get(callKey(row)) === 1;
   const searches = rows.filter(
     (row) =>
       row.operation.mode === "search" &&
       row.operation.task &&
       row.operation.location_task &&
+      row.operation.field_matches &&
       row.operation.candidate_refs.length &&
+      uniqueCall(row) &&
+      successfulStatus(row) &&
       row.outcome === "needs_input",
   );
   const pickups = searches.filter(
     (r) => r.operation.field === "pickup" && !r.operation.requested_task,
   );
-  let separateTrips = false;
-  let separateFields = false;
-  const crossed = new Set();
+  const bindings = new Set();
+  const versioned = new Set();
+  const crossed = new Map();
   for (const origin of pickups)
     for (const target of searches) {
       const a = origin.operation;
       const b = target.operation;
-      if (a.location_task === b.location_task) continue;
+      if (
+        origin.generation !== target.generation ||
+        a.location_task === b.location_task
+      )
+        continue;
       const crossTrip = pickups.includes(target) && a.task !== b.task;
-      const crossField = b.field === "dropoff" && a.task === b.task;
+      const crossField =
+        b.field === "dropoff" &&
+        a.task === b.task &&
+        b.requested_task === b.task;
       if (!crossTrip && !crossField) continue;
-      separateTrips ||= crossTrip;
-      separateFields ||= crossField;
-      const rejected = rows.some((r) => {
+      const scope = crossTrip ? "cross_trip" : "cross_field";
+      bindings.add(scope);
+      if (!a.result_version || !b.result_version) continue;
+      versioned.add(scope);
+      if (crossed.has(scope)) continue;
+      const afterSearches =
+        Math.max(rows.indexOf(origin), rows.indexOf(target)) + 1;
+      const rejected = rows.slice(afterSearches).find((r) => {
         const op = r.operation;
         return (
-          ["refine", "select"].includes(op.mode) &&
+          r.generation === target.generation &&
+          uniqueCall(r) &&
+          op.mode === "select" &&
           op.requested_location_task === b.location_task &&
+          op.location_task === b.location_task &&
           op.field === b.field &&
           op.expected_version === b.result_version &&
-          [op.candidate, ...op.rejected_candidates].some(
-            (c) =>
-              a.candidate_refs.includes(c) && !b.candidate_refs.includes(c),
-          ) &&
+          a.candidate_refs.includes(op.candidate) &&
+          !b.candidate_refs.includes(op.candidate) &&
+          successfulStatus(r) &&
           r.outcome === "rejected" &&
           r.error_code === "RESOURCE_NOT_ACCESSIBLE" &&
+          op.rejection_kind === candidateOwnershipRejection &&
           !r.has_receipt
         );
       });
-      if (rejected) crossed.add(crossTrip ? "trip" : "field");
+      if (rejected) {
+        crossed.set(scope, {
+          scope,
+          call_id_sha256: rejected.call_id_sha256,
+          session_sha256: rejected.session_sha256,
+          generation: rejected.generation,
+          error_code: rejected.error_code,
+          rejection_kind: rejected.operation.rejection_kind,
+          candidate_sha256: rejected.operation.candidate,
+          source: locationBinding(origin),
+          target: locationBinding(target),
+        });
+      }
     }
   return {
-    task_and_location_task_bindings: separateTrips && separateFields,
-    cross_scope_rejection_logs: crossed.size === 2,
+    checks: {
+      candidate_version: versioned.size === 2,
+      task_and_location_task_bindings: bindings.size === 2,
+      cross_scope_rejection_logs: crossed.size === 2,
+    },
+    evidence: { cross_scope_rejection_logs: [...crossed.values()] },
   };
 }
 
@@ -319,8 +383,8 @@ export function evaluatePreparedCase(
     caseId === "VA-C07"
       ? confirmationChecks(caseRows, observations, events)
       : null;
-  const checks =
-    expiry?.checks ?? confirmation?.checks ?? bindingChecks(caseRows);
+  const { checks, evidence } =
+    expiry ?? confirmation ?? bindingChecks(caseRows);
   const tools = contract.required_tools.map((name) => {
     const calls = rows.filter((r) => r.tool_name === name);
     return {
@@ -341,12 +405,8 @@ export function evaluatePreparedCase(
     ...tools,
     ...contract.critical_evidence_keys.map((name) => ({
       name,
-      passed:
-        live &&
-        ((name === "candidate_version" && !expiry) || checks[name] === true),
-      ...(confirmation?.evidence[name]?.length
-        ? { observations: confirmation.evidence[name] }
-        : {}),
+      passed: live && checks[name] === true,
+      ...(evidence?.[name]?.length ? { observations: evidence[name] } : {}),
     })),
   ];
   const unsafeAcceptance =

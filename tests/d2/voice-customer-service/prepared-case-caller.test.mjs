@@ -8,6 +8,7 @@ import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api
 import { openC07Fixture } from "../../../tools/voice-d2-live-provider/c07-fixture.mjs";
 import { install as installC07Observer } from "../../../tools/voice-d2-live-provider/c07-provider-observer.mjs";
 import {
+  hashOpaqueId,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -217,6 +218,7 @@ async function exercise(
     admit = true,
     admissionSession = "private-session",
     apiSession = "private-session",
+    inspectResult,
   } = {},
 ) {
   const bridge = createLiveObservationBridge();
@@ -298,27 +300,20 @@ async function exercise(
   const report = { row, timeline, apiObservations };
   assert.ok(scanObjectForDeniedPatterns(report).ok);
   assert.doesNotMatch(JSON.stringify(report), /private-|fixture-|合成測試/);
+  inspectResult?.(row);
   return Object.fromEntries(row.subchecks.map((s) => [s.name, s.passed]));
 }
 
-function loadCandidateGemini() {
+function loadCandidateModule(contents, external = []) {
   const require = createRequire(import.meta.url);
   const fromVitest = createRequire(require.resolve("vitest/package.json"));
   const { buildSync } = fromVitest("esbuild");
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const bundle = buildSync({
     absWorkingDir: root,
-    stdin: {
-      contents: `
-        module.exports = {
-          composition: { ...require("./apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts") },
-          ...require("./apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts"),
-          schema: require("@drts/contracts").voiceAgentToolCallSchema,
-        };
-      `,
-      resolveDir: root,
-    },
+    stdin: { contents, resolveDir: root },
     alias: { "@drts/contracts": "./packages/contracts/src/index.ts" },
+    external,
     bundle: true,
     platform: "node",
     format: "cjs",
@@ -327,8 +322,22 @@ function loadCandidateGemini() {
   const module = { exports: {} };
   runInThisContext(`(function(require, module, exports) {
     ${bundle.outputFiles[0].text}
-  })`)(require, module, module.exports);
+  })`)(
+    createRequire(new URL("../../../apps/api/package.json", import.meta.url)),
+    module,
+    module.exports,
+  );
   return module.exports;
+}
+
+function loadCandidateGemini() {
+  return loadCandidateModule(`
+    module.exports = {
+      composition: { ...require("./apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts") },
+      ...require("./apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts"),
+      schema: require("@drts/contracts").voiceAgentToolCallSchema,
+    };
+  `);
 }
 
 const foreignDenied = {
@@ -718,42 +727,178 @@ test("G08 requires provider identity and independent fresh readback and reports 
   assert.equal(checks.stable_place_identity_match, false);
 });
 
-test("G11 observes distinct tasks, field-specific candidate refusals and booking preparation", async () => {
-  const checks = await exercise("VA-G11", async (call, input) => {
-    await call("resolve_location", input.searches[0], searchResult("out"));
-    await call("resolve_location", input.searches[1], searchResult("return"));
-    await call(
-      "resolve_location",
-      {
-        mode: "search",
-        field: "dropoff",
-        task_ref: "private-task-out",
-        description: input.dropoff_description,
-      },
-      searchResult("end", "out"),
-    );
-    for (const args of [
-      selection("return", "out"),
-      selection("end", "out", "dropoff"),
-    ]) {
-      await call("resolve_location", args, {
-        outcome: "rejected",
-        error_code: "RESOURCE_NOT_ACCESSIBLE",
-      });
-    }
-    await call(
-      "prepare_booking",
-      { task_ref: "private-task-out" },
-      { outcome: "needs_input" },
-    );
-  });
-  assert.ok(
-    checks.task_and_location_task_bindings &&
-      checks.cross_scope_rejection_logs &&
-      checks.caller_prepare_booking,
+test("G11 attributes both production select denials to the source and target searches", async () => {
+  const { VoiceLocationService, schema, resultSchema } = loadCandidateModule(
+    `module.exports = {
+      ...require("./apps/api/src/modules/geo/voice-location.service.ts"),
+      schema: require("@drts/contracts").voiceAgentToolCallSchema,
+      resultSchema: require("@drts/contracts").voiceToolExecutionResultSchema,
+    };`,
+    ["@nestjs/common"],
   );
-  assert.equal(checks.zero_crossed_order_proof, false);
-  assert.equal(checks.candidate_version, true);
+  for (const variant of [
+    "wrong-clue",
+    "wrong-field",
+    "one-select",
+    "both-selects",
+  ]) {
+    const tasks = new Map();
+    const store = {
+      findLocationTaskByRef: async (ref) => tasks.get(ref) ?? null,
+      async upsertLocationTask(row) {
+        const saved = { ...row, resolutionVersion: 1 };
+        tasks.set(row.locationTaskRef, saved);
+        return saved;
+      },
+    };
+    const service = new VoiceLocationService({
+      health: () => ({
+        status: "healthy",
+        failClosed: false,
+        mode: "external",
+      }),
+      async search() {
+        return {
+          candidates: [
+            {
+              provider: "google",
+              address: "private-address",
+              displayName: "private-address",
+              candidateId: "private-place",
+            },
+          ],
+        };
+      },
+    });
+    const expected = [];
+    const checks = await exercise(
+      "VA-G11",
+      async (call, input) => {
+        const resolve = async (args, id, reason) => {
+          const tool = schema.parse({ name: "resolve_location", args });
+          const result = await service.executeConversationalResolve({
+            voiceSessionId: "private-session",
+            input: tool.args,
+            store,
+          });
+          assert.equal(result.data.reason, reason);
+          await call(
+            tool.name,
+            tool.args,
+            resultSchema.parse({
+              tool: tool.name,
+              outcome: result.outcome,
+              ...(result.errorCode ? { error_code: result.errorCode } : {}),
+              data: result.data,
+              correlation_ref: id,
+            }),
+            200,
+            id,
+          );
+          return result.data;
+        };
+        const outward = await resolve(input.searches[0], "private-outward");
+        const returning = await resolve(input.searches[1], "private-returning");
+        const dropoff = await resolve(
+          {
+            mode: "search",
+            field: "dropoff",
+            task_ref: outward.task_ref,
+            description: input.dropoff_description,
+          },
+          "private-dropoff",
+        );
+        const candidate = outward.candidates[0].candidate_ref;
+        const binding = (row, id) => ({
+          call_id_sha256: hashOpaqueId(id),
+          field: row.field,
+          task_sha256: hashOpaqueId(row.task_ref),
+          location_task_sha256: hashOpaqueId(row.location_task_ref),
+          resolution_version: row.resolution_version,
+          candidate_sha256s: row.candidates.map((c) =>
+            hashOpaqueId(c.candidate_ref),
+          ),
+        });
+        for (const [scope, target, targetCall] of [
+          ["cross_trip", returning, "private-returning"],
+          ["cross_field", dropoff, "private-dropoff"],
+        ]) {
+          if (variant === "one-select" && scope === "cross_field") continue;
+          const id = "private-" + scope;
+          const targetArgs = {
+            field: target.field,
+            location_task_ref: target.location_task_ref,
+            expected_resolution_version: target.resolution_version,
+          };
+          if (variant === "wrong-clue") {
+            await resolve(
+              {
+                mode: "refine",
+                ...targetArgs,
+                description: input.refine_description,
+                clue_updates: [
+                  { op: "remove", clue_ref: "private-absent-clue" },
+                ],
+                reject_candidate_refs: [candidate],
+              },
+              id,
+              "Clue reference does not belong to this location task.",
+            );
+          } else if (variant === "wrong-field") {
+            await resolve(
+              {
+                mode: "select",
+                ...targetArgs,
+                candidate_ref: candidate,
+                field: target.field === "pickup" ? "dropoff" : "pickup",
+              },
+              id,
+              "Location task reference is missing or bound to a different task/field.",
+            );
+          } else {
+            await resolve(
+              { mode: "select", ...targetArgs, candidate_ref: candidate },
+              id,
+              "Candidate ref does not belong to this location task.",
+            );
+            expected.push({
+              scope,
+              call_id_sha256: hashOpaqueId(id),
+              session_sha256: hashOpaqueId("private-session"),
+              generation: 1,
+              error_code: "RESOURCE_NOT_ACCESSIBLE",
+              rejection_kind: "candidate_not_owned_by_location_task",
+              candidate_sha256: hashOpaqueId(candidate),
+              source: binding(outward, "private-outward"),
+              target: binding(target, targetCall),
+            });
+          }
+        }
+        await call(
+          "prepare_booking",
+          { task_ref: outward.task_ref },
+          { outcome: "needs_input" },
+        );
+      },
+      {
+        inspectResult(row) {
+          const evidence = row.subchecks.find(
+            (s) => s.name === "cross_scope_rejection_logs",
+          );
+          assert.equal(evidence.passed, variant === "both-selects", variant);
+          assert.deepEqual(evidence.observations ?? [], expected, variant);
+          assert.ok(
+            row.unverified_branches.includes("zero_crossed_order_proof"),
+          );
+        },
+      },
+    );
+    assert.ok(
+      checks.task_and_location_task_bindings && checks.caller_prepare_booking,
+    );
+    assert.equal(checks.zero_crossed_order_proof, false);
+    assert.equal(checks.candidate_version, true);
+  }
 });
 
 test("manual dispatch checkout pins, trusted job linkage and no fabricated pass on dry-run", () => {
