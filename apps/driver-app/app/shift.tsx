@@ -270,6 +270,7 @@ export default function ShiftScreen() {
   const [activeShift, setActiveShift] = useState<ShiftRecord | null>(null);
   const [vehicleId, setVehicleId] = useState("");
   const [location, setLocation] = useState("");
+  const [locationCapturePending, setLocationCapturePending] = useState(true);
   const [locationPermissionDenied, setLocationPermissionDenied] =
     useState(false);
   // Tracks whether the driver has typed over the device-captured location, so
@@ -358,6 +359,8 @@ export default function ShiftScreen() {
   const hasActiveShift = Boolean(activeShift);
   const canCaptureLocation =
     isProvisioned && shiftEnabled === true && !loading && !screenError;
+  const waitingForLocation =
+    canCaptureLocation && locationCapturePending && !location.trim();
 
   // Capture for the displayed punch, and retry if the driver returns from OS
   // settings. A reading can finish after the driver types or changes punches.
@@ -376,9 +379,14 @@ export default function ShiftScreen() {
         return;
       }
       capturePending = true;
+      setLocationCapturePending(true);
       const result = await captureDeviceLocationText();
       capturePending = false;
-      if (!currentPunch || locationIsManualRef.current) {
+      if (!currentPunch) {
+        return;
+      }
+      setLocationCapturePending(false);
+      if (locationIsManualRef.current) {
         return;
       }
       if (result.status === "captured") {
@@ -583,6 +591,7 @@ export default function ShiftScreen() {
       });
       setVehicleId("");
       setLocation("");
+      setLocationCapturePending(true);
       setOdometer("");
       setActiveShift(result);
       setScreenError(null);
@@ -623,6 +632,7 @@ export default function ShiftScreen() {
         odometer: trimmedOdometer ? Number(trimmedOdometer) : undefined,
       });
       setLocation("");
+      setLocationCapturePending(true);
       setOdometer("");
       setActiveShift(null);
       setScreenError(null);
@@ -749,7 +759,7 @@ export default function ShiftScreen() {
                 title={driverStrings.shift.punchOut}
                 onPress={handleClockOut}
                 variant="secondary"
-                loading={submitting}
+                loading={submitting || waitingForLocation}
                 disabled={hasValidationError}
                 style={[styles.bottomAction, styles.bottomDangerAction]}
                 textStyle={styles.bottomDangerText}
@@ -759,7 +769,7 @@ export default function ShiftScreen() {
                 title={driverStrings.shift.punchIn}
                 onPress={handleClockIn}
                 variant="primary"
-                loading={submitting}
+                loading={submitting || waitingForLocation}
                 disabled={hasValidationError || gateBlocked}
                 style={styles.bottomAction}
               />

@@ -248,6 +248,40 @@ describe("ShiftScreen clock-in/out location uses device GPS", () => {
   });
 
   it.each([false, true])(
+    "waits to submit an empty location until the authorized fix arrives (starts active = %s)",
+    async (startsActive) => {
+      const gps = deferred<{
+        coords: { latitude: number; longitude: number };
+      }>();
+      mocks.listShifts.mockResolvedValue(startsActive ? [ACTIVE_SHIFT] : []);
+      mocks.getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+      mocks.getBackgroundPermissionsAsync.mockResolvedValue({ granted: true });
+      mocks.getCurrentPositionAsync.mockReturnValueOnce(gps.promise);
+
+      const renderer = await renderShift();
+      expect(mocks.getCurrentPositionAsync).toHaveBeenCalledTimes(1);
+      const title = startsActive ? "下線打卡" : "上線打卡";
+      const submit = startsActive ? mocks.clockOut : mocks.clockIn;
+      expect(findActionButtonByTitle(renderer, title).props.loading).toBe(true);
+      expect(submit).not.toHaveBeenCalled();
+
+      await act(async () => {
+        gps.resolve({ coords: { latitude: 24.1469, longitude: 120.6839 } });
+        await flushEffects();
+      });
+      const button = findActionButtonByTitle(renderer, title);
+      expect(button.props.loading).toBe(false);
+      expect(button.props.disabled).toBe(false);
+      await act(async () => {
+        await button.props.onPress();
+      });
+      expect(submit).toHaveBeenCalledWith(
+        expect.objectContaining({ location: "24.146900, 120.683900" }),
+      );
+    },
+  );
+
+  it.each([false, true])(
     "preserves the next punch's fresh fix when heartbeat synchronization finishes later (starts active = %s)",
     async (startsActive) => {
       const heartbeat = deferred<void>();
@@ -308,8 +342,18 @@ describe("ShiftScreen clock-in/out location uses device GPS", () => {
 
     const renderer = await renderShift();
     await act(async () => {
-      await findActionButtonByTitle(renderer, "上線打卡").props.onPress();
+      findFormFieldByLabel(renderer, "位置（選填）").props.onChangeText(
+        "營運據點 A",
+      );
     });
+    const punchIn = findActionButtonByTitle(renderer, "上線打卡");
+    expect(punchIn.props.loading).toBe(false);
+    await act(async () => {
+      await punchIn.props.onPress();
+    });
+    expect(mocks.clockIn).toHaveBeenCalledWith(
+      expect.objectContaining({ location: "營運據點 A" }),
+    );
     await act(async () => {
       previous.resolve({ coords: { latitude: 24, longitude: 121 } });
       await flushEffects();
@@ -435,6 +479,7 @@ describe("ShiftScreen clock-in/out location uses device GPS", () => {
     const punchOut = findActionButtonByTitle(renderer, "下線打卡");
     // Clock-out has no pre-online gate, so manual entry must still reach the API.
     expect(punchOut.props.disabled).toBe(false);
+    expect(punchOut.props.loading).toBe(false);
     await act(async () => {
       punchOut.props.onPress();
       await flushEffects();
