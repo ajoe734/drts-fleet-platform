@@ -57,8 +57,9 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   [Artifact 16599977141](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48926234209/artifacts/16599977141)
   的 ZIP hash、完整三檔收件清單、25 個精確 title、checkout／workflow SHA 與實際退出碼已核對，
   三項失敗的讀回保留在 ledger。
-- 觀測時 `dev` 為 `0a3b4e97df6aaa6b9ec0e686647b0d02b536624b`，仍缺 #3783 的專用
-  R03 gate。#3783、#3794 與驗證組合 #3797 仍開啟。原 #3817 保留，候選仍需正常 CI。
+- #3794 已合入 `dev`（merge SHA `113121454980da1c5c48bcc49962d65873818bb7`）。
+  07:05 UTC 觀測時 `dev` 為 `9dad10d422aea7c17a53d8feaccfe832f4631907`，仍缺
+  #3783 的 R03 gate。#3783 待 #3828 錄音綁定 producer 合入後續接。原 #3817 保留，候選仍需正常 CI。
   #3811 已提供 C07、G08、G11 的 in-memory 契約回歸，PG 斷言仍使用本索引的
   hosted 讀回。[#3811 案例與驗收邊界](https://github.com/ajoe734/drts-fleet-platform/blob/d9560b38f42b3bcee06656416ed584d522ca642d/tests/fixtures/voice-no-pbx-acceptance/README.md#f4-handoff-to-existing-d2-harness-3752)
 
@@ -149,12 +150,22 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
 `OwnedMobilityService.cancelOwnedOrder` 在 row lock 內重驗版本與費用。取消呼叫
 `persistOrderWorkflow`，其 order upsert 未更新 `aggregate_version`。同 repository
 的 `updateOrderWithCas` 會同步更新欄位與 JSON，但該取消路徑未使用。
-產品修正需由 Supervisor 協調 owner。修正邊界是既有取消交易與提交後投影，含版本推進、
-舊版本拒絕、資源釋放與冪等。W7 三項版本斷言仍要求 v2，改用 soft assertion 讓版本
-失敗時繼續執行獨立收據、重訂與故障回滾斷言。
-後續 [run 48938757006](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006)
-固定 checkout `1b23a6a3b33569e532735b2260dd6f16040c997f`，產品與 workflow 沿用
-上一組合，收齊全部三個 R03 suites。已經排入 hosted，結果待驗。
+修正由原 task `VOICE-W7-CANCEL-VERSION-20261212` 的 [PR #3829](https://github.com/ajoe734/drts-fleet-platform/pull/3829)
+處理。候選 `7c97f6bcd54566d0feb3a9954e43ae83299c6626` 在取消的 row lock 內呼叫
+`updateOrderWithCas`，相同交易仍持久化取消的 workflow 變更。W7 三項版本斷言要求 v2，
+使用 soft assertion 讓版本失敗時繼續執行獨立收據、重訂與故障回滾斷言。
+
+- 舊版診斷 [run 48938757006](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006)
+  固定 checkout `1b23a6a3b33569e532735b2260dd6f16040c997f`，產品與 workflow 沿用
+  48926234209，涵蓋當時全部三個 R03 suites。07:05 UTC 時 [integration job 150528214949](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949)
+  仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或新版逐案讀回。
+- 修正版 [run 48943873231](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231)
+  固定 checkout `cf79d75ae8da4023de5c40d2f21884ff679cdf1f`，包含 #3829 修正與
+  [#3828](https://github.com/ajoe734/drts-fleet-platform/pull/3828) `7379caa656ab750317a079798c493b207b7efbb1`
+  的錄音綁定 producer。W7 測試與兩份 harness 內容一致，原 workflow 檔案一致，
+  glob 涵蓋當時全部四個 R03 suites，另含已進 `dev` 的 `r03-pr3667-reland`。
+  07:05 UTC 時 candidate、Repo classification 通過，changes 仍排隊，integration job 尚未建立。
+  兩次讀回狀態及來源 SHA-256 載於 ledger；正常 #3817 CI 與合併仍須獨立紀錄。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |

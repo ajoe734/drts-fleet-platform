@@ -1010,6 +1010,158 @@
       "size_bytes": 487,
       "sha256": "0d26b20ca8628a6ba87e1ac9704388e22e3f37494c378fe5294d67d97888772c"
     },
-    "purpose": "Unmodified product and hosted workflow, all R03 suites. Soft assertion still fails on the cancellation version; this diagnostic run allows independent assertions beyond that point to execute."
+    "purpose": "Unmodified product and hosted workflow, all R03 suites. Soft assertion still fails on the cancellation version; this diagnostic run allows independent assertions beyond that point to execute.",
+    "followup_observation": {
+      "observed_at": "2026-12-12T07:05:13+00:00",
+      "event": "workflow_dispatch",
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006",
+      "run_head_sha": "1b23a6a3b33569e532735b2260dd6f16040c997f",
+      "workflow_file": ".github/workflows/ci-integ.yml",
+      "run_attempt": 1,
+      "workflow_status": "queued",
+      "workflow_conclusion": null,
+      "jobs": [
+        {
+          "id": 150518359410,
+          "name": "candidate",
+          "status": "completed",
+          "conclusion": "success",
+          "runner_id": 1000643972,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150518359410",
+          "r03_steps": []
+        },
+        {
+          "id": 150518359682,
+          "name": "Repo classification",
+          "status": "completed",
+          "conclusion": "success",
+          "runner_id": 1000643983,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150518359682",
+          "r03_steps": []
+        },
+        {
+          "id": 150524974257,
+          "name": "changes",
+          "status": "completed",
+          "conclusion": "success",
+          "runner_id": 1000644030,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150524974257",
+          "r03_steps": []
+        },
+        {
+          "id": 150528214949,
+          "name": "integration",
+          "status": "queued",
+          "conclusion": null,
+          "runner_id": 0,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949",
+          "r03_steps": []
+        }
+      ],
+      "r03_artifacts": [],
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48938757006/initial-readback-observation.json",
+        "size_bytes": 1554,
+        "sha256": "f58cc04a057163e260e1c4b82258602793625393558a272afb9f3e85f47eaee5"
+      }
+    },
+    "expected_suites": [
+      "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+      "tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts",
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
+    ]
+  },
+  "cancellation_repair_dispatch": {
+    "run_id": 48943873231,
+    "checkout_and_workflow_sha": "cf79d75ae8da4023de5c40d2f21884ff679cdf1f",
+    "branch": "codex/voice-w7-pg-evidence-cancel-cas-20261212",
+    "product_cancel_candidate": {
+      "pr": 3829,
+      "sha": "7c97f6bcd54566d0feb3a9954e43ae83299c6626"
+    },
+    "recording_producer_candidate": {
+      "pr": 3828,
+      "sha": "7379caa656ab750317a079798c493b207b7efbb1"
+    },
+    "w7_test_source_commit": "176760477e1ab75ded999e8834ca453a6533dc9d",
+    "diagnostic_workflow_source_commit": "1b23a6a3b33569e532735b2260dd6f16040c997f",
+    "source_sha256": {
+      ".github/workflows/ci-integ.yml": "d939f84bee0f46ff70124ee67f45a50c46feac5fbd0dd62ef0cc84fe4b600a8d",
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "fe42d71b7ad35151ae76bd2566ad850e0ea4fa2a8096f6be25eebf26a2cceeef",
+      "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "58b10902a0803c0020569c2444c1716f383900954daa3425a4ee81ccb3442e4b",
+      "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "8bcb3804c7bea79b9c29c778d0d10c982d08e44af86fe514414b046e90bb9029",
+      "tests/fixtures/voice-customer-service/cases-86.json": "2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5"
+    },
+    "verified_product_blob_identity": {
+      "7c97f6bcd54566d0feb3a9954e43ae83299c6626": {
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts": "446e63f19e125d0a6b1338515899b08dcccdb87b"
+      },
+      "7379caa656ab750317a079798c493b207b7efbb1": {
+        "apps/api/src/modules/owned-mobility/voice-order-preparation.ts": "192ffd7d7e5776803627b9135ccdd167c1ceaf7b",
+        "apps/api/src/modules/voice-booking/voice-command-runner.service.ts": "f80c3966eee4290ba7f40899def6e2c49375e4b3",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "2eaa9306725fa4ac8d6d53414e2f31a6dd63567b"
+      },
+      "176760477e1ab75ded999e8834ca453a6533dc9d": {
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "a6a2f884e71e6ac77e6bdbc480c8822586f3327d",
+        "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "525a5672a6d18fcb082d654665b5d6b1030ad58d",
+        "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "0c3c1f67716f164ee3e96213288c6d03c9b4dc7e",
+        "tests/fixtures/voice-customer-service/cases-86.json": "a8c19a7b18e1a6a5e1dc606f9ed682b488df7fce"
+      }
+    },
+    "expected_suites": [
+      "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+      "tests/integration/voice-customer-service/r03-pr3667-reland.integration.test.ts",
+      "tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts",
+      "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
+    ],
+    "r03_exit_status": null,
+    "artifact_id": null,
+    "followup_observation": {
+      "observed_at": "2026-12-12T07:05:13+00:00",
+      "event": "workflow_dispatch",
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231",
+      "run_head_sha": "cf79d75ae8da4023de5c40d2f21884ff679cdf1f",
+      "workflow_file": ".github/workflows/ci-integ.yml",
+      "run_attempt": 1,
+      "workflow_status": "queued",
+      "workflow_conclusion": null,
+      "jobs": [
+        {
+          "id": 150534992850,
+          "name": "Repo classification",
+          "status": "completed",
+          "conclusion": "success",
+          "runner_id": 1000644195,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150534992850",
+          "r03_steps": []
+        },
+        {
+          "id": 150534993033,
+          "name": "candidate",
+          "status": "completed",
+          "conclusion": "success",
+          "runner_id": 1000644210,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150534993033",
+          "r03_steps": []
+        },
+        {
+          "id": 150537363255,
+          "name": "changes",
+          "status": "queued",
+          "conclusion": null,
+          "runner_id": 0,
+          "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150537363255",
+          "r03_steps": []
+        }
+      ],
+      "r03_artifacts": [],
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48943873231/initial-readback-observation.json",
+        "size_bytes": 1263,
+        "sha256": "0d1d77de8cb2f9e55af12db272242aa2fdb1d7d2cb9b7e36c0b8cf4cfb85e48c"
+      }
+    },
+    "purpose": "Independently rerun the unchanged W7 v2 assertions and all R03 suites at the composed cancellation and recording producer candidates.",
+    "credit_boundary": "Immutable composition. Requires final hosted reporter and independent reads. Exact owner candidate review, normal CI, and dev merge are separate lifecycle gates."
   }
 }
