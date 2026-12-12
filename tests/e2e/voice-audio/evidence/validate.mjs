@@ -361,9 +361,11 @@ function validateProvider(observed, durationMs, path) {
     path,
   );
   const sessions = new Map();
+  const deliveries = new Map();
   const toolTurns = new Map();
   const responses = new Map();
-  for (const event of provider.events) {
+  let lastProviderCloseMs = 0;
+  for (const [index, event] of provider.events.entries()) {
     const {
       kind,
       sessionIdHash,
@@ -371,13 +373,25 @@ function validateProvider(observed, durationMs, path) {
       toolCallIdHash,
       toolName,
       responseIdHash,
+      inputDeliveryIdHash,
+      inputDeliveryEvidence,
+      callerInput,
     } = event;
+    const delivered = kind === "input_delivered";
+    const committed = kind === "input_committed";
     check(
       atMs >= worker.readyMs &&
         atMs <= durationMs &&
-        (kind !== "input_committed" || atMs < sip.endedMs),
+        (!(delivered || committed) || atMs < sip.endedMs),
       path,
       "provider_event_outside_session",
+    );
+    check(
+      Boolean(inputDeliveryIdHash) === (delivered || committed) &&
+        Boolean(callerInput) === delivered &&
+        Boolean(inputDeliveryEvidence) === delivered,
+      path,
+      "invalid_provider_caller_input_identity",
     );
     const prior = sessions.get(sessionIdHash);
     const responseEvent = [
@@ -396,6 +410,7 @@ function validateProvider(observed, durationMs, path) {
       check(!prior, path, "duplicate_provider_session");
       sessions.set(sessionIdHash, {
         closed: false,
+        ingressNotBeforeMs: lastProviderCloseMs,
       });
     } else {
       check(
@@ -404,9 +419,35 @@ function validateProvider(observed, durationMs, path) {
         "provider_event_without_active_session",
       );
       switch (kind) {
-        case "input_committed":
-          prior.inputCommittedMs = atMs;
+        case "input_delivered": {
+          const { firstCapturedMs, workerIngressStartedMs } = callerInput;
+          check(
+            workerIngressStartedMs >=
+              Math.max(firstCapturedMs, prior.ingressNotBeforeMs) &&
+              workerIngressStartedMs <= atMs,
+            path,
+            "provider_delivery_outside_worker_ingress_window",
+          );
+          check(
+            !deliveries.has(inputDeliveryIdHash),
+            path,
+            "duplicate_provider_input_delivery",
+          );
+          deliveries.set(inputDeliveryIdHash, { index, sessionIdHash });
           break;
+        }
+        case "input_committed": {
+          const delivery = deliveries.get(inputDeliveryIdHash);
+          check(
+            delivery?.sessionIdHash === sessionIdHash &&
+              delivery.index > (prior.lastInputCommitIndex ?? -1),
+            path,
+            "missing_same_session_input_delivery",
+          );
+          prior.inputCommittedMs = atMs;
+          prior.lastInputCommitIndex = index;
+          break;
+        }
         case "response_started":
           check(!response, path, "duplicate_provider_response");
           responses.set(responseKey, {
@@ -432,6 +473,7 @@ function validateProvider(observed, durationMs, path) {
         case "disconnected":
         case "session_closed":
           prior.closed = true;
+          lastProviderCloseMs = atMs;
           break;
         default:
           break;
@@ -492,13 +534,14 @@ function validateProvider(observed, durationMs, path) {
 
 function validateProviderCallerInput({ provider, media }, path) {
   const captureEndMs = media.callerCaptureStartedMs + media.caller.durationMs;
-  for (const { kind, atMs, callerInput } of provider.events) {
-    check(
-      Boolean(callerInput) === (kind === "input_committed"),
-      path,
-      "invalid_provider_caller_input_identity",
+  const deliveries = provider.events
+    .filter(({ kind }) => kind === "input_delivered")
+    .sort(
+      (left, right) =>
+        left.callerInput.firstCapturedMs - right.callerInput.firstCapturedMs,
     );
-    if (!callerInput) continue;
+  let previousEndMs = media.callerCaptureStartedMs;
+  for (const { atMs, callerInput } of deliveries) {
     const { firstCapturedMs, captureEndedMs } = callerInput;
     check(
       media.callerCaptureStartedMs <= firstCapturedMs &&
@@ -507,6 +550,12 @@ function validateProviderCallerInput({ provider, media }, path) {
       path,
       "provider_input_outside_causal_caller_capture",
     );
+    check(
+      previousEndMs <= firstCapturedMs,
+      path,
+      "reused_provider_input_capture",
+    );
+    previousEndMs = captureEndedMs;
   }
 }
 

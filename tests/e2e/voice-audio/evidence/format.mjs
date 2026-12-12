@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { scanTextForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 
-export const VERSION = 1;
+export const VERSION = 2;
 export const LIVE = "D2_sip_audio_live_provider";
 export const DETERMINISTIC = "D2_sip_audio_deterministic_provider";
 export const MEDIA_ONLY = "D2_deterministic_media_only";
@@ -375,6 +375,7 @@ const providerEvent = shape(
     sessionIdHash: hash,
     kind: oneOf(
       "session_created",
+      "input_delivered",
       "input_committed",
       "response_started",
       "audio_delta",
@@ -390,13 +391,37 @@ const providerEvent = shape(
     toolCallIdHash: hash,
     toolName,
     responseIdHash: hash,
+    inputDeliveryIdHash: hash,
+    inputDeliveryEvidence: controlledArtifact,
     callerInput: shape({
       firstCapturedMs: nat,
       captureEndedMs: positive,
+      workerIngressStartedMs: nat,
       pcmSha256: hash,
     }),
   },
 );
+
+export function providerInputDeliveryProjection(
+  { media, provider, worker },
+  event,
+) {
+  const { firstCapturedMs, captureEndedMs, workerIngressStartedMs, pcmSha256 } =
+    event.callerInput;
+  return {
+    callIdHash: media.callIdHash,
+    workerSessionIdHash: worker.sessionIdHash,
+    callerTraceSha256: media.caller.trace.sha256,
+    providerTimelineSha256: provider.timeline.sha256,
+    sessionIdHash: event.sessionIdHash,
+    inputDeliveryIdHash: event.inputDeliveryIdHash,
+    deliveredMs: event.atMs,
+    firstCapturedMs,
+    captureEndedMs,
+    workerIngressStartedMs,
+    pcmSha256,
+  };
+}
 
 export const observedShape = shape(
   {},

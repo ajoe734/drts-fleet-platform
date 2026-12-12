@@ -13,6 +13,7 @@ import {
   manifestBytes,
   manifestSha256,
   planShape,
+  providerInputDeliveryProjection,
   runShape,
 } from "./format.mjs";
 import { validateBundle } from "./validate.mjs";
@@ -228,12 +229,20 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
-    const { media, confirmations, provider } = record.execution.observed;
+    const { observed } = record.execution;
+    const { media, confirmations, provider } = observed;
     const live = record.evidenceLabel === LIVE;
     const output = media.assistantOutput;
     const segments = { caller: [], assistant: [] };
-    for (const { callerInput } of provider.events) {
-      if (!callerInput) continue;
+    for (const event of provider.events) {
+      if (event.kind !== "input_delivered") continue;
+      const { callerInput, inputDeliveryEvidence } = event;
+      check(
+        inputDeliveryEvidence.sha256 ===
+          manifestSha256(providerInputDeliveryProjection(observed, event)),
+        "artifact",
+        "unbound_provider_input_delivery_evidence",
+      );
       segments.caller.push({
         startMs: callerInput.firstCapturedMs,
         endMs: callerInput.captureEndedMs,

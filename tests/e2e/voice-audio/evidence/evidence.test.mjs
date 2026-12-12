@@ -13,6 +13,7 @@ import {
   manifestBytes,
   manifestSha256,
   MEDIA_ONLY,
+  providerInputDeliveryProjection,
   STAGES,
   VERSION,
 } from "./format.mjs";
@@ -106,7 +107,7 @@ function transport(deterministic, key = "one") {
   });
   const caller = track("caller");
   const assistant = track("assistant");
-  return {
+  const captured = {
     correlation: {
       attemptIdHash: hash(`${key}-attempt`),
       callIdHash,
@@ -186,14 +187,19 @@ function transport(deterministic, key = "one") {
         fallback: false,
         events: [
           providerEvent("session_created", 21),
-          providerEvent("input_committed", 41, {
+          providerEvent("input_delivered", 40, {
+            inputDeliveryIdHash: hash(`${key}-ingress-delivery`),
             callerInput: {
               firstCapturedMs: 20,
               captureEndedMs: 40,
+              workerIngressStartedMs: 40,
               pcmSha256: digestBytes(
                 artifactBytes.get(caller.wav.uri).subarray(44, 44 + 20 * 16),
               ),
             },
+          }),
+          providerEvent("input_committed", 41, {
+            inputDeliveryIdHash: hash(`${key}-ingress-delivery`),
           }),
           providerEvent("response_started", 82, { responseIdHash }),
           providerEvent("audio_delta", 92, { responseIdHash }),
@@ -228,6 +234,8 @@ function transport(deterministic, key = "one") {
       },
     },
   };
+  bindInputDelivery(captured.observed, captured.observed.provider.events[1]);
+  return captured;
 }
 
 function example({ deterministic = false, caseKey = caseId } = {}) {
@@ -540,6 +548,12 @@ function trackPcmDigest(media, direction, startMs, endMs) {
   );
 }
 
+function bindInputDelivery(observed, delivery) {
+  delivery.inputDeliveryEvidence = artifact(
+    manifestBytes(providerInputDeliveryProjection(observed, delivery)),
+  );
+}
+
 function utteranceEvidence(confirmation, readback) {
   return {
     workerSessionIdHash: confirmation.workerSessionIdHash,
@@ -813,6 +827,139 @@ test("provider credit survives a greeting and a subsequent reconnect with caller
   );
 });
 
+function reconnectFixture(readyMs) {
+  const { bundle, pins } = example();
+  const { observed } = bundle.cases[0].execution;
+  const { media, provider, usage } = observed;
+  const [ready, delivery, commit] = provider.events;
+  const sessionIdHash = hash("earlier-provider-session");
+  const inputDeliveryIdHash = hash("earlier-provider-input-delivery");
+  const oldDelivery = {
+    ...structuredClone(delivery),
+    sessionIdHash,
+    inputDeliveryIdHash,
+  };
+  bindInputDelivery(observed, oldDelivery);
+  provider.events.unshift(
+    { sessionIdHash, kind: "session_created", atMs: 20 },
+    oldDelivery,
+    { ...commit, sessionIdHash, inputDeliveryIdHash },
+    { sessionIdHash, kind: "disconnected", atMs: 45 },
+  );
+  usage.providerSessions = 2;
+  ready.atMs = readyMs;
+  delivery.atMs = Math.max(readyMs, 80);
+  delivery.callerInput = {
+    firstCapturedMs: 60,
+    captureEndedMs: 80,
+    workerIngressStartedMs: 80,
+    pcmSha256: trackPcmDigest(media, "caller", 60, 80),
+  };
+  commit.atMs = 81;
+  bindInputDelivery(observed, delivery);
+  return { bundle, pins, observed, oldDelivery, delivery, commit };
+}
+
+for (const [label, readyMs] of [
+  ["fresh caller ingress", 50],
+  ["caller ingress queued during disconnect", 81],
+]) {
+  test(`provider credit accepts ${label} after reconnect`, async () => {
+    const { bundle, pins } = reconnectFixture(readyMs);
+    resealCases(bundle);
+    const verified = await verifyBundleArtifacts(bundle, pins, (uri) =>
+      artifactBytes.get(uri),
+    );
+    assert.equal(verified.livePasses, 1);
+  });
+}
+
+for (const [label, mutate, code] of [
+  [
+    "a reconnect commit that cites the old session's actual delivery",
+    ({ observed, delivery, oldDelivery, commit }) => {
+      observed.provider.events.splice(
+        observed.provider.events.indexOf(delivery),
+        1,
+      );
+      commit.inputDeliveryIdHash = oldDelivery.inputDeliveryIdHash;
+      commit.atMs = 59;
+    },
+    "missing_same_session_input_delivery",
+  ],
+  [
+    "a new delivery that claims the old session's RTP under a different ID",
+    ({ observed, delivery, oldDelivery, commit }) => {
+      delivery.atMs = 58;
+      delivery.callerInput = {
+        ...oldDelivery.callerInput,
+        workerIngressStartedMs: 56,
+      };
+      commit.atMs = 59;
+      bindInputDelivery(observed, delivery);
+    },
+    "reused_provider_input_capture",
+  ],
+  [
+    "a partially overlapping range previously delivered without a commit",
+    ({ observed, delivery, commit }) => {
+      observed.provider.events.splice(2, 1);
+      delivery.atMs = 58;
+      delivery.callerInput = {
+        firstCapturedMs: 25,
+        captureEndedMs: 45,
+        workerIngressStartedMs: 56,
+        pcmSha256: trackPcmDigest(observed.media, "caller", 25, 45),
+      };
+      commit.atMs = 59;
+      bindInputDelivery(observed, delivery);
+    },
+    "reused_provider_input_capture",
+  ],
+  [
+    "a queued transfer whose Worker ingress predates the prior disconnect",
+    ({ observed, delivery, commit }) => {
+      delivery.atMs = 58;
+      delivery.callerInput = {
+        firstCapturedMs: 40,
+        captureEndedMs: 55,
+        workerIngressStartedMs: 44,
+        pcmSha256: trackPcmDigest(observed.media, "caller", 40, 55),
+      };
+      commit.atMs = 59;
+      bindInputDelivery(observed, delivery);
+    },
+    "provider_delivery_outside_worker_ingress_window",
+  ],
+  [
+    "an apparent fresh delivery backed by the old session receipt",
+    ({ delivery, oldDelivery }) =>
+      (delivery.inputDeliveryEvidence = oldDelivery.inputDeliveryEvidence),
+    "unbound_provider_input_delivery_evidence",
+  ],
+  [
+    "a second commit on one delivery in the same session",
+    ({ observed, commit }) =>
+      observed.provider.events.splice(
+        observed.provider.events.indexOf(commit) + 1,
+        0,
+        { ...commit, atMs: 82 },
+      ),
+    "missing_same_session_input_delivery",
+  ],
+]) {
+  test(`provider credit rejects ${label}`, async () => {
+    const fixture = reconnectFixture(50);
+    mutate(fixture);
+    const { bundle, pins } = fixture;
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
+
 for (const [name, mutate, code] of [
   [
     "a commit and response before the first caller RTP",
@@ -834,37 +981,47 @@ for (const [name, mutate, code] of [
     "provider_input_outside_causal_caller_capture",
   ],
   [
-    "ingress sampled after the commit",
-    (_observed, commit) =>
-      (commit.callerInput.captureEndedMs = commit.atMs + 1),
+    "ingress sampled after the delivery and commit",
+    (_observed, delivery, commit) =>
+      (delivery.callerInput.captureEndedMs = commit.atMs + 1),
     "provider_input_outside_causal_caller_capture",
   ],
   [
     "a missing ingress projection",
-    (_observed, commit) => delete commit.callerInput,
+    (_observed, delivery) => delete delivery.callerInput,
     "invalid_provider_caller_input_identity",
   ],
   [
     "PCM from a different input slice",
-    ({ media }, commit) =>
-      (commit.callerInput.pcmSha256 = trackPcmDigest(media, "caller", 40, 60)),
+    (observed, delivery) => {
+      delivery.callerInput.pcmSha256 = trackPcmDigest(
+        observed.media,
+        "caller",
+        40,
+        60,
+      );
+      bindInputDelivery(observed, delivery);
+    },
     "provider_input_pcm_digest_mismatch",
   ],
   [
     "silent input inside an otherwise audible track",
-    ({ media }, commit) => {
+    (observed, delivery, commit) => {
+      delivery.atMs = 60;
       commit.atMs = 61;
-      commit.callerInput = {
+      delivery.callerInput = {
         firstCapturedMs: 40,
         captureEndedMs: 60,
-        pcmSha256: trackPcmDigest(media, "caller", 40, 60),
+        workerIngressStartedMs: 60,
+        pcmSha256: trackPcmDigest(observed.media, "caller", 40, 60),
       };
+      bindInputDelivery(observed, delivery);
     },
     "silent_provider_input_wav",
   ],
   [
     "a response created before its own session committed caller audio",
-    ({ provider }, commit) => {
+    ({ provider }, _delivery, commit) => {
       const response = provider.events.find(
         ({ kind }) => kind === "response_started",
       );
@@ -877,10 +1034,8 @@ for (const [name, mutate, code] of [
   test(`provider credit rejects ${name}`, async () => {
     const { bundle, pins } = example();
     const { observed } = bundle.cases[0].execution;
-    const commit = observed.provider.events.find(
-      ({ kind }) => kind === "input_committed",
-    );
-    mutate(observed, commit);
+    const [, delivery, commit] = observed.provider.events;
+    mutate(observed, delivery, commit);
     resealCases(bundle);
     await assert.rejects(
       verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
