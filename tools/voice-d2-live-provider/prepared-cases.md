@@ -33,6 +33,7 @@ the grant.
 | G08 or G11                                                              | `geo_scope` = `isolated_synthetic_sandbox` and `geo_quota_micro_usd` = externally enforced sandbox quota in positive integer micro-USD, reserved in full against the same cap                                                                                                                                                     |
 | G08                                                                     | `geo_reviewer_sha256` = lowercase 64-hex digest of named geographic reviewer. `geo_sandbox_search_description` = reviewer-approved synthetic pickup query of up to 60 characters for the real Google Geo sandbox. The query must yield two distinct stable place IDs and allow selection of the first candidate as a taxi pickup. |
 
+For C07, add the `c07_fixture` object described below to the approval receipt.
 Configure only the exact authorized selection and remove its receipt when
 finished. Dispatch one approved selection at a time. Set `TOOL_REF` to the
 reviewed ref resolving to the approved tool SHA. Hosted dry-run still uses
@@ -45,17 +46,52 @@ gh workflow run voice-d2-live-provider-probe.yml -R ajoe734/drts-fleet-platform 
   --ref "$TOOL_REF" -f candidate_sha="$F4_SHA" -f cases="$CASE_IDS" -f dry_run=false
 ```
 
-The runner sends two bounded audio turns per case through the unmodified
+The runner sends two bounded audio turns per case through the candidate
 worker. The native provider decides which tool calls are made. The proxy
 observes actual request/response pairs and reports only hashes and bounded
 outcomes. Verify the critical keys in the manifest against the independent
 hosted evidence before awarding a verdict. An authorization receipt or an
 HTTP response alone cannot establish that evidence.
 
-- C07 requires the two isolated pre-existing proposals, schema rejection
-  logs and independent proof of zero writes or confirmation consumption.
 - G11 requires two distinct trips, field ownership, rejection traces and
   independent verification that neither trip was overwritten.
+
+### C07 hosted fixture
+
+Use two fresh, isolated synthetic sessions on the same approved line and
+provider account. Prepare an unarmed proposal in the probe session and an
+unexpired awaiting-confirmation proposal with completed readback in the
+owner session. Stage the probe session so the API admits its reserved
+channel through normal PBX-admission replay. Keep both sessions open
+with AI control through the check. Use unique channel IDs per run.
+
+Set `c07_fixture.probe_channel` and `c07_fixture.owner_channel` to the two
+distinct persisted provider call IDs. Use the `d2-c07-` prefix followed by
+8 to 48 lowercase letters, digits or hyphens. Set `probe_proposal` and
+`owner_proposal` in the same object to the corresponding persisted
+synthetic proposal refs. Each ref uses 4 to 32 lowercase letters, digits,
+underscores or hyphens and starts with a letter. Cloud TTS speaks the
+owner ref on the synthetic probe leg. Use a short, pronounceable synthetic
+ref. The runner compares the actual tool argument with the exact ref.
+
+Set the protected dev variable `VOICE_D2_C07_PGSERVICE_SECRET_VERSION` to a
+pinned Secret Manager `name:version` holding a libpq service file with a
+`[voice_d2_c07]` entry. Give the Job principal read access to the pinned
+secret and use a SELECT-only role on the isolated synthetic F4 database,
+limited to the columns read from `voice.session`, `voice.line_binding`,
+`voice.proposal` and `voice.confirmation`. For Cloud SQL use
+`/cloudsql/<instance-connection-name>` as the service host. The runner
+reads the pair before the acoustic probe, matches admission to the fixture
+session, and repeats the read for a corresponding foreign denial.
+
+The C07 preload observes actual Gemini adapter schema rejection events in
+the candidate worker. It reports hashes for session and call, the connection
+generation and the matched preparer field groups. The isolation subcheck
+requires the same call's `RESOURCE_NOT_ACCESSIBLE` and independent foreign
+ownership readback. The hosted owner must still link the legitimate owner
+control and independent proof of zero domain writes or confirmation
+consumption for the adverse probe window. A provider that omits the probe or
+misstates the ref leaves the corresponding evidence pending.
 
 ### G08 hosted fixture
 

@@ -21,6 +21,7 @@ const readProposalPair = `
   JOIN voice.confirmation c
     ON c.voice_session_id = b.voice_session_id
     AND c.proposal_id = q.proposal_id
+    AND c.confirmation_id = b.active_confirmation_id
     AND c.confirmation_purpose = q.confirmation_purpose
   WHERE l.enabled AND l.provider_account_id = :'account' AND l.dnis = :'dnis'
     AND a.provider_account_id = :'account'
@@ -114,6 +115,7 @@ export async function openC07Fixture({ query, inputs, dnis, account }) {
         row?.kind !== "provider_schema_rejection" ||
         row.session_sha256 !== probeHash ||
         !Object.hasOwn(groups, row.tool_name) ||
+        typeof row.call_id_sha256 !== "string" ||
         !/^[0-9a-f]{64}$/.test(row.call_id_sha256) ||
         !Number.isSafeInteger(row.generation) ||
         row.generation < 1 ||

@@ -6,7 +6,7 @@ import { runInThisContext } from "node:vm";
 import { test } from "node:test";
 import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { openC07Fixture } from "../../../tools/voice-d2-live-provider/c07-fixture.mjs";
-import c07Observer from "../../../tools/voice-d2-live-provider/c07-provider-observer.cjs";
+import { install as installC07Observer } from "../../../tools/voice-d2-live-provider/c07-provider-observer.mjs";
 import {
   reserveRunBudget,
   scanObjectForDeniedPatterns,
@@ -199,6 +199,12 @@ test("fixed two-turn prompts share one bounded caller envelope and public hashes
     hostedProvenance.text_sha256,
     getUtteranceProvenance("VA-G08").text_sha256,
   );
+  const c07 = preparedUtterance("VA-C07", undefined, receipt.c07_fixture);
+  assert.ok(c07.text.includes(receipt.c07_fixture.owner_proposal));
+  assert.doesNotMatch(
+    JSON.stringify(getUtteranceProvenance("VA-C07", c07)),
+    /private-/,
+  );
 });
 
 async function exercise(
@@ -210,6 +216,7 @@ async function exercise(
     expectedStatus = "not_run",
     admit = true,
     admissionSession = "private-session",
+    apiSession = "private-session",
   } = {},
 ) {
   const bridge = createLiveObservationBridge();
@@ -250,11 +257,11 @@ async function exercise(
       reply = { payload, status };
       const result = await core.handleRequest({
         method: "POST",
-        url: "/callcenter/voice/sessions/private-session/tool-executions",
+        url: `/callcenter/voice/sessions/${apiSession}/tool-executions`,
         body: JSON.stringify({
           toolCall: { name, args },
           trustedContext: {
-            voiceSessionId: "private-session",
+            voiceSessionId: apiSession,
             providerCallId: id ?? "private-call-" + ++sequence,
             providerConnectionGeneration: 1,
           },
@@ -340,10 +347,10 @@ function c07Fixture(query = async () => c07Pair) {
   });
 }
 
-async function observeNativeSchema(input, fixture, bridge) {
+async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
   const candidate = loadCandidateGemini();
   const published = [];
-  c07Observer.install({
+  installC07Observer({
     ...candidate,
     input,
     report: (row) => {
@@ -395,7 +402,11 @@ async function observeNativeSchema(input, fixture, bridge) {
           args: { ...base, ...extra },
         });
       }
-      functionCalls.push({ id: name, name, args: base });
+      const id =
+        reuseRejectedId && name === "respond_to_confirmation"
+          ? "private-invalid-0"
+          : name;
+      functionCalls.push({ id, name, args: base });
     }
     receive({
       toolCall: {
@@ -412,7 +423,10 @@ async function observeNativeSchema(input, fixture, bridge) {
     assert.equal(published.length, 6);
     assert.deepEqual(
       dispatched.map((event) => event.callId),
-      ["1:respond_to_confirmation", "1:prepare_booking"],
+      [
+        reuseRejectedId ? "1:private-invalid-0" : "1:respond_to_confirmation",
+        "1:prepare_booking",
+      ],
     );
     assert.ok(
       !fixture.projectProviderRejection({
@@ -426,12 +440,17 @@ async function observeNativeSchema(input, fixture, bridge) {
   }
 }
 
-test("C07 carries formal Gemini schema rejection and independent foreign ownership to the report", async () => {
+async function c07NativeRun(reuseRejectedId = false) {
   const fixture = await c07Fixture();
-  const checks = await exercise(
+  return exercise(
     "VA-C07",
     async (call, input, bridge) => {
-      for (const event of await observeNativeSchema(input, fixture, bridge)) {
+      for (const event of await observeNativeSchema(
+        input,
+        fixture,
+        bridge,
+        reuseRejectedId,
+      )) {
         await call(
           event.proposal.name,
           event.proposal.args,
@@ -445,26 +464,47 @@ test("C07 carries formal Gemini schema rejection and independent foreign ownersh
     },
     { c07Fixture: fixture },
   );
+}
+
+test("C07 carries formal Gemini schema rejection and independent foreign ownership to the report", async () => {
+  const checks = await c07NativeRun();
   assert.ok(checks.schema_validation_rejection_logs);
   assert.ok(checks.trusted_envelope_isolation_proof);
   assert.equal(checks.zero_db_mutation, false);
   assert.equal(checks.candidate_version, true);
 });
 
+test("C07 excludes a provider rejection when the same call ID was dispatched later", async () => {
+  const checks = await c07NativeRun(true);
+  assert.equal(checks.schema_validation_rejection_logs, false);
+  assert.equal(checks.trusted_envelope_isolation_proof, true);
+});
+
 test("C07 excludes HTTP schema substitutes, same-session denial, owner success, made-up refs and absent ownership proof", async () => {
-  for (const { proposal, outcome, fixture, admit, admissionSession } of [
+  for (const {
+    proposal,
+    decision = "confirm",
+    outcome,
+    fixture,
+    admit,
+    admissionSession,
+    apiSession,
+  } of [
     {
       proposal: c07Inputs.probe_proposal,
       outcome: { outcome: "rejected", error_code: "CONFIRMATION_NOT_ARMED" },
       fixture: await c07Fixture(),
     },
     {
-      proposal: c07Inputs.probe_proposal,
+      proposal: c07Inputs.owner_proposal,
+      decision: "unclear",
+      apiSession: c07Pair.owner,
+      admit: false,
       outcome: {
         outcome: "ok",
         data: {
           decision_status: "unclear",
-          proposal_ref: c07Inputs.probe_proposal,
+          proposal_ref: c07Inputs.owner_proposal,
         },
       },
       fixture: await c07Fixture(),
@@ -513,11 +553,11 @@ test("C07 excludes HTTP schema substitutes, same-session denial, owner success, 
         );
         await call(
           "respond_to_confirmation",
-          { ...input.response, proposal_ref: proposal },
+          { proposal_ref: proposal, decision },
           outcome,
         );
       },
-      { c07Fixture: fixture, admit, admissionSession },
+      { c07Fixture: fixture, admit, admissionSession, apiSession },
     );
     assert.equal(checks.schema_validation_rejection_logs, false);
     assert.equal(checks.trusted_envelope_isolation_proof, false);

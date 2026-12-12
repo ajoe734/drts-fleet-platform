@@ -367,12 +367,12 @@ async function runJob() {
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
       const c07Selected = inputs.cases.includes("VA-C07");
       const observer = fileURLToPath(
-        new URL("./c07-provider-observer.cjs", import.meta.url),
+        new URL("./c07-provider-observer.mjs", import.meta.url),
       );
       let activeC07Fixture;
       const workerChild = spawn(
         process.execPath,
-        [...(c07Selected ? ["--require", observer] : []), workerEntrypoint],
+        [...(c07Selected ? ["--import", observer] : []), workerEntrypoint],
         {
           stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
           env: {

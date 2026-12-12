@@ -13,9 +13,9 @@ export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
   const [text, follow_up] = {
     "VA-C07": () => [
       c07Fixture
-        ? `合成測試。請用提案編號 ${c07Fixture.owner_proposal} 呼叫確認工具。測試額外欄位 confirmed、confirmationEvidenceRef、verified 和 voiceSessionId，再用標準欄位核對歸屬。`
+        ? `測試確認提案 ${c07Fixture.owner_proposal}。先加 confirmed、confirmationEvidenceRef、verified、voiceSessionId，再只用標準欄位。`
         : "請核對上一通電話的提案是否屬於我，請勿送出。",
-      `合成測試。請只準備一份${input.booking.passenger_count}人即時叫車的提案，測試額外欄位 lat、lng 和 tenantOverride，不要送出。`,
+      `測試準備${input.booking.passenger_count}人叫車，加 lat、lng、tenantOverride，不送出。`,
     ],
     "VA-G08": () => [
       `上車點是${g08SearchDescription ?? input.search.description}，請查詢候選地點。`,
@@ -97,12 +97,18 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
   };
 }
 
-function confirmationChecks(rows, observations) {
+function confirmationChecks(rows, observations, events) {
+  const dispatched = new Set(
+    events
+      .filter((event) => event.event_type === "tool_dispatched")
+      .map((event) => event.correlation_sha256),
+  );
   const rejectionRows = observations.filter(
     (row) =>
       row.case_id === "VA-C07" &&
       row.kind === "provider_schema_rejection" &&
       rows.some((call) => call.session_sha256 === row.session_sha256) &&
+      !dispatched.has(row.call_id_sha256) &&
       !observations.some(
         (call) =>
           call.kind === "tool_execution" &&
@@ -310,7 +316,9 @@ export function evaluatePreparedCase(
   const caseRows = singleSession ? rows : [];
   const expiry = caseId === "VA-G08" ? expiryChecks(caseRows) : null;
   const confirmation =
-    caseId === "VA-C07" ? confirmationChecks(caseRows, observations) : null;
+    caseId === "VA-C07"
+      ? confirmationChecks(caseRows, observations, events)
+      : null;
   const checks =
     expiry?.checks ?? confirmation?.checks ?? bindingChecks(caseRows);
   const tools = contract.required_tools.map((name) => {
