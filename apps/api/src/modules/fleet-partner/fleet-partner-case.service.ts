@@ -1090,13 +1090,13 @@ export class FleetPartnerCaseService {
             // Keep the original fields for existing consumers. Only the
             // server-written relation identifies a current Fleet reply.
             const hasReplyLabel = entry.note.includes("[車行回覆");
-            const isFleetReply = entry.fleetReplyAttachments !== undefined;
-            const { body, attachments } = isFleetReply
+            const replyAttachments = entry.fleetReplyAttachments;
+            const { body, attachments } = replyAttachments
               ? {
                   body: entry.note,
-                  attachments: entry.fleetReplyAttachments.map(
-                    (attachment) => ({ ...attachment }),
-                  ),
+                  attachments: replyAttachments.map((attachment) => ({
+                    ...attachment,
+                  })),
                 }
               : splitLegacyAttachmentManifest(
                   entry.note,
@@ -1104,7 +1104,7 @@ export class FleetPartnerCaseService {
                   verifyAttachment,
                 );
             const presentation: FleetCaseTimelineEvent["presentation"] =
-              isFleetReply
+              replyAttachments
                 ? {
                     kind: "fleet_reply",
                     body: readComplaintReplyBody(
