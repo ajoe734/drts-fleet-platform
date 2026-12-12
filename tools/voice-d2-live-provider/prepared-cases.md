@@ -141,10 +141,11 @@ The `cross_scope_rejection_logs` observations in `case-results.json` link
 each rejected call to the source and target searches in the same session
 and connection generation. They include call, task, location task and
 candidate hashes, both search versions, and the fixed classification
-`candidate_not_owned_by_location_task`. The evaluator requires both
-classifications from the candidate-ownership branch of `select`. Verify
-the legitimate own-scope control and independently read back both trips,
-their fields, and order/audit records to establish `zero_crossed_order_proof`.
+`candidate_not_owned_by_location_task`. The evaluator requires two distinct
+`select` denials that share the exact outward pickup search and candidate.
+Unpaired denials remain visible as partial evidence. Verify the legitimate
+own-scope control and independently read back both trips, their fields, and
+order/audit records to establish `zero_crossed_order_proof`.
 
 Absent traces, missing provider branches and unverified database effects
 remain `not_run`. The runner never promotes these rows to D2 pass. The
