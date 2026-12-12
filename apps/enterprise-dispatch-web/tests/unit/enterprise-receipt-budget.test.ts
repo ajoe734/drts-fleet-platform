@@ -12,6 +12,8 @@ import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/
 const appRoot = resolve(__dirname, "../..");
 const costCenterCode = "CC-ENG 2";
 const quotaPath = `/api/tenant/cost-centers/${encodeURIComponent(costCenterCode)}/quota`;
+const bookingId = "EB-7K2E1D";
+const bookingPath = `/api/tenant/bookings/${bookingId}`;
 
 function loadBookingPage(locale: "en" | "zh", signedIn = true) {
   return createUiModuleLoader(appRoot, {
@@ -41,7 +43,12 @@ function loadBookingPage(locale: "en" | "zh", signedIn = true) {
         children: React.ReactNode;
       }) => React.createElement("a", { href }, children),
     },
-    "next/navigation": { useRouter: () => ({}) },
+    "next/navigation": {
+      useRouter: () => ({}),
+      notFound: () => {
+        throw new Error("Not found");
+      },
+    },
   });
 }
 
@@ -52,6 +59,7 @@ function apiResponse(data: unknown, status = 200) {
 function mockEnterpriseApi(
   quotaStatus = 200,
   remaining: number | null = 524675,
+  booking?: { status: "active" | "cancelled" | "completed"; tenantId?: string },
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -81,6 +89,20 @@ function mockEnterpriseApi(
     if (path === "/api/tenant/cost-centers") {
       return apiResponse({
         items: [{ code: costCenterCode, activeFlag: true }],
+      });
+    }
+    if (booking && path === bookingPath) {
+      return apiResponse({
+        bookingId,
+        orderId: "order-eng",
+        tenantId: booking.tenantId ?? "tenant-eng",
+        status: booking.status,
+        pickup: { address: "Engineering office" },
+        dropoff: { address: "Taipei Main Station" },
+        passenger: { name: "Test passenger" },
+        reservationWindowStart: "2026-12-15T10:00:00+08:00",
+        costCenter: costCenterCode,
+        quotedFare: { amountMinor: 218000, currency: "TWD" },
       });
     }
     if (path === quotaPath) {
@@ -114,6 +136,14 @@ async function renderReview(costCenter = costCenterCode, signedIn = true) {
       searchParams: Promise.resolve({ cc: costCenter, ccLabel: costCenter }),
     }),
   );
+}
+
+async function loadReceipt(signedIn = true) {
+  const loadUi = loadBookingPage("en", signedIn);
+  const { default: ReceiptPage } = loadUi<
+    typeof import("@/app/receipts/[bookingId]/page")
+  >(resolve(appRoot, "app/receipts/[bookingId]/page.tsx"));
+  return ReceiptPage({ params: Promise.resolve({ bookingId }) });
 }
 
 afterEach(() => {
@@ -171,5 +201,61 @@ describe("enterprise booking review and history", () => {
     expect(renderToStaticMarkup(await BookingsHistoryPage())).toContain(
       "Sign in with an active enterprise account to view your bookings.",
     );
+  });
+});
+
+describe("enterprise receipt outcome", () => {
+  it("uses the authenticated booking read for an active trip", async () => {
+    const requests = mockEnterpriseApi(200, null, { status: "active" });
+    const html = renderToStaticMarkup(await loadReceipt());
+
+    expect(requests).toContainEqual({
+      path: bookingPath,
+      authorization: "Bearer signed-session",
+      tenantId: "tenant-eng",
+    });
+    expect(html).toContain("Engineering office");
+    expect(html).toContain("Trip has not been completed");
+    expect(html).not.toContain("Trip completed");
+    expect(html).not.toContain("2,180");
+  });
+
+  it("shows the actual outcome of a cancelled booking", async () => {
+    mockEnterpriseApi(200, null, { status: "cancelled" });
+
+    const html = renderToStaticMarkup(await loadReceipt());
+
+    expect(html).toContain("Cancelled trips do not have a receipt.");
+    expect(html).not.toContain("Trip completed");
+  });
+
+  it("does not turn a completed booking quote into a receipt", async () => {
+    mockEnterpriseApi(200, null, { status: "completed" });
+
+    const html = renderToStaticMarkup(await loadReceipt());
+
+    expect(html).toContain("Trip completed");
+    expect(html).toContain("does not have a downloadable receipt yet");
+    expect(html).not.toContain("2,180");
+    expect(html).not.toContain("Download receipt PDF");
+  });
+
+  it("rejects missing and mismatched tenant bookings", async () => {
+    mockEnterpriseApi();
+    await expect(loadReceipt()).rejects.toThrow("Not found");
+
+    mockEnterpriseApi(200, null, {
+      status: "completed",
+      tenantId: "another-tenant",
+    });
+    await expect(loadReceipt()).rejects.toThrow("Not found");
+  });
+
+  it("requires a session before reading any booking data", async () => {
+    const requests = mockEnterpriseApi();
+    const page = await loadReceipt(false);
+
+    expect(page.props.kind).toBe("auth-required");
+    expect(requests).toEqual([]);
   });
 });
