@@ -932,6 +932,8 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       { label: "negative epoch", evidence: { armedAtInputEpoch: -1 } },
       { label: "fractional epoch", evidence: { armedAtInputEpoch: 0.5 } },
       { label: "value is null", evidence: { armedAtInputEpoch: null } },
+      { label: "numeric string zero", evidence: { armedAtInputEpoch: "0" } },
+      { label: "numeric string one", evidence: { armedAtInputEpoch: "1" } },
       {
         label: "value is a non-numeric string",
         evidence: { armedAtInputEpoch: "not-a-number" },

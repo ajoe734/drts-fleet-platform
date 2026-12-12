@@ -184,13 +184,12 @@ function makeSpeechMuLawFrame(): Uint8Array {
 }
 
 // R03 F02 fixture fix: the local VAD only records a fresh caller-utterance
-// ref (and admits a new turn) on the false->true edge of `inSpeech`
+// ref on the false->true edge of `inSpeech`
 // (native-voice-route.ts `handleInboundAudio`). Two proposals back-to-back
 // in the same test, each contributing only one speech frame, left
 // `inSpeech` already `true` going into the second proposal's "caller says
 // OK" frame -- it landed on the steady-state branch instead of a new onset,
-// so no new ref/turn ever armed that confirmation's evidence and the real
-// `armedAtInputEpoch` gate correctly rejected it. A silence frame (mu-law
+// so no new ref was recorded for that confirmation. A silence frame (mu-law
 // 0xff, matching `MULAW_SILENCE_BYTE` in native-confirmation-wiring.ts)
 // between proposals drops `inSpeech` back to `false` first, so each
 // proposal's confirmation frame is again a genuine new-speech onset.
@@ -298,7 +297,6 @@ function createRealConfirmationApiClient(
     proposalId: string;
     confirmationPurpose: string;
     state: string;
-    evidence: { armedAtInputEpoch?: number };
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -338,7 +336,6 @@ function createRealConfirmationApiClient(
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
-          evidence: {},
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -364,7 +361,6 @@ function createRealConfirmationApiClient(
         );
         if (!found) return { rows: [], rowCount: 0 };
         found.state = "awaiting_answer";
-        found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
@@ -592,9 +588,6 @@ function createRealConfirmationApiClient(
   return {
     client,
     getSessionState: () => sessionState,
-    recordCallerSpeech: () => {
-      sessionState = { ...sessionState, inputEpoch: sessionState.inputEpoch + 1 };
-    },
     getConfirmations: () => confirmations,
     executedToolCalls,
     markReadbackCalls,
@@ -875,7 +868,6 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
-    api.recordCallerSpeech();
 
     callTransport.emitServerEvent({
       type: "response.created",
@@ -1024,7 +1016,6 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         sessionId: SESSION_ID,
         chunk: makeSpeechMuLawFrame(),
       });
-      api.recordCallerSpeech();
 
       callTransport.emitServerEvent({
         type: "response.created",
@@ -1172,7 +1163,6 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
-    api.recordCallerSpeech();
 
     gemini.emitMessage({
       toolCall: {
