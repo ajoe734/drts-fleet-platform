@@ -21,7 +21,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -45,7 +46,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -69,7 +71,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": ["f2-compose"],
@@ -111,7 +114,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -135,12 +139,14 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "failed"
+          "hosted_r03_repaired_25": "failed",
+          "hosted_r03_cancellation_diagnostic_25": "failed"
         }
       ],
       "existing_evidence": [],
       "assertions_execution_status": "failed_after_partial_readback",
-      "source_authorities": ["cancel", "orders", "confirmation"]
+      "source_authorities": ["cancel", "orders", "confirmation"],
+      "cancellation_diagnostic_observations": "Diagnostic 48938757006 confirmed the 14:00 row cancelled v1 and the full 09:00 row unchanged. The v2 assertion still failed; resource release and ambiguous-reference handling remain outside this probe."
     },
     {
       "case_id": "VA-L08",
@@ -159,7 +165,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -183,13 +190,15 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -213,7 +222,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -237,7 +247,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -261,7 +272,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -285,12 +297,14 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "failed"
+          "hosted_r03_repaired_25": "failed",
+          "hosted_r03_cancellation_diagnostic_25": "failed"
         }
       ],
       "existing_evidence": [],
       "assertions_execution_status": "failed_after_partial_readback",
-      "source_authorities": ["cancel", "orders", "confirmation"]
+      "source_authorities": ["cancel", "orders", "confirmation"],
+      "cancellation_diagnostic_observations": "Diagnostic 48938757006 confirmed cancellation of the intended order and an independently committed cancellation intent with a succeeded operation projection. The persisted version remained v1; release accounting remains unverified."
     },
     {
       "case_id": "VA-B05",
@@ -309,7 +323,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -333,7 +348,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -357,7 +373,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -381,7 +398,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -404,7 +422,8 @@
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-B09: real refund eligibility submits one review case with operation link and zero PSP refunds",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -434,12 +453,14 @@
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-B10: confirmed policy refund persists synthetic PSP receipt and one journal key across replay",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -469,17 +490,20 @@
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts",
-          "hosted_r03_repaired_25": "failed"
+          "hosted_r03_repaired_25": "failed",
+          "hosted_r03_cancellation_diagnostic_25": "failed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once",
-          "hosted_r03_repaired_25": "failed"
+          "hosted_r03_repaired_25": "failed",
+          "hosted_r03_cancellation_diagnostic_25": "failed"
         }
       ],
       "existing_evidence": [],
       "assertions_execution_status": "failed_after_partial_readback",
-      "source_authorities": ["booking", "cancel", "confirmation", "orders"]
+      "source_authorities": ["booking", "cancel", "confirmation", "orders"],
+      "cancellation_diagnostic_observations": "Diagnostic 48938757006 reached separate same-product rebook and independent succeeded projections after a soft v2 failure. In the fault probe the injected transport rejection and retained cancellation were observed. The replacement projected accepted with no resource, failing the null projection check independently of v2. Public status, independent post-fault rollback/counts, and retry/replay assertions were not reached."
     },
     {
       "case_id": "VA-C01",
@@ -498,7 +522,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -522,7 +547,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -546,13 +572,15 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -576,7 +604,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -600,7 +629,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -624,7 +654,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -648,7 +679,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C08: presenting a second proposal invalidates only the previous active slot",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -672,7 +704,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -696,7 +729,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C10: proposal expiry is persisted and cannot consume the awaiting slot",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -720,7 +754,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C11: mismatched confirmation purpose cannot consume booking slot",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -744,12 +779,14 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status",
           "hosted_r03_original_20": "failed",
-          "hosted_r03_repaired_25": "failed"
+          "hosted_r03_repaired_25": "failed",
+          "hosted_r03_cancellation_diagnostic_25": "failed"
         }
       ],
       "existing_evidence": [],
       "assertions_execution_status": "failed_after_partial_readback",
-      "source_authorities": ["cancel", "orders", "confirmation"]
+      "source_authorities": ["cancel", "orders", "confirmation"],
+      "cancellation_diagnostic_observations": "Diagnostic 48938757006 read both create receipts byte-for-byte unchanged and the independent committed cancellation intent with its succeeded operation projection. The v2 assertion still failed, and speech/status sequence remains unobserved."
     },
     {
       "case_id": "VA-G03",
@@ -768,7 +805,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -792,13 +830,15 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-G08: expired candidate revalidates stable identity after provider reorder and persists fresh location",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -822,7 +862,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -846,7 +887,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -870,7 +912,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -894,7 +937,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -918,7 +962,8 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -942,13 +987,15 @@
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
           "title": "VA-S05: changed control owner/lease blocks new confirmation without consuming prior state",
           "hosted_r03_original_20": "passed",
-          "hosted_r03_repaired_25": "passed"
+          "hosted_r03_repaired_25": "passed",
+          "hosted_r03_cancellation_diagnostic_25": "passed"
         }
       ],
       "existing_evidence": [],
@@ -961,7 +1008,7 @@
     "partial_existing_evidence": "Only explicitly named assertions have hosted component evidence at the linked checkout. No full written-case pass.",
     "not_implemented": "No valid real-domain PG probe for this obligation; concrete missing boundary stated in limits.",
     "passed_with_independent_readbacks": "Final reporter passed all mapped W7 probes at the recorded checkout; each has independent readbacks.",
-    "failed_after_partial_readback": "Mapped probes failed. Some reads ran before the failing assertion; later assertions were not reached."
+    "failed_after_partial_readback": "Mapped probes failed. Use the per-run failure messages and readback labels to identify the executed assertions and unexecuted checks."
   },
   "provenance_path": "hosted-evidence.json",
   "historical_regression_only": ["dbqa-v0147"],
@@ -1074,5 +1121,12 @@
     "job_id": 150494397041,
     "artifact_id": 16599977141,
     "scope": "Only results at this immutable composition. Per-title readback labels and failures are in hosted-evidence.json."
+  },
+  "hosted_r03_cancellation_diagnostic_25": {
+    "checkout_sha": "1b23a6a3b33569e532735b2260dd6f16040c997f",
+    "run_id": 48938757006,
+    "job_id": 150528214949,
+    "artifact_id": 16605056842,
+    "scope": "All mapped components ran on the immutable older product checkout; three probes failed. Independent post-failure readbacks and exact assertions are recorded in hosted-evidence.json."
   }
 }

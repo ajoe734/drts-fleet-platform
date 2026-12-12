@@ -8,6 +8,8 @@
 `hosted_r03_repaired_25` 逐案對應 run 48926234209 的最終測試結果及獨立讀回。
 33 案對應的 probes 全數通過，另外 4 案（L06、B04、C12、B11）對應 3 個失敗的 probes，
 仍保留失敗前的部分讀回。舊組合的 20 項結果保留在 `hosted_r03_original_20`。
+`hosted_r03_cancellation_diagnostic_25` 對應 run 48938757006，補上 4 案在版本斷言失敗後的
+讀回範圍，以及 B11 故障交易的另一項狀態投影失敗。
 B11 的跨產品可售性、正式複合 preflight 與持久化補償追蹤仍缺證據。
 原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
 只能證明讀取與 linking guard，不能當作第二次產品建單成功。
@@ -122,21 +124,32 @@ B09／B10 三項 probe 都在 run 48926234209 通過並附獨立讀回。前一 
 gateway 授權清單／PSP stub 邊界與尚未覆蓋的政策版本切換、payment／voice 兩交易間
 crash 恢復列在 case-index。
 
-B11 兩個 probe 的同產品預覽讀回均證明原單與業務筆數未變。兩次確認取消都寫入
-`status=cancelled`，但 SQL 與 JSON 的 `aggregateVersion` 仍為 `1`，測試預期 `2`。
-下列後半段在該 run 未執行：
+B11 的同產品預覽在 run 48926234209 與診斷 run 48938757006 都保持原單及業務筆數。
+兩個 probe 取消後的 SQL 與 JSON 版本仍為 v1，預期 v2。診斷 run 繼續執行後取得下列讀回。
 
-- 同產品新方案 proposal／取消 preview 不改舊單；分開確認後舊單 cancelled v2、
-  新單獨立，兩個 operation_ref 與 receipt projection 各自可讀。取消由 committed
-  intent 投影；實體 command_receipt 只有原建單與重訂各一筆。
-- 新單 order/link 寫入後、command_receipt 寫入前注入 SQL transport failure，
-  新單交易及 confirmation consumption 回滾、舊取消保持；intent 仍 drafting、
-  receipt projection 為 null、get_operation_status 為 drafting。明確重試與 replay
-  最終只有一筆重訂。fixture 沒有造補償案件／收據。
+- 分開確認的正向 probe 讀到獨立的新訂單、各自 succeeded 的取消與建單 operation
+  投影，且舊單取消保留。`command_receipt` 只有原建單與重訂各一筆，取消由 committed
+  intent 投影。最終業務讀回為 2 orders、2 receipts、2 links、3 consumed confirmations。
+- 故障 probe 在 replacement receipt 寫入前收到預期的注入 transport rejection，舊單
+  的取消投影維持 succeeded。重訂 operation 投影為 `accepted`、`resourceRef=null`，
+  觸發獨立的空投影斷言失敗。後續公開 `get_operation_status`、intent／回滾筆數、armed
+  confirmation、無成功事件與同 proposal retry/replay 斷言未執行。
 
 `handlePrepareBookingChange`、`handlePrepareBookingCancellation` 及建單是不同 action
 路徑；測試安排順序不表示產品會強制 preflight，也不是九人座／輪椅跨產品可售性。
 SQL 錯誤封裝、正式持久化補償追蹤與跨產品可售性仍為驗收缺口。
+
+### B11 無提交收據的 operation 投影
+
+最小重現使用 `prepare_booking`、正式確認和 `failNextConfirmationWrite`，在
+`INSERT INTO voice.command_receipt` 注入 transport rejection，再使用獨立連線經
+`findOperationReceiptByExecutionRef` 讀取重訂 operation。V0086 將 `voice.intent.status`
+預設為 `collecting`，V0147 保留這個預設，`createOrGetTaskIntent` 依賴它。
+`mapOperationReceiptRow` 僅在 receipt 缺失且 intent 為 `drafting`／`qualified` 時回 null，
+`collecting` 落入 `accepted`。`handleGetOperationStatus` 優先採這一投影，診斷 run 在
+呼叫公開工具前已停止。SD §7.1 的 durable accepted 需要先寫入 `pending` receipt；
+修正須相容既有 `collecting` 資料、保持真實的已受理／已提交投影，並按正式 schema 校準
+測試中對 `drafting` 的字面假設。產品映射超出 W7 write scopes。
 
 ### 取消未推進訂單版本
 
@@ -157,8 +170,12 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
 
 - 舊版診斷 [run 48938757006](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006)
   固定 checkout `1b23a6a3b33569e532735b2260dd6f16040c997f`，產品與 workflow 沿用
-  48926234209，涵蓋當時全部三個 R03 suites。07:22 UTC 時 [integration job 150528214949](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949)
-  仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或新版逐案讀回。
+  48926234209，涵蓋當時全部三個 R03 suites。[Integration job 150528214949](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949)
+  與 [artifact 16605056842](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/artifacts/16605056842)
+  已核對。PostgreSQL 16.4／PostGIS 3.4.3，R03 31 通過、3 失敗、零跳過、exit 1。
+  W7 22 通過均有獨立讀回；三項 v2 斷言維持失敗，故障 probe 另有空 projection 斷言失敗。
+  14:00 單只變成 cancelled v1，09:00 單整列及兩筆原建單收據均不變，已獨立驗到取消
+  intent committed 與 operation succeeded。
 - 修正版 [run 48943873231](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231)
   固定 checkout `cf79d75ae8da4023de5c40d2f21884ff679cdf1f`，包含 #3829 修正與
   [#3828](https://github.com/ajoe734/drts-fleet-platform/pull/3828) `7379caa656ab750317a079798c493b207b7efbb1`
@@ -174,11 +191,11 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
 | 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                  | 37 個 title/tool/DB 義務、25 個 exact test titles；本輪檢查見 ledger                        | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
 | B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`                                                             | Run 48926234209 一項通過，6 組讀回                                                          | synthetic PSP／gateway                                                                       |
 | B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115                                                                                        | Run 48926234209 兩項通過，分別有 7／12 組讀回                                               | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
-| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`                                                                              | 兩項在 cancelled v1 失敗，未開始重訂／故障注入                                              | 仍缺跨產品可售性、正式複合 preflight、持久化補償追蹤                                         |
-| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 正確目標記為 cancelled v1；09:00 單在窄投影是 created v1                                    | 版本推進、完整收據比對、資源釋放、quota 待驗                                                 |
+| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`                                                                              | 舊 run 的兩項停於 v1。診斷 run 讀到正向重訂收據、故障注入及額外 `accepted` 投影失敗         | 回滾筆數、公開狀態與重試未執行；跨產品可售性、正式複合 preflight、持久化補償追蹤仍缺         |
+| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 診斷 run 讀到 14:00 cancelled v1、09:00 整列和兩筆原建單收據不變、獨立取消 intent committed | v2、資源釋放與 quota 待驗                                                                    |
 | 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                          | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
 | G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask` | 原 run 的順序式 CAS/失效 probe 通過，附 SQL 讀回                                            | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
-| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 22 W7 通過附讀回，3 W7 失敗；完整 R03 exit 1                                                | 取消版本修正後須完整重驗，之後仍須凍結 F4 重跑                                               |
+| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 歷史與診斷 run 均有 22 W7 通過附讀回，3 W7 失敗；完整 R03 exit 1                            | 修正版完整 R03、B11 投影及其後續斷言，之後仍須凍結 F4 重跑                                   |
 | `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                   | 尚未 handoff、review 或 merge                                                               | 上游修復與同 candidate review、CI、正常 dev merge 待完成                                     |
 
 先前 20-probe 本機 checks：scoped TypeScript、ESLint 與索引核對 exit 0；Vitest 載入
