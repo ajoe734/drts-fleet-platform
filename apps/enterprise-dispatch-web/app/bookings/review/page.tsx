@@ -70,7 +70,7 @@ export default async function ReviewBookingPage({
   let tenantClient: EnterpriseDispatchTenantClient | undefined;
   // Creation still requires a cost center when its directory cannot be read.
   // Existing-booking edits preserve their original optional value.
-  let activeCostCenters: TenantCostCenterRecord[] | null = null;
+  let costCenters: TenantCostCenterRecord[] | null = null;
   try {
     const cookieStore = await cookies();
     const verified = await verifyEnterpriseTenantSession(
@@ -79,19 +79,18 @@ export default async function ReviewBookingPage({
     verifiedTenantId = verified.session?.tenantId;
     if (verified.session) {
       tenantClient = createEnterpriseDispatchSessionClient(verified.session);
-      activeCostCenters = (await tenantClient.listActiveCostCenters()).filter(
-        (row) => row.activeFlag,
-      );
+      costCenters = await tenantClient.listCostCenters();
     }
   } catch {
     // A failed cost-center read must not unset an already verified tenant.
-    activeCostCenters = null;
+    costCenters = null;
   }
   const resolvedSearchParams = (await searchParams) ?? {};
   const draft = parseEnterpriseBookingDraft(resolvedSearchParams, locale);
   const bookingId = Array.isArray(resolvedSearchParams.bookingId)
     ? resolvedSearchParams.bookingId[0]
     : resolvedSearchParams.bookingId;
+  const activeCostCenters = costCenters?.filter((row) => row.activeFlag);
   const costCenterMode = bookingId
     ? "optional"
     : resolveCostCenterMode(activeCostCenters?.length ?? null);
@@ -99,6 +98,8 @@ export default async function ReviewBookingPage({
   const costCenter = activeCostCenters?.find(
     (row) => row.code === costCenterCode.toUpperCase(),
   );
+  // Tenants without any directory entries can still book with a legacy code.
+  const acceptsLegacyCostCenter = costCenters?.length === 0;
   const costCenterUsed =
     costCenterMode === "required" || costCenterCode.length > 0;
   let costCenterLabel = costCenterCode;
@@ -107,17 +108,23 @@ export default async function ReviewBookingPage({
     costCenterLabel = `${costCenter.code} · ${costCenter.name}`;
     costCenterStatus = "new.check.valid";
   } else if (costCenterCode) {
-    if (activeCostCenters) {
-      costCenterStatus = "review.costCenter.noActiveMatch";
-    } else {
+    if (costCenters === null) {
       costCenterLabel = draft.costCenterLabel || costCenterCode;
       costCenterStatus = "review.costCenter.unverified";
+    } else {
+      costCenterStatus = acceptsLegacyCostCenter
+        ? "review.costCenter.legacy"
+        : "review.costCenter.noActiveMatch";
     }
   }
 
-  const hasQuotaCode =
-    costCenterCode.length > 0 &&
-    (costCenter !== undefined || activeCostCenters === null);
+  const quotaCode =
+    costCenter?.code ?? (costCenters === null ? costCenterCode : null);
+  const canPreviewCostCenter =
+    !costCenterCode ||
+    Boolean(costCenter) ||
+    acceptsLegacyCostCenter ||
+    costCenters === null;
   const vehicleLabel = getVehicleLabelFromDraft(draft, locale);
   const airportParts = [draft.flight.trim(), draft.terminal.trim()].filter(
     Boolean,
@@ -137,16 +144,16 @@ export default async function ReviewBookingPage({
     isEnterpriseDraftComplete(draft, now, costCenterMode);
 
   const policy = await tenantClient?.getBookingPolicyPreview({
-    costCenterCode: hasQuotaCode ? (costCenter?.code ?? costCenterCode) : null,
+    costCenterCode: quotaCode,
     command:
-      !bookingId && canSubmit && (!costCenterCode || hasQuotaCode)
+      !bookingId && canSubmit && canPreviewCostCenter
         ? buildEnterpriseBookingPreviewCommand(draft, now)
         : null,
   });
   const policyBlocked =
     policy?.decision === "block" || policy?.impact?.combinedTriggered === "block";
   const preview = formatEnterpriseBookingPolicyPreview(policy, locale);
-  const costCenterBalance = hasQuotaCode ? preview.balance : undefined;
+  const costCenterBalance = quotaCode ? preview.balance : undefined;
 
   const effectivePassenger =
     draft.passengerMode === "self" ? draft.bookedBy : draft.passenger;

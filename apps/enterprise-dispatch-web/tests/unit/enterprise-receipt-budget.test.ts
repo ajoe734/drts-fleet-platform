@@ -71,6 +71,7 @@ function mockEnterpriseApi(
     requests: { path: string; body: unknown }[];
     decision: "require_approval" | "allow" | "block";
   },
+  directory = [{ code: costCenterCode, name: "Engineering", activeFlag: true }],
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -80,7 +81,7 @@ function mockEnterpriseApi(
     tenantId: string | null;
   }[] = [];
   vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
-    const { pathname: path } = new URL(input);
+    const { pathname: path, searchParams } = new URL(input);
     const headers = new Headers(init?.headers);
     requests.push({
       path,
@@ -99,9 +100,10 @@ function mockEnterpriseApi(
     }
     if (path === "/api/tenant/cost-centers") {
       return apiResponse({
-        items: [
-          { code: costCenterCode, name: "Engineering", activeFlag: true },
-        ],
+        items:
+          searchParams.get("activeOnly") === "true"
+            ? directory.filter((row) => row.activeFlag)
+            : directory,
       });
     }
     if (booking && path === bookingPath) {
@@ -147,7 +149,8 @@ function mockEnterpriseApi(
       });
     }
     if (policy && init?.method === "POST") {
-      policy.requests.push({ path, body: JSON.parse(String(init.body)) });
+      const body = JSON.parse(String(init.body));
+      policy.requests.push({ path, body });
       const money = { currency: "TWD", amountMinor: 72525 };
       const reservationWindowStart = "2099-01-05T02:00:00.000Z";
       if (path === "/api/tenant/bookings/fare-preview") {
@@ -158,7 +161,7 @@ function mockEnterpriseApi(
             currency: money.currency,
             passengerRole: "employee",
             passengerId: "passenger-1",
-            costCenterCode,
+            costCenterCode: body.costCenter,
             reservationWindowStart,
           },
         });
@@ -425,6 +428,53 @@ describe("enterprise booking review and history", () => {
       },
     ]);
   });
+
+  it("previews a legacy cost center without requesting a directory-only balance", async () => {
+    const legacyCode = "LEGACY-OPS";
+    const policy = { requests: [], decision: "allow" as const };
+    const requests = mockEnterpriseApi(200, null, undefined, undefined, policy, []);
+    const html = await renderReview(legacyCode);
+
+    expect(policy.requests).toEqual([
+      {
+        path: "/api/tenant/bookings/fare-preview",
+        body: expect.objectContaining({ costCenter: legacyCode }),
+      },
+      {
+        path: "/api/tenant/quotas/preview",
+        body: expect.objectContaining({
+          costCenterCode: legacyCode,
+          estimatedAmountMinor: 72525,
+        }),
+      },
+      {
+        path: "/api/tenant/approval-rules/evaluate",
+        body: expect.objectContaining({
+          inputSnapshot: expect.objectContaining({ costCenterCode: legacyCode }),
+        }),
+      },
+    ]);
+    expect(requests.some(({ path }) => path.endsWith("/quota"))).toBe(false);
+    expect(html).toContain("725.25");
+    expect(html).toContain("No approval required");
+    expect(html).toContain("Manually entered");
+    expect(html).not.toContain("No active cost center matches this code");
+  });
+
+  it.each(["CC-DISABLED", "CC-UNKNOWN"])(
+    "does not preview %s when the directory has only disabled entries",
+    async (code) => {
+      const policy = { requests: [], decision: "allow" as const };
+      const requests = mockEnterpriseApi(200, null, undefined, undefined, policy, [
+        { code: "CC-DISABLED", name: "Former team", activeFlag: false },
+      ]);
+      const html = await renderReview(code);
+
+      expect(policy.requests).toEqual([]);
+      expect(requests.some(({ path }) => path.endsWith("/quota"))).toBe(false);
+      expect(html).toContain("No active cost center matches this code");
+    },
+  );
 
   it("uses verified same-origin session context for the editable preview route", async () => {
     const policy = { requests: [], decision: "block" as const };

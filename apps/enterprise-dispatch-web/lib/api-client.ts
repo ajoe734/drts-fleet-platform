@@ -143,8 +143,8 @@ export class EnterpriseDispatchTenantClient {
     return { passengers, addresses, costCenters };
   }
 
-  async listActiveCostCenters(): Promise<TenantCostCenterRecord[]> {
-    return this.client.listCostCenters({ activeOnly: true });
+  async listCostCenters(): Promise<TenantCostCenterRecord[]> {
+    return this.client.listCostCenters();
   }
 
   async getCostCenterQuota(
