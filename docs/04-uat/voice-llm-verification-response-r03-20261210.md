@@ -1,6 +1,6 @@
 # 持續對話式 LLM 語音客服：開發團隊對 ChatGPT R03 的回覆（R03-RESP-02）
 
-R03-RESP-02 由 Codex 於 2026-12-11 UTC 核對。第 1 節列出已合併版本、同情境的測試結果及仍待取得的證據。R03-RESP-01 的原始查核保留在第 1.1 節至第 6 節，該處的任務狀態與部署情況依當時的截點記載。
+R03-RESP-02 由 Codex 於 2026-12-12 00:12 UTC 更新。第 1 節列出已合併版本、同情境的測試結果及仍待取得的證據。R03-RESP-01 的原始查核保留在第 1.1 節至第 6 節，該處的任務狀態與部署情況依當時的截點記載。
 
 - 回覆對象：[VOICE-LLM-VERIFY-20261209-R03](https://github.com/ajoe734/drts-fleet-platform/blob/59a168d3cff712060562454981bc962fb0216ae8/docs/04-uat/voice-llm-redesign-progress-reverification-20261209-r03.md)（ChatGPT，PR [#3675](https://github.com/ajoe734/drts-fleet-platform/pull/3675)，文件 commit `59a168d3cff712060562454981bc962fb0216ae8`）。
 
@@ -18,7 +18,11 @@ R03-RESP-02 由 Codex 於 2026-12-11 UTC 核對。第 1 節列出已合併版本
 
 組合驗證的 PR head 為 `27a1e1c751ab2a34dc41edcd656df9a0f6b6f7da`，GitHub 實際測試的合成版本為 `f1718a90347a6ee865766be165450bc6592a302d`。兩份 R03 檔均以 PostgreSQL 執行，交易 0/5、SMS 3/3、零跳過。兩個注入故障的案例也確實抓到非預期的建單錯誤。[組合 integration job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48897320417/job/150382567896)、[8 案 JSON](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48897320417/artifacts/16583325163)
 
-**其餘驗收。** F04 歷史訂單授權、F05／F09 資格重驗、F08 回撥、自然錄音同意及 F13 普通計程車仍有開放工作。D2 真 provider 的 8 案先審工具設計，F4 重新凍結仍依賴 R03 修正與真 PostgreSQL gate。F01／F03／F07／F10／F11／F12 沿用 R03 的剩餘驗收條件。F14 國台語混語仍需真人資料。此版沒有新增可據以通過 W7 的真電話、真人語料、正式金流或簡訊收件證據。[D2 工具設計 #3752](https://github.com/ajoe734/drts-fleet-platform/pull/3752)
+**12 月 12 日交易與錄音候選。** 正式語音建單候選 `62ee302973fb90da28be09c9b3530eb1ce05cf74` 補齊訂單型別要求的欄位。錄音尚未綁定時保留待處理狀態，已收到正式錄音證據時才綁定。補充修正 `0b7b981a62f4c615b1502140921c49e096a553a4` 處理建單後才完成錄音的情形，清掉該訂單的錄音待處理標記，也核對錄音是否屬於原來電。此補丁已包含在組合驗證分支，原 PR 仍須完成獨立審查與接收。[訂單修正 #3812](https://github.com/ajoe734/drts-fleet-platform/pull/3812)、[錄音補充修正](https://github.com/ajoe734/drts-fleet-platform/commit/0b7b981a62f4c615b1502140921c49e096a553a4)
+
+F06 另發現外層交易尚未提交時，正式服務就已更新記憶體中的訂單狀態。候選 `dd6ff06c43c65c4ae2145a79510a76bff4a55c50` 將建單與改單的狀態發布延後至外層提交完成。最新測試候選 `eb5fb4f8eca7eb65a1edd2f758e65c0b926a58d7` 會比對資料庫與同步讀取結果，也驗證另一通改單電話的錄音不會覆蓋原訂單。組合候選 `4b5da97179cdac5f6ea2c75003fbabdd4da90db8` 搭配 gate `c46350998d9318752b531acbf0a2521da6f6682e`，已排入 GitHub 的 PostgreSQL 測試。此次預期執行 6 個交易與 3 個 SMS 案例，截至本次更新尚無結果。[交易與測試 #3794](https://github.com/ajoe734/drts-fleet-platform/pull/3794)、[CI gate #3783](https://github.com/ajoe734/drts-fleet-platform/pull/3783)、[9 案組合 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48904027528)
+
+**其餘驗收。** F04 歷史訂單授權、F05／F09 資格重驗、F08 回撥、自然錄音同意及 F13 普通計程車仍有開放工作。D2 真 provider 的 8 案工具設計已由 Claude2 與 Codex2 核對，實作已啟動，F4 重新凍結仍依賴 R03 修正與真 PostgreSQL gate。F01／F03／F07／F10／F11／F12 沿用 R03 的剩餘驗收條件。F14 國台語混語仍需真人資料。此版沒有新增可據以通過 W7 的真電話、真人語料、正式金流或簡訊收件證據。[D2 工具設計 #3752](https://github.com/ajoe734/drts-fleet-platform/pull/3752)
 
 ## 1.1 R03-RESP-01 初次查核總表
 
