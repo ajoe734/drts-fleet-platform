@@ -927,60 +927,121 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     }
   });
 
-  it.each([undefined, null, -1, 0.5, "0", "invalid"])("replays after invalid/legacy watermark %s and accepts fresh real caller speech at epoch zero", async (watermark) => {
-    const stack = createRealConfirmationStack();
-    const contexts: TrustedExecutionContext[] = [];
-    const bridge = createR03Bridge(SESSION_ID, buildApiClient(stack, contexts));
-    const present = async () => {
-      const count = bridge.events.length;
-      expect((await bridge.tool({ name: "present_confirmation", args: { proposal_ref: "prop_r03_1" } })).outcome).toBe("ok");
-      await bridge.played(count + 1);
-    };
-    const respond = () => bridge.tool({ name: "respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" } });
-    try {
-      await present(); bridge.speech(); bridge.silence();
-      stack.getConfirmations().at(-1)!.evidence = watermark === undefined ? {} : { armedAtInputEpoch: watermark };
-      expect(await respond()).toMatchObject({ outcome: "rejected", error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" });
-      expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
-      await present();
-      expect((await respond()).outcome).toBe("rejected");
-      bridge.speech(); bridge.silence();
-      expect((await respond()).outcome).toBe("ok");
-      expect(contexts.at(-1)?.inputEpoch).toBe(0);
-      expect(stack.getConfirmations().at(-1)?.evidence.armedAtInputEpoch).toBe(0);
-    } finally { bridge.close(); }
-  });
-
-  it.each(["absent", "invalid", "wrong-call", "wrong-confirmation", "old-seq", "wrong-generation", "echo", "unbound-ref", "future-epoch"])("rejects %s worker metadata and preserves the proposal for valid evidence", async (failure) => {
-    const stack = createRealConfirmationStack();
-    const api = buildApiClient(stack, []);
-    const execute = api.executeToolCall;
-    let mutate = false;
-    api.executeToolCall = async (sid, token, req, signal) => {
-      if (mutate) {
-        const e = req.trustedContext.confirmationUtterance!;
-        if (failure === "absent") delete req.trustedContext.confirmationUtterance;
-        if (failure === "invalid") e.startedAfterPlaybackSeq = Number.NaN;
-        if (failure === "wrong-call") e.callerLegId = "different-session";
-        if (failure === "wrong-confirmation") e.confirmationId = "different-confirmation";
-        if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
-        if (failure === "wrong-generation") e.playbackGeneration += 1;
-        if (failure === "echo") e.echoFiltered = false;
-        if (failure === "unbound-ref") e.sourceUtteranceRef = "never-observed";
-        if (failure === "future-epoch") req.trustedContext.inputEpoch += 1;
+  it.each([undefined, null, -1, 0.5, "0", "invalid"])(
+    "replays after invalid/legacy watermark %s and accepts fresh real caller speech at epoch zero",
+    async (watermark) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+      );
+      const present = async () => {
+        const count = bridge.events.length;
+        expect(
+          (
+            await bridge.tool({
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_r03_1" },
+            })
+          ).outcome,
+        ).toBe("ok");
+        await bridge.played(count + 1);
+      };
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await present();
+        bridge.speech();
+        bridge.silence();
+        stack.getConfirmations().at(-1)!.evidence =
+          watermark === undefined ? {} : { armedAtInputEpoch: watermark };
+        expect(await respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        await present();
+        expect((await respond()).outcome).toBe("rejected");
+        bridge.speech();
+        bridge.silence();
+        expect((await respond()).outcome).toBe("ok");
+        expect(contexts.at(-1)?.inputEpoch).toBe(0);
+        expect(
+          stack.getConfirmations().at(-1)?.evidence.armedAtInputEpoch,
+        ).toBe(0);
+      } finally {
+        bridge.close();
       }
-      return execute(sid, token, req, signal);
-    };
-    const bridge = createR03Bridge(SESSION_ID, api);
-    const respond = () => bridge.tool({ name: "respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" } });
-    try {
-      await bridge.tool({ name: "present_confirmation", args: { proposal_ref: "prop_r03_1" } }); await bridge.played(1);
-      bridge.speech(); bridge.silence(); mutate = true;
-      expect((await respond()).outcome).toBe("rejected");
-      expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
-      mutate = false; expect((await respond()).outcome).toBe("ok");
-    } finally { bridge.close(); }
-  });
+    },
+  );
+
+  it.each([
+    "absent",
+    "invalid",
+    "wrong-call",
+    "wrong-confirmation",
+    "old-seq",
+    "wrong-generation",
+    "echo",
+    "unbound-ref",
+    "future-epoch",
+  ])(
+    "rejects %s worker metadata and preserves the proposal for valid evidence",
+    async (failure) => {
+      const stack = createRealConfirmationStack();
+      const api = buildApiClient(stack, []);
+      const execute = api.executeToolCall;
+      let mutate = false;
+      api.executeToolCall = async (sid, token, req, signal) => {
+        if (mutate) {
+          const e = req.trustedContext.confirmationUtterance!;
+          if (failure === "absent")
+            delete req.trustedContext.confirmationUtterance;
+          if (failure === "invalid") e.startedAfterPlaybackSeq = Number.NaN;
+          if (failure === "wrong-call") e.callerLegId = "different-session";
+          if (failure === "wrong-confirmation")
+            e.confirmationId = "different-confirmation";
+          if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
+          if (failure === "wrong-generation") e.playbackGeneration += 1;
+          if (failure === "echo") e.echoFiltered = false;
+          if (failure === "unbound-ref")
+            e.sourceUtteranceRef = "never-observed";
+          if (failure === "future-epoch") req.trustedContext.inputEpoch += 1;
+        }
+        return execute(sid, token, req, signal);
+      };
+      const bridge = createR03Bridge(SESSION_ID, api);
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        bridge.speech();
+        bridge.silence();
+        mutate = true;
+        expect((await respond()).outcome).toBe("rejected");
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        mutate = false;
+        expect((await respond()).outcome).toBe("ok");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
 
   it("wires the same confirmation flow through the real attachNativeVoiceCallBridge production entry point (fake PBX source + fake duplex session), not just a direct NativeVoiceCallRoute construction", async () => {
     const stack = createRealConfirmationStack();
@@ -1059,9 +1120,24 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
     });
 
-    source.emit("audio.inbound", { sessionId: SESSION_ID, chunk: new Uint8Array(160).fill(0xff) });
-    source.emit("audio.inbound", { sessionId: SESSION_ID, chunk: makeSpeechMuLawFrame() });
-    duplex.emit({ kind: "tool_proposal", responseId: "resp_3", itemId: "item_tool_3", callId: "call_respond_bridge_fresh", proposal: { name: "respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" } } });
+    source.emit("audio.inbound", {
+      sessionId: SESSION_ID,
+      chunk: new Uint8Array(160).fill(0xff),
+    });
+    source.emit("audio.inbound", {
+      sessionId: SESSION_ID,
+      chunk: makeSpeechMuLawFrame(),
+    });
+    duplex.emit({
+      kind: "tool_proposal",
+      responseId: "resp_3",
+      itemId: "item_tool_3",
+      callId: "call_respond_bridge_fresh",
+      proposal: {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      },
+    });
     await waitFor(() => expect(duplex.submittedResults).toHaveLength(3));
     expect(duplex.submittedResults[2]?.result.outcome).toBe("ok");
     expect(stack.getSessionState().inputEpoch).toBe(0);

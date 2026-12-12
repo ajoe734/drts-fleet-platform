@@ -853,10 +853,22 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
     let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     const client = {
       async query(sql: string, values: readonly unknown[] = []) {
-        if (sql.includes("UPDATE voice.confirmation") && sql.includes("awaiting_answer")) {
-          playbackMeta = { playbackSequence: Number(values[2]), playbackGeneration: Number(values[3]) };
+        if (
+          sql.includes("UPDATE voice.confirmation") &&
+          sql.includes("awaiting_answer")
+        ) {
+          playbackMeta = {
+            playbackSequence: Number(values[2]),
+            playbackGeneration: Number(values[3]),
+          };
           txConfirmationState = "awaiting_answer";
-          return { command: "UPDATE", rowCount: 1, oid: 0, fields: [], rows: [{ confirmation_id: "conf-sql-1" }] };
+          return {
+            command: "UPDATE",
+            rowCount: 1,
+            oid: 0,
+            fields: [],
+            rows: [{ confirmation_id: "conf-sql-1" }],
+          };
         }
         const trimmed = sql.trim();
         if (trimmed === "BEGIN") {
@@ -1126,9 +1138,21 @@ describe("VCS-CONFIRM-001 VoiceConfirmationPort, utterance evidence, and single 
       {} as never,
     );
 
-    const callerEvidence = await captureR03CallerEvidence("vs-sql-1", "conf-sql-1", (meta) => service.markProposalReadbackCompleted({ voiceSessionId: "vs-sql-1", confirmationId: "conf-sql-1", ...meta }));
+    const callerEvidence = await captureR03CallerEvidence(
+      "vs-sql-1",
+      "conf-sql-1",
+      (meta) =>
+        service.markProposalReadbackCompleted({
+          voiceSessionId: "vs-sql-1",
+          confirmationId: "conf-sql-1",
+          ...meta,
+        }),
+    );
     txEvents.length = 0;
-    const trustedContext = { ...makeCtx("vs-sql-1").trusted, ...callerEvidence };
+    const trustedContext = {
+      ...makeCtx("vs-sql-1").trusted,
+      ...callerEvidence,
+    };
 
     // 1. onConfirmed throws (VA-C09 version conflict) -> SQL ROLLBACK restores awaiting_answer / awaiting_confirmation.
     await expect(

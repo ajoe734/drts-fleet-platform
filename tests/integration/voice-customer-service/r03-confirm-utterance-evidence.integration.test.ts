@@ -85,6 +85,7 @@ async function applyBaseSchemasAndMigrations(
 
 describe.skipIf(!connectionString)(
   "R03 trusted caller evidence (real PostgreSQL)",
+  { timeout: 15_000, hookTimeout: 30_000 },
   () => {
     const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
     const admin = new Pool({ connectionString });
@@ -144,7 +145,11 @@ describe.skipIf(!connectionString)(
       created = true;
       const url = new URL(connectionString!);
       url.pathname = `/${databaseName}`;
-      pool = new Pool({ connectionString: url.toString() });
+      pool = new Pool({
+        connectionString: url.toString(),
+        statement_timeout: 5_000,
+        query_timeout: 8_000,
+      });
       await applyBaseSchemasAndMigrations(pool, [
         ...PRE_V0147_MIGRATIONS,
         "V0147__voice_continuous_llm_multi_task.sql",
@@ -217,7 +222,14 @@ describe.skipIf(!connectionString)(
           effect: "schedule_callback",
           resourceRefs: [],
           payload: { callbackWindow: "今天稍後", pendingGoal: "確認接送地址" },
-          payloadHash: createHash("sha256").update(JSON.stringify({ callbackWindow: "今天稍後", pendingGoal: "確認接送地址" })).digest("hex"),
+          payloadHash: createHash("sha256")
+            .update(
+              JSON.stringify({
+                callbackWindow: "今天稍後",
+                pendingGoal: "確認接送地址",
+              }),
+            )
+            .digest("hex"),
           resourceVersions: {},
           policyVersion: "callback-v1",
           locationEvidenceRefs: [],
@@ -258,12 +270,13 @@ describe.skipIf(!connectionString)(
           expiresIn: 300,
           claims,
         }),
-        executeToolCall: async (_sid, _token, raw) => {
+        executeToolCall: async (_sid, _token, raw, signal) => {
           const req = voiceToolExecutionRequestSchema.parse(raw);
           contexts.push(structuredClone(req.trustedContext));
           mutate?.(req);
           return ports.executeToolCall(req.toolCall, {
             claims,
+            signal: signal ?? AbortSignal.timeout(10_000),
             trustedContext: req.trustedContext,
             authorizedOrderIds: [],
             verifiedCallScope: {
@@ -273,6 +286,8 @@ describe.skipIf(!connectionString)(
           });
         },
         markConfirmationReadbackCompleted: async (_sid, _token, id, meta) => ({
+          confirmationId: id,
+          ...meta,
           armed: await confirmation.markProposalReadbackCompleted({
             voiceSessionId: sid,
             confirmationId: id,

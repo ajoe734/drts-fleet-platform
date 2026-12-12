@@ -145,29 +145,84 @@ export function createR03Bridge(
 export async function captureR03CallerEvidence(
   sessionId: string,
   confirmationId: string,
-  complete: (meta: { playbackSequence: number; playbackGeneration: number }) => Promise<boolean>,
+  complete: (meta: {
+    playbackSequence: number;
+    playbackGeneration: number;
+  }) => Promise<boolean>,
 ) {
-  let captured: Pick<import("@drts/contracts").TrustedExecutionContext, "sourceUtteranceRefs" | "confirmationUtterance"> | undefined;
+  let captured:
+    | Pick<
+        import("@drts/contracts").TrustedExecutionContext,
+        "sourceUtteranceRefs" | "confirmationUtterance"
+      >
+    | undefined;
   const api: Parameters<typeof createR03Bridge>[1] = {
-    getSession: async () => ({ session: { voiceSessionId: sessionId, resourceScopeId: "r03-scope", routeProfileVersion: 1, leaseEpoch: 1, sessionVersion: 1, inputEpoch: 0 } }) as never,
-    issueCapability: async () => ({ token: "external-http", tokenType: "Bearer", expiresIn: 300, claims: {} }) as never,
+    getSession: async () =>
+      ({
+        session: {
+          voiceSessionId: sessionId,
+          resourceScopeId: "r03-scope",
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          sessionVersion: 1,
+          inputEpoch: 0,
+        },
+      }) as never,
+    issueCapability: async () =>
+      ({
+        token: "external-http",
+        tokenType: "Bearer",
+        expiresIn: 300,
+        claims: {},
+      }) as never,
     executeToolCall: async (_sid, _token, req) => {
       if (req.toolCall.name === "present_confirmation") {
-        return { tool: "present_confirmation", outcome: "ok", correlation_ref: "r03-present", data: { confirmation_id: confirmationId, authoritative_readback: "請確認上述內容。" } };
+        return {
+          tool: "present_confirmation",
+          outcome: "ok",
+          correlation_ref: "r03-present",
+          data: {
+            confirmation_id: confirmationId,
+            authoritative_readback: "請確認上述內容。",
+          },
+        };
       }
-      captured = { sourceUtteranceRefs: [...req.trustedContext.sourceUtteranceRefs], confirmationUtterance: req.trustedContext.confirmationUtterance };
-      return { tool: req.toolCall.name, outcome: "unavailable", correlation_ref: "capture-only", data: {} };
+      captured = {
+        sourceUtteranceRefs: [...req.trustedContext.sourceUtteranceRefs],
+        confirmationUtterance: req.trustedContext.confirmationUtterance,
+      };
+      return {
+        tool: req.toolCall.name,
+        outcome: "unavailable",
+        correlation_ref: "capture-only",
+        data: {},
+      };
     },
-    markConfirmationReadbackCompleted: async (_sid, _token, _id, meta) => ({ armed: await complete(meta) }),
+    markConfirmationReadbackCompleted: async (_sid, _token, id, meta) => ({
+      confirmationId: id,
+      ...meta,
+      armed: await complete(meta),
+    }),
   };
   const bridge = createR03Bridge(sessionId, api);
   try {
-    await bridge.tool({ name: "present_confirmation", args: { proposal_ref: "captured-present-response" } });
+    await bridge.tool({
+      name: "present_confirmation",
+      args: { proposal_ref: "captured-present-response" },
+    });
     await bridge.played(1);
-    if (bridge.events[0]?.event_type !== "confirmation_readback_completed") throw new Error("Real confirmation arming failed");
-    bridge.speech(); bridge.silence();
-    await bridge.tool({ name: "respond_to_confirmation", args: { proposal_ref: "captured-present-response", decision: "confirm" } });
-    if (!captured?.confirmationUtterance) throw new Error("Worker failed to capture caller evidence");
+    if (bridge.events[0]?.event_type !== "confirmation_readback_completed")
+      throw new Error("Real confirmation arming failed");
+    bridge.speech();
+    bridge.silence();
+    await bridge.tool({
+      name: "respond_to_confirmation",
+      args: { proposal_ref: "captured-present-response", decision: "confirm" },
+    });
+    if (!captured?.confirmationUtterance)
+      throw new Error("Worker failed to capture caller evidence");
     return captured;
-  } finally { bridge.close(); }
+  } finally {
+    bridge.close();
+  }
 }
