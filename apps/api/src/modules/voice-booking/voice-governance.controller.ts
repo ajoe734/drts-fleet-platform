@@ -581,9 +581,7 @@ export class VoiceGovernanceController {
     @Headers("x-request-id") requestId?: string,
   ) {
     const limit =
-      rawLimit !== undefined && rawLimit.trim() !== ""
-        ? Number(rawLimit)
-        : 50;
+      rawLimit !== undefined && rawLimit.trim() !== "" ? Number(rawLimit) : 50;
     const items = this.retentionService.listGovernanceAuditRecords(
       Number.isFinite(limit) ? limit : 50,
     );

@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExecutionContext } from "@nestjs/common";
 
 const apiRequire = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
-const { Reflector } = apiRequire("@nestjs/core") as typeof import("@nestjs/core");
+const { Reflector } = apiRequire("@nestjs/core");
 
 import {
   AUTH_ALLOWED_REALMS_KEY,
@@ -387,8 +386,14 @@ function createGovernanceDbHarness() {
     }
 
     if (text.startsWith("INSERT INTO voice.legal_hold")) {
-      const [caseNumber, evidenceFamily, subjectRef, reasonCode, notes, placedBy] =
-        values as [string, string, string, string, string | null, string];
+      const [
+        caseNumber,
+        evidenceFamily,
+        subjectRef,
+        reasonCode,
+        notes,
+        placedBy,
+      ] = values as [string, string, string, string, string | null, string];
       const row = {
         hold_id: randomUUID(),
         case_number: caseNumber,
@@ -447,7 +452,9 @@ function createGovernanceDbHarness() {
       return { rows, rowCount: rows.length };
     }
 
-    if (text.includes("FROM voice.dialogue_snapshot WHERE retention_expires_at")) {
+    if (
+      text.includes("FROM voice.dialogue_snapshot WHERE retention_expires_at")
+    ) {
       const cutoff = new Date(String(values[0])).getTime();
       const rows = Array.from(dialogueSnapshots.values()).filter(
         (s) => s.retention_expires_at.getTime() <= cutoff,
@@ -572,7 +579,7 @@ function createGovernanceDbHarness() {
     throw new Error(`Unexpected SQL in governance harness: ${text}`);
   });
 
-  const executor: VoiceQueryExecutor = { query };
+  const executor = { query } as unknown as VoiceQueryExecutor;
   const databaseService = {
     isEnabled: () => true,
     query,
@@ -680,7 +687,12 @@ describe("VOICE-R03-PR3667 VoiceGovernanceController & Runtime Enforcement", () 
     expect(allowedRealms).toEqual(["platform", "ops"]);
 
     const guard = new BootstrapAuthGuard(new Reflector());
-    const makeContext = (headers: Record<string, string>): ExecutionContext =>
+    type GuardExecutionContext = Parameters<
+      BootstrapAuthGuard["canActivate"]
+    >[0];
+    const makeContext = (
+      headers: Record<string, string>,
+    ): GuardExecutionContext =>
       ({
         getHandler: () => VoiceGovernanceController.prototype.listKillSwitches,
         getClass: () => VoiceGovernanceController,
@@ -691,7 +703,7 @@ describe("VOICE-R03-PR3667 VoiceGovernanceController & Runtime Enforcement", () 
             headers,
           }),
         }),
-      }) as unknown as ExecutionContext;
+      }) as unknown as GuardExecutionContext;
 
     for (const forbiddenRealm of [
       "tenant",
@@ -893,11 +905,9 @@ describe("VOICE-R03-PR3667 VoiceGovernanceController & Runtime Enforcement", () 
     expect(admitted.brandId).toBe("brand-alpha");
 
     // Disable line binding -> immediate runtime rejection with VOICE_LINE_NOT_BOUND
-    await h.controller.toggleLine(
-      platformIdentity,
-      line.data.lineBindingId,
-      { enabled: false },
-    );
+    await h.controller.toggleLine(platformIdentity, line.data.lineBindingId, {
+      enabled: false,
+    });
     await expect(
       replica.admissionService.admitCall(workerIdentity, {
         providerAccountId: "twm-sip-2",

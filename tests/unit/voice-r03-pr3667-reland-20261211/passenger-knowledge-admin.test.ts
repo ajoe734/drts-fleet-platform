@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
-import type { ExecutionContext } from "@nestjs/common";
 import type { PoolClient } from "pg";
 
 const apiRequire = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
-const { Reflector } = apiRequire("@nestjs/core") as typeof import("@nestjs/core");
+const { Reflector } = apiRequire("@nestjs/core");
 
 import {
   AUTH_ALLOWED_REALMS_KEY,
@@ -264,7 +263,9 @@ function createKnowledgeDbHarness() {
     }
 
     if (
-      text.includes("SELECT approval_status FROM passenger_knowledge.document_version_status")
+      text.includes(
+        "SELECT approval_status FROM passenger_knowledge.document_version_status",
+      )
     ) {
       const st = latestStatus(String(values[0]), Number(values[1]));
       return {
@@ -281,7 +282,9 @@ function createKnowledgeDbHarness() {
       return { rows: [{ ...ver, ...st }], rowCount: 1 };
     }
 
-    if (text.includes("FROM passenger_knowledge.chunk WHERE document_id = $1")) {
+    if (
+      text.includes("FROM passenger_knowledge.chunk WHERE document_id = $1")
+    ) {
       const rows = chunks
         .filter((c) => c.document_id === values[0] && c.version === values[1])
         .sort((a, b) => a.ordinal - b.ordinal);
@@ -334,7 +337,8 @@ function createKnowledgeDbHarness() {
       const st = latestStatus(ver.document_id, ver.version);
       if (!st || st.approval_status !== "approved") continue;
       for (const c of chunks.filter(
-        (ch) => ch.document_id === ver.document_id && ch.version === ver.version,
+        (ch) =>
+          ch.document_id === ver.document_id && ch.version === ver.version,
       )) {
         out.push({
           document: {
@@ -387,9 +391,15 @@ describe("VOICE-R03-PR3667 PassengerKnowledgeAdminController & Colloquial Alias 
     expect(allowedRealms).toEqual(["platform", "ops"]);
 
     const guard = new BootstrapAuthGuard(new Reflector());
-    const makeContext = (headers: Record<string, string>): ExecutionContext =>
+    type GuardExecutionContext = Parameters<
+      BootstrapAuthGuard["canActivate"]
+    >[0];
+    const makeContext = (
+      headers: Record<string, string>,
+    ): GuardExecutionContext =>
       ({
-        getHandler: () => PassengerKnowledgeAdminController.prototype.listDocuments,
+        getHandler: () =>
+          PassengerKnowledgeAdminController.prototype.listDocuments,
         getClass: () => PassengerKnowledgeAdminController,
         switchToHttp: () => ({
           getRequest: () => ({
@@ -398,7 +408,7 @@ describe("VOICE-R03-PR3667 PassengerKnowledgeAdminController & Colloquial Alias 
             headers,
           }),
         }),
-      }) as unknown as ExecutionContext;
+      }) as unknown as GuardExecutionContext;
 
     for (const forbiddenRealm of ["tenant", "driver", "passenger", "partner"]) {
       expect(() =>

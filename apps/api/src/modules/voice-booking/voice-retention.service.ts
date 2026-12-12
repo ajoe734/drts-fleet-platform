@@ -134,7 +134,9 @@ export class VoiceRetentionService {
    * SD §9.2: "未定義保存期限不能默認永久"
    * All voice and platform evidence families must have explicit, finite retention windows.
    */
-  assertRetentionDefined(family: EvidenceRetentionFamily): EvidenceRetentionPolicyRecord {
+  assertRetentionDefined(
+    family: EvidenceRetentionFamily,
+  ): EvidenceRetentionPolicyRecord {
     const policy = getEvidenceRetentionPolicy(family);
     if (!policy.hotRetentionDays || policy.hotRetentionDays <= 0) {
       throw new ApiRequestError(
@@ -271,7 +273,11 @@ export class VoiceRetentionService {
         403,
         "LEGAL_HOLD_RELEASE_FORBIDDEN",
         `Identity with role '${command.releasedByRole}' is forbidden from releasing legal hold. Only 'platform_admin' can release legal holds.`,
-        { holdId: command.holdId, releasedBy: command.releasedBy, role: command.releasedByRole },
+        {
+          holdId: command.holdId,
+          releasedBy: command.releasedBy,
+          role: command.releasedByRole,
+        },
       );
     }
 
@@ -470,7 +476,10 @@ export class VoiceRetentionService {
       policyVersion: catalog.version,
       timestamp: new Date().toISOString(),
       signedUrlIssued: params.action === "download",
-      ttlMinutes: params.action === "download" ? (policy.downloadControl?.ttlMinutes ?? 15) : undefined,
+      ttlMinutes:
+        params.action === "download"
+          ? (policy.downloadControl?.ttlMinutes ?? 15)
+          : undefined,
     };
 
     this.accessAuditHistory.push(auditRecord);

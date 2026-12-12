@@ -241,7 +241,9 @@ describe.skipIf(!connectionString)(
 
     it("enforces passenger knowledge four-eyes approval and colloquial alias retrieval on real V0145 tables", async () => {
       const knowledgeRepo = new PassengerKnowledgeRepository(databaseService);
-      const knowledgeAdmin = new PassengerKnowledgeAdminController(knowledgeRepo);
+      const knowledgeAdmin = new PassengerKnowledgeAdminController(
+        knowledgeRepo,
+      );
       const retrieval = new PassengerKnowledgeRetrievalService(knowledgeRepo);
 
       const aliases = knowledgeAdmin.previewColloquialAliases({
@@ -286,17 +288,14 @@ describe.skipIf(!connectionString)(
       );
 
       // Retrieval via real PostgreSQL finds grounded evidence via colloquial alias
-      const result = await retrieval.retrieve(
-        {
-          tenantId: "tenant-pg",
-          lineId: null,
-          serviceAreaId: null,
-          productCode: null,
-          language: "zh-TW",
-          asOf: new Date(),
-        },
-        "請問毛小孩可以一起搭車嗎",
-      );
+      const result = await retrieval.search("請問毛小孩可以一起搭車嗎", {
+        tenantId: "tenant-pg",
+        lineId: null,
+        serviceAreaId: null,
+        productCode: null,
+        language: "zh-TW",
+        asOf: new Date(),
+      });
       expect(result.status).toBe("grounded");
     });
   },

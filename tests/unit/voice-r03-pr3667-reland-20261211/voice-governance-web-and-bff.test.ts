@@ -16,10 +16,7 @@ import {
 import { translations } from "../../../apps/platform-admin-web/lib/translations";
 
 const pageSource = readFileSync(
-  join(
-    process.cwd(),
-    "apps/platform-admin-web/app/voice-governance/page.tsx",
-  ),
+  join(process.cwd(), "apps/platform-admin-web/app/voice-governance/page.tsx"),
   "utf8",
 );
 const adminShellSource = readFileSync(
@@ -96,11 +93,11 @@ describe("VOICE-R03-PR3667 Platform Admin /voice-governance UI & Route Context",
     expect(pageSource).not.toContain('value="language"');
     expect(pageSource).toContain('t("voiceGovernance.readOnlyBadge")');
     expect(pageSource).toContain('t("voiceGovernance.lines.activeTarget")');
-    expect(pageSource).toContain(
-      '"/api/admin/voice/governance/kill-switches"',
-    );
+    expect(pageSource).toContain('"/api/admin/voice/governance/kill-switches"');
     expect(pageSource).toContain('"/api/admin/voice/governance/lines"');
-    expect(pageSource).toContain('"/api/admin/voice/governance/route-profiles"');
+    expect(pageSource).toContain(
+      '"/api/admin/voice/governance/route-profiles"',
+    );
     expect(pageSource).toContain(
       '"/api/admin/voice/governance/resource-scopes"',
     );

@@ -455,7 +455,9 @@ export default function VoiceGovernancePage() {
                     aria-label={t("voiceGovernance.killSwitch.scopeId")}
                     style={inputStyle(theme)}
                     value={ksScopeId}
-                    placeholder={t("voiceGovernance.killSwitch.scopeIdPlaceholder")}
+                    placeholder={t(
+                      "voiceGovernance.killSwitch.scopeIdPlaceholder",
+                    )}
                     onChange={(e) => setKsScopeId(e.target.value)}
                   />
                 </CanvasField>
@@ -490,7 +492,9 @@ export default function VoiceGovernancePage() {
                   aria-label={t("voiceGovernance.killSwitch.reason")}
                   style={inputStyle(theme)}
                   value={ksReason}
-                  placeholder={t("voiceGovernance.killSwitch.reasonPlaceholder")}
+                  placeholder={t(
+                    "voiceGovernance.killSwitch.reasonPlaceholder",
+                  )}
                   onChange={(e) => setKsReason(e.target.value)}
                 />
               </CanvasField>
@@ -807,8 +811,7 @@ export default function VoiceGovernancePage() {
                                 `/api/admin/voice/knowledge/documents/${item.document.documentId}/versions/${item.document.version}/approve`,
                                 {
                                   body: {
-                                    reason:
-                                      docActionReason.trim() || undefined,
+                                    reason: docActionReason.trim() || undefined,
                                   },
                                 },
                               );

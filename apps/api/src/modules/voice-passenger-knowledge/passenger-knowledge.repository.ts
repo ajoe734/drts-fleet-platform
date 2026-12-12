@@ -69,7 +69,9 @@ type CandidateRow = {
  * response/evidence boundary.
  */
 function toIsoString(value: string | Date): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
 }
 
 function toIsoStringOrNull(value: string | Date | null): string | null {
@@ -297,7 +299,9 @@ export class PassengerKnowledgeRepository {
       return [];
     }
     if (!Number.isSafeInteger(limit) || limit < 2) {
-      throw new Error("findApprovedCandidates: limit must be an integer of at least two");
+      throw new Error(
+        "findApprovedCandidates: limit must be an integer of at least two",
+      );
     }
     const bigrams = lexicalQueryBigrams(query);
     // Matches `searchCandidatesLexical`'s own denominator exactly: that
@@ -306,7 +310,9 @@ export class PassengerKnowledgeRepository {
     // `lexicalQueryBigrams` returns.
     const distinctBigramCount = new Set(bigrams).size;
 
-    const result = await (executor ?? this.requireDatabase()).query<CandidateRow>(
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<CandidateRow>(
       `WITH scope_matches AS (
          SELECT
            dv.document_id,
@@ -460,7 +466,9 @@ export class PassengerKnowledgeRepository {
     scope: PassengerKnowledgeScopeContext,
     executor?: PassengerKnowledgeQueryExecutor,
   ): Promise<boolean> {
-    const result = await (executor ?? this.requireDatabase()).query<{ candidate_exists: boolean }>(
+    const result = await (executor ?? this.requireDatabase()).query<{
+      candidate_exists: boolean;
+    }>(
       `SELECT EXISTS (
          SELECT 1
          FROM passenger_knowledge.document_version dv
@@ -601,7 +609,14 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "approved", "draft", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "approved",
+      "draft",
+      actor,
+      reason,
+    );
   }
 
   async rejectDocumentVersion(
@@ -610,7 +625,14 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "rejected", "draft", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "rejected",
+      "draft",
+      actor,
+      reason,
+    );
   }
 
   async retireDocumentVersion(
@@ -619,7 +641,14 @@ export class PassengerKnowledgeRepository {
     actor: string,
     reason?: string,
   ): Promise<void> {
-    await this.recordAuditTransition(documentId, version, "retired", "approved", actor, reason);
+    await this.recordAuditTransition(
+      documentId,
+      version,
+      "retired",
+      "approved",
+      actor,
+      reason,
+    );
   }
 
   async listDocumentVersions(

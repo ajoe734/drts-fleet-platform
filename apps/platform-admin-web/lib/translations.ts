@@ -5152,7 +5152,8 @@ const en = {
   "voiceGovernance.killSwitch.scopeBrand": "Brand",
   "voiceGovernance.killSwitch.scopeLine": "Line / DNIS",
   "voiceGovernance.killSwitch.scopeId": "Scope Identifier",
-  "voiceGovernance.killSwitch.scopeIdPlaceholder": "e.g. brand-alpha or line-binding-id",
+  "voiceGovernance.killSwitch.scopeIdPlaceholder":
+    "e.g. brand-alpha or line-binding-id",
   "voiceGovernance.killSwitch.action": "Action",
   "voiceGovernance.killSwitch.stop": "Stop Admission",
   "voiceGovernance.killSwitch.resume": "Allow Admission",
@@ -8640,7 +8641,8 @@ const zh: typeof en = {
   "voiceGovernance.killSwitch.scopeBrand": "品牌",
   "voiceGovernance.killSwitch.scopeLine": "線路 / DNIS",
   "voiceGovernance.killSwitch.scopeId": "範圍識別碼",
-  "voiceGovernance.killSwitch.scopeIdPlaceholder": "例如 brand-alpha 或線路綁定 ID",
+  "voiceGovernance.killSwitch.scopeIdPlaceholder":
+    "例如 brand-alpha 或線路綁定 ID",
   "voiceGovernance.killSwitch.action": "動作",
   "voiceGovernance.killSwitch.stop": "停止新受理",
   "voiceGovernance.killSwitch.resume": "恢復新受理",

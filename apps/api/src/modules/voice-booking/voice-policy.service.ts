@@ -70,9 +70,7 @@ export function resolveActiveVoiceRouteProfileTarget(
 export function isRuntimeEnforcedKillSwitchScope(
   scope: string,
 ): scope is RuntimeEnforcedKillSwitchScope {
-  return (
-    scope === "global" || scope === "brand" || scope === "line"
-  );
+  return scope === "global" || scope === "brand" || scope === "line";
 }
 
 export function voiceKillSwitchFlagKey(
@@ -819,9 +817,7 @@ export class VoicePolicyService {
     return { active: false };
   }
 
-  private resolveDbExecutor(
-    executor?: VoiceQueryExecutor,
-  ): VoiceQueryExecutor {
+  private resolveDbExecutor(executor?: VoiceQueryExecutor): VoiceQueryExecutor {
     if (executor) return executor;
     if (this.databaseService?.isEnabled()) {
       return this.databaseService;
@@ -1045,9 +1041,13 @@ export class VoicePolicyService {
       throw new ApiRequestError(503, unavailable.code, unavailable.message);
     }
 
-    const activeRow = rows.find((row) => row.enabled === true);
-    if (activeRow) {
-      throw new ApiRequestError(503, stopped.code, stopped.message);
+    for (const row of rows) {
+      if (typeof row.enabled !== "boolean") {
+        throw new ApiRequestError(503, unavailable.code, unavailable.message);
+      }
+      if (row.enabled) {
+        throw new ApiRequestError(503, stopped.code, stopped.message);
+      }
     }
   }
 
@@ -1336,7 +1336,10 @@ export class VoicePolicyService {
           : languages,
         retryPolicy: (row.retry_policy ?? {}) as Record<string, unknown>,
         capabilities: (row.capabilities ?? {}) as Record<string, unknown>,
-        recordingPolicy: (row.recording_policy ?? {}) as Record<string, unknown>,
+        recordingPolicy: (row.recording_policy ?? {}) as Record<
+          string,
+          unknown
+        >,
         humanFallback: (row.human_fallback ?? {}) as Record<string, unknown>,
         createdAt: new Date(row.created_at).toISOString(),
       };
