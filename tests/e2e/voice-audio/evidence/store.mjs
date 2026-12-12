@@ -1,0 +1,158 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  check,
+  caseShape,
+  controlledArtifact,
+  digestBytes,
+  hash,
+  manifestBytes,
+  planShape,
+  runShape,
+} from "./format.mjs";
+import { validateBundle } from "./validate.mjs";
+
+const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+const filePath = (root, kind, sha256) => join(root, kind, `${sha256}.json`);
+const manifests = { runs: runShape, cases: caseShape, plans: planShape };
+
+export function verifyArtifactBytes(reference, bytes) {
+  controlledArtifact(reference, "artifact");
+  check(
+    Buffer.isBuffer(bytes) || bytes instanceof Uint8Array,
+    "artifact",
+    "expected_bytes",
+  );
+  check(
+    digestBytes(bytes) === reference.sha256,
+    "artifact",
+    "artifact_digest_mismatch",
+  );
+}
+
+// The hosted caller owns storage authentication and uses only the hash URI.
+// Keep resolver failures and external paths out of evidence diagnostics.
+export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
+  const summary = validateBundle(bundle, pins);
+  check(typeof resolveArtifact === "function", "artifact", "resolver_required");
+  const references = new Map();
+  function collect(value) {
+    if (value === null || typeof value !== "object") return;
+    if (Object.hasOwn(value, "uri")) {
+      references.set(value.sha256, { ...value });
+      return;
+    }
+    for (const child of Object.values(value)) collect(child);
+  }
+  collect({ run: bundle.run, cases: bundle.cases });
+  for (const reference of references.values()) {
+    let bytes;
+    try {
+      bytes = await resolveArtifact(reference.uri);
+    } catch {
+      check(false, "artifact", "artifact_unavailable");
+    }
+    verifyArtifactBytes(reference, bytes);
+  }
+  return { ...summary, verifiedArtifactCount: references.size };
+}
+
+async function readManifest(root, kind, sha256) {
+  hash(sha256, "sha256");
+  const path = filePath(root, kind, sha256);
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  let bytes;
+  try {
+    const stat = await file.stat();
+    check(
+      stat.isFile() && stat.size <= MAX_MANIFEST_BYTES,
+      kind,
+      "invalid_manifest_file",
+    );
+    bytes = await file.readFile();
+  } finally {
+    await file.close();
+  }
+  check(
+    bytes.length <= MAX_MANIFEST_BYTES && digestBytes(bytes) === sha256,
+    kind,
+    "manifest_file_digest_mismatch",
+  );
+  let value;
+  try {
+    value = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    check(false, kind, "invalid_manifest_json");
+  }
+  manifests[kind](value, kind);
+  // This rejects duplicate keys, unsafe numbers, and same-value alternate encodings.
+  check(bytes.equals(manifestBytes(value)), kind, "noncanonical_manifest_file");
+  return value;
+}
+
+async function writeManifest(root, kind, value) {
+  const bytes = manifestBytes(value);
+  check(bytes.length <= MAX_MANIFEST_BYTES, kind, "manifest_too_large");
+  const sha256 = digestBytes(bytes);
+  const path = filePath(root, kind, sha256);
+  const directory = join(root, kind);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  check(
+    (await lstat(directory)).isDirectory(),
+    kind,
+    "invalid_manifest_directory",
+  );
+  const temporary = join(directory, `.${randomUUID()}.tmp`);
+  const file = await open(temporary, "wx", 0o400);
+  try {
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    try {
+      await link(temporary, path);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      await readManifest(root, kind, sha256);
+    }
+  } finally {
+    await unlink(temporary);
+  }
+  return sha256;
+}
+
+// Callers provide a private output root. A run is published only after its
+// referenced plan and case files have been validated and written.
+export async function publishBundle(root, bundle, pins) {
+  const summary = validateBundle(bundle, pins);
+  // Snapshot before the first await so a caller cannot mutate the validated
+  // objects while the manifest files are being published.
+  const { run, plan, cases } = JSON.parse(
+    manifestBytes({
+      run: bundle.run,
+      plan: bundle.plan,
+      cases: bundle.cases,
+    }),
+  );
+  await writeManifest(root, "plans", plan);
+  for (const record of cases) await writeManifest(root, "cases", record);
+  await writeManifest(root, "runs", run);
+  return summary;
+}
+
+export async function readBundle(root, runSha256, pins) {
+  const run = await readManifest(root, "runs", runSha256);
+  const plan = await readManifest(root, "plans", run.planSha256);
+  const cases = [];
+  for (const entry of run.cases)
+    cases.push(await readManifest(root, "cases", entry.caseSha256));
+  const summary = validateBundle({ run, plan, cases }, pins);
+  return { run, plan, cases, summary };
+}

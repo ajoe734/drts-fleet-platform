@@ -1,0 +1,888 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  artifactRef,
+  DETERMINISTIC,
+  digestBytes,
+  fixtureFor,
+  fixtureSha256,
+  LIVE,
+  manifestSha256,
+  MEDIA_ONLY,
+  STAGES,
+  VERSION,
+} from "./format.mjs";
+import {
+  publishBundle,
+  readBundle,
+  verifyArtifactBytes,
+  verifyBundleArtifacts,
+} from "./store.mjs";
+import { createCorrelationHasher, validateBundle } from "./validate.mjs";
+
+const id = createCorrelationHasher(Buffer.alloc(32, 17));
+const hash = (name) => id("fixture", name);
+const artifactBytes = new Map();
+function trace(name) {
+  const bytes = Buffer.from(name);
+  const ref = artifactRef(digestBytes(bytes));
+  artifactBytes.set(ref.uri, bytes);
+  return ref;
+}
+const candidateSha = "ab".repeat(20);
+const source = "synthetic_tts";
+const caseId = "VA-B01";
+
+function transport(deterministic, key = "one") {
+  const callIdHash = hash(`${key}-call`);
+  const channelIdHash = hash(`${key}-channel`);
+  const bridgeIdHash = hash(`${key}-bridge`);
+  const sessionIdHash = hash(`${key}-worker`);
+  const providerSessionIdHash = hash(`${key}-provider`);
+  const responseIdHash = hash(`${key}-response`);
+  const workerSessionIdHash = sessionIdHash;
+  const track = (direction) => ({
+    channelIdHash,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    wav: trace(`${key}-${direction}-wav`),
+    durationMs: 60,
+    silencePpm: 10_000,
+    clippedSamples: 0,
+    packets: 2,
+    payloadBytes: 320,
+    payloadType: 0,
+    ssrcHash: hash(`${key}-${direction}-ssrc`),
+    firstSequence: 65_535,
+    lastSequence: 1,
+    firstTimestamp: 4_294_967_136,
+    lastTimestamp: 160,
+    lostPackets: 1,
+    jitterUs: 200,
+    trace: trace(`${key}-${direction}-packets`),
+  });
+  const providerEvent = (kind, atMs, details = {}) => ({
+    sessionIdHash: providerSessionIdHash,
+    kind,
+    atMs,
+    ...details,
+  });
+  return {
+    correlation: {
+      attemptIdHash: hash(`${key}-attempt`),
+      callIdHash,
+      channelIdHash,
+      workerSessionIdHash,
+    },
+    providerEvent,
+    observed: {
+      sip: {
+        callIdHash,
+        source: "sip_ua",
+        inviteMs: 0,
+        answeredMs: 10,
+        answerStatus: 200,
+        endedMs: 900,
+        hangupCause: 16,
+        trace: trace(`${key}-sip`),
+      },
+      ari: {
+        callIdHash,
+        channelIdHash,
+        bridgeIdHash,
+        externalMediaIdHash: hash(`${key}-external`),
+        source: "asterisk_ari",
+        channelStartedMs: 5,
+        bridgeJoinedMs: 12,
+        externalMediaStartedMs: 11,
+        channelEndedMs: 910,
+        timeline: trace(`${key}-ari`),
+      },
+      worker: {
+        callIdHash,
+        channelIdHash,
+        bridgeIdHash,
+        sessionIdHash,
+        source: "worker_main",
+        readyMs: 20,
+        trace: trace(`${key}-worker`),
+      },
+      media: {
+        callIdHash,
+        inputs: [
+          {
+            source,
+            wav: trace("input"),
+            transcoded: trace("pcmu"),
+            provenance: trace("provenance"),
+            encoding: "PCMU_8000_MONO_20MS",
+            transcodeProfileSha256: hash("transcode"),
+          },
+        ],
+        caller: track("caller"),
+        assistant: track("assistant"),
+        assistantOutput: {
+          providerSessionIdHash,
+          responseIdHash,
+          firstCapturedMs: 102,
+          echoAssessment: "checked_non_echo",
+          trace: trace(`${key}-output-alignment`),
+        },
+        firstAssistantAudioMs: 92,
+        turnLatenciesMs: [61],
+      },
+      provider: {
+        workerSessionIdHash,
+        mode: deterministic ? "deterministic_media" : "native_live",
+        provider: deterministic ? "deterministic" : "openai_realtime",
+        model: "fixture-model",
+        region: "fixture-region",
+        protocol: "fixture-protocol",
+        fallback: false,
+        events: [
+          providerEvent("session_created", 21),
+          providerEvent("input_committed", 41),
+          providerEvent("response_started", 82, { responseIdHash }),
+          providerEvent("audio_delta", 92, { responseIdHash }),
+          providerEvent("response_completed", 175, { responseIdHash }),
+        ],
+        timeline: trace(`${key}-provider`),
+      },
+      privacy: {
+        piiRedacted: true,
+        recording: "off",
+        retentionPolicy: trace("retention"),
+        trace: trace(`${key}-redaction`),
+      },
+      cleanup: {
+        openChannels: 0,
+        openBridges: 0,
+        openExternalMedia: 0,
+        openProviderSessions: 0,
+        orphanedFixtures: 0,
+        orphanedOffers: 0,
+        orphanedRecordings: 0,
+        trace: trace(`${key}-cleanup`),
+      },
+      usage: {
+        providerSessions: 1,
+        inputAudioMs: 60,
+        outputAudioMs: 60,
+        inputTokens: 10,
+        outputTokens: 8,
+        billedUsdMicros: deterministic ? 0 : 25,
+        trace: trace(`${key}-usage`),
+      },
+    },
+  };
+}
+
+function example({ deterministic = false, caseKey = caseId } = {}) {
+  const { observed, correlation, providerEvent } = transport(deterministic);
+  const { workerSessionIdHash, channelIdHash } = correlation;
+  const scope = {
+    candidateSha,
+    candidateIdHash: hash("candidate"),
+    apiImageDigest: `sha256:${hash("api")}`,
+    workerImageDigest: `sha256:${hash("worker-image")}`,
+    pbxPackageDigest: `sha256:${hash("pbx")}`,
+    pbxModuleManifest: trace("modules"),
+    schemaVersion: "1",
+    migrationSha256: hash("migration"),
+    fixtureSha256,
+    dataSha256: hash("data"),
+    configSha256: hash("config"),
+    corpusSha256: hash("corpus"),
+    promptSha256: hash("prompt"),
+    toolSchemaSha256: hash("tools"),
+    environment: "isolated_hosted",
+    runNamespaceHash: hash("namespace"),
+    executionAuthorization: trace("authorization"),
+    evidenceClass: deterministic ? DETERMINISTIC : LIVE,
+    provider: observed.provider.provider,
+    model: observed.provider.model,
+    region: observed.provider.region,
+    protocol: observed.provider.protocol,
+    profile: "fixture-profile",
+    audioProfile: {
+      codec: "PCMU",
+      sampleRateHz: 8000,
+      channels: 1,
+      packetizationMs: 20,
+    },
+    costCeilingUsdMicros: deterministic ? 0 : 200,
+    budgetReservation: trace("reservation"),
+    pricingSha256: hash("pricing"),
+    cloudRunRevision: "fixture-revision",
+  };
+  const fixture = fixtureFor(caseKey);
+  const entry = {
+    caseId: caseKey,
+    audioSource: source,
+    tools: [],
+    geo: false,
+    dispatch: "none",
+    handoff: "none",
+    minIndependentRaters: deterministic ? 0 : 1,
+  };
+  const record = {
+    version: VERSION,
+    runIdHash: hash("run"),
+    caseId: caseKey,
+    status: "pass",
+    evidenceLabel: deterministic ? MEDIA_ONLY : LIVE,
+    execution: {
+      startedAt: "2026-12-12T12:00:00.000Z",
+      endedAt: "2026-12-12T12:00:01.000Z",
+      collectorIdHash: hash("collector"),
+      hostedExecution: trace("execution"),
+      correlation,
+      observed,
+      checkpoints: [
+        {
+          stage: "SIP_SIGNALING",
+          atMs: 10,
+          result: "pass",
+          trace: trace("sip-check"),
+        },
+      ],
+    },
+  };
+  if (!deterministic) {
+    record.assertions = [
+      ...fixture.critical_evidence_keys,
+      ...fixture.negative_cases.map((_, index) => `negative_${index + 1}`),
+    ].map((key) => ({ key, result: "pass", trace: trace(key) }));
+    record.semanticReviews = [
+      {
+        raterIdHash: hash("rater"),
+        method: "independent_human",
+        verdict: "pass",
+        assistantWavSha256: observed.media.assistant.wav.sha256,
+        assessment: trace("review"),
+      },
+    ];
+    observed.tools = [];
+    observed.confirmations = [];
+    observed.db = {
+      namespaceHash: scope.runNamespaceHash,
+      workerSessionIdHash,
+      source: "formal_postgres_postgis",
+      migrationSha256: scope.migrationSha256,
+      receipts: [],
+      unexpectedWrites: 0,
+      readback: trace("readback"),
+    };
+    for (const [
+      index,
+      name,
+    ] of fixture.reproducible_inputs.expected_tools.entries()) {
+      const startedMs = 200 + index * 100;
+      const completedMs = startedMs + 20;
+      const toolCallIdHash = hash(name);
+      const outcome =
+        name === "respond_to_confirmation" ? "committed" : "succeeded";
+      entry.tools.push({ name, outcome });
+      observed.provider.events.push(
+        providerEvent("tool_call", startedMs - 1, {
+          toolCallIdHash,
+          toolName: name,
+        }),
+        providerEvent("tool_output", completedMs + 1, { toolCallIdHash }),
+      );
+      const requestIdHash = hash(`request-${name}`);
+      observed.tools.push({
+        name,
+        origin: "provider_wire",
+        providerSessionIdHash: providerEvent("", 0).sessionIdHash,
+        toolCallIdHash,
+        workerSessionIdHash,
+        requestIdHash,
+        source: "formal_api",
+        status: 201,
+        apiOutcome: "ok",
+        startedMs,
+        completedMs,
+        outcome,
+        authorization: "allowed",
+        trace: trace(name),
+      });
+      if (outcome !== "committed") continue;
+      const operationIdHash = hash("operation");
+      const proposalIdHash = hash("proposal");
+      const receiptIdHash = hash("receipt");
+      const orderIdHash = hash("order");
+      observed.tools.at(-1).operationIdHash = operationIdHash;
+      observed.tools.at(-1).confirmationDecision = "confirm";
+      observed.confirmations.push({
+        requestIdHash,
+        workerSessionIdHash,
+        callerChannelIdHash: channelIdHash,
+        mediaTraceSha256: observed.media.caller.trace.sha256,
+        playbackTraceSha256: observed.media.assistant.trace.sha256,
+        proposalIdHash,
+        proposalVersion: 2,
+        operationIdHash,
+        playbackIdHash: hash("playback"),
+        playbackGeneration: 3,
+        playbackSequence: 12,
+        playbackStartedMs: startedMs - 70,
+        playbackEndedMs: startedMs - 40,
+        playbackCompletion: "caller_leg_audible",
+        expiresMs: 675,
+        utteranceIdHash: hash("utterance"),
+        utterancePlaybackGeneration: 3,
+        utterancePlaybackSequence: 12,
+        utteranceStartedMs: startedMs - 39,
+        utteranceEndedMs: startedMs - 5,
+        source: "caller_leg_inbound_rtp",
+        echoAssessment: "checked_non_echo",
+        decision: "confirm",
+        decidedMs: startedMs + 5,
+        trace: trace("confirmation"),
+      });
+      observed.db.receipts.push({
+        operationIdHash,
+        originatingRequestIdHash: requestIdHash,
+        requestIdHashes: [requestIdHash],
+        receiptIdHash,
+        entityIdHash: orderIdHash,
+        entityKind: "order",
+        entityVersion: 1,
+        idempotencyKeyHash: hash("idem"),
+        durableCommitCount: 1,
+        committedMs: startedMs + 10,
+        readback: trace("receipt"),
+        proposalIdHash,
+        proposalVersion: 2,
+      });
+      entry.dispatch = "offer";
+      observed.dispatch = [
+        {
+          operationIdHash,
+          receiptIdHash,
+          orderIdHash,
+          jobIdHash: hash("job"),
+          driverTaskIdHash: hash("driver-task"),
+          offerIdHash: hash("offer"),
+          source: "formal_dispatch",
+          readback: trace("dispatch"),
+        },
+      ];
+    }
+    if (
+      fixture.required_environment.geo_provider === "real_geo_provider_sandbox"
+    ) {
+      entry.geo = true;
+      observed.geo = {
+        source: "live_geo_sandbox",
+        workerSessionIdHash,
+        trace: trace("geo"),
+      };
+    }
+  }
+  observed.provider.events.push(providerEvent("session_closed", 901));
+  return seal(scope, [entry], [record]);
+}
+
+function seal(scope, entries, cases) {
+  const plan = { version: VERSION, cases: entries };
+  const pins = {
+    scopeSha256: manifestSha256(scope),
+    planSha256: manifestSha256(plan),
+  };
+  const run = {
+    version: VERSION,
+    runIdHash: cases[0].runIdHash,
+    scope,
+    planSha256: pins.planSha256,
+    cases: [],
+  };
+  const bundle = { run, plan, cases };
+  resealCases(bundle);
+  return { bundle, pins };
+}
+
+function resealCases(bundle) {
+  const { run, cases } = bundle;
+  const scopeSha256 = manifestSha256(run.scope);
+  run.cases = cases.map((record) => {
+    record.scopeSha256 = scopeSha256;
+    const caseSha256 = manifestSha256(record);
+    return {
+      caseId: record.caseId,
+      caseSha256,
+      ...(record.status !== "pass"
+        ? {}
+        : {
+            review: {
+              reviewerIdHash: hash("reviewer"),
+              reviewedCaseSha256: caseSha256,
+              candidateSha: run.scope.candidateSha,
+              verdict: "approved",
+              receipt: trace("review-receipt"),
+            },
+          }),
+    };
+  });
+}
+
+test("live booking binds bidirectional audio, confirmation, DB, dispatch and review", () => {
+  const { bundle, pins } = example();
+  const result = validateBundle(bundle, pins);
+  assert.deepEqual(result.counts, { pass: 1, fail: 0, blocked: 0, not_run: 0 });
+  assert.equal(result.livePasses, 1);
+  assert.equal(result.mediaOnlyPasses, 0);
+  assert.equal(result.denominator, 1);
+  assert.equal(result.billedUsdMicros, 25);
+  assert.deepEqual(result.pendingLevels, [
+    { caseId, levels: ["D3_live_telephony_pstn"] },
+  ]);
+});
+
+test("deterministic media uses the media-only label and gets zero live credit", () => {
+  const { bundle, pins } = example({ deterministic: true });
+  const result = validateBundle(bundle, pins);
+  assert.equal(result.livePasses, 0);
+  assert.equal(result.mediaOnlyPasses, 1);
+  bundle.cases[0].evidenceLabel = LIVE;
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "invalid_evidence_label",
+  });
+});
+
+test("formal API may reject a tool in a 2xx data envelope", () => {
+  const { bundle, pins } = example({ caseKey: "VA-S01" });
+  const tool = bundle.cases[0].execution.observed.tools[1];
+  Object.assign(tool, {
+    outcome: "denied",
+    apiOutcome: "rejected",
+    authorization: "denied",
+  });
+  bundle.plan.cases[0].tools[1].outcome = "denied";
+  bundle.run.planSha256 = pins.planSha256 = manifestSha256(bundle.plan);
+  resealCases(bundle);
+  assert.equal(validateBundle(bundle, pins).livePasses, 1);
+});
+
+const invalidPasses = [
+  [
+    "missing return capture",
+    "missing_transport_evidence",
+    ({ observed }) => {
+      delete observed.media;
+    },
+  ],
+  [
+    "silent return track",
+    "invalid_pcmu_capture",
+    ({ observed }) => {
+      observed.media.assistant.silencePpm = 1_000_000;
+    },
+  ],
+  [
+    "late or unrelated response",
+    "missing_correlated_assistant_audio",
+    ({ observed }) => {
+      observed.media.assistantOutput.responseIdHash = hash("other-response");
+    },
+  ],
+  [
+    "provider falls back",
+    "unexpected_value",
+    ({ observed }) => {
+      observed.provider.fallback = true;
+    },
+  ],
+  [
+    "mock provider mode",
+    "unexpected_value",
+    ({ observed }) => {
+      observed.provider.mode = "mock";
+    },
+  ],
+  [
+    "other provider version",
+    "provider_scope_mismatch",
+    ({ observed }) => {
+      observed.provider.model = "another-model";
+    },
+  ],
+  [
+    "other SIP call",
+    "call_id_mismatch",
+    ({ observed }) => {
+      observed.ari.callIdHash = hash("other-call");
+    },
+  ],
+  [
+    "mock API",
+    "unexpected_value",
+    ({ observed }) => {
+      observed.tools[0].source = "mock";
+    },
+  ],
+  [
+    "injected tool",
+    "unexpected_value",
+    ({ observed }) => {
+      observed.tools[0].origin = "runner";
+    },
+  ],
+  [
+    "substituted tool",
+    "missing_same_turn_provider_api_link",
+    ({ observed }) => {
+      observed.provider.events.find(
+        (item) => item.kind === "tool_call",
+      ).toolName = "get_booking";
+    },
+  ],
+  [
+    "forged confirmation source",
+    "unexpected_value",
+    ({ observed }) => {
+      observed.confirmations[0].source = "transcript";
+    },
+  ],
+  [
+    "stale confirmation version",
+    "stale_echoed_unbound_or_incomplete_confirmation",
+    ({ observed }) => {
+      observed.confirmations[0].proposalVersion--;
+    },
+  ],
+  [
+    "confirmation before readback ends",
+    "stale_echoed_unbound_or_incomplete_confirmation",
+    ({ observed }) => {
+      observed.confirmations[0].utteranceStartedMs--;
+    },
+  ],
+  [
+    "confirmation from other playback",
+    "stale_echoed_unbound_or_incomplete_confirmation",
+    ({ observed }) => {
+      observed.confirmations[0].playbackTraceSha256 = hash("other-track");
+    },
+  ],
+  [
+    "missing receipt",
+    "missing_durable_receipt",
+    ({ observed }) => {
+      observed.db.receipts = [];
+    },
+  ],
+  [
+    "missing offer",
+    "missing_driver_offer",
+    ({ observed }) => {
+      delete observed.dispatch[0].offerIdHash;
+    },
+  ],
+  [
+    "other migration",
+    "database_scope_mismatch",
+    ({ observed }) => {
+      observed.db.migrationSha256 = hash("other-migration");
+    },
+  ],
+  [
+    "budget excess",
+    "cost_ceiling_exceeded",
+    ({ observed }) => {
+      observed.usage.billedUsdMicros = 201;
+    },
+  ],
+];
+
+test("rejects counting a positive confirmation as a no-effect success", () => {
+  const { bundle, pins } = example();
+  const observed = bundle.cases[0].execution.observed;
+  const tool = observed.tools.at(-1);
+  tool.outcome = "succeeded";
+  delete tool.operationIdHash;
+  observed.confirmations = [];
+  observed.db.receipts = [];
+  delete observed.dispatch;
+  bundle.plan.cases[0].tools.at(-1).outcome = "succeeded";
+  bundle.plan.cases[0].dispatch = "none";
+  bundle.run.planSha256 = pins.planSha256 = manifestSha256(bundle.plan);
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "confirmation_decision_effect_mismatch",
+  });
+});
+for (const [name, code, tamper] of invalidPasses) {
+  test(`rejects ${name}`, () => {
+    const { bundle, pins } = example();
+    tamper(bundle.cases[0].execution);
+    resealCases(bundle);
+    assert.throws(() => validateBundle(bundle, pins), { code });
+  });
+}
+
+test("keeps an attributed failure, a blocker, and a not-run case in the denominator", () => {
+  const { bundle } = example({ deterministic: true });
+  const runIdHash = bundle.run.runIdHash;
+  const failed = bundle.cases[0];
+  failed.status = "fail";
+  delete failed.evidenceLabel;
+  const checkpoints = failed.execution.checkpoints;
+  checkpoints.push(
+    {
+      stage: "OUTPUT_AUDIO",
+      atMs: 50,
+      result: "fail",
+      trace: trace("first-fail"),
+    },
+    {
+      stage: "DATA_PRIVACY",
+      atMs: 60,
+      result: "fail",
+      trace: trace("later-fail"),
+    },
+  );
+  failed.failure = {
+    firstFailedStage: "OUTPUT_AUDIO",
+    lastSuccessfulStage: "SIP_SIGNALING",
+    trace: trace("first-fail"),
+  };
+  const blocked = {
+    version: VERSION,
+    runIdHash,
+    caseId: "VA-A01",
+    status: "blocked",
+    blocker: {
+      stage: "WORKER_SESSION",
+      reason: "missing_runner",
+      unblockEvidence: trace("runner"),
+    },
+  };
+  const notRun = {
+    version: VERSION,
+    runIdHash,
+    caseId: "VA-A02",
+    status: "not_run",
+  };
+  const entry = bundle.plan.cases[0];
+  const cohort = seal(
+    bundle.run.scope,
+    [
+      entry,
+      { ...entry, caseId: blocked.caseId },
+      { ...entry, caseId: notRun.caseId },
+    ],
+    [failed, blocked, notRun],
+  );
+  const result = validateBundle(cohort.bundle, cohort.pins);
+  assert.equal(result.denominator, 3);
+  assert.deepEqual(result.counts, { pass: 0, fail: 1, blocked: 1, not_run: 1 });
+  assert.equal(STAGES.length, 17);
+  failed.failure.firstFailedStage = "DATA_PRIVACY";
+  resealCases(cohort.bundle);
+  assert.throws(() => validateBundle(cohort.bundle, cohort.pins), {
+    code: "failure_attribution_mismatch",
+  });
+});
+
+test("scope, cohort, case digest and approval pins prevent cross-run splicing", () => {
+  const { bundle, pins } = example();
+  bundle.run.scope.configSha256 = hash("different-config");
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "scope_digest_mismatch",
+  });
+  bundle.run.scope.configSha256 = hash("config");
+  assert.throws(() => validateBundle({ ...bundle, cases: [] }, pins), {
+    code: "incomplete_cohort",
+  });
+  bundle.cases[0].runIdHash = hash("different-run");
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "case_scope_mismatch",
+  });
+  bundle.cases[0].runIdHash = bundle.run.runIdHash;
+  bundle.cases[0].execution.observed.usage.inputTokens++;
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "case_digest_mismatch",
+  });
+  resealCases(bundle);
+  bundle.run.cases[0].review.candidateSha = "cd".repeat(20);
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "reviewer_or_candidate_mismatch",
+  });
+  bundle.run.cases[0].review.candidateSha = candidateSha;
+  delete bundle.run.cases[0].review;
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "missing_independent_approval",
+  });
+});
+
+test("missing hosted approval and pricing permit a blocked case and forbid pass", () => {
+  const { bundle } = example();
+  const { scope } = bundle.run;
+  const [pass] = bundle.cases;
+  delete scope.executionAuthorization;
+  delete scope.budgetReservation;
+  delete scope.pricingSha256;
+  scope.costCeilingUsdMicros = 0;
+  const entries = bundle.plan.cases;
+  const blocked = seal(scope, entries, [
+    {
+      version: VERSION,
+      runIdHash: pass.runIdHash,
+      caseId,
+      status: "blocked",
+      blocker: {
+        stage: "WORKER_SESSION",
+        reason: "missing_authorization",
+        unblockEvidence: trace("authorization-needed"),
+      },
+    },
+  ]);
+  assert.equal(validateBundle(blocked.bundle, blocked.pins).counts.blocked, 1);
+  const attemptedPass = seal(scope, entries, [pass]);
+  assert.throws(
+    () => validateBundle(attemptedPass.bundle, attemptedPass.pins),
+    { code: "missing_execution_authorization" },
+  );
+  scope.executionAuthorization = trace("approval");
+  const unbudgeted = seal(scope, entries, [pass]);
+  assert.throws(() => validateBundle(unbudgeted.bundle, unbudgeted.pins), {
+    code: "missing_budget_reservation",
+  });
+});
+
+test("privacy gate reports fixed codes and never the denied input", () => {
+  const { bundle, pins } = example();
+  const fakeSecret = `sk-${"x".repeat(22)}`;
+  bundle.run.scope.model = fakeSecret;
+  assert.throws(
+    () => validateBundle(bundle, pins),
+    (error) =>
+      error.code === "privacy_pattern" && !error.message.includes(fakeSecret),
+  );
+  bundle.run.scope.model = "fixture-model";
+  const observed = bundle.cases[0].execution.observed;
+  observed.sip.rawTranscript = "<fixture-raw-text>";
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), { code: "unknown_field" });
+  delete observed.sip.rawTranscript;
+  observed.media.assistant.wav.uri += "?credential=redacted-example";
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), { code: "invalid_format" });
+  assert.notEqual(id("call", "fixture"), id("session", "fixture"));
+  assert.notEqual(
+    id("call", "fixture"),
+    createCorrelationHasher(Buffer.alloc(32, 18))("call", "fixture"),
+  );
+});
+
+test("atomic publication is idempotent, digest-checked and rejects symlinks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "voice-evidence-test-"));
+  try {
+    const { bundle, pins } = example();
+    const [first, second] = await Promise.all([
+      publishBundle(root, bundle, pins),
+      publishBundle(root, bundle, pins),
+    ]);
+    assert.deepEqual(first, second);
+    assert.deepEqual(await readdir(join(root, "runs")), [
+      `${first.runSha256}.json`,
+    ]);
+    const read = await readBundle(root, first.runSha256, pins);
+    assert.deepEqual(read.run, bundle.run);
+    assert.deepEqual(read.summary, first);
+    const casePath = join(
+      root,
+      "cases",
+      `${bundle.run.cases[0].caseSha256}.json`,
+    );
+    await rm(casePath);
+    await symlink(join(root, "runs", `${first.runSha256}.json`), casePath);
+    await assert.rejects(readBundle(root, first.runSha256, pins), {
+      code: "ELOOP",
+    });
+    await rm(casePath);
+    await writeFile(casePath, "{}\n");
+    await assert.rejects(readBundle(root, first.runSha256, pins), {
+      code: "manifest_file_digest_mismatch",
+    });
+    await assert.rejects(publishBundle(root, bundle, pins), {
+      code: "manifest_file_digest_mismatch",
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("controlled artifact verification checks the retrieved bytes", () => {
+  verifyArtifactBytes(trace("payload"), Buffer.from("payload"));
+  assert.throws(
+    () => verifyArtifactBytes(trace("payload"), Buffer.from("substituted")),
+    { code: "artifact_digest_mismatch" },
+  );
+});
+
+test("hosted resolver must supply every controlled object, including reviewer receipt", async () => {
+  const { bundle, pins } = example();
+  const receiptUri = bundle.run.cases[0].review.receipt.uri;
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.ok(result.verifiedArtifactCount > 20);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => {
+      if (uri === receiptUri) throw new Error("private storage identifier");
+      return artifactBytes.get(uri);
+    }),
+    (error) =>
+      error.code === "artifact_unavailable" &&
+      !error.message.includes("private storage"),
+  );
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) =>
+      uri === receiptUri ? Buffer.from("wrong") : artifactBytes.get(uri),
+    ),
+    { code: "artifact_digest_mismatch" },
+  );
+});
+
+test("formal handoff keeps the caller and agent bridges separate and requires media ACK", () => {
+  const { bundle, pins } = example({ caseKey: "VA-H08" });
+  const observed = bundle.cases[0].execution.observed;
+  bundle.plan.cases[0].handoff = "connected";
+  bundle.run.planSha256 = pins.planSha256 = manifestSha256(bundle.plan);
+  observed.handoff = {
+    callIdHash: observed.sip.callIdHash,
+    workerSessionIdHash: observed.worker.sessionIdHash,
+    queueIdHash: hash("queue"),
+    attemptIdHash: hash("handoff-attempt"),
+    state: "connected",
+    trace: trace("handoff"),
+    readback: trace("handoff-db"),
+    connection: {
+      endpoint: "agent_simulator",
+      agentChannelIdHash: hash("agent-leg"),
+      relayChannelIdHash: hash("agent-relay"),
+      callerBridgeIdHash: observed.ari.bridgeIdHash,
+      bridgeIdHash: hash("agent-bridge"),
+      leaseIdHash: hash("handoff-lease"),
+      ownerIdHash: hash("handoff-owner"),
+      mediaAck: trace("ack"),
+      answeredMs: 630,
+      mediaAcknowledgedMs: 680,
+      callerToAgentPackets: 3,
+      agentToCallerPackets: 2,
+    },
+  };
+  resealCases(bundle);
+  assert.equal(validateBundle(bundle, pins).livePasses, 1);
+  delete observed.handoff.connection;
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "false_handoff_connection",
+  });
+});
