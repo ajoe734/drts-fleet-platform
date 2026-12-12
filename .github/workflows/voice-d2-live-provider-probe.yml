@@ -61,6 +61,7 @@ jobs:
     env:
       # Protected dev metadata only. No receipt or verdict dispatch input.
       D2_PREPARED_GRANT_BASE64: ${{ vars.VOICE_D2_PREPARED_GRANT_BASE64 }}
+      VOICE_D2_G08_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_G08_PGSERVICE_SECRET_VERSION }}
       TOOL_SHA: ${{ github.sha }}
       VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
 
@@ -194,6 +195,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .artifacts
+          if [[ "$DRY_RUN" == "false" && ",$CASES," == *,VA-G08,* &&
+                ! "$VOICE_D2_G08_PGSERVICE_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=fixture_unavailable" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           set +e
           node _harness/tools/voice-d2-live-provider/cli.mjs preflight
           rc=$?
@@ -321,6 +328,10 @@ jobs:
           if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," =~ ,VA-(C07|G08|G11), ]]; then
             [[ "$D2_PREPARED_GRANT_BASE64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || exit 1
             env_vars="${env_vars}@D2_PREPARED_GRANT_BASE64=${D2_PREPARED_GRANT_BASE64}@D2_RUNTIME_PRINCIPAL_SHA256=${{ steps.target.outputs.runtime_principal_sha256 }}"
+          fi
+          if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," == *,VA-G08,* ]]; then
+            fixture_mount="/var/run/drts-d2-g08/pg_service.conf=${VOICE_D2_G08_PGSERVICE_SECRET_VERSION}"
+            secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
           fi
           if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then
             env_vars="${env_vars}@VOICE_D2_SYNTHETIC_DNIS=${VOICE_D2_SYNTHETIC_DNIS_VAL}"

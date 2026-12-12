@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
 import { preparedUtterance } from "./prepared-case-caller.mjs";
 import { preparedBudget } from "./prepared-case-requirements.mjs";
 import { parseDispatchInputs } from "./offline-contract.mjs";
@@ -452,7 +453,11 @@ async function runJob() {
             const prepared = preparedUtterance(caseId);
             if (prepared) preparedBudget(inputs.candidate_sha, inputs.cases);
             const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
-            if (!utterance || !ttsToken) {
+            const g08Query = caseId === "VA-G08" ? hostedG08Query() : null;
+            const g08Ready =
+              caseId !== "VA-G08" ||
+              (await g08Query?.("SELECT 1;").catch(() => null)) === 1;
+            if (!utterance || !ttsToken || !g08Ready) {
               fixtureStatus[caseId] = "fixture_unavailable";
               bridge.endCase(caseId);
               continue;
@@ -543,8 +548,16 @@ async function runJob() {
                     }
                   : null;
 
+            const g08Fixture = g08Query
+              ? createG08Fixture({
+                  query: g08Query,
+                  dnis: syntheticDnis,
+                  account: carrierEndpoint,
+                })
+              : null;
             apiProxy.setActiveCase(caseId, {
               faultProfile,
+              g08Fixture,
               onBeforeDelayedResponse:
                 caseId === "VA-R05" ? triggerBargeInOnce : null,
             });
@@ -564,6 +577,7 @@ async function runJob() {
               dnis: syntheticDnis,
               ani: `synthetic-${caseId.toLowerCase()}`,
             });
+            g08Fixture?.bindChannel(channelId);
 
             try {
               const connectionId = await mediaConnected;
@@ -577,6 +591,10 @@ async function runJob() {
 
               if (prepared) {
                 await new Promise((resolve) => setTimeout(resolve, 8_000));
+                if (g08Fixture && !g08Fixture.isStaged()) {
+                  fixtureStatus[caseId] = "fixture_unavailable";
+                  continue;
+                }
                 await ariServer.sendSyntheticAudioFrames(
                   connectionId,
                   followUp.frames,

@@ -377,6 +377,7 @@ export function createApiObserverCore({
   let activeCaseId = null;
   let activeFaultProfile = faultProfile;
   let activeOnBeforeDelayed = onBeforeDelayedResponse;
+  let activeG08Fixture = null;
   let inFlightCount = 0;
   const idleWaiters = new Set();
 
@@ -396,6 +397,7 @@ export function createApiObserverCore({
     const requestCaseId = activeCaseId;
     const requestFaultProfile = activeFaultProfile;
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
+    const requestG08Fixture = activeG08Fixture;
     const startedAt = Date.now();
 
     try {
@@ -503,6 +505,24 @@ export function createApiObserverCore({
                 : {}),
             };
 
+      if (
+        requestCaseId === "VA-G08" &&
+        requestG08Fixture &&
+        (obs.kind === "pbx_admission" || obs.operation)
+      ) {
+        try {
+          const evidence = await requestG08Fixture.observe({
+            observation: obs,
+            requestBodyText: reqBodyText,
+            responseBodyText: resBytes.toString("utf8"),
+            startedAt,
+          });
+          if (evidence) obs.g08_readback = evidence;
+        } catch {
+          // Keep the upstream response intact and the fixture unverified.
+        }
+      }
+
       const delayMs = computeBoundaryDelayMs(requestFaultProfile, obs);
       if (delayMs > 0) {
         obs.boundary_delay_ms = delayMs;
@@ -541,12 +561,14 @@ export function createApiObserverCore({
       {
         faultProfile: nextFaultProfile = null,
         onBeforeDelayedResponse: nextHook = null,
+        g08Fixture = null,
       } = {},
     ) {
       activeCaseId =
         typeof caseId === "string" && caseId.length > 0 ? caseId : null;
       activeFaultProfile = nextFaultProfile;
       activeOnBeforeDelayed = nextHook;
+      activeG08Fixture = g08Fixture;
     },
     getActiveCase: () => activeCaseId,
     async waitForIdle(timeoutMs = 5_000) {

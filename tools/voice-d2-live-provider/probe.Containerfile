@@ -38,6 +38,8 @@ RUN pnpm --filter @drts/voice-media-worker --prod deploy --legacy --config.allow
 
 FROM node:${NODE_VERSION} AS runtime
 
+RUN apk add --no-cache postgresql-client
+
 ENV NODE_ENV=production \
     D2_CANDIDATE_ROOT=/app/candidate \
     D2_WORKER_ENTRYPOINT=/app/worker/dist/server.js \

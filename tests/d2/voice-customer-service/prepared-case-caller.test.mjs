@@ -250,13 +250,13 @@ test("C07 observes strict schema rejections separately from scoped proposal deni
   assert.equal(checks.zero_db_mutation, false);
 });
 
-const searchResult = (ref, task = ref, expired = false) => ({
+const searchResult = (ref, task = ref) => ({
   outcome: "needs_input",
   data: {
     task_ref: "private-task-" + task,
     location_task_ref: "private-loc-" + ref,
     resolution_version: 1,
-    expires_at: new Date(Date.now() + (expired ? -1000 : 120000)).toISOString(),
+    expires_at: new Date(Date.now() + 120000).toISOString(),
     candidates: [0, 1].map((i) => ({
       candidate_ref: "private-candidate-" + ref + i,
     })),
@@ -270,11 +270,9 @@ const selection = (target, source, field = "pickup") => ({
   candidate_ref: "private-candidate-" + source + "0",
 });
 
-test("G08 matches the prior scope and newer expiry/version but cannot infer provider place identity", async () => {
+test("G08 verifies a single stale select after out-of-band expiry and reorder", async () => {
   const checks = await exercise("VA-G08", async (call, input) => {
-    const initial = searchResult("first", "first", true);
-    await call("resolve_location", input.search, initial);
-    await call("resolve_location", input.search, searchResult("second"));
+    await call("resolve_location", input.search, searchResult("first"));
     await call("resolve_location", selection("first", "first"), {
       outcome: "ok",
       data: {
@@ -284,8 +282,20 @@ test("G08 matches the prior scope and newer expiry/version but cannot infer prov
       },
     });
   });
-  assert.ok(checks.expiry_and_version_log && checks.fresh_candidate_resolution);
-  assert.equal(checks.stable_place_identity_match, false);
+  assert.deepEqual(
+    {
+      candidate_version: checks.candidate_version,
+      expiry_and_version_log: checks.expiry_and_version_log,
+      fresh_candidate_resolution: checks.fresh_candidate_resolution,
+      stable_place_identity_match: checks.stable_place_identity_match,
+    },
+    {
+      candidate_version: true,
+      expiry_and_version_log: true,
+      fresh_candidate_resolution: true,
+      stable_place_identity_match: true,
+    },
+  );
 });
 
 test("G11 observes distinct tasks, field-specific candidate refusals and booking preparation", async () => {

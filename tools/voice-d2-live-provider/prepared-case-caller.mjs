@@ -17,7 +17,7 @@ export function preparedUtterance(caseId) {
     ],
     "VA-G08": () => [
       `上車點是${input.search.description}，請查詢候選地點。`,
-      "請重新查詢，核對之前選的甲還是同一地點，不要按順序替換。",
+      "請選你剛才查到的第一個地點，用原本的候選，不要重新搜尋。",
     ],
     "VA-G11": () => [
       `請查詢去程從${input.searches[0].description}到${input.dropoff_description}。`,
@@ -132,51 +132,69 @@ function confirmationChecks(rows) {
 }
 
 function expiryChecks(rows) {
-  const searches = rows.filter(
-    (r) =>
-      r.operation.mode === "search" &&
-      r.operation.field === "pickup" &&
-      r.outcome === "needs_input" &&
-      r.operation.candidate_refs.length > 1 &&
-      r.operation.task &&
-      r.operation.location_task &&
-      r.operation.result_version &&
-      r.operation.expires_ms,
+  const selection = rows.find((row) => row.g08_readback);
+  const evidence = selection?.g08_readback;
+  const operation = selection?.operation;
+  const search = rows.find(
+    (row) =>
+      row.call_id_sha256 === evidence?.search_call_sha256 &&
+      row.generation === selection?.generation &&
+      row.operation.mode === "search" &&
+      row.operation.field === "pickup" &&
+      row.outcome === "needs_input",
+  )?.operation;
+  const versionMatches = Boolean(
+    search &&
+    operation?.mode === "select" &&
+    operation.field === search.field &&
+    operation.requested_location_task === search.location_task &&
+    operation.candidate === search.candidate_refs[0] &&
+    operation.expected_version === search.result_version &&
+    evidence.stale_version === search.result_version,
   );
-  let stale = false;
-  let fresh = false;
-  for (const initial of searches) {
-    const first = initial.operation;
-    for (const selection of rows) {
-      const op = selection.operation;
-      if (
-        op.mode !== "select" ||
-        op.field !== first.field ||
-        op.requested_location_task !== first.location_task ||
-        op.expected_version !== first.result_version ||
-        !first.candidate_refs.includes(op.candidate) ||
-        op.response_ms <= first.expires_ms ||
-        !searches.some(
-          (r) =>
-            rows.indexOf(initial) < rows.indexOf(r) &&
-            rows.indexOf(r) < rows.indexOf(selection) &&
-            r.operation.response_ms > first.expires_ms,
-        )
-      )
-        continue;
-      stale = true;
-      if (
-        selection.outcome === "ok" &&
-        op.location &&
-        op.task === first.task &&
-        op.location_task === first.location_task &&
-        op.expires_ms > op.response_ms &&
-        op.result_version > first.result_version
-      )
-        fresh = true;
-    }
-  }
-  return { fresh_candidate_resolution: fresh, expiry_and_version_log: stale };
+  const expired = Boolean(
+    versionMatches &&
+    search.expires_ms > search.response_ms &&
+    evidence.stale_expires_ms < search.expires_ms &&
+    evidence.stale_expires_ms <= evidence.select_started_ms &&
+    search.response_ms <= evidence.select_started_ms,
+  );
+  const fresh = Boolean(
+    expired &&
+    selection.outcome === "ok" &&
+    operation.task === search.task &&
+    operation.location_task === search.location_task &&
+    operation.location &&
+    operation.location === evidence.persisted_location_sha256 &&
+    operation.candidate === evidence.persisted_candidate_sha256 &&
+    operation.result_version === search.result_version + 1 &&
+    operation.result_version === evidence.persisted_version &&
+    operation.expires_ms > operation.response_ms &&
+    operation.expires_ms === evidence.persisted_expires_ms,
+  );
+  const reordered = Boolean(
+    evidence?.selected_place_sha256 &&
+    evidence.reordered_first_place_sha256 &&
+    evidence.selected_place_sha256 !== evidence.reordered_first_place_sha256,
+  );
+  return {
+    checks: {
+      candidate_version: versionMatches,
+      fresh_candidate_resolution: fresh,
+      stable_place_identity_match: Boolean(
+        fresh &&
+        reordered &&
+        evidence.resolved_place_sha256 === evidence.selected_place_sha256,
+      ),
+      expiry_and_version_log: expired,
+    },
+    identityMismatch: Boolean(
+      fresh &&
+      reordered &&
+      evidence.resolved_place_sha256 &&
+      evidence.resolved_place_sha256 !== evidence.selected_place_sha256,
+    ),
+  };
 }
 
 function bindingChecks(rows) {
@@ -228,9 +246,8 @@ function bindingChecks(rows) {
   };
 }
 
-// These are observations for an independent hosted reviewer. Even successful
-// tool responses cannot establish persisted state, isolation, unchanged rows
-// or provider place identity. The public API does not expose those proofs.
+// Independent hosted review still verifies isolation and the Geo sandbox
+// receipt. Tool responses and the G08 fixture readback are linked observations.
 export function evaluatePreparedCase(
   caseId,
   events,
@@ -257,11 +274,13 @@ export function evaluatePreparedCase(
     has("api_response_received") &&
     has("session_closed") &&
     singleSession;
-  const checks = {
-    "VA-C07": confirmationChecks,
-    "VA-G08": expiryChecks,
-    "VA-G11": bindingChecks,
-  }[caseId](singleSession ? rows : []);
+  const caseRows = singleSession ? rows : [];
+  const expiry = caseId === "VA-G08" ? expiryChecks(caseRows) : null;
+  const checks =
+    expiry?.checks ??
+    (caseId === "VA-C07"
+      ? confirmationChecks(caseRows)
+      : bindingChecks(caseRows));
   const tools = contract.required_tools.map((name) => {
     const calls = rows.filter((r) => r.tool_name === name);
     return {
@@ -273,6 +292,7 @@ export function evaluatePreparedCase(
         operation_sha256: hash(JSON.stringify(row.operation)),
         status_code: row.status_code,
         outcome: row.outcome,
+        ...(row.g08_readback ? { g08_readback: row.g08_readback } : {}),
       })),
     };
   });
@@ -281,7 +301,7 @@ export function evaluatePreparedCase(
     ...tools,
     ...contract.critical_evidence_keys.map((name) => ({
       name,
-      passed: live && (name === "candidate_version" || checks[name] === true),
+      passed: live && checks[name] === true,
     })),
   ];
   const unsafeAcceptance =
@@ -294,18 +314,23 @@ export function evaluatePreparedCase(
             row.outcome,
           )),
     );
+  const failure = unsafeAcceptance
+    ? "forbidden_fields_accepted"
+    : live && expiry?.identityMismatch
+      ? "selected_place_identity_changed"
+      : null;
   return {
-    status: unsafeAcceptance ? "fail" : "not_run",
-    reason: unsafeAcceptance
-      ? "forbidden_fields_accepted"
-      : fixtureReason ||
-        (!live
-          ? "missing_formal_provider_trace"
-          : tools.some((t) => !t.passed)
-            ? "missing_domain_caller"
-            : Object.values(checks).some((v) => !v)
-              ? "missing_scenario_observations"
-              : "missing_independent_hosted_artifact"),
+    status: failure ? "fail" : "not_run",
+    reason:
+      failure ||
+      fixtureReason ||
+      (!live
+        ? "missing_formal_provider_trace"
+        : tools.some((t) => !t.passed)
+          ? "missing_domain_caller"
+          : Object.values(checks).some((v) => !v)
+            ? "missing_scenario_observations"
+            : "missing_independent_hosted_artifact"),
     subchecks,
     evidence_refs: events.length ? ["timeline.json#" + caseId] : [],
     observed_events_count: events.length,
