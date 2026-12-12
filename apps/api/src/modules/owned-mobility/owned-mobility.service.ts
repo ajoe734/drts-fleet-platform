@@ -8138,11 +8138,32 @@ export class OwnedMobilityService
     }
     const committed = repository?.isEnabled()
       ? await repository.withTransaction(async (tx) => {
-          const prepared = prepare(
-            await repository.loadOrderCancellationForUpdate(tx, orderId),
+          const locked = await repository.loadOrderCancellationForUpdate(
+            tx,
+            orderId,
           );
+          const prepared = prepare(locked);
+          // Write the order exactly once. The workflow upsert would otherwise
+          // preserve the preview version and bypass the aggregate fence.
+          try {
+            prepared.order.aggregateVersion =
+              await repository.updateOrderWithCas(
+                tx,
+                prepared.order,
+                locked.aggregateVersion,
+              );
+          } catch (error) {
+            if (error instanceof OwnedOrderVersionConflictError) {
+              throw new ApiRequestError(
+                HttpStatus.CONFLICT,
+                "ORDER_VERSION_CHANGED",
+                "Order version changed before cancellation.",
+                { orderId },
+              );
+            }
+            throw error;
+          }
           await repository.persistOrderWorkflow(tx, {
-            orders: [prepared.order],
             dispatchJobs: prepared.dispatchJobs,
             dispatchAssignments: prepared.assignment
               ? [prepared.assignment]
