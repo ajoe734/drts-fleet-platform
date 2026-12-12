@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VoiceCapabilityService } from "../../../../apps/api/src/common/auth";
 import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
@@ -12,6 +13,7 @@ import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-bo
 import { VoicePbxAdmissionService } from "../../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
   type VoiceAudioDatabaseRun,
@@ -26,16 +28,19 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
   () => {
     afterEach(() => vi.unstubAllEnvs());
 
-    it("isolates repeated runs, denies foreign scope and preserves the surviving run on cleanup", async () => {
+    it("isolates repeated runs and verifies PostgreSQL booking, dispatch and handoff", async () => {
       const receipt = await withVoiceAudioDatabase(
         process.env,
         async (primary) => {
           const fixture = await seedVoiceAudioRun(primary);
           const primarySnapshot = await verifyFixture(primary, fixture);
 
-          const other = await withVoiceAudioDatabase(
-            process.env,
-            async (peer) => {
+          const stopPeer = new Error("Synthetic failure after peer checks");
+          let peerName: string | undefined;
+          let handoff: Awaited<ReturnType<typeof verifyHandoff>> | undefined;
+          await expect(
+            withVoiceAudioDatabase(process.env, async (peer) => {
+              peerName = `voice_audio_${peer.runId.replaceAll("-", "")}`;
               const foreign = await seedVoiceAudioRun(peer);
               expect(peer.schema).toEqual(primary.schema);
               for (const key of [
@@ -58,22 +63,20 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               expect(() => bindVoiceAudioReadback(primary, foreign)).toThrow(
                 "another run",
               );
+              await expect(
+                seedVoiceAudioRun({ ...peer, runId: primary.runId }),
+              ).rejects.toThrow("unrelated database");
               await verifyFixture(peer, foreign);
-              const handoff = await verifyHandoff(
-                primary,
-                fixture,
-                foreign.scopeId,
-              );
-              return {
-                name: new URL(peer.connectionString).pathname.slice(1),
-                handoff,
-              };
-            },
-          );
+              handoff = await verifyHandoff(primary, fixture, foreign.scopeId);
+              throw stopPeer;
+            }),
+          ).rejects.toBe(stopPeer);
+          if (!peerName || !handoff)
+            throw new Error("Missing isolated peer observations");
 
           const remaining = await primary.database.query<{ name: string }>(
             "SELECT datname AS name FROM pg_database WHERE datname = $1",
-            [other.name],
+            [peerName],
           );
           expect(remaining.rows).toEqual([]);
           expect(await verifyFixture(primary, fixture)).toEqual(
@@ -82,17 +85,22 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           return {
             schema: primary.schema,
             crossRunDenied: true,
-            peerRemoved: true,
+            failedPeerRemoved: true,
             survivingRunUnchanged: true,
-            ...other.handoff,
+            ...handoff,
           };
         },
       );
 
-      // Emitted only after normal cleanup of both databases succeeds. The
-      // workflow captures this allowlisted receipt alongside the checkout SHA.
+      // Emitted only after both databases are removed.
+      const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        encoding: "utf8",
+        timeout: 5_000,
+      }).trim();
       process.stdout.write(
         `voice-audio-d1 ${JSON.stringify({
+          sourceSha,
+          workflowRunId: process.env.GITHUB_RUN_ID ?? null,
           ...receipt,
           bothDatabasesRemoved: true,
         })}\n`,
@@ -269,7 +277,6 @@ async function verifyHandoff(
     sessionId,
     handoffId: handoffRef,
     initialLease: session.leaseEpoch,
-    queueTarget: fixture.handoffQueueTarget,
   };
   const queued = await readback.handoff({
     ...observed,
@@ -339,11 +346,20 @@ async function verifyHandoff(
     lease: human.leaseEpoch,
     mediaAckVersion: 1,
   });
+  const booking = await verifyBooking(
+    run,
+    fixture,
+    await admission.admitCall(identity, {
+      ...facts,
+      providerCallId: randomUUID(),
+    }),
+  );
   return {
     admissionReplay: true,
     foreignScopeDenied: true,
     earlyAckRejected: true,
     finalHandoffStatus: acked.publicStatus,
     mediaAckVersion: acked.mediaAckVersion,
+    ...booking,
   };
 }

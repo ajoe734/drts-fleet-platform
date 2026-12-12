@@ -89,7 +89,7 @@ export async function seedVoiceAudioRun(
   const exclusivity = templates
     .listExclusivities()
     .find((row) => row.vehicleId === pair?.vehicleId);
-  if (!vehicle || !driver || !contract || !policy || !exclusivity) {
+  if (!pair || !vehicle || !driver || !contract || !policy || !exclusivity) {
     throw new Error("Voice audio supply template is incomplete");
   }
   const now = new Date();

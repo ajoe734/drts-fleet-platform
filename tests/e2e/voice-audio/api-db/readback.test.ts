@@ -5,13 +5,15 @@ import { assertHangupReplay } from "./readback";
 const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   action: "create_owned_order",
   intentId: "intent",
+  operationRef: "operation",
+  confirmationId: "confirmation",
   proposalVersion: 1,
   draftVersion: 1,
   receiptId: "receipt",
   receiptVersion: 1,
   orderId: "order",
   orderVersion: 2,
-  orderStatus: "driver_assigned",
+  orderStatus: "assigned",
   callState: "awaiting_dispatch",
   dispatchWorkStatus: "completed",
   dispatchJobs: [{ id: "job", status: "assigned" }],
@@ -72,7 +74,14 @@ describe("hangup readback comparison (offline)", () => {
       "persisted call closure",
     );
   });
+  it("requires pre-close evidence", () => {
+    expect(() => assertHangupReplay(closed, closed)).toThrow(
+      "persisted call closure",
+    );
+  });
   it.each([
+    { operationRef: "another-operation" },
+    { confirmationId: "another-confirmation" },
     { receiptId: "another-receipt" },
     { receiptVersion: 2 },
     { orderId: "another-order" },

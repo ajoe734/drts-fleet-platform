@@ -27,7 +27,6 @@ interface HandoffObservation {
   handoffId: string;
   initialLease: number;
   lease: number;
-  queueTarget: string;
   phase: "queued" | "connecting" | "acknowledged";
   mediaAckVersion?: number;
 }
@@ -217,6 +216,8 @@ export function bindVoiceAudioReadback(
         return {
           action: intent.action,
           intentId: intent.intentId,
+          operationRef: intent.operationRef,
+          confirmationId: confirmation.confirmationId,
           proposalVersion: proposal.proposalVersion,
           draftVersion: confirmation.draftVersion,
           receiptId: receipt.commandId,
@@ -264,7 +265,7 @@ export function bindVoiceAudioReadback(
             item.voiceSessionId === input.sessionId &&
             item.callId === session.callId &&
             item.resourceScopeId === fixture.scopeId &&
-            item.target === input.queueTarget &&
+            item.target === fixture.handoffQueueTarget &&
             item.targetKind === "human_queue" &&
             session.leaseEpoch === input.lease &&
             (input.phase === "queued"
@@ -357,8 +358,8 @@ export function assertHangupReplay(
   after: BookingReadback,
 ) {
   requireState(
-    after.callState === "closed",
-    "Replay must be observed after persisted call closure",
+    before.callState !== "closed" && after.callState === "closed",
+    "Replay must be observed across persisted call closure",
   );
   // The comparison happens after real replay through the normal API. A
   // changed receipt, second order, dispatch job, assignment or task fails.
