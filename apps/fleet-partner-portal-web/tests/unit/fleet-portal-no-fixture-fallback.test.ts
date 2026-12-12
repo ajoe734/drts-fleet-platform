@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FleetPartnerPortalQualityMetricsRecord } from "@drts/contracts";
 
 vi.mock("next/headers", () => ({
   headers: vi.fn(async () => new Headers()),
@@ -137,7 +138,7 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       expiredInsuranceVehicleCount: 1,
       pendingStatementCount: 1,
       shareAmount: { currency: "TWD", amountMinor: 1234500 },
-    });
+    } satisfies FleetPartnerPortalQualityMetricsRecord);
 
     expect(await loadQuality("2026-12")).toEqual({
       source: "live",

@@ -237,4 +237,14 @@ describe("Empty-message API errors reach the real page error branches", () => {
       }),
     ).rejects.toThrow("NEXT_NOT_FOUND");
   });
+
+  it("preserves the case 404 for a successful missing-case read", async () => {
+    client.get.mockResolvedValue({ caseDetail: null, attachments: [] });
+    client.getList.mockResolvedValue([]);
+    await expect(
+      FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "missing-case" }),
+      }),
+    ).rejects.toThrow("NEXT_NOT_FOUND");
+  });
 });
