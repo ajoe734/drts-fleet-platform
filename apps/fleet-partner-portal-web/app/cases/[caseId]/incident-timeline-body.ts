@@ -1,9 +1,12 @@
 import { t, type Locale } from "@/lib/translations";
 
-// IncidentService persists the action and the formatted note. Use the original
+// Incident writers persist the action and the formatted note. Use the original
 // event parameters, since the incident's current status and assignee can change.
 const notePatterns = new Map<string, RegExp>([
-  ["incident_created", /^Incident reported by (?<reporter>[\s\S]+)\.$/],
+  [
+    "incident_created",
+    /^(?:Incident reported by (?<reporter>[\s\S]+)|Correlated from driver SOS event (?<eventNo>SOS-\d{14}-[0-9A-F]{6}))\.$/,
+  ],
   [
     "status_changed",
     /^Status changed to (?<status>open|investigating|resolved|closed)\.$/,
@@ -80,5 +83,6 @@ export function formatIncidentTimelineBody(
     if (label === key) return body;
     params[parameter] = label;
   }
-  return t("case.timeline.body." + action, locale, params);
+  const template = params.eventNo ? "incident_created_from_sos" : action;
+  return t("case.timeline.body." + template, locale, params);
 }

@@ -832,6 +832,8 @@ const en: Dict = {
   "case.timeline.event.matching_suppression_extended": "Matching pause extended",
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
   "case.timeline.body.incident_created": "Incident reported by {reporter}.",
+  "case.timeline.body.incident_created_from_sos":
+    "Correlated from driver SOS event {eventNo}.",
   "case.timeline.body.status_changed": "Status changed to “{status}”.",
   "case.timeline.body.incident_assigned": "Assigned to {assignee}.",
   "case.timeline.body.incident_resolved": "Incident resolved.",
@@ -1740,6 +1742,8 @@ const zh: Dict = {
   "case.timeline.event.matching_suppression_extended": "已延長暫停媒合",
   "case.timeline.event.matching_suppression_lifted": "已恢復媒合",
   "case.timeline.body.incident_created": "事故通報人：{reporter}。",
+  "case.timeline.body.incident_created_from_sos":
+    "此事故關聯至司機 SOS 事件 {eventNo}。",
   "case.timeline.body.status_changed": "狀態已更新為「{status}」。",
   "case.timeline.body.incident_assigned": "已指派給 {assignee}。",
   "case.timeline.body.incident_resolved": "事故已解決。",

@@ -751,6 +751,20 @@ describe("case detail page switches locale via the real page + t()", () => {
           actorRealm: "unknown",
         },
         {
+          title: "incident_created",
+          en: "Incident created",
+          zh: "事故已建立",
+          body: "Correlated from driver SOS event SOS-unknown.",
+          actorRealm: "unknown",
+        },
+        {
+          title: "legacy_action",
+          en: "legacy_action",
+          zh: "legacy_action",
+          body: "Correlated from driver SOS event SOS-20261029000000-ABC123.",
+          actorRealm: "unknown",
+        },
+        {
           title: "legacy_action",
           en: "legacy_action",
           zh: "legacy_action",
