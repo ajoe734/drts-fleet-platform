@@ -1,3 +1,4 @@
+import type { OwnedOrderRecord } from "@drts/contracts";
 import { validateFinalRecordingResult } from "./voice-media-recording.adapter";
 import {
   forwardRef,
@@ -71,6 +72,29 @@ export type CustomWorkItemHandler = (
   work: VoiceWorkItemRecord,
   runner: VoiceCommandRunnerService,
 ) => Promise<unknown>;
+
+const STALE_RECORDING_FLAGS = new Set([
+  "recording_pending",
+  "recording_pending_callback",
+  "recording_missing",
+]);
+
+function boundRecordingFlags(value: unknown): string[] {
+  const flags = Array.isArray(value)
+    ? value.filter((flag): flag is string => typeof flag === "string")
+    : [];
+  const hasStale = flags.some((flag) => STALE_RECORDING_FLAGS.has(flag));
+  const boundCount = flags.filter((flag) => flag === "recording_bound").length;
+  if (!hasStale && boundCount === 1) {
+    return [...flags];
+  }
+  return [
+    ...flags.filter(
+      (flag) => flag !== "recording_bound" && !STALE_RECORDING_FLAGS.has(flag),
+    ),
+    "recording_bound",
+  ];
+}
 
 /**
  * Shared "booking succeeded" tail (SD §7.2): records the append-only audit
@@ -584,10 +608,12 @@ export class VoiceCommandRunnerService
         finalResult.voiceSessionId ??
         (parsedPayload.voiceSessionId as string | undefined) ??
         null;
-      let linkedOrderId =
+      const requestedOrderId =
         finalResult.linkedOrderId ??
         (parsedPayload.linkedOrderId as string | undefined) ??
         null;
+      let linkedOrderIds = requestedOrderId ? [requestedOrderId] : [];
+      let crmLinkedOrderId: string | null = null;
 
       // AUDIT-VOICE-APPLICATION-REGRESSION-20261018 review round 2 (F3):
       // this is the single choke point every finalize_recording completion
@@ -659,7 +685,7 @@ export class VoiceCommandRunnerService
             );
         }
         callId = context.callId;
-        linkedOrderId = context.linkedOrderId;
+        linkedOrderIds = context.linkedOrderIds;
       }
 
       // Update call session in crm.phase1_call_sessions
@@ -674,25 +700,19 @@ export class VoiceCommandRunnerService
             typeof raw === "string"
               ? JSON.parse(raw)
               : ((raw ?? {}) as Record<string, unknown>);
-          const existingFlags: string[] = Array.isArray(existingRecord.flags)
-            ? (existingRecord.flags as string[])
-            : [];
-          const updatedFlags = [
-            ...existingFlags.filter(
-              (f: string) =>
-                f !== "recording_pending" &&
-                f !== "recording_pending_callback" &&
-                f !== "recording_missing",
-            ),
-            "recording_bound",
-          ];
+          if (
+            typeof existingRecord.linkedOrderId === "string" &&
+            existingRecord.linkedOrderId.trim().length > 0
+          ) {
+            crmLinkedOrderId = existingRecord.linkedOrderId.trim();
+          }
           const updatedRecord = {
             ...existingRecord,
             recordingId,
             recordingUrl: recordingUrl ?? existingRecord.recordingUrl ?? null,
             recordingState: "bound",
             recordingEvidenceRef: manifestEvidenceRef ?? recordingId,
-            flags: updatedFlags,
+            flags: boundRecordingFlags(existingRecord.flags),
           };
           await tx.query(
             `UPDATE crm.phase1_call_sessions
@@ -713,26 +733,64 @@ export class VoiceCommandRunnerService
         );
       }
 
-      // If linked order exists: enforce single order boundary and update recording evidence
-      if (linkedOrderId) {
-        const orderRow = await tx.query<{ order_id: string }>(
-          `SELECT order_id FROM ops.phase1_owned_orders WHERE order_id = $1 FOR UPDATE`,
-          [linkedOrderId],
+      // A change or cancellation can link an older order to this session.
+      // Only the originating call (or its explicit legacy CRM link) may bind it.
+      for (const orderId of [...new Set(linkedOrderIds)].sort()) {
+        const orderRow = await tx.query<{
+          record:
+            | (Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string })
+            | string
+            | null;
+          aggregate_version?: number | string | null;
+        }>(
+          `SELECT record, aggregate_version FROM ops.phase1_owned_orders WHERE order_id = $1
+           AND (call_id = $2 OR (call_id IS NULL AND order_id = $3))
+           FOR UPDATE`,
+          [orderId, callId, crmLinkedOrderId],
         );
-        if (orderRow.rows[0]) {
-          await tx.query(
-            `UPDATE ops.phase1_owned_orders
-            SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb, updated_at = now()
-            WHERE order_id = $1`,
-            [
-              linkedOrderId,
-              JSON.stringify({
-                recordingEvidenceRef: manifestEvidenceRef ?? recordingId,
-                recordingId,
-              }),
-            ],
-          );
-        }
+        if (!orderRow.rows[0]) continue;
+        const rawOrder = orderRow.rows[0].record;
+        const order = (
+          typeof rawOrder === "string" ? JSON.parse(rawOrder) : (rawOrder ?? {})
+        ) as Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string };
+        const complianceFlags = boundRecordingFlags(order.complianceFlags);
+        if (
+          order.recordingId === recordingId &&
+          order.recordingEvidenceRef === manifestEvidenceRef &&
+          order.status !== "recording_pending" &&
+          isDeepStrictEqual(order.complianceFlags, complianceFlags)
+        )
+          continue;
+
+        const rawVersion =
+          orderRow.rows[0].aggregate_version ?? order.aggregateVersion;
+        const currentVersion =
+          typeof rawVersion === "number" || typeof rawVersion === "string"
+            ? Number(rawVersion)
+            : 1;
+        const nextVersion =
+          Number.isFinite(currentVersion) && currentVersion > 0
+            ? Math.trunc(currentVersion) + 1
+            : 2;
+
+        const patch = {
+          recordingId,
+          recordingEvidenceRef: manifestEvidenceRef,
+          complianceFlags,
+          ...(order.status === "recording_pending"
+            ? { status: "ready_for_dispatch" }
+            : {}),
+          aggregateVersion: nextVersion,
+          updatedAt: new Date().toISOString(),
+        };
+        await tx.query(
+          `UPDATE ops.phase1_owned_orders
+           SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb,
+               status = COALESCE($2::jsonb ->> 'status', status),
+               updated_at = ($2::jsonb ->> 'updatedAt')::timestamptz
+           WHERE order_id = $1`,
+          [orderId, JSON.stringify(patch)],
+        );
       }
     }
 
