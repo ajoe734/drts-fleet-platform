@@ -1,0 +1,1234 @@
+/**
+ * D1 component probes, NOT full 86-case journey acceptance. See case-index.json.
+ * Hosted only: explicit URL; no generic DATABASE_URL fallback. SQL seeds only
+ * session admission and fault/expiry state, never successful receipts/orders.
+ * Geo provider responses are synthetic; VoiceLocationService, official V0147
+ * repositories, confirmation, service-area evaluator and order mutations run
+ * unmocked. No telephony, model, real geography, PSP, quota or supply claim.
+ */
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import {
+  voiceAgentToolCallSchema,
+  type GeocodeCandidate,
+  type VoiceAgentToolCall,
+} from "@drts/contracts";
+import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import {
+  VoiceLocationService,
+  type ConversationalLocationStore,
+  type ConversationalLocationTaskState,
+  type ResolveLocationToolInput,
+} from "../../../apps/api/src/modules/geo/voice-location.service";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
+import { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
+
+describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
+  "W7 journey/geo real PostgreSQL D1 components",
+  () => {
+    const h = createJourneyHarness();
+    type Session = Awaited<ReturnType<typeof h.seedSession>>;
+    const observations: Array<{ label: string; rows: unknown[] }> = [];
+    const outcomes: Array<{
+      test: string;
+      status: string;
+      readbacks: unknown[];
+    }> = [];
+
+    beforeAll(h.open, 60_000);
+    afterEach((ctx) => {
+      outcomes.push({
+        test: ctx.task.name,
+        status: ctx.task.result?.state ?? "unknown",
+        readbacks: observations.splice(0),
+      });
+    });
+    afterAll(async () => {
+      try {
+        mkdirSync(".artifacts/voice-r03-postgres", { recursive: true });
+        writeFileSync(
+          ".artifacts/voice-r03-postgres/w7-journey-geo-readbacks.json",
+          JSON.stringify(
+            {
+              taskId: "VOICE-W7-JOURNEY-GEO-PG-20261212",
+            sourceSha: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+            workflowSha: process.env.GITHUB_SHA ?? null,
+              runId: process.env.GITHUB_RUN_ID ?? null,
+              syntheticGeoProvider: true,
+              fullJourneyAcceptance: false,
+              outcomes,
+            },
+            null,
+            2,
+          ),
+        );
+      } finally {
+        await h.close();
+      }
+    }, 60_000);
+
+    async function read(label: string, sql: string, values: unknown[] = []) {
+      const result = await h.read().query(sql, values);
+      observations.push({ label, rows: result.rows });
+      return result.rows;
+    }
+
+    async function businessState(s: Session) {
+      return read(
+        "independent business counts",
+        `SELECT
+        (SELECT count(*)::int FROM ops.phase1_owned_orders WHERE call_id=$1) AS orders,
+        (SELECT count(*)::int FROM voice.command_receipt WHERE call_id=$1) AS receipts,
+        (SELECT count(*)::int FROM voice.call_resource_link WHERE voice_session_id=$2) AS links,
+        (SELECT count(*)::int FROM voice.confirmation WHERE voice_session_id=$2 AND state='consumed') AS consumed`,
+        [s.callId, s.sid],
+      );
+    }
+
+    const store: ConversationalLocationStore = {
+      findLocationTaskByRef: (ref) =>
+        h.repository.findLocationTaskByRef(
+          ref,
+        ) as Promise<ConversationalLocationTaskState | null>,
+      upsertLocationTask: (row) =>
+        h.repository.upsertLocationTask(
+          row,
+        ) as Promise<ConversationalLocationTaskState | null>,
+      invalidateProposalsForTask: (sid, task) =>
+        h.repository.invalidateProposalsForTask(sid, task),
+    };
+
+    function candidate(id: string): GeocodeCandidate {
+      return {
+        candidateId: `provider-${id}`,
+        providerCandidateId: `provider-${id}`,
+        placeId: `stable-${id}`,
+        provider: "google",
+        displayName: `synthetic-${id}`,
+        address: `synthetic-${id}`,
+        location: { lat: 25.0478, lng: 121.517 },
+        confidence: "exact",
+        metadata: { curbsideStopAllowed: true },
+      };
+    }
+
+    function geoHarness() {
+      let candidates = [candidate("A"), candidate("B")];
+      let identityOverride: string | undefined;
+      const resolve = vi.fn(async (req: { placeId?: string | null }) => ({
+        provider: "google",
+        resolvedAt: new Date().toISOString(),
+        address: {
+          address: `synthetic-${req.placeId}`,
+          normalizedAddress: `synthetic-${req.placeId}`,
+          lat: 25.0478,
+          lng: 121.517,
+          placeId: identityOverride ?? req.placeId,
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+        },
+      }));
+      const service = new VoiceLocationService({
+        health: () => ({
+          status: "healthy",
+          failClosed: false,
+          mode: "external",
+        }),
+        search: async () => ({ degraded: false, candidates }),
+        resolve,
+      } as unknown as GeoService);
+      return {
+        run: (
+          s: Session,
+          input: ResolveLocationToolInput,
+          productKind: "ordinary_taxi" | "autonomous" = "ordinary_taxi",
+        ) =>
+          service.executeConversationalResolve({
+            voiceSessionId: s.sid,
+            input,
+            store,
+            productKind,
+            approvedAutonomousZoneIds: ["approved-zone"],
+          }),
+        resolve,
+        reorder: () => {
+          candidates = [...candidates].reverse();
+        },
+        mismatch: () => {
+          identityOverride = "foreign-place";
+        },
+      };
+    }
+
+    async function search(
+      g: ReturnType<typeof geoHarness>,
+      s: Session,
+      task: string = randomUUID(),
+      field: "pickup" | "dropoff" = "pickup",
+    ) {
+      const result = await g.run(s, {
+        mode: "search",
+        task_ref: task,
+        field,
+        description: "synthetic",
+      });
+      expect(result.outcome).toBe("needs_input");
+      const row = await h.repository.findLocationTaskByRef(
+        String(result.data.location_task_ref),
+      );
+      expect(row).not.toBeNull();
+      return row!;
+    }
+
+    async function proposal(
+      s: Session,
+      taskRef: string = randomUUID(),
+      expiresAt = new Date(Date.now() + 120_000).toISOString(),
+    ) {
+      const operationRef = `op_${randomUUID()}`;
+      const intent = await h.repository.createOrGetTaskIntent({
+        voiceSessionId: s.sid,
+        taskRef,
+        operationRef,
+        action: "create_owned_order",
+        effect: "create_booking",
+      });
+      return h.repository.createProposal({
+        voiceSessionId: s.sid,
+        intentId: intent.intentId,
+        taskRef,
+        operationRef,
+        proposalRef: `prop_${randomUUID()}`,
+        proposalVersion: 1,
+        effect: "create_booking",
+        resourceRefs: [],
+        payload: { synthetic: true },
+        payloadHash: "synthetic-probe",
+        resourceVersions: {},
+        policyVersion: "scope-v1",
+        locationEvidenceRefs: [],
+        authoritativeReadback: "synthetic component readback",
+        readbackVersion: "v1",
+        confirmationPurpose: "create_booking",
+        expiresAt,
+      });
+    }
+
+    async function present(s: Session, ref: string, arm = true) {
+      const result = await h.confirmation.presentProposalConfirmation({
+        voiceSessionId: s.sid,
+        proposalRef: ref,
+        trustedContext: h.makeCtx(s, randomUUID()).trustedContext,
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.errorCode);
+      if (arm)
+        expect(
+          await h.confirmation.markProposalReadbackCompleted({
+            voiceSessionId: s.sid,
+            confirmationId: result.confirmationId,
+            playbackSequence: 42,
+            playbackGeneration: 1,
+          }),
+        ).toBe(true);
+      return result;
+    }
+
+    function respond(
+      s: Session,
+      ref: string,
+      decision: "confirm" | "correct" = "confirm",
+    ) {
+      return h.confirmation.respondToProposalConfirmation({
+        voiceSessionId: s.sid,
+        proposalRef: ref,
+        decision,
+        trustedContext: h.makeCtx(s, randomUUID()).trustedContext,
+      });
+    }
+
+    it("VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates", async () => {
+      const s = await h.seedSession();
+      const g = geoHarness();
+      const r = await g.run(s, {
+        mode: "search",
+        task_ref: "outbound",
+        field: "pickup",
+        description: "synthetic",
+        clues: { entrance_description: "front" },
+      });
+      const ref = String(r.data.location_task_ref);
+      const row = (await h.repository.findLocationTaskByRef(ref))!;
+      const original = await proposal(s, "outbound");
+      const other = await proposal(s, "return");
+      const clue = row.currentClues[0]!;
+      const update = {
+        mode: "refine" as const,
+        location_task_ref: ref,
+        field: "pickup" as const,
+        expected_resolution_version: 1,
+        description: "synthetic rear",
+        clue_updates: [
+          { op: "remove" as const, clue_ref: clue.clue_ref },
+          {
+            op: "set" as const,
+            field: "entrance_description" as const,
+            value: "rear",
+          },
+        ],
+      };
+      expect((await g.run(s, update)).outcome).toBe("needs_input");
+      const after = await read(
+        "refined clues and CAS",
+        "SELECT resolution_version,current_clues FROM voice.location_task WHERE location_task_ref=$1",
+        [ref],
+      );
+      expect(after[0].resolution_version).toBe(2);
+      expect(after[0].current_clues).toEqual([
+        expect.objectContaining({
+          field: "entrance_description",
+          value: "rear",
+        }),
+      ]);
+      expect((await g.run(s, update)).errorCode).toBe("ORDER_VERSION_CHANGED");
+      expect(
+        await read(
+          "stale CAS does not overwrite",
+          "SELECT resolution_version,current_clues FROM voice.location_task WHERE location_task_ref=$1",
+          [ref],
+        ),
+      ).toEqual(after);
+      expect(
+        (await h.repository.findProposalByRef(original.proposalRef))?.status,
+      ).toBe("invalidated");
+      expect(
+        (await h.repository.findProposalByRef(other.proposalRef))?.status,
+      ).toBe("prepared");
+      // Current schema stores the latest clues only: no claim of a durable removal history.
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-G08: expired candidate revalidates stable identity after provider reorder and persists fresh location", async () => {
+      const s = await h.seedSession();
+      const g = geoHarness();
+      const row = await search(g, s);
+      const a = row.candidates.find((c) => c.placeId === "stable-A")!;
+      await h
+        .read()
+        .query(
+          "UPDATE voice.location_task SET expires_at=now()-interval '1 second' WHERE location_task_ref=$1",
+          [row.locationTaskRef],
+        );
+      g.reorder();
+      const result = await g.run(s, {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: row.locationTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: String(a.candidate_ref),
+      });
+      expect(result.outcome).toBe("ok");
+      expect(g.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          placeId: "stable-A",
+          candidateId: "provider-A",
+        }),
+      );
+      const persisted = await read(
+        "stable identity and new expiry",
+        "SELECT resolution_version,resolved_location,expires_at FROM voice.location_task WHERE location_task_ref=$1",
+        [row.locationTaskRef],
+      );
+      expect(persisted[0].resolution_version).toBe(2);
+      expect(persisted[0].resolved_location.placeId).toBe("stable-A");
+      expect(new Date(persisted[0].expires_at).getTime()).toBeGreaterThan(
+        Date.now(),
+      );
+      expect(
+        await h.repository.findResolvedLocationByRef(
+          s.sid,
+          String(result.data.location_ref),
+        ),
+      ).toEqual(persisted[0].resolved_location);
+      expect(
+        await h.repository.findResolvedLocationByRef(
+          (await h.seedSession()).sid,
+          String(result.data.location_ref),
+        ),
+      ).toBeNull();
+    });
+
+    it("VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location", async () => {
+      const s = await h.seedSession();
+      const g = geoHarness();
+      const row = await search(g, s);
+      g.mismatch();
+      const result = await g.run(s, {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: row.locationTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: String(row.candidates[0]!.candidate_ref),
+      });
+      expect(result.data.unresolved_constraints).toEqual([
+        "candidate_identity_changed",
+      ]);
+      expect(
+        await read(
+          "identity mismatch no write",
+          "SELECT resolution_version,location_ref FROM voice.location_task WHERE location_task_ref=$1",
+          [row.locationTaskRef],
+        ),
+      ).toEqual([{ resolution_version: 1, location_ref: null }]);
+      const freshGeo = geoHarness();
+      const selected = await freshGeo.run(s, {
+        mode: "select",
+        field: "pickup",
+        location_task_ref: row.locationTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: String(row.candidates[0]!.candidate_ref),
+      });
+      expect(selected.outcome).toBe("ok");
+      await h
+        .read()
+        .query(
+          "UPDATE voice.location_task SET expires_at=now()-interval '1 second' WHERE location_task_ref=$1",
+          [row.locationTaskRef],
+        );
+      expect(
+        await h.repository.findResolvedLocationByRef(
+          s.sid,
+          String(selected.data.location_ref),
+        ),
+      ).toBeNull();
+    });
+
+    it("VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite", async () => {
+      const s = await h.seedSession();
+      const foreign = await h.seedSession();
+      const g = geoHarness();
+      const outbound = await search(g, s, "outbound");
+      const back = await search(g, s, "return");
+      const dropoff = await search(g, s, "outbound", "dropoff");
+      const before = await read(
+        "all tasks before denials",
+        "SELECT * FROM voice.location_task WHERE voice_session_id=$1 ORDER BY location_task_ref",
+        [s.sid],
+      );
+      const select = {
+        mode: "select" as const,
+        field: "pickup" as const,
+        location_task_ref: outbound.locationTaskRef,
+        expected_resolution_version: 1,
+        candidate_ref: String(back.candidates[0]!.candidate_ref),
+      };
+      expect((await g.run(s, select)).errorCode).toBe(
+        "RESOURCE_NOT_ACCESSIBLE",
+      );
+      expect(
+        (
+          await g.run(s, {
+            ...select,
+            candidate_ref: String(dropoff.candidates[0]!.candidate_ref),
+          })
+        ).errorCode,
+      ).toBe("RESOURCE_NOT_ACCESSIBLE");
+      expect((await g.run(s, { ...select, field: "dropoff" })).errorCode).toBe(
+        "RESOURCE_NOT_ACCESSIBLE",
+      );
+      expect((await g.run(foreign, select)).errorCode).toBe(
+        "RESOURCE_NOT_ACCESSIBLE",
+      );
+      expect(
+        await read(
+          "all tasks after denials",
+          "SELECT * FROM voice.location_task WHERE voice_session_id=$1 ORDER BY location_task_ref",
+          [s.sid],
+        ),
+      ).toEqual(before);
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately", async () => {
+      const s = await h.seedSession();
+      const g = geoHarness();
+      for (const product of ["ordinary_taxi", "autonomous"] as const) {
+        const row = await search(g, s, product);
+        const result = await g.run(
+          s,
+          {
+            mode: "select",
+            field: "pickup",
+            location_task_ref: row.locationTaskRef,
+            expected_resolution_version: 1,
+            candidate_ref: String(row.candidates[0]!.candidate_ref),
+          },
+          product,
+        );
+        expect(result.outcome).toBe(
+          product === "ordinary_taxi" ? "ok" : "rejected",
+        );
+        const rows = await read(
+          "product-specific eligibility",
+          "SELECT operational_status,pickup_plan FROM voice.location_task WHERE location_task_ref=$1",
+          [row.locationTaskRef],
+        );
+        expect(rows[0].operational_status).toBe(
+          product === "ordinary_taxi" ? "eligible" : "ineligible",
+        );
+        expect(rows[0].pickup_plan.productKind).toBe(product);
+      }
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing", async () => {
+      const s = await h.seedSession();
+      const foreign = await h.seedSession();
+      const p = await proposal(s);
+      await present(s, p.proposalRef);
+      const before = await read(
+        "confirmation before forged input",
+        "SELECT * FROM voice.confirmation WHERE voice_session_id=$1",
+        [s.sid],
+      );
+      for (const injection of [
+        { confirmed: true },
+        { evidence_ref: "fake" },
+        { tenantId: "platform_admin" },
+        { resourceScopeId: foreign.scopeId },
+      ]) {
+        expect(
+          voiceAgentToolCallSchema.safeParse({
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: p.proposalRef,
+              decision: "confirm",
+              ...injection,
+            },
+          }).success,
+        ).toBe(false);
+      }
+      expect(await respond(foreign, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "RESOURCE_NOT_ACCESSIBLE",
+      });
+      expect(
+        await read(
+          "confirmation after forged input",
+          "SELECT * FROM voice.confirmation WHERE voice_session_id=$1",
+          [s.sid],
+        ),
+      ).toEqual(before);
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes", async () => {
+      const s = await h.seedSession();
+      const p = await proposal(s);
+      await present(s, p.proposalRef, false);
+      expect(await respond(s, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_NOT_ARMED",
+      });
+      expect(await respond(s, p.proposalRef, "correct")).toMatchObject({
+        ok: true,
+        status: "corrected",
+      });
+      expect(
+        (await h.repository.findProposalByRef(p.proposalRef))?.status,
+      ).toBe("invalidated");
+      expect(await respond(s, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_NOT_ARMED",
+      });
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-C08: presenting a second proposal invalidates only the previous active slot", async () => {
+      const s = await h.seedSession();
+      const a = await proposal(s);
+      const b = await proposal(s);
+      await present(s, a.proposalRef);
+      await present(s, b.proposalRef);
+      expect(await respond(s, a.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_NOT_ARMED",
+      });
+      const slots = await read(
+        "single active slot",
+        "SELECT state,count(*)::int AS n FROM voice.confirmation WHERE voice_session_id=$1 GROUP BY state ORDER BY state",
+        [s.sid],
+      );
+      expect(slots).toEqual([
+        { state: "awaiting_answer", n: 1 },
+        { state: "invalidated", n: 1 },
+      ]);
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-C10: proposal expiry is persisted and cannot consume the awaiting slot", async () => {
+      const s = await h.seedSession();
+      const p = await proposal(s);
+      await present(s, p.proposalRef);
+      await h
+        .read()
+        .query(
+          "UPDATE voice.proposal SET expires_at=now()-interval '1 second' WHERE proposal_ref=$1",
+          [p.proposalRef],
+        );
+      expect(await respond(s, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "PROPOSAL_EXPIRED",
+      });
+      expect(
+        await read(
+          "expiry persisted",
+          "SELECT status FROM voice.proposal WHERE proposal_ref=$1",
+          [p.proposalRef],
+        ),
+      ).toEqual([{ status: "expired" }]);
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-C11: mismatched confirmation purpose cannot consume booking slot", async () => {
+      const s = await h.seedSession();
+      const p = await proposal(s);
+      const slot = await present(s, p.proposalRef);
+      // Fault fixture: a recording-purpose row must never authorize a booking.
+      await h
+        .read()
+        .query(
+          "UPDATE voice.confirmation SET confirmation_purpose='recording_consent' WHERE confirmation_id=$1",
+          [slot.confirmationId],
+        );
+      expect(await respond(s, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "CONFIRMATION_NOT_ARMED",
+      });
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources", async () => {
+      const s = await h.seedSession();
+      const auth = new VoiceBookingAuthorizationService(h.repository);
+      for (const [purpose, expiresAt] of [
+        ["callback_contact", new Date(Date.now() + 60_000).toISOString()],
+        ["booking_access", new Date(Date.now() - 1_000).toISOString()],
+      ] as const) {
+        await h.repository.createIdentityGrant({
+          grantRef: randomUUID(),
+          voiceSessionId: s.sid,
+          purpose,
+          subjectRef: "synthetic",
+          actorRole: "booker",
+          contactRef: null,
+          maskedDestination: "***",
+          verifiedMethod: "otp",
+          accountVerified: false,
+          allowedResourceRefs: ["foreign-order"],
+          expiresAt,
+        });
+      }
+      const revoked = await h.repository.createIdentityGrant({
+        grantRef: randomUUID(),
+        voiceSessionId: s.sid,
+        purpose: "booking_access",
+        subjectRef: "synthetic",
+        actorRole: "booker",
+        contactRef: null,
+        maskedDestination: "***",
+        verifiedMethod: "otp",
+        accountVerified: false,
+        allowedResourceRefs: ["revoked-order"],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      await h
+        .read()
+        .query(
+          "UPDATE voice.identity_grant SET revoked_at=now() WHERE grant_id=$1",
+          [revoked.grantId],
+        );
+      expect(await auth.listAuthorizedOrderIds(s.sid, s.scopeId)).toEqual([]);
+      for (const ref of [
+        "foreign-order",
+        "revoked-order",
+        "nonexistent-order",
+      ]) {
+        await expect(
+          auth.assertAuthorizedOrderAccess(s.sid, s.scopeId, ref),
+        ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+      }
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    it("VA-S05: changed control owner/lease blocks new confirmation without consuming prior state", async () => {
+      const s = await h.seedSession();
+      const p = await proposal(s);
+      await present(s, p.proposalRef);
+      await h
+        .read()
+        .query(
+          "UPDATE voice.session SET control_owner='human',lease_epoch=lease_epoch+1 WHERE voice_session_id=$1",
+          [s.sid],
+        );
+      expect(await respond(s, p.proposalRef)).toMatchObject({
+        ok: false,
+        errorCode: "OWNER_CHANGED",
+      });
+      expect(await businessState(s)).toEqual([
+        { orders: 0, receipts: 0, links: 0, consumed: 0 },
+      ]);
+    });
+
+    async function prepare(
+      s: Session,
+      timing: Extract<
+        VoiceAgentToolCall,
+        { name: "prepare_booking" }
+      >["args"]["timing"],
+      task: string = randomUUID(),
+      wheelchair = false,
+    ) {
+      const g = geoHarness();
+      const refs: string[] = [];
+      for (const field of ["pickup", "dropoff"] as const) {
+        const row = await search(g, s, task, field);
+        const selected = await g.run(s, {
+          mode: "select",
+          field,
+          location_task_ref: row.locationTaskRef,
+          expected_resolution_version: 1,
+          candidate_ref: String(row.candidates[0]!.candidate_ref),
+        });
+        expect(selected.outcome).toBe("ok");
+        refs.push(String(selected.data.location_ref));
+      }
+      const result = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            task_ref: task,
+            pickup_location_ref: refs[0]!,
+            dropoff_location_ref: refs[1]!,
+            timing,
+            passenger_count: 1,
+            luggage_count: 2,
+            luggage_size: "standard",
+            required_capabilities: wheelchair ? ["wheelchair"] : [],
+          },
+        },
+        h.makeCtx(s, randomUUID()),
+      );
+      expect(result.outcome).toBe("ok");
+      return (await h.repository.findProposalByRef(
+        String(result.data.proposal_ref),
+      ))!;
+    }
+
+    async function commit(s: Session, ref: string) {
+      await present(s, ref);
+      const result = await h.ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: ref, decision: "confirm" },
+        },
+        h.makeCtx(s, randomUUID()),
+      );
+      expect(result.outcome).toBe("ok");
+      return result;
+    }
+
+    async function authorizedCtx(s: Session) {
+      const ctx = h.makeCtx(s, randomUUID());
+      ctx.authorizedOrderIds = await new VoiceBookingAuthorizationService(
+        h.repository,
+      ).listAuthorizedOrderIds(s.sid, s.scopeId);
+      return ctx;
+    }
+
+    it("VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language", async () => {
+      const corpus = new PassengerKnowledgeRepository(h.database);
+      const tenant = `tenant-${randomUUID()}`;
+      const now = new Date();
+      const documents: string[] = [];
+      for (const variant of [
+        "current",
+        "other-brand",
+        "expired",
+        "future",
+        "draft",
+        "other-line",
+        "other-product",
+        "other-language",
+      ]) {
+        const doc = await corpus.submitDocumentVersion({
+          sourceUri: `synthetic://${variant}`,
+          sourceHash: "a".repeat(64),
+          contentHash: "b".repeat(64),
+          tenantId: variant === "other-brand" ? `${tenant}-foreign` : tenant,
+          lineId: variant === "other-line" ? "foreign-line" : null,
+          serviceAreaId: null,
+          productCode: variant === "other-product" ? "foreign-product" : null,
+          language: variant === "other-language" ? "en-US" : "zh-TW",
+          title: variant,
+          effectiveFrom: new Date(
+            now.getTime() + (variant === "future" ? 60_000 : -120_000),
+          ).toISOString(),
+          effectiveTo:
+            variant === "expired"
+              ? new Date(now.getTime() - 60_000).toISOString()
+              : null,
+          createdBy: "synthetic-author",
+          chunks: [
+            {
+              ordinal: 1,
+              heading: "寵物政策",
+              body: "寵物提籠搭車政策",
+              aliases: ["寵物政策"],
+              contentHash: "c".repeat(64),
+            },
+          ],
+        });
+        documents.push(doc.documentId);
+        if (variant !== "draft")
+          await corpus.approveDocumentVersion(
+            doc.documentId,
+            doc.version,
+            "synthetic-reviewer",
+          );
+      }
+      const found = await corpus.findApprovedCandidates(
+        {
+          tenantId: tenant,
+          language: "zh-TW",
+          lineId: "own-line",
+          serviceAreaId: null,
+          productCode: "taxi_realtime",
+          asOf: now,
+        },
+        "寵物政策",
+      );
+      expect(found.map((c) => c.document.documentId)).toEqual([documents[0]]);
+      expect(found[0]!.document.effectiveFrom).toBe(
+        new Date(now.getTime() - 120_000).toISOString(),
+      );
+      const records = await read(
+        "corpus fixture and returned identity",
+        "SELECT document_id,tenant_id,effective_from,effective_to,visibility FROM passenger_knowledge.document_version WHERE document_id=ANY($1::uuid[]) ORDER BY document_id",
+        [documents],
+      );
+      expect(records).toHaveLength(8);
+      // V0145 CHECK visibility='passenger' prevents an internal document even entering this corpus.
+      await expect(
+        h
+          .read()
+          .query(
+            "INSERT INTO passenger_knowledge.document_version(document_id,version,source_uri,source_hash,content_hash,tenant_id,language,title,effective_from,created_by,visibility) VALUES($1,1,'synthetic','a','b',$2,'zh-TW','internal',now(),'test','internal')",
+            [randomUUID(), tenant],
+          ),
+      ).rejects.toMatchObject({ code: "23514" });
+    });
+
+    it("VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts", async () => {
+      const s = await h.seedSession();
+      const p = await prepare(s, { mode: "on_demand" });
+      const created = await commit(s, p.proposalRef);
+      const id = String(created.data.booking_ref);
+      const ctx = await authorizedCtx(s);
+      const before = await read(
+        "order/receipt before reads",
+        "SELECT order_id,record,aggregate_version FROM ops.phase1_owned_orders WHERE order_id=$1",
+        [id],
+      );
+      const one = await h.ports.executeToolCall(
+        { name: "get_booking", args: { booking_ref: id } },
+        ctx,
+      );
+      expect(one.outcome).toBe("ok");
+      expect(one.data.order_version).toBe(1);
+      expect(Date.parse(String(one.data.data_as_of))).not.toBeNaN();
+      expect(
+        await read(
+          "read has no order writes",
+          "SELECT order_id,record,aggregate_version FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [id],
+        ),
+      ).toEqual(before);
+      await h.service.commitVoiceOrderMutation(
+        id,
+        "w7-background-change",
+        (current) => ({
+          order: {
+            ...current,
+            pickupNotes: "synthetic updated",
+            updatedAt: new Date().toISOString(),
+          },
+          result: undefined,
+        }),
+      );
+      const two = await h.ports.executeToolCall(
+        { name: "get_booking", args: { booking_ref: id } },
+        await authorizedCtx(s),
+      );
+      expect(two.outcome).toBe("ok");
+      expect(two.data.order_version).toBe(2);
+      expect(Date.parse(String(two.data.data_as_of))).toBeGreaterThanOrEqual(
+        Date.parse(String(one.data.data_as_of)),
+      );
+      const receipt = await read(
+        "original receipt retained",
+        "SELECT status,order_id FROM voice.command_receipt WHERE intent_id=$1",
+        [p.intentId],
+      );
+      expect(receipt).toEqual([{ status: "succeeded", order_id: id }]);
+      expect(
+        (await h.repository.findSessionById(s.sid))?.conversationMode,
+      ).toBe("active");
+    });
+
+    it("VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation", async () => {
+      const s = await h.seedSession();
+      const p = await prepare(s, { mode: "on_demand" });
+      const created = await commit(s, p.proposalRef);
+      const id = String(created.data.booking_ref);
+      const before = await read(
+        "order before preview",
+        "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+        [id],
+      );
+      const counts = await businessState(s);
+      const preview = await h.ports.executeToolCall(
+        { name: "prepare_booking_cancellation", args: { booking_ref: id } },
+        await authorizedCtx(s),
+      );
+      expect(preview.outcome).toBe("ok");
+      const stored = (await h.repository.findProposalByRef(
+        String(preview.data.proposal_ref),
+      ))!;
+      expect(stored.confirmationPurpose).toBe("cancel_booking");
+      expect(stored.resourceVersions).toEqual({ [id]: "1" });
+      expect(
+        await read(
+          "preview has no confirmation",
+          "SELECT confirmation_id FROM voice.confirmation WHERE proposal_id=$1",
+          [stored.proposalId],
+        ),
+      ).toEqual([]);
+      expect(
+        await read(
+          "order after preview",
+          "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [id],
+        ),
+      ).toEqual(before);
+      expect(await businessState(s)).toEqual(counts);
+      observations.push({
+        label: "actual preview policy and fee (not a brand-policy matrix)",
+        rows: [
+          {
+            policyVersion: stored.policyVersion,
+            amountMinor: stored.amountMinor,
+            payload: stored.payload,
+          },
+        ],
+      });
+    });
+
+    it("VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation", async () => {
+      const s = await h.seedSession();
+      const p = await prepare(s, { mode: "on_demand" });
+      const created = await commit(s, p.proposalRef);
+      const id = String(created.data.booking_ref);
+      const stale = await h.ports.executeToolCall(
+        { name: "prepare_booking_cancellation", args: { booking_ref: id } },
+        await authorizedCtx(s),
+      );
+      expect(stale.outcome).toBe("ok");
+      const pickupAt = new Date(Date.now() + 86_400_000).toISOString();
+      const change = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: id,
+            changes: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: pickupAt,
+                time_zone: "Asia/Taipei",
+              },
+              passenger_count: 2,
+              required_capabilities: [],
+              passenger_instructions: "synthetic rear entrance",
+            },
+          },
+        },
+        await authorizedCtx(s),
+      );
+      expect(change.outcome).toBe("ok");
+      await commit(s, String(change.data.proposal_ref));
+      const updated = await h.orders.findOrderById(id);
+      expect(updated?.aggregateVersion).toBe(2);
+      expect(updated?.status).not.toBe("cancelled");
+      expect(updated?.reservationWindowStart).toBe(pickupAt);
+      expect(updated?.bookingRequirements?.passengerCount).toBe(2);
+      expect(updated?.bookingRequirements?.requiredCapabilities).toEqual([]);
+      await present(s, String(stale.data.proposal_ref));
+      const denied = await h.ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: String(stale.data.proposal_ref),
+            decision: "confirm",
+          },
+        },
+        await authorizedCtx(s),
+      );
+      expect(denied).toMatchObject({
+        outcome: "rejected",
+        error_code: "ORDER_VERSION_CHANGED",
+      });
+      expect((await h.orders.findOrderById(id))?.aggregateVersion).toBe(2);
+      expect((await h.orders.findOrderById(id))?.status).not.toBe("cancelled");
+      await read(
+        "change/stale cancellation actual durable intents",
+        "SELECT task_ref,operation_ref,effect,status,bound_order_id FROM voice.intent WHERE voice_session_id=$1 ORDER BY effect",
+        [s.sid],
+      );
+    });
+
+    it("VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied", async () => {
+      const s = await h.seedSession();
+      const p = await prepare(s, { mode: "on_demand" });
+      const created = await commit(s, p.proposalRef);
+      const id = String(created.data.booking_ref);
+      const paused = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: id,
+            changes: { passenger_instructions: "synthetic paused change" },
+          },
+        },
+        await authorizedCtx(s),
+      );
+      expect(paused.outcome).toBe("ok");
+      const prepared = await h.ports.executeToolCall(
+        {
+          name: "prepare_customer_case",
+          args: {
+            mode: "create",
+            category: "lost_property",
+            booking_ref: id,
+            description: "synthetic black umbrella",
+          },
+        },
+        await authorizedCtx(s),
+      );
+      expect(prepared.outcome).toBe("ok");
+      const result = await commit(s, String(prepared.data.proposal_ref));
+      const caseRef = String(result.data.case_ref);
+      await h.complaints.awaitSettlementPersistence(caseRef);
+      const rows = await read(
+        "real case booking association",
+        "SELECT record FROM crm.phase1_complaint_cases WHERE case_no=$1",
+        [caseRef],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].record.relatedOrderId).toBe(id);
+      expect(rows[0].record.category).toBe("lost_and_found");
+      expect(
+        (await h.repository.findProposalByRef(String(paused.data.proposal_ref)))
+          ?.status,
+      ).toBe("prepared");
+      const append = await h.ports.executeToolCall(
+        {
+          name: "prepare_customer_case",
+          args: {
+            mode: "append",
+            category: "lost_property",
+            case_ref: caseRef,
+            description: "synthetic folded umbrella",
+          },
+        },
+        await authorizedCtx(s),
+      );
+      expect(append.outcome).toBe("ok");
+      const appendRef = String(append.data.proposal_ref);
+      await commit(s, appendRef);
+      await h.complaints.awaitSettlementPersistence(caseRef);
+      const beforeReplay = await read(
+        "timeline after append",
+        "SELECT entry_id,action,record FROM crm.phase1_complaint_timelines WHERE case_no=$1 ORDER BY entry_id",
+        [caseRef],
+      );
+      expect(beforeReplay.length).toBeGreaterThanOrEqual(2);
+      await h.ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: appendRef, decision: "confirm" },
+        },
+        await authorizedCtx(s),
+      );
+      await h.complaints.awaitSettlementPersistence(caseRef);
+      expect(
+        await read(
+          "timeline after replay",
+          "SELECT entry_id,action,record FROM crm.phase1_complaint_timelines WHERE case_no=$1 ORDER BY entry_id",
+          [caseRef],
+        ),
+      ).toEqual(beforeReplay);
+      const foreign = await h.seedSession();
+      expect(
+        await h.ports.executeToolCall(
+          { name: "get_customer_case", args: { case_ref: caseRef } },
+          await authorizedCtx(foreign),
+        ),
+      ).toMatchObject({
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+      });
+      const view = await h.ports.executeToolCall(
+        { name: "get_customer_case", args: { case_ref: caseRef } },
+        await authorizedCtx(s),
+      );
+      expect(view.outcome).toBe("ok");
+      expect(Object.keys(view.data).sort()).toEqual([
+        "case_ref",
+        "category",
+        "created_at",
+        "status",
+        "updated_at",
+      ]);
+      await commit(s, String(paused.data.proposal_ref));
+      expect((await h.orders.findOrderById(id))?.notes).toBe(
+        "synthetic paused change",
+      );
+    });
+
+    it("VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time", async () => {
+      const s = await h.seedSession();
+      const date = new Date(Date.now() + 86_400_000).toLocaleDateString(
+        "en-CA",
+        { timeZone: "Asia/Taipei" },
+      );
+      const old = await prepare(
+        s,
+        {
+          mode: "scheduled",
+          pickup_at: `${date}T08:00:00+08:00`,
+          time_zone: "Asia/Taipei",
+        },
+        "corrected-time",
+      );
+      await present(s, old.proposalRef);
+      expect(await respond(s, old.proposalRef, "correct")).toMatchObject({
+        status: "corrected",
+      });
+      const fresh = await prepare(
+        s,
+        {
+          mode: "scheduled",
+          pickup_at: `${date}T09:00:00+08:00`,
+          time_zone: "Asia/Taipei",
+        },
+        "corrected-time",
+        false,
+      );
+      const result = await commit(s, fresh.proposalRef);
+      const order = await h.orders.findOrderById(
+        String(result.data.booking_ref),
+      );
+      expect(order?.bookingRequirements?.requiredCapabilities).toEqual([]);
+      expect(order?.reservationWindowStart).toBe(
+        new Date(`${date}T09:00:00+08:00`).toISOString(),
+      );
+      expect(order?.bookingRequirements?.luggageCount).toBe(2);
+      expect(order?.bookingRequirements?.luggageSize).toBe("standard");
+      expect((await businessState(s))[0]).toMatchObject({
+        orders: 1,
+        receipts: 1,
+        consumed: 1,
+      });
+    });
+
+    it("VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation", async () => {
+      const s = await h.seedSession();
+      const ids: string[] = [];
+      for (const task of ["outbound", "return"]) {
+        const p = await prepare(s, { mode: "on_demand" }, task);
+        const result = await commit(s, p.proposalRef);
+        ids.push(String(result.data.booking_ref));
+        const c = await h.counts(p.intentId);
+        expect(c).toEqual({ orders: 1, links: 1, receipts: 1, audits: 1 });
+        const receipt = await read(
+          "durable receipt",
+          "SELECT command_id,status,order_id FROM voice.command_receipt WHERE intent_id=$1",
+          [p.intentId],
+        );
+        expect(receipt[0].status).toBe("succeeded");
+        expect(receipt[0].order_id).toBe(ids.at(-1));
+        expect(
+          (
+            await read(
+              "dispatch/notify/audit outbox",
+              "SELECT work_type FROM voice.work_item WHERE command_id=$1 ORDER BY work_type",
+              [receipt[0].command_id],
+            )
+          ).map((r) => r.work_type),
+        ).toEqual([
+          "notify_booking_result",
+          "publish_booking_audit",
+          "request_dispatch",
+        ]);
+        const replay = await h.ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: p.proposalRef, decision: "confirm" },
+          },
+          h.makeCtx(s, randomUUID()),
+        );
+        expect(replay.outcome).toBe("ok");
+        expect(replay.data.booking_ref).toBe(ids.at(-1));
+      }
+      expect(new Set(ids).size).toBe(2);
+      expect((await businessState(s))[0]).toEqual({
+        orders: 2,
+        receipts: 2,
+        links: 2,
+        consumed: 2,
+      });
+      expect(
+        (await h.repository.findSessionById(s.sid))?.conversationMode,
+      ).toBe("active");
+    });
+  },
+);
