@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Inspect staged ELF without dlopen, ldd, invoking a loader or running Asterisk."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+
+from build import LOCK, PREFIX, SOURCE_PATHS, catalog, identity
+
+
+class Invalid(ValueError):
+    pass
+
+
+class Elf:
+    """Small read-only ELF64/LSB reader for the pinned amd64 pilot ABI."""
+
+    def __init__(self, path):
+        self.path = Path(path).resolve(strict=True)
+        self.data = self.path.read_bytes()
+        if self.data[:6] != b"\x7fELF\x02\x01":
+            raise Invalid(f"Not ELF64 little-endian: {path}")
+        self.kind, self.machine = struct.unpack_from("<HH", self.data, 16)
+        if self.machine != 62 or self.kind not in (2, 3):
+            raise Invalid(f"ELF ABI mismatch: {path}")
+        offset = struct.unpack_from("<Q", self.data, 40)[0]
+        size, count, names = struct.unpack_from("<HHH", self.data, 58)
+        sections = [struct.unpack_from("<IIQQQQIIQQ", self.data, offset + i * size) for i in range(count)]
+        self.sections = sections
+        names_data = self.section_data(sections[names])
+        self.by_name = {self.cstring(names_data, s[0]): s for s in sections}
+        self.relocations = {}
+        for sec in sections:
+            if sec[1] == 4:  # SHT_RELA; R_X86_64_RELATIVE fixes const pointers.
+                for pos in range(sec[4], sec[4] + sec[5], sec[9]):
+                    target, info, addend = struct.unpack_from("<QQq", self.data, pos)
+                    if info & 0xFFFFFFFF == 8:
+                        self.relocations[target] = addend
+        self.symbols = []
+        self.dynamic_symbols = []
+        for sec in sections:
+            if sec[1] not in (2, 11):
+                continue
+            strings = self.section_data(sections[sec[6]])
+            for pos in range(sec[4], sec[4] + sec[5], sec[9]):
+                name, info, other, index, value, length = struct.unpack_from("<IBBHQQ", self.data, pos)
+                symbol = {"name": self.cstring(strings, name), "bind": info >> 4,
+                          "type": info & 15, "visibility": other & 3, "index": index,
+                          "value": value, "size": length}
+                self.symbols.append(symbol)
+                if sec[1] == 11:
+                    self.dynamic_symbols.append(symbol)
+        self.needed, self.soname, self.rpaths = [], None, []
+        dynamic = self.by_name.get(".dynamic")
+        if dynamic:
+            strings = self.section_data(sections[dynamic[6]])
+            for pos in range(dynamic[4], dynamic[4] + dynamic[5], 16):
+                tag, value = struct.unpack_from("<qQ", self.data, pos)
+                if tag == 1:
+                    self.needed.append(self.cstring(strings, value))
+                elif tag == 14:
+                    self.soname = self.cstring(strings, value)
+                elif tag in (15, 29):
+                    self.rpaths += self.cstring(strings, value).split(":")
+        self.version_needs = {}
+        self.version_defs = set()
+        strings = self.section_data(self.by_name[".dynstr"]) if ".dynstr" in self.by_name else b""
+        section = self.by_name.get(".gnu.version_r")
+        if section:
+            pos = section[4]
+            while True:
+                _, count, file, aux, next_record = struct.unpack_from("<HHIII", self.data, pos)
+                aux_pos = pos + aux
+                for _ in range(count):
+                    _, _, index, name, next_aux = struct.unpack_from("<IHHII", self.data, aux_pos)
+                    self.version_needs[index & 0x7FFF] = (self.cstring(strings, file), self.cstring(strings, name))
+                    aux_pos += next_aux
+                if not next_record:
+                    break
+                pos += next_record
+        section = self.by_name.get(".gnu.version_d")
+        if section:
+            pos = section[4]
+            while True:
+                _, _, _, count, _, aux, next_record = struct.unpack_from("<HHHHIII", self.data, pos)
+                aux_pos = pos + aux
+                for _ in range(count):
+                    name, next_aux = struct.unpack_from("<II", self.data, aux_pos)
+                    self.version_defs.add(self.cstring(strings, name))
+                    aux_pos += next_aux
+                if not next_record:
+                    break
+                pos += next_record
+
+    @staticmethod
+    def cstring(data, offset):
+        end = data.find(b"\0", offset)
+        if offset < 0 or end < 0:
+            raise Invalid("Invalid ELF string")
+        return data[offset:end].decode("utf-8", errors="strict")
+
+    def section_data(self, section):
+        return self.data[section[4]:section[4] + section[5]]
+
+    def at(self, address, size):
+        for section in self.sections:
+            if section[1] != 8 and section[3] <= address and address + size <= section[3] + section[5]:
+                offset = section[4] + address - section[3]
+                return self.data[offset:offset + size]
+        raise Invalid(f"ELF address outside file: {self.path}: {address:x}")
+
+    def pointed_string(self, address):
+        pointer = self.relocations.get(address, struct.unpack("<Q", self.at(address, 8))[0])
+        if not pointer:
+            return ""
+        for section in self.sections:
+            if section[3] <= pointer < section[3] + section[5]:
+                return self.cstring(self.section_data(section), pointer - section[3])
+        raise Invalid("Invalid module-info pointer: " + str(self.path))
+
+    def module_info(self):
+        result = []
+        for symbol in self.symbols:
+            if symbol["name"] != "__mod_info" or not symbol["index"]:
+                continue
+            if symbol["size"] != 160:
+                raise Invalid("ast_module_info ABI mismatch: " + str(self.path))
+            address = symbol["value"]
+            result.append({"name": self.pointed_string(address + 32),
+                           "buildoptSum": self.cstring(self.at(address + 60, 33), 0),
+                           "requires": list(filter(None, self.pointed_string(address + 96).split(",")))})
+        return result
+
+    def defined(self):
+        return {s["name"] for s in self.dynamic_symbols if s["index"] and s["bind"] in (1, 2, 10)
+                and s["visibility"] in (0, 3)}
+
+    def required_symbols(self):
+        return {s["name"] for s in self.dynamic_symbols if not s["index"] and s["bind"] == 1}
+
+    def report(self):
+        return {**identity(self.path), "elfClass": 64, "machine": "EM_X86_64", "type": self.kind,
+                "soname": self.soname, "needed": self.needed, "rpaths": self.rpaths,
+                "versionNeeds": sorted(set(self.version_needs.values())), "versionDefinitions": sorted(self.version_defs)}
+
+
+def verify(stage, snapshot, library_dirs):
+    stage = Path(stage).resolve(strict=True)
+    snapshot = Path(snapshot).resolve(strict=True)
+    catalogs = catalog((snapshot / SOURCE_PATHS[1]).read_text())
+    manifest = (snapshot / SOURCE_PATHS[2]).read_text()
+    # Ensure the catalog input is the exact reviewed file, not an edited smaller list.
+    import subprocess
+    for rel in SOURCE_PATHS[1:]:
+        expected = subprocess.run(["git", "show", LOCK["sourceCommit"] + ":" + rel],
+                                  capture_output=True, check=True).stdout
+        if (snapshot / rel).read_bytes() != expected:
+            raise Invalid("Snapshot differs from reviewed manifest/catalog: " + rel)
+    if LOCK["asterisk"]["sha256"] not in manifest:
+        raise Invalid("Manifest/archive pin mismatch")
+    prefix = stage / PREFIX.lstrip("/")
+    moddir = prefix / "lib/asterisk/modules"
+    daemon = Elf(prefix / "sbin/asterisk")
+    if b"\0" + LOCK["asterisk"]["version"].encode() + b"\0" not in daemon.data:
+        raise Invalid("Staged daemon Asterisk version mismatch")
+    daemon_symbols = {"ast_get_version", "ast_module_register", "ast_drts_carrier_write_swap",
+                      "ast_drts_carrier_write_current", "ast_drts_carrier_write_matches"}
+    if daemon_symbols - daemon.defined():
+        raise Invalid("Missing daemon exports: " + str(sorted(daemon_symbols - daemon.defined())))
+    roots = [daemon]
+    modules = {}
+    for name in catalogs["ASTERISK_REQUIRED_MODULES"] + catalogs["ASTERISK_PILOT_CUSTOM_MODULES"]:
+        if not (moddir / name).is_file():
+            raise Invalid("Missing required staged module: " + name)
+    # Inspect every installed module, including transitive module dependencies.
+    for file in sorted(moddir.glob("*.so")):
+        elf = Elf(file)
+        info = elf.module_info()
+        if len(info) != 1 or info[0]["name"] + ".so" != file.name:
+            raise Invalid("Staged module name/metadata mismatch: " + file.name)
+        modules[info[0]["name"]] = {**elf.report(), **info[0]}
+        roots.append(elf)
+    builtin = daemon.module_info()
+    if not builtin:
+        raise Invalid("Missing daemon builtin module ABI records")
+    sums = {m["buildoptSum"] for m in [*modules.values(), *builtin]}
+    if len(sums) != 1 or not re.fullmatch("[a-f0-9]{32}", next(iter(sums))):
+        raise Invalid("Staged module/daemon build-option ABI mismatch")
+    available = set(modules) | {m["name"] for m in builtin}
+    for module in [*modules.values(), *builtin]:
+        missing = set(module["requires"]) - available
+        if missing:
+            raise Invalid(f"Module closure unresolved for {module['name']}: {sorted(missing)}")
+    pj = Elf(prefix / "lib/libasteriskpj.so.2")
+    if b"\0" + LOCK["pjproject"]["version"].encode() + b"\0" not in pj.data or "pj_get_version" not in pj.defined():
+        raise Invalid("Linked pjproject version/export mismatch")
+    res_pjproject = next(e for e in roots if e.path.name == "res_pjproject.so")
+    if "libasteriskpj.so.2" not in res_pjproject.needed or "pj_get_version" not in res_pjproject.required_symbols():
+        raise Invalid("res_pjproject is not linked to bundled pjproject")
+    srtp = Elf(prefix / "lib/libsrtp2.so.1")
+    if b"libsrtp2 " + LOCK["libsrtp"]["version"].encode() + b"\0" not in srtp.data:
+        raise Invalid("Linked SRTP version mismatch")
+    if not {"srtp_init", "srtp_get_version_string", "srtp_protect"} <= srtp.defined():
+        raise Invalid("Missing SRTP exports")
+    res_srtp = next(e for e in roots if e.path.name == "res_srtp.so")
+    if "libsrtp2.so.1" not in res_srtp.needed or "srtp_init" not in res_srtp.required_symbols():
+        raise Invalid("res_srtp is not dynamically linked to staged SRTP")
+    roots.extend([srtp, pj])
+    search = [prefix / "lib", *map(Path, library_dirs)]
+    closure = {str(e.path): e for e in roots}
+    queue = list(roots)
+    edges = []
+    while queue:
+        parent = queue.pop()
+        resolved = {}
+        for name in parent.needed:
+            if "/" in name:
+                raise Invalid("Non-SONAME DT_NEEDED: " + name)
+            path = next((d / name for d in search if (d / name).is_file()), None)
+            if path is None:
+                raise Invalid(f"DT_NEEDED unresolved: {parent.path.name}: {name}")
+            path = path.resolve()
+            if str(path) not in closure:
+                closure[str(path)] = Elf(path)
+                queue.append(closure[str(path)])
+            dependency = closure[str(path)]
+            if dependency.soname != name:
+                raise Invalid("Dependency SONAME mismatch: " + str(path))
+            resolved[name] = dependency
+            edges.append({"from": str(parent.path), "needed": name, "to": str(path)})
+        for name, version in parent.version_needs.values():
+            if name not in resolved or version not in resolved[name].version_defs:
+                raise Invalid(f"Symbol version unresolved: {parent.path.name}: {name}: {version}")
+    exports = set().union(*(e.defined() for e in closure.values()))
+    for elf in closure.values():
+        missing = elf.required_symbols() - exports
+        if missing:
+            raise Invalid(f"Undefined strong symbols: {elf.path.name}: {sorted(missing)}")
+    return {"schemaVersion": 1, "runtimeExecuted": False, "verification": "static ELF only",
+            "lock": LOCK, "daemon": daemon.report(), "daemonKeyExports": sorted(daemon_symbols),
+            "asteriskVersionFromElf": LOCK["asterisk"]["version"],
+            "pjprojectVersionFromElf": LOCK["pjproject"]["version"],
+            "srtpVersionFromElf": LOCK["libsrtp"]["version"], "buildoptSum": next(iter(sums)),
+            "requiredCatalog": catalogs, "modules": modules, "builtinModules": builtin,
+            "dependencyClosure": [e.report() for _, e in sorted(closure.items())], "dependencyEdges": edges,
+            "externalLibrarySearch": list(map(str, search[1:])),
+            "limitations": ["No daemon execution, dlopen, live SIP/ARI/RTP or deployment check",
+                            "External OS libraries are resolved by the explicit offline search policy"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", required=True, type=Path)
+    parser.add_argument("--snapshot", required=True, type=Path)
+    parser.add_argument("--library-dir", action="append", default=[])
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    report = verify(args.stage, args.snapshot, args.library_dir)
+    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"Verified daemon + {len(report['modules'])} modules; {len(report['dependencyClosure'])} ELF closure entries")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, struct.error) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

@@ -134,7 +134,7 @@ def main():
     link = f"-L{lib} -Wl,-rpath-link,{lib}"
     env.update({"CPPFLAGS": inc, "LDFLAGS": link, "PKG_CONFIG": str(pkgconfig)})
     runner.run("srtp-configure", [srtp / "configure", "--prefix=" + PREFIX, "--enable-openssl",
-                                "CFLAGS=-O2 -g -fPIC"], srtp)
+                                f"CFLAGS=-O2 -g -fPIC -ffile-prefix-map={args.work}=/build/drts-pbx"], srtp)
     runner.run("srtp-build", ["make", f"-j{args.jobs}", "shared_library"], srtp)
     runner.run("srtp-stage", ["make", f"DESTDIR={stage}", "install"], srtp)
     cache = args.work / "download-cache"
@@ -169,10 +169,17 @@ def main():
     select = [str(source / "menuselect/menuselect"), "--disable-all"]
     for name in sorted(required - builtins):
         select.extend(["--enable", name])
-    for name in ("DONT_OPTIMIZE", "BUILD_NATIVE", "BETTER_BACKTRACES", "COMPILE_DOUBLE", "BUILD_HOST"):
+    for name in ("DONT_OPTIMIZE", "BUILD_NATIVE", "BETTER_BACKTRACES", "COMPILE_DOUBLE"):
         select.extend(["--disable", name])
     select.append("menuselect.makeopts")
     runner.run("select-modules", select, source)
+    runner.run("lastclean", ["make", ".lastclean"], source, timeout=120)
+    # Upstream make_build_h ignores SOURCE_DATE_EPOCH. Supply only its generated
+    # metadata deterministically; no maintained/patch-protected source is changed.
+    (source / "include/asterisk/build.h").write_text(
+        '#define BUILD_HOSTNAME "reproducible"\n#define BUILD_KERNEL "reproducible"\n'
+        '#define BUILD_MACHINE "x86_64"\n#define BUILD_OS "Linux"\n'
+        '#define BUILD_DATE "2026-12-12 00:00:00 UTC"\n#define BUILD_USER "builder"\n')
     flags = [f"BUILD_CFLAGS={inc} -ffile-prefix-map={args.work}=/build/drts-pbx",
              f"BUILD_LDFLAGS={link} -Wl,-rpath,{PREFIX}/lib"]
     runner.run("build", ["make", f"-j{args.jobs}", *flags], source, timeout=1800)
