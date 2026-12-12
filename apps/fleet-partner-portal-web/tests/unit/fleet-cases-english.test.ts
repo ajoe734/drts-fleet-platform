@@ -86,7 +86,7 @@ function createLoader(overrides: Record<string, unknown> = {}) {
       CanvasBtn: Passthrough,
       CanvasBanner: Passthrough,
       CanvasDL: Passthrough,
-      CanvasPill: Passthrough,
+      CanvasPill: ({ children }: { children: React.ReactNode }) => children,
     },
     "@/lib/fleet-portal-theme": { buildFleetTheme: () => ({} as any) },
     // Not stubbed: app/cases/[caseId]/page.tsx's case/category/severity/
@@ -725,8 +725,15 @@ describe("case detail page switches locale via the real page + t()", () => {
           title: "評論",
           en: "Comment",
           zh: "評論",
-          body: "Ops reviewed the reply",
+          body: "[車行回覆 · fleet-unit-test] Ops quoted the reply (附件: evidence.pdf)",
           actorRealm: "ops",
+        },
+        {
+          title: "opened",
+          en: "opened",
+          zh: "opened",
+          body: "Case opened",
+          actorRealm: "system",
         },
       ],
     },
@@ -753,11 +760,17 @@ describe("case detail page switches locale via the real page + t()", () => {
       ],
     },
   ] as const)(
-    "switches locale for $type timeline headings while preserving event data",
+    "switches locale for $type timeline headings and actor badges while preserving event data",
     async ({ entries, ...codes }) => {
       const caseId = "case-2026-0042";
-      const actor = "車行團隊 A";
+      const actor = "車行負責人";
       const at = "2026-12-12T10:00:00Z";
+      const realmLabels = {
+        ops: { en: "Operations", zh: "營運人員" },
+        tenant: { en: "Fleet partner", zh: "車行人員" },
+        system: { en: "System", zh: "系統" },
+        unknown: { en: "Unknown", zh: "未知角色" },
+      };
       caseDetailFixture.caseDetail = liveCase(codes);
       caseDetailFixture.timeline = entries.map(
         ({ title, body, actorRealm }, index) => ({
@@ -785,7 +798,10 @@ describe("case detail page switches locale via the real page + t()", () => {
         const doc = new DOMParser().parseFromString(markup, "text/html");
         const rows = Array.from(doc.querySelectorAll("ol > li"));
         expect.soft(rows.map((row) => row.textContent), locale).toEqual(
-          entries.map((entry) => `${entry[locale]}${at}${actor}${entry.body}`),
+          entries.map(
+            (entry) =>
+              `${entry[locale]}${at}${realmLabels[entry.actorRealm][locale]}${actor}${entry.body}`,
+          ),
         );
       }
     },

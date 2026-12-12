@@ -179,7 +179,12 @@ function TimelineList({
                             : "neutral"
                       }
                     >
-                      {e.actorRealm}
+                      {formatFleetCodeLabel(
+                        locale,
+                        "case.timeline.actorRealm",
+                        e.actorRealm,
+                        e.actorRealm,
+                      )}
                     </CanvasPill>
                   )}
                   <span>{e.actor}</span>
