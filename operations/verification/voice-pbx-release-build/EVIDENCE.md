@@ -39,16 +39,34 @@ development-link pattern for OpenSSL, Jansson, SQLite, MD and terminal info.
 Anchor `0a63be4e51d809a9edf3fbb03b7a0b25ce15cf2d` pins all eight relevant
 shared-library aliases and validates their package versions/digests before
 creating the private overlay. Fresh `codex-build-3` and `codex-build-4` use
-that repair, each with the same limits above. They remain pending at this
-checkpoint; no linked-package pass or reproducibility is claimed.
+that repair, each with the same limits above. Both compiled and staged the
+daemon and all 38 upstream required modules (build and stage exit 0), but
+`custom-build` exited 2: `--disable-all` also disabled `OPTIONAL_API`, causing
+the pilot header's disabled inline stubs to conflict with the provider's hook
+definitions. The precise compiler diagnostics remain in both `custom-build.log`
+files. The builder now explicitly enables `OPTIONAL_API`; no patch/source was
+changed. Verifier checks the daemon's four optional-API exports and all four
+provider hook exports/imports. Fresh `codex-build-5` and `codex-build-6` are
+pending at this checkpoint; no linked-package pass or reproducibility is claimed.
 
-| Finding / acceptance | Code basis and change | Previous → current result | Commands / evidence | Unverified constraint |
-| --- | --- | --- | --- | --- |
-| Broken sysroot UUID development link | `build.py:main`, `inputs.lock.json`; private shared alias with pinned host bytes | Old shared-link probe exit 1 → fixed probe exit 0; PJ shared link passed in both full builds | `uuid-link-probe/result.json`, `codex-build-{1,2}/commands.jsonl` | Daemon link encountered separate editline failure |
-| Static editline fallback / related dangling development links | `build.py:main`, `inputs.lock.json`; eight shared aliases | Builds 1/2 make exit 2; old editline probe exit 1 → overlay probe exit 0 | `edit-link-probe/result.json`, `codex-build-{3,4}/commands.jsonl` | Await fresh full build and staging |
-| Catalog/strong-import/SONAME rejection coverage | `RealStagedPackageTests`; mutate actual staged files, restore bytes in `finally` | New probes added; execution pending full stage | `test_elf_verifier.py` | Fixture-only pass cannot validate real stage |
-| `reproducible_staged_daemon_and_full_required_module_linkage` | Existing build/verify/check/package entry points | Prior first build failed and second interrupted; builds 1/2 failed editline → fresh builds 3/4 pending | `codex-build-{3,4}` | Await real ELF, negative probes and archive digest comparison |
-| `independent_same_sha_ci_dev_merge` | Assigned reviewer Claude2; candidate lifecycle | Pending; pushed checkpoint is not a candidate | Candidate/PR evidence to follow | Independent review, CI and merge required |
+The partial stages also exposed an incorrect verifier assumption before full
+verification: bundled PJ is linked by the daemon, not via each module's
+DT_NEEDED. `upstream-stage-layout-probe.json` reads actual ELF bytes: daemon
+needs `libasteriskpj.so.2`, `res_pjproject` imports `pj_init`, and `res_pjsip`
+imports `pj_get_version` and `pjsip_endpt_create`. The verifier now follows that
+actual upstream model and reports key import/provider identities. No catalog
+filename change was needed. Missing PJ daemon dependency and missing SRTP or
+transitive library have separate negative probes.
+
+| Finding / acceptance                                          | Code basis and change                                                            | Previous → current result                                                                                | Commands / evidence                                                      | Unverified constraint                                              |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Broken sysroot UUID development link                          | `build.py:main`, `inputs.lock.json`; private shared alias with pinned host bytes | Old shared-link probe exit 1 → fixed probe exit 0; PJ shared link passed in both full builds             | `uuid-link-probe/result.json`, `codex-build-{1,2}/commands.jsonl`        | Daemon link encountered separate editline failure                  |
+| Static editline fallback / related dangling development links | `build.py:main`, `inputs.lock.json`; eight shared aliases                        | Builds 1/2 make exit 2; old editline probe exit 1 → overlay probe exit 0; builds 3/4 daemon/stage exit 0 | `edit-link-probe/result.json`, `codex-build-{3,4}/commands.jsonl`        | Separate optional-API feature failure found in custom module build |
+| Optional-API compiler feature disabled with modules           | `build.py:main`, `verify.py:verify`; explicit feature and hook checks            | Builds 3/4 custom-build exit 2 → builds 5/6 pending                                                      | `codex-build-{3,4}/custom-build.log`, `codex-build-{5,6}/commands.jsonl` | Await complete paired module and daemon verification               |
+| Incorrect per-module PJ DT_NEEDED assumption                  | `verify.py:verify`; daemon DT_NEEDED + module imports + provider exports         | Actual staged ELF contradicted old assumption → checker follows upstream linkage model                   | `upstream-stage-layout-probe.json`                                       | Await full verifier and dependency negative probes                 |
+| Catalog/strong-import/SONAME rejection coverage               | `RealStagedPackageTests`; mutate actual staged files, restore bytes in `finally` | New probes added; execution pending full stage                                                           | `test_elf_verifier.py`                                                   | Fixture-only pass cannot validate real stage                       |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | Existing build/verify/check/package entry points                                 | Prior failures retained; builds 5/6 pending after optional-API repair                                    | `codex-build-{5,6}`                                                      | Await real ELF, negative probes and archive digest comparison      |
+| `independent_same_sha_ci_dev_merge`                           | Assigned reviewer Claude2; candidate lifecycle                                   | Pending; pushed checkpoint is not a candidate                                                            | Candidate/PR evidence to follow                                          | Independent review, CI and merge required                          |
 
 Scoped fixture-only Vitest exited 0 again at 00:58:42 UTC. Real-stage tests were
 explicitly skipped in that run. No Asterisk executable or loader was invoked.
@@ -97,12 +115,12 @@ and final exit are `independent-build-2-driver.log` and `independent-build-2.exi
 
 ## Finding and acceptance ledger
 
-| Finding / acceptance | Code basis and change | Previous → current result | Commands / evidence | Unverified constraint |
-| --- | --- | --- | --- | --- |
-| Interrupted configure / recovered diff | `build.py`, `package.py`; restored exact official patch | Terminated old tree → fresh first and second builds running | `build-c/configure.log`; recovery `source.json`; both new `commands.jsonl` | Await full compilation and final source recheck |
-| Source-only checks do not prove usable installed modules | `verify.py:verify`, `Elf.module_info`; `test_elf_verifier.py:RealStagedPackageTests` | #3813 had recording objects/two custom modules → full staged ELF check pending | `check.py` runs real artifacts plus per-module and ABI/version/dependency mutations | No daemon or module initialization executed |
-| `reproducible_staged_daemon_and_full_required_module_linkage` | `build.py:main`, `verify.py:verify`, `package.py:pack/compare`, `check.py:main` | Two independent source extractions/builds pending; no reproducibility claim yet | Per-build metadata; check outputs to follow | Await actual ELF closure, all negative tests, extracted archive and identical archive digest |
-| `independent_same_sha_ci_dev_merge` | Candidate lifecycle, assigned reviewer Claude2 | Pending; anchors are not candidates | Candidate/PR, reviewer and CI/merge evidence to follow | Independent reviewer and protected CI/merge remain required |
+| Finding / acceptance                                          | Code basis and change                                                                | Previous → current result                                                       | Commands / evidence                                                                 | Unverified constraint                                                                        |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Interrupted configure / recovered diff                        | `build.py`, `package.py`; restored exact official patch                              | Terminated old tree → fresh first and second builds running                     | `build-c/configure.log`; recovery `source.json`; both new `commands.jsonl`          | Await full compilation and final source recheck                                              |
+| Source-only checks do not prove usable installed modules      | `verify.py:verify`, `Elf.module_info`; `test_elf_verifier.py:RealStagedPackageTests` | #3813 had recording objects/two custom modules → full staged ELF check pending  | `check.py` runs real artifacts plus per-module and ABI/version/dependency mutations | No daemon or module initialization executed                                                  |
+| `reproducible_staged_daemon_and_full_required_module_linkage` | `build.py:main`, `verify.py:verify`, `package.py:pack/compare`, `check.py:main`      | Two independent source extractions/builds pending; no reproducibility claim yet | Per-build metadata; check outputs to follow                                         | Await actual ELF closure, all negative tests, extracted archive and identical archive digest |
+| `independent_same_sha_ci_dev_merge`                           | Candidate lifecycle, assigned reviewer Claude2                                       | Pending; anchors are not candidates                                             | Candidate/PR, reviewer and CI/merge evidence to follow                              | Independent reviewer and protected CI/merge remain required                                  |
 
 Fixture-only check: `timeout 180s pnpm exec vitest run tests/unit/voice-pbx-release-build/`
 exited 0 at 2026-12-12 00:27:35 UTC (1 Vitest wrapper passed; the Python real-stage
