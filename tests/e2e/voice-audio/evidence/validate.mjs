@@ -731,6 +731,36 @@ function validateExtras(observed, entry, path) {
   }
 }
 
+function validateImmediateBooking(observed, path) {
+  const { tools, db, dispatch } = observed;
+  // VA-B01 has one successful booking branch. Its fixture's expected_tools
+  // are required in order here, even if the independently pinned plan omits them.
+  const required = fixtureFor("VA-B01").reproducible_inputs.expected_tools;
+  let next = 0;
+  let previousCompletion = 0;
+  for (const tool of tools) {
+    if (tool.name !== required[next] || tool.startedMs < previousCompletion)
+      continue;
+    const outcome =
+      tool.name === "respond_to_confirmation" ? "committed" : "succeeded";
+    if (tool.outcome !== outcome) continue;
+    next += 1;
+    previousCompletion = tool.completedMs;
+  }
+  const [receipt] = db.receipts;
+  check(
+    next === required.length &&
+      db.receipts.length === 1 &&
+      receipt.entityKind === "order" &&
+      dispatch?.length === 1 &&
+      dispatch[0].outboxWorkIdHash &&
+      dispatch[0].driverTaskIdHash &&
+      dispatch[0].offerIdHash,
+    path,
+    "missing_required_booking_evidence",
+  );
+}
+
 function assertionKeys(record) {
   const fixture = fixtureFor(record.caseId);
   return [
@@ -833,6 +863,7 @@ function validateCase(record, entry, row, run, pins, path) {
   if (live) {
     validateBusiness(observed, entry, toolTurns, path);
     validateExtras(observed, entry, path);
+    if (record.caseId === "VA-B01") validateImmediateBooking(observed, path);
     validateAssessments(record, entry, path);
   } else {
     check(

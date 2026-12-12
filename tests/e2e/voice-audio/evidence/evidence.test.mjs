@@ -365,6 +365,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
           receiptIdHash,
           orderIdHash,
           jobIdHash: hash("job"),
+          outboxWorkIdHash: hash("outbox"),
           driverTaskIdHash: hash("driver-task"),
           offerIdHash: hash("offer"),
           source: "formal_dispatch",
@@ -440,6 +441,33 @@ test("live booking binds bidirectional audio, confirmation, DB, dispatch and rev
   assert.deepEqual(result.pendingLevels, [
     { caseId, levels: ["D3_live_telephony_pstn"] },
   ]);
+});
+
+test("a pinned VA-B01 plan cannot omit the required booking branch", () => {
+  const { bundle } = example();
+  const { observed } = bundle.cases[0].execution;
+  bundle.plan.cases[0].tools = [];
+  bundle.plan.cases[0].dispatch = "none";
+  observed.tools = [];
+  observed.confirmations = [];
+  observed.db.receipts = [];
+  delete observed.dispatch;
+  observed.provider.events = observed.provider.events.filter(
+    ({ kind }) => kind !== "tool_call" && kind !== "tool_output",
+  );
+  const pinned = seal(bundle.run.scope, bundle.plan.cases, bundle.cases);
+  assert.throws(() => validateBundle(pinned.bundle, pinned.pins), {
+    code: "missing_required_booking_evidence",
+  });
+});
+
+test("VA-B01 requires dispatch outbox readback for the committed order", () => {
+  const { bundle, pins } = example();
+  delete bundle.cases[0].execution.observed.dispatch[0].outboxWorkIdHash;
+  resealCases(bundle);
+  assert.throws(() => validateBundle(bundle, pins), {
+    code: "missing_required_booking_evidence",
+  });
 });
 
 test("deterministic media uses the media-only label and gets zero live credit", () => {

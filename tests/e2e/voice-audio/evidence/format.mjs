@@ -468,7 +468,12 @@ export const observedShape = shape(
           source: oneOf("formal_dispatch"),
           readback: controlledArtifact,
         },
-        { driverTaskIdHash: hash, offerIdHash: hash, assignmentIdHash: hash },
+        {
+          outboxWorkIdHash: hash,
+          driverTaskIdHash: hash,
+          offerIdHash: hash,
+          assignmentIdHash: hash,
+        },
       ),
       1,
     ),
