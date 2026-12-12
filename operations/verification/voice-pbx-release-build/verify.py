@@ -9,7 +9,7 @@ import re
 import struct
 import sys
 
-from build import LOCK, PREFIX, SOURCE_PATHS, catalog, identity
+from build import LINUX_TIMING_MODULE, LOCK, PREFIX, SOURCE_PATHS, catalog, identity
 
 
 class Invalid(ValueError):
@@ -172,6 +172,12 @@ def verify(stage, snapshot, library_dirs):
         raise Invalid("Manifest/archive pin mismatch")
     prefix = stage / PREFIX.lstrip("/")
     moddir = prefix / "lib/asterisk/modules"
+    for name in (*catalogs["ASTERISK_REQUIRED_MODULES"], *catalogs["ASTERISK_PILOT_CUSTOM_MODULES"],
+                 LINUX_TIMING_MODULE):
+        if not (moddir / name).is_file():
+            raise Invalid("Missing required staged module: " + name)
+    if (moddir / LINUX_TIMING_MODULE).resolve() != moddir / LINUX_TIMING_MODULE:
+        raise Invalid("Timing backend must be a regular staged module: " + LINUX_TIMING_MODULE)
     daemon = Elf(prefix / "sbin/asterisk")
     if b"\0" + LOCK["asterisk"]["version"].encode() + b"\0" not in daemon.data:
         raise Invalid("Staged daemon Asterisk version mismatch")
@@ -183,9 +189,6 @@ def verify(stage, snapshot, library_dirs):
         raise Invalid("Missing daemon exports: " + str(sorted(daemon_symbols - daemon.defined())))
     roots = [daemon]
     modules = {}
-    for name in catalogs["ASTERISK_REQUIRED_MODULES"] + catalogs["ASTERISK_PILOT_CUSTOM_MODULES"]:
-        if not (moddir / name).is_file():
-            raise Invalid("Missing required staged module: " + name)
     # Inspect every installed module, including transitive module dependencies.
     for file in sorted(moddir.glob("*.so")):
         elf = Elf(file)
@@ -238,8 +241,14 @@ def verify(stage, snapshot, library_dirs):
     if "libsrtp2.so.1" not in res_srtp.needed or "srtp_init" not in res_srtp.required_symbols():
         raise Invalid("res_srtp is not dynamically linked to staged SRTP")
     roots.extend([srtp, pj])
+    websocket = next(e for e in roots if e.path.name == "chan_websocket.so")
+    timing = next(e for e in roots if e.path.name == LINUX_TIMING_MODULE)
+    if not {"timerfd_create", "timerfd_settime", "timerfd_gettime"} <= timing.required_symbols():
+        raise Invalid("Missing Linux timerfd linkage: " + LINUX_TIMING_MODULE)
     key_linkage = []
     for consumer, provider, symbols in (
+            (websocket, daemon, {"ast_timer_open"}),
+            (timing, daemon, {"ast_register_timing_interface", "ast_unregister_timing_interface"}),
             (res_pjproject, pj, {"pj_init"}),
             (res_pjsip, pj, {"pj_get_version", "pjsip_endpt_create"}),
             (res_srtp, srtp, {"srtp_init", "srtp_protect"})):
@@ -294,7 +303,8 @@ def verify(stage, snapshot, library_dirs):
             "asteriskVersionFromElf": LOCK["asterisk"]["version"],
             "pjprojectVersionFromElf": LOCK["pjproject"]["version"],
             "srtpVersionFromElf": LOCK["libsrtp"]["version"], "buildoptSum": next(iter(sums)),
-            "requiredCatalog": catalogs, "modules": modules, "builtinModules": builtin,
+            "requiredCatalog": catalogs, "requiredTimingModule": LINUX_TIMING_MODULE,
+            "modules": modules, "builtinModules": builtin,
             "keyLinkage": key_linkage,
             "dependencyClosure": [e.report() for _, e in sorted(closure.items())], "dependencyEdges": edges,
             "externalLibrarySearch": list(map(str, search[1:])),
