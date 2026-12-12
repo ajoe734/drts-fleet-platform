@@ -1872,6 +1872,39 @@ for (const [label, offsetMs, copiedMs, gain, paddingMs, paddingSample = 0] of [
   });
 }
 
+test("artifact verification accepts a distinct caller reply with quiet edges", async () => {
+  const { bundle, pins } = example();
+  const { media, confirmations } = bundle.cases[0].execution.observed;
+  const [confirmation] = confirmations;
+  const [readback] = media.confirmationReadbacks;
+  const start =
+    (confirmation.utteranceStartedMs - media.callerCaptureStartedMs) * 8;
+  const end =
+    (confirmation.utteranceEndedMs - media.callerCaptureStartedMs) * 8;
+  const padSamples = 6 * 8;
+  media.caller.wav = artifact(
+    wav(media.caller.durationMs, (index) => {
+      if (index >= start && index < start + padSamples) return 8;
+      if (index >= end - padSamples && index < end) return -24;
+      return callerSample(index);
+    }),
+  );
+  confirmation.utterancePcmSha256 = trackPcmDigest(
+    media,
+    "caller",
+    confirmation.utteranceStartedMs,
+    confirmation.utteranceEndedMs,
+  );
+  confirmation.utteranceEvidence = artifact(
+    manifestBytes(utteranceEvidence(confirmation, readback)),
+  );
+  resealCases(bundle);
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(result.livePasses, 1);
+});
+
 for (const [description, mutate] of [
   [
     "a worker-classified echo",
