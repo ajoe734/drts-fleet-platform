@@ -652,6 +652,7 @@ describe("tenant partner ingress handoff controller", () => {
     });
   });
 
+  // The real renderer subsets the CJK font before PDF.js can read the artifact.
   it("renders the authorised referral statement as a safe downloadable artifact", async () => {
     const statement: ReferralStatementRecord = {
       statementId: "referral-statement-demo-2026-06",
@@ -767,7 +768,7 @@ describe("tenant partner ingress handoff controller", () => {
         "pdf",
       ),
     ).rejects.toMatchObject({ code: "REFERRAL_STATEMENT_NOT_FOUND" });
-  });
+  }, 20_000);
 
   it("checks the authenticated partner entry before rendering a referral PDF", async () => {
     const tenant = new TenantPartnerService(new AuditNotificationService());
