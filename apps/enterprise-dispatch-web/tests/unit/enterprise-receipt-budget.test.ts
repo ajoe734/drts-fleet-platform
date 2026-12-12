@@ -61,7 +61,10 @@ function mockEnterpriseApi(
   quotaStatus = 200,
   remaining: number | null = 524675,
   booking?: Partial<
-    Pick<BookingRecord, "status" | "tenantId" | "orderStatus" | "approvalState">
+    Pick<
+      BookingRecord,
+      "status" | "tenantId" | "orderStatus" | "approvalState" | "notes"
+    >
   > & {
     responseStatus?: number;
     businessDispatchSubtype?: BookingRecord["businessDispatchSubtype"] | null;
@@ -117,6 +120,7 @@ function mockEnterpriseApi(
         status: booking.status,
         orderStatus: booking.orderStatus,
         approvalState: booking.approvalState,
+        notes: booking.notes,
         serviceBucket: "business_dispatch",
         businessDispatchSubtype:
           booking.businessDispatchSubtype === undefined
@@ -432,7 +436,14 @@ describe("enterprise booking review and history", () => {
   it("previews a legacy cost center without requesting a directory-only balance", async () => {
     const legacyCode = "LEGACY-OPS";
     const policy = { requests: [], decision: "allow" as const };
-    const requests = mockEnterpriseApi(200, null, undefined, undefined, policy, []);
+    const requests = mockEnterpriseApi(
+      200,
+      null,
+      undefined,
+      undefined,
+      policy,
+      [],
+    );
     const html = await renderReview(legacyCode);
 
     expect(policy.requests).toEqual([
@@ -465,9 +476,14 @@ describe("enterprise booking review and history", () => {
     "does not preview %s when the directory has only disabled entries",
     async (code) => {
       const policy = { requests: [], decision: "allow" as const };
-      const requests = mockEnterpriseApi(200, null, undefined, undefined, policy, [
-        { code: "CC-DISABLED", name: "Former team", activeFlag: false },
-      ]);
+      const requests = mockEnterpriseApi(
+        200,
+        null,
+        undefined,
+        undefined,
+        policy,
+        [{ code: "CC-DISABLED", name: "Former team", activeFlag: false }],
+      );
       const html = await renderReview(code);
 
       expect(policy.requests).toEqual([]);
@@ -641,6 +657,43 @@ describe("enterprise booking submission", () => {
     expect(chinese).toContain(">企業派車<");
   });
 
+  it("localizes the generated custom placard on submitted readback and preserves customer notes", async () => {
+    const { buildEnterpriseBookingCommand, parseEnterpriseBookingDraft } =
+      loadBookingPage("en")<typeof import("@/lib/enterprise-booking-draft")>(
+        resolve(appRoot, "lib/enterprise-booking-draft.ts"),
+      );
+    const notes = "Meet by the lobby. Ask for 張小姐.";
+    const draft = parseEnterpriseBookingDraft(
+      {
+        notes,
+        placard: "Welcome Guest",
+        date: "2099-01-05",
+        time: "10:00",
+      },
+      "en",
+    );
+    const command = buildEnterpriseBookingCommand(draft);
+    const storedNotes = `${notes} · 需舉牌「Welcome Guest」`;
+    expect(command.notes).toBe(storedNotes);
+    mockEnterpriseApi(200, null, {
+      status: "active",
+      notes: command.notes ?? null,
+    });
+
+    const english = await renderSubmitted("en");
+    expect(english).toContain(`${notes} · Hold a sign reading “Welcome Guest”`);
+    expect(english).not.toContain("需舉牌「Welcome Guest」");
+    expect(await renderSubmitted("zh")).toContain(storedNotes);
+  });
+
+  it.each([
+    ["需舉牌「Guest 「A」」", "Hold a sign reading “Guest 「A」”"],
+    ["Ask for 「需舉牌」 at the desk.", "Ask for 「需舉牌」 at the desk."],
+  ])("renders historical notes in English (%s)", async (notes, displayed) => {
+    mockEnterpriseApi(200, null, { status: "active", notes });
+    expect(await renderSubmitted("en")).toContain(displayed);
+  });
+
   it("localizes the service category when a historical booking has no subtype", async () => {
     mockEnterpriseApi(200, null, {
       status: "active",
@@ -722,14 +775,39 @@ describe("enterprise receipt outcome", () => {
     expect(html).not.toContain("2,180");
   });
 
-  it("shows the actual outcome of a cancelled booking", async () => {
-    mockEnterpriseApi(200, null, { status: "cancelled" });
+  it.each([
+    ["en", "Cancelled trips do not have a receipt.", "Approval rejected"],
+    ["zh", "已取消的行程不提供收據。", "審批遭拒"],
+  ] as const)(
+    "shows a cancelled receipt outcome and only the recorded reason in %s",
+    async (locale, unavailable, rejected) => {
+      const historicalRequests = mockEnterpriseApi(200, null, {
+        status: "cancelled",
+      });
+      const historical = renderToStaticMarkup(await loadReceipt(true, locale));
+      expect(historical).toContain(unavailable);
+      expect(historical).not.toContain(rejected);
+      expect(historical).not.toContain("/download");
+      expect(historicalRequests.map(({ path }) => path)).toEqual([
+        "/api/auth/session",
+        bookingPath,
+      ]);
 
-    const html = renderToStaticMarkup(await loadReceipt());
-
-    expect(html).toContain("Cancelled trips do not have a receipt.");
-    expect(html).not.toContain("Trip completed");
-  });
+      const rejectedRequests = mockEnterpriseApi(200, null, {
+        status: "cancelled",
+        orderStatus: "cancelled",
+        approvalState: "rejected",
+      });
+      const outcome = renderToStaticMarkup(await loadReceipt(true, locale));
+      expect(outcome).toContain(unavailable);
+      expect(outcome).toContain(rejected);
+      expect(outcome).not.toContain("/download");
+      expect(rejectedRequests.map(({ path }) => path)).toEqual([
+        "/api/auth/session",
+        bookingPath,
+      ]);
+    },
+  );
 
   it.each([
     ["en", "no_supply", "No available vehicle"],

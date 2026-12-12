@@ -675,6 +675,27 @@ export function formatBookingNotesWithPlacard(
   return `${cleanNotes} · ${placardText}`;
 }
 
+export function formatBookingNotesForDisplay(
+  storedNotes: string | null | undefined,
+  locale: Locale,
+): string | undefined {
+  const notes = storedNotes?.trim();
+  if (!notes || locale === "zh") return notes;
+
+  // Older records only store the generated placard as a trailing instruction.
+  const match = /^(?:(.*) · )?需舉牌「(.+)」$/s.exec(notes);
+  const userNotes = match?.[1];
+  const placard = match?.[2];
+  if (!placard) return notes;
+
+  const instruction = translate(
+    "submitted.notes.placardInstruction",
+    { placard },
+    locale,
+  );
+  return userNotes ? `${userNotes} · ${instruction}` : instruction;
+}
+
 export function isCustomPlacard(draft: EnterpriseBookingDraftForm): boolean {
   if (!draft.placard || !draft.placard.trim()) {
     return false;

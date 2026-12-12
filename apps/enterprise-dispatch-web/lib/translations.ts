@@ -299,6 +299,7 @@ const en = {
   "submitted.approval.pending": "Awaiting approval",
   "submitted.approval.approved": "Approved",
   "submitted.approval.rejected": "Approval rejected",
+  "submitted.notes.placardInstruction": "Hold a sign reading “{placard}”",
   "submitted.approval.blocked": "Blocked by approval policy",
   "submitted.approval.cancelled_by_re_evaluation":
     "Approval cancelled after reevaluation",
@@ -799,6 +800,8 @@ const en = {
   "receipt.incomplete": "Trip has not been completed",
   "receipt.proofPending": "Awaiting trip proof",
   "receipt.unavailable.cancelled": "Cancelled trips do not have a receipt.",
+  "receipt.unavailable.approvalRejected":
+    "Approval rejected. Cancelled trips do not have a receipt.",
   "receipt.unavailable.incomplete":
     "A receipt can only be issued after the trip is complete.",
   "receipt.unavailable.proofPending":
@@ -1172,6 +1175,7 @@ const zh: Record<TranslationKey, string> = {
   "submitted.approval.pending": "待審批",
   "submitted.approval.approved": "已核准",
   "submitted.approval.rejected": "審批遭拒",
+  "submitted.notes.placardInstruction": "需舉牌「{placard}」",
   "submitted.approval.blocked": "審批政策阻擋",
   "submitted.approval.cancelled_by_re_evaluation": "重新評估後取消審批",
   "submitted.summary.estimatedResult": "等待主管審批後建立 booking detail",
@@ -1619,6 +1623,7 @@ const zh: Record<TranslationKey, string> = {
   "receipt.incomplete": "行程尚未完成",
   "receipt.proofPending": "等待行程憑證",
   "receipt.unavailable.cancelled": "已取消的行程不提供收據。",
+  "receipt.unavailable.approvalRejected": "審批遭拒。已取消的行程不提供收據。",
   "receipt.unavailable.incomplete": "行程完成後才能開立收據。",
   "receipt.unavailable.proofPending": "須補齊所需的行程憑證，才能開立收據。",
   "receipt.backHistory": "返回歷史",

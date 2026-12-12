@@ -82,7 +82,10 @@ export default async function ReceiptPage({
     unavailableExplanation = "receipt.banner.body";
   } else if (booking.status === "cancelled") {
     tripOutcome = "status.order.cancelled";
-    unavailableExplanation = "receipt.unavailable.cancelled";
+    unavailableExplanation =
+      booking.approvalState === "rejected"
+        ? "receipt.unavailable.approvalRejected"
+        : "receipt.unavailable.cancelled";
   } else if (booking.orderStatus === "proof_pending") {
     tripOutcome = "receipt.proofPending";
     unavailableExplanation = "receipt.unavailable.proofPending";

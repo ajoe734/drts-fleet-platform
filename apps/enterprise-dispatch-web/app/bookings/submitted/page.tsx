@@ -15,6 +15,7 @@ import {
   getEnterpriseDispatchTenantClient,
   type EnterpriseBookingFetchErrorState,
 } from "../../../lib/api-client";
+import { formatBookingNotesForDisplay } from "../../../lib/enterprise-booking-draft";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,
@@ -114,7 +115,8 @@ export default async function SubmittedBookingPage({
     ? (booking.onsiteContact?.phone ?? booking.passenger.phone ?? "—")
     : "—";
   const costCenterSummary = booking?.costCenter?.trim() || "—";
-  const notesSummary = booking?.notes?.trim() || "—";
+  const notesSummary =
+    formatBookingNotesForDisplay(booking?.notes, locale) || "—";
 
   const effectiveBookingId = booking?.bookingId ?? requestedBookingId;
   const refreshHref = effectiveBookingId
