@@ -455,6 +455,9 @@ describe.skipIf(!connectionString)(
           return armed;
         },
       );
+      const armedSession = await repository.findSessionById(session.sid);
+      if (!armedSession)
+        throw new Error("Missing armed transaction test session");
       return {
         intentId,
         taskRef,
@@ -462,6 +465,7 @@ describe.skipIf(!connectionString)(
         proposalRef,
         confirmationId,
         callerEvidence,
+        armedSession,
       };
     }
 
@@ -495,9 +499,10 @@ describe.skipIf(!connectionString)(
           turnId: "turn_1",
           leaseEpoch: 1,
           ...proposal.callerEvidence,
-          inputEpoch: 1,
-          lastProcessedInputSequence: 1,
-          sessionVersion: 1,
+          inputEpoch: proposal.armedSession.inputEpoch,
+          lastProcessedInputSequence:
+            proposal.armedSession.lastAppliedControlSequence,
+          sessionVersion: proposal.armedSession.sessionVersion,
         } as never,
         authorizedOrderIds: [] as string[],
         verifiedCallScope: {
