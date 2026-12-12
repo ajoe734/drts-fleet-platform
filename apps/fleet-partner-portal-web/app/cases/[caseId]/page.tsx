@@ -313,12 +313,20 @@ export default async function FleetCaseDetailPage({
   const isClosed = c.status === "closed";
   const isPlatform = c.responsibility === "platform";
   const isUnattributed = c.responsibility === "unattributed";
-  // An unattributed case shows its own honest localized label; the existing
-  // platform/fleet/shared values keep their wire code display.
-  const responsibilityLabel = isUnattributed
-    ? t("case.responsibility.unattributed", locale)
-    : c.responsibility;
+  const responsibilityLabel = formatFleetCodeLabel(
+    locale,
+    "case.responsibility",
+    c.responsibility,
+  );
   const status = isClosed ? "closed" : c.status;
+  const slaLabel = t(
+    c.slaBreach === null
+      ? "case.sla.unknown"
+      : c.slaBreach
+        ? "case.sla.breached"
+        : "case.sla.on_track",
+    locale,
+  );
 
   return (
     <>
@@ -365,11 +373,7 @@ export default async function FleetCaseDetailPage({
               tone={isClosed ? "neutral" : (c.slaTone as any)}
               dot
             >
-              {isClosed
-                ? t("case.status.closed", locale)
-                : c.slaBreach === null
-                  ? t("case.sla.unknown", locale)
-                  : c.slaLabel}
+              {isClosed ? t("case.status.closed", locale) : slaLabel}
             </CanvasPill>
             <CanvasPill theme={theme} tone="danger">
               {formatFleetCodeLabel(locale, "case.severity", c.severity)}
@@ -533,12 +537,7 @@ export default async function FleetCaseDetailPage({
                   },
                   {
                     k: t("case.detail.field.slaStatus", locale),
-                    v:
-                      c.slaBreach === null
-                        ? t("case.sla.unknown", locale)
-                        : c.slaBreachedAt
-                          ? t("case.sla.breached", locale)
-                          : t("case.sla.on_track", locale),
+                    v: slaLabel,
                     mono: true,
                   },
                   {

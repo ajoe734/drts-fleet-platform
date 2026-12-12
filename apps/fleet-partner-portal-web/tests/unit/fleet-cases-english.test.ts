@@ -510,6 +510,39 @@ describe("case detail page switches locale via the real page + t()", () => {
       expect(text).not.toContain(t("case.status.under_investigation", other));
     },
   );
+
+  it.each([
+    ["en", false, "On track", "on track", "success", "Fleet"],
+    ["zh", true, "已逾時", "SLA breached", "danger", "車行"],
+  ] as const)(
+    "%s locale renders the API SLA state and responsibility in the detail header",
+    async (locale, slaBreach, slaText, slaLabel, slaTone, responsibility) => {
+      localeCookieValue = locale;
+      const slaBreachedAt = slaBreach ? "2026-12-11T00:00:00Z" : null;
+      caseDetailFixture.caseDetail = liveCase({
+        slaBreach,
+        slaBreachedAt,
+        slaLabel,
+        slaTone,
+      });
+      const tree = await FleetCaseDetailPage({
+        params: Promise.resolve({ caseId: "case-2026-0042" }),
+      });
+      const header = React.Children.toArray(tree.props.children).find(
+        (node) =>
+          isValidElement<{ subtitle?: string }>(node) &&
+          node.props.subtitle?.includes("late pickup"),
+      );
+      if (!isValidElement<{ title: React.ReactNode }>(header)) {
+        throw new Error("Case detail header is missing");
+      }
+      const title = textOf(header.props.title);
+      expect(title).toContain(slaText);
+      expect(title).toContain(
+        `${t("case.responsibility.pillPrefix", locale)} ${responsibility}`,
+      );
+    },
+  );
 });
 
 // case-reply-composer.tsx is a "use client" component with hooks (useState/
@@ -787,9 +820,13 @@ describe("case-reply-composer maps a real submit-failure error.code to a bilingu
   // (e.g. the browser's TypeError("Failed to fetch")) whose message is raw,
   // unlocalized runtime text, not something meant for display.
   it.each(["en", "zh"] as const)(
-    "%s locale shows the bilingual network-error message (not the raw fetch rejection text) when the transport itself fails",
+    "%s locale shows the localized transport error and retries with the same reply and idempotency key",
     async (locale) => {
-      global.fetch = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      const fetchReply = vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockResolvedValueOnce(new Response(null, { status: 201 }));
+      global.fetch = fetchReply;
       const draft = await submitDraft(locale);
       expect(
         await screen.findByText(t("cases.reply.networkError", locale)),
@@ -802,6 +839,37 @@ describe("case-reply-composer maps a real submit-failure error.code to a bilingu
       if (locale === "en") {
         expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
       }
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: t("cases.reply.retrySubmit", locale),
+        }),
+      );
+      expect(
+        await screen.findByText(t("cases.reply.sentTitle", locale)),
+      ).toBeTruthy();
+      expect(fetchReply).toHaveBeenCalledTimes(2);
+      const [firstCall, retryCall] = fetchReply.mock.calls;
+      if (!firstCall || !retryCall) {
+        throw new Error("Expected an initial reply request and its retry");
+      }
+      const [firstUrl, firstRequest] = firstCall;
+      const [retryUrl, retryRequest] = retryCall;
+      expect(firstUrl).toBe(
+        "/control-plane-proxy/fleet-partner/cases/case-2026-0042/reply",
+      );
+      expect(firstRequest?.method).toBe("POST");
+      expect(typeof firstRequest?.body).toBe("string");
+      const firstPayload = JSON.parse(String(firstRequest?.body));
+      const firstKey = new Headers(firstRequest?.headers).get("idempotency-key");
+      expect(firstPayload.content).toBe(draft);
+      expect(firstKey).toBeTruthy();
+      expect(firstPayload.idempotencyKey).toBe(firstKey);
+      expect(retryUrl).toBe(firstUrl);
+      expect(retryRequest?.method).toBe("POST");
+      expect(retryRequest?.body).toBe(firstRequest?.body);
+      expect(new Headers(retryRequest?.headers).get("idempotency-key")).toBe(
+        firstKey,
+      );
     },
   );
 });
