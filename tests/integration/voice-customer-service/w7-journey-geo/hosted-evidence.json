@@ -1069,7 +1069,30 @@
       "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
       "tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts",
       "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
-    ]
+    ],
+    "integration_job_id": 150528214949,
+    "integration_job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949",
+    "integration_observation": {
+      "observed_at": "2026-12-12T07:22:35Z",
+      "run_id": 48938757006,
+      "head_sha": "1b23a6a3b33569e532735b2260dd6f16040c997f",
+      "integration": {
+        "id": 150528214949,
+        "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949",
+        "status": "queued",
+        "conclusion": null,
+        "runner_id": 0,
+        "run_attempt": 1,
+        "started_at": "2026-12-12T06:28:58Z",
+        "steps": []
+      },
+      "r03_artifacts": [],
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48938757006/integration-observation-2026-12-12T072235Z.json",
+        "size_bytes": 454,
+        "sha256": "2ae7849da16a32bd1ea9b8623879bf36430d7a339f0a5862589265b7bb892aeb"
+      }
+    }
   },
   "cancellation_repair_dispatch": {
     "run_id": 48943873231,
@@ -1162,6 +1185,29 @@
       }
     },
     "purpose": "Independently rerun the unchanged W7 v2 assertions and all R03 suites at the composed cancellation and recording producer candidates.",
-    "credit_boundary": "Immutable composition. Requires final hosted reporter and independent reads. Exact owner candidate review, normal CI, and dev merge are separate lifecycle gates."
+    "credit_boundary": "Immutable composition. Requires final hosted reporter and independent reads. Exact owner candidate review, normal CI, and dev merge are separate lifecycle gates.",
+    "integration_job_id": 150542013438,
+    "integration_job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150542013438",
+    "integration_observation": {
+      "observed_at": "2026-12-12T07:22:35Z",
+      "run_id": 48943873231,
+      "head_sha": "cf79d75ae8da4023de5c40d2f21884ff679cdf1f",
+      "integration": {
+        "id": 150542013438,
+        "html_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150542013438",
+        "status": "queued",
+        "conclusion": null,
+        "runner_id": 0,
+        "run_attempt": 1,
+        "started_at": "2026-12-12T07:16:34Z",
+        "steps": []
+      },
+      "r03_artifacts": [],
+      "raw_observation": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48943873231/integration-observation-2026-12-12T072235Z.json",
+        "size_bytes": 454,
+        "sha256": "827b5fb7a8df7833f6d12e586941ee7b6452a4f482a6fdb2c6e90a38b7fb7ae3"
+      }
+    }
   }
 }

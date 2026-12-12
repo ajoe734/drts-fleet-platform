@@ -157,14 +157,16 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
 
 - 舊版診斷 [run 48938757006](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006)
   固定 checkout `1b23a6a3b33569e532735b2260dd6f16040c997f`，產品與 workflow 沿用
-  48926234209，涵蓋當時全部三個 R03 suites。07:05 UTC 時 [integration job 150528214949](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949)
+  48926234209，涵蓋當時全部三個 R03 suites。07:22 UTC 時 [integration job 150528214949](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006/job/150528214949)
   仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或新版逐案讀回。
 - 修正版 [run 48943873231](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231)
   固定 checkout `cf79d75ae8da4023de5c40d2f21884ff679cdf1f`，包含 #3829 修正與
   [#3828](https://github.com/ajoe734/drts-fleet-platform/pull/3828) `7379caa656ab750317a079798c493b207b7efbb1`
   的錄音綁定 producer。W7 測試與兩份 harness 內容一致，原 workflow 檔案一致，
   glob 涵蓋當時全部四個 R03 suites，另含已進 `dev` 的 `r03-pr3667-reland`。
-  07:05 UTC 時 candidate、Repo classification 通過，changes 仍排隊，integration job 尚未建立。
+  candidate、Repo classification、changes 均已通過。07:22 UTC 時
+  [integration job 150542013438](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150542013438)
+  仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或逐案讀回。
   兩次讀回狀態及來源 SHA-256 載於 ledger；正常 #3817 CI 與合併仍須獨立紀錄。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
