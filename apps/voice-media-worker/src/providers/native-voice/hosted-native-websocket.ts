@@ -1,5 +1,9 @@
 import type { NativeVoiceTransportFactory } from "./duplex-transport";
 import {
+  createNativeProviderProjection,
+  type NativeProviderObservation,
+} from "./native-provider-observation";
+import {
   FramedNetworkTransport,
   authorizedBearerHeader,
   resolveNodeWebSocketConstructor,
@@ -29,6 +33,42 @@ export interface HostedNativeVoiceAccess {
  * this hosted-specific name keep working unchanged; the real socket
  * constructor contract now lives in `./native-network-transport`. */
 export type HostedSocketConstructor = NetworkTransportSocketConstructor;
+
+type Observer = (event: NativeProviderObservation) => void;
+const observers = new Map<symbol, Observer>();
+
+/** Subscribe before starting the hosted run. Only new connections in this
+ * process are observed. Unsubscribe also detaches from existing connections. */
+export function subscribeNativeProviderObservation(
+  observer: Observer,
+): () => void {
+  const key = Symbol();
+  observers.set(key, observer);
+  return () => {
+    observers.delete(key);
+  };
+}
+
+function observeConnection(provider: HostedNativeVoiceTarget["provider"]) {
+  if (!observers.size) return undefined;
+  // Keep subscription keys only, so stopping releases the listener even
+  // while an old socket is open. Later subscribers cannot inherit its calls.
+  const subscriptions = [...observers.keys()];
+  const project = createNativeProviderProjection(provider, (event) => {
+    for (const key of subscriptions) {
+      const observer = observers.get(key);
+      if (!observer) continue;
+      try {
+        void Promise.resolve(observer(event)).catch(() => undefined);
+      } catch {
+        // An observer cannot fail a call or prevent delivery to its peers.
+      }
+    }
+  });
+  return (...args: Parameters<typeof project>) => {
+    if (subscriptions.some((key) => observers.has(key))) project(...args);
+  };
+}
 
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\s\S])/;
 const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9](?![\s\S])/;
@@ -122,9 +162,8 @@ export function createHostedNativeVoiceTransportFactory(
         socket,
         expiresAt,
         signal,
-        vertexModel
-          ? (data) => validVertexSetup(data, vertexModel)
-          : undefined,
+        vertexModel ? (data) => validVertexSetup(data, vertexModel) : undefined,
+        observeConnection(pinned.provider),
       );
     } catch {
       try {
