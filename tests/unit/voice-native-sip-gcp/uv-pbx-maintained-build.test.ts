@@ -23,7 +23,7 @@ function checksums(manifest: string) {
     .map((line) => {
       const hash = line.slice(0, 64);
       const name = line.slice(66);
-      if (!/^[a-f0-9]{64}  /.test(line) || !name) {
+      if (!/^[a-f0-9]{64} {2}/.test(line) || !name) {
         throw new Error(`Invalid checksum entry in ${manifest}`);
       }
       return { hash, name };
