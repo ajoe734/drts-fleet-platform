@@ -4,13 +4,28 @@
 
 `seedVoiceAudioRun(run, syntheticRecording?)` verifies the database name before writing. It seeds a synthetic tenant, brand, resource scope, line, route profile, service area, products and one driver/vehicle pair. Use the returned identifiers to configure the isolated API and worker. Ordinary taxi order ownership derives from the voice resource scope and succeeded receipt. Its order `tenantId` can be null. The optional recording policy accepts synthetic disclosure inputs and is scoped to this run's line.
 
-`bindVoiceAudioReadback(run, fixture)` exposes `createdBooking`, `handoff` and `requireScopeDenied`. Use stable references from the real API or worker events. A booking read checks the proposal, consumed confirmation, action receipt, order version, service area, dispatch work, and the job–assignment–driver task linkage. `expectOffer: true` requires completed dispatch work and an active offer paired with a pending driver task for the isolated supply. Call `handoff` for the queued, connecting and acknowledged states with the observed lease and ACK version. Acknowledge only after observing the formal media ACK. Each read uses a repeatable-read, read-only transaction.
+`bindVoiceAudioReadback(run, fixture)` exposes `createdBooking`, `handoff` and `requireScopeDenied`. Use stable references from the real API or worker events. A booking read checks the proposal, consumed confirmation, action receipt, order version, service area, dispatch work, and the job–assignment–driver task linkage. `expectOffer: true` requires completed dispatch work and an active offer paired with a pending driver task for the isolated supply. Each read uses a repeatable-read, read-only transaction.
+
+## PBX handoff
+
+Call `handoff({ sessionId, handoffId, initialLease, lease, phase, mediaAckVersion })` with the original lease and the lease observed at each step. The two `connecting` reads span the transfer of ownership. The verifier checks both stored statuses and uses the API's `resolvePublicHandoffStatus` for the public result.
+
+| Observation                   | Input phase    | Owner and lease      | Stored queue / handoff    | Public status |
+| ----------------------------- | -------------- | -------------------- | ------------------------- | ------------- |
+| Waiting                       | `queued`       | AI, original         | `queued` / `queued`       | `queued`      |
+| Takeover                      | `connecting`   | Coordinator, rebound | `bridging` / `connecting` | `connecting`  |
+| Bridge complete, no media ACK | `connecting`   | Human, rebound + 1   | `connected` / `connected` | `connecting`  |
+| Media ACK committed           | `acknowledged` | Human, same lease    | `connected` / `connected` | `connected`   |
+
+Both ACK fields must be absent before acknowledgement. Supply the observed positive `mediaAckVersion` for the final read. The verifier requires the matching stored version, timestamp and human conversation mode.
 
 ## Hangup and replay
 
 Call `createdBooking` before closure and pass the resulting snapshot to `assertHangupReplay(before, closed, after)` alongside two separate post-close snapshots. When the recorder prerequisite ran, pass its returned `recordingWorkId` on all three reads. Only that completed work item with the matching call-based key is exempt from the count of close jobs.
 
 Send a single explicit `close` command through `VoiceSessionService.closeSessionWithFinalizeRecording`. Pass the same command to both post-close reads as `createdBooking({ ...input, close })`. Read once after the first commit, then resend the command and recover the original receipt before the second read. The probe binds the carrier leg, provider, source event ID, sequence, payload and timestamp to one session close. It requires one corresponding `finalize_recording:ai:<sessionId>` job with the same session, call, brand, order, recording and close time. Both database row IDs, session version, receipt and dispatch graph must survive replay. The receipt includes the hangup identities in `bookingReadbackSha256`. Keep payloads and raw identifiers out of logs.
+
+Each post-close read rejects `failed` and `dead_letter` even when the work ID and payload match. The job may be `pending`, `leased` or `completed` as a worker picks it up and finishes it. Replay compares the stable identifiers. The isolated fixture checks enqueue and deduplication without running a recorder after hangup.
 
 ## Checks
 
@@ -38,6 +53,6 @@ The component probe calls the production API's tool gateway, admission and hando
 | `receipt_dispatch_handoff`     | Consumed confirmation correlates to one receipt, order, job, offer and task. Queued, connecting and ACKed handoff readbacks track the lease and owner. | Early confirmation and media ACK are refused. Confirmation replay preserves the order. Repeated close is deduplicated, a closed session refuses a new confirm and an authorized receipt lookup returns the original IDs. | Hosted receipt pending. Offline row tests reject missing, duplicate, misbound and replaced closure records and changes to the business snapshot. |
 | `same_sha_review_ci_dev_merge` | Candidate SHA, reviewer SHA, CI head and PR head agree. The bus records the `dev` merge separately.                                                    | Reject mismatched evidence.                                                                                                                                                                                              | Candidate lifecycle.                                                                                                                             |
 
-The repair check passed 41 module cases and 30 existing confirmation, handoff, dispatch, savepoint and recording context cases. The worker skipped the single hosted case. The local checks cover the module type configuration. The earlier root typecheck exhausted its heap and timed out on retry.
+The repair check passed 58 module cases and 30 existing confirmation, handoff, dispatch, savepoint and recording context cases. The worker skipped the single hosted case. The offline handoff tests supply PG rows to the production repositories and cover invalid ownership, leases, scope, agent, bridge state and ACK evidence. The local checks cover the module type configuration. The earlier root typecheck exhausted its heap and timed out on retry.
 
 The fixture uses the W7 journey and handoff probes as references ([#3817](https://github.com/ajoe734/drts-fleet-platform/pull/3817), [#3820](https://github.com/ajoe734/drts-fleet-platform/pull/3820)) and the R03 confirmation transaction test. The synthetic playback exercise leaves caller-leg utterance provenance to [#3818](https://github.com/ajoe734/drts-fleet-platform/pull/3818) and the composed runtime.
