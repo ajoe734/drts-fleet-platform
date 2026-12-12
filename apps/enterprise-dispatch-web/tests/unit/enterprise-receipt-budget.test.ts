@@ -62,7 +62,10 @@ function mockEnterpriseApi(
   remaining: number | null = 524675,
   booking?: Partial<
     Pick<BookingRecord, "status" | "tenantId" | "orderStatus" | "approvalState">
-  > & { responseStatus?: number },
+  > & {
+    responseStatus?: number;
+    businessDispatchSubtype?: BookingRecord["businessDispatchSubtype"] | null;
+  },
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -108,7 +111,10 @@ function mockEnterpriseApi(
         orderStatus: booking.orderStatus,
         approvalState: booking.approvalState,
         serviceBucket: "business_dispatch",
-        businessDispatchSubtype: "enterprise_dispatch",
+        businessDispatchSubtype:
+          booking.businessDispatchSubtype === undefined
+            ? "enterprise_dispatch"
+            : booking.businessDispatchSubtype,
         pickup: { address: "Engineering office" },
         dropoff: { address: "Taipei Main Station" },
         passenger: { name: "Test passenger" },
@@ -318,8 +324,21 @@ describe("enterprise booking submission", () => {
 
     expect(english).toContain(">Accepted<");
     expect(english).toContain(">Awaiting approval<");
+    expect(english).toContain(">Enterprise Dispatch<");
+    expect(english).not.toContain(">enterprise_dispatch<");
     expect(chinese).toContain(">已受理<");
     expect(chinese).toContain(">待審批<");
+    expect(chinese).toContain(">企業派車<");
+  });
+
+  it("localizes the service category when a historical booking has no subtype", async () => {
+    mockEnterpriseApi(200, null, {
+      status: "active",
+      businessDispatchSubtype: null,
+    });
+
+    expect(await renderSubmitted("en")).toContain(">Business dispatch<");
+    expect(await renderSubmitted("zh")).toContain(">商務派車<");
   });
 
   it("offers a refresh when the readback is unavailable without inferring approval", async () => {

@@ -102,8 +102,8 @@ export default async function SubmittedBookingPage({
   const approvalLabel = approvalState
     ? tr(`submitted.approval.${approvalState}`)
     : "—";
-  const canonicalSource =
-    booking?.businessDispatchSubtype ?? booking?.serviceBucket ?? "—";
+  const serviceType =
+    booking?.businessDispatchSubtype ?? booking?.serviceBucket;
   const passengerSummary = booking
     ? `${booking.passenger.name} · ${booking.bookedBy?.name ?? booking.passenger.name}`
     : "—";
@@ -199,8 +199,7 @@ export default async function SubmittedBookingPage({
           <ERow
             t={t}
             k={tr("submitted.summary.source")}
-            v={canonicalSource}
-            mono={Boolean(booking)}
+            v={serviceType ? tr(`submitted.service.${serviceType}`) : "—"}
           />
           <ERow t={t} k={tr("review.card.summary")} v={passengerSummary} />
           <ERow
