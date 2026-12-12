@@ -4506,6 +4506,11 @@ export class OwnedMobilityService
   async createVoiceOrder(
     order: OwnedOrderRecord,
     context: string,
+    executor: OwnedMobilityQueryExecutor,
+  ): Promise<DeferredVoiceOrderProjection>;
+  async createVoiceOrder(
+    order: OwnedOrderRecord,
+    context: string,
     executor: OwnedMobilityQueryExecutor | undefined,
   ): Promise<OwnedOrderRecord | DeferredVoiceOrderProjection>;
   async createVoiceOrder(
@@ -4599,6 +4604,12 @@ export class OwnedMobilityService
     prepare: VoiceOrderMutationPreparer<TResult>,
     executor?: undefined,
   ): Promise<TResult>;
+  async commitVoiceOrderMutation<TResult>(
+    orderId: string,
+    context: string,
+    prepare: VoiceOrderMutationPreparer<TResult>,
+    executor: OwnedMobilityQueryExecutor,
+  ): Promise<DeferredVoiceOrderProjection & { result: TResult }>;
   async commitVoiceOrderMutation<TResult>(
     orderId: string,
     context: string,

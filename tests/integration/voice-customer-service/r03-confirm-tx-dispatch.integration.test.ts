@@ -147,6 +147,7 @@ describe.skipIf(!connectionString)(
     let fault:
       | { matches: (sql: string) => boolean; after?: boolean }
       | undefined;
+    let attemptedOrderId: string | undefined;
 
     const database = {
       isEnabled: () => true,
@@ -157,6 +158,9 @@ describe.skipIf(!connectionString)(
           get(target, prop) {
             if (prop === "query") {
               return async (sql: string, values?: unknown[]) => {
+                if (sql.includes("INSERT INTO ops.phase1_owned_orders")) {
+                  attemptedOrderId = String(values?.[0]);
+                }
                 const injected = fault?.matches(sql) ? fault : undefined;
                 if (injected) fault = undefined;
                 if (injected && !injected.after) {
@@ -274,6 +278,7 @@ describe.skipIf(!connectionString)(
     );
 
     beforeEach(async () => {
+      attemptedOrderId = undefined;
       databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
       created = false;
       await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -618,6 +623,7 @@ describe.skipIf(!connectionString)(
     });
 
     it("(b) a fault after the call_resource_link insert rolls back the whole attempt -- no orphan order/link/receipt, confirmation stays awaiting_answer, and the retry commits exactly once", async () => {
+      const beforeOrders = service.listOrders();
       const session = await seedSession();
       const proposal = await seedProposal(
         session,
@@ -643,6 +649,9 @@ describe.skipIf(!connectionString)(
       expect(afterFault.orders).toBe(0);
       expect(afterFault.links).toBe(0);
       expect(afterFault.receipts).toBe(0);
+      expect(attemptedOrderId).toBeDefined();
+      expect(service.listOrders()).toEqual(beforeOrders);
+      expect(() => service.getOrder(attemptedOrderId!)).toThrow();
 
       const confirmationState = await pool.query<{ state: string }>(
         "SELECT state FROM voice.confirmation WHERE intent_id = $1",
@@ -662,9 +671,16 @@ describe.skipIf(!connectionString)(
       expect(afterRetry.orders).toBe(1);
       expect(afterRetry.links).toBe(1);
       expect(afterRetry.receipts).toBe(1);
+      expect(
+        service.getOrder(String(retry.data.booking_ref)).aggregateVersion,
+      ).toBe(1);
+      expect(
+        service.listOrders().filter((order) => order.callId === session.callId),
+      ).toHaveLength(1);
     });
 
     it("(b) a fault on the outer COMMIT rolls back the whole attempt the same way", async () => {
+      const beforeOrders = service.listOrders();
       const session = await seedSession();
       const proposal = await seedProposal(
         session,
@@ -690,6 +706,9 @@ describe.skipIf(!connectionString)(
       expect(afterFault.orders).toBe(0);
       expect(afterFault.links).toBe(0);
       expect(afterFault.receipts).toBe(0);
+      expect(attemptedOrderId).toBeDefined();
+      expect(service.listOrders()).toEqual(beforeOrders);
+      expect(() => service.getOrder(attemptedOrderId!)).toThrow();
 
       const retry = await ports.executeToolCall(
         {
@@ -701,6 +720,112 @@ describe.skipIf(!connectionString)(
       expect(retry.outcome).toBe("ok");
       const afterRetry = await counts(proposal.intentId);
       expect(afterRetry.orders).toBe(1);
+      expect(
+        service.getOrder(String(retry.data.booking_ref)).aggregateVersion,
+      ).toBe(1);
+      expect(
+        service.listOrders().filter((order) => order.callId === session.callId),
+      ).toHaveLength(1);
+    });
+
+    it("(d) a link fault after change_booking updates the order rolls back DB and synchronous projections to v1; retry publishes v2", async () => {
+      const setupSession = await seedSession();
+      const createProposal = await seedProposal(
+        setupSession,
+        "create_booking",
+        createPayload(),
+      );
+      const created = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: createProposal.proposalRef,
+            decision: "confirm",
+          },
+        },
+        makeCtx(setupSession, "r03_change_rollback_setup"),
+      );
+      expect(created.outcome).toBe("ok");
+      const orderId = String(created.data.booking_ref);
+      const beforeOrder = service.getOrder(orderId);
+      expect(beforeOrder.aggregateVersion).toBe(1);
+
+      const changeSession = await seedSession(setupSession);
+      const changeProposal = await seedProposal(
+        changeSession,
+        "change_booking",
+        {
+          bookingRef: orderId,
+          expectedAggregateVersion: 1,
+          changes: { passenger_instructions: "請在側門等候" },
+        },
+      );
+      fault = {
+        matches: (sql) => sql.includes("INSERT INTO voice.call_resource_link"),
+        after: true,
+      };
+      await expect(
+        ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: changeProposal.proposalRef,
+              decision: "confirm",
+            },
+          },
+          makeCtx(changeSession, "r03_change_rollback_fault"),
+        ),
+      ).rejects.toThrow("injected response loss after write");
+      fault = undefined;
+
+      const rolledBack = await pool.query<{
+        aggregate_version: number;
+        record: { notes: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [orderId],
+      );
+      expect(rolledBack.rows[0]!.aggregate_version).toBe(1);
+      expect(rolledBack.rows[0]!.record.notes).toBe(beforeOrder.notes);
+      expect(service.getOrder(orderId)).toEqual(beforeOrder);
+      expect(
+        service.listOrders().find((order) => order.orderId === orderId),
+      ).toEqual(beforeOrder);
+      expect((await counts(changeProposal.intentId)).links).toBe(0);
+      const confirmationState = await pool.query<{ state: string }>(
+        "SELECT state FROM voice.confirmation WHERE intent_id = $1",
+        [changeProposal.intentId],
+      );
+      expect(confirmationState.rows[0]!.state).toBe("awaiting_answer");
+
+      const retry = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: changeProposal.proposalRef,
+            decision: "confirm",
+          },
+        },
+        makeCtx(changeSession, "r03_change_rollback_retry"),
+      );
+      expect(retry.outcome).toBe("ok");
+      const committed = await pool.query<{
+        aggregate_version: number;
+        record: { notes: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [orderId],
+      );
+      expect(committed.rows[0]!.aggregate_version).toBe(2);
+      expect(committed.rows[0]!.record.notes).toBe("請在側門等候");
+      expect(service.getOrder(orderId)).toMatchObject({
+        aggregateVersion: 2,
+        notes: "請在側門等候",
+      });
+      expect(
+        service.listOrders().filter((order) => order.orderId === orderId),
+      ).toHaveLength(1);
+      expect((await counts(changeProposal.intentId)).links).toBe(1);
     });
 
     it("(d)/(e) change_booking and cancel_booking commit their intent/link atomically with the mutation; a stale confirmed version is rejected instead of crashing", async () => {
