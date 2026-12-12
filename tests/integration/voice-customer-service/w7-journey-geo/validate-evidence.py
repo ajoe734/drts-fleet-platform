@@ -34,6 +34,7 @@ def main():
     parser.add_argument("--expected-files", type=Path)
     parser.add_argument("--readbacks", type=Path)
     parser.add_argument("--checkout-sha")
+    parser.add_argument("--github-sha", help="Expected GITHUB_SHA when it differs from the checkout")
     parser.add_argument("--run-id")
     parser.add_argument("--source-ref", help="Validate a preserved historical checkout, without credit to current probes")
     args = parser.parse_args()
@@ -70,14 +71,18 @@ def main():
     require(linked == set(titles), "Unindexed probes")
     print(f"Index valid: 37 exact specification rows, {len(titles)} exact probe titles; no hosted credit from this check.")
     hosted_args = [args.results, args.readbacks, args.checkout_sha, args.run_id, args.expected_files]
-    if not any(hosted_args):
+    if not any(hosted_args) and not args.github_sha:
         return
     require(all(hosted_args), "Supply --results, --readbacks, --checkout-sha, --run-id and --expected-files together")
     require(re.fullmatch(r"[0-9a-f]{40}", args.checkout_sha), "Expected full checkout SHA")
+    github_sha = args.github_sha or args.checkout_sha
+    require(re.fullmatch(r"[0-9a-f]{40}", github_sha), "Expected full GITHUB_SHA")
     require(not args.source_ref or args.source_ref == args.checkout_sha, "Historical source and checkout must match")
     report = json.loads(args.results.read_text())
     back = json.loads(args.readbacks.read_text())
+    require(back["taskId"] == index["task_id"], "Readback task mismatch")
     require(back["sourceSha"] == args.checkout_sha, "Readback checkout mismatch")
+    require(back["workflowSha"] == github_sha, "Readback GITHUB_SHA mismatch")
     require(str(back["runId"]) == args.run_id, "Readback run mismatch")
     require(back["fullJourneyAcceptance"] is False and back["syntheticGeoProvider"] is True, "Boundary labels missing")
     # Earlier compositions cannot validate current source. Historical mode reads

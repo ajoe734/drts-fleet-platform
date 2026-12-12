@@ -107,6 +107,8 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 `--source-ref` 與 `--checkout-sha` 同時改為 `238af5a94f4543cd47a35cffa144adfede414033`，
 `--run-id 48926234209`。預期 exit 1，22 個通過的 probes 均有獨立讀回。
 驗證後續 checkout 的最新測試檔時，省略 `--source-ref`。
+驗證器同時核對 artifact 內的 task ID、run ID、實際 checkout SHA 及 `GITHUB_SHA`。
+以上 `workflow_dispatch` 的兩個 SHA 相同。若不同，用 `--github-sha` 指定經核對的事件 SHA。
 
 ## 驗收與未解 finding
 
@@ -151,6 +153,15 @@ SQL 錯誤封裝、正式持久化補償追蹤與跨產品可售性仍為驗收�
 修正須相容既有 `collecting` 資料、保持真實的已受理／已提交投影，並按正式 schema 校準
 測試中對 `drafting` 的字面假設。產品映射超出 W7 write scopes。
 
+[PR #3836](https://github.com/ajoe734/drts-fleet-platform/pull/3836) 候選
+`ee817450dd02ebb04a0cd61c69f150ce7bfa9c45` 讓新建單 task 明寫 `drafting`，並排除
+沒有 receipt 的既有 `collecting`、`drafting`、`qualified` 投影。此為原始碼核對，
+需用下方 hosted 對照驗證正式 schema 中的 public status、回滾與重試。
+
+跨產品可售性與正式 preflight 由 `VOICE-W7-REBOOK-PREFLIGHT-20261212` 負責，
+部分成功追蹤由 `VOICE-W7-REBOOK-FOLLOWUP-20261212` 負責，擴充 PostGIS 回歸由
+`VOICE-W7-REBOOK-PG-20261212` 負責。這些驗收仍列於原 B11 案例邊界。
+
 ### 取消未推進訂單版本
 
 最小重現走正式確認：建一筆可取消訂單 v1、以 v1 預覽並確認取消，再按
@@ -185,6 +196,30 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
   [integration job 150542013438](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150542013438)
   仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或逐案讀回。
   兩次讀回狀態及來源 SHA-256 載於 ledger；正常 #3817 CI 與合併仍須獨立紀錄。
+
+### #3836 hosted 對照
+
+Supervisor 已派送 [run 48948495975](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48948495975)，
+固定 checkout `de803ca812e01af0470de8712a0fa2448bdf81d2` 直接接在 `cf79d75ae8da4023de5c40d2f21884ff679cdf1f`。
+`git diff --name-status` 只列 `voice-booking.repository.ts` 及 `operation-receipt.test.ts`，
+兩檔與 #3836 候選逐 byte 相同。四個 R03 suites、workflow、兩份 harness 和 86 案規格皆逐 byte 相同。
+四個收件路徑與檔案 SHA-256 見 ledger 的 `rebook_receipt_repair_dispatch`。
+
+07:53 UTC 的 GitHub 讀回中，48943873231 的 integration job 150542013438 仍排隊等待 runner。
+48948495975 的 candidate job 150549890049 已成功，classification 150549890368 與 changes
+150551350248 正等 runner，integration job 尚未建立。兩組均無 R03 artifact 或測試退出碼。
+
+待讀回時，以 48943873231 分辨原取消 v2 與舊 receipt 投影，再以 48948495975 核對下列原斷言。
+
+- L06／B04／C12：獨立讀回 14:00 單取消後的 SQL／JSON v2、09:00 單整列不變、兩筆
+  原建單收據不變，以及獨立取消 intent／operation 成功。
+- B11 正向：同產品 preview 保留原單；分開確認後，兩個 operation 分別 succeeded，舊單
+  保持 cancelled v2，新單有不同 booking ref，兩筆建單收據共存。
+- B11 故障：注入 transport error 後，舊取消維持 succeeded，重訂投影為 null，公開
+  `get_operation_status` 為 `drafting` 且 `resource_ref=null`。獨立查詢確認重訂 order、link、
+  receipt 及與 receipt 相連的 audit 均為零、confirmation 仍 `armed`，且 `voice.application_event`
+  無 `create_booking_completed`；同 proposal 重試再 replay 都回傳同一個新 booking ref，
+  並只保留一筆重訂。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
