@@ -1216,7 +1216,7 @@ export interface FleetCaseTimelineEvent {
   attachments?: FleetCaseTimelineAttachment[];
   presentation?:
     | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
-    | { kind: "complaint_note"; actor: string };
+    | { kind: "complaint_note" };
 }
 
 export interface FleetCaseAttachmentRecord {

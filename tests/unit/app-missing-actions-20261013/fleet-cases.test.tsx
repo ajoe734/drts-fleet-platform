@@ -431,6 +431,16 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
             },
           ],
         },
+        {
+          entryId: "entry-legacy",
+          caseId: record.id,
+          at: "2026-10-13T01:05:00Z",
+          tone: "accent",
+          t: "車行回覆",
+          actor: "車行負責人",
+          actorRealm: "tenant",
+          body: "[車行回覆 · fleet-unit] Historical history",
+        },
       ];
       const attachments = [
         {
@@ -448,14 +458,17 @@ describe("fleet cases: actual server mapping to real list/detail/reply actions",
         },
       ];
       const h = harness([record], false, {
-        timeline: timeline.map((entry) => ({
-          ...entry,
-          presentation: {
-            kind: "fleet_reply",
-            body: "Actual loaded history",
-            actorLabel: "fleet_manager",
+        timeline: [
+          {
+            ...timeline[0],
+            presentation: {
+              kind: "fleet_reply",
+              body: "Actual loaded history",
+              actorLabel: "fleet_manager",
+            },
           },
-        })),
+          { ...timeline[1], presentation: { kind: "complaint_note" } },
+        ],
         attachments,
       });
       const fetch = vi.fn();

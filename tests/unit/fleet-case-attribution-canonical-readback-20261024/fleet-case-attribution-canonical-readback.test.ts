@@ -1589,7 +1589,7 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
       };
     }
 
-    it("distinguishes genuine replies from identical Ops notes in both languages after a cross-instance readback", async () => {
+    it("shows structured replies and notes of unknown origin in both languages after a cross-instance readback", async () => {
       const {
         casesA,
         complaintsA,
@@ -1606,6 +1606,22 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         "[車行回覆 · quoted] Customer contacted (附件: evidence.pdf)";
       const withEvidence = "Follow-up (附件: evidence.pdf)";
       const rawText = `[車行回覆 · ${fleetId}] ${content}`;
+      const legacyText = `[車行回覆 · ${fleetId}] Earlier Fleet reply without attachments`;
+      // Historical submitReply used this exact note payload without relation metadata.
+      const legacyAttachment = await confirmAttachment("legacy-evidence.pdf");
+      const legacyWithEvidence = `[車行回覆 · ${fleetId}] Earlier Fleet reply (附件: legacy-evidence.pdf)`;
+      const legacyManifest = JSON.stringify([
+        {
+          attachmentId: legacyAttachment.attachmentId,
+          name: legacyAttachment.name,
+          size: legacyAttachment.size,
+          fileSize: legacyAttachment.fileSize,
+        },
+      ]);
+      await complaintsA.addComplaintCaseNote(caseNo, { note: legacyText });
+      await complaintsA.addComplaintCaseNote(caseNo, {
+        note: `${legacyWithEvidence}${MARKER}${legacyManifest}`,
+      });
       await casesA.submitReply(fleetId, caseNo, "fleet-manager", {
         content,
         idempotencyKey: "reply-no-evidence",
@@ -1651,7 +1667,9 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         timeline.find((entry) => entry.entryId === handwritten.entryId),
       ).toMatchObject({
         body: rawText,
-        presentation: { kind: "complaint_note", actor },
+        actor: "車行負責人",
+        actorRealm: "tenant",
+        presentation: { kind: "complaint_note" },
       });
       expect(
         timeline.find((entry) => entry.body.includes("Follow-up")),
@@ -1700,6 +1718,8 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
           reply: "Fleet reply",
           manager: "Fleet manager",
           comment: "Comment",
+          unknown: "Source unknown",
+          operations: "Operations",
           attachments: "Attachments",
         },
         {
@@ -1707,6 +1727,8 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
           reply: "車行回覆",
           manager: "車行負責人",
           comment: "評論",
+          unknown: "來源不明",
+          operations: "營運人員",
           attachments: "附件",
         },
       ] as const) {
@@ -1733,7 +1755,21 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         const attachmentRow = rows.find((row) => row.includes(withEvidence));
         expect(genuineRow).toContain(`>${labels.manager}</span>`);
         expect(genuineRow).not.toContain(rawText);
-        expect(handwrittenRow).toContain(`>${actor}</span>`);
+        const legacyRow = rows.find((row) => row.includes(legacyText));
+        const legacyAttachmentRow = rows.find((row) =>
+          row.includes(legacyWithEvidence),
+        );
+        for (const row of [handwrittenRow, legacyRow, legacyAttachmentRow]) {
+          expect(row).toContain(`>${labels.comment}</span>`);
+          expect(row).toContain(`>${labels.unknown}</span>`);
+          expect(row).not.toContain(actor);
+          expect(row).not.toContain(`>${labels.operations}</span>`);
+          expect(row).not.toContain(`>${labels.manager}</span>`);
+        }
+        expect(legacyAttachmentRow).toContain(
+          `aria-label="${labels.attachments}"`,
+        );
+        expect(legacyAttachmentRow).toContain(">legacy-evidence.pdf ");
         expect(attachmentRow).toContain(`aria-label="${labels.attachments}"`);
         expect(attachmentRow).toContain(">evidence.pdf ");
         expect(attachmentRow).not.toContain(`${withEvidence} (附件:`);

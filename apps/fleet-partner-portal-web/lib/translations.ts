@@ -515,8 +515,7 @@ const en: Dict = {
   "cases.reply.downloadReady":
     "Authorized download link issued (valid until {time})",
   "cases.reply.downloadFailed": "Authorization read-back failed: network error",
-  "cases.reply.downloadTooltip":
-    "Authorized read-back (signature issued by the API)",
+  "cases.reply.downloadTooltip": "Authorized read-back (signature issued by the API)",
   "cases.reply.downloadLabel": "Download",
   "cases.reply.attachmentStateDone": "Uploaded",
   "cases.reply.attachmentStateUploading": "Uploading",
@@ -527,8 +526,7 @@ const en: Dict = {
     "The case is closed; attachments are read-only, authorized read-back only — no further uploads or retries.",
   "cases.reply.attachmentsFooterNotice":
     "Attachment upload failures do not affect an already-sent reply and can be retried individually. Replies are deduplicated by idempotency key: resending the same operation keeps only the first entry — the UI does not judge duplicates itself.",
-  "cases.reply.attachmentConfirmInvalid":
-    "Attachment confirmation read-back was invalid",
+  "cases.reply.attachmentConfirmInvalid": "Attachment confirmation read-back was invalid",
   "cases.reply.attachmentUploadFailed": "Attachment upload failed",
   "cases.reply.submitFailedFallback": "Reply failed to send",
   "cases.reply.networkError": "Network error, unable to connect",
@@ -815,11 +813,11 @@ const en: Dict = {
   "case.timeline.actorRealm.tenant": "Fleet partner",
   "case.timeline.actorRealm.system": "System",
   "case.timeline.actorRealm.unknown": "Unknown",
+  "case.timeline.source.unknown": "Source unknown",
   "case.timeline.actor.fleetManager": "Fleet manager",
   "case.timeline.event.fleet_reply": "Fleet reply",
   "case.timeline.event.comment": "Comment",
-  "case.timeline.event.settlement_dispute_created":
-    "Settlement dispute created",
+  "case.timeline.event.settlement_dispute_created": "Settlement dispute created",
   "case.timeline.event.incident_created": "Incident created",
   "case.timeline.event.status_changed": "Status changed",
   "case.timeline.event.incident_assigned": "Incident assigned",
@@ -828,12 +826,10 @@ const en: Dict = {
   "case.timeline.event.complaint_linked": "Complaint linked",
   "case.timeline.event.escalation_target_set": "Escalation recipient set",
   "case.timeline.event.severity_escalated": "Severity increased",
-  "case.timeline.event.dispatch_exception_handoff":
-    "Dispatch exception handed off",
+  "case.timeline.event.dispatch_exception_handoff": "Dispatch exception handed off",
   "case.timeline.event.service_recovery_action": "Service recovery action",
   "case.timeline.event.matching_suppression_activated": "Matching paused",
-  "case.timeline.event.matching_suppression_extended":
-    "Matching pause extended",
+  "case.timeline.event.matching_suppression_extended": "Matching pause extended",
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
   "case.timeline.body.incident_created": "Incident reported by {reporter}.",
   "case.timeline.body.status_changed": "Status changed to “{status}”.",
@@ -1404,8 +1400,7 @@ const zh: Dict = {
   "cases.errors.caseAttachmentUploadFailed.fix":
     "該筆附件可個別重試，不影響已送出的回覆文字",
   "cases.errors.caseAttachmentTooLarge.when": "附件超過大小限制",
-  "cases.errors.caseAttachmentTooLarge.fix":
-    "請壓縮或分件上傳，限制由 API 回傳",
+  "cases.errors.caseAttachmentTooLarge.fix": "請壓縮或分件上傳，限制由 API 回傳",
   "cases.accessStates.breadcrumb": "讀取狀態",
   "cases.accessStates.title": "附件 / 歷程 · 讀取狀態",
   "cases.accessStates.subtitle":
@@ -1529,8 +1524,7 @@ const zh: Dict = {
   "host.access.forbiddenTitle": "無車主授權",
   "host.access.forbiddenBody":
     "您目前的帳號無有效車主（individual_owner）授權，請聯繫平台確認合作狀態。",
-  "host.access.vehicleNotFoundCard":
-    "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
+  "host.access.vehicleNotFoundCard": "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
   "host.access.vehicleNotFoundTitle": "找不到此車輛",
   "host.access.vehicleNotFoundBody":
     "找不到此車輛，或該車輛不屬於您名下。為防止車輛 ID 探測，非本人車輛一律回傳 404，絕不回傳 403。",
@@ -1727,6 +1721,7 @@ const zh: Dict = {
   "case.timeline.actorRealm.tenant": "車行人員",
   "case.timeline.actorRealm.system": "系統",
   "case.timeline.actorRealm.unknown": "未知角色",
+  "case.timeline.source.unknown": "來源不明",
   "case.timeline.actor.fleetManager": "車行負責人",
   "case.timeline.event.fleet_reply": "車行回覆",
   "case.timeline.event.comment": "評論",

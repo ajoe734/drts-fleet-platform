@@ -81,7 +81,7 @@ export interface FleetCaseTimelineEvent {
   // The display projection keeps the original timeline fields available to exports.
   presentation?:
     | { kind: "fleet_reply"; body: string; actorLabel?: "fleet_manager" }
-    | { kind: "complaint_note"; actor: string };
+    | { kind: "complaint_note" };
 }
 
 export interface FleetCaseAttachmentRecord {
@@ -1114,10 +1114,8 @@ export class FleetPartnerCaseService {
                     ),
                     actorLabel: "fleet_manager",
                   }
-                : entry.action === "case_note_added" &&
-                    hasReplyLabel &&
-                    attachments.length === 0
-                  ? { kind: "complaint_note", actor: caseItem.assignee }
+                : entry.action === "case_note_added"
+                  ? { kind: "complaint_note" }
                   : undefined;
             tl.push({
               entryId: entry.entryId,
@@ -1130,11 +1128,9 @@ export class FleetPartnerCaseService {
                   : hasReplyLabel
                     ? "車行回覆"
                     : "評論",
-              // The canonical ComplaintTimelineEntry contract has no
-              // per-note actor field; the case's real current assignee is
-              // the same honest signal already used as this action's audit
-              // actorId (see addComplaintCaseNoteInternal). Project that
-              // instead of inventing a named ops owner.
+              // Retain the legacy projection for API and JSON consumers.
+              // Canonical notes lack a per-note actor, including when
+              // the legacy attachment manifest can be verified.
               actor: hasReplyLabel ? "車行負責人" : caseItem.assignee,
               actorRealm: hasReplyLabel ? "tenant" : "ops",
               body,

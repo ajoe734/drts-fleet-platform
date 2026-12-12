@@ -754,7 +754,69 @@ describe("case detail page switches locale via the real page + t()", () => {
           title: "legacy_action",
           en: "legacy_action",
           zh: "legacy_action",
-          body: "Historical note",
+          body: "Status changed to investigating.",
+          actorRealm: "unknown",
+        },
+        {
+          title: "status_changed",
+          en: "Status changed",
+          zh: "狀態已更新",
+          body: "Status changed to archived.",
+          actorRealm: "unknown",
+        },
+        {
+          title: "complaint_linked",
+          en: "Complaint linked",
+          zh: "已關聯申訴",
+          body: "Linked to complaint case C-20261210-000001.",
+          bodyZh: "已關聯申訴案件 C-20261210-000001。",
+          actorRealm: "unknown",
+        },
+        {
+          title: "dispatch_exception_handoff",
+          en: "Dispatch exception handed off",
+          zh: "派遣異常已交接",
+          body: "Incident created from dispatch exception on order ord-1 (reason: vehicle_unavailable).",
+          bodyZh:
+            "因訂單 ord-1 發生派遣異常而建立事故（原因：vehicle_unavailable）。",
+          actorRealm: "unknown",
+        },
+        {
+          title: "service_recovery_action",
+          en: "Service recovery action",
+          zh: "服務補救措施",
+          body: "Service recovery: apology_sent - Status changed to investigating. {status}",
+          bodyEn:
+            "Service recovery: Apology sent - Status changed to investigating. {status}",
+          bodyZh:
+            "服務補救：已致歉 - Status changed to investigating. {status}",
+          actorRealm: "unknown",
+        },
+        {
+          title: "matching_suppression_activated",
+          en: "Matching paused",
+          zh: "已暫停媒合",
+          body: "Driver drv-1 matching suppressed until 2026-12-13T10:00:00.000Z.",
+          bodyZh: "司機 drv-1 的媒合已暫停至 2026-12-13T10:00:00.000Z。",
+          actorRealm: "unknown",
+        },
+        {
+          title: "matching_suppression_extended",
+          en: "Matching pause extended",
+          zh: "已延長暫停媒合",
+          body: "Driver matching suppression extended until 2026-12-14T10:00:00.000Z: Follow-up: driver requested additional time",
+          bodyZh:
+            "司機的媒合暫停已延長至 2026-12-14T10:00:00.000Z：Follow-up: driver requested additional time",
+          actorRealm: "unknown",
+        },
+        {
+          title: "matching_suppression_lifted",
+          en: "Matching resumed",
+          zh: "已恢復媒合",
+          body: "Driver matching suppression lifted because incident resolved.",
+          bodyEn:
+            "Driver matching resumed because the incident status is “Resolved”.",
+          bodyZh: "事故狀態為「已解決」，已恢復司機媒合。",
           actorRealm: "unknown",
         },
       ],
@@ -797,12 +859,22 @@ describe("case detail page switches locale via the real page + t()", () => {
         const markup = renderToStaticMarkup(timeline ?? null);
         const doc = new DOMParser().parseFromString(markup, "text/html");
         const rows = Array.from(doc.querySelectorAll("ol > li"));
-        expect.soft(rows.map((row) => row.textContent), locale).toEqual(
-          entries.map(
-            (entry) =>
-              `${entry[locale]}${at}${realmLabels[entry.actorRealm][locale]}${actor}${entry.body}`,
-          ),
-        );
+        expect
+          .soft(
+            rows.map((row) => row.textContent),
+            locale,
+          )
+          .toEqual(
+            entries.map((entry) => {
+              const body =
+                locale === "en" && "bodyEn" in entry
+                  ? entry.bodyEn
+                  : locale === "zh" && "bodyZh" in entry
+                    ? entry.bodyZh
+                    : entry.body;
+              return `${entry[locale]}${at}${realmLabels[entry.actorRealm][locale]}${actor}${body}`;
+            }),
+          );
       }
     },
   );

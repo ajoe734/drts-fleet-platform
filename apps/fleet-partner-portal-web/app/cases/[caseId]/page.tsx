@@ -88,12 +88,12 @@ function TimelineList({
           e.t,
         );
         const actor = isComplaintNote
-          ? presentation.actor
+          ? null
           : reply?.actorLabel === "fleet_manager"
             ? t("case.timeline.actor.fleetManager", locale)
             : e.actor;
         const actorRealm = isComplaintNote
-          ? "ops"
+          ? "unknown"
           : reply
             ? "tenant"
             : e.actorRealm;
@@ -184,7 +184,7 @@ function TimelineList({
                   {e.at}
                 </span>
               </div>
-              {actor && (
+              {(actor || isComplaintNote) && (
                 <div
                   style={{
                     fontSize: 11,
@@ -206,15 +206,17 @@ function TimelineList({
                             : "neutral"
                       }
                     >
-                      {formatFleetCodeLabel(
-                        locale,
-                        "case.timeline.actorRealm",
-                        actorRealm,
-                        actorRealm,
-                      )}
+                      {isComplaintNote
+                        ? t("case.timeline.source.unknown", locale)
+                        : formatFleetCodeLabel(
+                            locale,
+                            "case.timeline.actorRealm",
+                            actorRealm,
+                            actorRealm,
+                          )}
                     </CanvasPill>
                   )}
-                  <span>{actor}</span>
+                  {actor && <span>{actor}</span>}
                 </div>
               )}
               {body && (
@@ -361,11 +363,7 @@ export default async function FleetCaseDetailPage({
   const isPlatform = c.responsibility === "platform";
   const isUnattributed = c.responsibility === "unattributed";
   const categoryLabel = formatFleetCodeLabel(locale, "case.category", c.cat);
-  const severityLabel = formatFleetCodeLabel(
-    locale,
-    "case.severity",
-    c.severity,
-  );
+  const severityLabel = formatFleetCodeLabel(locale, "case.severity", c.severity);
   const statusLabel = formatFleetCodeLabel(locale, "case.status", c.status);
   const responsibilityLabel = formatFleetCodeLabel(
     locale,
@@ -435,8 +433,7 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone={isPlatform || isUnattributed ? "neutral" : "danger"}
             >
-              {t("case.responsibility.pillPrefix", locale)}{" "}
-              {responsibilityLabel}
+              {t("case.responsibility.pillPrefix", locale)} {responsibilityLabel}
             </CanvasPill>
           </span>
         }
@@ -536,11 +533,7 @@ export default async function FleetCaseDetailPage({
                 theme={theme}
                 cols={3}
                 items={[
-                  {
-                    k: t("case.detail.field.caseId", locale),
-                    v: c.id,
-                    mono: true,
-                  },
+                  { k: t("case.detail.field.caseId", locale), v: c.id, mono: true },
                   {
                     k: t("case.detail.field.type", locale),
                     v: (
