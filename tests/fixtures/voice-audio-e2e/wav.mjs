@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import {
   packetizeUlaw20ms,
   pcm16LeToUlaw,
+  ulawSampleToLinear16,
 } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 
 const RTP_RATE_HZ = 8000;
@@ -131,7 +132,8 @@ export function transcodeWavToPcmu(wav) {
   }
 
   const encoded = pcm16LeToUlaw(resampled);
-  if (encoded.every((byte) => byte === encoded[0]))
+  const firstDecoded = ulawSampleToLinear16(encoded[0]);
+  if (encoded.every((byte) => ulawSampleToLinear16(byte) === firstDecoded))
     throw new Error("empty_pcmu_audio");
   // The upstream packetizer pads with μ-law silence. Corpus conversion retains
   // all frames. Run budgets belong to the hosted per-call scheduler.
