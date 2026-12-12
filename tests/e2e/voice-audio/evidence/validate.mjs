@@ -834,19 +834,31 @@ function validateExtras(observed, entry, path) {
   }
 }
 
-function validateImmediateBooking(observed, path) {
+function validateRequiredBooking(observed, timingMode, path) {
   const { tools, db, dispatch, confirmations, media } = observed;
   const [receipt] = db.receipts;
   check(
-    db.receipts.length === 1 &&
-      receipt.entityKind === "order" &&
-      dispatch?.length === 1 &&
-      dispatch[0].outboxWorkIdHash &&
-      dispatch[0].driverTaskIdHash &&
-      dispatch[0].offerIdHash,
+    db.receipts.length === 1 && receipt.entityKind === "order",
     path,
     "missing_required_booking_evidence",
   );
+  if (timingMode === "scheduled") {
+    check(
+      receipt.orderTimingMode === timingMode && !observed.handoff,
+      path,
+      "missing_scheduled_booking_evidence",
+    );
+  } else {
+    check(
+      (!receipt.orderTimingMode || receipt.orderTimingMode === timingMode) &&
+        dispatch?.length === 1 &&
+        dispatch[0].outboxWorkIdHash &&
+        dispatch[0].driverTaskIdHash &&
+        dispatch[0].offerIdHash,
+      path,
+      "missing_required_booking_evidence",
+    );
+  }
 
   // Follow the committed order back to the exact present request that played
   // its readback. validateBusiness already joins the commit, confirmation and
@@ -860,12 +872,13 @@ function validateImmediateBooking(observed, path) {
   const present = tools.find(
     (tool) => tool.requestIdHash === readback?.presentRequestIdHash,
   );
+  check(present, path, "unbound_required_booking_proposal");
   const prepare = tools.find(
     (tool) =>
       tool.preparedProposal?.proposalIdHash ===
-        present?.presentedProposal?.proposalIdHash &&
+        present.presentedProposal.proposalIdHash &&
       tool.preparedProposal?.operationIdHash === receipt.operationIdHash &&
-      tool.preparedProposal.timingMode === "on_demand" &&
+      tool.preparedProposal.timingMode === timingMode &&
       tool.completedMs <= present.startedMs,
   );
   check(
@@ -984,7 +997,10 @@ function validateCase(record, entry, row, run, pins, path) {
   if (live) {
     validateBusiness(observed, entry, toolTurns, path);
     validateExtras(observed, entry, path);
-    if (record.caseId === "VA-B01") validateImmediateBooking(observed, path);
+    if (record.caseId === "VA-B01" || record.caseId === "VA-B02") {
+      const timingMode = record.caseId === "VA-B02" ? "scheduled" : "on_demand";
+      validateRequiredBooking(observed, timingMode, path);
+    }
     validateAssessments(record, entry, path);
   } else {
     check(

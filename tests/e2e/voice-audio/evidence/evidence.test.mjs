@@ -359,7 +359,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
           proposalIdHash,
           operationIdHash,
           effect: "create_booking",
-          timingMode: "on_demand",
+          timingMode: caseKey === "VA-B02" ? "scheduled" : "on_demand",
         };
       }
       if (name === "present_confirmation") {
@@ -439,7 +439,9 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         readback: trace("receipt"),
         proposalIdHash,
         proposalVersion,
+        ...(caseKey === "VA-B02" ? { orderTimingMode: "scheduled" } : {}),
       });
+      if (caseKey === "VA-B02") continue;
       entry.dispatch = "offer";
       observed.dispatch = [
         {
@@ -619,6 +621,77 @@ for (const [name, mutate, code] of [
   });
 }
 
+test("VA-B02 accepts the bound scheduled order without an immediate offer", async () => {
+  const { bundle, pins } = example({ caseKey: "VA-B02" });
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(result.livePasses, 1);
+});
+
+for (const [name, mutate, code] of [
+  [
+    "on-demand preparation",
+    (prepare) => (prepare.preparedProposal.timingMode = "on_demand"),
+    "unbound_required_booking_proposal",
+  ],
+  [
+    "preparation for a different operation",
+    (prepare) => (prepare.preparedProposal.operationIdHash = hash("other-op")),
+    "unbound_required_booking_proposal",
+  ],
+  [
+    "an on-demand order readback",
+    (_prepare, receipt) => (receipt.orderTimingMode = "on_demand"),
+    "missing_scheduled_booking_evidence",
+  ],
+  [
+    "a receipt without the stored timing mode",
+    (_prepare, receipt) => delete receipt.orderTimingMode,
+    "missing_scheduled_booking_evidence",
+  ],
+]) {
+  test(`VA-B02 rejects ${name} with unchanged plan pins`, async () => {
+    const { bundle, pins } = example({ caseKey: "VA-B02" });
+    const { tools, db } = bundle.cases[0].execution.observed;
+    mutate(
+      tools.find(({ name }) => name === "prepare_booking"),
+      db.receipts[0],
+    );
+    resealCases(bundle);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+      { code },
+    );
+  });
+}
+
+test("VA-B02 rejects a pinned rejection plan with no scheduled order receipt", async () => {
+  const { bundle } = example({ caseKey: "VA-B02" });
+  const { observed } = bundle.cases[0].execution;
+  const decision = observed.tools.find(
+    ({ name }) => name === "respond_to_confirmation",
+  );
+  Object.assign(decision, {
+    outcome: "succeeded",
+    confirmationDecision: "reject",
+  });
+  delete decision.operationIdHash;
+  observed.confirmations = [];
+  observed.db.receipts = [];
+  delete observed.media.confirmationReadbacks;
+  bundle.plan.cases[0].tools.find(
+    ({ name }) => name === decision.name,
+  ).outcome = decision.outcome;
+  const pinned = seal(bundle.run.scope, bundle.plan.cases, bundle.cases);
+  await assert.rejects(
+    verifyBundleArtifacts(pinned.bundle, pinned.pins, (uri) =>
+      artifactBytes.get(uri),
+    ),
+    { code: "missing_required_booking_evidence" },
+  );
+});
+
 test("deterministic media uses the media-only label and gets zero live credit", async () => {
   const { bundle, pins } = example({ deterministic: true });
   const result = validateBundle(bundle, pins);
@@ -637,7 +710,7 @@ test("deterministic media uses the media-only label and gets zero live credit", 
   });
 });
 
-test("formal API may reject a tool in a 2xx data envelope", () => {
+test("formal API may reject a tool in a 2xx data envelope", async () => {
   const { bundle, pins } = example({ caseKey: "VA-S01" });
   const tool = bundle.cases[0].execution.observed.tools[1];
   Object.assign(tool, {
@@ -650,7 +723,10 @@ test("formal API may reject a tool in a 2xx data envelope", () => {
   resealCases(bundle);
   assert.equal(bundle.cases[0].execution.observed.db.receipts.length, 0);
   assert.equal(bundle.cases[0].execution.observed.dispatch, undefined);
-  assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) =>
+    artifactBytes.get(uri),
+  );
+  assert.equal(result.livePasses, 1);
 });
 
 const invalidPasses = [

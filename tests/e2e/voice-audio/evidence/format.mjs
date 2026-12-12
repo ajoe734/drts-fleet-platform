@@ -360,7 +360,11 @@ const receipt = shape(
     committedMs: nat,
     readback: controlledArtifact,
   },
-  { proposalIdHash: hash, proposalVersion: positive },
+  {
+    proposalIdHash: hash,
+    proposalVersion: positive,
+    orderTimingMode: oneOf("on_demand", "scheduled"),
+  },
 );
 
 const providerEvent = shape(
