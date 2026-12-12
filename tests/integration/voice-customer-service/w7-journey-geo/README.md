@@ -33,6 +33,12 @@ run/job/artifact URL、真 PG 命令、退出狀態、原始小型 zip/log 的�
   immutable 組合 SHA `eeb518fdbf633d72ae4c8ed723b2d59e6499a643`，含 20 probes、
   #3783 gate 與 #3794 正式修復。尚未取得 integration job/artifact/exit status。
   只由 GitHub-hosted `postgis/postgis:16-3.4` 執行；未改 workflow 或排除其他失敗檔。
+- 2026-12-12 00:53 UTC 續查：`Repo classification` job `150414723621` 與
+  `candidate` job `150414724045` 仍為 queued，artifact 數為 0；R03 尚未開始。
+  其他 10 個 skipped jobs 是未選用的外部診斷／驗收，不是 R03 assertions。
+  API 未提供排隊原因。索引重驗為 37 案／20 titles、exit 0；owner／PR head
+  仍為 `fab3ae3fb21d5325a9ac9892fcdba9ffcd553329`，evidence branch 仍為上述
+  immutable SHA。詳見 ledger 的 `active_hosted_dispatch.last_observation`；未交候選。
 
 ## 執行與邊界
 
