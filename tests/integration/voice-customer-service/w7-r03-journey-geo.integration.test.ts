@@ -1579,21 +1579,22 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(cancellation.resourceVersions).toEqual({ [ids[1]!]: "1" });
       const cancelled = await commit(s, cancellation.proposalRef);
       expect(cancelled.data.status).toBe("cancelled");
-      expect(
-        await read(
-          "only later order cancelled",
-          "SELECT order_id,status,aggregate_version FROM ops.phase1_owned_orders WHERE call_id=$1 ORDER BY order_id",
-          [s.callId],
-        ),
-      ).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            order_id: ids[1],
-            status: "cancelled",
-            aggregate_version: 2,
-          }),
-        ]),
+      const ordersAfterCancellation = await read(
+        "only later order cancelled",
+        "SELECT order_id,status,aggregate_version FROM ops.phase1_owned_orders WHERE call_id=$1 ORDER BY order_id",
+        [s.callId],
       );
+      expect(ordersAfterCancellation).toHaveLength(2);
+      const target = ordersAfterCancellation.find(
+        (row) => row.order_id === ids[1],
+      );
+      expect(target?.status).toBe("cancelled");
+      expect
+        .soft(
+          target?.aggregate_version,
+          "target order version after cancellation",
+        )
+        .toBe(2);
       expect(
         await read(
           "early order after cancellation",
@@ -1694,10 +1695,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
         [id],
       );
-      expect(cancelledRows[0]).toMatchObject({
-        status: "cancelled",
-        aggregate_version: 2,
-      });
+      expect(cancelledRows).toHaveLength(1);
+      expect(cancelledRows[0]?.status).toBe("cancelled");
+      // Keep the version regression failing while still exercising the
+      // independent replacement transaction and its readbacks.
+      expect
+        .soft(
+          cancelledRows[0]?.aggregate_version,
+          "original order version after cancellation",
+        )
+        .toBe(2);
       return { s, id, original, replacement, cancellation, cancelledRows };
     }
 
