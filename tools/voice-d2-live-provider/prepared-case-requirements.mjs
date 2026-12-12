@@ -142,16 +142,49 @@ export function readPreparedGrant(candidateSha, cases, env = process.env) {
         !Number.isSafeInteger(receipt.geo_quota_micro_usd) ||
         receipt.geo_quota_micro_usd <= 0 ||
         receipt.geo_quota_micro_usd >= receipt.max_micro_usd)) ||
+    (geo && !sha(receipt.geo_reviewer_sha256)) ||
     (cases.includes("VA-C07") && !validC07Fixture(receipt.c07_fixture)) ||
     (cases.includes("VA-G08") &&
-      (!sha(receipt.geo_reviewer_sha256) ||
-        typeof receipt.geo_sandbox_search_description !== "string" ||
-        receipt.geo_sandbox_search_description.trim().length === 0 ||
-        receipt.geo_sandbox_search_description.length > 60 ||
-        /\p{Cc}/u.test(receipt.geo_sandbox_search_description)))
+      !validGeoDescription(receipt.geo_sandbox_search_description)) ||
+    (cases.includes("VA-G11") &&
+      !validG11Descriptions(receipt.g11_geo_sandbox_search_descriptions))
   )
     denied();
   return receipt;
+}
+
+function validGeoDescription(value) {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= 60 &&
+    !/\p{Cc}/u.test(value)
+  );
+}
+
+function validG11Descriptions(descriptions) {
+  if (
+    !descriptions ||
+    typeof descriptions !== "object" ||
+    Object.keys(descriptions).length !== 3
+  )
+    return false;
+  const { outward_pickup, return_pickup, outward_dropoff } = descriptions;
+  const values = [outward_pickup, return_pickup, outward_dropoff];
+  const scenario = preparedScenario("VA-G11");
+  const placeholders = [
+    ...scenario.searches.map(({ description }) => description),
+    scenario.dropoff_description,
+  ];
+  return (
+    new Set(values).size === values.length &&
+    values.every(
+      (value) =>
+        validGeoDescription(value) &&
+        value === value.trim() &&
+        !placeholders.includes(value),
+    )
+  );
 }
 
 function validC07Fixture(fixture) {

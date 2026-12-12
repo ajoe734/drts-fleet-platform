@@ -473,11 +473,7 @@ async function runJob() {
             const grant = PREPARED_CASE_IDS.includes(caseId)
               ? readPreparedGrant(inputs.candidate_sha, inputs.cases)
               : null;
-            const prepared = preparedUtterance(
-              caseId,
-              grant?.geo_sandbox_search_description,
-              grant?.c07_fixture,
-            );
+            const prepared = preparedUtterance(caseId, grant);
             const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
             const c07Fixture =
               caseId === "VA-C07"
@@ -599,6 +595,7 @@ async function runJob() {
               faultProfile,
               g08Fixture,
               c07Fixture,
+              g11Descriptions: grant?.g11_geo_sandbox_search_descriptions,
               onBeforeDelayedResponse:
                 caseId === "VA-R05" ? triggerBargeInOnce : null,
             });

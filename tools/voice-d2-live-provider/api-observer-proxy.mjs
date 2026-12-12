@@ -201,6 +201,7 @@ export function projectToolExecutionObservation({
   elapsedMs,
   sessionId,
   caseId,
+  g11Descriptions,
 }) {
   const reqMeta = projectToolExecutionRequest({
     requestBodyText,
@@ -231,6 +232,7 @@ export function projectToolExecutionObservation({
       JSON.parse(requestBodyText),
       payload,
       sessionId,
+      g11Descriptions,
     );
     const rawOutcome =
       typeof payload?.outcome === "string"
@@ -379,6 +381,7 @@ export function createApiObserverCore({
   let activeOnBeforeDelayed = onBeforeDelayedResponse;
   let activeG08Fixture = null;
   let activeC07Fixture = null;
+  let activeG11Descriptions = null;
   let inFlightCount = 0;
   const idleWaiters = new Set();
 
@@ -400,6 +403,7 @@ export function createApiObserverCore({
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
     const requestG08Fixture = activeG08Fixture;
     const requestC07Fixture = activeC07Fixture;
+    const requestG11Descriptions = activeG11Descriptions;
     const startedAt = Date.now();
 
     try {
@@ -494,6 +498,7 @@ export function createApiObserverCore({
               elapsedMs,
               sessionId: classification.session_id,
               caseId: requestCaseId,
+              g11Descriptions: requestG11Descriptions,
             })
           : {
               kind: classification.kind,
@@ -569,6 +574,7 @@ export function createApiObserverCore({
         onBeforeDelayedResponse: nextHook = null,
         g08Fixture = null,
         c07Fixture = null,
+        g11Descriptions = null,
       } = {},
     ) {
       activeCaseId =
@@ -577,6 +583,7 @@ export function createApiObserverCore({
       activeOnBeforeDelayed = nextHook;
       activeG08Fixture = g08Fixture;
       activeC07Fixture = c07Fixture;
+      activeG11Descriptions = g11Descriptions;
     },
     getActiveCase: () => activeCaseId,
     async waitForIdle(timeoutMs = 5_000) {

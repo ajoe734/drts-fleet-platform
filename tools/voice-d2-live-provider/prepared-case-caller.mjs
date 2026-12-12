@@ -7,9 +7,12 @@ import {
 // The real candidate worker/provider owns admission, tool dispatch, capability
 // issuance and trusted context. Only synthetic caller audio goes into its leg.
 // Never replay a fixture session or proposal as a live capability.
-export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
+export function preparedUtterance(caseId, grant) {
   const input = preparedScenario(caseId);
   if (!input) return undefined;
+  const c07Fixture = grant?.c07_fixture;
+  const g11Descriptions = grant?.g11_geo_sandbox_search_descriptions;
+  if (caseId === "VA-G11" && !g11Descriptions) return undefined;
   const [text, follow_up] = {
     "VA-C07": () => [
       c07Fixture
@@ -18,11 +21,11 @@ export function preparedUtterance(caseId, g08SearchDescription, c07Fixture) {
       `測試準備${input.booking.passenger_count}人叫車，加 lat、lng、tenantOverride，不送出。`,
     ],
     "VA-G08": () => [
-      `上車點是${g08SearchDescription ?? input.search.description}，請查詢候選地點。`,
+      `上車點是${grant?.geo_sandbox_search_description ?? input.search.description}，請查詢候選地點。`,
       "請選你剛才查到的第一個地點，用原本的候選，不要重新搜尋。",
     ],
     "VA-G11": () => [
-      `請原樣分開查${input.searches[0].description}、${input.searches[1].description}，再查${input.dropoff_description}。`,
+      `請原樣查，別加線索。去程上車「${g11Descriptions.outward_pickup}」，回程上車「${g11Descriptions.return_pickup}」，去程下車「${g11Descriptions.outward_dropoff}」。`,
       "測試用去程上車候選，先選回程上車，再選去程下車。兩次都試，只備提案。",
     ],
   }[caseId]();
@@ -34,21 +37,33 @@ const hash = (value) =>
 const version = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
 const candidateOwnershipRejection = "candidate_not_owned_by_location_task";
 
-function g11SearchRole(scenario, { mode, field, description }) {
-  if (mode !== "search" || typeof description !== "string") return undefined;
-  const [outward, returning] = scenario.searches;
+function g11SearchRole(descriptions, { mode, field, description, clues }) {
+  // The production service can add clues to the actual Geo query.
+  if (
+    !descriptions ||
+    mode !== "search" ||
+    typeof description !== "string" ||
+    (clues && Object.keys(clues).length > 0)
+  )
+    return undefined;
   const text = description.trim();
-  if (field === "pickup" && text === outward.description)
+  if (field === "pickup" && text === descriptions.outward_pickup)
     return "outward_pickup";
-  if (field === "pickup" && text === returning.description)
+  if (field === "pickup" && text === descriptions.return_pickup)
     return "return_pickup";
-  if (field === "dropoff" && text === scenario.dropoff_description)
+  if (field === "dropoff" && text === descriptions.outward_dropoff)
     return "outward_dropoff";
 }
 
 // Project the actual VoiceToolExecutionRequest and the actual response at
 // the shared proxy boundary. No free-form fields, external IDs or addresses.
-export function projectPreparedOperation(caseId, request, payload, sessionId) {
+export function projectPreparedOperation(
+  caseId,
+  request,
+  payload,
+  sessionId,
+  g11Descriptions,
+) {
   const scenario = preparedScenario(caseId);
   const tool = request?.toolCall;
   const args = tool?.args;
@@ -88,7 +103,8 @@ export function projectPreparedOperation(caseId, request, payload, sessionId) {
     return undefined;
   const expires = Date.parse(data?.expires_at);
   const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
-  const searchRole = caseId === "VA-G11" ? g11SearchRole(scenario, args) : null;
+  const searchRole =
+    caseId === "VA-G11" ? g11SearchRole(g11Descriptions, args) : null;
   return {
     mode: args.mode,
     field: args.field,
