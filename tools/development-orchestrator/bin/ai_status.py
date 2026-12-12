@@ -2736,14 +2736,12 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
-        # A generic green rollup cannot qualify a blocked task for the Chair reserve.
-        if (
-            observed_blocked and observed_generation and ci_status == "success"
-            and os.environ.get("OBSERVED_CI_RECOVERY_SUCCESS") == "1"
-        ):
-            task["ci_recovery_generation"] = observed_generation
-        else:
-            task.pop("ci_recovery_generation", None)
+    recovery_observation = os.environ.get("OBSERVED_CI_RECOVERY_SUCCESS")
+    # A generic green rollup cannot qualify a blocked task for the Chair reserve.
+    if observed_blocked and observed_generation and ci_status == "success" and recovery_observation == "1":
+        task["ci_recovery_generation"] = observed_generation
+    elif ci_status or (observed_blocked and observed_generation and recovery_observation == "0"):
+        task.pop("ci_recovery_generation", None)
 
     if task.get("status") == "blocked":
         # Only an explicit resume transaction may clear blockers. A closed

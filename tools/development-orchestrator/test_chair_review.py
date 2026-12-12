@@ -4362,6 +4362,15 @@ class CandidateCiResumeTests(unittest.TestCase):
             self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
             board = supervisor.load_status(self.config)
             self.assertEqual(selected(board), [*window, "CI-SUCCESS"])
+            success_pr = fixtures[33][0]
+            success_pr["state"] = "CLOSED"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            success_pr["state"] = "OPEN"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
             for task in board["tasks"][-3:]:
                 self.assertEqual(supervisor.apply_chair_parent_resume_action(self.config, {}, resume_action(board, task)),
                                  task["id"] == "CI-SUCCESS")

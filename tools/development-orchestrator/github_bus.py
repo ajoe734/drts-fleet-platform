@@ -1147,6 +1147,22 @@ def reconcile_candidate_lifecycle(
             or observation.get("headRefName") != task["candidate_branch"]
             or observation.get("state") != "OPEN"
         ):
+            if task.get("ci_recovery_generation"):
+                # Withdraw the cached readiness without recording CI or merge
+                # evidence from a PR that no longer matches the open candidate.
+                run_ai_status(
+                    config, "reconcile-candidate", str(task["id"]),
+                    f"GitHub no longer verifies the open CI recovery candidate for PR #{number}.",
+                    actor="Supervisor", extra_env={
+                        "CANDIDATE_HEAD_SHA": candidate_sha,
+                        "CANDIDATE_BRANCH": task["candidate_branch"],
+                        "PR_URL": task["pr_url"],
+                        "OBSERVED_CANDIDATE_GENERATION": task["candidate_generation"],
+                        "OBSERVED_BLOCKED_CI": "1",
+                        "OBSERVED_CI_RECOVERY_SUCCESS": "0",
+                    },
+                )
+                changed = True
             continue
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
@@ -1191,8 +1207,7 @@ def reconcile_candidate_lifecycle(
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
             recovered, _ = candidate_ci_recovery_observation_succeeded(observation)
-            if recovered:
-                env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1"
+            env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
         # Compare the fields the board transaction can persist. An empty URL
         # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {
