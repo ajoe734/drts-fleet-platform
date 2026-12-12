@@ -1,6 +1,9 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
-import type { TenantCostCenterQuotaSummary } from "@drts/contracts";
+import type {
+  TenantCostCenterQuotaSummary,
+  TenantCostCenterRecord,
+} from "@drts/contracts";
 import { BookingSubmitButton } from "./booking-submit-button";
 import {
   EBanner,
@@ -68,7 +71,7 @@ export default async function ReviewBookingPage({
   let tenantClient: EnterpriseDispatchTenantClient | undefined;
   // Creation still requires a cost center when its directory cannot be read.
   // Existing-booking edits preserve their original optional value.
-  let activeCostCenterCount: number | null = null;
+  let activeCostCenters: TenantCostCenterRecord[] | null = null;
   try {
     const cookieStore = await cookies();
     const verified = await verifyEnterpriseTenantSession(
@@ -77,13 +80,13 @@ export default async function ReviewBookingPage({
     verifiedTenantId = verified.session?.tenantId;
     if (verified.session) {
       tenantClient = createEnterpriseDispatchSessionClient(verified.session);
-      activeCostCenterCount = (
-        await tenantClient.listActiveCostCenters()
-      ).filter((row) => row.activeFlag).length;
+      activeCostCenters = (await tenantClient.listActiveCostCenters()).filter(
+        (row) => row.activeFlag,
+      );
     }
   } catch {
     // A failed cost-center read must not unset an already verified tenant.
-    activeCostCenterCount = null;
+    activeCostCenters = null;
   }
   const resolvedSearchParams = (await searchParams) ?? {};
   const draft = parseEnterpriseBookingDraft(resolvedSearchParams, locale);
@@ -92,15 +95,29 @@ export default async function ReviewBookingPage({
     : resolvedSearchParams.bookingId;
   const costCenterMode = bookingId
     ? "optional"
-    : resolveCostCenterMode(activeCostCenterCount);
+    : resolveCostCenterMode(activeCostCenters?.length ?? null);
   const costCenterCode = draft.costCenterCode.trim();
+  const costCenter = activeCostCenters?.find(
+    (row) => row.code === costCenterCode.toUpperCase(),
+  );
   const costCenterUsed =
-    costCenterMode === "required" ||
-    (costCenterMode === "optional" && costCenterCode.length > 0);
+    costCenterMode === "required" || costCenterCode.length > 0;
+  let costCenterStatus: TranslationKey = "new.check.pending";
+  if (costCenter) {
+    costCenterStatus = "new.check.valid";
+  } else if (costCenterCode) {
+    costCenterStatus = activeCostCenters
+      ? "review.costCenter.noActiveMatch"
+      : "review.costCenter.unverified";
+  }
+
+  const hasQuotaCode =
+    costCenterCode.length > 0 &&
+    (costCenter !== undefined || activeCostCenters === null);
   let quota: TenantCostCenterQuotaSummary | undefined;
-  if (tenantClient && costCenterUsed && costCenterCode) {
+  if (tenantClient && hasQuotaCode) {
     quota = await tenantClient
-      .getCostCenterQuota(costCenterCode)
+      .getCostCenterQuota(costCenter?.code ?? costCenterCode)
       .catch(() => undefined);
   }
 
@@ -120,7 +137,7 @@ export default async function ReviewBookingPage({
       period: quota.periodKey,
       amount,
     });
-  } else if (costCenterCode) {
+  } else if (hasQuotaCode) {
     costCenterBalance = tr("review.quota.unavailable");
   }
 
@@ -142,7 +159,6 @@ export default async function ReviewBookingPage({
   const canSubmit =
     timeValidation.isValid &&
     isEnterpriseDraftComplete(draft, now, costCenterMode);
-  const costCenterFilled = costCenterCode.length > 0;
 
   const effectivePassenger =
     draft.passengerMode === "self" ? draft.bookedBy : draft.passenger;
@@ -225,7 +241,9 @@ export default async function ReviewBookingPage({
                 </span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 14, fontWeight: 700 }}>
-                    {displayDraftValue(draft.costCenterLabel)}
+                    {costCenter
+                      ? `${costCenter.code} · ${costCenter.name}`
+                      : displayDraftValue(costCenterCode)}
                   </div>
                   {costCenterBalance ? (
                     <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
@@ -233,10 +251,8 @@ export default async function ReviewBookingPage({
                     </div>
                   ) : null}
                 </div>
-                <EPill t={t} tone={costCenterFilled ? "success" : "warn"} dot>
-                  {tr(
-                    costCenterFilled ? "new.check.valid" : "new.check.pending",
-                  )}
+                <EPill t={t} tone={costCenter ? "success" : "warn"} dot>
+                  {tr(costCenterStatus)}
                 </EPill>
               </div>
             ) : null}

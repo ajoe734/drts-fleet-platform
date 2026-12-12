@@ -10,7 +10,7 @@ import * as uiWeb from "@drts/ui-web";
 import { createUiModuleLoader } from "../../../../tests/unit/system-remediation/sr-wire-001/ui-module-loader";
 
 const appRoot = resolve(__dirname, "../..");
-const costCenterCode = "CC-ENG 2";
+const costCenterCode = "CC-ENG-2";
 const quotaPath = `/api/tenant/cost-centers/${encodeURIComponent(costCenterCode)}/quota`;
 const bookingId = "EB-7K2E1D";
 const bookingPath = `/api/tenant/bookings/${bookingId}`;
@@ -88,7 +88,9 @@ function mockEnterpriseApi(
     }
     if (path === "/api/tenant/cost-centers") {
       return apiResponse({
-        items: [{ code: costCenterCode, activeFlag: true }],
+        items: [
+          { code: costCenterCode, name: "Engineering", activeFlag: true },
+        ],
       });
     }
     if (booking && path === bookingPath) {
@@ -126,14 +128,21 @@ function mockEnterpriseApi(
   return requests;
 }
 
-async function renderReview(costCenter = costCenterCode, signedIn = true) {
+async function renderReview(
+  costCenter = costCenterCode,
+  signedIn = true,
+  costCenterLabel = costCenter,
+) {
   const loadUi = loadBookingPage("en", signedIn);
   const { default: ReviewBookingPage } = loadUi<
     typeof import("@/app/bookings/review/page")
   >(resolve(appRoot, "app/bookings/review/page.tsx"));
   return renderToStaticMarkup(
     await ReviewBookingPage({
-      searchParams: Promise.resolve({ cc: costCenter, ccLabel: costCenter }),
+      searchParams: Promise.resolve({
+        cc: costCenter,
+        ccLabel: costCenterLabel,
+      }),
     }),
   );
 }
@@ -172,6 +181,25 @@ describe("enterprise booking review and history", () => {
       "Cost center balance is unavailable",
     );
     expect(requests.map((request) => request.path)).toContain(quotaPath);
+  });
+
+  it("shows the active directory name instead of a stale label from the draft", async () => {
+    mockEnterpriseApi();
+    const html = await renderReview(costCenterCode, true, "Old department");
+
+    expect(html).toContain(`${costCenterCode} · Engineering`);
+    expect(html).not.toContain(">Old department<");
+  });
+
+  it("reports a stale cost center on the review and skips the quota request", async () => {
+    const requests = mockEnterpriseApi();
+    const staleCode = "CC-RETIRED";
+    const html = await renderReview(staleCode);
+
+    expect(html).toContain("No active cost center matches this code");
+    expect(requests.map(({ path }) => path)).not.toContain(
+      `/api/tenant/cost-centers/${staleCode}/quota`,
+    );
   });
 
   it("shows the absence of a monetary limit", async () => {
@@ -222,7 +250,10 @@ describe("enterprise booking submission", () => {
     const router = { push: vi.fn(), refresh: vi.fn() };
 
     await submitEnterpriseBookingDraft({
-      draft: { ...createEnterpriseBookingDraft("en", clickNow), vehicle: "van" },
+      draft: {
+        ...createEnterpriseBookingDraft("en", clickNow),
+        vehicle: "van",
+      },
       tenantId: "tenant-eng",
       idempotencyKey: "enterprise-van-booking",
       clickNow,
