@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { format, resolveConfig } from "prettier";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
-import { proceduralNoiseWav, synthesisInput } from "./sources.mjs";
+import { proceduralNoiseWav, synthesisInput, ttsSeeds } from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
@@ -25,26 +25,7 @@ const noiseCommand = "node tests/fixtures/voice-audio-e2e/seed.mjs --write";
 const noiseVersion = "voice-audio-xorshift32-v1";
 
 const catalog = [
-  {
-    name: "l01-booking-correction",
-    caseId: "VA-L01",
-    turnId: "utt_l01_01",
-    source: "cases_86",
-    semanticTags: [
-      "date",
-      "time",
-      "dropoff_clue",
-      "correction",
-      "special_need",
-    ],
-  },
-  {
-    name: "r05-barge-in",
-    caseId: "VA-R05",
-    turnId: "utt_r05_01",
-    source: "voice_d2_live_provider_3752",
-    semanticTags: ["progress_inquiry"],
-  },
+  ...ttsSeeds,
   {
     name: "l01-procedural-noise",
     caseId: "VA-L01",

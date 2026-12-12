@@ -3,7 +3,12 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { audioTurns, proceduralNoiseWav, synthesisInput } from "./sources.mjs";
+import {
+  audioTurns,
+  proceduralNoiseWav,
+  synthesisInput,
+  ttsSeeds,
+} from "./sources.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
@@ -374,7 +379,21 @@ export async function validateCorpus(
         "transcoded_format_mismatch",
       );
       check(bytes.equals(target), "transcode_bytes_mismatch");
-      if (entry.source_type === "noise_overlay") {
+      if (entry.source_type === "synthetic_tts") {
+        // checkSource verified the script and readChecked verified the WAV.
+        // The two digests must also belong to the same approved synthesis.
+        check(
+          ttsSeeds.some(
+            (seed) =>
+              seed.caseId === entry.case_id &&
+              seed.turnId === entry.turn_id &&
+              seed.source === entry.source_ref &&
+              seed.inputSha256 === entry.synthesis.input_sha256 &&
+              seed.wavSha256 === entry.original.sha256,
+          ),
+          "tts_recipe_audio_mismatch",
+        );
+      } else if (entry.source_type === "noise_overlay") {
         check(
           original.equals(proceduralNoiseWav()),
           "noise_recipe_audio_mismatch",
