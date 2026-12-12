@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VoiceCapabilityService } from "../../../../apps/api/src/common/auth";
 import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
@@ -34,6 +35,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         async (primary) => {
           const fixture = await seedVoiceAudioRun(primary);
           const primarySnapshot = await verifyFixture(primary, fixture);
+          await verifyLookupFailureCleanup(primary);
 
           const stopPeer = new Error("Synthetic failure after peer checks");
           let peerName: string | undefined;
@@ -86,13 +88,14 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             schema: primary.schema,
             crossRunDenied: true,
             failedPeerRemoved: true,
+            lookupFailureRemoved: true,
             survivingRunUnchanged: true,
             ...handoff,
           };
         },
       );
 
-      // Emitted only after both databases are removed.
+      // Emitted only after the primary and both failure probes are removed.
       const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], {
         encoding: "utf8",
         timeout: 5_000,
@@ -108,6 +111,41 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
     }, 480_000);
   },
 );
+
+async function verifyLookupFailureCleanup(primary: VoiceAudioDatabaseRun) {
+  const { Pool } = createRequire(
+    new URL("../../../../apps/api/package.json", import.meta.url),
+  )("pg") as typeof import("pg");
+  const fault = new Error("Synthetic first OID read failure");
+  const original = Pool.prototype.query;
+  // Send CREATE and every cleanup query to the sidecar. Interrupt only the
+  // first catalog read, before a connection to the new database is opened.
+  const query = vi
+    .spyOn(Pool.prototype, "query")
+    .mockImplementationOnce(original)
+    .mockImplementationOnce(async () => {
+      throw fault;
+    });
+  let name: string;
+  try {
+    await expect(
+      withVoiceAudioDatabase(process.env, async () => {
+        throw new Error("Unexpected run after failed ownership check");
+      }),
+    ).rejects.toBe(fault);
+    const lookup = query.mock.calls[1];
+    expect(lookup?.[0]).toContain("FROM pg_database");
+    name = String(lookup?.[1]?.[0]);
+    expect(name).toMatch(/^voice_audio_[0-9a-f]{32}$/);
+  } finally {
+    query.mockRestore();
+  }
+  const remaining = await primary.database.query(
+    "SELECT datname FROM pg_database WHERE datname = $1",
+    [name],
+  );
+  expect(remaining.rows).toEqual([]);
+}
 
 async function verifyFixture(
   run: VoiceAudioDatabaseRun,

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
@@ -136,12 +136,15 @@ export async function withVoiceAudioDatabase<T>(
     );
     return result.rows[0]?.oid;
   };
-  let ownedOid: string | undefined;
+  // Pin the identity in CREATE itself. If the first catalog read fails we
+  // must never adopt a replacement database just because its name matches.
+  const requestedOid = randomInt(0x4000_0000, 0x8000_0000).toString();
+  let cleanupAllowed = false;
   let database: DatabaseService | undefined;
   const cleanUpRun = async () => {
     await database?.onModuleDestroy();
-    if (!ownedOid) return;
-    if ((await databaseOid()) !== ownedOid) {
+    if (!cleanupAllowed) return;
+    if ((await databaseOid()) !== requestedOid) {
       throw new Error(
         "Voice audio cleanup refused a changed database identity",
       );
@@ -153,10 +156,14 @@ export async function withVoiceAudioDatabase<T>(
     }
   };
   try {
-    await admin.query(`CREATE DATABASE "${name}" TEMPLATE template0`);
-    ownedOid = await databaseOid();
-    if (!ownedOid)
+    await admin.query(
+      `CREATE DATABASE "${name}" TEMPLATE template0 OID ${requestedOid}`,
+    );
+    cleanupAllowed = true;
+    if ((await databaseOid()) !== requestedOid) {
+      cleanupAllowed = false;
       throw new Error("Voice audio database ownership could not be verified");
+    }
 
     const url = new URL(control);
     url.pathname = `/${name}`;
