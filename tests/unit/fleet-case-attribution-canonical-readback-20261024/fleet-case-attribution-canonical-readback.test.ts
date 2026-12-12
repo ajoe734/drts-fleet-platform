@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
@@ -1465,8 +1465,15 @@ describe("FLEET-CASE-ATTRIBUTION-CANONICAL-READBACK-20261024", () => {
         actorId,
         at: "2026-12-09T00:00:00.000Z",
       });
-      const [{ caseNo }] = dispute.complaintCases;
-      const [{ note: original, entryId }] = dispute.complaintTimelines;
+      const [disputeCase] = dispute.complaintCases;
+      const [creationEvent] = dispute.complaintTimelines;
+      assert.isDefined(disputeCase, "Expected a settlement dispute case");
+      assert.isDefined(
+        creationEvent,
+        "Expected a settlement dispute creation event",
+      );
+      const { caseNo } = disputeCase;
+      const { note: original, entryId } = creationEvent;
       const repository = sharedComplaintRepository();
       await repository.persistChanges(dispute);
       const complaints = new ComplaintService(
