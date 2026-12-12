@@ -186,7 +186,6 @@ type AuditQuery = {
   action: string;
   from: string;
   to: string;
-  emptyReason: EmptyReason | "";
 };
 
 type AuditRow = {
@@ -228,20 +227,7 @@ function getQueryValue(value: QueryValue) {
   return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
 }
 
-function isEmptyReason(value: string): value is EmptyReason {
-  return [
-    "no_data",
-    "not_provisioned",
-    "fetch_failed",
-    "permission_denied",
-    "external_unavailable",
-    "filtered_empty",
-  ].includes(value);
-}
-
 function parseAuditQuery(params: Record<string, QueryValue>): AuditQuery {
-  const emptyReasonParam = getQueryValue(params.emptyReason);
-
   return {
     auditId: getQueryValue(params.auditId).trim(),
     actor: getQueryValue(params.actor).trim(),
@@ -249,7 +235,6 @@ function parseAuditQuery(params: Record<string, QueryValue>): AuditQuery {
     action: getQueryValue(params.action).trim(),
     from: getQueryValue(params.from).trim(),
     to: getQueryValue(params.to).trim(),
-    emptyReason: isEmptyReason(emptyReasonParam) ? emptyReasonParam : "",
   };
 }
 
@@ -817,7 +802,6 @@ function buildQueryString(query: AuditQuery) {
   if (query.action) params.set("action", query.action);
   if (query.from) params.set("from", query.from);
   if (query.to) params.set("to", query.to);
-  if (query.emptyReason) params.set("emptyReason", query.emptyReason);
   const value = params.toString();
   return value ? `?${value}` : "";
 }
@@ -908,13 +892,11 @@ function buildCsvHref(logs: AuditLogRecord[], locale: Locale) {
 }
 
 function deriveEmptyReason(input: {
-  override: EmptyReason | "";
   loadError: string | null;
   allCount: number;
   filteredCount: number;
   hasFilter: boolean;
 }): EmptyReason | null {
-  if (input.override) return input.override;
   if (input.loadError) {
     if (
       input.loadError.includes("403") ||
@@ -1066,7 +1048,6 @@ export default async function AuditPage({
     query.auditId,
   );
   const emptyReason = deriveEmptyReason({
-    override: query.emptyReason,
     loadError,
     allCount: logs.length,
     filteredCount: filteredLogs.length,
@@ -1293,40 +1274,6 @@ export default async function AuditPage({
                 type="text"
               />
             </CanvasField>
-            <CanvasField
-              theme={th}
-              label={t("audit.filters.emptyReasonLabel", locale)}
-              hint={t("audit.filters.emptyReasonHint", locale)}
-            >
-              <select
-                defaultValue={query.emptyReason}
-                name="emptyReason"
-                style={inputStyle}
-              >
-                <option value="">
-                  {t("audit.filters.emptyReason.live", locale)}
-                </option>
-                <option value="no_data">
-                  {t("audit.filters.emptyReason.noData", locale)}
-                </option>
-                <option value="not_provisioned">
-                  {t("audit.filters.emptyReason.notProvisioned", locale)}
-                </option>
-                <option value="fetch_failed">
-                  {t("audit.filters.emptyReason.fetchFailed", locale)}
-                </option>
-                <option value="permission_denied">
-                  {t("audit.filters.emptyReason.permissionDenied", locale)}
-                </option>
-                <option value="external_unavailable">
-                  {t("audit.filters.emptyReason.externalUnavailable", locale)}
-                </option>
-                <option value="filtered_empty">
-                  {t("audit.filters.emptyReason.filteredEmpty", locale)}
-                </option>
-              </select>
-            </CanvasField>
-
             <div style={{ ...formActionStyle, gridColumn: "1 / -1" }}>
               <CanvasBtn theme={th} variant="primary" size="sm" type="submit">
                 {t("audit.filters.apply", locale)}
