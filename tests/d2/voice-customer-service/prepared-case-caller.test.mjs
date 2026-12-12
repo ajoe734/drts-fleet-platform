@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInThisContext } from "node:vm";
 import { test } from "node:test";
@@ -162,6 +165,142 @@ test("live grant is scoped to full product, tool, identity, exact cases, time, d
     reserve({ prepared_budget: undefined }).reason,
     "budget_unverified",
   );
+});
+
+test("prepared grant stays private across validation, Job startup and collected reports", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "voice-d2-grant-"));
+  try {
+    const harness = new URL(
+      "../../../tools/voice-d2-live-provider/",
+      import.meta.url,
+    );
+    const candidateRoot = fileURLToPath(new URL("../../../", import.meta.url));
+    const artifactDir = join(workDir, "artifacts");
+    const jobOutDir = join(workDir, "job");
+    const baseEnv = {
+      ...env(),
+      CANDIDATE_SHA: candidate_sha,
+      CASES: cases.join(","),
+      DRY_RUN: "false",
+      D2_CANDIDATE_ROOT: candidateRoot,
+      D2_PREFLIGHT_OUT: join(workDir, "preflight.json"),
+      D2_COHORT_SCHEMA_PATH: join(
+        candidateRoot,
+        "tests/fixtures/voice-customer-service/cohort-report.schema.json",
+      ),
+      D2_ARTIFACT_DIR: artifactDir,
+      D2_OUTPUT_DIR: jobOutDir,
+      D2_WORKER_ENTRYPOINT: join(workDir, "absent-worker.js"),
+    };
+    const grantBase64 = baseEnv.D2_PREPARED_GRANT_BASE64;
+    const privateValues = [
+      grantBase64,
+      ...Object.values(receipt.c07_fixture),
+      receipt.geo_sandbox_search_description,
+      ...Object.values(receipt.g11_geo_sandbox_search_descriptions),
+    ];
+    const checkPublic = (content) => {
+      assert.ok(privateValues.every((value) => !content.includes(value)));
+    };
+    const run = (entrypoint, args = [], overrides = {}) => {
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          'data:text/javascript,globalThis.fetch=async()=>{throw new Error("offline_network_disabled")}',
+          fileURLToPath(new URL(entrypoint, harness)),
+          ...args,
+        ],
+        {
+          env: { ...baseEnv, ...overrides },
+          encoding: "utf8",
+          timeout: 10_000,
+        },
+      );
+      assert.ifError(probe.error);
+      const output = probe.stdout + probe.stderr;
+      checkPublic(output);
+      if (overrides.D2_PREPARED_GRANT_BASE64)
+        assert.ok(!output.includes(overrides.D2_PREPARED_GRANT_BASE64));
+      return probe;
+    };
+
+    assert.equal(run("offline-contract.mjs").status, 0);
+    const preflight = run("cli.mjs", ["preflight"]);
+    assert.equal(preflight.status, 0);
+    const preflightFile = readFileSync(baseEnv.D2_PREFLIGHT_OUT, "utf8");
+    checkPublic(preflightFile);
+    const summary = JSON.parse(preflightFile);
+    assert.equal(summary.budget_reservation.planned_provider_sessions, 3);
+    assert.equal(
+      summary.budget_reservation.breakdown_usd.geo_sandbox_quota_usd,
+      0.5,
+    );
+
+    for (const overrides of [
+      { D2_PREPARED_GRANT_BASE64: "" },
+      {
+        D2_PREPARED_GRANT_BASE64: Buffer.from(
+          `invalid JSON with ${receipt.c07_fixture.owner_channel}`,
+        ).toString("base64"),
+      },
+      { TOOL_SHA: candidate_sha },
+      { CANDIDATE_SHA: tool_sha },
+      { CASES: "VA-G11" },
+    ]) {
+      const rejected = run("offline-contract.mjs", [], overrides);
+      assert.equal(rejected.status, 2);
+      assert.equal(
+        rejected.stderr.trim(),
+        "separate_case_authorization_required",
+      );
+    }
+    const overBudget = run(
+      "cli.mjs",
+      ["preflight"],
+      env({ max_micro_usd: 510_000 }),
+    );
+    assert.equal(overBudget.status, 2);
+    assert.equal(
+      JSON.parse(overBudget.stdout).budget_reservation.reason,
+      "budget_exhausted",
+    );
+
+    const checksum = hashOpaqueId(grantBase64);
+    for (const overrides of [
+      {},
+      {
+        D2_PREPARED_GRANT_SHA256: checksum,
+        ...env({ geo_sandbox_search_description: "substituted-sandbox-query" }),
+      },
+    ]) {
+      const rejected = run("job-runner.mjs", [], overrides);
+      assert.equal(rejected.status, 1);
+      assert.equal(
+        JSON.parse(rejected.stdout).d2_harness_channel,
+        "job_runner_error",
+      );
+    }
+    const job = run("job-runner.mjs", [], {
+      D2_PREPARED_GRANT_SHA256: checksum,
+    });
+    assert.equal(job.status, 0);
+    assert.equal(JSON.parse(job.stdout).d2_harness_channel, "sanitized_bundle");
+    // The collector without an independently bound hosted bundle publishes only not_run.
+    assert.equal(run("cli.mjs", ["collect"]).status, 0);
+    for (const dir of [jobOutDir, artifactDir]) {
+      const files = readdirSync(dir);
+      assert.equal(files.length, 5);
+      for (const file of files)
+        checkPublic(readFileSync(join(dir, file), "utf8"));
+      const report = JSON.parse(
+        readFileSync(join(dir, "case-results.json"), "utf8"),
+      );
+      assert.ok(report.case_results.every((row) => row.status === "not_run"));
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });
 
 test("G11 requires a reviewed sandbox description for each distinct preparer role", () => {
