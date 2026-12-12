@@ -25,9 +25,14 @@ import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-bookin
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
-import type { NativeConfirmationReadbackAudioPlayer } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import {
+  createPbxConfirmationReadbackAudioPlayer,
+  type NativeConfirmationReadbackAudioPlayer,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import {
   createR03Bridge,
+  makeValidAsteriskWav,
+  reflectReadback,
   transmitReadback,
 } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 
@@ -403,6 +408,41 @@ describe.skipIf(!connectionString)(
         expect(await f.count()).toBe(1);
       },
     );
+
+    it("rejects reflected TTS without consuming, then accepts a distinct caller", async () => {
+      const sent: Uint8Array[] = [];
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_sessionId, frame, onTransmitted) => {
+            sent.push(frame.slice());
+            onTransmitted?.();
+          },
+        },
+        async () => makeValidAsteriskWav(),
+      );
+      const f = await fixture(player);
+      await f.present();
+      expect(sent).toHaveLength(2);
+      f.bridge.inbound(reflectReadback(sent));
+      f.bridge.silence();
+      expect(await f.respond()).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
+      expect(f.contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("awaiting_confirmation");
+      expect(await f.count()).toBe(0);
+
+      f.bridge.speech();
+      f.bridge.silence();
+      expect(await f.respond()).toMatchObject({ outcome: "ok" });
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
+      expect(await f.count()).toBe(1);
+    });
 
     it.each([undefined, null, -1, 0.5, "0", "1", "invalid"])(
       "rejects legacy/invalid arming epoch %s and recovers by replaying for new evidence",
