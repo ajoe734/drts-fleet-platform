@@ -73,15 +73,24 @@ export type CustomWorkItemHandler = (
   runner: VoiceCommandRunnerService,
 ) => Promise<unknown>;
 
+const STALE_RECORDING_FLAGS = new Set([
+  "recording_pending",
+  "recording_pending_callback",
+  "recording_missing",
+]);
+
 function boundRecordingFlags(value: unknown): string[] {
-  const flags: string[] = Array.isArray(value) ? value : [];
+  const flags = Array.isArray(value)
+    ? value.filter((flag): flag is string => typeof flag === "string")
+    : [];
+  const hasStale = flags.some((flag) => STALE_RECORDING_FLAGS.has(flag));
+  const boundCount = flags.filter((flag) => flag === "recording_bound").length;
+  if (!hasStale && boundCount === 1) {
+    return [...flags];
+  }
   return [
     ...flags.filter(
-      (flag) =>
-        flag !== "recording_bound" &&
-        flag !== "recording_pending" &&
-        flag !== "recording_pending_callback" &&
-        flag !== "recording_missing",
+      (flag) => flag !== "recording_bound" && !STALE_RECORDING_FLAGS.has(flag),
     ),
     "recording_bound",
   ];
@@ -691,8 +700,11 @@ export class VoiceCommandRunnerService
             typeof raw === "string"
               ? JSON.parse(raw)
               : ((raw ?? {}) as Record<string, unknown>);
-          if (typeof existingRecord.linkedOrderId === "string") {
-            crmLinkedOrderId = existingRecord.linkedOrderId;
+          if (
+            typeof existingRecord.linkedOrderId === "string" &&
+            existingRecord.linkedOrderId.trim().length > 0
+          ) {
+            crmLinkedOrderId = existingRecord.linkedOrderId.trim();
           }
           const updatedRecord = {
             ...existingRecord,
@@ -725,8 +737,11 @@ export class VoiceCommandRunnerService
       // Only the originating call (or its explicit legacy CRM link) may bind it.
       for (const orderId of [...new Set(linkedOrderIds)].sort()) {
         const orderRow = await tx.query<{
-          record: Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string };
-          aggregate_version: number;
+          record:
+            | (Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string })
+            | string
+            | null;
+          aggregate_version?: number | string | null;
         }>(
           `SELECT record, aggregate_version FROM ops.phase1_owned_orders WHERE order_id = $1
            AND (call_id = $2 OR (call_id IS NULL AND order_id = $3))
@@ -734,7 +749,10 @@ export class VoiceCommandRunnerService
           [orderId, callId, crmLinkedOrderId],
         );
         if (!orderRow.rows[0]) continue;
-        const order = orderRow.rows[0].record ?? {};
+        const rawOrder = orderRow.rows[0].record;
+        const order = (
+          typeof rawOrder === "string" ? JSON.parse(rawOrder) : (rawOrder ?? {})
+        ) as Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string };
         const complianceFlags = boundRecordingFlags(order.complianceFlags);
         if (
           order.recordingId === recordingId &&
@@ -744,6 +762,17 @@ export class VoiceCommandRunnerService
         )
           continue;
 
+        const rawVersion =
+          orderRow.rows[0].aggregate_version ?? order.aggregateVersion;
+        const currentVersion =
+          typeof rawVersion === "number" || typeof rawVersion === "string"
+            ? Number(rawVersion)
+            : 1;
+        const nextVersion =
+          Number.isFinite(currentVersion) && currentVersion > 0
+            ? Math.trunc(currentVersion) + 1
+            : 2;
+
         const patch = {
           recordingId,
           recordingEvidenceRef: manifestEvidenceRef,
@@ -751,12 +780,12 @@ export class VoiceCommandRunnerService
           ...(order.status === "recording_pending"
             ? { status: "ready_for_dispatch" }
             : {}),
-          aggregateVersion: orderRow.rows[0].aggregate_version + 1,
+          aggregateVersion: nextVersion,
           updatedAt: new Date().toISOString(),
         };
         await tx.query(
           `UPDATE ops.phase1_owned_orders
-           SET record = record || $2::jsonb,
+           SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb,
                status = COALESCE($2::jsonb ->> 'status', status),
                updated_at = ($2::jsonb ->> 'updatedAt')::timestamptz
            WHERE order_id = $1`,
