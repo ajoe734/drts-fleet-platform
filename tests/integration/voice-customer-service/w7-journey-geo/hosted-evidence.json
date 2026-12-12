@@ -1,0 +1,113 @@
+{
+  "task_id": "VOICE-W7-JOURNEY-GEO-PG-20261212",
+  "observed_at": "2026-12-12T00:39:00Z",
+  "product_baseline": "2ae74ce396874c9a9fb5306faddda313fc585a8c",
+  "baseline_source_sha256": {
+    "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts": "7457a863cbbbe43861f43c2760cdf11acea13b00033066ec0ca197271405d877",
+    "apps/api/src/modules/voice-booking/voice-booking.repository.ts": "9f3fece20b773e3aef7709b6fa84b85ec5efccb4dc63c83302e8b38fad9d82c2",
+    "apps/api/src/modules/voice-booking/voice-confirmation.service.ts": "747bc75480a23bb52d3157da0fb117b72365b5f9ac2ab50fbca88405cc9e80bf",
+    "apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts": "6b9230db6923246d670ef8674309f1303b610aaa39a4ef477a1ffc3f2714459a",
+    "apps/api/src/modules/geo/voice-location.service.ts": "bc49cd4de1218a4fc6e90598b3934fb221470476420e4d8ae88f7f2accdeffd1",
+    "apps/api/src/modules/owned-mobility/owned-mobility.service.ts": "7a1af37d2b8c2fddcd534df63d0da93bd7cbbd07752bddacdda480d5a2e6c53f",
+    "apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository.ts": "af3ae4e9ec6dac241428722fd5c1800b9e6de33a936a5aa1d6bbf6a6c2824d94",
+    "infra/migrations/V0147__voice_continuous_llm_multi_task.sql": "07cba50f186ddc5dac94201fceb2774db9ac3e9eb6c9156b690907ec37e7c46e"
+  },
+  "historical_runs": [
+    {
+      "id": "f2-compose",
+      "checkout_sha": "7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "run_head_sha": "7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "run_id": 48190712412,
+      "job_id": 147919748304,
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412",
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412/job/147919748304",
+      "artifact_id": 16231453900,
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412/artifacts/16231453900",
+      "artifact_name": "voice-customer-service-compose-7d9ce081a90d29c5b3683b668270a64cee49ed98",
+      "container": "postgis/postgis:16-3.4",
+      "test_source_path": "tests/integration/voice-customer-service/compose.integration.test.ts",
+      "test_source_sha256": "296127179723afa3a99797272b87a5df97cb3332af8cc133faaa6d32fbe05dbc",
+      "source_matches_current": true,
+      "command": "pnpm exec vitest run tests/integration/voice-customer-service/compose.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-customer-service-compose/postgres-results.json",
+      "exit_status": 0,
+      "exit_status_basis": "Hosted test step and integration job completed success; raw JSON success=true and no pending/failed/todo assertions.",
+      "assertion_counts": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "raw_zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-f2-compose.zip",
+        "sha256": "54bce92bfa830b7b43cb904081b5ebbcbb29196601df77352afa193357db8bd7",
+        "size_bytes": 898
+      },
+      "raw_job_log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-f2-hosted-source.log",
+        "sha256": "6baf016c3d34f5a1a236d1dcc390e38f5a3cad77d1f5b2d35a491ae70d5287fa",
+        "size_bytes": 589390
+      },
+      "credit_boundary": "Only L04 multi-order fence/link projection; SQL-cloned second order/receipt is NOT second product command success."
+    },
+    {
+      "id": "dbqa-v0147",
+      "checkout_sha": "b7c4698fa877facc6e85df415d5e8ed342e71a72",
+      "run_head_sha": "0831d52db54b3509f71f9bd084944bf42933e2d2",
+      "run_id": 48230547413,
+      "job_id": 148053860424,
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413",
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413/job/148053860424",
+      "artifact_id": 16248673968,
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48230547413/artifacts/16248673968",
+      "artifact_name": "voice-customer-service-dbqa-b7c4698fa877facc6e85df415d5e8ed342e71a72",
+      "container": "postgis/postgis:16-3.4",
+      "test_source_path": "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+      "test_source_sha256": "d0e0feacd990a403ce8bf4f1bc0ea55f0cacd758c7738811755c94a58645e4c4",
+      "source_matches_current": true,
+      "command": "pnpm exec vitest run tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-customer-service-dbqa/postgres-results.json",
+      "exit_status": 0,
+      "exit_status_basis": "Hosted test step and integration job completed success; raw JSON success=true and no pending/failed/todo assertions.",
+      "assertion_counts": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "raw_zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-dbqa-source.zip",
+        "sha256": "62dd2193e17a9e9414eb27fef552525ddf7e3494dd12e622757c37cdda4d7c69",
+        "size_bytes": 1883
+      },
+      "raw_job_log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-dbqa-hosted-source.log",
+        "sha256": "1236a2e842d38d647d47f554e05f6f4d1bbf1f6eb2436cb6cc81d44152221cd7",
+        "size_bytes": 601270
+      },
+      "credit_boundary": "VA-A06/R02/R04/R07/R08 regression evidence only, no direct pass credit for the 37 written cases."
+    }
+  ],
+  "pending_composition": {
+    "pr": 3819,
+    "head_sha": "9de025c2f5909cb3a608529091b7bcef34521c1f",
+    "merge_ref_sha_at_observation": "6ea1c44cceda7c8a72dde8452b7ddb13176b4955",
+    "integration_run_id": 48906375961,
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48906375961",
+    "status": "queued",
+    "integration_job_id": null,
+    "artifact_id": null,
+    "exit_status": null,
+    "w7_probe_count": 19,
+    "test_source_commit": "9817deb5306fc63510f09c6162d62098f9cbd8b4",
+    "upstream_commits": {
+      "3783": "c46350998d9318752b531acbf0a2521da6f6682e",
+      "3794": "eb5fb4f8eca7eb65a1edd2f758e65c0b926a58d7"
+    },
+    "limits": "No hosted pass yet. Does not include the new selective-cancellation probe. Keep this queued SHA unchanged until its result is read."
+  },
+  "required_acceptance": {
+    "case_indexed_hosted_postgis_component_evidence": "pending: no hosted results/readbacks for W7; matrix explicitly preserves partial and missing obligations",
+    "independent_candidate_review_ci_and_dev_merge": "pending: original draft PR #3817, no candidate handoff/review/merge yet"
+  },
+  "schema_boundary": "Isolated database uses official V0011/V0056 runtime columns, V0014/V0031 and V0086..V0147 curated voice migrations, V0036 geofence and V0145 knowledge; not the full migration-chain rollout. See postgres-harness.ts for exact order and V0056 slice.",
+  "verification_policy": "JSON reporter final status is authoritative; afterEach readback status may be provisional. Require matching checkout and exact probe titles with nonempty readbacks. No full-case/D2/D3/F4 promotion."
+}

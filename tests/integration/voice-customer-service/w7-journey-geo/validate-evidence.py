@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Check traceability, optionally verify hosted component results (never full VA pass)."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[4]
+HERE = Path(__file__).resolve().parent
+TEST = HERE.parent / "w7-r03-journey-geo.integration.test.ts"
+EXPECTED = {
+    "VA-" + value
+    for value in (
+        "L01 L03 L04 L05 L06 L08 L09 "
+        "B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 "
+        "C01 C02 C03 C04 C05 C07 C08 C09 C10 C11 C12 "
+        "G03 G08 G09 G11 S01 S03 S04 S05"
+    ).split()
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results", type=Path)
+    parser.add_argument("--readbacks", type=Path)
+    parser.add_argument("--checkout-sha")
+    parser.add_argument("--run-id")
+    args = parser.parse_args()
+    index = json.loads((HERE / "case-index.json").read_text())
+    spec_bytes = (ROOT / index["spec_path"]).read_bytes()
+    require(hashlib.sha256(spec_bytes).hexdigest() == index["spec_sha256"], "Spec digest changed")
+    spec = {c["case_id"]: c for c in json.loads(spec_bytes)["cases"]}
+    rows = index["cases"]
+    require(len(rows) == len(EXPECTED) == 37, "Expected exactly 37 cases")
+    require({c["case_id"] for c in rows} == EXPECTED, "Case identities missing/duplicated/unexpected")
+    titles = re.findall(r'    it\("([^"]+)"', TEST.read_text())
+    require(len(titles) == len(set(titles)) == 20, "Expected 20 unique W7 probes")
+    linked = set()
+    for row in rows:
+        original = spec[row["case_id"]]
+        require(row["title"] == original["title"], f"Title drift: {row['case_id']}")
+        effects = original["expected_effects"]
+        require(row["db_obligation"] == effects["domain_and_db_receipt"], f"DB obligation drift: {row['case_id']}")
+        require(row["tool_obligation"] == effects["tool_and_session"], f"Tool obligation drift: {row['case_id']}")
+        require(row["limits"], f"Missing limits: {row['case_id']}")
+        require(row["status"] in {"not_run", "partial_existing_evidence"}, "No full VA pass allowed")
+        for ref in row["tests"]:
+            require(ref["path"] == str(TEST.relative_to(ROOT)), "Unexpected test source")
+            require(ref["title"] in titles, f"Missing exact test title: {ref['title']}")
+            linked.add(ref["title"])
+        require(bool(row["tests"]) == bool(row["assertions"]), "Assertions need an executable probe")
+    require(linked == set(titles), "Unindexed probes")
+    print("Index valid: 37 exact specification rows, 20 exact probe titles; no hosted credit from this check.")
+    hosted_args = [args.results, args.readbacks, args.checkout_sha, args.run_id]
+    if not any(hosted_args):
+        return
+    require(all(hosted_args), "Supply --results, --readbacks, --checkout-sha and --run-id together")
+    require(re.fullmatch(r"[0-9a-f]{40}", args.checkout_sha), "Expected full checkout SHA")
+    report = json.loads(args.results.read_text())
+    back = json.loads(args.readbacks.read_text())
+    require(back["sourceSha"] == args.checkout_sha, "Readback checkout mismatch")
+    require(str(back["runId"]) == args.run_id, "Readback run mismatch")
+    require(back["fullJourneyAcceptance"] is False and back["syntheticGeoProvider"] is True, "Boundary labels missing")
+    # A result for the earlier 19-probe composition cannot validate current source.
+    for path in [TEST, HERE / "postgres-harness.ts"]:
+        content = subprocess.check_output(["git", "show", f"{args.checkout_sha}:{path.relative_to(ROOT)}"], cwd=ROOT)
+        require(content == path.read_bytes(), f"Hosted/current source mismatch: {path.name}")
+    suites = report["testResults"]
+    assertions = [a for suite in suites for a in suite["assertionResults"]]
+    require(report.get("success") is True and assertions, "Hosted report failed/empty")
+    require(all(a["status"] == "passed" for a in assertions), "Hosted report has failed/skipped/pending/todo cases")
+    own = [s for s in suites if s["name"].endswith("/" + str(TEST.relative_to(ROOT)))]
+    require(len(own) == 1, "Missing or duplicate W7 suite")
+    results = own[0]["assertionResults"]
+    require(len(results) == len(titles) and {a["title"] for a in results} == set(titles), "W7 exact assertion identity mismatch")
+    observations = back["outcomes"]
+    require(len(observations) == len(titles) and {o["test"] for o in observations} == set(titles), "Missing/duplicate test readbacks")
+    require(all(o["readbacks"] for o in observations), "Missing independent readbacks")
+    # afterEach can see provisional states; JSON reporter is final status authority.
+    print(f"Hosted components verified: {len(results)} passed, zero skipped; checkout={args.checkout_sha}, run={args.run_id}.")
+    print("Case limits still apply; this does not promote any full VA case, F4, D2 or D3.")
+
+
+if __name__ == "__main__":
+    main()
