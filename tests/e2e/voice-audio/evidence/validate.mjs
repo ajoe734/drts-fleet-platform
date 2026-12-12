@@ -500,6 +500,8 @@ function validateConfirmationReadback(
         confirmation.proposalIdHash &&
       present.presentedProposal.proposalVersion ===
         confirmation.proposalVersion &&
+      present.presentedProposal.playbackIdHash ===
+        confirmation.playbackIdHash &&
       present.completedMs <= confirmation.playbackStartedMs &&
       readback.playbackGeneration === confirmation.playbackGeneration &&
       readback.playbackSequence === confirmation.playbackSequence &&
@@ -507,7 +509,7 @@ function validateConfirmationReadback(
         sip.answeredMs + media.firstAssistantAudioMs &&
       readback.firstCapturedMs >= confirmation.playbackStartedMs &&
       readback.captureEndedMs > readback.firstCapturedMs &&
-      readback.captureEndedMs <= confirmation.playbackEndedMs &&
+      readback.captureEndedMs === confirmation.playbackEndedMs &&
       readback.captureEndedMs <=
         media.assistantCaptureStartedMs + media.assistant.durationMs,
     path,

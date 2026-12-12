@@ -304,6 +304,7 @@ const tool = shape(
     presentedProposal: shape({
       proposalIdHash: hash,
       proposalVersion: positive,
+      playbackIdHash: hash,
     }),
     confirmationDecision: oneOf("confirm", "reject", "correct", "unclear"),
     operationIdHash: hash,
@@ -432,6 +433,7 @@ export const observedShape = shape(
             playbackSequence: positive,
             firstCapturedMs: nat,
             captureEndedMs: positive,
+            pcmSha256: hash,
             trace: controlledArtifact,
           }),
         ),

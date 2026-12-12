@@ -298,6 +298,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
     observed.confirmations = [];
     const proposalIdHash = hash("proposal");
     const proposalVersion = 2;
+    const playbackIdHash = hash("playback");
     observed.db = {
       namespaceHash: scope.runNamespaceHash,
       workerSessionIdHash,
@@ -345,13 +346,13 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         observed.tools.at(-1).presentedProposal = {
           proposalIdHash,
           proposalVersion,
+          playbackIdHash,
         };
       }
       if (outcome !== "committed") continue;
       const operationIdHash = hash("operation");
       const receiptIdHash = hash("receipt");
       const orderIdHash = hash("order");
-      const playbackIdHash = hash("playback");
       observed.tools.at(-1).operationIdHash = operationIdHash;
       observed.tools.at(-1).confirmationDecision = "confirm";
       observed.media.confirmationReadbacks = [
@@ -362,6 +363,11 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
           playbackSequence: 12,
           firstCapturedMs: startedMs - 58,
           captureEndedMs: startedMs - 38,
+          pcmSha256: readbackPcmDigest(
+            observed.media,
+            startedMs - 58,
+            startedMs - 38,
+          ),
           trace: trace("rtp-readback-segment"),
         },
       ];
@@ -378,14 +384,14 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
         playbackGeneration: 3,
         playbackSequence: 12,
         playbackStartedMs: startedMs - 70,
-        playbackEndedMs: startedMs - 35,
+        playbackEndedMs: startedMs - 38,
         playbackCompletion: "caller_leg_audible",
         expiresMs: 675,
         utteranceIdHash: hash("utterance"),
         utterancePlaybackIdHash: playbackIdHash,
         utterancePlaybackGeneration: 3,
         utterancePlaybackSequence: 12,
-        utteranceStartedMs: startedMs - 34,
+        utteranceStartedMs: startedMs - 37,
         utteranceEndedMs: startedMs - 5,
         source: "caller_leg_inbound_rtp",
         echoAssessment: "checked_non_echo",
@@ -478,6 +484,16 @@ function resealCases(bundle) {
           }),
     };
   });
+}
+
+function readbackPcmDigest(media, startMs, endMs) {
+  const pcmOffset = (atMs) =>
+    44 + (atMs - media.assistantCaptureStartedMs) * 16;
+  return digestBytes(
+    artifactBytes
+      .get(media.assistant.wav.uri)
+      .subarray(pcmOffset(startMs), pcmOffset(endMs)),
+  );
 }
 
 test("live booking binds bidirectional audio, confirmation, DB, dispatch and review", async () => {
@@ -681,7 +697,7 @@ const invalidPasses = [
       });
       Object.assign(observed.media.confirmationReadbacks[0], {
         firstCapturedMs: 16,
-        captureEndedMs: 26,
+        captureEndedMs: 27,
       });
     },
   ],
@@ -691,6 +707,24 @@ const invalidPasses = [
     ({ observed }) => {
       observed.tools.find(({ name }) => name === "present_confirmation")
         .presentedProposal.proposalVersion--;
+    },
+  ],
+  [
+    "readback after the formal present result but before the captured RTP track",
+    "unbound_confirmation_readback_rtp",
+    ({ observed }) => {
+      observed.media.assistantCaptureStartedMs = 480;
+      observed.media.firstAssistantAudioMs = 470;
+      observed.media.assistantOutput.firstCapturedMs = 480;
+    },
+  ],
+  [
+    "confirmation using a different playback ID from the formal present result",
+    "unbound_confirmation_readback_rtp",
+    ({ observed }) => {
+      observed.tools.find(
+        ({ name }) => name === "present_confirmation",
+      ).presentedProposal.playbackIdHash = hash("alternate-present-playback");
     },
   ],
   [
@@ -1046,6 +1080,15 @@ for (const [name, artifactBytesForTest, code] of invalidWavs) {
     const [record] = bundle.cases;
     const track = record.execution.observed.media.assistant;
     track.wav = artifact(artifactBytesForTest());
+    if (code === "silent_confirmation_readback_wav") {
+      const { media } = record.execution.observed;
+      const [segment] = media.confirmationReadbacks;
+      segment.pcmSha256 = readbackPcmDigest(
+        media,
+        segment.firstCapturedMs,
+        segment.captureEndedMs,
+      );
+    }
     record.semanticReviews[0].assistantWavSha256 = track.wav.sha256;
     resealCases(bundle);
     const result = validateBundle(bundle, pins);
@@ -1066,6 +1109,18 @@ test("return WAV digest is checked before decoding", async () => {
       ref === uri ? Buffer.from("other WAV bytes") : artifactBytes.get(ref),
     ),
     { code: "artifact_digest_mismatch" },
+  );
+});
+
+test("readback PCM digest must match the claimed slice of the retrieved return WAV", async () => {
+  const { bundle, pins } = example();
+  const [segment] =
+    bundle.cases[0].execution.observed.media.confirmationReadbacks;
+  segment.pcmSha256 = hash("other-readback-pcm");
+  resealCases(bundle);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "confirmation_readback_pcm_digest_mismatch" },
   );
 });
 

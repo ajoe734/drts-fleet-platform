@@ -1,12 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { join } from "node:path";
-import {
-  ASTERISK_WAV_SAMPLE_BYTES,
-  ASTERISK_WAV_SAMPLE_RATE,
-  getAsteriskWavPcm,
-} from "../../../../apps/voice-media-worker/src/recording/asterisk-wav.ts";
 import {
   check,
   caseShape,
@@ -19,6 +15,15 @@ import {
   runShape,
 } from "./format.mjs";
 import { validateBundle } from "./validate.mjs";
+
+// Load the worker's shared decoder from its CommonJS package with Node 22.
+const {
+  ASTERISK_WAV_SAMPLE_BYTES,
+  ASTERISK_WAV_SAMPLE_RATE,
+  getAsteriskWavPcm,
+} = createRequire(import.meta.url)(
+  "../../../../apps/voice-media-worker/src/recording/asterisk-wav.ts",
+);
 
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const filePath = (root, kind, sha256) => join(root, kind, `${sha256}.json`);
@@ -77,9 +82,15 @@ function verifyReturnWav(bytes, claims) {
       "artifact",
       "assistant_wav_metrics_mismatch",
     );
-    for (const [start, end] of claim.readbackOffsets) {
+    for (const [start, end, sha256] of claim.readbackOffsets) {
+      const segment = pcm.subarray(start, end);
       check(
-        pcmStats(pcm.subarray(start, end)).audible,
+        digestBytes(segment) === sha256,
+        "artifact",
+        "confirmation_readback_pcm_digest_mismatch",
+      );
+      check(
+        pcmStats(segment).audible,
         "artifact",
         "silent_confirmation_readback_wav",
       );
@@ -113,6 +124,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
           ? (media.confirmationReadbacks ?? []).map((segment) => [
               byteOffset(segment.firstCapturedMs),
               byteOffset(segment.captureEndedMs),
+              segment.pcmSha256,
             ])
           : [],
     });
