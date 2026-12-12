@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { format, resolveConfig } from "prettier";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
-import { noiseRecipe, synthesisInput } from "./sources.mjs";
+import { proceduralNoiseWav, synthesisInput } from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
@@ -54,33 +54,6 @@ const catalog = [
   },
 ];
 
-function noiseWav() {
-  const { sampleRate, frames, amplitude } = noiseRecipe;
-  const dataBytes = frames * 2;
-  const wav = Buffer.alloc(44 + dataBytes);
-  wav.write("RIFF", 0);
-  wav.writeUInt32LE(wav.length - 8, 4);
-  wav.write("WAVEfmt ", 8);
-  wav.writeUInt32LE(16, 16);
-  wav.writeUInt16LE(1, 20); // PCM
-  wav.writeUInt16LE(1, 22); // mono
-  wav.writeUInt32LE(sampleRate, 24);
-  wav.writeUInt32LE(sampleRate * 2, 28);
-  wav.writeUInt16LE(2, 32);
-  wav.writeUInt16LE(16, 34);
-  wav.write("data", 36);
-  wav.writeUInt32LE(dataBytes, 40);
-
-  let { state } = noiseRecipe;
-  for (let i = 0; i < frames; i += 1) {
-    state ^= state << 13;
-    state ^= state >>> 17;
-    state ^= state << 5;
-    wav.writeInt16LE((state & (2 * amplitude - 1)) - amplitude, 44 + i * 2);
-  }
-  return wav;
-}
-
 function toolsForSeed() {
   const binary = process.env.VOICE_CORPUS_ESPEAK_NG || "espeak-ng";
   const run = (args) =>
@@ -105,7 +78,7 @@ function buildSeed(seed, tmp, runEspeak) {
   if (!input) throw new Error("seed_source_input_unavailable");
   const wavFile = join(tmp, `${seed.name}.wav`);
   if (!noise) runEspeak([...ttsArgs, "-w", wavFile, "--", input]);
-  const wav = noise ? noiseWav() : readFileSync(wavFile);
+  const wav = noise ? proceduralNoiseWav() : readFileSync(wavFile);
   const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
 
   return {

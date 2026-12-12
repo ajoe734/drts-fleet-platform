@@ -3,7 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { audioTurns, synthesisInput } from "./sources.mjs";
+import { audioTurns, proceduralNoiseWav, synthesisInput } from "./sources.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
@@ -374,6 +374,12 @@ export async function validateCorpus(
         "transcoded_format_mismatch",
       );
       check(bytes.equals(target), "transcode_bytes_mismatch");
+      if (entry.source_type === "noise_overlay") {
+        check(
+          original.equals(proceduralNoiseWav()),
+          "noise_recipe_audio_mismatch",
+        );
+      }
     } catch (error) {
       throw new Error(`utterances[${index}]: ${error.message}`);
     }

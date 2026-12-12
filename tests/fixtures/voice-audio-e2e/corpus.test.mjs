@@ -257,6 +257,20 @@ test("converts 16k stereo to 8k mono and pads only the last packet", () => {
   assert.ok(bytes.subarray(241).every((value) => value === 0xff));
 });
 
+test("rejects speech labeled as procedural noise even with matching audio metadata", async () => {
+  const [speech, , noise] = checkedIn().utterances;
+  await assert.rejects(
+    validateCorpus(
+      manifestFor({
+        ...noise,
+        original: speech.original,
+        transcoded: speech.transcoded,
+      }),
+    ),
+    /noise_recipe_audio_mismatch/,
+  );
+});
+
 test("human consent must be controlled, hash-bound, current and specific to the utterance and stratum", async () => {
   const fixture = controlledFixture({
     isConsentCurrent(evidence, claims) {
