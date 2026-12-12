@@ -8,6 +8,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { format, resolveConfig } from "prettier";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 import { noiseRecipe, synthesisInput } from "./sources.mjs";
@@ -161,9 +163,12 @@ async function main(mode) {
       schema_version: "1.0.0",
       utterances: seeds.map(({ entry }) => entry),
     };
-    const files = new Map([
-      ["manifest.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`)],
-    ]);
+    const filepath = fileURLToPath(new URL("manifest.json", here));
+    const formattedManifest = await format(JSON.stringify(manifest, null, 2), {
+      ...(await resolveConfig(filepath)),
+      filepath,
+    });
+    const files = new Map([["manifest.json", Buffer.from(formattedManifest)]]);
     for (const { wav, pcmu, entry } of seeds) {
       files.set(entry.original.location, wav);
       files.set(entry.transcoded.location, pcmu);
