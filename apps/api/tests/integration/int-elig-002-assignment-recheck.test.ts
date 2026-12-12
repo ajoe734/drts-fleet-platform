@@ -111,6 +111,8 @@ describe("INT-ELIG-002 assignment rechecks", () => {
     const booking = await ownedMobilityService.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "pickup",
+        flightNo: "SIM-INT-ELIG-002",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Taoyuan Airport" },

@@ -458,6 +458,14 @@ export default async function NewBookingPage({
 
     if (
       businessDispatchSubtype === "credit_card_airport_transfer" &&
+      !direction
+    ) {
+      validationErrors.push(
+        "Choose pickup or dropoff for airport transfer bookings.",
+      );
+    }
+    if (
+      businessDispatchSubtype === "credit_card_airport_transfer" &&
       direction === "pickup" &&
       !flightNo
     ) {
@@ -533,12 +541,12 @@ export default async function NewBookingPage({
     try {
       await client.createTenantBooking(command, { idempotencyKey });
       revalidatePath("/booking-list");
-      redirect("/booking-list");
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unknown booking error";
       redirectWithError(message, idempotencyKey);
     }
+    redirect("/booking-list");
   }
 
   return (
@@ -668,9 +676,12 @@ export default async function NewBookingPage({
                 <select
                   id="direction"
                   name="direction"
-                  defaultValue="pickup"
+                  defaultValue=""
                   style={fieldInputStyle}
                 >
+                  <option value="">
+                    Not set (required for airport transfer)
+                  </option>
                   <option value="pickup">Pickup</option>
                   <option value="dropoff">Dropoff</option>
                 </select>
