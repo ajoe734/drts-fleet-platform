@@ -176,6 +176,7 @@
           "VoiceHandoffService.cancelHandoff",
           "VoiceHandoffService.beginTakeover",
           "VoiceConfirmationService",
+          "VoiceBookingDraftService",
           "OwnedMobilityService.commitVoiceOrderMutation"
         ],
         "tables_read_back": [
@@ -187,7 +188,7 @@
           "Assigned queue item reports ringing and can_cancel=true before takeover",
           "cancel_handoff marks handoff cancelled/abandoned, restores active/ai, and NEVER cancels the existing order",
           "Late beginTakeover on cancelled handoff attempt fails closed with VOICE_HANDOFF_INVALID_STATE",
-          "Subsequent prepare_booking_change -> present_confirmation -> respond_to_confirmation increments order aggregate_version 1 -> 2"
+          "Subsequent prepare_booking_change -> present_confirmation -> respond_to_confirmation keeps the same order ready for dispatch, increments aggregate_version 1 -> 2 and persists the new reservationWindowStart"
         ],
         "hosted_pg_execution_status": "pending_candidate_hosted_ci"
       },
@@ -508,7 +509,9 @@
           "VoiceBookingCommandService",
           "VoiceCommandRunnerService",
           "VoiceBookingRepository.createOrGetTaskIntent",
+          "VoiceBookingRepository.upsertLocationTask",
           "VoiceBookingRepository.createProposal",
+          "VoiceBookingDraftService",
           "VoiceConfirmationService.presentProposalConfirmation",
           "VoiceConfirmationService.respondToProposalConfirmation",
           "VoiceSessionService.persistDialogueSnapshot",
@@ -517,15 +520,22 @@
         ],
         "tables_read_back": [
           "voice.dialogue_snapshot",
+          "voice.location_task",
           "voice.proposal",
           "voice.confirmation",
+          "voice.intent",
+          "voice.command_receipt",
+          "voice.call_resource_link",
+          "crm.phase1_call_sessions",
           "ops.phase1_owned_orders"
         ],
         "anti_regression_assertions": [
           "Reconnect under providerConnectionGeneration=2 decrypts exact Task 1 receipt & Task 2 state on the same voiceSessionId",
           "get_operation_status returns Task 1 succeeded receipt without creating a second business world",
           "Expired gen-1 proposal fails closed with PROPOSAL_EXPIRED and transitions voice.proposal.status='expired'",
-          "Revalidated proposalVersion=2 confirms under playback_generation=2 and commits order #2 while preserving single Task 1 order (total=2)"
+          "Generation 2 uses fresh eligible location evidence on the original Task 2 intent and operation",
+          "The exact proposalVersion=2 confirms under playback_generation=2, persists one succeeded receipt and a new order, and replays the same result",
+          "Independent reads find both distinct task orders linked to their own receipts on the same call, with the original Task 1 CRM link preserved"
         ],
         "hosted_pg_execution_status": "pending_candidate_hosted_ci"
       },

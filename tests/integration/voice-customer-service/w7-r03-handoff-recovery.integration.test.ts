@@ -1979,14 +1979,54 @@ describe.skipIf(!connectionString)(
       const executed1 = await task1.runner.execute(accepted1.commandId);
       const order1Id = executed1.orderId!;
 
-      // Both generations use the same task, intent and operation. The
-      // synthetic location inputs match the formal create_booking payload
-      // consumed by VoiceDomainToolPorts, as in the R03 confirmation suite.
-      const buildTask2Payload = () => {
+      const taskRef = "task_r06_2";
+      const operationRef = "op_r06_2";
+      const task2Intent = await h.bookingRepo.createOrGetTaskIntent({
+        voiceSessionId: session.voiceSessionId,
+        taskRef,
+        operationRef,
+        action: "create_owned_order",
+        effect: "create_booking",
+        targetResourceType: "order",
+      });
+      const createTask2Proposal = async (proposalVersion: 1 | 2) => {
         const { bookingQualification: q, bookingRequirements: r } =
           buildW7BookingSnapshot(session);
-        return {
-          taskRef: "task_r06_2",
+        const locationEvidenceRefs = await Promise.all(
+          (["pickup", "dropoff"] as const).map(async (field) => {
+            const location = q[field];
+            const locationRef = `loc_r06_${field}_${randomUUID()}`;
+            const evidence = await h.bookingRepo.upsertLocationTask({
+              locationTaskRef: `loctask_r06_${field}_${session.voiceSessionId}`,
+              voiceSessionId: session.voiceSessionId,
+              taskRef,
+              field,
+              resolutionState: "operationally_validated",
+              currentClues: [],
+              rejectedCandidateRefs: [],
+              candidates: [],
+              selectedCandidateRef: location.selectedCandidateId,
+              locationRef,
+              locationKind: "street_address",
+              resolvedLocation: { ...location },
+              pickupPlan: null,
+              operationalStatus: "eligible",
+              expiresAt: location.validUntil,
+            });
+            expect(evidence).toMatchObject({
+              resolutionVersion: proposalVersion,
+              locationRef,
+              operationalStatus: "eligible",
+            });
+            return locationRef;
+          }),
+        );
+        const payload = {
+          taskRef,
+          qualificationScope: {
+            resourceScopeId: q.resourceScopeId,
+            scopeVersion: q.scopeVersion,
+          },
           pickupLocation: q.pickup,
           dropoffLocation: q.dropoff,
           timing: { mode: q.timingMode },
@@ -1997,38 +2037,29 @@ describe.skipIf(!connectionString)(
           productPreference: q.runtimeProfileCode,
           passengerInstructions: null,
         };
+        return h.bookingRepo.createProposal({
+          proposalRef: `prop_r06_v${proposalVersion}_${randomUUID()}`,
+          voiceSessionId: session.voiceSessionId,
+          intentId: task2Intent.intentId,
+          taskRef,
+          operationRef,
+          proposalVersion,
+          effect: "create_booking",
+          resourceRefs: [],
+          payload,
+          payloadHash: createHash("sha256")
+            .update(JSON.stringify(payload))
+            .digest("hex"),
+          resourceVersions: {},
+          policyVersion: `scope-v${q.scopeVersion}`,
+          locationEvidenceRefs,
+          authoritativeReadback: `請確認第二筆叫車：${q.pickup.address.address}至${q.dropoff.address.address}。`,
+          readbackVersion: `v${proposalVersion}`,
+          confirmationPurpose: "create_booking",
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        });
       };
-      const task2Intent = await h.bookingRepo.createOrGetTaskIntent({
-        voiceSessionId: session.voiceSessionId,
-        taskRef: "task_r06_2",
-        operationRef: "op_r06_2",
-        action: "create_owned_order",
-        effect: "create_booking",
-        targetResourceType: "order",
-      });
-      const payloadV1 = buildTask2Payload();
-      const propV1 = await h.bookingRepo.createProposal({
-        proposalRef: `prop_r06_v1_${randomUUID().slice(0, 8)}`,
-        voiceSessionId: session.voiceSessionId,
-        intentId: task2Intent.intentId,
-        taskRef: "task_r06_2",
-        operationRef: "op_r06_2",
-        proposalVersion: 1,
-        effect: "create_booking",
-        resourceRefs: [],
-        payload: payloadV1,
-        payloadHash: createHash("sha256")
-          .update(JSON.stringify(payloadV1))
-          .digest("hex"),
-        resourceVersions: {},
-        policyVersion: "r06-v1",
-        locationEvidenceRefs: [],
-        authoritativeReadback:
-          "請確認第二筆叫車：台北車站至台北市信義區市府路45號。",
-        readbackVersion: "v1",
-        confirmationPurpose: "create_booking",
-        expiresAt: new Date(Date.now() + 180_000).toISOString(),
-      });
+      const propV1 = await createTask2Proposal(1);
 
       const presentedV1 =
         await h.confirmationService.presentProposalConfirmation({
@@ -2140,30 +2171,12 @@ describe.skipIf(!connectionString)(
       );
       expect(propV1Row.rows[0]?.status).toBe("expired");
 
-      // Revalidate Task 2 with proposalVersion=2 under generation 2 -> arm -> confirm -> commit order #2.
-      const payloadV2 = buildTask2Payload();
-      const propV2 = await h.bookingRepo.createProposal({
-        proposalRef: `prop_r06_v2_${randomUUID().slice(0, 8)}`,
-        voiceSessionId: session.voiceSessionId,
-        intentId: task2Intent.intentId,
-        taskRef: "task_r06_2",
-        operationRef: "op_r06_2",
-        proposalVersion: 2,
-        effect: "create_booking",
-        resourceRefs: [],
-        payload: payloadV2,
-        payloadHash: createHash("sha256")
-          .update(JSON.stringify(payloadV2))
-          .digest("hex"),
-        resourceVersions: {},
-        policyVersion: "r06-v2",
-        locationEvidenceRefs: [],
-        authoritativeReadback:
-          "重連後重新確認第二筆叫車：台北車站至台北市信義區市府路45號。",
-        readbackVersion: "v2",
-        confirmationPurpose: "create_booking",
-        expiresAt: new Date(Date.now() + 180_000).toISOString(),
-      });
+      // Replace the synthetic location evidence for the same task before
+      // arming proposal version 2 under provider generation 2.
+      const propV2 = await createTask2Proposal(2);
+      expect(propV2.locationEvidenceRefs).not.toEqual(
+        propV1.locationEvidenceRefs,
+      );
       const presentedV2 =
         await h.confirmationService.presentProposalConfirmation({
           voiceSessionId: session.voiceSessionId,
@@ -2196,12 +2209,14 @@ describe.skipIf(!connectionString)(
           }),
         });
       const confirmedV2 = await confirmTask2();
-      expect(confirmedV2.outcome).toBe("ok");
-      expect(confirmedV2.data).toMatchObject({
-        effect: "create_booking",
-        task_ref: "task_r06_2",
-        operation_ref: "op_r06_2",
-        receipt_status: "succeeded",
+      expect(confirmedV2).toMatchObject({
+        outcome: "ok",
+        data: {
+          effect: "create_booking",
+          task_ref: taskRef,
+          operation_ref: operationRef,
+          receipt_status: "succeeded",
+        },
       });
       expect(confirmedV2.data.booking_ref).toBeTruthy();
       const order2Id = String(confirmedV2.data.booking_ref);
@@ -2210,7 +2225,7 @@ describe.skipIf(!connectionString)(
       expect(replayV2.outcome).toBe("ok");
       expect(replayV2.data).toMatchObject({
         booking_ref: order2Id,
-        operation_ref: "op_r06_2",
+        operation_ref: operationRef,
         idempotent_replay: true,
       });
 
@@ -2230,13 +2245,15 @@ describe.skipIf(!connectionString)(
            AND l.voice_session_id = i.voice_session_id AND l.resource_type = 'order'
          WHERE c.confirmation_id = $1 AND c.voice_session_id = $2
            AND p.proposal_id = $3 AND p.proposal_version = 2 AND p.status = 'consumed'
-           AND i.intent_id = $4 AND i.task_ref = 'task_r06_2' AND i.operation_ref = 'op_r06_2'
+           AND i.intent_id = $4 AND i.task_ref = $5 AND i.operation_ref = $6
            AND o.record->>'customerConfirmationId' = c.confirmation_id::text`,
         [
           presentedV2.confirmationId,
           session.voiceSessionId,
           propV2.proposalId,
           task2Intent.intentId,
+          taskRef,
+          operationRef,
         ],
       );
       expect(gen2ConfRow.rows).toEqual([
