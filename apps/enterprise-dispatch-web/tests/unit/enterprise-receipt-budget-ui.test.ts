@@ -563,3 +563,171 @@ it("refreshes the actual draft preview when pickup changes", async () => {
   expect(requests[0].command.pickupAddressId).toBe("saved-pickup");
   expect(requests[1].command).not.toHaveProperty("pickupAddressId");
 });
+
+it.each([
+  {
+    locale: "en",
+    centerBalance: /Rides left: 8/,
+    approvalUnavailable: "Approval preview unavailable",
+    quotaBlocked: "Booking blocked by quota",
+  },
+  {
+    locale: "zh",
+    centerBalance: /可用趟次：8/,
+    approvalUnavailable: "暫時無法預覽審批結果",
+    quotaBlocked: "額度限制，無法預約",
+  },
+] as const)(
+  "shows the tenant quota block in the $locale draft when only approval evaluation fails",
+  async ({ locale, centerBalance, approvalUnavailable, quotaBlocked }) => {
+    const load = loadBookingUi(locale);
+    const { LanguageProvider } = load<typeof import("@/lib/i18n")>(
+      resolve(appRoot, "lib/i18n"),
+    );
+    const { EnterpriseBookingForm } = load<
+      typeof import("@/components/booking-form/enterprise-booking-form")
+    >(resolve(appRoot, "components/booking-form/enterprise-booking-form.tsx"));
+    const { createEnterpriseBookingDraft } = load<
+      typeof import("@/lib/enterprise-booking-draft")
+    >(resolve(appRoot, "lib/enterprise-booking-draft"));
+    const { POST: postPreview } = load<
+      typeof import("@/app/bookings/preview/route")
+    >(resolve(appRoot, "app/bookings/preview/route.ts"));
+    const { default: ReviewBookingPage } = load<
+      typeof import("@/app/bookings/review/page")
+    >(resolve(appRoot, "app/bookings/review/page.tsx"));
+    const apiOrigin = "https://enterprise.invalid";
+    const center = { code: "ENG", name: "Engineering", activeFlag: true };
+    const fare = { currency: "TWD", amountMinor: 72525 };
+    const periodKey = "2099-01";
+    const reservationWindowStart = "2099-01-05T02:00:00.000Z";
+    const evaluateApproval = vi.fn(() => new Response(null, { status: 503 }));
+    const submit = vi.fn();
+    vi.stubEnv("DRTS_API_URL", apiOrigin);
+    vi.stubEnv("NEXT_PUBLIC_API_URL", apiOrigin);
+    vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      const url = new URL(input, apiOrigin);
+      const respond = (data: unknown) => Response.json({ data });
+      switch (url.pathname) {
+        case "/bookings/preview":
+          return postPreview(new Request(url, init));
+        case "/api/auth/session":
+          return respond({
+            active: true,
+            identity: {
+              realm: "tenant",
+              tenantId: "tenant-eng",
+              scopes: ["tenant:read", "tenant:write"],
+            },
+          });
+        case "/api/tenant/cost-centers":
+          return respond({ items: [center] });
+        case "/api/tenant/cost-centers/ENG/quota":
+          return respond({
+            periodKey,
+            limit: { currency: fare.currency },
+            usage: { amountMinorRemaining: 372525 },
+          });
+        case "/api/tenant/bookings/fare-preview":
+          return respond({
+            quotedFare: fare,
+            inputSnapshot: {
+              costCenterCode: center.code,
+              reservationWindowStart,
+            },
+          });
+        case "/api/tenant/quotas/preview":
+          return respond({
+            periodKey,
+            impacts: [
+              {
+                scope: "tenant",
+                dimension: "booking_count",
+                remainingAfter: -1,
+                triggered: "block",
+              },
+              {
+                scope: "tenant",
+                dimension: "amount_minor",
+                remainingAfter: 100000,
+                triggered: "none",
+              },
+              {
+                scope: "cost_center",
+                dimension: "booking_count",
+                remainingAfter: 8,
+                triggered: "none",
+              },
+              {
+                scope: "cost_center",
+                dimension: "amount_minor",
+                remainingAfter: 300000,
+                triggered: "none",
+              },
+            ],
+            combinedTriggered: "block",
+          });
+        case "/api/tenant/approval-rules/evaluate":
+          return evaluateApproval();
+        case "/api/tenant/bookings":
+        case "/control-plane-proxy/api/tenant/bookings":
+          submit(init?.method);
+          return new Response(null, { status: 409 });
+        default:
+          return new Response(null, { status: 404 });
+      }
+    });
+    const wrap = (children: React.ReactNode) =>
+      React.createElement(LanguageProvider, {
+        defaultLocale: locale,
+        children,
+      });
+    const form = render(
+      wrap(
+        React.createElement(EnterpriseBookingForm, {
+          initialDraft: {
+            ...createEnterpriseBookingDraft(locale),
+            pickup: "Office",
+            dropoff: "Station",
+            costCenterCode: center.code,
+            costCenterLabel: "ENG · Engineering",
+            reservationDate: "2099-01-05",
+            reservationTime: "10:00",
+          },
+          passengers: [],
+          addresses: [],
+          costCenters: ["ENG · Engineering"],
+        }),
+      ),
+    );
+    expect(await screen.findByText(centerBalance)).toBeDefined();
+    expect(screen.getByText(approvalUnavailable)).toBeDefined();
+    expect(evaluateApproval).toHaveBeenCalledTimes(1);
+    expect.soft(screen.queryByText(quotaBlocked)).not.toBeNull();
+
+    const reviewLink = form.container.querySelector<HTMLAnchorElement>(
+      '[data-drt-intent="enterprise-review"]',
+    )!;
+    expect(reviewLink.getAttribute("aria-disabled")).not.toBe("true");
+    const searchParams = Object.fromEntries(
+      new URL(reviewLink.href).searchParams,
+    );
+    form.unmount();
+    render(
+      wrap(
+        await ReviewBookingPage({
+          searchParams: Promise.resolve(searchParams),
+        }),
+      ),
+    );
+    const submitButton = screen.getByTestId<HTMLButtonElement>(
+      "enterprise-booking-submit",
+    );
+    expect(evaluateApproval).toHaveBeenCalledTimes(2);
+    expect(submitButton.dataset.ready).toBe("true");
+    expect(submitButton.disabled).toBe(true);
+    fireEvent.click(submitButton);
+    expect(submit).not.toHaveBeenCalled();
+  },
+);

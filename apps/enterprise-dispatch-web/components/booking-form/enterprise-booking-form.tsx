@@ -556,6 +556,8 @@ export function EnterpriseBookingForm({
   } | null>(null);
   const matchingPolicy =
     policyResult?.request === previewRequest ? policyResult : null;
+  const quotaBlocked =
+    matchingPolicy?.data?.impact?.combinedTriggered === "block";
   const preview = formatEnterpriseBookingPolicyPreview(
     matchingPolicy?.data,
     locale,
@@ -1264,6 +1266,16 @@ export function EnterpriseBookingForm({
             }
             last
           />
+          <div role="status">
+            {quotaBlocked && (
+              <EBanner
+                t={t}
+                tone="danger"
+                title={tr("new.check.quotaBlocked")}
+                style={{ marginTop: 12 }}
+              />
+            )}
+          </div>
         </ECard>
 
         {isReservationWindowInvalid ? (
