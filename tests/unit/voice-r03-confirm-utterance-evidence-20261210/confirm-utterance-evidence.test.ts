@@ -1,4 +1,13 @@
-import { createR03Bridge } from "./bridge-fixture";
+import {
+  createR03Bridge,
+  makeSpeechMuLawFrame,
+  readbackPcm,
+  transmitReadback,
+} from "./bridge-fixture";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
@@ -60,15 +69,6 @@ function makeCapabilityEnvelope(token: string): VoiceCapabilityTokenEnvelope {
   };
 }
 
-/** Valid non-zero G.711 mu-law samples above the local VAD's RMS threshold
- * so `handleInboundAudio`'s own speech-onset check fires (same construction
- * as the proven `f02-confirmation-readback-wiring.test.ts` fixture). */
-function makeSpeechMuLawFrame(): Uint8Array {
-  const frame = new Uint8Array(160);
-  frame.fill(0x1e);
-  return frame;
-}
-
 function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   const dataBytes = sampleCount * 2;
   const buf = new ArrayBuffer(44 + dataBytes);
@@ -91,8 +91,9 @@ function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   view.setUint16(34, 16, true);
   writeAscii(36, "data");
   view.setUint32(40, dataBytes, true);
+  const samples = readbackPcm(sampleCount);
   for (let i = 0; i < sampleCount; i += 1) {
-    view.setInt16(44 + i * 2, 3_000, true);
+    view.setInt16(44 + i * 2, samples[i]!, true);
   }
   return new Uint8Array(buf);
 }
@@ -550,8 +551,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     const duplex = createFakeDuplexSession();
     const sentFrames: Uint8Array[] = [];
     const pbx: NativePbxAudioPort = {
-      sendAudio: (_sid, chunk) => {
+      sendAudio: (_sid, chunk, onTransmitted) => {
         sentFrames.push(chunk);
+        onTransmitted?.();
       },
       flush: vi.fn(),
     };
@@ -559,7 +561,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     const capturedTrustedContexts: TrustedExecutionContext[] = [];
     const wavRenderer = vi.fn(async () => makeValidAsteriskWav(320));
     const pbxAudioPlayer = createPbxConfirmationReadbackAudioPlayer(
-      { sendAudio: (sid, chunk) => pbx.sendAudio(sid, chunk) },
+      {
+        sendAudio: (sid, chunk, onTransmitted) =>
+          pbx.sendAudio(sid, chunk, onTransmitted),
+      },
       wavRenderer,
     );
     const apiClient = buildApiClient(stack, capturedTrustedContexts);
@@ -713,7 +718,8 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       createNativeToolCallExecutor(bargeInApiClient);
     const bargeInReadback = createNativeConfirmationReadbackPlayer({
       voiceApiClient: bargeInApiClient,
-      playAudio: async (_input, signal) => {
+      playAudio: async (_input, signal, onTransmitted) => {
+        transmitReadback(onTransmitted);
         capturedAudioSignal = signal;
         return await new Promise<boolean>((resolve) => {
           resolvePlayAudio = resolve;
@@ -787,10 +793,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       const executeToolCall = createNativeToolCallExecutor(apiClient);
       const playConfirmationReadback = createNativeConfirmationReadbackPlayer({
         voiceApiClient: apiClient,
-        playAudio: async () =>
-          await new Promise<boolean>((resolve) => {
+        playAudio: async (_input, _signal, onTransmitted) => {
+          transmitReadback(onTransmitted);
+          return new Promise<boolean>((resolve) => {
             resolvePlayAudio = resolve;
-          }),
+          });
+        },
       });
 
       const route = new NativeVoiceCallRoute({
@@ -924,6 +932,176 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         "awaiting_confirmation",
       );
       expect(stack.getSessionState().confirmationState).toBe("awaiting_answer");
+    }
+  });
+
+  it.each(["reconnected", "late-frame"])(
+    "retires a prior playback reference on %s without consuming the proposal",
+    async (scenario) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      let previous: ((audio: Uint8Array) => void) | undefined;
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        async (_input, _signal, sent) => {
+          if (!previous) {
+            previous = sent;
+            transmitReadback(sent);
+          }
+          return true;
+        },
+      );
+      const present = async (expected: number) => {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(expected);
+      };
+      try {
+        await present(1);
+        expect(previous).toBeTypeOf("function");
+        bridge.speech();
+        bridge.silence();
+        if (scenario === "reconnected") {
+          bridge.emit({ kind: "reconnected", attempt: 1 });
+        } else {
+          await present(2);
+        }
+        transmitReadback(previous);
+        bridge.speech();
+        bridge.silence();
+        const response = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        expect(response.outcome).toBe("rejected");
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it.each(["unchanged", "delayed", "attenuated"])(
+    "rejects %s carrier readback echo and then accepts a distinct caller through the bridge",
+    async (variant) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const sent: Uint8Array[] = [];
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_sid, chunk, onTransmitted) => {
+            sent.push(chunk.slice());
+            onTransmitted?.();
+          },
+        },
+        async () => makeValidAsteriskWav(320),
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        expect(bridge.events[0]?.event_type).toBe(
+          "confirmation_readback_completed",
+        );
+        expect(sent).toHaveLength(2);
+        // Take the reference from the real WAV -> carrier path. An offset of
+        // 37 samples forces the echo to straddle two transmitted frames.
+        const first = sent[0]!;
+        const echoed =
+          variant === "delayed"
+            ? Uint8Array.from([...first, ...sent[1]!]).slice(37, 197)
+            : variant === "attenuated"
+              ? pcm16ToMuLaw(
+                  muLawToPcm16(first).map((sample) => Math.round(sample / 2)),
+                )
+              : first;
+        if (variant !== "unchanged") expect(echoed).not.toEqual(first);
+        if (variant === "delayed") bridge.silence();
+        bridge.inbound(echoed);
+        bridge.silence();
+        expect(await respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(stack.getSessionState().confirmationState).toBe(
+          "awaiting_answer",
+        );
+
+        bridge.speech();
+        bridge.silence();
+        expect((await respond()).outcome).toBe("ok");
+        expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
+        expect(stack.getSessionState().confirmationState).toBe("consumed");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it("does not trust a local speech onset if the player acknowledges completion without a transmitted reference", async () => {
+    const stack = createRealConfirmationStack();
+    const contexts: TrustedExecutionContext[] = [];
+    let provideReference = false;
+    const bridge = createR03Bridge(
+      SESSION_ID,
+      buildApiClient(stack, contexts),
+      async (_input, _signal, onTransmitted) => {
+        if (provideReference) transmitReadback(onTransmitted);
+        return true;
+      },
+    );
+    const present = async () => {
+      const count = bridge.events.length;
+      await bridge.tool({
+        name: "present_confirmation",
+        args: { proposal_ref: "prop_r03_1" },
+      });
+      await bridge.played(count + 1);
+    };
+    const confirm = () => {
+      bridge.speech();
+      bridge.silence();
+      return bridge.tool({
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      });
+    };
+    try {
+      await present();
+      expect((await confirm()).outcome).toBe("rejected");
+      expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      expect(stack.getProposal("prop_r03_1")?.status).toBe(
+        "awaiting_confirmation",
+      );
+      provideReference = true;
+      await present();
+      expect((await confirm()).outcome).toBe("ok");
+      expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
+    } finally {
+      bridge.close();
     }
   });
 

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import type {
   VoiceAgentToolCall,
   VoiceToolExecutionResult,
@@ -18,6 +19,33 @@ import {
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
+// Independent 8 kHz waveforms keep the positive caller control distinct from
+// the transmitted prompt, including after G.711 quantization or a frame shift.
+export function readbackPcm(samples = 320): Int16Array {
+  return Int16Array.from({ length: samples }, (_, i) => {
+    const t = (2 * Math.PI * i) / 8_000;
+    return Math.round(6_500 * Math.sin(413 * t) + 3_000 * Math.sin(727 * t));
+  });
+}
+
+export function makeSpeechMuLawFrame(): Uint8Array {
+  return pcm16ToMuLaw(
+    Int16Array.from({ length: 160 }, (_, i) => {
+      const t = (2 * Math.PI * i) / 8_000;
+      return Math.round(
+        7_000 * Math.sin(233 * t) + 2_500 * Math.sin(1_123 * t),
+      );
+    }),
+  );
+}
+
+export function transmitReadback(onTransmitted?: (frame: Uint8Array) => void) {
+  const audio = pcm16ToMuLaw(readbackPcm());
+  for (let offset = 0; offset < audio.length; offset += 160) {
+    onTransmitted?.(audio.slice(offset, offset + 160));
+  }
+}
+
 /** Only external PBX, duplex provider and HTTP transport are replaced. */
 export function createR03Bridge(
   sessionId: string,
@@ -28,7 +56,15 @@ export function createR03Bridge(
     | "executeToolCall"
     | "markConfirmationReadbackCompleted"
   >,
-  playAudio: NativeConfirmationReadbackAudioPlayer = async () => true,
+  playAudio: NativeConfirmationReadbackAudioPlayer = async (
+    _input,
+    signal,
+    onTransmitted,
+  ) => {
+    if (signal.aborted) return false;
+    transmitReadback(onTransmitted);
+    return true;
+  },
   supportsInputTranscript = false,
 ) {
   const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
@@ -93,21 +129,16 @@ export function createR03Bridge(
   const emit = (event: NativeVoiceDuplexEvent) => {
     for (const listener of listeners) listener(event);
   };
+  const inbound = (chunk: Uint8Array) =>
+    source.emit("audio.inbound", { sessionId, chunk });
   let sequence = 0;
   return {
     events,
     bridge,
     emit,
-    speech: () =>
-      source.emit("audio.inbound", {
-        sessionId,
-        chunk: new Uint8Array(160).fill(0x1e),
-      }),
-    silence: () =>
-      source.emit("audio.inbound", {
-        sessionId,
-        chunk: new Uint8Array(160).fill(0xff),
-      }),
+    inbound,
+    speech: () => inbound(makeSpeechMuLawFrame()),
+    silence: () => inbound(new Uint8Array(160).fill(0xff)),
     async tool(proposal: VoiceAgentToolCall) {
       const callId = `r03_call_${++sequence}`;
       emit({

@@ -26,7 +26,10 @@ import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-bookin
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import type { NativeConfirmationReadbackAudioPlayer } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
-import { createR03Bridge } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import {
+  createR03Bridge,
+  transmitReadback,
+} from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -368,13 +371,12 @@ describe.skipIf(!connectionString)(
       "rejects uncorrelated provider/echo input (%s), then accepts local caller",
       async (timing) => {
         let release!: (ok: boolean) => void;
-        const f = await fixture(
-          async () =>
-            new Promise<boolean>((resolve) => {
-              release = resolve;
-            }),
-          true,
-        );
+        const f = await fixture(async (_input, _signal, onTransmitted) => {
+          transmitReadback(onTransmitted);
+          return new Promise<boolean>((resolve) => {
+            release = resolve;
+          });
+        }, true);
         if (timing === "before")
           f.bridge.emit({ kind: "input_speech_started", itemId: "echo" });
         const presenting = f.present();
@@ -526,7 +528,8 @@ describe.skipIf(!connectionString)(
       let release!: (ok: boolean) => void;
       let signal: AbortSignal | undefined;
       let hold = true;
-      const f = await fixture(async (_input, s) => {
+      const f = await fixture(async (_input, s, onTransmitted) => {
+        transmitReadback(onTransmitted);
         signal = s;
         return hold
           ? new Promise<boolean>((resolve) => {
