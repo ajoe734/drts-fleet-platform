@@ -208,6 +208,11 @@ def main():
     moddir = stage / PREFIX.lstrip("/") / "lib/asterisk/modules"
     for name in catalogs["ASTERISK_PILOT_CUSTOM_MODULES"]:
         shutil.copy2(modules / name, moddir / name)
+    licenses = stage / PREFIX.lstrip("/") / "share/licenses"
+    licenses.mkdir(parents=True)
+    for name, file in (("asterisk-COPYING", source / "COPYING"), ("libsrtp-LICENSE", srtp / "LICENSE"),
+                       ("pjproject-COPYING", source / "third-party/pjproject/source/COPYING")):
+        shutil.copyfile(file, licenses / name)
     runner.run("source-recheck", ["sh", modules / "prepare-asterisk-source.sh", source, "verify"])
     # Verification and packaging are separate entry points, usable by the reviewer.
     print("Staged build complete: " + str(stage), flush=True)

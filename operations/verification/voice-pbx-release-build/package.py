@@ -28,15 +28,26 @@ def pack(stage, snapshot, library_dirs, output):
     manifest = stage / "opt/drts-pbx/share/drts-build.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+    # Runtime archive: omit SDK headers/pkg-config files containing build flags.
+    # Full make-install output remains in stage for inspection.
+    members = {Path(e["path"]) for e in report["dependencyClosure"] if Path(e["path"]).is_relative_to(stage)}
+    members.add(manifest)
+    members.update(p for p in (stage / "opt/drts-pbx/share/licenses").rglob("*") if p.is_file())
+    for link in (stage / "opt/drts-pbx/lib").glob("*.so*"):
+        if link.is_symlink() and link.resolve() in members:
+            members.add(link)
+    for member in list(members):
+        members.update(parent for parent in member.parents if parent != stage and parent.is_relative_to(stage))
     with Path(output).open("xb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as zipped:
             with tarfile.open(mode="w", fileobj=zipped, format=tarfile.PAX_FORMAT) as archive:
-                for path in sorted(stage.rglob("*")):
+                for path in sorted(members):
                     info = archive.gettarinfo(str(path), str(path.relative_to(stage)))
                     info.uid = info.gid = 0
                     info.uname = info.gname = "root"
                     info.mtime = 1797033600
                     info.pax_headers = {}
+                    info.mode = 0o777 if info.issym() else 0o755 if info.isdir() or path.read_bytes()[:4] == b"\x7fELF" else 0o644
                     if info.isfile():
                         with path.open("rb") as stream:
                             archive.addfile(info, stream)
