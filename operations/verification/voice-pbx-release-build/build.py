@@ -31,6 +31,64 @@ def identity(path):
     return {"path": str(path), "sha256": digest(path), "bytes": path.stat().st_size}
 
 
+def export_source(snapshot, *, repo=HERE.parents[2], lock=LOCK):
+    """Export only the reviewed Git blobs. No checkout filters or implicit fetches."""
+    # Missing objects in a partial clone must not start a network transfer.
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, env=env,
+                              input=stdin, stdout=subprocess.PIPE, check=True, timeout=30).stdout
+
+    pin = lock["sourceCommit"]
+    if not re.fullmatch(r"[a-f0-9]{40}", pin):
+        raise ValueError("Invalid PBX source commit")
+    # Only a missing object permits substitution. Errors reading a local pin
+    # or a pin whose contents fail verification must never fall back to HEAD.
+    kind = git("cat-file", "--batch-check=%(objecttype)", stdin=(pin + "\n").encode())
+    if kind == (pin + " missing\n").encode():
+        resolved = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    elif kind == b"commit\n":
+        resolved = pin
+    else:
+        raise ValueError("Invalid PBX source object")
+
+    expected = lock["sourceFileSha256"]
+    entries = {}
+    listing = git("ls-tree", "-rzl", "--full-tree", resolved, "--", *SOURCE_PATHS)
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b"\t", 1)
+        path = raw_path.decode()
+        mode, kind, oid, size = metadata.decode().split()
+        if path not in expected or path in entries:
+            raise ValueError("Unexpected PBX source path: " + path)
+        if kind != "blob" or mode != lock["sourceFileMode"] or mode != "100644":
+            raise ValueError("Unexpected PBX source mode or type: " + path)
+        entries[path] = (oid, int(size))
+    missing = expected.keys() - entries.keys()
+    if missing:
+        raise ValueError("Missing PBX source paths: " + ", ".join(sorted(missing)))
+    if sum(size for _, size in entries.values()) != lock["sourceBytes"]:
+        raise ValueError("PBX source size differs from reviewed inputs")
+
+    # The entire reviewed input is ~156 kB. Check it before writing any file.
+    blobs = {}
+    for path, (oid, _) in entries.items():
+        data = git("cat-file", "blob", oid)
+        if hashlib.sha256(data).hexdigest() != expected[path]:
+            raise ValueError("PBX source digest mismatch: " + path)
+        blobs[path] = data
+    snapshot.mkdir()
+    for path, data in blobs.items():
+        target = snapshot / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o644)
+    return resolved
+
+
 def dependency_profile(sysroot):
     inventory = [{"file": str(p.relative_to(sysroot)), "sha256": digest(p), "bytes": p.stat().st_size,
                   "link": str(p.readlink()) if p.is_symlink() else None}
@@ -131,18 +189,14 @@ def main():
     env.update({"LC_ALL": "C", "TZ": "UTC", "SOURCE_DATE_EPOCH": "1797033600", "ZERO_AR_DATE": "1"})
     runner = Runner(args.work, env)
     runner.run("toolchain", ["sh", "-c", "gcc --version; ld --version; make --version; python3 --version; uname -m"])
-    # Only export the small task inputs from the fixed reviewed source, not a repo copy.
     snapshot = args.work / "snapshot"
-    snapshot.mkdir()
-    with (args.work / "source.tar").open("wb") as stream:
-        subprocess.run(["git", "archive", LOCK["sourceCommit"], *SOURCE_PATHS], stdout=stream, check=True, timeout=60)
-    extract(args.work / "source.tar", snapshot)
-    (args.work / "source.tar").unlink()
+    resolved_source = export_source(snapshot)
     modules = snapshot / SOURCE_PATHS[0]
     constants = (snapshot / SOURCE_PATHS[1]).read_text()
     catalogs = catalog(constants)
     source_inputs = [identity(p) for p in sorted(snapshot.rglob("*")) if p.is_file()]
     metadata = {"lock": LOCK, "archives": archives, "sourceInputs": source_inputs,
+                "resolvedSourceCommit": resolved_source,
                 "sysroot": str(sysroot), "pkgConfig": identity(pkgconfig), "jobs": args.jobs,
                 "environment": {k: env[k] for k in ("LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE")},
                 "catalog": catalogs, "hostPackages": packages, "invocation": sys.argv,
