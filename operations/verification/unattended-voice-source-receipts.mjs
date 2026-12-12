@@ -227,6 +227,92 @@ export function reconcileSourceReceipts({
     }
     return total;
   };
+  // The GCP source signs the charged subset for each profile. Copies of the same
+  // original invoice are admitted only after the full partition reconciles.
+  const jointInvoices = new Map();
+  function jointCloudShare(item, calls, rawTotal) {
+    const a = item.allocation;
+    const uniqueIds = (ids) =>
+      Array.isArray(ids) &&
+      ids.length > 0 &&
+      ids.every(opaque) &&
+      new Set(ids).size === ids.length;
+    gate(
+      exactFields(a, [
+        "method",
+        "scope_id",
+        "invoice_id",
+        "candidate_sha",
+        "candidate_id",
+        "denominator_call_ids",
+        "allocated_call_ids",
+      ]) &&
+        opaque(a.invoice_id) &&
+        opaque(a.scope_id) &&
+        a.candidate_sha === report.candidate_sha &&
+        a.candidate_id === item.candidate_id &&
+        uniqueIds(a.denominator_call_ids) &&
+        uniqueIds(a.allocated_call_ids) &&
+        a.denominator_call_ids.every((id) => globalCalls.has(id)) &&
+        a.allocated_call_ids.length === calls.size &&
+        a.allocated_call_ids.every((id) => calls.has(id)) &&
+        item.rows.every((row) =>
+          exactFields(row, ["record_id", "amount_micros"]),
+        ),
+      "Invalid shared invoice or unapproved charged calls.",
+    );
+    const ordered = [...a.denominator_call_ids].sort();
+    const members = new Set(ordered);
+    gate(
+      a.allocated_call_ids.every((id) => members.has(id)),
+      "Charged call outside shared invoice.",
+    );
+    const rows = item.rows
+      .map((row) => [row.record_id, row.amount_micros])
+      .sort();
+    const identity = JSON.stringify([
+      a.scope_id,
+      item.period.start,
+      item.period.end,
+      item.currency,
+      ordered,
+      rows,
+    ]);
+    let invoice = jointInvoices.get(a.invoice_id);
+    if (!invoice) {
+      invoice = {
+        identity,
+        rows,
+        denominator: ordered.length,
+        charged: new Set(),
+        participants: 0,
+      };
+      jointInvoices.set(a.invoice_id, invoice);
+    }
+    gate(
+      invoice.identity === identity,
+      "Conflicting attestations for one shared invoice.",
+    );
+    invoice.participants++;
+    for (const id of a.allocated_call_ids) {
+      gate(
+        !invoice.charged.has(id),
+        "A shared invoice call was charged twice.",
+      );
+      invoice.charged.add(id);
+    }
+    const total = BigInt(rawTotal);
+    const count = BigInt(ordered.length);
+    const extra = Number(total % count);
+    // Bytewise ASCII call ID order is independent of bundle or row order.
+    const extraForProfile = ordered
+      .slice(0, extra)
+      .filter((id) => calls.has(id)).length;
+    return Number(
+      (total / count) * BigInt(calls.size) + BigInt(extraForProfile),
+    );
+  }
+
   for (const role of ROLES) {
     if (!files[role]) continue;
     const bundle = readBundle(files[role], gate);
@@ -280,15 +366,18 @@ export function reconcileSourceReceipts({
         Array.isArray(item.rows) && item.rows.length > 0,
         "An empty source record set cannot establish zero cost.",
       );
+      const sharedCloud =
+        role === "gcp" && item.allocation?.method === "joint_equal_per_call";
+      const receiptRows = sharedCloud ? new Set() : seenRows;
       for (const row of item.rows) {
         const rowKey = `${role}:${row.record_id}`;
         gate(
           opaque(row.record_id) &&
-            !seenRows.has(rowKey) &&
+            !receiptRows.has(rowKey) &&
             micros(row.amount_micros),
           "Duplicate source pricing row or invalid integer micros.",
         );
-        seenRows.add(rowKey);
+        receiptRows.add(rowKey);
       }
       const rawTotal = safeSum(item.rows.map((row) => row.amount_micros));
       const calls = new Map(batch.calls.map((call) => [call.call_id, call]));
@@ -323,6 +412,8 @@ export function reconcileSourceReceipts({
           }
           calls.delete(row.call_id);
         }
+      } else if (sharedCloud) {
+        amount = jointCloudShare(item, calls, rawTotal);
       } else {
         gate(
           item.rows.every((row) =>
@@ -420,6 +511,20 @@ export function reconcileSourceReceipts({
         allocation: item.allocation,
         call_denominator: batch.calls.length,
       });
+    }
+  }
+  for (const invoice of jointInvoices.values()) {
+    gate(
+      invoice.participants >= 2 && invoice.charged.size === invoice.denominator,
+      "Shared invoice denominator is not fully accounted for by approved profiles.",
+    );
+    for (const [id] of invoice.rows) {
+      const key = `gcp:${id}`;
+      gate(
+        !seenRows.has(key),
+        "Cloud charge is also present on another invoice or allocation.",
+      );
+      seenRows.add(key);
     }
   }
   const profiles = report.profiles.map((entry) => {

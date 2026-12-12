@@ -31,6 +31,13 @@ const envelope = (data: object, key: KeyObject) => {
     signature: sign(null, bytes, key).toString("base64url"),
   };
 };
+function fixtureAt<T>(items: readonly T[], index: number): T {
+  const item = items[index];
+  if (item === undefined)
+    throw new Error(`Missing fixture element at index ${index}`);
+  return item;
+}
+
 type Row = {
   record_id: string;
   amount_micros: number;
@@ -41,6 +48,7 @@ type Row = {
 type Allocation = {
   method: string;
   scope_id: string;
+  invoice_id?: string;
   candidate_sha: string;
   candidate_id: string;
   denominator_call_ids: string[];
@@ -183,7 +191,7 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
       ),
     }));
     const batches = profiles.map((profile, i) => ({
-      ...bindings[i],
+      ...fixtureAt(bindings, i),
       batch_id: `batch-${i}`,
       calls: profile.cases.map((item, n) => ({
         call_id: `call-${i}-${n}`,
@@ -236,14 +244,15 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
       roles.map((role) => [
         role,
         profiles.map((profile, i) => {
-          const calls = batches[i].calls;
+          const batch = fixtureAt(batches, i);
+          const calls = batch.calls;
           const rows: Row[] =
             role === "gcp"
               ? [{ record_id: `gcp-${i}`, amount_micros: calls.length * 1000 }]
               : calls.map((call, n) => {
                   const handled =
                     role === "human" &&
-                    profile.cases[n].outcome === "handoff_human";
+                    fixtureAt(profile.cases, n).outcome === "handoff_human";
                   return {
                     record_id: `${role}-${i}-${n}`,
                     call_id: call.call_id,
@@ -276,10 +285,10 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
               : null;
           return {
             schema_version: 1,
-            ...structuredClone(bindings[i]),
+            ...structuredClone(fixtureAt(bindings, i)),
             source: sourceNames[role],
             identity: sources[role].identity,
-            batch_id: batches[i].batch_id,
+            batch_id: batch.batch_id,
             currency: "TWD",
             period: { start: at(-40000), end: at(0) },
             allocation,
@@ -345,7 +354,7 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
     function write() {
       for (const [i, profile] of profiles.entries()) {
         for (const role of ["carrier", "provider"] as const) {
-          const item = records[role][i];
+          const item = fixtureAt(records[role], i);
           profile.billing[role] = envelope(
             {
               source: item.source,
@@ -354,7 +363,7 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
                 (total, row) => total + row.amount_micros,
                 0,
               ),
-              ...bindings[i],
+              ...fixtureAt(bindings, i),
             },
             keys[role === "carrier" ? "carrierLedger" : "providerLedger"]
               .privateKey,
@@ -415,6 +424,92 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
     };
   }
 
+  function sharedInvoice() {
+    const f = fixtures();
+    const ids = f.batches.flatMap((batch) =>
+      batch.calls.map((call) => call.call_id),
+    );
+    const total = 10 * ids.length + 1;
+    for (const item of f.records.gcp) {
+      item.rows = [
+        { record_id: "cloud-storage-line", amount_micros: 2 },
+        { record_id: "cloud-compute-line", amount_micros: total - 2 },
+      ];
+      Object.assign(item.allocation!, {
+        method: "joint_equal_per_call",
+        scope_id: "shared-pbx-and-media",
+        invoice_id: "cloud-invoice-1",
+        denominator_call_ids: [...ids],
+      });
+    }
+    return { f, total };
+  }
+
+  it("conserves a shared signed invoice even when one micro cannot divide evenly", () => {
+    const { f, total } = sharedInvoice();
+    const partner = fixtureAt(f.records.gcp, 1);
+    partner.rows.reverse();
+    partner.allocation!.denominator_call_ids.reverse();
+    f.records.gcp.reverse();
+    f.write();
+    const run = f.run();
+    expect(run.status, run.stderr).toBe(0);
+    const output = JSON.parse(readFileSync(f.output, "utf8"));
+    const amounts = output.profiles.map(
+      (p: { sources: { gcp: { amount_micros: number } } }) =>
+        p.sources.gcp.amount_micros,
+    );
+    const n = fixtureAt(f.batches, 0).calls.length;
+    expect(amounts).toEqual([10 * n + 1, 10 * n]);
+    expect(amounts[0] + amounts[1]).toBe(total);
+    expect(output.cost_status).toBe("complete");
+    expect(output.evidence_class).toBe("offline_source_receipt_reconciliation");
+  });
+
+  it.each([
+    "mismatched line amounts",
+    "reused row inside one receipt",
+    "unapproved denominator",
+    "another profile charged",
+    "missing participant",
+    "conflicting scope",
+    "conflicting period",
+    "reused row on a second invoice",
+  ])("rejects an ambiguous shared cloud invoice: %s", (kind) => {
+    const { f } = sharedInvoice();
+    const a = fixtureAt(f.records.gcp, 0);
+    const b = fixtureAt(f.records.gcp, 1);
+    if (kind === "mismatched line amounts") {
+      fixtureAt(b.rows, 0).amount_micros++;
+      fixtureAt(b.rows, 1).amount_micros--;
+    } else if (kind === "reused row inside one receipt") {
+      a.rows.push(fixtureAt(a.rows, 0));
+    } else if (kind === "unapproved denominator") {
+      for (const item of f.records.gcp)
+        item.allocation!.denominator_call_ids.push("unknown");
+    } else if (kind === "another profile charged") {
+      a.allocation!.allocated_call_ids[0] = fixtureAt(
+        b.allocation!.allocated_call_ids,
+        0,
+      );
+    } else if (kind === "missing participant") {
+      b.allocation = null;
+      b.rows = [{ record_id: "unrelated", amount_micros: 1 }];
+    } else if (kind === "conflicting scope") {
+      b.allocation!.scope_id = "other-scope";
+    } else if (kind === "conflicting period") {
+      b.period.start = new Date(
+        Date.parse(b.period.start) - 1000,
+      ).toISOString();
+    } else {
+      b.allocation!.invoice_id = "other-invoice";
+    }
+    f.write();
+    const result = f.run();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("FAIL_CLOSED");
+  });
+
   it("computes four-source offline costs with actual human handling and shared cloud allocation", () => {
     const f = fixtures();
     const result = f.run();
@@ -427,8 +522,8 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
       scoring_status: "offline_sources_reconciled",
       cost_status: "complete",
     });
-    const calls = f.batches[0].calls.length;
-    const labor = f.records.human[0].rows.reduce(
+    const calls = fixtureAt(f.batches, 0).calls.length;
+    const labor = fixtureAt(f.records.human, 0).rows.reduce(
       (sum, row) => sum + row.amount_micros,
       0,
     );
@@ -491,13 +586,13 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
     "fractional micros",
   ])("keeps unallocatable cloud evidence partial: %s", (problem) => {
     const f = fixtures();
-    const cloud = f.records.gcp[0];
+    const cloud = fixtureAt(f.records.gcp, 0);
     if (problem === "missing allocation") cloud.allocation = null;
     else if (problem === "empty denominator")
       cloud.allocation!.denominator_call_ids = [];
     else if (problem === "wrong denominator")
       cloud.allocation!.allocated_call_ids.pop();
-    else cloud.rows[0].amount_micros = 1;
+    else fixtureAt(cloud.rows, 0).amount_micros = 1;
     f.write();
     expect(f.run().status).toBe(0);
     expect(
@@ -548,17 +643,24 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
     "unapproved audio",
   ])("rejects %s through the official CLI", (problem) => {
     const f = fixtures();
-    const source = f.records.provider[0];
+    const source = fixtureAt(f.records.provider, 0);
+    const cloud = fixtureAt(f.records.gcp, 0);
+    const human = fixtureAt(f.records.human, 0);
+    const registeredCalls = fixtureAt(f.registry.batches, 0).calls;
     switch (problem) {
       case "currency mismatch":
         source.currency = "USD";
         break;
       case "duplicate row":
-        source.rows.push({ ...source.rows[0] });
+        source.rows.push({ ...fixtureAt(source.rows, 0) });
         break;
-      case "duplicate call":
-        source.rows[1].call_id = source.rows[0].call_id;
+      case "duplicate call": {
+        const callId = fixtureAt(source.rows, 0).call_id;
+        if (callId === undefined)
+          throw new Error("Missing provider call ID in fixture");
+        fixtureAt(source.rows, 1).call_id = callId;
         break;
+      }
       case "missing call":
         source.rows.pop();
         break;
@@ -575,7 +677,7 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
         source.run.run_id = "999";
         break;
       case "cross profile":
-        source.candidate_id = f.profiles[1].candidate_id;
+        source.candidate_id = fixtureAt(f.profiles, 1).candidate_id;
         break;
       case "measurement mismatch":
         source.measurement_sha256 = "f".repeat(64);
@@ -584,7 +686,7 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
         source.source = "carrier_usage_ledger";
         break;
       case "unsafe micros":
-        source.rows[0].amount_micros = Number.MAX_SAFE_INTEGER + 1;
+        fixtureAt(source.rows, 0).amount_micros = Number.MAX_SAFE_INTEGER + 1;
         break;
       case "sum overflow":
         source.rows.forEach((row) => {
@@ -592,10 +694,10 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
         });
         break;
       case "empty human":
-        f.records.human[0].rows = [];
+        human.rows = [];
         break;
       case "fake zero human":
-        f.records.human[0].rows.forEach((row) => {
+        human.rows.forEach((row) => {
           row.handled = false;
           row.amount_micros = 0;
           row.handling_seconds = 0;
@@ -626,31 +728,38 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
         source.period.end = source.period.start;
         break;
       case "cloud cross candidate":
-        f.records.gcp[0].allocation!.candidate_sha = "f".repeat(40);
+        cloud.allocation!.candidate_sha = "f".repeat(40);
         break;
       case "cloud cross batch":
-        f.records.gcp[0].allocation!.denominator_call_ids.push(
-          f.batches[1].calls[0].call_id,
+        cloud.allocation!.denominator_call_ids.push(
+          fixtureAt(fixtureAt(f.batches, 1).calls, 0).call_id,
         );
         break;
-      case "cloud duplicate pricing":
-        f.records.gcp[1].rows[0].record_id = f.records.gcp[0].rows[0].record_id;
+      case "cloud duplicate pricing": {
+        const otherCloud = fixtureAt(f.records.gcp, 1);
+        fixtureAt(otherCloud.rows, 0).record_id = fixtureAt(
+          cloud.rows,
+          0,
+        ).record_id;
         break;
+      }
       case "four source overflow":
-        f.records.gcp[0].rows[0].amount_micros = Number.MAX_SAFE_INTEGER - 1;
-        f.records.gcp[0].allocation!.denominator_call_ids = [
-          ...f.records.gcp[0].allocation!.allocated_call_ids,
+        fixtureAt(cloud.rows, 0).amount_micros = Number.MAX_SAFE_INTEGER - 1;
+        cloud.allocation!.denominator_call_ids = [
+          ...cloud.allocation!.allocated_call_ids,
         ];
         break;
       case "fractional source micros":
-        f.records.human[0].rows[0].amount_micros = 0.5;
+        fixtureAt(human.rows, 0).amount_micros = 0.5;
         break;
       case "duplicate approved call":
-        f.registry.batches[0].calls[1].call_id =
-          f.registry.batches[0].calls[0].call_id;
+        fixtureAt(registeredCalls, 1).call_id = fixtureAt(
+          registeredCalls,
+          0,
+        ).call_id;
         break;
       case "unapproved audio":
-        f.registry.batches[0].calls[0].input_audio_sha256 = "f".repeat(64);
+        fixtureAt(registeredCalls, 0).input_audio_sha256 = "f".repeat(64);
         break;
     }
     // Missing profile must still produce a valid hosted ledger so the tested
@@ -680,7 +789,10 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
           schema_version: 1,
           receipts: [
             envelope(changed, f.keys.provider.privateKey),
-            envelope(f.records.provider[1], f.keys.provider.privateKey),
+            envelope(
+              fixtureAt(f.records.provider, 1),
+              f.keys.provider.privateKey,
+            ),
           ],
         }),
       );
@@ -695,7 +807,10 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
           schema_version: 1,
           receipts: [
             signed,
-            envelope(f.records.provider[1], f.keys.provider.privateKey),
+            envelope(
+              fixtureAt(f.records.provider, 1),
+              f.keys.provider.privateKey,
+            ),
           ],
         }),
       );
@@ -717,7 +832,10 @@ describe("UV-EVAL-RECEIPTS-20261211 official CLI offline reconciliation", () => 
           schema_version: 1,
           receipts: [
             signed,
-            envelope(f.records.provider[1], f.keys.provider.privateKey),
+            envelope(
+              fixtureAt(f.records.provider, 1),
+              f.keys.provider.privateKey,
+            ),
           ],
         }),
       );

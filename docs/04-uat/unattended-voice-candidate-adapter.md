@@ -474,7 +474,9 @@ const cloudAllocation = {
 
 ### 採計期間、分攤與輸出界線
 
-每項來源明列 ISO UTC 採計期間，須涵蓋 report 的起迄時間。成本分母為 registry 核准的該候選完整 call cohort，不使用空集合，也不把不同候選混成同一分母。成本屬於這批通話；額外 operational drills 若有付費通話，須另有完整授權／來源批次，不能把其成本靜默移入或移出本 cohort。GCP 來源管理者須確認 scope 完整包含 PBX/media、control plane、錄音儲存等適用帳單費用，並記錄其共享 scope ID。來源簽署的 `denominator_call_ids` 為該期間共享範圍的所有通話（含其他未評測 cohort），`allocated_call_ids` 必須恰好等於該候選的核准通話；不能包含另一受評 profile 的 call。只支援均分：`sum(billed rows) * allocated calls / denominator calls`。不支援的分攤、缺少分母或無法整數分攤的 micros 都標 `unallocatable`，不推估或四捨五入成零。
+每項來源明列 ISO UTC 採計期間，須涵蓋 report 的起迄時間。各 profile 報告的每通成本分母為 registry 核准的該候選完整 call cohort，不使用空集合，也不把不同候選混成同一分母。成本屬於這批通話；額外 operational drills 若有付費通話，須另有完整授權／來源批次，不能把其成本靜默移入或移出本 cohort。GCP 來源管理者須確認 scope 完整包含 PBX/media、control plane、錄音儲存等適用帳單費用，並記錄其共享 scope ID。原 `equal_per_call` 模式中，來源簽署的 `denominator_call_ids` 為該期間共享範圍的所有通話（含其他未評測 cohort），`allocated_call_ids` 必須恰好等於該候選的核准通話；不能包含另一受評 profile 的 call。只支援均分：`sum(billed rows) * allocated calls / denominator calls`。不支援的分攤、缺少分母或無法整數分攤的 micros 都標 `unallocatable`，不推估或四捨五入成零。
+
+多個已核准 profile 共用同一張 GCP 帳單時，GCP 來源可在各 profile 的獨立簽章內填入 `method: "joint_equal_per_call"` 和同一 `invoice_id`。各份必須有相同的原始帳單列 ID／整數 micros、期間、幣別、scope 與通話分母。此模式的分母僅含本次 registry 中核准且實際參與的完整 profile 批次。每份 `allocated_call_ids` 恰好等於本 profile 的核准通話，集合互斥且聯集須完整覆蓋分母。逐通先分配帳單總 micros 除以通話數的整數部分，餘數按去識別化 ASCII call ID 的升冪順序，每通再分配 1 micro，直至分完。回報各 profile 的逐通金額合計，保留原帳單總額。重複列、不同帳單重用同一列、簽章內容不一致、未知通話及未覆蓋的分母均拒絕。原 `equal_per_call` 單一 profile 的條件仍適用。
 
 人工來源只支援直接逐通歸屬：每通均須有處理系統匯出的 handled 狀態、實際秒數和帳列 micros（含有憑據的無接手紀錄）。接手須有正秒數與成本；report 是 `handoff_human` 時不得用無接手／零紀錄通過。只有來源證實該通未處理，且秒數與金額均零，才接受零；不能以空 rows、漏檔、缺值、預估人工分鐘費率代替。若營運只有共用人力總額，須先由獨立人力帳務方完成逐通可稽核歸屬，否則缺項／partial。
 
