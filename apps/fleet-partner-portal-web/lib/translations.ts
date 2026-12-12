@@ -515,7 +515,8 @@ const en: Dict = {
   "cases.reply.downloadReady":
     "Authorized download link issued (valid until {time})",
   "cases.reply.downloadFailed": "Authorization read-back failed: network error",
-  "cases.reply.downloadTooltip": "Authorized read-back (signature issued by the API)",
+  "cases.reply.downloadTooltip":
+    "Authorized read-back (signature issued by the API)",
   "cases.reply.downloadLabel": "Download",
   "cases.reply.attachmentStateDone": "Uploaded",
   "cases.reply.attachmentStateUploading": "Uploading",
@@ -526,7 +527,8 @@ const en: Dict = {
     "The case is closed; attachments are read-only, authorized read-back only — no further uploads or retries.",
   "cases.reply.attachmentsFooterNotice":
     "Attachment upload failures do not affect an already-sent reply and can be retried individually. Replies are deduplicated by idempotency key: resending the same operation keeps only the first entry — the UI does not judge duplicates itself.",
-  "cases.reply.attachmentConfirmInvalid": "Attachment confirmation read-back was invalid",
+  "cases.reply.attachmentConfirmInvalid":
+    "Attachment confirmation read-back was invalid",
   "cases.reply.attachmentUploadFailed": "Attachment upload failed",
   "cases.reply.submitFailedFallback": "Reply failed to send",
   "cases.reply.networkError": "Network error, unable to connect",
@@ -816,7 +818,8 @@ const en: Dict = {
   "case.timeline.actor.fleetManager": "Fleet manager",
   "case.timeline.event.fleet_reply": "Fleet reply",
   "case.timeline.event.comment": "Comment",
-  "case.timeline.event.settlement_dispute_created": "Settlement dispute created",
+  "case.timeline.event.settlement_dispute_created":
+    "Settlement dispute created",
   "case.timeline.event.incident_created": "Incident created",
   "case.timeline.event.status_changed": "Status changed",
   "case.timeline.event.incident_assigned": "Incident assigned",
@@ -825,11 +828,46 @@ const en: Dict = {
   "case.timeline.event.complaint_linked": "Complaint linked",
   "case.timeline.event.escalation_target_set": "Escalation recipient set",
   "case.timeline.event.severity_escalated": "Severity increased",
-  "case.timeline.event.dispatch_exception_handoff": "Dispatch exception handed off",
+  "case.timeline.event.dispatch_exception_handoff":
+    "Dispatch exception handed off",
   "case.timeline.event.service_recovery_action": "Service recovery action",
   "case.timeline.event.matching_suppression_activated": "Matching paused",
-  "case.timeline.event.matching_suppression_extended": "Matching pause extended",
+  "case.timeline.event.matching_suppression_extended":
+    "Matching pause extended",
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
+  "case.timeline.body.incident_created": "Incident reported by {reporter}.",
+  "case.timeline.body.status_changed": "Status changed to “{status}”.",
+  "case.timeline.body.incident_assigned": "Assigned to {assignee}.",
+  "case.timeline.body.incident_resolved": "Incident resolved.",
+  "case.timeline.body.incident_closed": "Incident closed.",
+  "case.timeline.body.complaint_linked": "Linked to complaint case {caseNo}.",
+  "case.timeline.body.escalation_target_set":
+    "Escalation target set to {target}.",
+  "case.timeline.body.escalation_target_cleared": "Escalation target cleared.",
+  "case.timeline.body.severity_escalated":
+    "Severity changed from {previous} to {severity}.",
+  "case.timeline.body.dispatch_exception_handoff":
+    "Incident created from dispatch exception on order {order} (reason: {reason}).",
+  "case.timeline.body.service_recovery_action":
+    "Service recovery: {recovery} - {note}",
+  "case.timeline.body.matching_suppression_activated":
+    "Driver {driver} matching suppressed until {expiry}.",
+  "case.timeline.body.matching_suppression_extended":
+    "Driver matching suppression extended until {expiry}: {reason}",
+  "case.timeline.body.matching_suppression_lifted":
+    "Driver matching resumed because the incident status is “{status}”.",
+  "case.timeline.escalationTarget.ops_supervisor": "Operations supervisor",
+  "case.timeline.escalationTarget.dispatch_manager": "Dispatch manager",
+  "case.timeline.escalationTarget.safety_officer": "Safety officer",
+  "case.timeline.escalationTarget.roc_duty": "ROC duty officer",
+  "case.timeline.recoveryAction.passenger_recontact":
+    "Passenger contacted again",
+  "case.timeline.recoveryAction.fare_adjustment": "Fare adjustment",
+  "case.timeline.recoveryAction.redispatch_ordered": "Redispatch ordered",
+  "case.timeline.recoveryAction.voucher_issued": "Voucher issued",
+  "case.timeline.recoveryAction.apology_sent": "Apology sent",
+  "case.timeline.recoveryAction.driver_reassigned": "Driver reassigned",
+  "case.timeline.recoveryAction.other": "Other",
   "case.category.late_arrival": "Late arrival",
   "case.category.no_arrival": "No arrival",
   "case.category.driver_service": "Driver service",
@@ -1366,7 +1404,8 @@ const zh: Dict = {
   "cases.errors.caseAttachmentUploadFailed.fix":
     "該筆附件可個別重試，不影響已送出的回覆文字",
   "cases.errors.caseAttachmentTooLarge.when": "附件超過大小限制",
-  "cases.errors.caseAttachmentTooLarge.fix": "請壓縮或分件上傳，限制由 API 回傳",
+  "cases.errors.caseAttachmentTooLarge.fix":
+    "請壓縮或分件上傳，限制由 API 回傳",
   "cases.accessStates.breadcrumb": "讀取狀態",
   "cases.accessStates.title": "附件 / 歷程 · 讀取狀態",
   "cases.accessStates.subtitle":
@@ -1490,7 +1529,8 @@ const zh: Dict = {
   "host.access.forbiddenTitle": "無車主授權",
   "host.access.forbiddenBody":
     "您目前的帳號無有效車主（individual_owner）授權，請聯繫平台確認合作狀態。",
-  "host.access.vehicleNotFoundCard": "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
+  "host.access.vehicleNotFoundCard":
+    "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
   "host.access.vehicleNotFoundTitle": "找不到此車輛",
   "host.access.vehicleNotFoundBody":
     "找不到此車輛，或該車輛不屬於您名下。為防止車輛 ID 探測，非本人車輛一律回傳 404，絕不回傳 403。",
@@ -1704,6 +1744,36 @@ const zh: Dict = {
   "case.timeline.event.matching_suppression_activated": "已暫停媒合",
   "case.timeline.event.matching_suppression_extended": "已延長暫停媒合",
   "case.timeline.event.matching_suppression_lifted": "已恢復媒合",
+  "case.timeline.body.incident_created": "事故通報人：{reporter}。",
+  "case.timeline.body.status_changed": "狀態已更新為「{status}」。",
+  "case.timeline.body.incident_assigned": "已指派給 {assignee}。",
+  "case.timeline.body.incident_resolved": "事故已解決。",
+  "case.timeline.body.incident_closed": "事故已結案。",
+  "case.timeline.body.complaint_linked": "已關聯申訴案件 {caseNo}。",
+  "case.timeline.body.escalation_target_set": "已指定{target}為升級處理對象。",
+  "case.timeline.body.escalation_target_cleared": "已清除升級處理對象。",
+  "case.timeline.body.severity_escalated":
+    "嚴重程度已從「{previous}」改為「{severity}」。",
+  "case.timeline.body.dispatch_exception_handoff":
+    "因訂單 {order} 發生派遣異常而建立事故（原因：{reason}）。",
+  "case.timeline.body.service_recovery_action": "服務補救：{recovery} - {note}",
+  "case.timeline.body.matching_suppression_activated":
+    "司機 {driver} 的媒合已暫停至 {expiry}。",
+  "case.timeline.body.matching_suppression_extended":
+    "司機的媒合暫停已延長至 {expiry}：{reason}",
+  "case.timeline.body.matching_suppression_lifted":
+    "事故狀態為「{status}」，已恢復司機媒合。",
+  "case.timeline.escalationTarget.ops_supervisor": "營運主管",
+  "case.timeline.escalationTarget.dispatch_manager": "派遣主管",
+  "case.timeline.escalationTarget.safety_officer": "安全專員",
+  "case.timeline.escalationTarget.roc_duty": "ROC 值班人員",
+  "case.timeline.recoveryAction.passenger_recontact": "再次聯繫乘客",
+  "case.timeline.recoveryAction.fare_adjustment": "調整車資",
+  "case.timeline.recoveryAction.redispatch_ordered": "已下達重新派遣指示",
+  "case.timeline.recoveryAction.voucher_issued": "已發放優惠券",
+  "case.timeline.recoveryAction.apology_sent": "已致歉",
+  "case.timeline.recoveryAction.driver_reassigned": "已重新指派司機",
+  "case.timeline.recoveryAction.other": "其他",
   "case.category.late_arrival": "遲到",
   "case.category.no_arrival": "未到場",
   "case.category.driver_service": "司機服務",

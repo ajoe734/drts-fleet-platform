@@ -110,6 +110,95 @@ async function actualUi(
 }
 
 describe("C067 original Incident actual Fleet UI readback", () => {
+  it("switches locale for persisted Incident lifecycle notes using each event's status", async () => {
+    const flow = await actualOriginalFlow({ durable: true });
+    const caseId = flow.created.incidentId;
+    const fleetId = "unit-original-fleet-C067";
+    await flow.ops.updateIncident(caseId, {
+      status: "investigating",
+      assignedTo: "ops-lifecycle",
+      severity: "high",
+      escalationTarget: "safety_officer",
+    });
+    await flow.ops.updateIncident(caseId, { escalationTarget: null });
+    await flow.ops.updateIncident(caseId, { status: "resolved" });
+    await flow.ops.updateIncident(caseId, { status: "closed" });
+
+    const h = await actualUi(flow);
+    const timeline = await h.fleet.getCaseTimeline(fleetId, caseId);
+    const notes = [
+      [
+        "incident_created",
+        "Incident reported by unit-original-driver-C067.",
+        "事故通報人：unit-original-driver-C067。",
+      ],
+      [
+        "status_changed",
+        "Status changed to investigating.",
+        "狀態已更新為「調查中」。",
+      ],
+      [
+        "incident_assigned",
+        "Assigned to ops-lifecycle.",
+        "已指派給 ops-lifecycle。",
+      ],
+      [
+        "severity_escalated",
+        "Severity changed from medium to high.",
+        "嚴重程度已從「中」改為「高」。",
+      ],
+      [
+        "escalation_target_set",
+        "Escalation target set to safety_officer.",
+        "已指定安全專員為升級處理對象。",
+      ],
+      [
+        "escalation_target_set",
+        "Escalation target cleared.",
+        "已清除升級處理對象。",
+      ],
+      [
+        "status_changed",
+        "Status changed to resolved.",
+        "狀態已更新為「已解決」。",
+      ],
+      ["incident_resolved", "Incident resolved.", "事故已解決。"],
+      [
+        "status_changed",
+        "Status changed to closed.",
+        "狀態已更新為「已結案」。",
+      ],
+      ["incident_closed", "Incident closed.", "事故已結案。"],
+    ] as const;
+    for (const [action, body] of notes) {
+      expect(timeline).toContainEqual(
+        expect.objectContaining({ t: action, body }),
+      );
+    }
+
+    for (const locale of ["en", "zh"] as const) {
+      h.setLocale(locale);
+      h.wrap(await h.page({ params: Promise.resolve({ caseId }) }));
+      const english: Record<string, string> = {
+        "Status changed to investigating.":
+          "Status changed to “Under investigation”.",
+        "Status changed to resolved.": "Status changed to “Resolved”.",
+        "Status changed to closed.": "Status changed to “Closed”.",
+        "Severity changed from medium to high.":
+          "Severity changed from Medium to High.",
+        "Escalation target set to safety_officer.":
+          "Escalation target set to Safety officer.",
+      };
+      for (const [, raw, zh] of notes) {
+        const text = locale === "zh" ? zh : (english[raw] ?? raw);
+        expect(
+          screen.getByText(text, { exact: true }).closest("li"),
+        ).toBeTruthy();
+      }
+      cleanup();
+    }
+  });
+
   it("switches locale for a persisted Incident reply without changing its text, actor or attachment", async () => {
     const flow = await actualOriginalFlow({ durable: true, withStorage: true });
     const caseId = flow.created.incidentId;

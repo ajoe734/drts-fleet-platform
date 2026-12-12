@@ -18,6 +18,7 @@ import {
 } from "@/lib/fleet-portal-data.server";
 import { DataSourceNotice, formatFleetCodeLabel } from "@/lib/fleet-portal-ui";
 import { CaseReplyComposer } from "./case-reply-composer";
+import { formatIncidentTimelineBody } from "./incident-timeline-body";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
 import { getServerLocale } from "@/lib/server-locale";
@@ -38,10 +39,12 @@ const fleetTimelineTitleCodes = new Map([
 
 function TimelineList({
   events,
+  caseType,
   theme,
   locale,
 }: {
   events: FleetCaseTimelineEvent[];
+  caseType: "complaint" | "incident";
   theme: ReturnType<typeof buildFleetTheme>;
   locale: Locale;
 }) {
@@ -94,7 +97,11 @@ function TimelineList({
           : reply
             ? "tenant"
             : e.actorRealm;
-        const body = reply?.body ?? e.body;
+        const body =
+          reply?.body ??
+          (caseType === "incident"
+            ? formatIncidentTimelineBody(e.t, e.body, locale)
+            : e.body);
         const tone = isComplaintNote ? "warn" : reply ? "accent" : e.tone;
         const toneColor =
           tone === "success"
@@ -354,7 +361,11 @@ export default async function FleetCaseDetailPage({
   const isPlatform = c.responsibility === "platform";
   const isUnattributed = c.responsibility === "unattributed";
   const categoryLabel = formatFleetCodeLabel(locale, "case.category", c.cat);
-  const severityLabel = formatFleetCodeLabel(locale, "case.severity", c.severity);
+  const severityLabel = formatFleetCodeLabel(
+    locale,
+    "case.severity",
+    c.severity,
+  );
   const statusLabel = formatFleetCodeLabel(locale, "case.status", c.status);
   const responsibilityLabel = formatFleetCodeLabel(
     locale,
@@ -424,7 +435,8 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone={isPlatform || isUnattributed ? "neutral" : "danger"}
             >
-              {t("case.responsibility.pillPrefix", locale)} {responsibilityLabel}
+              {t("case.responsibility.pillPrefix", locale)}{" "}
+              {responsibilityLabel}
             </CanvasPill>
           </span>
         }
@@ -524,7 +536,11 @@ export default async function FleetCaseDetailPage({
                 theme={theme}
                 cols={3}
                 items={[
-                  { k: t("case.detail.field.caseId", locale), v: c.id, mono: true },
+                  {
+                    k: t("case.detail.field.caseId", locale),
+                    v: c.id,
+                    mono: true,
+                  },
                   {
                     k: t("case.detail.field.type", locale),
                     v: (
@@ -650,7 +666,12 @@ export default async function FleetCaseDetailPage({
                   }
                 />
               ) : (
-                <TimelineList events={timeline} theme={theme} locale={locale} />
+                <TimelineList
+                  events={timeline}
+                  caseType={c.type}
+                  theme={theme}
+                  locale={locale}
+                />
               )}
             </CanvasCard>
           </div>
