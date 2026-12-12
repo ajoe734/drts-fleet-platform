@@ -973,5 +973,43 @@
     "probe_followup": "Retain the v2 assertion as a failing check, but use a soft assertion for version alone so later cancellation/receipt and replacement/fault assertions also execute.",
     "dev_sha_at_observation": "0a3b4e97df6aaa6b9ec0e686647b0d02b536624b",
     "normal_r03_gate_present_on_dev": false
+  },
+  "cancellation_readback_dispatch": {
+    "observed_at": "2026-12-12T05:55:38+00:00",
+    "run_id": 48938757006,
+    "checkout_and_workflow_sha": "1b23a6a3b33569e532735b2260dd6f16040c997f",
+    "checkout_parents": [
+      "238af5a94f4543cd47a35cffa144adfede414033",
+      "faf748455e1505d8032a0ec2f5a10a12874f041b"
+    ],
+    "branch": "codex/voice-w7-pg-evidence-r4-20261212",
+    "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48938757006",
+    "command": "gh workflow run ci-integ.yml --ref codex/voice-w7-pg-evidence-r4-20261212 -f ref=1b23a6a3b33569e532735b2260dd6f16040c997f",
+    "workflow_status": "queued",
+    "observed_jobs": [
+      {
+        "conclusion": "",
+        "databaseId": 150518359410,
+        "name": "candidate",
+        "status": "queued",
+        "steps": 0
+      },
+      {
+        "conclusion": "",
+        "databaseId": 150518359682,
+        "name": "Repo classification",
+        "status": "queued",
+        "steps": 0
+      }
+    ],
+    "artifact_id": null,
+    "r03_exit_status": null,
+    "test_source_sha256": "fe42d71b7ad35151ae76bd2566ad850e0ea4fa2a8096f6be25eebf26a2cceeef",
+    "raw_observation": {
+      "path": "/home/lupin/workspace/drts-fleet-platform/.local/w7-journey-geo-run48926234209/followup-dispatch.json",
+      "size_bytes": 487,
+      "sha256": "0d26b20ca8628a6ba87e1ac9704388e22e3f37494c378fe5294d67d97888772c"
+    },
+    "purpose": "Unmodified product and hosted workflow, all R03 suites. Soft assertion still fails on the cancellation version; this diagnostic run allows independent assertions beyond that point to execute."
   }
 }
