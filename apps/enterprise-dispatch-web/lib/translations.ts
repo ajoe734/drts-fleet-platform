@@ -165,6 +165,15 @@ const en = {
   "bookingLifecycle.gateway.body":
     "The system is showing the API response rather than a design sample. Review the explicit status and next step.",
   "bookingLifecycle.gateway.action": "View how to proceed",
+  "bookingLifecycle.status.active": "Active",
+  "bookingLifecycle.status.completed": "Completed",
+  "bookingLifecycle.status.cancelled": "Cancelled",
+  "bookingLifecycle.gateway.quota-blocked": "Quota or policy restriction",
+  "bookingLifecycle.gateway.no-supply": "Dispatch unavailable",
+  "bookingLifecycle.gateway.degraded": "Service temporarily unavailable",
+  "bookingLifecycle.detail.cancel": "Cancel booking",
+  "bookingLifecycle.detail.cancelling": "Cancelling…",
+  "bookingLifecycle.detail.onsiteContact": "On-site contact",
   "bookingLifecycle.history.loading": "Loading bookings...",
   "bookingLifecycle.history.signInRequired":
     "Sign in with an active enterprise account to view your bookings.",
@@ -1020,6 +1029,15 @@ const zh: Record<TranslationKey, string> = {
   "bookingLifecycle.gateway.body":
     "系統未以設計樣本取代 API 回應；請查看明確狀態與下一步。",
   "bookingLifecycle.gateway.action": "查看處理方式",
+  "bookingLifecycle.status.active": "進行中",
+  "bookingLifecycle.status.completed": "已完成",
+  "bookingLifecycle.status.cancelled": "已取消",
+  "bookingLifecycle.gateway.quota-blocked": "額度或政策限制",
+  "bookingLifecycle.gateway.no-supply": "目前無法派車",
+  "bookingLifecycle.gateway.degraded": "服務暫時不穩定",
+  "bookingLifecycle.detail.cancel": "取消預約",
+  "bookingLifecycle.detail.cancelling": "取消中…",
+  "bookingLifecycle.detail.onsiteContact": "現場聯絡",
   "bookingLifecycle.history.loading": "正在讀取預約…",
   "bookingLifecycle.history.signInRequired":
     "請使用有效的企業租戶帳號登入後查詢預約。",

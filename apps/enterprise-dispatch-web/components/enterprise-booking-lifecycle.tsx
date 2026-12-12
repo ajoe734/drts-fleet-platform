@@ -62,15 +62,20 @@ function actionAllowed(record: BookingRecord, action: "edit" | "cancel") {
   );
 }
 
-function bookingState(record: BookingRecord) {
+function bookingState(
+  record: BookingRecord,
+  tr: ReturnType<typeof useTranslation>["t"],
+) {
   if (record.status === "cancelled")
-    return { label: "已取消", tone: "neutral" as const };
+    return { label: tr("status.order.cancelled"), tone: "neutral" as const };
   if (record.orderStatus === "no_supply")
-    return { label: "暫無可派車輛", tone: "danger" as const };
+    return { label: tr("status.order.no_supply"), tone: "danger" as const };
   if (record.approvalState === "pending")
-    return { label: "待審批", tone: "warn" as const };
+    return { label: tr("submitted.approval.pending"), tone: "warn" as const };
   return {
-    label: record.orderStatus ?? record.status,
+    label: record.orderStatus
+      ? tr(`status.order.${record.orderStatus}`)
+      : tr(`bookingLifecycle.status.${record.status}`),
     tone: "primary" as const,
   };
 }
@@ -83,13 +88,7 @@ function errorContent(
   return (
     <ECard t={t} accent={state === "no-supply" ? t.danger : t.warn}>
       <div data-testid="enterprise-booking-api-state">
-        <strong>
-          {state === "quota-blocked"
-            ? "額度或政策限制"
-            : state === "no-supply"
-              ? "目前無法派車"
-              : "服務暫時不穩定"}
-        </strong>
+        <strong>{tr(`bookingLifecycle.gateway.${state}`)}</strong>
         <p style={{ color: t.muted, lineHeight: 1.6 }}>
           {tr("bookingLifecycle.gateway.body")}
         </p>
@@ -490,7 +489,7 @@ export function EnterpriseBookingHistory({ tenantId }: { tenantId: string }) {
           </div>
         ) : (
           items.map((booking, index) => {
-            const display = bookingState(booking);
+            const display = bookingState(booking, tr);
             return (
               <Link
                 key={booking.bookingId}
@@ -719,7 +718,7 @@ export function EnterpriseBookingDetail({
         </span>
       </ECard>
     );
-  const display = bookingState(booking);
+  const display = bookingState(booking, tr);
   const canEdit = actionAllowed(booking, "edit");
   const canCancel = actionAllowed(booking, "cancel");
 
@@ -746,7 +745,7 @@ export function EnterpriseBookingDetail({
   return (
     <>
       <EntPageHead
-        back="我的預約"
+        back={<Link href="/bookings">{tr("bookings.title")}</Link>}
         title={
           <span>
             <span data-testid="enterprise-booking-detail-id">
@@ -761,6 +760,14 @@ export function EnterpriseBookingDetail({
         sub={`${booking.pickup.address} → ${booking.dropoff.address}`}
         actions={
           <>
+            {booking.status === "completed" ? (
+              <Link
+                href={`/receipts/${encodeURIComponent(booking.bookingId)}`}
+                style={entBtnStyle(t, { variant: "default" })}
+              >
+                <EBtnContent>{tr("detail.receipt")}</EBtnContent>
+              </Link>
+            ) : null}
             <Link
               href={editHref}
               aria-disabled={!canEdit}
@@ -782,7 +789,11 @@ export function EnterpriseBookingDetail({
               })}
             >
               <EBtnContent icon="ban">
-                {isCancelling ? "取消中…" : "取消預約"}
+                {tr(
+                  isCancelling
+                    ? "bookingLifecycle.detail.cancelling"
+                    : "bookingLifecycle.detail.cancel",
+                )}
               </EBtnContent>
             </button>
           </>
@@ -791,16 +802,12 @@ export function EnterpriseBookingDetail({
       <div
         style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 18 }}
       >
-        <ECard
-          t={t}
-          title={tr("bookingLifecycle.detail.tripTitle")}
-          sub="tenant booking record"
-        >
+        <ECard t={t} title={tr("bookingLifecycle.detail.tripTitle")}>
           <EntRoute
             t={t}
             from={booking.pickup.address}
             to={booking.dropoff.address}
-            win={booking.reservationWindowStart}
+            win={formatEnterpriseBookingTime(booking.reservationWindowStart)}
             airportLabel={
               booking.flightNo
                 ? `${booking.flightNo} · ${booking.terminal ?? ""}`
@@ -808,17 +815,22 @@ export function EnterpriseBookingDetail({
             }
           />
         </ECard>
-        <ECard
-          t={t}
-          title={tr("bookingLifecycle.detail.contactTitle")}
-          sub="persisted values"
-        >
-          <ERow t={t} k="乘客" v={booking.passenger.name} />
-          <ERow t={t} k="下單人" v={booking.bookedBy?.name ?? "—"} />
-          <ERow t={t} k="成本中心" v={booking.costCenter ?? "—"} mono />
+        <ECard t={t} title={tr("bookingLifecycle.detail.contactTitle")}>
+          <ERow t={t} k={tr("receipt.passenger")} v={booking.passenger.name} />
           <ERow
             t={t}
-            k="現場聯絡"
+            k={tr("detail.bookedBy")}
+            v={booking.bookedBy?.name ?? "—"}
+          />
+          <ERow
+            t={t}
+            k={tr("detail.costCenter")}
+            v={booking.costCenter ?? "—"}
+            mono
+          />
+          <ERow
+            t={t}
+            k={tr("bookingLifecycle.detail.onsiteContact")}
             v={booking.onsiteContact?.phone ?? "—"}
             mono
             last
