@@ -212,7 +212,6 @@ export const scopeShape = shape(
     toolSchemaSha256: hash,
     environment: oneOf("isolated_hosted"),
     runNamespaceHash: hash,
-    executionAuthorization: controlledArtifact,
     evidenceClass: oneOf(LIVE, DETERMINISTIC),
     provider: oneOf("openai_realtime", "gemini_live", "deterministic"),
     model: slug,
@@ -226,10 +225,13 @@ export const scopeShape = shape(
       packetizationMs: oneOf(20),
     }),
     costCeilingUsdMicros: nat,
+  },
+  {
+    cloudRunRevision: slug,
+    executionAuthorization: controlledArtifact,
     budgetReservation: controlledArtifact,
     pricingSha256: hash,
   },
-  { cloudRunRevision: slug },
 );
 
 const outcome = oneOf("succeeded", "denied", "failed", "committed", "replayed");

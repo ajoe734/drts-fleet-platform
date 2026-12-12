@@ -720,6 +720,41 @@ test("scope, cohort, case digest and approval pins prevent cross-run splicing", 
   });
 });
 
+test("missing hosted approval and pricing permit a blocked case and forbid pass", () => {
+  const { bundle } = example();
+  const { scope } = bundle.run;
+  const [pass] = bundle.cases;
+  delete scope.executionAuthorization;
+  delete scope.budgetReservation;
+  delete scope.pricingSha256;
+  scope.costCeilingUsdMicros = 0;
+  const entries = bundle.plan.cases;
+  const blocked = seal(scope, entries, [
+    {
+      version: VERSION,
+      runIdHash: pass.runIdHash,
+      caseId,
+      status: "blocked",
+      blocker: {
+        stage: "WORKER_SESSION",
+        reason: "missing_authorization",
+        unblockEvidence: trace("authorization-needed"),
+      },
+    },
+  ]);
+  assert.equal(validateBundle(blocked.bundle, blocked.pins).counts.blocked, 1);
+  const attemptedPass = seal(scope, entries, [pass]);
+  assert.throws(
+    () => validateBundle(attemptedPass.bundle, attemptedPass.pins),
+    { code: "missing_execution_authorization" },
+  );
+  scope.executionAuthorization = trace("approval");
+  const unbudgeted = seal(scope, entries, [pass]);
+  assert.throws(() => validateBundle(unbudgeted.bundle, unbudgeted.pins), {
+    code: "missing_budget_reservation",
+  });
+});
+
 test("privacy gate reports fixed codes and never the denied input", () => {
   const { bundle, pins } = example();
   const fakeSecret = `sk-${"x".repeat(22)}`;

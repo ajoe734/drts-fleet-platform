@@ -9,7 +9,6 @@ import {
   manifestSha256,
   MEDIA_ONLY,
   planShape,
-  positive,
   runShape,
   shape,
   STATUSES,
@@ -74,8 +73,6 @@ function validateContext(run, plan, pins) {
     "run.scope.provider",
     "evidence_class_mismatch",
   );
-  if (scope.evidenceClass === LIVE)
-    positive(scope.costCeilingUsdMicros, "run.scope.costCeilingUsdMicros");
   unique(
     plan.cases.map((entry) => entry.caseId),
     "plan.cases",
@@ -812,6 +809,14 @@ function validateCase(record, entry, row, run, pins, path) {
     path,
     "missing_independent_approval",
   );
+  check(scope.executionAuthorization, path, "missing_execution_authorization");
+  check(
+    scope.budgetReservation &&
+      scope.pricingSha256 &&
+      (!live || scope.costCeilingUsdMicros > 0),
+    path,
+    "missing_budget_reservation",
+  );
   check(
     correlation.callIdHash &&
       correlation.channelIdHash &&
@@ -903,7 +908,10 @@ export function validateBundle({ run, plan, cases }, pins) {
     "invalid_total_cost",
   );
   const budgetExceeded = billedUsdMicros > run.scope.costCeilingUsdMicros;
-  const budgetVerified = casesWithUnverifiedUsage === 0 && !budgetExceeded;
+  const budgetVerified =
+    Boolean(run.scope.budgetReservation && run.scope.pricingSha256) &&
+    casesWithUnverifiedUsage === 0 &&
+    !budgetExceeded;
   const evidenceClass = run.scope.evidenceClass;
   // Keep valid failure/blocked evidence even if an observed run exceeded budget.
   check(
