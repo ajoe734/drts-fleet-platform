@@ -66,6 +66,7 @@ function mockEnterpriseApi(
     responseStatus?: number;
     businessDispatchSubtype?: BookingRecord["businessDispatchSubtype"] | null;
   },
+  receipt?: { tenantId?: string; pdf?: boolean },
 ) {
   vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -121,6 +122,23 @@ function mockEnterpriseApi(
         reservationWindowStart: "2026-12-15T10:00:00+08:00",
         costCenter: costCenterCode,
         quotedFare: { amountMinor: 218000, currency: "TWD" },
+      });
+    }
+    if (receipt && path === `${bookingPath}/receipt`) {
+      return apiResponse({
+        tenantId: receipt.tenantId ?? "tenant-eng",
+        orderId: "order-eng",
+        bookingId,
+        completedAt: "2026-12-15T03:00:00Z",
+        actualFare: { currency: "TWD", amountMinor: 72525 },
+      });
+    }
+    if (receipt?.pdf && path === `${bookingPath}/receipt/pdf`) {
+      return apiResponse({
+        orderId: "order-eng",
+        mimeType: "application/pdf",
+        contentBase64: Buffer.from("%PDF-1.4 sample").toString("base64"),
+        bytes: 15,
       });
     }
     if (path === quotaPath) {
@@ -538,6 +556,70 @@ describe("enterprise receipt outcome", () => {
       expect(html).not.toContain("2,180");
     },
   );
+
+  it("shows the authorized receipt amount and links to the download", async () => {
+    const requests = mockEnterpriseApi(200, null, { status: "completed" }, {});
+    const html = renderToStaticMarkup(await loadReceipt());
+    expect(requests).toContainEqual({
+      path: `${bookingPath}/receipt`,
+      tenantId: "tenant-eng",
+      authorization: "Bearer signed-session",
+    });
+    expect(html).toContain("725.25");
+    expect(html).toContain(`/receipts/${bookingId}/download`);
+    expect(html).not.toContain("2,180");
+  });
+
+  it("downloads a PDF with the verified session and denies signed-out access", async () => {
+    const requests = mockEnterpriseApi(
+      200,
+      null,
+      { status: "completed" },
+      { pdf: true },
+    );
+    const path = `/receipts/${bookingId}/download`;
+    const routePath = resolve(
+      appRoot,
+      "app/receipts/[bookingId]/download/route.ts",
+    );
+    const { GET } =
+      loadBookingPage("en")<
+        typeof import("@/app/receipts/[bookingId]/download/route")
+      >(routePath);
+    const request = new Request(`https://enterprise.invalid${path}`);
+    const context = { params: Promise.resolve({ bookingId }) };
+    const response = await GET(request, context);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/pdf");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(await response.text()).toBe("%PDF-1.4 sample");
+    expect(requests).toContainEqual({
+      path: `${bookingPath}/receipt/pdf`,
+      tenantId: "tenant-eng",
+      authorization: "Bearer signed-session",
+    });
+
+    requests.length = 0;
+    const signedOut = loadBookingPage(
+      "en",
+      false,
+    )<{ GET: typeof GET }>(routePath);
+    expect((await signedOut.GET(request, context)).status).toBe(401);
+    expect(requests).toEqual([]);
+  });
+
+  it("hides a mismatched receipt response", async () => {
+    mockEnterpriseApi(
+      200,
+      null,
+      { status: "completed" },
+      { tenantId: "another-tenant" },
+    );
+    const html = renderToStaticMarkup(await loadReceipt());
+    expect(html).not.toContain("725.25");
+    expect(html).not.toContain("Download receipt PDF");
+  });
 
   it("does not turn a completed booking quote into a receipt", async () => {
     mockEnterpriseApi(200, null, { status: "completed" });

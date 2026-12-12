@@ -16,6 +16,8 @@ import { EnterpriseGatePage } from "@/components/enterprise-state-page";
 import {
   createEnterpriseDispatchSessionClient,
   formatEnterpriseBookingTime,
+  formatEnterpriseMoney,
+  type EnterpriseBookingReceipt,
 } from "@/lib/api-client";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
@@ -49,12 +51,10 @@ export default async function ReceiptPage({
     );
   }
 
+  const client = createEnterpriseDispatchSessionClient(session);
   let booking: BookingRecord;
   try {
-    booking =
-      await createEnterpriseDispatchSessionClient(session).getBooking(
-        bookingId,
-      );
+    booking = await client.getBooking(bookingId);
   } catch (error) {
     if (error instanceof ApiClientError) {
       if (error.statusCode === 401) {
@@ -88,6 +88,30 @@ export default async function ReceiptPage({
     unavailableExplanation = "receipt.unavailable.proofPending";
   } else if (booking.orderStatus) {
     tripOutcome = `status.order.${booking.orderStatus}`;
+  }
+
+  let receipt: EnterpriseBookingReceipt | null = null;
+  if (completed) {
+    try {
+      const record = await client.getBookingReceipt(bookingId);
+      if (
+        record?.bookingId === bookingId &&
+        record.orderId === booking.orderId &&
+        record.tenantId === session.tenantId
+      ) {
+        receipt = record;
+      }
+    } catch (error) {
+      if (error instanceof ApiClientError && error.statusCode === 401) {
+        return <EnterpriseGatePage kind="auth-required" />;
+      }
+      if (
+        !(error instanceof ApiClientError) ||
+        ![403, 404, 409].includes(error.statusCode)
+      ) {
+        unavailableExplanation = "receipt.readUnavailable";
+      }
+    }
   }
 
   return (
@@ -162,18 +186,41 @@ export default async function ReceiptPage({
               k={tr("receipt.costCenter")}
               v={booking.costCenter || "—"}
               mono
-              last
+              last={!receipt}
             />
+            {receipt && (
+              <ERow
+                t={t}
+                k={tr("receipt.fare")}
+                v={formatEnterpriseMoney(receipt.actualFare, locale)}
+                mono
+                last
+              />
+            )}
           </div>
-          <EBanner
-            t={t}
-            tone="info"
-            icon="building"
-            style={{ marginTop: 14 }}
-            title={tr("receipt.banner.title")}
-            body={tr(unavailableExplanation)}
-          />
+          {receipt ? (
+            <p style={{ color: t.muted, fontSize: 13 }}>
+              {tr("receipt.expenseNote")}
+            </p>
+          ) : (
+            <EBanner
+              t={t}
+              tone="info"
+              icon="building"
+              style={{ marginTop: 14 }}
+              title={tr("receipt.banner.title")}
+              body={tr(unavailableExplanation)}
+            />
+          )}
           <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
+            {receipt && (
+              <a
+                href={`/receipts/${encodeURIComponent(bookingId)}/download`}
+                style={entBtnStyle(t, { variant: "primary", block: true })}
+              >
+                <EBtnContent>{tr("receipt.download")}</EBtnContent>
+              </a>
+            )}
             <Link
               href="/bookings"
               style={entBtnStyle(t, { variant: "default", block: true })}

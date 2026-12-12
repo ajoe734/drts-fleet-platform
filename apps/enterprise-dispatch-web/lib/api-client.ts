@@ -6,6 +6,8 @@ import {
 import type {
   AssignDispatchCommand,
   BookingRecord,
+  MoneyAmount,
+  ReferralPassengerReceiptPdfDocument,
   PassengerRideContactOption,
   CancelOwnedOrderCommand,
   CreateTenantBookingCommand,
@@ -54,6 +56,23 @@ export type EnterpriseDispatchBookingSubmitResult = {
   dispatchSemantics: "reservation";
   status: string;
 };
+
+export type EnterpriseBookingReceipt = {
+  tenantId: string;
+  bookingId: string;
+  orderId: string;
+  completedAt: string;
+  actualFare: MoneyAmount;
+};
+
+export function formatEnterpriseMoney(money: MoneyAmount, locale: "en" | "zh") {
+  return new Intl.NumberFormat(locale === "en" ? "en-TW" : "zh-TW", {
+    style: "currency",
+    currency: money.currency,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(money.amountMinor / 100);
+}
 
 export type TenantBookingDriverContactOption = PassengerRideContactOption & {
   bookingId: string;
@@ -136,6 +155,22 @@ export class EnterpriseDispatchTenantClient {
 
   async getBooking(bookingId: string): Promise<BookingRecord> {
     return this.client.getTenantBooking(bookingId) as Promise<BookingRecord>;
+  }
+
+  async getBookingReceipt(
+    bookingId: string,
+  ): Promise<EnterpriseBookingReceipt> {
+    return this.client.get<EnterpriseBookingReceipt>(
+      `/api/tenant/bookings/${encodeURIComponent(bookingId)}/receipt`,
+    );
+  }
+
+  async getBookingReceiptPdf(
+    bookingId: string,
+  ): Promise<ReferralPassengerReceiptPdfDocument> {
+    return this.client.get<ReferralPassengerReceiptPdfDocument>(
+      `/api/tenant/bookings/${encodeURIComponent(bookingId)}/receipt/pdf`,
+    );
   }
 
   async getDriverContact(

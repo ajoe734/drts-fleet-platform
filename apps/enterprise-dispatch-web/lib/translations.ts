@@ -393,6 +393,8 @@ const en = {
   "receipt.passenger": "Passenger",
   "receipt.costCenter": "Cost center",
   "receipt.fare": "Fare",
+  "receipt.expenseNote": "Trip receipt for expense records. For tax documentation, follow your enterprise expense process.",
+  "receipt.readUnavailable": "The receipt service is temporarily unavailable. Try again later.",
   "receipt.route": "Trip",
   "receipt.banner.title": "This trip does not have a downloadable receipt yet",
   "receipt.banner.body":
@@ -1242,6 +1244,8 @@ const zh: Record<TranslationKey, string> = {
   "receipt.passenger": "乘客",
   "receipt.costCenter": "成本中心",
   "receipt.fare": "車資",
+  "receipt.expenseNote": "乘車收據可供報支使用。如需稅務憑證，請依企業報支流程辦理。",
+  "receipt.readUnavailable": "收據服務暫時無法使用，請稍後再試。",
   "receipt.route": "行程",
   "receipt.banner.title": "這筆行程目前沒有可下載收據",
   "receipt.banner.body":

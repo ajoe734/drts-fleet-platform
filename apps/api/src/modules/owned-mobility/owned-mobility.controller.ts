@@ -775,6 +775,46 @@ export class OwnedMobilityController {
     );
   }
 
+  @Get("tenant/bookings/:bookingId/receipt")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceipt(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceipt(
+        resolvedTenantId,
+        bookingId,
+        identity,
+      ),
+      requestId,
+    );
+  }
+
+  @Get("tenant/bookings/:bookingId/receipt/pdf")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceiptPdf(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceiptPdf(
+        resolvedTenantId,
+        bookingId,
+        identity,
+      ),
+      requestId,
+    );
+  }
+
   @Get("tenant/bookings/:bookingId/driver-contact")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async getTenantBookingDriverContact(
