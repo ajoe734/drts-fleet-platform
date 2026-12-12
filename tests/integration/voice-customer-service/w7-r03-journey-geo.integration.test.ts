@@ -46,7 +46,18 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       readbacks: unknown[];
     }> = [];
 
-    beforeAll(h.open, 60_000);
+    let databaseMetadata: Record<string, unknown> | null = null;
+    beforeAll(async () => {
+      await h.open();
+      const metadata = await h
+        .read()
+        .query(
+          "SELECT current_setting('server_version') AS postgres_version, postgis_full_version() AS postgis_version, current_database() AS isolated_database",
+        );
+      databaseMetadata = metadata.rows[0];
+      expect(String(databaseMetadata?.postgres_version)).toMatch(/^16\./);
+      expect(String(databaseMetadata?.postgis_version)).toContain("POSTGIS=");
+    }, 60_000);
     afterEach((ctx) => {
       outcomes.push({
         test: ctx.task.name,
@@ -62,9 +73,12 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           JSON.stringify(
             {
               taskId: "VOICE-W7-JOURNEY-GEO-PG-20261212",
-            sourceSha: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
-            workflowSha: process.env.GITHUB_SHA ?? null,
+              sourceSha: execFileSync("git", ["rev-parse", "HEAD"], {
+                encoding: "utf8",
+              }).trim(),
+              workflowSha: process.env.GITHUB_SHA ?? null,
               runId: process.env.GITHUB_RUN_ID ?? null,
+              databaseMetadata,
               syntheticGeoProvider: true,
               fullJourneyAcceptance: false,
               outcomes,
@@ -1178,6 +1192,112 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         receipts: 1,
         consumed: 1,
       });
+    });
+
+    it("VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status", async () => {
+      const s = await h.seedSession();
+      const date = new Date(Date.now() + 86_400_000).toLocaleDateString(
+        "en-CA",
+        { timeZone: "Asia/Taipei" },
+      );
+      const ids: string[] = [];
+      for (const hour of ["09", "14"]) {
+        const p = await prepare(
+          s,
+          {
+            mode: "scheduled",
+            pickup_at: `${date}T${hour}:00:00+08:00`,
+            time_zone: "Asia/Taipei",
+          },
+          `scheduled-${hour}`,
+        );
+        const created = await commit(s, p.proposalRef);
+        ids.push(String(created.data.booking_ref));
+      }
+      const originalReceipts = await read(
+        "original create receipts before cancellation",
+        "SELECT * FROM voice.command_receipt WHERE call_id=$1 ORDER BY command_id",
+        [s.callId],
+      );
+      expect(originalReceipts).toHaveLength(2);
+      const early = await read(
+        "early order before cancellation",
+        "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+        [ids[0]],
+      );
+      const preview = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: ids[1]! },
+        },
+        await authorizedCtx(s),
+      );
+      expect(preview.outcome).toBe("ok");
+      const cancellation = (await h.repository.findProposalByRef(
+        String(preview.data.proposal_ref),
+      ))!;
+      expect(cancellation.resourceVersions).toEqual({ [ids[1]!]: "1" });
+      const cancelled = await commit(s, cancellation.proposalRef);
+      expect(cancelled.data.status).toBe("cancelled");
+      expect(
+        await read(
+          "only later order cancelled",
+          "SELECT order_id,status,aggregate_version FROM ops.phase1_owned_orders WHERE call_id=$1 ORDER BY order_id",
+          [s.callId],
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            order_id: ids[1],
+            status: "cancelled",
+            aggregate_version: 2,
+          }),
+        ]),
+      );
+      expect(
+        await read(
+          "early order after cancellation",
+          "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1",
+          [ids[0]],
+        ),
+      ).toEqual(early);
+      expect(
+        await read(
+          "original create receipts after cancellation",
+          "SELECT * FROM voice.command_receipt WHERE call_id=$1 ORDER BY command_id",
+          [s.callId],
+        ),
+      ).toEqual(originalReceipts);
+      const receipt = await h.repository.findOperationReceiptByExecutionRef(
+        s.sid,
+        cancellation.operationRef,
+      );
+      expect(receipt).toMatchObject({
+        state: "succeeded",
+        effect: "cancel_booking",
+        resourceRef: ids[1],
+      });
+      observations.push({
+        label:
+          "cancellation operation projection (committed intent, not command_receipt)",
+        rows: [receipt],
+      });
+      expect(
+        await read(
+          "cancel intent persisted independently of create receipts",
+          "SELECT operation_ref,effect,status,bound_order_id FROM voice.intent WHERE intent_id=$1",
+          [cancellation.intentId],
+        ),
+      ).toEqual([
+        {
+          operation_ref: cancellation.operationRef,
+          effect: "cancel_booking",
+          status: "committed",
+          bound_order_id: ids[1],
+        },
+      ]);
+      // No assigned vehicle, driver task or tenant quota is provisioned here.
+      // This proves selection/version/receipt preservation only, not release accounting.
     });
 
     it("VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation", async () => {
