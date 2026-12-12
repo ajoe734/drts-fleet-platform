@@ -2,7 +2,13 @@
 import { resolve } from "node:path";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import * as apiClient from "@drts/api-client";
 import * as contracts from "@drts/contracts";
@@ -20,7 +26,20 @@ const loadUi = createUiModuleLoader(appRoot, {
   "@drts/ui-tokens": uiTokens,
   "@drts/ui-web": uiWeb,
   "@drts/ui-web/client": uiWeb,
-  "next/navigation": { useRouter: () => ({}) },
+  "next/headers": {
+    cookies: async () => ({
+      get: (name: string) =>
+        name === "drts-locale-v2"
+          ? { value: "en" }
+          : name === "drts_tenant_session"
+            ? { value: "signed-session" }
+            : undefined,
+    }),
+  },
+  "next/link": { __esModule: true, default: "a" },
+  "next/navigation": {
+    useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+  },
 });
 const { LanguageProvider } = loadUi<typeof import("@/lib/i18n")>(
   resolve(appRoot, "lib/i18n"),
@@ -34,6 +53,113 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
+
+it.each([
+  { decision: "block", quotaBlocked: false, blocked: true },
+  { decision: null, quotaBlocked: true, blocked: true },
+  { decision: "allow", quotaBlocked: false, blocked: false },
+  { decision: "require_approval", quotaBlocked: false, blocked: false },
+  { decision: null, quotaBlocked: false, blocked: false },
+])(
+  "gates confirmation POST with decision=$decision and quotaBlocked=$quotaBlocked",
+  async ({ decision, quotaBlocked, blocked }) => {
+    const { default: ReviewBookingPage } = loadUi<
+      typeof import("@/app/bookings/review/page")
+    >(resolve(appRoot, "app/bookings/review/page.tsx"));
+    vi.stubEnv("DRTS_API_URL", "https://enterprise.invalid");
+    vi.stubEnv("NEXT_PUBLIC_API_URL", "https://enterprise.invalid");
+    vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+    const fare = { amountMinor: 72525, currency: "TWD" };
+    const submit = vi.fn();
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      const { pathname } = new URL(input, window.location.origin);
+      const respond = (data: unknown) => Response.json({ data });
+      switch (pathname) {
+        case "/api/auth/session":
+          return respond({
+            active: true,
+            identity: {
+              realm: "tenant",
+              tenantId: "tenant-eng",
+              scopes: ["tenant:read", "tenant:write"],
+            },
+          });
+        case "/api/tenant/cost-centers":
+          return respond({
+            items: [{ code: "ENG", name: "Engineering", activeFlag: true }],
+          });
+        case "/api/tenant/bookings/fare-preview":
+          return respond({
+            quotedFare: fare,
+            inputSnapshot: {
+              costCenterCode: "ENG",
+              reservationWindowStart: "2099-01-05T02:00:00.000Z",
+            },
+          });
+        case "/api/tenant/quotas/preview":
+          return respond({
+            periodKey: "2099-01",
+            impacts: quotaBlocked
+              ? [
+                  {
+                    scope: "tenant",
+                    dimension: "booking_count",
+                    delta: 1,
+                    remainingAfter: 0,
+                    triggered: "block",
+                  },
+                ]
+              : [],
+            combinedTriggered: quotaBlocked ? "block" : "none",
+          });
+        case "/api/tenant/approval-rules/evaluate":
+          if (decision) return respond({ outcome: { decision } });
+          return new Response(null, { status: 503 });
+        case "/api/tenant/bookings":
+          submit(init?.method, JSON.parse(String(init?.body)));
+          return respond({
+            bookingId: "booking-eng",
+            orderId: "order-eng",
+            status: "active",
+          });
+        default:
+          return new Response(null, { status: 404 });
+      }
+    });
+    render(
+      React.createElement(LanguageProvider, {
+        defaultLocale: "en",
+        children: await ReviewBookingPage({
+          searchParams: Promise.resolve({
+            cc: "ENG",
+            ccLabel: "ENG · Engineering",
+            date: "2099-01-05",
+            time: "10:00",
+          }),
+        }),
+      }),
+    );
+    const button = screen.getByTestId<HTMLButtonElement>(
+      "enterprise-booking-submit",
+    );
+    expect(screen.getByText(/725\.25/)).toBeDefined();
+    expect(button.dataset.ready).toBe("true");
+    const disabledBeforeClick = button.disabled;
+    fireEvent.click(button);
+    if (blocked) {
+      expect.soft(disabledBeforeClick).toBe(true);
+      expect.soft(submit).not.toHaveBeenCalled();
+      expect(button.textContent).toContain("Booking blocked by policy or quota");
+    } else {
+      await waitFor(() =>
+        expect(submit).toHaveBeenCalledExactlyOnceWith(
+          "POST",
+          expect.objectContaining({ costCenter: "ENG" }),
+        ),
+      );
+    }
+  },
+);
 
 it.each([true, false])(
   "shows the receipt entry in booking details only when the server confirms availability (%s)",

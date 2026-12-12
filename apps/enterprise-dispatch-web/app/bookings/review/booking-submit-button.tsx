@@ -67,12 +67,14 @@ export function BookingSubmitButton({
   tenantId,
   locale = "zh",
   approvalRequired = false,
+  policyBlocked = false,
 }: {
   draft: EnterpriseBookingDraftForm;
   bookingId?: string;
   tenantId?: string;
   locale?: Locale;
   approvalRequired?: boolean;
+  policyBlocked?: boolean;
 }) {
   const router = useRouter();
   const { t: tr } = useTranslation();
@@ -108,7 +110,7 @@ export function BookingSubmitButton({
   }, [draft.reservationDate, draft.reservationTime, locale]);
 
   async function submitBooking() {
-    if (!isHydrated || isSubmitting) {
+    if (!isHydrated || isSubmitting || policyBlocked) {
       return;
     }
 
@@ -144,7 +146,8 @@ export function BookingSubmitButton({
     }
   }
 
-  const isDisabled = !isHydrated || isSubmitting || isTimeExpired;
+  const isDisabled =
+    !isHydrated || isSubmitting || isTimeExpired || policyBlocked;
 
   return (
     <div style={{ flex: 1 }}>
@@ -164,27 +167,29 @@ export function BookingSubmitButton({
         })}
       >
         <EBtnContent icon="check">
-          {isSubmitting
-            ? tr("review.submit.submitting")
-            : isTimeExpired
-              ? approvalRequired
-                ? resolveCopyByLocale(
-                    locale,
-                    "送出並送審（時間已過期）",
-                    "Submit for Approval (Time Expired)",
-                  )
-                : resolveCopyByLocale(
-                    locale,
-                    "確認送出（時間已過期）",
-                    "Submit (Time Expired)",
-                  )
-              : approvalRequired
-                ? resolveCopyByLocale(
-                    locale,
-                    "送出並送審",
-                    "Submit for Approval",
-                  )
-                : tr("review.submit")}
+          {policyBlocked
+            ? tr("review.submit.policyBlocked")
+            : isSubmitting
+              ? tr("review.submit.submitting")
+              : isTimeExpired
+                ? approvalRequired
+                  ? resolveCopyByLocale(
+                      locale,
+                      "送出並送審（時間已過期）",
+                      "Submit for Approval (Time Expired)",
+                    )
+                  : resolveCopyByLocale(
+                      locale,
+                      "確認送出（時間已過期）",
+                      "Submit (Time Expired)",
+                    )
+                : approvalRequired
+                  ? resolveCopyByLocale(
+                      locale,
+                      "送出並送審",
+                      "Submit for Approval",
+                    )
+                  : tr("review.submit")}
         </EBtnContent>
       </button>
       {error ? (

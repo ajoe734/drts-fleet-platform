@@ -143,6 +143,8 @@ export default async function ReviewBookingPage({
         ? buildEnterpriseBookingPreviewCommand(draft, now)
         : null,
   });
+  const policyBlocked =
+    policy?.decision === "block" || policy?.impact?.combinedTriggered === "block";
   const preview = formatEnterpriseBookingPolicyPreview(policy, locale);
   const costCenterBalance = hasQuotaCode ? preview.balance : undefined;
 
@@ -412,6 +414,7 @@ export default async function ReviewBookingPage({
               <BookingSubmitButton
                 draft={draft}
                 locale={locale}
+                policyBlocked={policyBlocked}
                 {...(verifiedTenantId ? { tenantId: verifiedTenantId } : {})}
                 {...(bookingId ? { bookingId } : {})}
               />
