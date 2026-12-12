@@ -737,8 +737,16 @@ describe("case-reply-composer maps a real submit-failure error.code to a bilingu
 // path (not a mocked helper) with only the fetch network boundary faked, via
 // a real <input type="file"> change event and a real oversized File, after
 // a real reply submit has already failed -- so both banners must coexist.
+//
+// Gap 2 (Codex reopen on candidate 4f42a84e4): the bilingual tooLarge message
+// baked in a fixed "10 MiB" rather than reading error.details.maxSize from
+// the API response (fleet-cases-screen-contract.md:184-189 requires the UI
+// to use the API-provided limit). These cases use a non-10-MiB maxSize
+// (4 MiB, matching Codex's own repro) and a second, different value (2 MiB)
+// to prove the number shown tracks the API response rather than a constant,
+// plus a details-missing case that must fall back to a no-number message.
 const RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE =
-  "附件超過大小限制（上限 10 MiB），請壓縮或分件上傳。";
+  "附件超過大小限制（上限 4 MiB），請壓縮或分件上傳。";
 
 describe("case-reply-composer maps a real attachment-upload error.code to a bilingual message", () => {
   const composerLoad = createComposerLoader({ realUpload: true });
@@ -755,34 +763,54 @@ describe("case-reply-composer maps a real attachment-upload error.code to a bili
     global.fetch = originalFetch;
   });
 
-  it.each(["en", "zh"] as const)(
-    "%s locale shows a bilingual attachment-too-large message without overwriting an existing reply-failed banner",
-    async (locale) => {
-      global.fetch = vi.fn((url: unknown) => {
-        const href = String(url);
-        if (href.includes("/attachments/upload-url")) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                error: {
-                  code: "CASE_ATTACHMENT_TOO_LARGE",
-                  message: RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE,
-                },
-              }),
-              { status: 400 },
-            ),
-          );
-        }
-        if (href.endsWith("/reply")) {
-          return Promise.resolve(
-            new Response(JSON.stringify({ error: { message: "boom" } }), {
-              status: 500,
-            }),
-          );
-        }
+  function mockUploadUrlTooLarge(
+    details: Record<string, unknown> | undefined,
+  ) {
+    return vi.fn((url: unknown) => {
+      const href = String(url);
+      if (href.includes("/attachments/upload-url")) {
         return Promise.resolve(
-          new Response(JSON.stringify({ data: {} }), { status: 200 }),
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "CASE_ATTACHMENT_TOO_LARGE",
+                message: RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE,
+                ...(details ? { details } : {}),
+              },
+            }),
+            { status: 400 },
+          ),
         );
+      }
+      if (href.endsWith("/reply")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { message: "boom" } }), {
+            status: 500,
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: {} }), { status: 200 }),
+      );
+    });
+  }
+
+  async function selectOversizedFile(locale: "en" | "zh", fileSize: number) {
+    const oversized = new File([new Uint8Array(fileSize)], "proof.pdf", {
+      type: "application/pdf",
+    });
+    fireEvent.change(
+      screen.getByLabelText(t("supply.table.fileName", locale)),
+      { target: { files: [oversized] } },
+    );
+  }
+
+  it.each(["en", "zh"] as const)(
+    "%s locale shows the API's maxSize (4 MiB) in the bilingual attachment-too-large message without overwriting an existing reply-failed banner",
+    async (locale) => {
+      global.fetch = mockUploadUrlTooLarge({
+        fileSize: 4 * 1024 * 1024 + 1,
+        maxSize: 4 * 1024 * 1024,
       });
 
       render(
@@ -807,23 +835,25 @@ describe("case-reply-composer maps a real attachment-upload error.code to a bili
         await screen.findByText(t("cases.reply.submitFailedFallback", locale)),
       ).toBeTruthy();
 
-      const oversized = new File(
-        [new Uint8Array(10 * 1024 * 1024 + 1)],
-        "proof.pdf",
-        { type: "application/pdf" },
-      );
-      fireEvent.change(
-        screen.getByLabelText(t("supply.table.fileName", locale)),
-        { target: { files: [oversized] } },
-      );
+      await selectOversizedFile(locale, 4 * 1024 * 1024 + 1);
 
       expect(
         await screen.findByText(
-          t("cases.reply.attachmentError.tooLarge", locale),
+          t("cases.reply.attachmentError.tooLarge", locale, {
+            maxSize: "4 MiB",
+          }),
         ),
       ).toBeTruthy();
       expect(
         screen.queryByText(RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE),
+      ).toBeNull();
+      // Must not still be showing the old fixed-10-MiB wording for a 4 MiB limit.
+      expect(
+        screen.queryByText(
+          t("cases.reply.attachmentError.tooLarge", locale, {
+            maxSize: "10 MiB",
+          }),
+        ),
       ).toBeNull();
       // The reply-submit failure's own banner must still show its own
       // (unrelated) message, not have been clobbered by the attachment error.
@@ -834,6 +864,61 @@ describe("case-reply-composer maps a real attachment-upload error.code to a bili
         (screen.getByLabelText(t("cases.replyContent", locale)) as HTMLTextAreaElement)
           .value,
       ).toBe(draft);
+      if (locale === "en") {
+        expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
+      }
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale tracks a different API maxSize (2 MiB) instead of a fixed number",
+    async (locale) => {
+      global.fetch = mockUploadUrlTooLarge({
+        fileSize: 2 * 1024 * 1024 + 1,
+        maxSize: 2 * 1024 * 1024,
+      });
+      render(
+        React.createElement(LanguageProvider, {
+          defaultLocale: locale,
+          children: React.createElement(CaseReplyComposer, {
+            caseDetail: liveCase() as any,
+            initialAttachments: [],
+          }),
+        }),
+      );
+      await selectOversizedFile(locale, 2 * 1024 * 1024 + 1);
+      expect(
+        await screen.findByText(
+          t("cases.reply.attachmentError.tooLarge", locale, {
+            maxSize: "2 MiB",
+          }),
+        ),
+      ).toBeTruthy();
+    },
+  );
+
+  it.each(["en", "zh"] as const)(
+    "%s locale falls back to a no-number bilingual message when the API omits details.maxSize",
+    async (locale) => {
+      global.fetch = mockUploadUrlTooLarge(undefined);
+      render(
+        React.createElement(LanguageProvider, {
+          defaultLocale: locale,
+          children: React.createElement(CaseReplyComposer, {
+            caseDetail: liveCase() as any,
+            initialAttachments: [],
+          }),
+        }),
+      );
+      await selectOversizedFile(locale, 4 * 1024 * 1024 + 1);
+      expect(
+        await screen.findByText(
+          t("cases.reply.attachmentError.tooLargeUnknownLimit", locale),
+        ),
+      ).toBeTruthy();
+      expect(
+        screen.queryByText(RAW_API_ATTACHMENT_TOO_LARGE_MESSAGE),
+      ).toBeNull();
       if (locale === "en") {
         expect(/[一-鿿]/u.test(document.body.textContent ?? "")).toBe(false);
       }

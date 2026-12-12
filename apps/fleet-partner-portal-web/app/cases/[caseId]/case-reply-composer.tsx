@@ -16,8 +16,10 @@ import {
   fleetMutationHeaders,
   fleetDocumentProxyPath,
   putFleetDocument,
+  createFleetDocumentError,
   type FleetDocumentUploadIntent,
   type FleetStagedUploadSession,
+  type FleetDocumentRequestError,
 } from "../../../lib/fleet-document-upload";
 import { FleetActionButton } from "../../../components/fleet-action-button";
 import { buildFleetTheme } from "../../../lib/fleet-portal-theme";
@@ -41,10 +43,79 @@ const REPLY_ERROR_CODE_KEYS: Record<string, string> = {
 // Attachment failures are tracked separately from the reply-submit banner so
 // an upload error (e.g. selecting an oversized file) never overwrites or is
 // overwritten by an unrelated reply submit failure message.
+// CASE_ATTACHMENT_TOO_LARGE is handled separately below (not via this map)
+// since its message needs the API's error.details.maxSize.
 const ATTACHMENT_ERROR_CODE_KEYS: Record<string, string> = {
   CASE_CLOSED_NO_REPLY: "cases.reply.attachmentError.caseClosedNoReply",
-  CASE_ATTACHMENT_TOO_LARGE: "cases.reply.attachmentError.tooLarge",
 };
+
+/** Bytes-to-human-readable, matching the API's "N MiB" phrasing (fleet-cases-screen-contract.md). */
+function formatByteSizeLimit(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  const rounded = Math.round(mib * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} MiB`;
+}
+
+// The upload-url intent request uses a bespoke fetch (instead of the shared
+// fleetDocumentRequest helper) solely because fleetDocumentRequest discards
+// error.details, and CASE_ATTACHMENT_TOO_LARGE's details.maxSize is the only
+// authoritative source for the size limit shown to the user (the API's
+// contract-defined limit, not a value baked into this UI).
+async function createCaseAttachmentUploadIntent(
+  caseId: string,
+  metadata: { fileName: string; fileSize: number; contentType: string },
+): Promise<
+  FleetDocumentUploadIntent & { attachmentId: string; objectKey: string }
+> {
+  const headers = fleetMutationHeaders({ method: "POST" });
+  if (!headers.has("content-type"))
+    headers.set("content-type", "application/json");
+  const response = await fetch(
+    fleetDocumentProxyPath(
+      `/api/fleet-partner/cases/${caseId}/attachments/upload-url`,
+    ),
+    { method: "POST", headers, body: JSON.stringify(metadata) },
+  );
+  const payload = (await response.json().catch(() => null)) as {
+    data?: FleetDocumentUploadIntent & {
+      attachmentId: string;
+      objectKey: string;
+    };
+    error?:
+      | string
+      | {
+          code?: string;
+          message?: string;
+          details?: Record<string, unknown>;
+        };
+  } | null;
+  if (!response.ok || !payload || payload.data === undefined) {
+    const errorObj =
+      payload?.error && typeof payload.error === "object"
+        ? payload.error
+        : undefined;
+    const errorMsg =
+      typeof payload?.error === "string" ? payload.error : errorObj?.message;
+    const error = createFleetDocumentError(
+      errorMsg || `Upload intent request failed (${response.status})`,
+      response.status,
+      errorObj?.code,
+    ) as FleetDocumentRequestError & {
+      details?: { maxSize?: number; fileSize?: number };
+    };
+    const rawDetails = errorObj?.details;
+    if (rawDetails && typeof rawDetails === "object") {
+      const rawMaxSize =
+        (rawDetails as Record<string, unknown>).maxSize ??
+        (rawDetails as Record<string, unknown>).max_size;
+      if (typeof rawMaxSize === "number") {
+        error.details = { maxSize: rawMaxSize };
+      }
+    }
+    throw error;
+  }
+  return payload.data;
+}
 
 interface CaseReplyComposerProps {
   caseDetail: FleetCaseItem;
@@ -240,15 +311,7 @@ export function CaseReplyComposer({
         },
         isActive: isOperationActive,
         createIntent: () =>
-          fleetDocumentRequest<
-            FleetDocumentUploadIntent & {
-              attachmentId: string;
-              objectKey: string;
-            }
-          >(`/api/fleet-partner/cases/${targetCaseId}/attachments/upload-url`, {
-            method: "POST",
-            body: JSON.stringify(metadata),
-          }),
+          createCaseAttachmentUploadIntent(targetCaseId, metadata),
         putContent: (intent, targetFile) =>
           putFleetDocument(intent, targetFile),
         readCanonical: async (intent) => {
@@ -334,9 +397,23 @@ export function CaseReplyComposer({
         typeof errorCode === "string"
           ? ATTACHMENT_ERROR_CODE_KEYS[errorCode]
           : undefined;
-      setAttachmentErrorMessage(
-        t(errorKey ?? "cases.reply.attachmentError.unknown"),
-      );
+      if (errorCode === "CASE_ATTACHMENT_TOO_LARGE") {
+        const maxSize =
+          error && typeof error === "object" && "details" in error
+            ? (error as { details?: { maxSize?: unknown } }).details?.maxSize
+            : undefined;
+        setAttachmentErrorMessage(
+          typeof maxSize === "number" && maxSize > 0
+            ? t("cases.reply.attachmentError.tooLarge", {
+                maxSize: formatByteSizeLimit(maxSize),
+              })
+            : t("cases.reply.attachmentError.tooLargeUnknownLimit"),
+        );
+      } else {
+        setAttachmentErrorMessage(
+          t(errorKey ?? "cases.reply.attachmentError.unknown"),
+        );
+      }
     } finally {
       if (operationEpochs.current.get(temporaryId) === opEpoch) {
         inFlightUploads.current.delete(temporaryId);

@@ -542,7 +542,9 @@ const en: Dict = {
   "cases.reply.attachmentError.caseClosedNoReply":
     "This case is closed; attachments are read-only. Authorized read-back only — no further uploads or retries.",
   "cases.reply.attachmentError.tooLarge":
-    "Attachment exceeds the size limit (10 MiB max). Compress it or upload it in parts.",
+    "Attachment exceeds the size limit ({maxSize} max). Compress it or upload it in parts.",
+  "cases.reply.attachmentError.tooLargeUnknownLimit":
+    "Attachment exceeds the size limit. Compress it or upload it in parts.",
   "cases.reply.attachmentError.unknown":
     "Attachment upload failed. Please try again.",
   "case.responsibility.pillPrefix": "Attribution · ",
@@ -1402,7 +1404,9 @@ const zh: Dict = {
   "cases.reply.attachmentError.caseClosedNoReply":
     "案件已結案，附件唯讀，僅授權回讀，不可再上傳或重試。",
   "cases.reply.attachmentError.tooLarge":
-    "附件過大（上限 10 MiB），請先壓縮或拆成多份後再上傳。",
+    "附件過大（上限 {maxSize}），請先壓縮或拆成多份後再上傳。",
+  "cases.reply.attachmentError.tooLargeUnknownLimit":
+    "附件超過大小限制，請先壓縮或拆成多份後再上傳。",
   "cases.reply.attachmentError.unknown": "附件上傳失敗，請重試。",
   "case.responsibility.pillPrefix": "責任歸屬 · ",
   "case.detail.attributionLabel": "責任歸屬",
