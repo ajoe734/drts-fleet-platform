@@ -12,34 +12,37 @@
 
 import { CanvasCard, CanvasEmptyState, type CanvasTheme } from "@drts/ui-web";
 import type { HostAccessState } from "@/app/host/lib/host-format";
+import { getServerLocale } from "@/lib/server-locale";
+import { t, type Locale } from "@/lib/translations";
 
-const COPY: Record<
-  HostAccessState,
-  { cardTitle: string; title: string; body: string }
-> = {
-  unauthorized: {
-    cardTitle: "未登入 · HOST_UNAUTHORIZED (401)",
-    title: "登入已失效",
-    body: "登入憑證失效或未帶有效 Token，請重新登入車主入口。",
-  },
-  forbidden: {
-    cardTitle: "無車主授權 · HOST_FORBIDDEN (403)",
-    title: "無車主授權",
-    body: "您目前的帳號無有效車主（individual_owner）授權，請聯繫平台確認合作狀態。",
-  },
-  vehicle_not_found: {
-    cardTitle: "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
-    title: "找不到此車輛",
-    body: "找不到此車輛，或該車輛不屬於您名下。為防止車輛 ID 探測，非本人車輛一律回傳 404，絕不回傳 403。",
-  },
-  fetch_failed: {
-    cardTitle: "讀取失敗",
-    title: "暫時無法讀取",
-    body: "目前無法連線至車主資料服務，請稍後重試。若持續發生，請聯繫平台支援。",
-  },
-};
+function buildCopy(
+  locale: Locale,
+): Record<HostAccessState, { cardTitle: string; title: string; body: string }> {
+  return {
+    unauthorized: {
+      cardTitle: t("host.access.unauthorizedCard", locale),
+      title: t("host.access.unauthorizedTitle", locale),
+      body: t("host.access.unauthorizedBody", locale),
+    },
+    forbidden: {
+      cardTitle: t("host.access.forbiddenCard", locale),
+      title: t("host.access.forbiddenTitle", locale),
+      body: t("host.access.forbiddenBody", locale),
+    },
+    vehicle_not_found: {
+      cardTitle: t("host.access.vehicleNotFoundCard", locale),
+      title: t("host.access.vehicleNotFoundTitle", locale),
+      body: t("host.access.vehicleNotFoundBody", locale),
+    },
+    fetch_failed: {
+      cardTitle: t("host.access.fetchFailedCard", locale),
+      title: t("host.access.fetchFailedTitle", locale),
+      body: t("host.access.fetchFailedBody", locale),
+    },
+  };
+}
 
-export function HostAccessStateCard({
+export async function HostAccessStateCard({
   theme,
   state,
   detail,
@@ -48,7 +51,8 @@ export function HostAccessStateCard({
   state: HostAccessState;
   detail?: string;
 }) {
-  const copy = COPY[state];
+  const locale = await getServerLocale();
+  const copy = buildCopy(locale)[state];
   return (
     <CanvasCard theme={theme} title={copy.cardTitle}>
       <CanvasEmptyState
