@@ -25,6 +25,14 @@ const isolationKeys = [...identityKeys, "original_sha256", "transcoded_sha256"];
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 
+// A human-only manifest can still contain a seed, even in a different WAV wrapper.
+const noiseWav = proceduralNoiseWav();
+const seedDigests = [
+  ...ttsSeeds.flatMap((seed) => [seed.wavSha256, seed.pcmuSha256]),
+  sha256(noiseWav),
+  sha256(transcodeWavToPcmu(noiseWav).bytes),
+];
+
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -327,7 +335,8 @@ export async function validateCorpus(
   // waiting for their reads and consent decisions.
   const { utterances } = structuredClone(manifest);
   const ids = new Set();
-  const humanDigests = new Set();
+  const humanDigests = new Map();
+  const syntheticDigests = new Set(seedDigests);
   const seenPartitions = Object.fromEntries(
     isolationKeys.map((key) => [key, new Map()]),
   );
@@ -352,12 +361,23 @@ export async function validateCorpus(
       if (entry.source_type === "human_consented") {
         for (const key of ["original_sha256", "transcoded_sha256"]) {
           check(!humanDigests.has(keys[key]), "duplicate_human_audio");
-          humanDigests.add(keys[key]);
+          humanDigests.set(keys[key], { index, key });
         }
+      } else {
+        syntheticDigests.add(keys.original_sha256);
+        syntheticDigests.add(keys.transcoded_sha256);
       }
     } catch (error) {
       throw new Error(`utterances[${index}]: ${error.message}`);
     }
+  }
+
+  // Compare after collecting both sources so manifest order cannot hide a conflict.
+  for (const [digest, { index, key }] of humanDigests) {
+    check(
+      !syntheticDigests.has(digest),
+      `utterances[${index}]: human_audio_matches_synthetic:${key}`,
+    );
   }
 
   const readLocal = localReader(assetRoot);
@@ -380,8 +400,7 @@ export async function validateCorpus(
       );
       check(bytes.equals(target), "transcode_bytes_mismatch");
       if (entry.source_type === "synthetic_tts") {
-        // checkSource verified the script and readChecked verified the WAV.
-        // The two digests must also belong to the same approved synthesis.
+        // The verified script, WAV and PCMU must match one approved synthesis.
         check(
           ttsSeeds.some(
             (seed) =>
@@ -389,15 +408,13 @@ export async function validateCorpus(
               seed.turnId === entry.turn_id &&
               seed.source === entry.source_ref &&
               seed.inputSha256 === entry.synthesis.input_sha256 &&
-              seed.wavSha256 === entry.original.sha256,
+              seed.wavSha256 === entry.original.sha256 &&
+              seed.pcmuSha256 === entry.transcoded.sha256,
           ),
           "tts_recipe_audio_mismatch",
         );
       } else if (entry.source_type === "noise_overlay") {
-        check(
-          original.equals(proceduralNoiseWav()),
-          "noise_recipe_audio_mismatch",
-        );
+        check(original.equals(noiseWav), "noise_recipe_audio_mismatch");
       }
     } catch (error) {
       throw new Error(`utterances[${index}]: ${error.message}`);

@@ -35,6 +35,8 @@ export const ttsSeeds = Object.freeze(
         "312e253f60dea0cbf39faaf9129d0757973f2a9a5a20f6db0675d5c6f3a9f530",
       wavSha256:
         "1e8f2a87c4e769a969367adc7fb5e8bac251f15e092638c7d334c3b2c2bc9f35",
+      pcmuSha256:
+        "215cb6f6964772b1853bd670422f11a2c689bebfdd301f13fb26c8e4d77d09db",
       semanticTags: [
         "date",
         "time",
@@ -52,6 +54,8 @@ export const ttsSeeds = Object.freeze(
         "61164fb671929b61ac5df2586e3b6d5a4f6bc5f34ac52d71bb5cdf3af2cd3007",
       wavSha256:
         "2ccdc72a79f9de6c5c0a0b0fc61897731c2aea7ef6500a13e9fd5e9484a31214",
+      pcmuSha256:
+        "a20c707d5568070f111882a30c1ad4a7a9b5b2d35dc8584a78a9504cac1d5ffe",
       semanticTags: ["progress_inquiry"],
     },
   ].map(Object.freeze),
