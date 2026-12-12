@@ -8,6 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import type { PlatformTenantModule } from "@drts/contracts";
 import {
   CanvasShell,
   ManagementThemeProvider,
@@ -961,12 +962,14 @@ export function TenantShell({
   tenantName,
   tenantId,
   pendingBookingsCount,
+  enabledModules,
 }: {
   children: ReactNode;
   env?: string | undefined;
   tenantName?: string | null | undefined;
   tenantId?: string | null | undefined;
   pendingBookingsCount?: number | null | undefined;
+  enabledModules?: readonly PlatformTenantModule[] | null | undefined;
 }) {
   const pathname = usePathname();
   const { locale, setLocale, t } = useTranslation();
@@ -983,8 +986,12 @@ export function TenantShell({
     t("shell.identity.actor"),
   );
   const navEntries = useMemo(
-    () => createTenantNavEntries(t, { pendingBookingsCount }),
-    [t, pendingBookingsCount],
+    () =>
+      createTenantNavEntries(t, {
+        pendingBookingsCount,
+        enabledModules,
+      }),
+    [t, pendingBookingsCount, enabledModules],
   );
   const activeItem = findNavItem(pathname, navEntries);
   const activeKey = activeItem?.key;
