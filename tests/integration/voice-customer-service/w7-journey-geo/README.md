@@ -5,11 +5,11 @@
 真地理、D2/D3 或支付成功聲明。原案例規格保持唯讀。
 
 25 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。
-`hosted_r03_repaired_25` 逐案對應 run 48926234209 的最終測試結果及獨立讀回。
-33 案對應的 probes 全數通過，另外 4 案（L06、B04、C12、B11）對應 3 個失敗的 probes，
-仍保留失敗前的部分讀回。舊組合的 20 項結果保留在 `hosted_r03_original_20`。
-`hosted_r03_cancellation_diagnostic_25` 對應 run 48938757006，補上 4 案在版本斷言失敗後的
-讀回範圍，以及 B11 故障交易的另一項狀態投影失敗。
+最新 `hosted_r03_receipt_repair_25` 對應 run 48948495975。36 案所連結的 probes 全部通過，
+B11 有一個正向 probe 通過、一個故障 probe 失敗並留下部分讀回。
+`hosted_r03_cancellation_repair_25` 對應 run 48943873231。
+原 20 項、第一輪 25 項及取消診斷的證據保留在 `hosted_r03_original_20`、
+`hosted_r03_repaired_25`、`hosted_r03_cancellation_diagnostic_25`。
 B11 的跨產品可售性、正式複合 preflight 與持久化補償追蹤仍缺證據。
 原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
 只能證明讀取與 linking guard，不能當作第二次產品建單成功。
@@ -192,10 +192,12 @@ SD §7.5 要求以單調的 aggregateVersion 為權威，取消適用同一 UoW�
   [#3828](https://github.com/ajoe734/drts-fleet-platform/pull/3828) `7379caa656ab750317a079798c493b207b7efbb1`
   的錄音綁定 producer。W7 測試與兩份 harness 內容一致，原 workflow 檔案一致，
   glob 涵蓋當時全部四個 R03 suites，另含已進 `dev` 的 `r03-pr3667-reland`。
-  candidate、Repo classification、changes 均已通過。07:22 UTC 時
   [integration job 150542013438](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/job/150542013438)
-  仍在等 GitHub-hosted runner，尚無 R03 artifact、退出碼或逐案讀回。
-  兩次讀回狀態及來源 SHA-256 載於 ledger；正常 #3817 CI 與合併仍須獨立紀錄。
+  的 [artifact 16606915853](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48943873231/artifacts/16606915853)
+  顯示 R03 35 通過、1 失敗、零跳過、exit 1，W7 24 項通過皆有獨立讀回。
+  L06／B04／C12 的 SQL 欄位確認只有 14:00 單取消至 v2，09:00 單整列、兩筆原建單收據維持原值，
+  取消另有 committed intent 與 succeeded operation。B11 正向的獨立取消與重訂也通過。
+  B11 故障重現 `accepted` 且沒有 resource 的重訂投影，在呼叫公開狀態工具前停止。
 
 ### #3836 hosted 對照
 
@@ -205,32 +207,43 @@ Supervisor 已派送 [run 48948495975](https://github.com/ajoe734/drts-fleet-pla
 兩檔與 #3836 候選逐 byte 相同。四個 R03 suites、workflow、兩份 harness 和 86 案規格皆逐 byte 相同。
 四個收件路徑與檔案 SHA-256 見 ledger 的 `rebook_receipt_repair_dispatch`。
 
-07:53 UTC 的 GitHub 讀回中，48943873231 的 integration job 150542013438 仍排隊等待 runner。
-48948495975 的 candidate job 150549890049 已成功，classification 150549890368 與 changes
-150551350248 正等 runner，integration job 尚未建立。兩組均無 R03 artifact 或測試退出碼。
+[Integration job 150556103960](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48948495975/job/150556103960)
+的 [artifact 16606903543](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48948495975/artifacts/16606903543)
+同樣為 R03 35 通過、1 失敗、零跳過、exit 1。兩個 artifact 均來自 PostgreSQL 16.4／PostGIS 3.4.3。
+驗證器核對 ZIP 解出的四檔、25 個 W7 exact titles、24 個通過項目的讀回、checkout SHA 與
+`GITHUB_SHA`。兩組原始結果都是 exit 1；依上方命令分別指定原 run、artifact 與 `--source-ref`。
 
-待讀回時，以 48943873231 分辨原取消 v2 與舊 receipt 投影，再以 48948495975 核對下列原斷言。
+- B11 正向通過。兩次 preview 保留原整列與業務筆數。獨立確認後，舊單維持 cancelled v2，
+  SQL 欄位及整列 JSON 都讀到 v2，兩個 operation 各自 succeeded 並指向不同訂單，保留兩筆建單收據。
+- B11 故障進到公開 `get_operation_status` 為 `drafting` 且 `resource_ref=null`；正式 repository
+  回 null，重訂 intent 仍為無綁單的 `drafting`，舊單仍 cancelled v2，重訂 order、link、receipt
+  及 receipt-linked audit 的獨立筆數皆為零。測試以 `armed` 比對 `voice.confirmation.state`，
+  實際讀到 `awaiting_answer` 而停止。缺少完成事件與同 proposal retry/replay 斷言尚未執行。
 
-- L06／B04／C12：獨立讀回 14:00 單取消後的 SQL／JSON v2、09:00 單整列不變、兩筆
-  原建單收據不變，以及獨立取消 intent／operation 成功。
-- B11 正向：同產品 preview 保留原單；分開確認後，兩個 operation 分別 succeeded，舊單
-  保持 cancelled v2，新單有不同 booking ref，兩筆建單收據共存。
-- B11 故障：注入 transport error 後，舊取消維持 succeeded，重訂投影為 null，公開
-  `get_operation_status` 為 `drafting` 且 `resource_ref=null`。獨立查詢確認重訂 order、link、
-  receipt 及與 receipt 相連的 audit 均為零、confirmation 仍 `armed`，且 `voice.application_event`
-  無 `create_booking_completed`；同 proposal 重試再 replay 都回傳同一個新 booking ref，
-  並只保留一筆重訂。
+### B11 確認回滾的持久化狀態
+
+正式 `VoiceConfirmationService.markProposalReadbackCompleted` 以 V0147 的 `awaiting_answer`
+與 playback sequence/generation 持久化已聽完回讀。`respondToProposalConfirmation` 在同一交易內
+消耗確認並呼叫 `onConfirmed`；receipt write 失敗時回滾到同一確認狀態。既有 R03 TX fault probe
+也核對 `awaiting_answer`，並在兩組對照皆通過。
+
+修正版用同一 `confirmation_id` 和 `proposal_id` 讀回注入前後的狀態、sequence 42、generation 1，
+保留正式公開狀態、零交易筆數與成功事件為零的斷言。重試加 replay 須回傳同一新單，最後只留下
+一組重訂持久化列及一個 `create_booking_completed`。原 workflow 的
+[run 48955774805](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48955774805) 使用
+`f0cdd5550501e49c305d3c6363e06f5bf5307d7a`，以 48948495975 的組合 checkout 為父提交，
+唯一差異是本 probe 所在的 W7 檔。四個 R03 suites 都由相同 glob 收件，仍待 hosted 結果。
 
 | Finding／驗收項                                  | 原始碼與修改位置                                                                                                                | 驗證結果／證據                                                                              | 未驗項與修正邊界                                                                             |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | 逐案對照                                         | `case-index.json`；fixtures `expected_effects`                                                                                  | 37 個 title/tool/DB 義務、25 個 exact test titles；本輪檢查見 ledger                        | 斷言描述不等於執行結果；逐案 limits 保留                                                     |
 | B09 退款送審 fixture                             | `handlePrepareRefund` → `PaymentRefundService` → `ComplaintService`                                                             | Run 48926234209 一項通過，6 組讀回                                                          | synthetic PSP／gateway                                                                       |
 | B10 自動退款與拒絕 fixture                       | `PaymentRefundRepository`／billing V0115                                                                                        | Run 48926234209 兩項通過，分別有 7／12 組讀回                                               | 無 real PSP、跨交易 crash 或政策版本 rollout 證據                                            |
-| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`                                                                              | 舊 run 的兩項停於 v1。診斷 run 讀到正向重訂收據、故障注入及額外 `accepted` 投影失敗         | 回滾筆數、公開狀態與重試未執行；跨產品可售性、正式複合 preflight、持久化補償追蹤仍缺         |
-| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 診斷 run 讀到 14:00 cancelled v1、09:00 整列和兩筆原建單收據不變、獨立取消 intent committed | v2、資源釋放與 quota 待驗                                                                    |
+| B11 獨立取消／重訂與第二交易故障                 | `cancelRebookFixture`、`failNextConfirmationWrite`、`markProposalReadbackCompleted`                                             | 48948495975 正向通過；故障已讀到公開 drafting、零重訂筆數、保留原取消，確認列的字面斷言失敗 | 修正版完整 hosted、重試與事件；跨產品可售性、正式複合 preflight、持久化補償追蹤仍缺          |
+| 指定兩單取消                                     | `handlePrepareBookingCancellation`／`cancelOwnedOrder`                                                                          | 48943873231 及 48948495975 均通過 14:00 cancelled v2，09:00 整列、兩筆原建單收據完整比對    | 資源釋放、取消 outbox 與 quota 待驗                                                          |
 | 歷史 SHA 誤歸屬                                  | `hosted-evidence.json`                                                                                                          | 原始 checkout log 確認 b7c4698，zip digest 與 GitHub 相符；非產品修復，不適用舊版失敗 probe | 不冒稱此 run 執行於 F2 純產品 SHA 或目前候選                                                 |
 | G03 原子性與歷史                                 | `VoiceLocationService.executeConversationalResolve`；`VoiceBookingRepository.upsertLocationTask` / `invalidateProposalsForTask` | 原 run 的順序式 CAS/失效 probe 通過，附 SQL 讀回                                            | 兩次呼叫未共用交易；未證明並行原子失效，也無持久化撤銷歷史；產品修復不在本 task write scopes |
-| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 歷史與診斷 run 均有 22 W7 通過附讀回，3 W7 失敗；完整 R03 exit 1                            | 修正版完整 R03、B11 投影及其後續斷言，之後仍須凍結 F4 重跑                                   |
+| `case_indexed_hosted_postgis_component_evidence` | W7 suite、harness、index、ledger                                                                                                | 兩組最新證據各有 24 W7 通過附讀回，B11 一項失敗；完整 R03 exit 1                            | 修正後完整 R03 與 B11 事件、重試及 replay。之後仍須凍結 F4 重跑                              |
 | `independent_candidate_review_ci_and_dev_merge`  | 原 PR #3817；reviewer Claude2                                                                                                   | 尚未 handoff、review 或 merge                                                               | 上游修復與同 candidate review、CI、正常 dev merge 待完成                                     |
 
 先前 20-probe 本機 checks：scoped TypeScript、ESLint 與索引核對 exit 0；Vitest 載入
@@ -239,6 +252,5 @@ Supervisor 已派送 [run 48948495975](https://github.com/ajoe734/drts-fleet-pla
 見 `b11_component_round`。收集檢查不給 PG credit。
 logs 位於 canonical `.local/w7-journey-geo-*-round2.*`。
 前輪 full-root TypeScript 在 120 秒 timeout，沒有 root typecheck pass 聲明。
-本輪 scoped TypeScript、ESLint、Prettier、37 案／25 title 索引、artifact hash 與逐案
-結果比對、`git diff --check` 皆通過。更新後的 suite 本機收集 25 項，未提供 DB URL，
-25 項全跳過。
+本輪 scoped TypeScript、ESLint、Prettier、37 案／25 title 索引、兩份 artifact hash 與逐案
+結果比對、`git diff --check` 皆通過。更新後的 suite 本機收集 25 項，未提供 DB URL，25 項全跳過。
