@@ -3,29 +3,15 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
+import { audioTurns, synthesisInput } from "./sources.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
 const readFixture = (name) =>
   JSON.parse(readFileSync(new URL(name, here), "utf8"));
 const schema = readFixture("manifest.schema.json");
-const { cases } = readFixture("../voice-customer-service/cases-86.json");
 const { mandatory_language_strata: strata } = readFixture(
   "../voice-customer-service/stratified-corpus-plan.json",
-);
-const audioTurns = new Map(
-  cases.map(({ case_id, reproducible_inputs }) => [
-    case_id,
-    new Set(
-      reproducible_inputs.turns_or_steps
-        .filter(
-          ({ modality, source_utterance_ref }) =>
-            modality.startsWith("audio_") && source_utterance_ref,
-        )
-        .map(({ source_utterance_ref }) => source_utterance_ref),
-    ),
-  ]),
 );
 const humanLicense = "voice_e2e_internal_evaluation";
 const identityKeys = ["speaker_id", "script_family_id", "recording_session_id"];
@@ -53,24 +39,23 @@ function schemaIssue(rule, value, path = "manifest") {
   if (rule.const !== undefined && value !== rule.const) return path;
   if (rule.enum && !rule.enum.includes(value)) return path;
 
-  switch (rule.type) {
-    case "object": {
-      if (!object(value)) return path;
-      if (
-        Object.keys(value).some((key) => !Object.hasOwn(rule.properties, key))
-      )
-        return path;
-      for (const key of rule.required) {
-        if (!Object.hasOwn(value, key)) return `${path}.${key}`;
-        const issue = schemaIssue(
-          rule.properties[key],
-          value[key],
-          `${path}.${key}`,
-        );
-        if (issue) return issue;
-      }
-      break;
+  if (rule.type === "object" || rule.properties) {
+    if (!object(value)) return path;
+    for (const key of rule.required ?? []) {
+      if (!Object.hasOwn(value, key)) return `${path}.${key}`;
     }
+    for (const [key, field] of Object.entries(value)) {
+      if (!Object.hasOwn(rule.properties, key)) {
+        if (rule.additionalProperties === false) return path;
+        continue;
+      }
+      const issue = schemaIssue(rule.properties[key], field, `${path}.${key}`);
+      if (issue) return issue;
+    }
+    return null;
+  }
+
+  switch (rule.type) {
     case "array": {
       if (!Array.isArray(value) || value.length < rule.minItems) return path;
       if (rule.uniqueItems && new Set(value).size !== value.length) return path;
@@ -124,18 +109,8 @@ function checkReference(asset, extension, bucket) {
 }
 
 function checkSource(entry, controlledStore) {
-  const { source_type, source_ref, rights, synthesis, original, transcoded } =
-    entry;
-  const { status, license, consent_evidence } = rights;
+  const { source_type, source_ref, synthesis, original, transcoded } = entry;
   if (source_type === "human_consented") {
-    check(
-      status === "granted" && license === humanLicense && consent_evidence,
-      "human_consent_required",
-    );
-    check(
-      source_ref === "controlled_recording_registry" && synthesis === null,
-      "human_provenance_invalid",
-    );
     check(
       original.location.startsWith("gs://") &&
         transcoded.location.startsWith("gs://"),
@@ -149,15 +124,12 @@ function checkSource(entry, controlledStore) {
     );
     checkReference(original, "wav", controlledStore.bucket);
     checkReference(transcoded, "ulaw", controlledStore.bucket);
-    checkReference(consent_evidence, "json", controlledStore.bucket);
-  } else {
-    check(
-      status === "synthetic_test_only" &&
-        license === SYNTHETIC_AUDIO_LICENSE &&
-        consent_evidence === null &&
-        synthesis,
-      "synthetic_provenance_invalid",
+    checkReference(
+      entry.rights.consent_evidence,
+      "json",
+      controlledStore.bucket,
     );
+  } else {
     check(
       original.location.startsWith("seeds/") &&
         original.location.endsWith(".wav") &&
@@ -165,13 +137,16 @@ function checkSource(entry, controlledStore) {
         transcoded.location.endsWith(".ulaw"),
       "synthetic_seed_paths_required",
     );
+    const input = synthesisInput(source_ref, entry.case_id, entry.turn_id);
+    check(
+      input && sha256(input) === synthesis.input_sha256,
+      "synthesis_input_sha256_mismatch",
+    );
   }
 
   if (source_type === "noise_overlay") {
     check(
-      source_ref === "procedural_noise" &&
-        !schemaIssue(schema.$defs.noise_synthesis, synthesis) &&
-        entry.language_stratum === "not_applicable" &&
+      entry.language_stratum === "not_applicable" &&
         entry.accent === "not_applicable" &&
         entry.speech_rate === "not_applicable" &&
         entry.noise_profile === "synthetic_white_noise" &&
@@ -186,13 +161,7 @@ function checkSource(entry, controlledStore) {
         entry.noise_profile !== "synthetic_white_noise",
       "speech_stratification_required",
     );
-    if (source_type === "synthetic_tts") {
-      check(
-        ["cases_86", "voice_d2_live_provider_3752"].includes(source_ref) &&
-          !schemaIssue(schema.$defs.tts_synthesis, synthesis),
-        "synthetic_tts_source_invalid",
-      );
-    } else {
+    if (source_type === "human_consented") {
       check(
         entry.accent !== "synthetic_mandarin_unspecified",
         "human_accent_required",
@@ -203,6 +172,8 @@ function checkSource(entry, controlledStore) {
 
 function binding(entry) {
   return {
+    utterance_id: entry.utterance_id,
+    language_stratum: entry.language_stratum,
     speaker_id: entry.speaker_id,
     script_family_id: entry.script_family_id,
     recording_session_id: entry.recording_session_id,

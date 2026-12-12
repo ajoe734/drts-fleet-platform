@@ -9,40 +9,25 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import {
-  SYNTHETIC_AUDIO_LICENSE,
-  SYNTHETIC_UTTERANCES,
-} from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
+import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
+import { noiseRecipe, synthesisInput } from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
-const originalCases = JSON.parse(
-  readFileSync(
-    new URL("../voice-customer-service/cases-86.json", here),
-    "utf8",
-  ),
-);
-const bookingTurn = originalCases.cases
-  .find(({ case_id }) => case_id === "VA-L01")
-  .reproducible_inputs.turns_or_steps.find(
-    ({ source_utterance_ref }) => source_utterance_ref === "utt_l01_01",
-  );
 const voice = "cmn";
 const ttsArgs = ["-b", "1", "-v", voice, "-s", "165", "-a", "75"];
 const ttsCommand = `espeak-ng ${ttsArgs.join(" ")} -w <output.wav> -- <script>`;
 const ttsVersion = "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)";
 const noiseCommand = "node tests/fixtures/voice-audio-e2e/seed.mjs --write";
 const noiseVersion = "voice-audio-xorshift32-v1";
-const noiseRecipe = "xorshift32:96703703:3200:8000:1024";
 
 const catalog = [
   {
     name: "l01-booking-correction",
     caseId: "VA-L01",
-    turnId: bookingTurn.source_utterance_ref,
+    turnId: "utt_l01_01",
     source: "cases_86",
-    script: bookingTurn.content_or_event,
     semanticTags: [
       "date",
       "time",
@@ -56,21 +41,19 @@ const catalog = [
     caseId: "VA-R05",
     turnId: "utt_r05_01",
     source: "voice_d2_live_provider_3752",
-    script: SYNTHETIC_UTTERANCES["VA-R05"].barge_in_text,
     semanticTags: ["progress_inquiry"],
   },
   {
     name: "l01-procedural-noise",
     caseId: "VA-L01",
-    turnId: bookingTurn.source_utterance_ref,
+    turnId: "utt_l01_01",
     source: "procedural_noise",
     semanticTags: [],
   },
 ];
 
 function noiseWav() {
-  const sampleRate = 8000;
-  const frames = 3200;
+  const { sampleRate, frames, amplitude } = noiseRecipe;
   const dataBytes = frames * 2;
   const wav = Buffer.alloc(44 + dataBytes);
   wav.write("RIFF", 0);
@@ -86,12 +69,12 @@ function noiseWav() {
   wav.write("data", 36);
   wav.writeUInt32LE(dataBytes, 40);
 
-  let state = 96703703;
+  let { state } = noiseRecipe;
   for (let i = 0; i < frames; i += 1) {
     state ^= state << 13;
     state ^= state >>> 17;
     state ^= state << 5;
-    wav.writeInt16LE((state & 2047) - 1024, 44 + i * 2);
+    wav.writeInt16LE((state & (2 * amplitude - 1)) - amplitude, 44 + i * 2);
   }
   return wav;
 }
@@ -116,8 +99,10 @@ const opaque = (prefix, value) =>
 
 function buildSeed(seed, tmp, runEspeak) {
   const noise = seed.source === "procedural_noise";
+  const input = synthesisInput(seed.source, seed.caseId, seed.turnId);
+  if (!input) throw new Error("seed_source_input_unavailable");
   const wavFile = join(tmp, `${seed.name}.wav`);
-  if (!noise) runEspeak([...ttsArgs, "-w", wavFile, "--", seed.script]);
+  if (!noise) runEspeak([...ttsArgs, "-w", wavFile, "--", input]);
   const wav = noise ? noiseWav() : readFileSync(wavFile);
   const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
 
@@ -137,7 +122,7 @@ function buildSeed(seed, tmp, runEspeak) {
       synthesis: {
         command: noise ? noiseCommand : ttsCommand,
         version: noise ? noiseVersion : ttsVersion,
-        input_sha256: sha256(noise ? noiseRecipe : seed.script),
+        input_sha256: sha256(input),
       },
       rights: {
         status: "synthetic_test_only",

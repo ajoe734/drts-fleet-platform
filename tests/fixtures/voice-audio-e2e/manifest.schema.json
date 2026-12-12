@@ -154,6 +154,40 @@
     "utterance": {
       "type": "object",
       "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "source_type": { "const": "synthetic_tts" },
+            "source_ref": {
+              "enum": ["cases_86", "voice_d2_live_provider_3752"]
+            },
+            "synthesis": { "$ref": "#/$defs/tts_synthesis" },
+            "rights": { "$ref": "#/$defs/synthetic_rights" }
+          }
+        },
+        {
+          "properties": {
+            "source_type": { "const": "noise_overlay" },
+            "source_ref": { "const": "procedural_noise" },
+            "synthesis": { "$ref": "#/$defs/noise_synthesis" },
+            "rights": { "$ref": "#/$defs/synthetic_rights" }
+          }
+        },
+        {
+          "properties": {
+            "source_type": { "const": "human_consented" },
+            "source_ref": { "const": "controlled_recording_registry" },
+            "synthesis": { "type": "null" },
+            "rights": {
+              "properties": {
+                "status": { "const": "granted" },
+                "license": { "const": "voice_e2e_internal_evaluation" },
+                "consent_evidence": { "$ref": "#/$defs/consent" }
+              }
+            }
+          }
+        }
+      ],
       "required": [
         "utterance_id",
         "case_id",
@@ -203,29 +237,12 @@
           "enum": ["dev_tuning", "final_holdout"]
         },
         "source_type": {
-          "enum": ["synthetic_tts", "human_consented", "noise_overlay"]
+          "type": "string"
         },
         "source_ref": {
-          "enum": [
-            "cases_86",
-            "voice_d2_live_provider_3752",
-            "controlled_recording_registry",
-            "procedural_noise"
-          ]
+          "type": "string"
         },
-        "synthesis": {
-          "oneOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/tts_synthesis"
-            },
-            {
-              "$ref": "#/$defs/noise_synthesis"
-            }
-          ]
-        },
+        "synthesis": {},
         "rights": {
           "$ref": "#/$defs/rights"
         },
@@ -300,25 +317,16 @@
       "additionalProperties": false,
       "required": ["status", "license", "consent_evidence"],
       "properties": {
-        "status": {
-          "enum": ["synthetic_test_only", "granted"]
-        },
-        "license": {
-          "enum": [
-            "internal_repo_synthetic_test_only_no_pii",
-            "voice_e2e_internal_evaluation"
-          ]
-        },
-        "consent_evidence": {
-          "oneOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/consent"
-            }
-          ]
-        }
+        "status": { "type": "string" },
+        "license": { "type": "string" },
+        "consent_evidence": {}
+      }
+    },
+    "synthetic_rights": {
+      "properties": {
+        "status": { "const": "synthetic_test_only" },
+        "license": { "const": "internal_repo_synthetic_test_only_no_pii" },
+        "consent_evidence": { "type": "null" }
       }
     },
     "tts_synthesis": {
