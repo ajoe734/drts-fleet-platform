@@ -62,11 +62,11 @@ function controlledFixture({ isConsentCurrent = () => true } = {}) {
     objects.set(location, bytes);
     return { location, sha256: hash };
   }
-  function entry(serial, overrides = {}) {
+  function entry(serial, overrides = {}, wavBytes) {
     // Generated tones exercise the validator with no recordings or storage I/O.
-    const original = wavFor(
-      (sample) => ((sample * (serial + 17)) % 2000) * 16 - 16000,
-    );
+    const original =
+      wavBytes ??
+      wavFor((sample) => ((sample * (serial + 17)) % 2000) * 16 - 16000);
     const { bytes, originalFormat, transcodedFormat } =
       transcodeWavToPcmu(original);
     const identity = {
@@ -438,18 +438,17 @@ test("speaker, script family, session and audio digests cannot cross partitions"
   assert.deepEqual(reads, []);
 });
 
-test("strict holdout requires all five strata and speaker minima independently", async () => {
-  const minima = [
-    ["cmn_tw_mandarin", 30, 6],
-    ["nan_tw_taiwanese", 30, 6],
-    ["code_switched_intra_sentential", 30, 6],
-    ["cross_turn_language_switch", 20, 5],
-    ["english_brand_and_place_mixed", 20, 5],
-  ];
-  const { entry, controlledStore } = controlledFixture();
-  const options = { controlledStore, requireHumanHoldout: true };
+const minima = [
+  ["cmn_tw_mandarin", 30, 6],
+  ["nan_tw_taiwanese", 30, 6],
+  ["code_switched_intra_sentential", 30, 6],
+  ["cross_turn_language_switch", 20, 5],
+  ["english_brand_and_place_mixed", 20, 5],
+];
+
+function holdoutAtMinima(entry) {
   let serial = 0;
-  const utterances = minima.flatMap(([language_stratum, samples, speakers]) =>
+  return minima.flatMap(([language_stratum, samples, speakers]) =>
     Array.from({ length: samples }, (_, i) =>
       entry(++serial, {
         language_stratum,
@@ -457,6 +456,12 @@ test("strict holdout requires all five strata and speaker minima independently",
       }),
     ),
   );
+}
+
+test("strict holdout requires all five strata and speaker minima independently", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const options = { controlledStore, requireHumanHoldout: true };
+  const utterances = holdoutAtMinima(entry);
   const { humanHoldout } = await validateCorpus(
     manifestFor(...utterances),
     options,
@@ -479,7 +484,7 @@ test("strict holdout requires all five strata and speaker minima independently",
   const underrepresented = utterances.slice(0, -20);
   for (let i = 0; i < 20; i += 1) {
     underrepresented.push(
-      entry(++serial, {
+      entry(utterances.length + i + 1, {
         language_stratum: "english_brand_and_place_mixed",
         speaker_id: opaque("spk", "one-speaker"),
       }),
@@ -489,4 +494,74 @@ test("strict holdout requires all five strata and speaker minima independently",
     validateCorpus(manifestFor(...underrepresented), options),
     /human_holdout_minima_unmet/,
   );
+});
+
+for (const seed of checkedIn().utterances) {
+  for (const rewrap of [false, true]) {
+    const digest = rewrap ? "transcoded_sha256" : "original_sha256";
+    test(`rejects human claims matching ${seed.case_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
+      const { entry, controlledStore } = controlledFixture();
+      let wav = readFileSync(new URL(seed.original.location, here));
+      if (rewrap) {
+        wav = Buffer.concat([wav, Buffer.from("JUNK"), Buffer.alloc(4)]);
+        wav.writeUInt32LE(wav.length - 8, 4);
+      }
+      // The mock registry binds the actual WAV and its transcode to a current grant.
+      const claimed = entry(
+        131,
+        { case_id: seed.case_id, turn_id: seed.turn_id },
+        wav,
+      );
+      assert.equal(claimed.original.sha256 === seed.original.sha256, !rewrap);
+      assert.equal(claimed.transcoded.sha256, seed.transcoded.sha256);
+      const synthetic = { ...seed, partition: claimed.partition };
+      const conflict = new RegExp(`human_audio_matches_synthetic:${digest}`);
+      for (const rows of [
+        [claimed],
+        [claimed, synthetic],
+        [synthetic, claimed],
+      ]) {
+        await assert.rejects(
+          validateCorpus(manifestFor(...rows), { controlledStore }),
+          conflict,
+        );
+      }
+
+      // Leave one Mandarin slot open, with all speaker minima still satisfied.
+      const base = holdoutAtMinima(entry).slice(1);
+      const options = { controlledStore, requireHumanHoldout: true };
+      await assert.rejects(
+        validateCorpus(manifestFor(...base), options),
+        /human_holdout_minima_unmet/,
+      );
+      await assert.rejects(
+        validateCorpus(manifestFor(...base, claimed), options),
+        conflict,
+      );
+    });
+  }
+}
+
+test("checks both manifest digests in either order without excluding unrelated controlled audio", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const human = entry(1);
+  const synthetic = {
+    ...checkedIn().utterances[0],
+    partition: human.partition,
+  };
+  const validate = (...rows) =>
+    validateCorpus(manifestFor(...rows), { controlledStore });
+  for (const key of ["original", "transcoded"]) {
+    // A conflict outside the pinned seeds must be caught before any file reads.
+    const conflicting = {
+      ...synthetic,
+      [key]: { ...synthetic[key], sha256: human[key].sha256 },
+    };
+    const conflict = new RegExp(`human_audio_matches_synthetic:${key}_sha256`);
+    await assert.rejects(validate(human, conflicting), conflict);
+    await assert.rejects(validate(conflicting, human), conflict);
+  }
+  const { playbackAssets, humanHoldout } = await validate(synthetic, human);
+  assert.equal(playbackAssets.length, 2);
+  assert.equal(humanHoldout.human_samples, 1);
 });
