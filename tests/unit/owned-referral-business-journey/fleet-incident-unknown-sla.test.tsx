@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import * as canvas from "../../../packages/ui-web/src/index";
+import { DriverSosRepository } from "../../../apps/api/src/modules/driver-sos/driver-sos.repository";
+import { DriverSosService } from "../../../apps/api/src/modules/driver-sos/driver-sos.service";
+import { IncidentRepository } from "../../../apps/api/src/modules/incident/incident.repository";
+import { IncidentService } from "../../../apps/api/src/modules/incident/incident.service";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 import { actualOriginalFlow } from "./fleet-incident-test-fixture";
 
@@ -40,13 +51,17 @@ vi.mock("typescript", async (importOriginal) => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 async function actualUi(
   persisted?: Awaited<ReturnType<typeof actualOriginalFlow>>,
+  persistedCaseId?: string,
 ) {
   const flow = persisted ?? (await actualOriginalFlow());
   const fleet = persisted ? flow.makeReplica().fleet : flow.fleet;
+  const caseId = persistedCaseId ?? flow.created.incidentId;
   const appRoot = resolve("apps/fleet-partner-portal-web");
   let locale: "en" | "zh" = "en";
   const setLocale = (nextLocale: "en" | "zh") => {
@@ -54,14 +69,11 @@ async function actualUi(
   };
   const getList = vi.fn(async (path: string) =>
     path.endsWith("/timeline")
-      ? fleet.getCaseTimeline(
-          "unit-original-fleet-C067",
-          flow.created.incidentId,
-        )
+      ? fleet.getCaseTimeline("unit-original-fleet-C067", caseId)
       : fleet.listCases("unit-original-fleet-C067"),
   );
   const get = vi.fn(async () =>
-    fleet.getCaseDetail("unit-original-fleet-C067", flow.created.incidentId),
+    fleet.getCaseDetail("unit-original-fleet-C067", caseId),
   );
   const load = createUiModuleLoader(appRoot, {
     react: React,
@@ -195,6 +207,124 @@ describe("C067 original Incident actual Fleet UI readback", () => {
           screen.getByText(text, { exact: true }).closest("li"),
         ).toBeTruthy();
       }
+      cleanup();
+    }
+  });
+
+  it("switches locale for a persisted Driver SOS creation note and exports the original timeline", async () => {
+    const flow = await actualOriginalFlow({ durable: true });
+    const database = flow.db.database() as NonNullable<
+      ConstructorParameters<typeof DriverSosRepository>[0]
+    >;
+    const audit = flow.auditIO as unknown as ConstructorParameters<
+      typeof DriverSosService
+    >[0];
+    const incidents = new IncidentService(
+      audit,
+      new IncidentRepository(database),
+    );
+    await incidents.onModuleInit();
+    const sos = new DriverSosService(
+      audit,
+      incidents,
+      new DriverSosRepository(database),
+    );
+    const driverId = "unit-original-driver-C067";
+    const description =
+      "Correlated from driver SOS event SOS-20261029000000-ABC123.";
+    const { event } = await sos.submitSosEvent(
+      {
+        clientEventId: "11111111-1111-4111-8111-111111111111",
+        eventType: "security_incident",
+        severity: "major",
+        description,
+        originalTriggeredAt: "2026-10-29T00:00:00.000Z",
+        offlineAtTrigger: true,
+      },
+      {
+        authMode: "bootstrap_headers",
+        realm: "driver",
+        actorType: "driver_user",
+        actorId: driverId,
+        tenantId: null,
+        roleFamilies: ["driver"],
+        roles: ["driver_user"],
+        scopes: ["incident:write"],
+        requestId: null,
+      },
+    );
+    const caseId = event.incidentId;
+    expect(caseId).not.toBe(flow.created.incidentId);
+    const h = await actualUi(flow, caseId);
+    const timeline = await h.fleet.getCaseTimeline(
+      "unit-original-fleet-C067",
+      caseId,
+    );
+    const raw = `Correlated from driver SOS event ${event.eventNo}.`;
+    expect(timeline).toEqual([
+      {
+        entryId: expect.any(String),
+        caseId,
+        at: event.createdAt,
+        tone: "warn",
+        t: "incident_created",
+        actor: driverId,
+        actorRealm: "unknown",
+        body: raw,
+      },
+    ]);
+
+    const createObjectURL = vi.fn<(blob: Blob) => string>(
+      () => "blob:sos-case",
+    );
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = createObjectURL;
+        static revokeObjectURL = vi.fn();
+      },
+    );
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    for (const [locale, title, body, exportLabel] of [
+      ["en", "Incident created", raw, "Export case (JSON)"],
+      [
+        "zh",
+        "事故已建立",
+        `此事故關聯至司機 SOS 事件 ${event.eventNo}。`,
+        "匯出案件（JSON）",
+      ],
+    ] as const) {
+      h.setLocale(locale);
+      const page = await h.page({ params: Promise.resolve({ caseId }) });
+      await act(async () => {
+        h.wrap(page);
+      });
+      expect(screen.getByText(description, { exact: false })).toBeTruthy();
+      const row = within(
+        screen.getByText(title, { exact: true }).closest("li")!,
+      );
+      expect(row.getByText(body, { exact: true })).toBeTruthy();
+
+      vi.useFakeTimers();
+      fireEvent.click(screen.getByRole("button", { name: exportLabel }));
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+      const blob = createObjectURL.mock.lastCall?.[0];
+      expect(blob).toBeInstanceOf(Blob);
+      const content = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = reject;
+        reader.readAsText(blob!);
+      });
+      expect(JSON.parse(content)).toEqual({
+        exportedAt: expect.any(String),
+        caseDetail: expect.objectContaining({ id: caseId, desc: description }),
+        timeline,
+        attachments: [],
+      });
+      createObjectURL.mockClear();
       cleanup();
     }
   });
