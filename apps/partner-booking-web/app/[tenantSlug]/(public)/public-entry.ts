@@ -9,7 +9,8 @@ export function isMissingPublicEntry(error: unknown) {
   return (
     error instanceof PartnerAuthorityError &&
     (error.code === "PARTNER_ENTRY_NOT_FOUND" ||
-      error.code === "PARTNER_ENTRY_REVOKED")
+      error.code === "PARTNER_ENTRY_REVOKED" ||
+      (error.status === 404 && error.code === "NOT_FOUND"))
   );
 }
 
@@ -41,25 +42,24 @@ export function publicBookingDetails(
 }
 
 export async function loadPublicBookingEntry(tenantSlug: string) {
-  try {
-    const { entry } = await getPartnerRouteContext(tenantSlug, {
-      allowAuthorityOutage: true,
-    });
-    if (
-      entry?.entrySlug === tenantSlug &&
-      (entry.status !== "active" || !entry.activeFlag)
-    ) {
-      redirect(`/${encodeURIComponent(tenantSlug)}/inactive`);
-    }
-    return publicBookingDetails(tenantSlug, entry);
-  } catch (error) {
+  const inactivePath = `/${encodeURIComponent(tenantSlug)}/inactive`;
+  const { entry } = await getPartnerRouteContext(tenantSlug, {
+    allowAuthorityOutage: true,
+  }).catch((error: unknown) => {
     if (isMissingPublicEntry(error)) notFound();
     if (
       error instanceof PartnerAuthorityError &&
       error.code === "PARTNER_ENTRY_INACTIVE"
     ) {
-      redirect(`/${encodeURIComponent(tenantSlug)}/inactive`);
+      redirect(inactivePath);
     }
     throw error;
+  });
+  if (
+    entry?.entrySlug === tenantSlug &&
+    (entry.status !== "active" || !entry.activeFlag)
+  ) {
+    redirect(inactivePath);
   }
+  return publicBookingDetails(tenantSlug, entry);
 }

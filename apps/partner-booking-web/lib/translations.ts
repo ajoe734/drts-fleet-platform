@@ -881,7 +881,8 @@ const zh = {
   "read.details": "方案資料",
   "read.cancel": "取消此預約",
   "read.cancelled": "此預約已取消。",
-  "read.cancelError": "無法取消此預約，可能已取消、已完成，或已超過可取消時間。",
+  "read.cancelError":
+    "無法取消此預約，可能已取消、已完成，或已超過可取消時間。",
   "app.title": "合作預約",
   "app.description":
     "DRTS 白標合作預約入口，依合作夥伴路由提供卡友機場接送與其他方案流程。",

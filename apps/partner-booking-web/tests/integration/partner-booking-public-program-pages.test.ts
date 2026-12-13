@@ -124,16 +124,24 @@ describe("public partner booking pages", () => {
     expect(markup).not.toMatch(/ACME Elite Demo|8842|24-hour/);
   });
 
-  it("states when an active entry has no configured support contact", async () => {
-    useEntryAuthority({ contact: false });
-    locale = "zh";
-    const markup = await renderTenant(await PartnerHelpPage(pageProps));
+  it.each([
+    ["zh", "此合作夥伴尚未公開客服聯絡方式。"],
+    ["en", "This partner has not published a support contact."],
+  ])(
+    "states when an active entry has no configured support contact in %s",
+    async (language, notice) => {
+      useEntryAuthority({ contact: false });
+      locale = language;
+      const markup = await renderTenant(await PartnerHelpPage(pageProps));
 
-    expect(markup).toContain("此合作夥伴尚未公開客服聯絡方式。");
-    expect(markup).not.toMatch(/0800-000-101|24 小時|8842|艾克米銀行/);
-    expect(markup).not.toContain("tel:");
-    expect(markup).not.toContain("mailto:");
-  });
+      expect(markup).toContain(notice);
+      expect(markup).not.toMatch(
+        /0800-000-101|24 小時|24-hour|8842|艾克米銀行|Acme Bank/,
+      );
+      expect(markup).not.toContain("tel:");
+      expect(markup).not.toContain("mailto:");
+    },
+  );
 
   it("renders a clear unavailable state during an entry authority outage", async () => {
     useEntryAuthority({ status: 503 });
@@ -221,16 +229,19 @@ describe("public partner booking pages", () => {
     });
   });
 
-  it("keeps revoked entries private on the public 404 path", async () => {
-    useEntryAuthority({ status: 404, errorCode: "PARTNER_ENTRY_REVOKED" });
-    await expect(PartnerHelpPage(pageProps)).rejects.toMatchObject({
-      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
-    });
-    await expect(renderTenant(null)).rejects.toMatchObject({
-      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
-    });
-    expect((await generateMetadata(pageProps)).title).toBe("Partner Booking");
-  });
+  it.each(["PARTNER_ENTRY_REVOKED", "NOT_FOUND"])(
+    "keeps %s on the public 404 path",
+    async (errorCode) => {
+      useEntryAuthority({ status: 404, errorCode });
+      await expect(PartnerHelpPage(pageProps)).rejects.toMatchObject({
+        digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+      });
+      await expect(renderTenant(null)).rejects.toMatchObject({
+        digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+      });
+      expect((await generateMetadata(pageProps)).title).toBe("Partner Booking");
+    },
+  );
 
   it("does not advertise inactive entry details even in a successful envelope", async () => {
     useEntryAuthority({ entry: { active_flag: false } });
