@@ -724,7 +724,10 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const statementPath = process.env.SR_LIVE_DOC_LIVE_STATEMENT_PATH;
 
         expect(bank, "SR_LIVE_DOC_LIVE_BANK_CODE is required").toBeTruthy();
-        expect(publicKeyPath?.trim(), "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH is required").toBeTruthy();
+        expect(
+          publicKeyPath?.trim(),
+          "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH is required",
+        ).toBeTruthy();
         expect(
           statementPath,
           "SR_LIVE_DOC_LIVE_STATEMENT_PATH is required",
@@ -743,7 +746,10 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(outcome.status).toBe(200);
         expect(outcome.bytes).not.toBeNull();
-        expect(outcome.pdfManifest, "Expected an application/pdf statement").not.toBeNull();
+        expect(
+          outcome.pdfManifest,
+          "Expected an application/pdf statement",
+        ).not.toBeNull();
         expect(
           outcome.candidateSha,
           "x-drts-candidate-sha header should match deployed SHA",

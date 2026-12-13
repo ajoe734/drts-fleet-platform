@@ -203,7 +203,10 @@ export function runIndependentBankVerifier(
   let dir: string | undefined;
   try {
     dir = mkdtempSync(join(tmpdir(), "bank-verifier-"));
-    const artifactPath = join(dir, pdfManifest ? "artifact.pdf" : "artifact.txt");
+    const artifactPath = join(
+      dir,
+      pdfManifest ? "artifact.pdf" : "artifact.txt",
+    );
     writeFileSync(artifactPath, artifactBytes);
 
     const args = [verifierScriptPath, artifactPath];
@@ -250,10 +253,9 @@ export function runIndependentBankVerifier(
         stderr.includes("UnicodeDecodeError:") ||
         stderr.includes("ValueError: Missing manifest delimiter in artifact"))
     ) {
-      const diagnostic =
-        stderr.includes("INVALID_PDF_MANIFEST:")
-          ? "INVALID_PDF_MANIFEST"
-          : "INVALID_TEXT_MANIFEST";
+      const diagnostic = stderr.includes("INVALID_PDF_MANIFEST:")
+        ? "INVALID_PDF_MANIFEST"
+        : "INVALID_TEXT_MANIFEST";
       console.error(
         `SR-BANK-003: ${diagnostic}. No independent signature verified.`,
       );
@@ -273,7 +275,8 @@ export function runIndependentBankVerifier(
     const hashMatch = lines.includes("[*] SHA-256 Match:    PASSED");
 
     let signatureStatus: BankSignatureStatus = "UNKNOWN";
-    if (lines.includes("[*] Signature Status: SIGNED")) signatureStatus = "SIGNED";
+    if (lines.includes("[*] Signature Status: SIGNED"))
+      signatureStatus = "SIGNED";
     else if (lines.includes("[*] Signature Status: UNSIGNED"))
       signatureStatus = "UNSIGNED";
 
@@ -282,16 +285,16 @@ export function runIndependentBankVerifier(
       signatureVerified = lines.includes(
         "[+] OpenSSL Cryptographic Signature Verification: PASSED (Verified OK)",
       );
-    } else if (signatureStatus === "UNSIGNED") {
-      if (stdout.includes("TAMPERED") || stdout.includes("Defect detected")) {
-        signatureVerified = false;
-      }
+    } else if (
+      signatureStatus === "UNSIGNED" &&
+      stdout.includes("Defect detected")
+    ) {
+      signatureVerified = false;
     }
 
     if (
-      stdout.includes("TAMPERED") ||
-      stdout.includes("FAILED (TAMPERED)") ||
-      stdout.includes("OpenSSL Signature Verification: FAILED")
+      lines.includes("[*] SHA-256 Match:    FAILED (TAMPERED)") ||
+      lines.includes("[!] OpenSSL Signature Verification: FAILED")
     ) {
       signatureStatus = "TAMPERED";
       signatureVerified = false;

@@ -416,7 +416,10 @@ describe("SR-BANK-003: Bank Evidence Artifact Digest & Cryptographic Signature V
     });
 
     it("verifies a binary PDF with an explicit v1 manifest and an external RSA public key", () => {
-      const bytes = Buffer.from("%PDF-1.7\r\n%\xff\x00\xfe\n%%EOF\r\n", "latin1");
+      const bytes = Buffer.from(
+        "%PDF-1.7\r\n%\xff\x00\xfe\n%%EOF\r\n",
+        "latin1",
+      );
       const signature = signPayloadBytes(bytes, {
         privateKeyPem: testRsaKeyPair.privateKey,
         keyId: "pdf-offline",
@@ -453,10 +456,20 @@ describe("SR-BANK-003: Bank Evidence Artifact Digest & Cryptographic Signature V
 
         // A document that starts with %PDF- must never fall back to a
         // correctly signed embedded text manifest.
-        writeFileSync(file, buildArtifactText("%PDF-1.7\ntext", {
-          signingConfig: { privateKeyPem: testRsaKeyPair.privateKey },
-        }));
+        writeFileSync(
+          file,
+          buildArtifactText("%PDF-1.7\ntext", {
+            signingConfig: { privateKeyPem: testRsaKeyPair.privateKey },
+          }),
+        );
         expect(verifyPdf(false).status).toBe(1);
+        writeFileSync(
+          file,
+          buildArtifactText("signed text", {
+            signingConfig: { privateKeyPem: testRsaKeyPair.privateKey },
+          }),
+        );
+        expect(verifyPdf().status).toBe(1);
         writeFileSync(file, bytes);
         for (const invalid of [
           { ...manifest, version: "2" },
@@ -477,9 +490,13 @@ describe("SR-BANK-003: Bank Evidence Artifact Digest & Cryptographic Signature V
 
     it("does not label a non-RSA key as an RSA signature", () => {
       const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-      expect(signPayloadBytes(Buffer.from("%PDF-1.7"), {
-        privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      }).status).toBe("UNSIGNED");
+      expect(
+        signPayloadBytes(Buffer.from("%PDF-1.7"), {
+          privateKeyPem: privateKey
+            .export({ type: "pkcs8", format: "pem" })
+            .toString(),
+        }).status,
+      ).toBe("UNSIGNED");
     });
 
     it("verifies artifacts using the independent Python verification CLI tool", () => {

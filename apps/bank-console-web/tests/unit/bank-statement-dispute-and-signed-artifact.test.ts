@@ -19,6 +19,11 @@ import { GET as getStatementArtifact } from "../../app/artifacts/statements/[id]
 import { POST as reportStatementDispute } from "../../app/statements/[period]/disputes/route";
 import { mapStatementsFromApi } from "../../lib/bank-dev-read-models";
 import { signSessionRole } from "../../lib/session";
+import {
+  downloadArtifact,
+  liveSigningGatePassed,
+  runIndependentBankVerifier,
+} from "../../../../tests/e2e/system-remediation/sr-live-doc-001/live-document-runner";
 
 vi.mock("server-only", () => ({}));
 
@@ -944,19 +949,45 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     expect(okRes.headers.get("content-type")).toBe("application/pdf");
     expect(okRes.headers.get("x-drts-artifact-sha256")).toBe(validSha256);
     expect(okRes.headers.get("x-drts-signature")).toBe("c".repeat(64));
-    expect(okRes.headers.get("x-drts-statement-manifest-hash")).toBe("f".repeat(64));
-    const delivered = Buffer.from(await okRes.arrayBuffer());
+    expect(okRes.headers.get("x-drts-statement-manifest-hash")).toBe(
+      "f".repeat(64),
+    );
+    const download = await downloadArtifact(
+      "https://offline.invalid/statement.pdf",
+      {},
+      async () => okRes,
+    );
+    const delivered = download.bytes!;
     expect(delivered).toEqual(validPdf);
     expect(okRes.headers.get("x-drts-pdf-signature-version")).toBe("1");
     expect(okRes.headers.get("x-drts-pdf-signature-status")).toBe("SIGNED");
     expect(okRes.headers.get("x-drts-pdf-signature-algorithm")).toBe(
       "RSASSA-PKCS1-v1_5-SHA256",
     );
-    expect(okRes.headers.get("x-drts-pdf-signature-key-id")).toBe("offline-pdf");
+    expect(okRes.headers.get("x-drts-pdf-signature-key-id")).toBe(
+      "offline-pdf",
+    );
     expect(okRes.headers.has("x-drts-pdf-public-key")).toBe(false);
     expect(
-      verify("sha256", delivered, publicKey, Buffer.from(okRes.headers.get("x-drts-pdf-signature")!, "base64")),
+      verify(
+        "sha256",
+        delivered,
+        publicKey,
+        Buffer.from(okRes.headers.get("x-drts-pdf-signature")!, "base64"),
+      ),
     ).toBe(true);
+    const verified = runIndependentBankVerifier({
+      verifierScriptPath: resolve(
+        APP_ROOT,
+        "../../tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
+      ),
+      artifactBytes: delivered,
+      pdfManifest: download.pdfManifest,
+      publicKeyPem: publicKey
+        .export({ type: "spki", format: "pem" })
+        .toString(),
+    });
+    expect(liveSigningGatePassed(verified), verified.stderr).toBe(true);
 
     // 2. Removing any required X-DRTS-* header fails closed with 502 INVALID_ARTIFACT_SIGNATURE.
     for (const missingHeader of [

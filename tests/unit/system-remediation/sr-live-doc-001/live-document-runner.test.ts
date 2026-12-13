@@ -160,7 +160,10 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
   });
 
   it("verifies detached signatures on the rendered statement only with the independently supplied key", async () => {
-    vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", randomBytes(32).toString("hex"));
+    vi.stubEnv(
+      "CONTROLLED_DOWNLOAD_SIGNING_SECRET",
+      randomBytes(32).toString("hex"),
+    );
     const { bytes, headers } = await renderStatement("tenant-offline");
     const { privateKey, publicKey } = generateKeyPairSync("rsa", {
       modulusLength: 2048,
@@ -170,7 +173,9 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     // Build a source response with the bank route's production signer.
     vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", privateKey);
     vi.stubEnv("BANK_ARTIFACT_SIGNING_KEY_ID", "offline-pdf");
-    for (const [name, value] of Object.entries(createPdfSignatureHeaders(bytes))) {
+    for (const [name, value] of Object.entries(
+      createPdfSignatureHeaders(bytes),
+    )) {
       headers.set(name, value);
     }
     vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", undefined);
@@ -205,7 +210,8 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     });
 
     const wrongKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
-      .publicKey.export({ type: "spki", format: "pem" }).toString();
+      .publicKey.export({ type: "spki", format: "pem" })
+      .toString();
     for (const publicKeyPem of [null, wrongKey]) {
       const rejected = runIndependentBankVerifier({ ...options, publicKeyPem });
       expect(rejected.hashMatch).toBe(true);
@@ -229,16 +235,35 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
       null,
       { ...manifest, signature: null },
       { ...manifest, signature: headers.get("x-drts-signature") },
+      { ...manifest, sha256: null },
       { ...manifest, sha256: headers.get("x-drts-statement-manifest-hash") },
       { ...manifest, version: "2" },
       { ...manifest, algorithm: "HMAC-SHA256" },
       { ...manifest, keyId: null },
-      { ...manifest, status: "UNSIGNED", signature: null, algorithm: "NONE", keyId: "NONE" },
+      { ...manifest, status: null },
     ]) {
       const rejected = runIndependentBankVerifier({ ...options, pdfManifest });
       expect(rejected.exitCode).toBe(1);
       expect(liveSigningGatePassed(rejected)).toBe(false);
     }
+
+    const unsigned = runIndependentBankVerifier({
+      ...options,
+      pdfManifest: {
+        ...manifest,
+        status: "UNSIGNED",
+        signature: null,
+        algorithm: "NONE",
+        keyId: "NONE",
+      },
+    });
+    expect(unsigned).toMatchObject({
+      exitCode: 1,
+      signatureStatus: "UNSIGNED",
+      hashMatch: true,
+      signatureVerified: null,
+    });
+    expect(liveSigningGatePassed(unsigned)).toBe(false);
   });
 
   it.each([

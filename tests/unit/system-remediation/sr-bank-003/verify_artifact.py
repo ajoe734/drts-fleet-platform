@@ -5,15 +5,16 @@ Verifies artifact actual bytes SHA-256 digest and RSASSA-PKCS1-v1_5 digital sign
 Acceptance Reference: SR-BANK-003 (R14 / C083)
 """
 
-import sys
-import os
-import hashlib
+import argparse
 import base64
+import hashlib
+import io
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
-import argparse
 
 DELIMITER = (
     "--------------------------------------------------------------------------------\n"
@@ -48,10 +49,16 @@ def read_pdf_manifest(path: str):
     required = {"version", "sha256", "status", "algorithm", "keyId", "signature"}
     if not isinstance(fields, dict) or set(fields) != required:
         raise ValueError("Unexpected PDF signature fields")
-    if fields["version"] != "1" or not re.fullmatch(r"[0-9a-fA-F]{64}", fields["sha256"] or ""):
+    if fields["version"] != "1" or not re.fullmatch(
+        r"[0-9a-fA-F]{64}", fields["sha256"] or ""
+    ):
         raise ValueError("Invalid PDF signature version or SHA-256")
     if fields["status"] == "UNSIGNED":
-        if fields["algorithm"] != "NONE" or fields["keyId"] != "NONE" or fields["signature"] is not None:
+        if (
+            fields["algorithm"] != "NONE"
+            or fields["keyId"] != "NONE"
+            or fields["signature"] is not None
+        ):
             raise ValueError("Invalid UNSIGNED metadata")
     elif (
         fields["status"] != "SIGNED"
@@ -65,17 +72,20 @@ def read_pdf_manifest(path: str):
     return fields
 
 
-def verify_artifact_file(artifact_path: str, pubkey_path: str = None, pdf_manifest_path: str = None) -> bool:
+def verify_artifact_file(
+    artifact_path: str, pubkey_path: str = None, pdf_manifest_path: str = None
+) -> bool:
     with open(artifact_path, "rb") as f:
-        is_pdf = f.read(5) == b"%PDF-"
-        if is_pdf != (pdf_manifest_path is not None):
-            print("[!] INVALID_PDF_MANIFEST: expected PDF bytes and --pdf-manifest together", file=sys.stderr)
-            return False
-        if is_pdf:
-            f.seek(0)
-            payload_bytes = f.read()
-
+        content = f.read()
+    is_pdf = content.startswith(b"%PDF-")
+    if is_pdf != (pdf_manifest_path is not None):
+        print(
+            "[!] INVALID_PDF_MANIFEST: expected PDF bytes and --pdf-manifest together",
+            file=sys.stderr,
+        )
+        return False
     if is_pdf:
+        payload_bytes = content
         try:
             fields = read_pdf_manifest(pdf_manifest_path)
         except (OSError, ValueError, TypeError) as exc:
@@ -87,8 +97,9 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None, pdf_manife
         signature = fields["signature"]
         key_id = fields["keyId"]
     else:
-        with open(artifact_path, "r", encoding="utf-8") as f:
-            payload, manifest = parse_artifact(f.read())
+        # Keep the original text format's universal-newline handling.
+        with io.StringIO(content.decode("utf-8"), newline=None) as text:
+            payload, manifest = parse_artifact(text.read())
         payload_bytes = payload.encode("utf-8")
         expected_hex = manifest.get("Manifest Hash", "").replace("sha256:", "").strip().lower()
         status = manifest.get("Signature Status", "UNSIGNED")
@@ -135,11 +146,7 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None, pdf_manife
 
         # Verify signature using OpenSSL dgst
         with tempfile.TemporaryDirectory() as tmpdir:
-            payload_file = os.path.join(tmpdir, "payload.bin")
             sig_file = os.path.join(tmpdir, "sig.bin")
-
-            with open(payload_file, "wb") as pf:
-                pf.write(payload_bytes)
 
             try:
                 sig_bytes = base64.b64decode(signature, validate=True)
@@ -162,15 +169,14 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None, pdf_manife
                 "rsa_padding_mode:pkcs1",
                 "-signature",
                 sig_file,
-                payload_file,
             ]
 
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if proc.returncode == 0 and "Verified OK" in proc.stdout:
+            proc = subprocess.run(cmd, input=payload_bytes, capture_output=True, timeout=5)
+            if proc.returncode == 0 and b"Verified OK" in proc.stdout:
                 print("[+] OpenSSL Cryptographic Signature Verification: PASSED (Verified OK)")
                 return True
             else:
-                print(f"[!] OpenSSL Signature Verification: FAILED\n{proc.stderr}")
+                print("[!] OpenSSL Signature Verification: FAILED")
                 return False
     else:
         print(f"[!] Unrecognized Signature Status: {status}")
