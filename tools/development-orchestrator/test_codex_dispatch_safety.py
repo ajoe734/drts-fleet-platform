@@ -339,6 +339,44 @@ class DispatchSafetyTests(unittest.TestCase):
         original = self._chair_waiting_for_pool(secondary="other")
         self._assert_chair_pool_rotation(original, (65, 130, 960, 1800))
 
+    def test_chair_approval_uses_queued_model_for_pause_and_preflight(self):
+        original = self._chair_waiting_for_pool(secondary="other")
+        queue = runtime.queue_repository(self.config)
+        event, = queue.load()
+        event["metadata"]["model_preference"] = "other"
+        queue.replace([event])
+        state = self._chair_tick(65, paused=True)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self._assert_approval_worker(state, "codex", 1)
+        worker, = state["workers"].values()
+        self.assertEqual(worker["metadata"]["codex_model"], "other")
+
+    def test_chair_approval_rotates_from_queued_incompatible_model(self):
+        self._chair_setup(secondary="old")
+        state = self._chair_tick(0, approval=True)
+        queue = runtime.queue_repository(self.config)
+        event, = queue.load()
+        event["metadata"]["model_preference"] = "old"
+        queue.replace([event])
+        self.config = self._reload_primary(secondary="new")
+        state = self._chair_tick(65)
+        self._assert_approval_worker(state, "codex2", 1)
+
+    def test_chair_approval_busy_alternative_can_use_its_unpaused_default(self):
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent_by_lane": {"codex2": 2}}
+        self._chair_setup(models=("new", "other"), secondary="other")
+        runtime.enqueue_event(self.config, {"event_id": "job", "target_agent": "codex2",
+                                            "message": "work", "context_files": ["x"],
+                                            "metadata": {"model_preference": "new"}})
+        state = self._chair_tick(0, approval=True)
+        busy, = state["workers"].values()
+        self._pause_new_pool(state, 3600)
+        state = self._chair_tick(2, paused=True)
+        self.assertEqual(state["chair_review"]["active_review"]["agent_id"], "codex2")
+        self.assertEqual(state["workers"][busy["run_id"]]["status"], "running")
+        self.assertEqual(sorted(w["metadata"]["codex_model"] for w in state["workers"].values()), ["new", "other"])
+        self.assertEqual(self.spawn.call_count, 2)
+
     def test_chair_approval_rotates_when_alternative_recovers_later(self):
         original = self._chair_waiting_for_pool()
         state = self._chair_tick(65, paused=True)
