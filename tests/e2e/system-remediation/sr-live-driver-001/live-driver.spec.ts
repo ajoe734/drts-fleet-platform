@@ -26,12 +26,24 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv(process.env);
     const summary = formatEvaluationFailureSummary(evaluation);
 
+    expect(evaluation.canAutoRecordAcceptance, summary).toBe(false);
     expect(evaluation.gates.authorized_android_ios_devices, summary).toBe(
       "pass",
     );
     expect(
       evaluation.errors.filter(
-        (err) => err.gate === "authorized_android_ios_devices",
+        (err) =>
+          err.gate === "authorized_android_ios_devices" ||
+          err.gate === "bundle",
+      ),
+      summary,
+    ).toEqual([]);
+    expect(
+      evaluation.unverifiedItems.filter(
+        (item) =>
+          item.blocksLiveAcceptance &&
+          (item.gate === "authorized_android_ios_devices" ||
+            item.gate === "bundle"),
       ),
       summary,
     ).toEqual([]);
@@ -41,9 +53,20 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv(process.env);
     const summary = formatEvaluationFailureSummary(evaluation);
 
+    expect(evaluation.canAutoRecordAcceptance, summary).toBe(false);
     expect(evaluation.gates.native_build_candidate, summary).toBe("pass");
     expect(
-      evaluation.errors.filter((err) => err.gate === "native_build_candidate"),
+      evaluation.errors.filter(
+        (err) => err.gate === "native_build_candidate" || err.gate === "bundle",
+      ),
+      summary,
+    ).toEqual([]);
+    expect(
+      evaluation.unverifiedItems.filter(
+        (item) =>
+          item.blocksLiveAcceptance &&
+          (item.gate === "native_build_candidate" || item.gate === "bundle"),
+      ),
       summary,
     ).toEqual([]);
   });
@@ -52,12 +75,24 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv(process.env);
     const summary = formatEvaluationFailureSummary(evaluation);
 
+    expect(evaluation.canAutoRecordAcceptance, summary).toBe(false);
     expect(evaluation.gates.background_offline_sos_evidence, summary).toBe(
       "pass",
     );
     expect(
       evaluation.errors.filter(
-        (err) => err.gate === "background_offline_sos_evidence",
+        (err) =>
+          err.gate === "background_offline_sos_evidence" ||
+          err.gate === "bundle",
+      ),
+      summary,
+    ).toEqual([]);
+    expect(
+      evaluation.unverifiedItems.filter(
+        (item) =>
+          item.blocksLiveAcceptance &&
+          (item.gate === "background_offline_sos_evidence" ||
+            item.gate === "bundle"),
       ),
       summary,
     ).toEqual([]);
@@ -67,7 +102,14 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv(process.env);
     const summary = formatEvaluationFailureSummary(evaluation);
 
+    expect(evaluation.canAutoRecordAcceptance, summary).toBe(false);
     expect(evaluation.gates.live_candidate_sha, summary).toBe("pass");
+    expect(
+      evaluation.errors.filter(
+        (err) => err.gate === "live_candidate_sha" || err.gate === "bundle",
+      ),
+      summary,
+    ).toEqual([]);
     expect(evaluation.versions.artifactSourceSha, summary).toMatch(
       /^[0-9a-f]{40}$/,
     );
@@ -80,7 +122,11 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     );
     expect(evaluation.versions.observedBackendVersion, summary).toBeTruthy();
     expect(
-      evaluation.unverifiedItems.filter((item) => item.blocksLiveAcceptance),
+      evaluation.unverifiedItems.filter(
+        (item) =>
+          item.blocksLiveAcceptance &&
+          (item.gate === "live_candidate_sha" || item.gate === "bundle"),
+      ),
       summary,
     ).toEqual([]);
     expect(evaluation.sensitiveLeaks, summary).toEqual([]);

@@ -610,21 +610,29 @@ const FORBIDDEN_FCM_TOKEN_GLOBAL_REGEX =
 const FORBIDDEN_APPLE_UDID_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/;
 const FORBIDDEN_APPLE_UDID_GLOBAL_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/gi;
 const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["']|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
   "i",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["']|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
   "gi",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
   "i",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
   "gi",
 );
+const FORBIDDEN_AUTH_HEADER_REGEX =
+  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))[^\s"',;}\]]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]]+)/i;
+const FORBIDDEN_AUTH_HEADER_GLOBAL_REGEX =
+  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))[^\s"',;}\]]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]]+)/gi;
+const FORBIDDEN_BEARER_TOKEN_REGEX =
+  /\bBearer\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9\-._~+/]+=*/i;
+const FORBIDDEN_BEARER_TOKEN_GLOBAL_REGEX =
+  /\bBearer\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9\-._~+/]+=*/gi;
 const FORBIDDEN_E164_PHONE_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/;
 const FORBIDDEN_E164_PHONE_GLOBAL_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/g;
 const FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX = /\b09\d{2}[- ]?\d{3}[- ]?\d{3}\b/;
@@ -638,6 +646,10 @@ const FORBIDDEN_ROC_ID_INLINE_REGEX = /\b[A-Z][1289]\d{8}\b/;
 const FORBIDDEN_CARD_INLINE_REGEX = /\b(?:\d{4}[- ]?){3}\d{4}\b/;
 const FORBIDDEN_GPS_COORDS_REGEX =
   /(?:^|[\s([{"':=,])(-?(?:[1-8]?\d(?:\.\d{3,})|90(?:\.0{3,})))\s*,\s*(-?(?:1[0-7]\d(?:\.\d{3,})|[1-9]?\d(?:\.\d{3,})|180(?:\.0{3,})))(?=$|[\s)\]}"',;])/g;
+const FORBIDDEN_LABELED_GPS_COORD_REGEX =
+  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[\s,;)}\]'"/])/i;
+const FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX =
+  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[\s,;)}\]'"/])/gi;
 
 const SAFE_DIAGNOSTIC_PATH_REGEX =
   /^\$(?:\.[A-Za-z0-9_-]+|\[\d+\]|\["[A-Za-z0-9_.-]+"\])*$/;
@@ -720,6 +732,155 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+const SYNTHETIC_SOURCE_TOKENS = [
+  "synthetic",
+  "fixture",
+  "mock",
+  "dummy",
+  "stub",
+  "fake",
+  "simulated",
+  "simulation",
+  "offline_sim",
+  "offline_simulation",
+  "unit_test",
+  "unit_fixture",
+  "dry_run",
+  "local_only",
+  "handoff_doc",
+  "placeholder",
+  "not_live",
+  "non_live",
+  "client_only",
+  "device_only",
+  "ui_only",
+  "screenshot_only",
+  "local_cache",
+] as const;
+
+const LIVE_READBACK_CONTRACT_KEYWORDS = [
+  "cloud_run",
+  "cloudrun",
+  "api",
+  "server",
+  "backend",
+  "dispatch",
+  "recipient",
+  "console",
+  "audit",
+  "revision",
+  "service",
+  "gateway",
+  "database",
+  "db",
+  "firestore",
+  "postgres",
+  "pubsub",
+  "push",
+  "fcm",
+  "apns",
+  "telemetry",
+  "readback",
+  "webhook",
+  "ingest",
+  "admin",
+  "ops",
+] as const;
+
+const EXPLICIT_NEGATIVE_REFERENCE_VALUES = new Set([
+  "not_authorized",
+  "unauthorized",
+  "unauthorised",
+  "denied",
+  "no_consent",
+  "without_consent",
+  "consent_denied",
+  "consent_revoked",
+  "revoked",
+  "expired",
+  "missing",
+  "unavailable",
+  "unverified",
+  "unknown",
+  "pending",
+  "none",
+  "nil",
+  "null",
+  "n/a",
+  "na",
+  "false",
+  "no",
+  "ungranted",
+  "rejected",
+  "blocked",
+  "invalid",
+  "unapproved",
+  "not_approved",
+  "disallowed",
+  "forbidden",
+]);
+
+function isErasedOrRedactedLiteral(value: unknown): boolean {
+  if (!isNonEmptyString(value)) {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (/^\[\s*REDACTED(?:_[A-Z0-9_]+)?\s*\]$/i.test(trimmed)) {
+    return true;
+  }
+  const normalized = trimmed.toLowerCase();
+  return (
+    normalized === "redacted" ||
+    normalized === "masked" ||
+    normalized === "omitted" ||
+    normalized === "withheld" ||
+    normalized === "censored" ||
+    normalized === "hidden" ||
+    normalized === "scrubbed" ||
+    /^\*+$/.test(normalized)
+  );
+}
+
+function isSyntheticOrNonLiveSource(value: unknown): boolean {
+  if (!isNonEmptyString(value)) {
+    return false;
+  }
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, "_");
+  const segments = normalized.split(/[^a-z0-9_]+/).filter(Boolean);
+  return SYNTHETIC_SOURCE_TOKENS.some(
+    (token) =>
+      normalized === token ||
+      normalized.includes(`_${token}`) ||
+      normalized.includes(`${token}_`) ||
+      segments.includes(token) ||
+      segments.some((seg) => seg.split("_").includes(token)),
+  );
+}
+
+function isExplicitNegativeOrDeniedReference(value: string): boolean {
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, "_");
+  if (normalized.includes("permissions_denied_and_regranted")) {
+    return false;
+  }
+  if (EXPLICIT_NEGATIVE_REFERENCE_VALUES.has(normalized)) {
+    return true;
+  }
+  return (
+    /(?:^|_)(?:not_authorized|unauthorized|unauthorised|no_consent|without_consent|consent_denied|consent_revoked|auth_denied|not_approved|unapproved|unverified|not_verified)(?:$|_)/.test(
+      normalized,
+    ) ||
+    /(?:^|_)(?:denied|revoked|expired|rejected|ungranted)(?:$|_)/.test(
+      normalized,
+    )
+  );
+}
+
 function isPlaceholderValue(value: unknown): boolean {
   if (!isNonEmptyString(value)) {
     return true;
@@ -732,7 +893,7 @@ function isPlaceholderValue(value: unknown): boolean {
 }
 
 function isSubstantiveText(value: unknown, minLen = 8): boolean {
-  if (isPlaceholderValue(value)) {
+  if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
     return false;
   }
   const trimmed = (value as string).trim();
@@ -751,10 +912,16 @@ function isSubstantiveText(value: unknown, minLen = 8): boolean {
 }
 
 function isValidReferenceId(value: unknown): value is string {
-  if (isPlaceholderValue(value)) {
+  if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
     return false;
   }
   const trimmed = (value as string).trim();
+  if (
+    /\[\s*REDACTED(?:_[A-Z0-9_]+)?\s*\]/i.test(trimmed) ||
+    isExplicitNegativeOrDeniedReference(trimmed)
+  ) {
+    return false;
+  }
   if (trimmed.length < 3 || DUMMY_REFERENCE_TOKENS.has(trimmed.toLowerCase())) {
     return false;
   }
@@ -767,20 +934,149 @@ function isValidReferenceId(value: unknown): value is string {
   return distinctAlphaNum.size >= 2;
 }
 
-function isNegativeOrMissingReadbackText(value: unknown): boolean {
+function classifyReadbackSource(
+  value: unknown,
+): "valid" | "synthetic" | "invalid" | "unverifiable" {
+  if (!isNonEmptyString(value)) {
+    return "invalid";
+  }
+  if (isSyntheticOrNonLiveSource(value)) {
+    return "synthetic";
+  }
+  if (!isValidReferenceId(value)) {
+    return "invalid";
+  }
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, "_");
+  const segments = new Set(normalized.split(/[^a-z0-9]+/).filter(Boolean));
+  const hasContractKeyword = LIVE_READBACK_CONTRACT_KEYWORDS.some(
+    (kw) =>
+      normalized === kw ||
+      normalized.includes(`_${kw}`) ||
+      normalized.includes(`${kw}_`) ||
+      segments.has(kw),
+  );
+  return hasContractKeyword ? "valid" : "unverifiable";
+}
+
+function extractExplicitShaFromVersion(version: string): string | null {
+  const trimmed = version.trim().toLowerCase();
+  const directMatch = /^(?:sha[-:]?)?([0-9a-f]{7,40})$/i.exec(trimmed);
+  if (directMatch?.[1]) {
+    return directMatch[1];
+  }
+  const prefixedMatch =
+    /(?:^|[^a-z0-9])sha[-:]?([0-9a-f]{7,40})(?:$|[^a-z0-9])/i.exec(trimmed);
+  if (prefixedMatch?.[1]) {
+    return prefixedMatch[1];
+  }
+  const fullShaMatch = /(?:^|[^a-z0-9])([0-9a-f]{40})(?:$|[^a-z0-9])/i.exec(
+    trimmed,
+  );
+  if (fullShaMatch?.[1]) {
+    return fullShaMatch[1];
+  }
+  return null;
+}
+
+function explicitShaMatches(explicitSha: string, targetSha40: string): boolean {
+  const normalizedExplicit = explicitSha.toLowerCase();
+  const normalizedTarget = targetSha40.toLowerCase();
+  if (/^0+$/.test(normalizedExplicit)) {
+    return false;
+  }
+  if (normalizedExplicit.length === 40) {
+    return normalizedExplicit === normalizedTarget;
+  }
+  return normalizedTarget.startsWith(normalizedExplicit);
+}
+
+const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
+  /\b(?:no|without|missing|unavailable|none|not|unobserved|unverified|never|absent|pending|skipped|omitted|failed)\b(?:\s+\w+){0,3}\s+\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b/i,
+  /\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b(?:\s+\w+){0,3}\s+\b(?:unavailable|missing|not\s+(?:available|observed|verified|received|confirmed|recorded|present|found|performed|run)|absent|none|pending|failed|skipped)\b/i,
+  /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
+  /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable)\b/i,
+  /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
+  /(?:無|缺|未|沒有|無法)(?:法)?(?:讀回|回讀|回執|簽收|驗證|核對|確認|收到|觀測|紀錄|記錄|執行|證據|收據)/,
+  /(?:仍)?(?:未|沒有|無法)收(?=$|[\s，,；;。.\n])/,
+  /(?:未|沒有|無法)(?:送達|結清)/,
+];
+
+function isOfflineUnreceivedPhaseClause(clause: string): boolean {
+  const hasOfflineMarker =
+    /(?:離線時|離線期間|離線中|斷網時|斷網期間|恢復網路前|連網前|while\s+offline|during\s+offline|before\s+reconnect)/i.test(
+      clause,
+    );
+  const hasPostRecoveryMarker =
+    /(?:恢復網路後|恢復連線後|回復網路後|重連後|復網後|連線恢復後|after\s+(?:reconnect|recovery|network\s+restor))/i.test(
+      clause,
+    );
+  const hasMetaFailure =
+    /(?:未觀測|未核對|未驗證|未記錄|未紀錄|無證據|缺證據|缺讀回|無法驗證|not\s+(?:observed|verified|recorded)|missing\s+(?:evidence|readback))/i.test(
+      clause,
+    );
+  const describesOfflinePending =
+    /(?:未收(?:到)?|尚未送達|未送達|暫存|待送|queued|pending|unreceived|not\s+(?:yet\s+)?(?:received|delivered))/i.test(
+      clause,
+    );
+  return (
+    hasOfflineMarker &&
+    !hasPostRecoveryMarker &&
+    !hasMetaFailure &&
+    describesOfflinePending
+  );
+}
+
+function isPostRecoveryPositiveSosClause(clause: string): boolean {
+  const hasPositiveSettlementOrAck =
+    /(?:已簽收|已結清|已送達|已回執|已確認|實收|簽收並結清|confirmed|acked|settled|received|delivered|correlat(?:ed|ion))/i.test(
+      clause,
+    );
+  if (!hasPositiveSettlementOrAck) {
+    return false;
+  }
+  return !CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clause));
+}
+
+function isNegativeOrMissingReadbackText(
+  value: unknown,
+  options?: { scenario?: LifecycleScenarioName; field?: string },
+): boolean {
   if (!isNonEmptyString(value)) {
     return true;
   }
   const trimmed = value.trim();
-  const patterns = [
-    /\b(?:no|without|missing|unavailable|none|not|unobserved|unverified|never|absent|pending|skipped|omitted|failed)\b(?:\s+\w+){0,3}\s+\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b/i,
-    /\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b(?:\s+\w+){0,3}\s+\b(?:unavailable|missing|not\s+(?:available|observed|verified|received|confirmed|recorded|present|found|performed|run)|absent|none|pending|failed|skipped)\b/i,
-    /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
-    /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable)\b/i,
-    /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
-    /(?:無|缺|未|沒有|無法)(?:法)?(?:讀回|回讀|回執|簽收|驗證|核對|確認|收到|觀測|紀錄|記錄|執行|證據|收據)/,
-  ];
-  return patterns.some((re) => re.test(trimmed));
+  if (
+    options?.scenario === "offline_sos_recovery_and_settlement" &&
+    (options.field === "observed_server_or_recipient" ||
+      options.field === "observed_client")
+  ) {
+    const clauses = trimmed
+      .split(/[，,；;。.\n]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const offlinePhaseFlags = clauses.map((clause) =>
+      isOfflineUnreceivedPhaseClause(clause),
+    );
+    const lastOfflineIdx = offlinePhaseFlags.lastIndexOf(true);
+    if (lastOfflineIdx >= 0) {
+      for (let i = 0; i < clauses.length; i += 1) {
+        if (
+          !offlinePhaseFlags[i] &&
+          CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clauses[i]!))
+        ) {
+          return true;
+        }
+      }
+      const hasPostRecoveryPositive = clauses
+        .slice(lastOfflineIdx + 1)
+        .some((clause) => isPostRecoveryPositiveSosClause(clause));
+      return !hasPostRecoveryPositive;
+    }
+  }
+  return CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(trimmed));
 }
 
 function normalizeSensitiveKeyName(key: string): string {
@@ -826,7 +1122,7 @@ function isValidBackendVersion(value: unknown): value is string {
 }
 
 function isValidWeakNetworkRecoveryState(value: unknown): boolean {
-  if (isPlaceholderValue(value)) {
+  if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
     return false;
   }
   const normalized = (value as string).trim().toLowerCase();
@@ -837,13 +1133,18 @@ function isValidWeakNetworkRecoveryState(value: unknown): boolean {
     /(?:no|not|never|without|un|failed|still|stayed|remained|permanently)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*|online)/.test(
       normalized,
     ) ||
-    /(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|failure|none|absent|missing|not[\s_-]*observed)/.test(
+    /(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|failure|none|absent|missing|pending|waiting|awaiting|queued|in[\s_-]*progress|incomplete|unresolved|stalled|timeout|timed[\s_-]*out|blocked|deferred|not[\s_-]*(?:observed|yet|completed))/.test(
+      normalized,
+    ) ||
+    /(?:pending|waiting|awaiting|queued|in[\s_-]*progress|incomplete|unresolved|stalled|timeout|timed[\s_-]*out|blocked|deferred)[\s_-]*(?:for[\s_-]*)?(?:recover\w*|restor\w*|reconnect\w*|sync\w*|online)/.test(
       normalized,
     ) ||
     /(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])/.test(
       normalized,
     ) ||
-    /(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)/.test(normalized)
+    /(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)|(?:等待|尚待|待)恢復|未完成恢復/.test(
+      normalized,
+    )
   ) {
     return false;
   }
@@ -852,10 +1153,67 @@ function isValidWeakNetworkRecoveryState(value: unknown): boolean {
       normalized,
     );
   const hasPositiveRecovery =
-    /(?:recover(?:ed|y)?|restor(?:ed|ation)?|reconnect(?:ed|ion)?|back_online|(?:then|to|->)[\s_-]*(?:4g|5g|lte|wifi|online))/.test(
+    /(?:recover(?:ed)?|restor(?:ed|ation)?|reconnect(?:ed|ion)?|back_online|(?:then|to|->)[\s_-]*(?:4g|5g|lte|wifi|online))/.test(
+      normalized,
+    ) &&
+    !/(?:^|[\s_-])recovery[\s_-]*(?:pending|waiting|awaiting|queued|incomplete|blocked|deferred)(?:$|[\s_-])/.test(
       normalized,
     );
   return hasDegradedOrOffline && hasPositiveRecovery;
+}
+
+function isValidLifecycleNetworkState(value: unknown): boolean {
+  if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
+    return false;
+  }
+  const trimmed = (value as string).trim();
+  const normalized = trimmed.toLowerCase();
+  if (
+    trimmed.length < 3 ||
+    DUMMY_REFERENCE_TOKENS.has(normalized) ||
+    /^(.)\1+$/.test(trimmed)
+  ) {
+    return false;
+  }
+  if (
+    /(?:no|not|never|without|un|failed|still|stayed|remained)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*)|(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|pending|waiting|awaiting|incomplete|blocked|deferred)|(?:pending|waiting|awaiting|incomplete|blocked|deferred)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*)|(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])|(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)|(?:等待|尚待|待)恢復/.test(
+      normalized,
+    )
+  ) {
+    return false;
+  }
+  return /(?:online|offline|lte|4g|5g|3g|2g|wifi|wi-fi|cellular|mobile_data|ethernet|airplane|weak|degraded|disconnected|reconnected|recovered|restored|network|連網|線上|離線|弱網|網路)/.test(
+    normalized,
+  );
+}
+
+function isValidOsPermissionState(value: unknown): boolean {
+  if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
+    return false;
+  }
+  const trimmed = (value as string).trim();
+  const normalized = trimmed.toLowerCase();
+  if (
+    trimmed.length < 4 ||
+    DUMMY_REFERENCE_TOKENS.has(normalized) ||
+    /^(.)\1+$/.test(trimmed)
+  ) {
+    return false;
+  }
+  const cjkCount = (trimmed.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const distinctAlphaNum = new Set(normalized.replace(/[^a-z0-9]/g, "")).size;
+  if (distinctAlphaNum < 2 && cjkCount < 2) {
+    return false;
+  }
+  const hasPermissionStatus =
+    /(?:grant(?:ed)?|allow(?:ed|s)?|always|while_using|when_in_use|authorized|regranted|enabled|denied|revoked|restricted|prompt(?:ed)?|授權|允許|開啟|啟用|拒絕|撤銷)/.test(
+      normalized,
+    );
+  const hasPermissionDomainOrContext =
+    /(?:location|gps|camera|notification|push|permission|perm|always|while_using|when_in_use|foreground|background|定位|相機|通知|權限)/.test(
+      normalized,
+    );
+  return hasPermissionStatus && hasPermissionDomainOrContext;
 }
 
 function isKnownHistoricalErroredBuildId(value: unknown): boolean {
@@ -936,6 +1294,14 @@ export function redactDriverEvidenceText(input: string): string {
   );
   result = result.replace(FORBIDDEN_APPLE_UDID_GLOBAL_REGEX, "[REDACTED_UDID]");
   result = result.replace(
+    FORBIDDEN_AUTH_HEADER_GLOBAL_REGEX,
+    (_m, prefix: string) => `${prefix}[REDACTED]`,
+  );
+  result = result.replace(
+    FORBIDDEN_BEARER_TOKEN_GLOBAL_REGEX,
+    "Bearer [REDACTED_TOKEN]",
+  );
+  result = result.replace(
     FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
       `${prefix}[REDACTED]${suffix}`,
@@ -947,6 +1313,11 @@ export function redactDriverEvidenceText(input: string): string {
   result = result.replace(
     FORBIDDEN_E164_PHONE_GLOBAL_REGEX,
     "[REDACTED_PHONE]",
+  );
+  result = result.replace(
+    FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX,
+    (_m, prefix: string, _val: string, suffix: string) =>
+      `${prefix}[REDACTED_COORDINATES]${suffix}`,
   );
   result = result.replace(FORBIDDEN_GPS_COORDS_REGEX, (full) => {
     const leading = /^[\s([{"':=,]/.test(full) ? full[0] : "";
@@ -1015,7 +1386,9 @@ function scanStringForLeaks(
     [FORBIDDEN_EMAIL_INLINE_REGEX, "email_address"],
     [FORBIDDEN_ROC_ID_INLINE_REGEX, "roc_national_id"],
     [FORBIDDEN_CARD_INLINE_REGEX, "card_number"],
-    [/\bBearer\s+(?!\[REDACTED)[A-Za-z0-9\-._~+/]+=*/i, "bearer_token"],
+    [FORBIDDEN_AUTH_HEADER_REGEX, "authorization_header"],
+    [FORBIDDEN_BEARER_TOKEN_REGEX, "bearer_token"],
+    [FORBIDDEN_LABELED_GPS_COORD_REGEX, "raw_gps_coordinates"],
   ];
 
   for (const [regex, category] of checks) {
@@ -1208,6 +1581,20 @@ function failBundleEvaluation(
   sensitiveLeaks: SensitiveLeakFinding[] = [],
   unverifiedItems: UnverifiedItem[] = [],
 ): DriverLiveEvidenceEvaluation {
+  const initialGates = computeGateStatuses(errors, unverifiedItems);
+  const effectiveUnverified: UnverifiedItem[] = [...unverifiedItems];
+  for (const key of ORIGINAL_REQUIRED_ACCEPTANCE_KEYS) {
+    if (initialGates[key] === "pass") {
+      effectiveUnverified.push({
+        code: "EVALUATION_ABORTED_BEFORE_GATE_CHECK",
+        gate: key,
+        path: "$",
+        message: `Gate ${key} was not evaluated because bundle or receipt loading failed early.`,
+        blocksLiveAcceptance: true,
+      });
+    }
+  }
+  const gates = computeGateStatuses(errors, effectiveUnverified);
   return {
     originalTaskId: ORIGINAL_TASK_ID,
     devTaskId: DEV_TASK_ID,
@@ -1215,7 +1602,7 @@ function failBundleEvaluation(
     passed: false,
     liveAcceptanceEligible: false,
     canAutoRecordAcceptance: false,
-    gates: computeGateStatuses(errors, unverifiedItems),
+    gates,
     versions: {
       artifactSourceSha: null,
       checkerSha: null,
@@ -1224,7 +1611,7 @@ function failBundleEvaluation(
       observedBackendVersion: null,
     },
     errors,
-    unverifiedItems,
+    unverifiedItems: effectiveUnverified,
     sensitiveLeaks,
     offlineVerificationBoundaries: buildOfflineBoundaries(),
   };
@@ -1433,11 +1820,23 @@ function validateScenarioDetail(
         ? rawContainer.lifecycle_detail
         : null;
       if (
+        detail &&
+        detail.claimed_continuous_tracking_while_killed !== undefined &&
+        detail.claimed_continuous_tracking_while_killed !== false
+      ) {
+        pushError(
+          "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
+          `Scenario ${compositeKey} claimed_continuous_tracking_while_killed must be false when provided.`,
+        );
+      }
+      if (
         !detail ||
         detail.foreground_observed !== true ||
         detail.background_or_lockscreen_observed !== true ||
-        isPlaceholderValue(detail.network_state) ||
-        isPlaceholderValue(detail.os_permission_state) ||
+        !isValidLifecycleNetworkState(detail.network_state) ||
+        !isValidOsPermissionState(detail.os_permission_state) ||
         !isNonEmptyString(detail.background_delivery_state) ||
         !VALID_BACKGROUND_DELIVERY_STATES.has(
           detail.background_delivery_state,
@@ -1459,17 +1858,29 @@ function validateScenarioDetail(
       const detail = isRecord(rawContainer.lifecycle_detail)
         ? rawContainer.lifecycle_detail
         : null;
+      if (
+        detail &&
+        detail.claimed_continuous_tracking_while_killed !== undefined &&
+        detail.claimed_continuous_tracking_while_killed !== false
+      ) {
+        pushError(
+          "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
+          `Scenario ${compositeKey} claimed_continuous_tracking_while_killed must be false when provided.`,
+        );
+      }
       if (!detail || !isValidWeakNetworkRecoveryState(detail.network_state)) {
         pushError(
           "INVALID_OFFLINE_NETWORK_STATE",
           "background_offline_sos_evidence",
           `${sPath}.lifecycle_detail.network_state`,
-          `Scenario ${compositeKey} network_state must show weak-network/offline transition followed by recovery (cannot be online_only or unrecovered).`,
+          `Scenario ${compositeKey} network_state must show weak-network/offline transition followed by recovery (cannot be online_only or unrecovered/pending).`,
         );
       }
       if (
         !detail ||
-        isPlaceholderValue(detail.os_permission_state) ||
+        !isValidOsPermissionState(detail.os_permission_state) ||
         !isNonEmptyString(detail.background_delivery_state) ||
         !VALID_BACKGROUND_DELIVERY_STATES.has(
           detail.background_delivery_state,
@@ -1504,8 +1915,8 @@ function validateScenarioDetail(
       }
       if (
         !detail ||
-        isPlaceholderValue(detail.network_state) ||
-        isPlaceholderValue(detail.os_permission_state) ||
+        !isValidLifecycleNetworkState(detail.network_state) ||
+        !isValidOsPermissionState(detail.os_permission_state) ||
         detail.recovery_same_order_readback_observed !== true ||
         detail.duplicate_detected !== false ||
         detail.server_timeline_correlated !== true
@@ -1523,7 +1934,11 @@ function validateScenarioDetail(
       const detail = isRecord(rawContainer.lifecycle_detail)
         ? rawContainer.lifecycle_detail
         : null;
-      if (detail?.claimed_continuous_tracking_while_killed === true) {
+      if (
+        detail &&
+        detail.claimed_continuous_tracking_while_killed !== undefined &&
+        detail.claimed_continuous_tracking_while_killed !== false
+      ) {
         pushError(
           "INVALID_PROCESS_KILL_TRACKING_CLAIM",
           "background_offline_sos_evidence",
@@ -1533,8 +1948,8 @@ function validateScenarioDetail(
       }
       if (
         !detail ||
-        isPlaceholderValue(detail.network_state) ||
-        isPlaceholderValue(detail.os_permission_state) ||
+        !isValidLifecycleNetworkState(detail.network_state) ||
+        !isValidOsPermissionState(detail.os_permission_state) ||
         detail.recovery_same_order_readback_observed !== true ||
         detail.duplicate_detected !== false ||
         detail.server_timeline_correlated !== true
@@ -1878,6 +2293,21 @@ export function evaluateLiveDriverEvidence(
         "$.versionBinding.observedBackendVersion",
         "observedBackendVersion must be a structured semantic/calendar version or revision tag (no arbitrary stubs).",
       );
+    } else if (observedRuntimeSha) {
+      const explicitObservedSha = extractExplicitShaFromVersion(
+        observedBackendVersion,
+      );
+      if (
+        explicitObservedSha &&
+        !explicitShaMatches(explicitObservedSha, observedRuntimeSha)
+      ) {
+        pushError(
+          "BACKEND_VERSION_SHA_MISMATCH",
+          "live_candidate_sha",
+          "$.versionBinding.observedBackendVersion",
+          "observedBackendVersion embeds an explicit SHA that contradicts observedRuntimeSha.",
+        );
+      }
     }
     if (vb.backendVersionReadback === undefined) {
       unverifiedItems.push({
@@ -1893,11 +2323,45 @@ export function evaluateLiveDriverEvidence(
         ? vb.backendVersionReadback
         : null;
       const brAtMs = br ? parseUtcTimestampMs(br.observedAtUtc) : null;
+      const brSourceStatus = br ? classifyReadbackSource(br.source) : "invalid";
+      if (brSourceStatus === "synthetic") {
+        pushError(
+          "SYNTHETIC_READBACK_SOURCE_REJECTED",
+          "bundle",
+          "$.versionBinding.backendVersionReadback.source",
+          "backendVersionReadback.source cannot originate from synthetic/fixture/mock readbacks.",
+        );
+      } else if (brSourceStatus === "unverifiable") {
+        unverifiedItems.push({
+          code: "BACKEND_VERSION_READBACK_SOURCE_UNVERIFIABLE",
+          gate: "live_candidate_sha",
+          path: "$.versionBinding.backendVersionReadback.source",
+          message:
+            "backendVersionReadback.source has no recognized live backend/readback contract keyword.",
+          blocksLiveAcceptance: true,
+        });
+      }
+      if (
+        br &&
+        isValidBackendVersion(br.observedVersion) &&
+        isValidSha40(br.observedSha)
+      ) {
+        const explicitBrSha = extractExplicitShaFromVersion(br.observedVersion);
+        if (
+          explicitBrSha &&
+          !explicitShaMatches(explicitBrSha, br.observedSha)
+        ) {
+          pushError(
+            "BACKEND_VERSION_SHA_MISMATCH",
+            "live_candidate_sha",
+            "$.versionBinding.backendVersionReadback.observedVersion",
+            "backendVersionReadback.observedVersion embeds an explicit SHA that contradicts observedSha.",
+          );
+        }
+      }
       if (
         !br ||
-        !isNonEmptyString(br.source) ||
-        isPlaceholderValue(br.source) ||
-        br.source.trim().length < 3 ||
+        brSourceStatus === "invalid" ||
         !isValidReferenceId(br.readbackRef) ||
         !isValidBackendVersion(br.observedVersion) ||
         (observedBackendVersion &&
@@ -3107,6 +3571,7 @@ export function evaluateLiveDriverEvidence(
     pushEventId: string | null;
     sosEventId: string | null;
     isolatedSosRecipientRef: string | null;
+    sosSettledAtMs: number | null;
   }> = [];
 
   if (!scenariosRaw) {
@@ -3280,7 +3745,10 @@ export function evaluateLiveDriverEvidence(
           );
         } else if (
           textField !== "expected" &&
-          isNegativeOrMissingReadbackText(rec[textField])
+          isNegativeOrMissingReadbackText(rec[textField], {
+            scenario: scenarioName as LifecycleScenarioName,
+            field: textField,
+          })
         ) {
           pushError(
             "MISSING_OR_NEGATIVE_READBACK_TEXT",
@@ -3426,6 +3894,9 @@ export function evaluateLiveDriverEvidence(
             isNonEmptyString(sosDetailRec.isolated_recipient_ref)
               ? sosDetailRec.isolated_recipient_ref.trim()
               : null,
+          sosSettledAtMs: sosDetailRec
+            ? parseUtcTimestampMs(sosDetailRec.recipient_settled_at_utc)
+            : null,
         });
       }
 
@@ -3918,6 +4389,10 @@ export function evaluateLiveDriverEvidence(
               !isSubstantiveText(parsedArtifact.observed_server_or_recipient) ||
               isNegativeOrMissingReadbackText(
                 parsedArtifact.observed_server_or_recipient,
+                {
+                  scenario: ref.scenario,
+                  field: "observed_server_or_recipient",
+                },
               ) ||
               (ref.observedServerOrRecipient &&
                 String(parsedArtifact.observed_server_or_recipient).trim() !==
@@ -4027,8 +4502,40 @@ export function evaluateLiveDriverEvidence(
               const receiptId = isNonEmptyString(sr.receipt_id)
                 ? sr.receipt_id.trim()
                 : "";
+              const srSourceStatus = classifyReadbackSource(sr.source);
+              if (srSourceStatus === "synthetic") {
+                pushError(
+                  "SYNTHETIC_READBACK_SOURCE_REJECTED",
+                  "bundle",
+                  `${ref.fieldPath}.server_readback.source`,
+                  `Referenced JSON evidence file ${ref.path} server_readback.source cannot originate from synthetic/fixture/mock readbacks.`,
+                );
+              } else if (srSourceStatus === "unverifiable") {
+                unverifiedItems.push({
+                  code: "SERVER_READBACK_SOURCE_UNVERIFIABLE",
+                  gate: "background_offline_sos_evidence",
+                  path: ref.fieldPath,
+                  message: `Referenced JSON evidence file ${ref.path} server_readback.source has no recognized live backend/readback contract keyword.`,
+                  blocksLiveAcceptance: true,
+                });
+              }
+              const artifactSosSettledMs =
+                ref.scenario === "offline_sos_recovery_and_settlement" &&
+                isRecord(parsedArtifact.sos_detail)
+                  ? parseUtcTimestampMs(
+                      parsedArtifact.sos_detail.recipient_settled_at_utc,
+                    )
+                  : null;
+              const sosReadbackAfterSettlement =
+                ref.scenario !== "offline_sos_recovery_and_settlement" ||
+                (srAtMs !== null &&
+                  ref.sosSettledAtMs !== null &&
+                  srAtMs >= ref.sosSettledAtMs &&
+                  (artifactSosSettledMs === null ||
+                    srAtMs >= artifactSosSettledMs));
               const srValid =
-                isValidReferenceId(sr.source) &&
+                (srSourceStatus === "valid" ||
+                  srSourceStatus === "unverifiable") &&
                 isValidReferenceId(receiptId) &&
                 !seenAttachmentReceiptIds.has(receiptId) &&
                 sr.event_ref === ref.syntheticTaskEventRef &&
@@ -4038,6 +4545,7 @@ export function evaluateLiveDriverEvidence(
                 (ref.scenario !== "offline_sos_recovery_and_settlement" ||
                   (sr.status === "acked_and_settled" &&
                     sr.recipient_ref === ref.isolatedSosRecipientRef)) &&
+                sosReadbackAfterSettlement &&
                 srAtMs !== null &&
                 (ref.utcStartMs === null ||
                   ref.utcEndMs === null ||

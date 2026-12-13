@@ -1993,4 +1993,515 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       }
     });
   });
+
+  describe("round-3 hardening: readback sources/refs/SHA, SOS chronology/staged text, coord/auth redaction, early-return gates, and lifecycle types", () => {
+    it("rejects synthetic/uncontracted readback sources, literal [REDACTED] or NOT_AUTHORIZED refs, and contradictory explicit backend SHA while preserving valid positives", () => {
+      const runWithMaterializedMutations = (
+        mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+        mutateAttachment?: (
+          index: number,
+          payload: Record<string, unknown>,
+        ) => boolean,
+      ) => {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "sr-live-driver-r3-f1-"),
+        );
+        try {
+          const bundle = makeValidBundle();
+          mutatePre?.(bundle);
+          const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+            bundle,
+            tmpDir,
+          );
+          if (mutateAttachment) {
+            let changed = false;
+            bundle.scenarios.forEach((scenario, idx) => {
+              const fullPath = path.join(
+                evidenceRoot,
+                scenario.redacted_evidence_path,
+              );
+              const payload = JSON.parse(
+                fs.readFileSync(fullPath, "utf8"),
+              ) as Record<string, unknown>;
+              if (mutateAttachment(idx, payload)) {
+                const raw = JSON.stringify(payload);
+                fs.writeFileSync(fullPath, raw, "utf8");
+                scenario.redacted_evidence_sha256 = sha256Hex(raw);
+                changed = true;
+              }
+            });
+            if (changed) {
+              fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+            }
+          }
+          return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      };
+
+      // 1a. Single-change Android SOS attachment [18].server_readback.source = "synthetic_unit_fixture"
+      const attSynRes = runWithMaterializedMutations(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "synthetic_unit_fixture";
+          return true;
+        }
+        return false;
+      });
+      expect(attSynRes.passed).toBe(false);
+      expect(attSynRes.liveAcceptanceEligible).toBe(false);
+      expect(attSynRes.canAutoRecordAcceptance).toBe(false);
+      expect(attSynRes.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_READBACK_SOURCE_REJECTED",
+      );
+
+      // 1b. Single-change bundle versionBinding.backendVersionReadback.source = "synthetic_unit_fixture"
+      const brSynRes = runWithMaterializedMutations((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "synthetic_unit_fixture";
+      });
+      expect(brSynRes.passed).toBe(false);
+      expect(brSynRes.liveAcceptanceEligible).toBe(false);
+      expect(brSynRes.canAutoRecordAcceptance).toBe(false);
+      expect(brSynRes.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_READBACK_SOURCE_REJECTED",
+      );
+
+      // 1c. Both backendVersionReadback and all 22 attachment server_readback sources synthetic
+      const allSynRes = runWithMaterializedMutations(
+        (b) => {
+          b.versionBinding.backendVersionReadback!.source =
+            "synthetic_unit_fixture";
+        },
+        (_idx, p) => {
+          (p.server_readback as Record<string, unknown>).source =
+            "synthetic_unit_fixture";
+          return true;
+        },
+      );
+      expect(allSynRes.passed).toBe(false);
+      expect(allSynRes.liveAcceptanceEligible).toBe(false);
+      expect(allSynRes.canAutoRecordAcceptance).toBe(false);
+      expect(allSynRes.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_READBACK_SOURCE_REJECTED",
+      );
+
+      // 1d. Uncontracted / unverifiable readback source blocks live acceptance
+      const unvBrSource = runWithMaterializedMutations((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "misc_uncontracted_note";
+      });
+      expect(unvBrSource.passed).toBe(false);
+      expect(unvBrSource.liveAcceptanceEligible).toBe(false);
+      expect(
+        unvBrSource.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("BACKEND_VERSION_READBACK_SOURCE_UNVERIFIABLE");
+
+      const unvAttSource = runWithMaterializedMutations(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "misc_uncontracted_note";
+          return true;
+        }
+        return false;
+      });
+      expect(unvAttSource.passed).toBe(false);
+      expect(unvAttSource.liveAcceptanceEligible).toBe(false);
+      expect(
+        unvAttSource.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("SERVER_READBACK_SOURCE_UNVERIFIABLE");
+
+      // 1e. Literal "[REDACTED]" in non-secret ref fields & NOT_AUTHORIZED consentRef
+      const redWinRef = runWithMaterializedMutations((b) => {
+        b.devices[0]!.authorization_window_ref = "[REDACTED]";
+      });
+      expect(redWinRef.passed).toBe(false);
+      expect(redWinRef.errors.map((e) => e.code)).toContain(
+        "INVALID_DEVICE_METADATA",
+      );
+
+      const redConsentRef = runWithMaterializedMutations((b) => {
+        b.testEnvironment.isolatedSosRecipientConsentRef = "[REDACTED]";
+      });
+      expect(redConsentRef.passed).toBe(false);
+      expect(redConsentRef.errors.map((e) => e.code)).toContain(
+        "INVALID_TEST_ENVIRONMENT_REF",
+      );
+
+      const redReleaseRef = runWithMaterializedMutations((b) => {
+        b.versionBinding.releaseControlRef = "[REDACTED]";
+      });
+      expect(redReleaseRef.passed).toBe(false);
+      expect(redReleaseRef.errors.map((e) => e.code)).toContain(
+        "INVALID_RELEASE_CONTROL_REF",
+      );
+
+      const redReceiptId = runWithMaterializedMutations(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).receipt_id =
+            "[REDACTED]";
+          return true;
+        }
+        return false;
+      });
+      expect(redReceiptId.passed).toBe(false);
+      expect(redReceiptId.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      const deniedConsentRef = runWithMaterializedMutations((b) => {
+        b.testEnvironment.isolatedSosRecipientConsentRef = "NOT_AUTHORIZED";
+      });
+      expect(deniedConsentRef.passed).toBe(false);
+      expect(deniedConsentRef.errors.map((e) => e.code)).toContain(
+        "INVALID_TEST_ENVIRONMENT_REF",
+      );
+
+      // 1f. Contradictory explicit SHA in observedBackendVersion / observedVersion
+      const badShaVersion = `sha-${"f".repeat(40)}`;
+      const shaMismatchRes = runWithMaterializedMutations((b) => {
+        b.versionBinding.observedBackendVersion = badShaVersion;
+        b.versionBinding.backendVersionReadback!.observedVersion =
+          badShaVersion;
+      });
+      expect(shaMismatchRes.passed).toBe(false);
+      expect(shaMismatchRes.liveAcceptanceEligible).toBe(false);
+      expect(shaMismatchRes.errors.map((e) => e.code)).toContain(
+        "BACKEND_VERSION_SHA_MISMATCH",
+      );
+
+      // 1g. Positive controls: matching explicit SHA & already-masked sensitive fields
+      const validShaRes = runWithMaterializedMutations((b) => {
+        const matchingShaVersion = `sha-${LIVE_RUNTIME_SHA}`;
+        b.versionBinding.observedBackendVersion = matchingShaVersion;
+        b.versionBinding.backendVersionReadback!.observedVersion =
+          matchingShaVersion;
+      });
+      expect(validShaRes.passed).toBe(true);
+      expect(validShaRes.liveAcceptanceEligible).toBe(true);
+      expect(validShaRes.canAutoRecordAcceptance).toBe(false);
+      expect(validShaRes.errors).toEqual([]);
+      expect(
+        detectSensitiveDataLeaks({
+          authorization: "[REDACTED]",
+          registrationCode: "[REDACTED]",
+          accessToken: "[REDACTED_TOKEN]",
+        }),
+      ).toEqual([]);
+    });
+
+    it("enforces SOS settlement readback chronology and staged offline-then-recovered wording while rejecting post-recovery negation", () => {
+      const runSosCase = (
+        mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+        mutateSosAttachment?: (payload: Record<string, unknown>) => void,
+      ) => {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "sr-live-driver-r3-f2-"),
+        );
+        try {
+          const bundle = makeValidBundle();
+          mutatePre?.(bundle);
+          const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+            bundle,
+            tmpDir,
+          );
+          if (mutateSosAttachment) {
+            const s18 = bundle.scenarios[18]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              s18.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            mutateSosAttachment(payload);
+            const raw = JSON.stringify(payload);
+            fs.writeFileSync(fullPath, raw, "utf8");
+            s18.redacted_evidence_sha256 = sha256Hex(raw);
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+          return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      };
+
+      // 2a. acked_and_settled readback observed_at_utc at UTC_start (10:19:00Z < settled 10:19:40Z) fails
+      const earlyReadback = runSosCase(undefined, (payload) => {
+        (payload.server_readback as Record<string, unknown>).status =
+          "acked_and_settled";
+        (payload.server_readback as Record<string, unknown>).observed_at_utc =
+          "2026-12-13T10:19:00Z";
+      });
+      expect(earlyReadback.passed).toBe(false);
+      expect(earlyReadback.liveAcceptanceEligible).toBe(false);
+      expect(earlyReadback.canAutoRecordAcceptance).toBe(false);
+      expect(earlyReadback.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2b. Positive control: readback observed_at_utc == recipient_settled_at_utc (10:19:40Z) passes
+      const settledExact = runSosCase(undefined, (payload) => {
+        (payload.server_readback as Record<string, unknown>).status =
+          "acked_and_settled";
+        (payload.server_readback as Record<string, unknown>).observed_at_utc =
+          "2026-12-13T10:19:40Z";
+      });
+      expect(settledExact.passed).toBe(true);
+      expect(settledExact.liveAcceptanceEligible).toBe(true);
+      expect(settledExact.canAutoRecordAcceptance).toBe(false);
+
+      // 2c. Positive staged SOS text: offline unreceived followed by post-reconnect ack & settlement
+      const stagedPositive = runSosCase((b) => {
+        b.scenarios[18]!.observed_server_or_recipient =
+          "離線時接收端未收到，恢復網路後同一事件已簽收並結清";
+      });
+      expect(stagedPositive.passed).toBe(true);
+      expect(stagedPositive.liveAcceptanceEligible).toBe(true);
+      expect(stagedPositive.canAutoRecordAcceptance).toBe(false);
+      expect(stagedPositive.errors).toEqual([]);
+
+      // 2d. Negative post-recovery SOS texts must be rejected
+      for (const negativeText of [
+        "離線時接收端未收到，恢復網路後仍未收到",
+        "離線時接收端未收到，恢復網路後仍未收",
+        "離線時接收端未收到",
+      ]) {
+        const negRes = runSosCase((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = negativeText;
+        });
+        expect(negRes.passed).toBe(false);
+        expect(negRes.liveAcceptanceEligible).toBe(false);
+        expect(negRes.canAutoRecordAcceptance).toBe(false);
+        expect(negRes.errors.map((e) => e.code)).toContain(
+          "MISSING_OR_NEGATIVE_READBACK_TEXT",
+        );
+      }
+    });
+
+    it("detects inline and stringified JSON lat/lng coordinates and redacts Authorization Bearer headers across diagnostics without echoing", () => {
+      const runWithAttachmentNote = (
+        mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+        noteValue?: string,
+      ) => {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "sr-live-driver-r3-f3-"),
+        );
+        try {
+          const bundle = makeValidBundle();
+          mutatePre?.(bundle);
+          const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+            bundle,
+            tmpDir,
+          );
+          if (noteValue !== undefined) {
+            const s18 = bundle.scenarios[18]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              s18.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            payload.note = noteValue;
+            const raw = JSON.stringify(payload);
+            fs.writeFileSync(fullPath, raw, "utf8");
+            s18.redacted_evidence_sha256 = sha256Hex(raw);
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+          return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      };
+
+      // 3a. Main bundle observed_client inline lat=25.0330 lng=121.5654
+      const inlineCoordRes = runWithAttachmentNote((b) => {
+        b.scenarios[18]!.observed_client += " lat=25.0330 lng=121.5654";
+      });
+      expect(inlineCoordRes.passed).toBe(false);
+      expect(inlineCoordRes.canAutoRecordAcceptance).toBe(false);
+      expect(inlineCoordRes.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(inlineCoordRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+      const inlineSummary = formatEvaluationFailureSummary(inlineCoordRes);
+      expect(inlineSummary).not.toContain("25.0330");
+      expect(inlineSummary).not.toContain("121.5654");
+
+      // 3b. Attachment note inline lat=25.0330 lng=121.5654
+      const attInlineCoordRes = runWithAttachmentNote(
+        undefined,
+        "lat=25.0330 lng=121.5654",
+      );
+      expect(attInlineCoordRes.passed).toBe(false);
+      expect(attInlineCoordRes.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(attInlineCoordRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 3c. Attachment note stringified JSON coordinates
+      const attJsonCoordRes = runWithAttachmentNote(
+        undefined,
+        JSON.stringify({ lat: 25.033, lng: 121.5654 }),
+      );
+      expect(attJsonCoordRes.passed).toBe(false);
+      expect(attJsonCoordRes.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(attJsonCoordRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 3d. Authorization: Bearer offline-fixture-opaque must be fully redacted everywhere
+      const opaqueToken = "offline-fixture-opaque";
+      const headerInput = `Authorization: Bearer ${opaqueToken}`;
+      expect(redactDriverEvidenceText(headerInput)).not.toContain(opaqueToken);
+
+      const authLeakBundle = makeValidBundle();
+      authLeakBundle.unverifiedDeclarations = [
+        {
+          code: "NO_PROOF",
+          gate: "bundle",
+          path: "$",
+          message: headerInput,
+          blocksLiveAcceptance: true,
+        },
+      ];
+      const authRes = evaluateLiveDriverEvidence(authLeakBundle);
+      expect(authRes.passed).toBe(false);
+      expect(authRes.canAutoRecordAcceptance).toBe(false);
+      expect(authRes.sensitiveLeaks.length).toBeGreaterThan(0);
+      for (const err of authRes.errors) {
+        expect(err.message).not.toContain(opaqueToken);
+      }
+      for (const item of authRes.unverifiedItems) {
+        expect(item.message).not.toContain(opaqueToken);
+      }
+      const authSummary = formatEvaluationFailureSummary(authRes);
+      expect(authSummary).not.toContain(opaqueToken);
+
+      // 3e. Positive control: already-masked coordinates & auth headers must not false-positive
+      expect(
+        detectSensitiveDataLeaks({
+          note: "lat=[REDACTED_COORDINATES] lng=[REDACTED_COORDINATES] Authorization: Bearer [REDACTED_TOKEN] Authorization: [REDACTED]",
+        }),
+      ).toEqual([]);
+      expect(
+        redactDriverEvidenceText("Authorization: Bearer [REDACTED_TOKEN]"),
+      ).toBe("Authorization: Bearer [REDACTED_TOKEN]");
+    });
+
+    it("marks unevaluated gates as unverified instead of pass when early receipt loading fails", () => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r3-f4-"),
+      );
+      try {
+        const emptyBundlePath = path.join(tmpDir, "empty-bundle.json");
+        fs.writeFileSync(emptyBundlePath, "{}", "utf8");
+        const badReceiptPath = path.join(tmpDir, "bad-receipt.json");
+        fs.writeFileSync(badReceiptPath, "{", "utf8");
+        const missingReceiptPath = path.join(tmpDir, "missing-receipt.json");
+
+        for (const receiptPath of [missingReceiptPath, badReceiptPath]) {
+          const res = loadAndEvaluateLiveDriverEvidenceFromEnv({
+            [ENV_VARS.EVIDENCE_PATH]: emptyBundlePath,
+            [ENV_VARS.BUILD_RECEIPT_PATH]: receiptPath,
+          });
+          expect(res.passed).toBe(false);
+          expect(res.liveAcceptanceEligible).toBe(false);
+          expect(res.canAutoRecordAcceptance).toBe(false);
+          expect(res.gates.native_build_candidate).toBe("fail");
+          expect(res.gates.authorized_android_ios_devices).toBe("unverified");
+          expect(res.gates.background_offline_sos_evidence).toBe("unverified");
+          expect(res.gates.live_candidate_sha).toBe("unverified");
+          expect(res.gates.authorized_android_ios_devices).not.toBe("pass");
+          expect(res.gates.background_offline_sos_evidence).not.toBe("pass");
+          expect(res.gates.live_candidate_sha).not.toBe("pass");
+          expect(
+            res.unverifiedItems.filter((u) => u.blocksLiveAcceptance).length,
+          ).toBeGreaterThanOrEqual(3);
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects string boolean tracking claims, offline_recovery_pending, and single-char lifecycle states while keeping valid recovery positives", () => {
+      const runLifecycleCase = (
+        mutatePre: (bundle: DriverLiveEvidenceBundleInput) => void,
+      ) => {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "sr-live-driver-r3-f5-"),
+        );
+        try {
+          const bundle = makeValidBundle();
+          mutatePre(bundle);
+          const { env } = materializeEvidenceBundle(bundle, tmpDir);
+          return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      };
+
+      // 5a. String "true" in claimed_continuous_tracking_while_killed on device_reboot_recovery [14]
+      const strKillRes = runLifecycleCase((b) => {
+        (
+          b.scenarios[14]!.lifecycle_detail as unknown as Record<
+            string,
+            unknown
+          >
+        ).claimed_continuous_tracking_while_killed = "true";
+      });
+      expect(strKillRes.passed).toBe(false);
+      expect(strKillRes.liveAcceptanceEligible).toBe(false);
+      expect(strKillRes.canAutoRecordAcceptance).toBe(false);
+      expect(strKillRes.errors.map((e) => e.code)).toContain(
+        "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+      );
+
+      // 5b. Pending recovery cannot satisfy weak_network_offline_recovery [10]
+      const pendingNetRes = runLifecycleCase((b) => {
+        b.scenarios[10]!.lifecycle_detail!.network_state =
+          "offline_recovery_pending";
+      });
+      expect(pendingNetRes.passed).toBe(false);
+      expect(pendingNetRes.liveAcceptanceEligible).toBe(false);
+      expect(pendingNetRes.canAutoRecordAcceptance).toBe(false);
+      expect(pendingNetRes.errors.map((e) => e.code)).toContain(
+        "INVALID_OFFLINE_NETWORK_STATE",
+      );
+
+      // 5c. Single-char os_permission_state="x" on process_kill_and_reopen [12]
+      const xPermRes = runLifecycleCase((b) => {
+        b.scenarios[12]!.lifecycle_detail!.os_permission_state = "x";
+      });
+      expect(xPermRes.passed).toBe(false);
+      expect(xPermRes.liveAcceptanceEligible).toBe(false);
+      expect(xPermRes.canAutoRecordAcceptance).toBe(false);
+      expect(xPermRes.errors.map((e) => e.code)).toContain(
+        "INCOMPLETE_PROCESS_KILL_EVIDENCE",
+      );
+
+      // 5d. Single-char network_state="x" on process_kill_and_reopen [12]
+      const xNetRes = runLifecycleCase((b) => {
+        b.scenarios[12]!.lifecycle_detail!.network_state = "x";
+      });
+      expect(xNetRes.passed).toBe(false);
+      expect(xNetRes.liveAcceptanceEligible).toBe(false);
+      expect(xNetRes.canAutoRecordAcceptance).toBe(false);
+      expect(xNetRes.errors.map((e) => e.code)).toContain(
+        "INCOMPLETE_PROCESS_KILL_EVIDENCE",
+      );
+    });
+  });
 });
