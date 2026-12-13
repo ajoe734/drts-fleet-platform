@@ -12,6 +12,9 @@ points so the team can answer three different questions quickly:
 - [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
   Current source/PR/Actions review across the platform, with evidence boundaries,
   thirteen findings, and a written developer-feedback format.
+- [Team written feedback & task-board alignment — 2026-12-13](04-uat/project-progress-feedback-20261213.md)
+  PRG-01–PRG-13 responses mapped to live board task IDs, current PRs/SHAs,
+  GCP Vertex AI readiness notes, and R03 natural-recording-consent follow-up.
 - [Project convergence and parallel execution plan — 2026-12-13](03-runbooks/project-convergence-plan-20261213.md)
   Reuses existing tasks and product paths; prioritizes formal-caller fixes,
   a complete SIP/WAV booking journey, and version-aligned delivery evidence.
