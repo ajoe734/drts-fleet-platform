@@ -2569,9 +2569,15 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         require_dispatched_candidate(task)
     timestamp = iso_now()
     task["status"] = "blocked"
-    task["waiting_for"] = waiting_for
+    # A delayed CI report adds evidence, but cannot replace an independent
+    # hold's instructions or redirect the task to the reviewer.
+    if not ci_identity or all(
+        row.get("kind") == "candidate_ci" and row.get("candidate_ci_identity") == ci_identity
+        for row in open_task_blockers(state.get("blockers"), task_id)
+    ):
+        task["waiting_for"] = waiting_for
+        task["next"] = message
     task["last_update"] = timestamp
-    task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     state.setdefault("blockers", []).append(
         {
@@ -2598,11 +2604,10 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
-    # Keep an independent hold visible even to a later Chair decision with
-    # a fresh snapshot of a previously CI-only wait.
-    identity = candidate_ci_recovery_identity(task)
-    if identity and candidate_ci_blockers_recoverable(state.get("blockers"), task, identity):
-        state["blockers"].append({
+    # The owner may still be reporting the first CI wait for this handoff.
+    # The hold must participate in the fingerprint in either write order.
+    if candidate_ci_recovery_identity(task):
+        state.setdefault("blockers", []).append({
             "task_id": task_id, "owner": task["owner"],
             "waiting_for": task.get("waiting_for") or task["owner"],
             "message": message, "status": "open", "kind": "general", "created_at": timestamp,

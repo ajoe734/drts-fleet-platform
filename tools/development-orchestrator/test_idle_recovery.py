@@ -216,6 +216,44 @@ class IdleCI(unittest.TestCase):
         self.assertEqual(board["tasks"][-1]["status"], "review")
         self.assertEqual(board["blockers"][0]["status"], "resolved")
 
+    def test_system_hold_survives_either_order_of_ci_wait(self):
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+
+        candidate = self.fixture.task
+        candidate.pop("waiting_for", None)
+        tid = candidate["id"]
+        hold = ("system-block", [tid, "independent maintenance"], {"AI_NAME": "Supervisor"})
+        wait = ("blocker", [tid, "rerun", candidate["reviewer"], "--candidate-ci"], {
+            "AI_NAME": candidate["owner"], "ORCH_RUN_ID": "delayed-owner",
+            "ORCH_DISPATCH_TASK_ID": tid, "ORCH_DISPATCH_ROLE": "owner",
+            "ORCH_DISPATCH_AGENT": candidate["owner"],
+            "ORCH_DISPATCH_CANDIDATE_SHA": candidate["candidate_sha"],
+            "ORCH_DISPATCH_CANDIDATE_GENERATION": candidate["candidate_generation"],
+        })
+        for first, second in ((hold, wait), (wait, hold), (wait, wait)):
+            with self.subTest(first=first[0], second=second[0]):
+                self.fixture.path.write_text(json.dumps(self.fixture.board))
+                for command, args, env in (first, second):
+                    result = rt.run_task_board_command(self.config, command, args, environ=env)
+                    self.assertTrue(result.ok, result.error)
+                before = rt.load_status(self.config)
+                fingerprint, _ = open_blocker_fingerprint(before["blockers"], tid)
+                action = dict(self.action, blocker_fingerprint=fingerprint)
+                with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe):
+                    resumed = rt.apply_chair_parent_resume_action(self.config, {}, action)
+                after = rt.load_status(self.config)
+                current = after["tasks"][-1]
+                if hold in (first, second):
+                    self.assertFalse(resumed)
+                    self.assertEqual(after, before)
+                    self.assertEqual((current["status"], current["next"]), ("blocked", hold[1][1]))
+                    self.assertCountEqual([b["kind"] for b in after["blockers"] if b["status"] == "open"],
+                                          ["general", "candidate_ci"])
+                else:
+                    self.assertTrue(resumed)
+                    self.assertEqual(current["status"], "review")
+                    self.assertEqual([b["status"] for b in after["blockers"]], ["resolved", "resolved"])
+
     def test_system_hold_during_idle_ci_observation_remains_blocked(self):
         def observe(args):
             result = self.fixture.observe(args)
