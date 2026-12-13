@@ -8,6 +8,7 @@ import {
 import type {
   BookingQualification,
   BookingRequirements,
+  VoiceResolvedLocation,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
@@ -17,7 +18,10 @@ import {
 import { ServiceAreaService } from "../service-area/service-area.service";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { validateBookingRequirements } from "../vehicle-eligibility/booking-requirements";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
 
 export interface QualifyVoiceBookingCommand {
   pickup: VoiceLocationSelection;
@@ -29,6 +33,31 @@ export interface QualifyVoiceBookingCommand {
     BookingRequirements,
     "policyVersion" | "validationReference"
   >;
+  /** Caller-stated product/vehicle preference (voice `product_preference`
+   * arg). This runtime only ever serves the `ordinary_taxi` profile's
+   * `taxi_realtime`/`taxi_reservation` products (SD §4.3 routes everything
+   * else to its dedicated operator) -- an explicit preference for anything
+   * else must not be silently coerced into ordinary_taxi. */
+  productPreference?: string | null;
+}
+
+/** Already-resolved pickup/dropoff plus the rest of `qualify()`'s command,
+ * for callers (the `create_booking`/`change_booking` confirmation effects)
+ * that hold a location evidence snapshot from their own resolution path
+ * instead of a `VoiceLocationSelection` for `VoiceLocationService.resolve()`
+ * to re-resolve. */
+export interface QualifyResolvedVoiceBookingCommand {
+  pickup: VoiceResolvedLocation;
+  dropoff: VoiceResolvedLocation;
+  timingMode: "on_demand" | "scheduled";
+  requestedAt: string;
+  timeZone: "Asia/Taipei";
+  requirements: Omit<
+    BookingRequirements,
+    "policyVersion" | "validationReference"
+  >;
+  productPreference?: string | null;
+  expectedScope?: { resourceScopeId: string; scopeVersion: number };
 }
 
 /** Domain preparation only. The receipt/confirmation writer consumes this
@@ -50,7 +79,43 @@ export class VoiceBookingDraftService {
     bookingRequirements: BookingRequirements;
     bookingQualification: BookingQualification;
   }> {
-    const session = await this.repository.findSessionById(voiceSessionId);
+    const pickup = await this.locations.resolve(command.pickup);
+    const dropoff = await this.locations.resolve(command.dropoff);
+    return this.qualifyResolved(voiceSessionId, {
+      pickup,
+      dropoff,
+      timingMode: command.timingMode,
+      requestedAt: command.requestedAt,
+      timeZone: command.timeZone,
+      requirements: command.requirements,
+      ...(command.productPreference != null
+        ? { productPreference: command.productPreference }
+        : {}),
+    });
+  }
+
+  /** The formal qualification core shared by `qualify()` (which resolves
+   * `pickup`/`dropoff` live through `VoiceLocationService` first) and
+   * confirmation-effect callers that already hold a sealed/verified
+   * location snapshot from their own resolution path (e.g. the active
+   * `resolve_location` tool's `voice.location_task` evidence) and must not
+   * re-resolve it through a different selection mechanism. Every check
+   * here -- scope version, runtime mapping, product listing/timing,
+   * policyVersion, product preference, and session/scope freshness -- runs
+   * for both entry points; neither may hardcode scopeVersion/runtimeProfileCode
+   * or skip a check the other performs. */
+  async qualifyResolved(
+    voiceSessionId: string,
+    command: QualifyResolvedVoiceBookingCommand,
+    executor?: VoiceQueryExecutor,
+  ): Promise<{
+    bookingRequirements: BookingRequirements;
+    bookingQualification: BookingQualification;
+  }> {
+    const session = await this.repository.findSessionById(
+      voiceSessionId,
+      executor,
+    );
     if (
       !session ||
       session.controlOwner !== "ai" ||
@@ -61,9 +126,27 @@ export class VoiceBookingDraftService {
         "VOICE_SESSION_NOT_OWNER",
         "An active AI session is required.",
       );
+    // Confirmation already owns the session lock. Keep its scope stable until
+    // the order and receipt commit on the same transaction.
+    if (executor)
+      await executor.query(
+        "SELECT scope_id FROM voice.resource_scope WHERE scope_id = $1 FOR SHARE",
+        [session.resourceScopeId],
+      );
     const scope = await this.repository.findResourceScopeById(
       session.resourceScopeId,
+      executor,
     );
+    if (
+      command.expectedScope &&
+      (command.expectedScope.resourceScopeId !== session.resourceScopeId ||
+        command.expectedScope.scopeVersion !== scope?.version)
+    )
+      throw new ApiRequestError(
+        409,
+        "VOICE_QUALIFICATION_STALE",
+        "Resource scope changed after preparation.",
+      );
     const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
       scope?.runtimeMapping,
     );
@@ -111,9 +194,25 @@ export class VoiceBookingDraftService {
       );
     }
 
-    const serviceProductCode = isScheduled
-      ? ("taxi_reservation" as const)
-      : ("taxi_realtime" as const);
+    const serviceProductCode: "taxi_realtime" | "taxi_reservation" = isScheduled
+      ? "taxi_reservation"
+      : "taxi_realtime";
+    const normalizedPreference = command.productPreference?.trim();
+    if (
+      normalizedPreference &&
+      normalizedPreference !== mapping.data.runtimeProfileCode &&
+      normalizedPreference !== serviceProductCode
+    ) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_PRODUCT_HANDOFF_REQUIRED",
+        `The requested product preference "${normalizedPreference}" is not served by this runtime profile.`,
+      );
+    }
+    await this.products.prepareRuntimeProfileServiceProduct(
+      mapping.data.runtimeProfileCode,
+      serviceProductCode,
+    );
     const expectedTiming = isScheduled ? "reservation" : "realtime";
     const product =
       this.products.getRuntimeServiceProductByType(serviceProductCode);
@@ -124,7 +223,7 @@ export class VoiceBookingDraftService {
         `The ${serviceProductCode} product is not active.`,
       );
     const policy = this.products.assertRuntimeProfileServiceProductActive(
-      "ordinary_taxi",
+      mapping.data.runtimeProfileCode,
       serviceProductCode,
     );
     const bookingRequirements = validateBookingRequirements({
@@ -132,8 +231,21 @@ export class VoiceBookingDraftService {
       policyVersion: `voice-v1:${scope.version}:${policy.updatedAt}:${product.updatedAt}`,
       validationReference: randomUUID(),
     });
-    const pickup = await this.locations.resolve(command.pickup);
-    const dropoff = await this.locations.resolve(command.dropoff);
+    const { pickup, dropoff } = command;
+    if (
+      [pickup, dropoff].some(
+        (location) =>
+          !location ||
+          !Number.isFinite(Date.parse(location.validUntil)) ||
+          !Number.isFinite(location.address?.lat) ||
+          !Number.isFinite(location.address?.lng),
+      )
+    )
+      throw new ApiRequestError(
+        409,
+        "LOCATION_AMBIGUOUS",
+        "Resolved location evidence is incomplete.",
+      );
     const requestedAt = new Date(requestedMs).toISOString();
     const serviceArea = this.areas.evaluate({
       serviceProductType: serviceProductCode,
@@ -149,16 +261,21 @@ export class VoiceBookingDraftService {
         now + 120_000,
       ),
     ).toISOString();
-    const currentSession =
-      await this.repository.findSessionById(voiceSessionId);
+    const currentSession = await this.repository.findSessionById(
+      voiceSessionId,
+      executor,
+    );
     const currentScope = await this.repository.findResourceScopeById(
       scope.scopeId,
+      executor,
     );
     if (
       !currentSession ||
       currentSession.sessionVersion !== session.sessionVersion ||
       currentSession.inputEpoch !== session.inputEpoch ||
       currentSession.controlOwner !== "ai" ||
+      currentSession.dialogState === "closed" ||
+      currentSession.resourceScopeId !== session.resourceScopeId ||
       !currentScope ||
       currentScope.status !== "active" ||
       currentScope.version !== scope.version ||
@@ -169,22 +286,20 @@ export class VoiceBookingDraftService {
         "VOICE_QUALIFICATION_STALE",
         "Session or qualification changed during preparation.",
       );
-    return {
-      bookingRequirements,
-      bookingQualification: {
-        resourceScopeId: scope.scopeId,
-        scopeVersion: scope.version,
-        runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode,
-        timingMode: command.timingMode,
-        requestedAt,
-        timeZone: "Asia/Taipei",
-        pickup,
-        dropoff,
-        serviceArea,
-        validUntil,
-        validatedAt: new Date().toISOString(),
-      },
+    const bookingQualification: BookingQualification = {
+      resourceScopeId: scope.scopeId,
+      scopeVersion: scope.version,
+      runtimeProfileCode: mapping.data.runtimeProfileCode,
+      serviceProductCode,
+      timingMode: command.timingMode as "on_demand" | "scheduled",
+      requestedAt,
+      timeZone: "Asia/Taipei",
+      pickup,
+      dropoff,
+      serviceArea,
+      validUntil,
+      validatedAt: new Date().toISOString(),
     };
+    return { bookingRequirements, bookingQualification };
   }
 }

@@ -371,7 +371,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       );
       const persisted = await read(
         "stable identity and new expiry",
-        "SELECT resolution_version,resolved_location,expires_at FROM voice.location_task WHERE location_task_ref=$1",
+        "SELECT resolution_version,resolved_location,pickup_plan,operational_status,expires_at FROM voice.location_task WHERE location_task_ref=$1",
         [row.locationTaskRef],
       );
       expect(persisted[0].resolution_version).toBe(2);
@@ -384,7 +384,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           s.sid,
           String(result.data.location_ref),
         ),
-      ).toEqual(persisted[0].resolved_location);
+      ).toStrictEqual({
+        ...persisted[0].resolved_location,
+        pickupPlan: persisted[0].pickup_plan,
+        operationalStatus: persisted[0].operational_status,
+      });
       expect(
         await h.repository.findResolvedLocationByRef(
           (await h.seedSession()).sid,
