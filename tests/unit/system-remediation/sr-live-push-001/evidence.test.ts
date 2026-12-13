@@ -17,6 +17,8 @@ import {
   type LivePushAcceptanceBundle,
 } from "../../../e2e/system-remediation/sr-live-push-001/evidence";
 import { PartnerEntryNotificationBindingRepository } from "../../../../apps/api/src/modules/tenant-partner/partner-entry-notification-binding.repository";
+import { WebhookDispatchService } from "../../../../apps/api/src/modules/tenant-partner/webhook-dispatch.service";
+import { notificationExpiresAt } from "../../../../apps/api/src/modules/multi-taxi/partner-notification.transport";
 
 /**
  * Offline synthetic regression suite for SR-LIVE-PUSH-001 evidence validator.
@@ -271,8 +273,8 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       outboxId: "outbox-synth-002",
       status: "delivered",
       attemptCount: 2,
-      nextAttemptAtUtc: "2026-12-13T10:05:06.000Z",
-      deliveredAtUtc: "2026-12-13T10:05:06.000Z",
+      nextAttemptAtUtc: "2026-12-13T10:05:16.000Z",
+      deliveredAtUtc: "2026-12-13T10:05:16.000Z",
       partnerNotification: {
         deliveryTarget: "partner_endpoint",
         deliveryStage: "partner_accepted",
@@ -303,7 +305,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       failureReason: null,
       downstreamStatus: "unknown",
       receiptId: "partner-rcpt-synth-002",
-      deliveredAtUtc: "2026-12-13T10:05:06.000Z",
+      deliveredAtUtc: "2026-12-13T10:05:16.000Z",
     },
     pushDeliveryReceipt: {
       outboxId: "outbox-synth-002",
@@ -337,7 +339,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       {
         attemptNumber: 2,
         fenceToken: 8,
-        attemptedAtUtc: "2026-12-13T10:05:04.000Z",
+        attemptedAtUtc: "2026-12-13T10:05:13.000Z",
         wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
         wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
         outcome: "partner_accepted",
@@ -353,7 +355,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       occurredAtUtc: "2026-12-13T10:05:00.000Z",
       queuedAtUtc: "2026-12-13T10:05:01.000Z",
       firstAttemptAtUtc: "2026-12-13T10:05:02.000Z",
-      partnerAcceptedAtUtc: "2026-12-13T10:05:05.000Z",
+      partnerAcceptedAtUtc: "2026-12-13T10:05:15.000Z",
     },
   });
 
@@ -751,8 +753,8 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
           appState: "cold_start",
           deliveryStage: "device_received",
           deviceObservationRef: "obs-and-cs-002",
-          partnerAcceptedAtUtc: "2026-12-13T10:05:05.000Z",
-          deviceReceivedAtUtc: "2026-12-13T10:05:10.000Z",
+          partnerAcceptedAtUtc: "2026-12-13T10:05:15.000Z",
+          deviceReceivedAtUtc: "2026-12-13T10:05:20.000Z",
         },
       ],
       dedupeVerifications: [
@@ -773,6 +775,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
           rideRef: "ride-ref-synth-001",
           entrySlug: "entry-synth-alpha",
           deviceCode: "DEV-SYNTH-IOS-01",
+          partnerUserRef: "opaque-resident-synth-a",
           appState: "background",
           clickedAtUtc: "2026-12-13T10:00:15.000Z",
           openedAtUtc: "2026-12-13T10:00:17.000Z",
@@ -800,6 +803,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
           rideRef: "ride-ref-synth-003",
           entrySlug: "entry-synth-alpha",
           deviceCode: "DEV-SYNTH-IOS-01",
+          partnerUserRef: "opaque-resident-synth-a",
           appState: "cold_start",
           clickedAtUtc: "2026-12-13T10:08:15.000Z",
           openedAtUtc: "2026-12-13T10:08:17.000Z",
@@ -827,6 +831,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
           rideRef: "ride-ref-synth-004",
           entrySlug: "entry-synth-alpha",
           deviceCode: "DEV-SYNTH-AND-01",
+          partnerUserRef: "opaque-resident-synth-b",
           appState: "background",
           clickedAtUtc: "2026-12-13T10:10:15.000Z",
           openedAtUtc: "2026-12-13T10:10:17.000Z",
@@ -854,9 +859,10 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
           rideRef: "ride-ref-synth-002",
           entrySlug: "entry-synth-alpha",
           deviceCode: "DEV-SYNTH-AND-01",
+          partnerUserRef: "opaque-resident-synth-b",
           appState: "cold_start",
-          clickedAtUtc: "2026-12-13T10:05:20.000Z",
-          openedAtUtc: "2026-12-13T10:05:23.000Z",
+          clickedAtUtc: "2026-12-13T10:05:25.000Z",
+          openedAtUtc: "2026-12-13T10:05:28.000Z",
           resolveEndpoint:
             "/api/partner/entries/entry-synth-alpha/notification-navigation/resolve",
           resolveHttpStatus: 201,
@@ -1029,6 +1035,19 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
           deviceCode: "DEV-SYNTH-IOS-01",
           resendAttemptCount: 2,
           renderedCountOnDevice: 1,
+          resendSource: "partner_resend",
+          partnerResendDispatches: [
+            {
+              resendIndex: 1,
+              dispatchedAtUtc: "2026-12-13T10:00:05.000Z",
+              providerDispatchRef: "partner-push-disp-ios-001-a",
+            },
+            {
+              resendIndex: 2,
+              dispatchedAtUtc: "2026-12-13T10:00:07.000Z",
+              providerDispatchRef: "partner-push-disp-ios-001-b",
+            },
+          ],
         },
       ];
       singlePlatform.layerC!.clickHandoffs =
@@ -2479,6 +2498,597 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
       expect(rEmptyDeliv.missingRequirements).toContain(
         "partner_endpoint_receipt_and_durable_outbox_evidence",
       );
+    });
+  });
+
+  describe("11. Codex2 R3 Regressions: B-2 attempt classification/backoff/writeback, B-1 freeze/TTL/sequence, C-1 dedupe, C-2/3 identity/TTL & B independence", () => {
+    it("R3-F1: aligns B-2 attempt classification with WebhookDispatchService.dispatchAttempt (204/401/404 rejected, 200 read_aborted & 503 accepted, unknown_db_failure 204+accepted rejected)", async () => {
+      // Production WebhookDispatchService probe (mock fetch only)
+      const svc204 = new WebhookDispatchService(async () => ({
+        ok: false,
+        status: 204,
+      }));
+      const out204 = await svc204.dispatchAttempt({
+        deliveryId: "deliv-probe-1",
+        tenantId: "tenant-synth-001",
+        eventType: "passenger.receipt_ready.v1",
+        url: ENDPOINT_URL_SYNTH,
+        secretValue: "test-signing-key",
+        secretVersion: 1,
+        attempt: 1,
+        payload: { a: 1 },
+        retryPolicy: {
+          maxAttempts: 5,
+          initialBackoffSeconds: 1,
+          backoffMultiplier: 2,
+          maxBackoffSeconds: 10,
+          retryableStatusCodes: [408, 429, 500, 502, 503, 504],
+        },
+        partnerAckV1: {
+          mode: "partner_ack_v1",
+          expected: {
+            notificationId: "outbox-probe-1",
+            deliveryId: "deliv-probe-1",
+            partnerEntrySlug: "entry-synth-alpha",
+          },
+        },
+      });
+      expect(out204.status).toBe("delivery_failed");
+      expect(out204.partnerAckV1).toEqual({
+        kind: "invalid",
+        reason: "http_status_not_eligible",
+      });
+
+      const svc200Abort = new WebhookDispatchService(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new Error("socket aborted");
+        },
+      }));
+      const out200Abort = await svc200Abort.dispatchAttempt({
+        deliveryId: "deliv-probe-2",
+        tenantId: "tenant-synth-001",
+        eventType: "passenger.receipt_ready.v1",
+        url: ENDPOINT_URL_SYNTH,
+        secretValue: "test-signing-key",
+        secretVersion: 1,
+        attempt: 1,
+        payload: { a: 1 },
+        retryPolicy: {
+          maxAttempts: 5,
+          initialBackoffSeconds: 1,
+          backoffMultiplier: 2,
+          maxBackoffSeconds: 10,
+          retryableStatusCodes: [408, 429, 500, 502, 503, 504],
+        },
+        partnerAckV1: {
+          mode: "partner_ack_v1",
+          expected: {
+            notificationId: "outbox-probe-2",
+            deliveryId: "deliv-probe-2",
+            partnerEntrySlug: "entry-synth-alpha",
+          },
+        },
+      });
+      expect(out200Abort.status).toBe("queued");
+      expect(out200Abort.partnerAckV1).toEqual({
+        kind: "invalid",
+        reason: "read_aborted",
+      });
+      expect(
+        Date.parse(out200Abort.nextAttemptAt!) -
+          Date.parse(out200Abort.attemptedAt),
+      ).toBe(1000);
+
+      const svc503 = new WebhookDispatchService(async () => ({
+        ok: false,
+        status: 503,
+      }));
+      const out503 = await svc503.dispatchAttempt({
+        deliveryId: "deliv-probe-3",
+        tenantId: "tenant-synth-001",
+        eventType: "passenger.receipt_ready.v1",
+        url: ENDPOINT_URL_SYNTH,
+        secretValue: "test-signing-key",
+        secretVersion: 1,
+        attempt: 1,
+        payload: { a: 1 },
+        retryPolicy: {
+          maxAttempts: 5,
+          initialBackoffSeconds: 1,
+          backoffMultiplier: 2,
+          maxBackoffSeconds: 10,
+          retryableStatusCodes: [408, 429, 500, 502, 503, 504],
+        },
+        partnerAckV1: {
+          mode: "partner_ack_v1",
+          expected: {
+            notificationId: "outbox-probe-3",
+            deliveryId: "deliv-probe-3",
+            partnerEntrySlug: "entry-synth-alpha",
+          },
+        },
+      });
+      expect(out503.status).toBe("queued");
+
+      // Non-retryable HTTP statuses (204, 401, 404) marked transient_error + automatic -> rejected
+      for (const badStatus of [204, 401, 404]) {
+        const bBad = createSyntheticBundle();
+        bBad.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
+        bBad.layerB!.deliveries![1]!.attempts![0]!.outcome = "transient_error";
+        bBad.layerB!.deliveries![1]!.attempts![0]!.httpStatus = badStatus;
+        const rBad = evaluateSyntheticLivePushBundle(bBad, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        });
+        expect(rBad.overallState).toBe("rejected");
+        expect(rBad.proof).toBeNull();
+        expect(
+          rBad.layerB.reasons.some(
+            (r) => r.code === "retry_attempt_evidence_invalid",
+          ),
+        ).toBe(true);
+      }
+
+      // 200 without read_aborted marked transient_error -> rejected
+      const b200NoAbort = createSyntheticBundle();
+      b200NoAbort.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
+      b200NoAbort.layerB!.deliveries![1]!.attempts![0]!.outcome =
+        "transient_error";
+      b200NoAbort.layerB!.deliveries![1]!.attempts![0]!.httpStatus = 200;
+      const r200NoAbort = evaluateSyntheticLivePushBundle(b200NoAbort, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(r200NoAbort.overallState).toBe("rejected");
+
+      // unknown_db_failure with 204 + accepted -> rejected
+      const bUnknown204 = createSyntheticBundle();
+      bUnknown204.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
+      bUnknown204.layerB!.deliveries![1]!.attempts![0]!.outcome =
+        "unknown_db_failure";
+      bUnknown204.layerB!.deliveries![1]!.attempts![0]!.httpStatus = 204;
+      bUnknown204.layerB!.deliveries![1]!.attempts![0]!.ackStatus = "accepted";
+      const rUnknown204 = evaluateSyntheticLivePushBundle(bUnknown204, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rUnknown204.overallState).toBe("rejected");
+      expect(
+        rUnknown204.layerB.reasons.some(
+          (r) => r.code === "retry_attempt_evidence_invalid",
+        ),
+      ).toBe(true);
+
+      // Valid 200 + read_aborted -> synthetic_valid
+      const b200Abort = createSyntheticBundle();
+      b200Abort.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
+      b200Abort.layerB!.deliveries![1]!.attempts![0]!.outcome =
+        "transient_error";
+      b200Abort.layerB!.deliveries![1]!.attempts![0]!.httpStatus = 200;
+      b200Abort.layerB!.deliveries![1]!.attempts![0]!.reason = "read_aborted";
+      expect(
+        evaluateSyntheticLivePushBundle(b200Abort, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+
+      // Valid 503 transient_error -> synthetic_valid
+      const b503 = createSyntheticBundle();
+      b503.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
+      b503.layerB!.deliveries![1]!.attempts![0]!.outcome = "transient_error";
+      b503.layerB!.deliveries![1]!.attempts![0]!.httpStatus = 503;
+      expect(
+        evaluateSyntheticLivePushBundle(b503, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+    });
+
+    it("R3-F2: enforces frozen backoff delay, retry nextAttemptAt < expires_at, post-final-ACK outbox/context writeback, and separate lease recovery", () => {
+      // Retry before frozen 10s initialBackoffSeconds elapses (10:05:02Z -> 10:05:04Z) -> rejected
+      const tooEarlyRetry = createSyntheticBundle();
+      tooEarlyRetry.layerB!.deliveries![1]!.attempts![1]!.attemptedAtUtc =
+        "2026-12-13T10:05:04.000Z";
+      const rEarlyRetry = evaluateSyntheticLivePushBundle(tooEarlyRetry, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rEarlyRetry.overallState).toBe("rejected");
+      expect(rEarlyRetry.proof).toBeNull();
+      expect(
+        rEarlyRetry.layerB.reasons.some(
+          (r) => r.code === "retry_backoff_not_elapsed",
+        ),
+      ).toBe(true);
+
+      // Earliest nextAttemptAt (10:05:02Z + 10s = 10:05:12Z) >= expires_at (10:05:12Z) -> rejected (must be terminal)
+      const backoffMeetsExpiry = createSyntheticBundle();
+      const qExp = backoffMeetsExpiry.layerB!.deliveries![1]!;
+      qExp.wirePayload.data.expires_at = "2026-12-13T10:05:12.000Z";
+      qExp.deliveryContext.expiresAtUtc = "2026-12-13T10:05:12.000Z";
+      qExp.outbox.partnerNotification.expiresAtUtc = "2026-12-13T10:05:12.000Z";
+      const qExpBytes = computePartnerNotificationWireBytes(qExp.wirePayload);
+      const qExpHash = computePartnerNotificationWireHash(qExp.wirePayload);
+      qExp.wirePayloadHash = qExpHash;
+      qExp.deliveryContext.wirePayloadHash = qExpHash;
+      qExp.attempts!.forEach((a) => {
+        a.wirePayloadBytes = qExpBytes;
+        a.wirePayloadHash = qExpHash;
+      });
+      const rBackoffExp = evaluateSyntheticLivePushBundle(backoffMeetsExpiry, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rBackoffExp.overallState).toBe("rejected");
+      expect(
+        rBackoffExp.layerB.reasons.some(
+          (r) => r.code === "retry_backoff_exceeds_expiry",
+        ),
+      ).toBe(true);
+
+      // Outbox/context deliveredAtUtc earlier than final attempt / partnerAcceptedAtUtc -> rejected
+      const earlyWriteback = createSyntheticBundle();
+      const qWb = earlyWriteback.layerB!.deliveries![1]!;
+      qWb.outbox.deliveredAtUtc = "2026-12-13T10:05:02.000Z";
+      qWb.outbox.nextAttemptAtUtc = "2026-12-13T10:05:02.000Z";
+      qWb.deliveryContext.deliveredAtUtc = "2026-12-13T10:05:02.000Z";
+      const rWb = evaluateSyntheticLivePushBundle(earlyWriteback, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rWb.overallState).toBe("rejected");
+      expect(
+        rWb.layerB.reasons.some(
+          (r) => r.code === "segmented_latency_timestamps_invalid",
+        ),
+      ).toBe(true);
+
+      // Lease recovery after unknown_db_failure (200 + accepted, lease expires in 5s < 10s backoff) -> synthetic_valid
+      const leaseRecovery = createSyntheticBundle();
+      const qLease = leaseRecovery.layerB!.deliveries![1]!;
+      qLease.attempts![0]!.outcome = "unknown_db_failure";
+      qLease.attempts![0]!.failureReason = null;
+      qLease.attempts![0]!.httpStatus = 200;
+      qLease.attempts![0]!.ackStatus = "accepted";
+      qLease.attempts![0]!.receiptId = qLease.ack.receipt_id;
+      qLease.attempts![0]!.leaseExpiresAtUtc = "2026-12-13T10:05:07.000Z";
+      qLease.attempts![1]!.attemptedAtUtc = "2026-12-13T10:05:08.000Z";
+      expect(
+        evaluateSyntheticLivePushBundle(leaseRecovery, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+    });
+
+    it("R3-F3: enforces route freeze <= enqueue, binding activation <= dispatch, and notification expires_at <= occurredAt + event TTL (allowing shorter TTL)", () => {
+      // Production notificationExpiresAt verification
+      const capped = notificationExpiresAt({
+        outboxId: "outbox-synth-001",
+        orderId: "order-synth-001",
+        passengerSubjectRef: "subj-synth-1",
+        eventType: "assignment_disclosure_ready",
+        assignmentVersion: 1,
+        attemptCount: 1,
+        createdAt: "2026-12-13T10:00:00.000Z",
+        payload: { expiresAt: "2026-12-14T10:00:00.000Z" },
+      });
+      expect(capped).toBe("2026-12-13T10:10:00.000Z");
+
+      const shortened = notificationExpiresAt({
+        outboxId: "outbox-synth-001",
+        orderId: "order-synth-001",
+        passengerSubjectRef: "subj-synth-1",
+        eventType: "assignment_disclosure_ready",
+        assignmentVersion: 1,
+        attemptCount: 1,
+        createdAt: "2026-12-13T10:00:00.000Z",
+        payload: { expiresAt: "2026-12-13T10:05:00.000Z" },
+      });
+      expect(shortened).toBe("2026-12-13T10:05:00.000Z");
+
+      // Binding activated after dispatch -> rejected
+      const activatedAfter = createSyntheticBundle();
+      activatedAfter.layerB!.bindingSnapshot!.activationTransition!.activatedAtUtc =
+        "2026-12-13T10:15:00.000Z";
+      const rAct = evaluateSyntheticLivePushBundle(activatedAfter, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rAct.overallState).toBe("rejected");
+      expect(
+        rAct.layerB.reasons.some(
+          (r) => r.code === "binding_activated_after_dispatch",
+        ),
+      ).toBe(true);
+
+      // Route frozen after event/enqueue -> rejected
+      const frozenAfter = createSyntheticBundle();
+      frozenAfter.layerB!.deliveries![0]!.route.frozenAtUtc =
+        "2026-12-13T10:15:00.000Z";
+      const rFrozen = evaluateSyntheticLivePushBundle(frozenAfter, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rFrozen.overallState).toBe("rejected");
+      expect(
+        rFrozen.layerB.reasons.some(
+          (r) => r.code === "order_route_frozen_after_event",
+        ),
+      ).toBe(true);
+
+      // Next-day expires_at exceeding 10-min event TTL cap -> rejected
+      const ttlExceeded = createSyntheticBundle();
+      const dTtl = ttlExceeded.layerB!.deliveries![0]!;
+      dTtl.wirePayload.data.expires_at = "2026-12-14T10:00:00.000Z";
+      dTtl.deliveryContext.expiresAtUtc = "2026-12-14T10:00:00.000Z";
+      dTtl.outbox.partnerNotification.expiresAtUtc = "2026-12-14T10:00:00.000Z";
+      dTtl.wirePayloadHash = computePartnerNotificationWireHash(
+        dTtl.wirePayload,
+      );
+      dTtl.deliveryContext.wirePayloadHash = dTtl.wirePayloadHash;
+      const rTtl = evaluateSyntheticLivePushBundle(ttlExceeded, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rTtl.overallState).toBe("rejected");
+      expect(
+        rTtl.layerB.reasons.some(
+          (r) => r.code === "notification_expiry_exceeds_event_ttl",
+        ),
+      ).toBe(true);
+
+      // Legitimately shortened expiry (10:05:00Z < 10:10:00Z) -> synthetic_valid
+      const shortBundle = createSyntheticBundle();
+      const dShort = shortBundle.layerB!.deliveries![0]!;
+      dShort.wirePayload.data.expires_at = "2026-12-13T10:05:00.000Z";
+      dShort.deliveryContext.expiresAtUtc = "2026-12-13T10:05:00.000Z";
+      dShort.outbox.partnerNotification.expiresAtUtc =
+        "2026-12-13T10:05:00.000Z";
+      dShort.wirePayloadHash = computePartnerNotificationWireHash(
+        dShort.wirePayload,
+      );
+      dShort.deliveryContext.wirePayloadHash = dShort.wirePayloadHash;
+      expect(
+        evaluateSyntheticLivePushBundle(shortBundle, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+    });
+
+    it("R3-F4: enforces per-order monotonic eventSequence by durable enqueue order while allowing 1->2 in reversed array order", () => {
+      const makeSameOrderBundle = (
+        seqD: number,
+        seqR: number,
+        reverse = false,
+      ) => {
+        const b = createSyntheticBundle();
+        delete b.layerC;
+        const d = b.layerB!.deliveries![0]!;
+        const r = b.layerB!.deliveries![2]!;
+        r.route = structuredClone(d.route);
+        r.orderId = d.orderId;
+        r.deliveryContext.orderId = d.orderId;
+        r.rideRef = d.rideRef;
+        r.wirePayload.data.ride_ref = d.rideRef;
+        r.wirePayload.data.navigation.ride_ref = d.rideRef;
+
+        d.eventSequence = seqD;
+        d.deliveryContext.eventSequence = seqD;
+        d.wirePayload.data.event_sequence = seqD;
+        d.wirePayloadHash = computePartnerNotificationWireHash(d.wirePayload);
+        d.deliveryContext.wirePayloadHash = d.wirePayloadHash;
+
+        r.eventSequence = seqR;
+        r.deliveryContext.eventSequence = seqR;
+        r.wirePayload.data.event_sequence = seqR;
+        r.wirePayloadHash = computePartnerNotificationWireHash(r.wirePayload);
+        r.deliveryContext.wirePayloadHash = r.wirePayloadHash;
+
+        b.layerB!.deliveries = reverse ? [r, d] : [d, r];
+        return b;
+      };
+
+      // 10:00 seq=2 -> 10:08 seq=1 (non-monotonic regression) -> rejected
+      const regressed = evaluateSyntheticLayerBEvidence(
+        makeSameOrderBundle(2, 1),
+        { expectedCandidateSha: CANDIDATE_SHA },
+      );
+      expect(regressed.state).toBe("rejected");
+      expect(
+        regressed.reasons.some(
+          (r) => r.code === "event_sequence_not_monotonic",
+        ),
+      ).toBe(true);
+
+      // 10:00 seq=1 -> 10:08 seq=1 (duplicate sequence) -> rejected
+      const dupSeq = evaluateSyntheticLayerBEvidence(
+        makeSameOrderBundle(1, 1),
+        { expectedCandidateSha: CANDIDATE_SHA },
+      );
+      expect(dupSeq.state).toBe("rejected");
+      expect(
+        dupSeq.reasons.some((r) => r.code === "duplicate_event_sequence"),
+      ).toBe(true);
+
+      // 10:00 seq=1 -> 10:08 seq=2 -> synthetic_valid
+      expect(
+        evaluateSyntheticLayerBEvidence(makeSameOrderBundle(1, 2), {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).state,
+      ).toBe("synthetic_valid");
+
+      // Reversed array order [r (10:08 seq=2), d (10:00 seq=1)] -> synthetic_valid
+      expect(
+        evaluateSyntheticLayerBEvidence(makeSameOrderBundle(1, 2, true), {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).state,
+      ).toBe("synthetic_valid");
+    });
+
+    it("R3-F5: correlates C-1 dedupeVerifications to actual Layer B retries or explicit partnerResendDispatches and rejects unverified retries or bogus counts", () => {
+      // Rebind dedupeVerifications[0] to d (attemptCount=1, no partnerResendDispatches) and omit q -> rejected
+      const rebound = createSyntheticBundle();
+      rebound.layerC!.dedupeVerifications![0]!.notificationId =
+        rebound.layerB!.deliveries![0]!.notificationId;
+      rebound.layerC!.dedupeVerifications![0]!.deviceCode =
+        rebound.layerC!.deviceDeliveries![0]!.deviceCode;
+      const rRebound = evaluateSyntheticLivePushBundle(rebound, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rRebound.overallState).toBe("rejected");
+      expect(
+        rRebound.layerC.reasons.some(
+          (r) => r.code === "dedupe_resend_evidence_missing",
+        ),
+      ).toBe(true);
+      expect(
+        rRebound.layerC.reasons.some(
+          (r) => r.code === "missing_retried_delivery_dedupe_verification",
+        ),
+      ).toBe(true);
+
+      // Bogus resendAttemptCount=900 without 900 attempts -> rejected
+      const count900 = createSyntheticBundle();
+      count900.layerC!.dedupeVerifications![0]!.resendAttemptCount = 900;
+      const r900 = evaluateSyntheticLivePushBundle(count900, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(r900.overallState).toBe("rejected");
+      expect(
+        r900.layerC.reasons.some(
+          (r) => r.code === "dedupe_resend_count_mismatch",
+        ),
+      ).toBe(true);
+
+      // Valid partner-side independent resend with partnerResendDispatches alongside q's Layer B retry dedupe -> synthetic_valid
+      const validPartnerResend = createSyntheticBundle();
+      validPartnerResend.layerC!.dedupeVerifications!.push({
+        notificationId: "outbox-synth-001",
+        deviceCode: "DEV-SYNTH-IOS-01",
+        resendAttemptCount: 2,
+        renderedCountOnDevice: 1,
+        resendSource: "partner_resend",
+        partnerResendDispatches: [
+          {
+            resendIndex: 1,
+            dispatchedAtUtc: "2026-12-13T10:00:05.000Z",
+            providerDispatchRef: "partner-push-disp-001-a",
+          },
+          {
+            resendIndex: 2,
+            dispatchedAtUtc: "2026-12-13T10:00:07.000Z",
+            providerDispatchRef: "partner-push-disp-001-b",
+          },
+        ],
+      });
+      expect(
+        evaluateSyntheticLivePushBundle(validPartnerResend, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        }).overallState,
+      ).toBe("synthetic_valid");
+    });
+
+    it("R3-F6: enforces click-time partnerUserRef identity and fixed 120s handoff TTL without echoing raw values", () => {
+      // Cross-resident clickHandoff (partnerUserRef = resident B on resident A's notification) -> rejected
+      const switchedUser = createSyntheticBundle();
+      const wrongUserRef = switchedUser.layerB!.deliveries![1]!.partnerUserRef;
+      switchedUser.layerC!.clickHandoffs![0]!.partnerUserRef = wrongUserRef;
+      const rSwitch = evaluateSyntheticLivePushBundle(switchedUser, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rSwitch.overallState).toBe("rejected");
+      expect(rSwitch.proof).toBeNull();
+      expect(
+        rSwitch.layerC.reasons.some(
+          (r) => r.code === "click_handoff_recipient_mismatch",
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(rSwitch.layerC.reasons)).not.toContain(
+        wrongUserRef,
+      );
+
+      // Missing partnerUserRef -> rejected
+      const missingUser = createSyntheticBundle();
+      delete (
+        missingUser.layerC!.clickHandoffs![0] as unknown as Record<
+          string,
+          unknown
+        >
+      ).partnerUserRef;
+      const rMissingUser = evaluateSyntheticLivePushBundle(missingUser, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rMissingUser.overallState).toBe("rejected");
+      expect(
+        rMissingUser.layerC.reasons.some(
+          (r) => r.code === "click_handoff_recipient_mismatch",
+        ),
+      ).toBe(true);
+
+      // Non-120s handoffTtlSeconds (1, 119, 121) -> rejected
+      for (const badTtl of [1, 119, 121]) {
+        const bTtl = createSyntheticBundle();
+        bTtl.layerC!.clickHandoffs![0]!.handoffTtlSeconds = badTtl;
+        const rTtl = evaluateSyntheticLivePushBundle(bTtl, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        });
+        expect(rTtl.overallState).toBe("rejected");
+        expect(
+          rTtl.layerC.reasons.some(
+            (r) => r.code === "fresh_handoff_security_invariant_failed",
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it("R3-F7: isolates Layer B from Layer C validation errors and returns unverified when receipts/outbox are completely absent", () => {
+      // C.authorization.authorized = "false" must NOT reject Layer B
+      const cBadType = createSyntheticBundle();
+      (
+        cBadType.layerC!.authorization as unknown as Record<string, unknown>
+      ).authorized = "false";
+      const resB = evaluateSyntheticLayerBEvidence(cBadType, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resB.state).toBe("synthetic_valid");
+      expect(resB.proof).toBeNull();
+
+      const resC = evaluateSyntheticLayerCEvidence(cBadType, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resC.state).toBe("rejected");
+      expect(
+        resC.reasons.some((r) => r.code === "invalid_authorization_type"),
+      ).toBe(true);
+
+      // Delivery stub missing ack/http/outbox/deliveryContext/pushDeliveryReceipt/serviceReadback -> unverified
+      const stubBundle = createSyntheticBundle();
+      delete stubBundle.layerC;
+      const stubD = structuredClone(
+        stubBundle.layerB!.deliveries![0]!,
+      ) as unknown as Record<string, unknown>;
+      delete stubD.ack;
+      delete stubD.http;
+      delete stubD.outbox;
+      delete stubD.deliveryContext;
+      delete stubD.pushDeliveryReceipt;
+      delete stubD.serviceReadback;
+      stubBundle.layerB!.deliveries = [
+        stubD as unknown as LayerBDeliveryRecord,
+      ];
+
+      const resStub = evaluateSyntheticLayerBEvidence(stubBundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resStub.state).toBe("unverified");
+      expect(resStub.proof).toBeNull();
+      expect(resStub.missingRequirements).toEqual([
+        "partner_endpoint_receipt_and_durable_outbox_evidence",
+      ]);
+
+      // Contradictory stub (wrong candidateSha) still rejects
+      stubD.candidateSha = OTHER_SHA;
+      const resBadStub = evaluateSyntheticLayerBEvidence(stubBundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(resBadStub.state).toBe("rejected");
+      expect(resBadStub.proof).toBeNull();
+      expect(
+        resBadStub.reasons.some((r) => r.code === "record_sha_mismatch"),
+      ).toBe(true);
     });
   });
 });

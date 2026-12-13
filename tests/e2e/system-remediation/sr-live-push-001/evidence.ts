@@ -10,6 +10,7 @@ import {
   PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES,
   PARTNER_NOTIFICATION_SCHEMA_VERSION,
   PARTNER_NOTIFICATION_TEST_EXTERNAL_EVENT,
+  PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS,
   PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
   PARTNER_PASSENGER_NOTIFICATION_EXTERNAL_EVENTS,
   type PartnerPassengerEventType,
@@ -188,6 +189,7 @@ export interface LayerBRetryPolicySnapshot {
   maxBackoffSeconds: number;
   attemptTimeoutMs: number;
   maxAckBodyBytes: number;
+  retryableStatusCodes?: number[];
 }
 
 export interface LayerBBindingActivationTransition {
@@ -284,12 +286,15 @@ export interface LayerBDeliveryAttemptRecord {
     | "transient_error"
     | "unknown_db_failure"
     | "partner_accepted";
-  retryDisposition: "automatic" | "none";
+  retryDisposition: "automatic" | "none" | null;
   failureReason: "provider_transient_error" | null;
+  reason?: string | null;
   httpStatus: number | null;
   ackStatus: "accepted" | "duplicate" | null;
   receiptId: string | null;
   secretVersion?: number;
+  nextAttemptAtUtc?: string | null;
+  leaseExpiresAtUtc?: string | null;
 }
 
 export interface LayerBDeliveryRecord {
@@ -367,6 +372,7 @@ export interface LayerBDeliveryRecord {
     downstreamStatus: string;
     receiptId: string | null;
     deliveredAtUtc: string;
+    retryPolicySnapshot?: LayerBRetryPolicySnapshot;
   };
   pushDeliveryReceipt: {
     outboxId: string;
@@ -454,11 +460,19 @@ export interface LayerCDeviceDeliveryRecord {
   deviceReceivedAtUtc: string;
 }
 
+export interface LayerCPartnerResendDispatchRecord {
+  resendIndex: number;
+  dispatchedAtUtc: string;
+  providerDispatchRef: string;
+}
+
 export interface LayerCDedupeVerificationRecord {
   notificationId: string;
   deviceCode: string;
   resendAttemptCount: number;
   renderedCountOnDevice: number;
+  resendSource?: "layer_b_retry" | "partner_resend";
+  partnerResendDispatches?: LayerCPartnerResendDispatchRecord[];
 }
 
 export interface LayerCClickHandoffRecord {
@@ -470,6 +484,9 @@ export interface LayerCClickHandoffRecord {
   rideRef: string;
   entrySlug: string;
   deviceCode: string;
+  partnerUserRef: string;
+  authenticatedPartnerUserRef?: string;
+  resolvedPartnerUserRef?: string;
   appState: "background" | "cold_start";
   clickedAtUtc: string;
   openedAtUtc: string;
@@ -568,7 +585,19 @@ const PLACEHOLDER_APPROVAL_VALUES = new Set([
   "placeholder",
 ]);
 const ELIGIBLE_ACK_HTTP_STATUSES = new Set([200, 201, 202]);
+const DEFAULT_RETRYABLE_HTTP_STATUS_CODES = new Set([
+  408, 429, 500, 502, 503, 504,
+]);
 const EXPECTED_RESOLVE_HTTP_STATUS = 201;
+const EXPECTED_HANDOFF_TTL_SECONDS = 120;
+const RECEIPT_AND_OUTBOX_EVIDENCE_FIELDS = [
+  "ack",
+  "http",
+  "outbox",
+  "deliveryContext",
+  "pushDeliveryReceipt",
+  "serviceReadback",
+] as const;
 
 // Per partner-entry-notification-binding.service.ts:38-44, PUT binding API currently accepts 5 internal event types;
 // `trip_cancelled` / `passenger.trip_cancelled.v1` remains a §5.2 restriction until binding API support lands.
@@ -758,6 +787,82 @@ function parseUtcMs(value: unknown): number | null {
   if (!isNonEmptyString(value)) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isAllowedRetryableHttpStatus(status: unknown): status is number {
+  return (
+    isPositiveSafeInteger(status) &&
+    (status === 408 || status === 429 || (status >= 500 && status <= 599))
+  );
+}
+
+interface ParsedRetryPolicySnapshot {
+  maxAttempts: number;
+  initialBackoffSeconds: number;
+  backoffMultiplier: number;
+  maxBackoffSeconds: number;
+  retryableStatusCodes: Set<number>;
+}
+
+function parseAndValidateRetryPolicySnapshot(
+  raw: unknown,
+): ParsedRetryPolicySnapshot | null {
+  if (
+    !isPlainObject(raw) ||
+    !isPositiveSafeInteger(raw.maxAttempts) ||
+    !isFiniteNumber(raw.initialBackoffSeconds) ||
+    raw.initialBackoffSeconds <= 0 ||
+    !isFiniteNumber(raw.backoffMultiplier) ||
+    raw.backoffMultiplier < 1 ||
+    !isFiniteNumber(raw.maxBackoffSeconds) ||
+    raw.maxBackoffSeconds < raw.initialBackoffSeconds ||
+    !isPositiveSafeInteger(raw.attemptTimeoutMs) ||
+    raw.attemptTimeoutMs > PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS ||
+    !isPositiveSafeInteger(raw.maxAckBodyBytes) ||
+    raw.maxAckBodyBytes > PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES
+  ) {
+    return null;
+  }
+
+  let retryableStatusCodes = DEFAULT_RETRYABLE_HTTP_STATUS_CODES;
+  if (raw.retryableStatusCodes !== undefined) {
+    if (
+      !Array.isArray(raw.retryableStatusCodes) ||
+      raw.retryableStatusCodes.length === 0 ||
+      raw.retryableStatusCodes.some(
+        (code) => !isAllowedRetryableHttpStatus(code),
+      )
+    ) {
+      return null;
+    }
+    retryableStatusCodes = new Set<number>(
+      raw.retryableStatusCodes as number[],
+    );
+  }
+
+  return {
+    maxAttempts: raw.maxAttempts,
+    initialBackoffSeconds: raw.initialBackoffSeconds,
+    backoffMultiplier: raw.backoffMultiplier,
+    maxBackoffSeconds: raw.maxBackoffSeconds,
+    retryableStatusCodes,
+  };
+}
+
+function isDeliveryStubWithoutReceiptOrOutbox(recordRaw: unknown): boolean {
+  if (!isPlainObject(recordRaw)) return false;
+  const hasAnyEvidenceObject = RECEIPT_AND_OUTBOX_EVIDENCE_FIELDS.some(
+    (field) => recordRaw[field] !== undefined && recordRaw[field] !== null,
+  );
+  if (hasAnyEvidenceObject) return false;
+  if (
+    recordRaw.attempts !== undefined &&
+    recordRaw.attempts !== null &&
+    (!Array.isArray(recordRaw.attempts) || recordRaw.attempts.length > 0)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function camelToSnakeCase(key: string): string {
@@ -1503,9 +1608,6 @@ function checkProvenanceAndSha(
   const layerB = isPlainObject(bundle.layerB) ? bundle.layerB : null;
   const authB =
     layerB && isPlainObject(layerB.authorization) ? layerB.authorization : null;
-  const layerC = isPlainObject(bundle.layerC) ? bundle.layerC : null;
-  const authC =
-    layerC && isPlainObject(layerC.authorization) ? layerC.authorization : null;
 
   if (!isStrictBoolean(bundle.isSynthetic)) {
     rejections.push({
@@ -1573,19 +1675,6 @@ function checkProvenanceAndSha(
           "layerB.authorization.operatorOwnedEndpoint must explicitly be false for authorized Layer B endpoints",
       });
     }
-  }
-
-  if (
-    authC &&
-    authC.authorized !== undefined &&
-    !isStrictBoolean(authC.authorized)
-  ) {
-    rejections.push({
-      code: "invalid_authorization_type",
-      layer: "C",
-      path: "layerC.authorization.authorized",
-      message: "layerC.authorization.authorized must be a strict boolean",
-    });
   }
 
   const isControlled =
@@ -1873,7 +1962,10 @@ function evaluateLayerBInternal(
     rejections,
     missingRequirements,
   );
-  scanForProhibitedContent(bundleRaw, "bundle", "common", rejections);
+  for (const [key, entryValue] of Object.entries(bundleRaw)) {
+    if (key === "layerC") continue;
+    scanForProhibitedContent(entryValue, `bundle.${key}`, "common", rejections);
+  }
 
   const layerBRaw = bundleRaw.layerB;
   if (layerBRaw !== undefined && !isPlainObject(layerBRaw)) {
@@ -1895,6 +1987,18 @@ function evaluateLayerBInternal(
     });
   }
   const auth = isPlainObject(authRaw) ? authRaw : null;
+  if (
+    auth &&
+    auth.authorized !== undefined &&
+    !isStrictBoolean(auth.authorized)
+  ) {
+    rejections.push({
+      code: "invalid_authorization_type",
+      layer: "C",
+      path: "layerC.authorization.authorized",
+      message: "layerC.authorization.authorized must be a strict boolean",
+    });
+  }
 
   if (
     !layerB ||
@@ -1922,6 +2026,78 @@ function evaluateLayerBInternal(
     missingRequirements.push(
       "partner_endpoint_receipt_and_durable_outbox_evidence",
     );
+  } else if (deliveries.every(isDeliveryStubWithoutReceiptOrOutbox)) {
+    missingRequirements.push(
+      "partner_endpoint_receipt_and_durable_outbox_evidence",
+    );
+    if (auth && auth.authorized === true && auth.endpointUrl !== undefined) {
+      const stubUrlCheck = validatePublicHttpsEndpointUrl(
+        auth.endpointUrl,
+        mode,
+      );
+      if (!stubUrlCheck.ok) {
+        rejections.push({
+          code: "endpoint_url_disallowed",
+          layer: "B",
+          path: "layerB.authorization.endpointUrl",
+          message: stubUrlCheck.reason,
+        });
+      }
+    }
+    deliveries.forEach((stubRaw, stubIdx) => {
+      if (!isPlainObject(stubRaw)) return;
+      const stubPath = `layerB.deliveries[${stubIdx}]`;
+      if (
+        stubRaw.channel === "none" ||
+        stubRaw.failureReason === "no_notification_channel"
+      ) {
+        rejections.push({
+          code: "expected_non_delivery_counted_as_success",
+          layer: "B",
+          path: stubPath,
+          message:
+            "no_notification_channel record must not appear in accepted deliveries",
+        });
+      } else if (
+        stubRaw.channel !== undefined &&
+        stubRaw.channel !== "partner_webhook"
+      ) {
+        rejections.push({
+          code: "non_partner_webhook_channel_forbidden",
+          layer: "B",
+          path: `${stubPath}.channel`,
+          message:
+            'Layer B delivery channel must explicitly equal "partner_webhook"',
+        });
+      }
+      if (
+        stubRaw.failureReason !== undefined &&
+        stubRaw.failureReason !== null
+      ) {
+        rejections.push({
+          code: "accepted_delivery_has_failure_reason",
+          layer: "B",
+          path: `${stubPath}.failureReason`,
+          message: "Accepted Layer B delivery must not carry a failureReason",
+        });
+      }
+      if (
+        (stubRaw.candidateSha !== undefined &&
+          candidateSha &&
+          stubRaw.candidateSha !== candidateSha) ||
+        (stubRaw.deployedSha !== undefined &&
+          deployedSha &&
+          stubRaw.deployedSha !== deployedSha)
+      ) {
+        rejections.push({
+          code: "record_sha_mismatch",
+          layer: "B",
+          path: `${stubPath}.candidateSha`,
+          message:
+            "Delivery record SHA does not match bundle candidateSha/deployedSha",
+        });
+      }
+    });
   }
 
   const uniqueMissing = Array.from(new Set(missingRequirements));
@@ -1963,6 +2139,8 @@ function evaluateLayerBInternal(
   const bindingRaw = layerB!.bindingSnapshot;
   const binding = isPlainObject(bindingRaw) ? bindingRaw : null;
   let bindingMaxAttempts = Number.MAX_SAFE_INTEGER;
+  let bindingRetryPolicy: ParsedRetryPolicySnapshot | null = null;
+  let bindingActivatedAtMs: number | null = null;
 
   if (!binding) {
     rejections.push({
@@ -2108,6 +2286,7 @@ function evaluateLayerBInternal(
         });
       } else {
         activationTransitionValid = true;
+        bindingActivatedAtMs = parseUtcMs(transition.activatedAtUtc);
       }
     }
 
@@ -2262,30 +2441,19 @@ function evaluateLayerBInternal(
       }
     }
 
-    const policy = binding.retryPolicySnapshot;
-    if (
-      !isPlainObject(policy) ||
-      !isPositiveSafeInteger(policy.maxAttempts) ||
-      !isFiniteNumber(policy.initialBackoffSeconds) ||
-      policy.initialBackoffSeconds <= 0 ||
-      !isFiniteNumber(policy.backoffMultiplier) ||
-      policy.backoffMultiplier < 1 ||
-      !isFiniteNumber(policy.maxBackoffSeconds) ||
-      policy.maxBackoffSeconds < policy.initialBackoffSeconds ||
-      !isPositiveSafeInteger(policy.attemptTimeoutMs) ||
-      policy.attemptTimeoutMs > PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS ||
-      !isPositiveSafeInteger(policy.maxAckBodyBytes) ||
-      policy.maxAckBodyBytes > PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES
-    ) {
+    bindingRetryPolicy = parseAndValidateRetryPolicySnapshot(
+      binding.retryPolicySnapshot,
+    );
+    if (!bindingRetryPolicy) {
       rejections.push({
         code: "retry_policy_snapshot_invalid",
         layer: "B",
         path: "layerB.bindingSnapshot.retryPolicySnapshot",
         message:
-          "retryPolicySnapshot violates required numeric types or platform timeout (10s) / ack body (4 KiB) bounds",
+          "retryPolicySnapshot violates required numeric types, retryableStatusCodes, or platform timeout (10s) / ack body (4 KiB) bounds",
       });
     } else {
-      bindingMaxAttempts = policy.maxAttempts;
+      bindingMaxAttempts = bindingRetryPolicy.maxAttempts;
     }
   }
 
@@ -2294,6 +2462,16 @@ function evaluateLayerBInternal(
     { outboxId: string; deliveryId: string }
   >();
   const seenOrderSequences = new Map<string, string>();
+  const orderSequenceEntries = new Map<
+    string,
+    Array<{
+      outboxId: string;
+      eventSequence: number;
+      queuedAtMs: number;
+      occurredAtMs: number;
+      index: number;
+    }>
+  >();
   const seenOrderRoutes = new Map<
     string,
     {
@@ -2620,6 +2798,7 @@ function evaluateLayerBInternal(
 
     // Frozen route snapshot validation (partner-notification.transport.ts:88-106)
     const routeRaw = recordRaw.route;
+    let routeFrozenMs: number | null = null;
     if (!isPlainObject(routeRaw)) {
       rejections.push({
         code: "order_route_snapshot_missing",
@@ -2628,7 +2807,7 @@ function evaluateLayerBInternal(
         message: "Frozen OrderPartnerNotificationRoute snapshot is required",
       });
     } else {
-      const routeFrozenMs = parseUtcMs(routeRaw.frozenAtUtc);
+      routeFrozenMs = parseUtcMs(routeRaw.frozenAtUtc);
       if (
         !isNonEmptyString(routeRaw.orderId) ||
         !isNonEmptyString(routeRaw.tenantId) ||
@@ -2728,6 +2907,50 @@ function evaluateLayerBInternal(
             "Segmented timestamps must be valid UTC ISO and monotonic: occurred <= queued <= firstAttempt <= partnerAccepted",
         });
       }
+      if (
+        routeFrozenMs !== null &&
+        ((tOcc !== null && routeFrozenMs > tOcc) ||
+          (tQue !== null && routeFrozenMs > tQue))
+      ) {
+        rejections.push({
+          code: "order_route_frozen_after_event",
+          layer: "B",
+          path: `${pathPrefix}.route.frozenAtUtc`,
+          message:
+            "Frozen OrderPartnerNotificationRoute frozenAtUtc must be <= occurredAtUtc and queuedAtUtc",
+        });
+      }
+      if (
+        bindingActivatedAtMs !== null &&
+        tAtt !== null &&
+        bindingActivatedAtMs > tAtt
+      ) {
+        rejections.push({
+          code: "binding_activated_after_dispatch",
+          layer: "B",
+          path: `${pathPrefix}.timestamps.firstAttemptAtUtc`,
+          message:
+            "Binding activationTransition.activatedAtUtc must be <= delivery firstAttemptAtUtc",
+        });
+      }
+    }
+
+    if (
+      orderId &&
+      outboxId &&
+      isPositiveSafeInteger(recordRaw.eventSequence) &&
+      tQue !== null &&
+      tOcc !== null
+    ) {
+      const entries = orderSequenceEntries.get(orderId) ?? [];
+      entries.push({
+        outboxId,
+        eventSequence: recordRaw.eventSequence,
+        queuedAtMs: tQue,
+        occurredAtMs: tOcc,
+        index,
+      });
+      orderSequenceEntries.set(orderId, entries);
     }
 
     const wireEnvelope = validateWirePayloadAllowlist(
@@ -2794,6 +3017,32 @@ function evaluateLayerBInternal(
           message:
             "Notification expires_at must be strictly after queuedAtUtc and actual dispatch attempt timestamp",
         });
+      }
+
+      if (
+        wireEnvelope &&
+        wireEnvelope.valid &&
+        isNonEmptyString(eventType) &&
+        Object.prototype.hasOwnProperty.call(
+          PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS,
+          eventType,
+        )
+      ) {
+        const maxExpiresAtMs =
+          wireEnvelope.occurredAtMs +
+          PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS[
+            eventType as PartnerPassengerEventType
+          ] *
+            1000;
+        if (wireEnvelope.expiresAtMs > maxExpiresAtMs) {
+          rejections.push({
+            code: "notification_expiry_exceeds_event_ttl",
+            layer: "B",
+            path: `${pathPrefix}.wirePayload.data.expires_at`,
+            message:
+              "Notification expires_at must not exceed occurredAt + event default TTL (shorter expiry is permitted)",
+          });
+        }
       }
     }
 
@@ -2943,6 +3192,7 @@ function evaluateLayerBInternal(
     const outboxRaw = recordRaw.outbox;
     let outboxAttemptCount = 0;
     let outboxDeliveredAtUtc = "";
+    let tOutDel: number | null = null;
     if (!isPlainObject(outboxRaw)) {
       rejections.push({
         code: "outbox_readback_mismatch",
@@ -2952,7 +3202,7 @@ function evaluateLayerBInternal(
       });
     } else {
       const pnRaw = outboxRaw.partnerNotification;
-      const tOutDel = parseUtcMs(outboxRaw.deliveredAtUtc);
+      tOutDel = parseUtcMs(outboxRaw.deliveredAtUtc);
       const tOutNext = parseUtcMs(outboxRaw.nextAttemptAtUtc);
       if (tOutDel === null || tOutNext === null || tOutDel !== tOutNext) {
         rejections.push({
@@ -2964,12 +3214,16 @@ function evaluateLayerBInternal(
         });
       } else {
         outboxDeliveredAtUtc = String(outboxRaw.deliveredAtUtc);
-        if (tAtt !== null && tOutDel < tAtt) {
+        if (
+          (tAtt !== null && tOutDel < tAtt) ||
+          (tAcc !== null && tOutDel < tAcc)
+        ) {
           rejections.push({
             code: "segmented_latency_timestamps_invalid",
             layer: "B",
             path: `${pathPrefix}.outbox.deliveredAtUtc`,
-            message: "Outbox deliveredAtUtc must be >= firstAttemptAtUtc",
+            message:
+              "Outbox deliveredAtUtc must be >= firstAttemptAtUtc and >= partnerAcceptedAtUtc",
           });
         }
       }
@@ -3041,6 +3295,7 @@ function evaluateLayerBInternal(
 
     // V0105 deliveryContext validation
     const ctxRaw = recordRaw.deliveryContext;
+    let ctxRetryPolicy: ParsedRetryPolicySnapshot | null = null;
     if (!isPlainObject(ctxRaw)) {
       rejections.push({
         code: "delivery_context_readback_mismatch",
@@ -3049,6 +3304,20 @@ function evaluateLayerBInternal(
         message: "delivery_contexts row object is required",
       });
     } else {
+      if (ctxRaw.retryPolicySnapshot !== undefined) {
+        ctxRetryPolicy = parseAndValidateRetryPolicySnapshot(
+          ctxRaw.retryPolicySnapshot,
+        );
+        if (!ctxRetryPolicy) {
+          rejections.push({
+            code: "retry_policy_snapshot_invalid",
+            layer: "B",
+            path: `${pathPrefix}.deliveryContext.retryPolicySnapshot`,
+            message:
+              "deliveryContext.retryPolicySnapshot violates required numeric types, retryableStatusCodes, or platform timeout / ack body bounds",
+          });
+        }
+      }
       const ctxExpMs = parseUtcMs(ctxRaw.expiresAtUtc);
       if (
         !isNonEmptyString(ctxRaw.outboxId) ||
@@ -3093,6 +3362,19 @@ function evaluateLayerBInternal(
             "delivery_contexts row does not match binding, webhook, route scope, hash, sequence, or receipt_id",
         });
       }
+    }
+    const effectiveRetryPolicy = ctxRetryPolicy ?? bindingRetryPolicy;
+    if (
+      effectiveRetryPolicy &&
+      outboxAttemptCount > effectiveRetryPolicy.maxAttempts
+    ) {
+      rejections.push({
+        code: "outbox_readback_mismatch",
+        layer: "B",
+        path: `${pathPrefix}.outbox.attemptCount`,
+        message:
+          "outbox.attemptCount exceeds frozen retryPolicySnapshot.maxAttempts",
+      });
     }
 
     // V0099 claim & pushDeliveryReceipt validation
@@ -3276,6 +3558,15 @@ function evaluateLayerBInternal(
                 "Attempt timestamp must be valid UTC ISO, monotonic, >= queuedAtUtc, and attempt 1 must match firstAttemptAtUtc",
             });
           } else {
+            if (bindingActivatedAtMs !== null && attMs < bindingActivatedAtMs) {
+              rejections.push({
+                code: "binding_activated_after_dispatch",
+                layer: "B",
+                path: `${attPath}.attemptedAtUtc`,
+                message:
+                  "Binding activationTransition.activatedAtUtc must be <= attempt timestamp",
+              });
+            }
             if (
               wireEnvelope &&
               wireEnvelope.valid &&
@@ -3341,6 +3632,16 @@ function evaluateLayerBInternal(
           }
 
           const isFinalAttempt = attIdx === attemptsRaw.length - 1;
+          const nextAttRaw = !isFinalAttempt
+            ? attemptsRaw[attIdx + 1]
+            : undefined;
+          const nextAttMs = isPlainObject(nextAttRaw)
+            ? parseUtcMs(nextAttRaw.attemptedAtUtc)
+            : null;
+          const effectiveRetryableCodes =
+            effectiveRetryPolicy?.retryableStatusCodes ??
+            DEFAULT_RETRYABLE_HTTP_STATUS_CODES;
+
           if (!isFinalAttempt) {
             if (attRaw.outcome === "partner_accepted") {
               rejections.push({
@@ -3354,41 +3655,169 @@ function evaluateLayerBInternal(
               attRaw.outcome === "timeout" ||
               attRaw.outcome === "transient_error"
             ) {
-              const badPriorHttp =
-                attRaw.httpStatus !== null &&
-                (!isPositiveSafeInteger(attRaw.httpStatus) ||
-                  ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus));
+              const validTimeoutShape =
+                attRaw.outcome === "timeout" &&
+                (attRaw.httpStatus === null ||
+                  (isPositiveSafeInteger(attRaw.httpStatus) &&
+                    ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus))) &&
+                (attRaw.reason === undefined ||
+                  attRaw.reason === null ||
+                  attRaw.reason === "read_aborted" ||
+                  attRaw.reason === "partner_notification_deadline");
+
+              const validTransientShape =
+                attRaw.outcome === "transient_error" &&
+                ((attRaw.httpStatus === null &&
+                  (attRaw.reason === undefined ||
+                    attRaw.reason === null ||
+                    attRaw.reason === "network_error")) ||
+                  (attRaw.httpStatus !== null &&
+                    isPositiveSafeInteger(attRaw.httpStatus) &&
+                    ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus) &&
+                    attRaw.reason === "read_aborted") ||
+                  (attRaw.httpStatus !== null &&
+                    isPositiveSafeInteger(attRaw.httpStatus) &&
+                    effectiveRetryableCodes.has(attRaw.httpStatus) &&
+                    (attRaw.reason === undefined || attRaw.reason === null)));
+
               if (
+                !(validTimeoutShape || validTransientShape) ||
                 attRaw.retryDisposition !== "automatic" ||
                 attRaw.failureReason !== "provider_transient_error" ||
                 attRaw.ackStatus !== null ||
-                attRaw.receiptId !== null ||
-                badPriorHttp
+                attRaw.receiptId !== null
               ) {
                 rejections.push({
                   code: "retry_attempt_evidence_invalid",
                   layer: "B",
                   path: attPath,
                   message:
-                    "Prior transient/timeout attempt must have retryDisposition=automatic, failureReason=provider_transient_error, ackStatus=null, receiptId=null",
+                    "Prior timeout/transient_error attempt must match WebhookDispatchService retry classification (network/deadline timeout, 200/201/202 read_aborted, or retryable HTTP status) with automatic/provider_transient_error",
                 });
               }
+
+              if (effectiveRetryPolicy && attMs !== null) {
+                if (attIdx + 1 >= effectiveRetryPolicy.maxAttempts) {
+                  rejections.push({
+                    code: "retry_attempt_evidence_invalid",
+                    layer: "B",
+                    path: `${attPath}.attemptNumber`,
+                    message:
+                      "Automatic retry scheduled after reaching frozen maxAttempts",
+                  });
+                }
+                const backoffSeconds = Math.min(
+                  effectiveRetryPolicy.initialBackoffSeconds *
+                    effectiveRetryPolicy.backoffMultiplier ** attIdx,
+                  effectiveRetryPolicy.maxBackoffSeconds,
+                );
+                const earliestNextAttemptMs =
+                  attMs + Math.round(backoffSeconds * 1000);
+                if (
+                  wireEnvelope &&
+                  wireEnvelope.valid &&
+                  earliestNextAttemptMs >= wireEnvelope.expiresAtMs
+                ) {
+                  rejections.push({
+                    code: "retry_backoff_exceeds_expiry",
+                    layer: "B",
+                    path: `${attPath}.attemptedAtUtc`,
+                    message:
+                      "Earliest scheduled retry nextAttemptAt under frozen retryPolicySnapshot meets or exceeds notification expires_at (must be terminal)",
+                  });
+                }
+                if (nextAttMs !== null && nextAttMs < earliestNextAttemptMs) {
+                  rejections.push({
+                    code: "retry_backoff_not_elapsed",
+                    layer: "B",
+                    path: `${pathPrefix}.attempts[${attIdx + 1}].attemptedAtUtc`,
+                    message:
+                      "Retry attempt started before frozen retryPolicySnapshot backoff elapsed",
+                  });
+                }
+                if (
+                  attRaw.nextAttemptAtUtc !== undefined &&
+                  attRaw.nextAttemptAtUtc !== null
+                ) {
+                  const schedMs = parseUtcMs(attRaw.nextAttemptAtUtc);
+                  if (
+                    schedMs === null ||
+                    schedMs < earliestNextAttemptMs ||
+                    (wireEnvelope &&
+                      wireEnvelope.valid &&
+                      schedMs >= wireEnvelope.expiresAtMs) ||
+                    (nextAttMs !== null && nextAttMs < schedMs)
+                  ) {
+                    rejections.push({
+                      code: "retry_attempt_timestamp_invalid",
+                      layer: "B",
+                      path: `${attPath}.nextAttemptAtUtc`,
+                      message:
+                        "Scheduled nextAttemptAtUtc violates frozen backoff, expiry, or next attempt timestamp",
+                    });
+                  }
+                }
+              }
             } else if (attRaw.outcome === "unknown_db_failure") {
+              const postAckUnknownDb =
+                attRaw.httpStatus !== null &&
+                isPositiveSafeInteger(attRaw.httpStatus) &&
+                ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus) &&
+                (attRaw.ackStatus === "accepted" ||
+                  (attIdx >= 1 && attRaw.ackStatus === "duplicate")) &&
+                attRaw.receiptId === ackReceiptId;
+              const preIoUnknownDb =
+                attRaw.httpStatus === null &&
+                attRaw.ackStatus === null &&
+                attRaw.receiptId === null;
+
               if (
-                attRaw.retryDisposition !== "automatic" ||
+                !(postAckUnknownDb || preIoUnknownDb) ||
+                (attRaw.retryDisposition !== "automatic" &&
+                  attRaw.retryDisposition !== null) ||
                 (attRaw.failureReason !== null &&
                   attRaw.failureReason !== "provider_transient_error") ||
-                (attRaw.ackStatus !== null &&
-                  attRaw.ackStatus !== "accepted") ||
-                (attRaw.receiptId !== null && attRaw.receiptId !== ackReceiptId)
+                (attRaw.reason !== undefined && attRaw.reason !== null)
               ) {
                 rejections.push({
                   code: "retry_attempt_evidence_invalid",
                   layer: "B",
                   path: attPath,
                   message:
-                    "Prior unknown_db_failure attempt must preserve automatic retryDisposition and consistent receipt/ack fields",
+                    "Prior unknown_db_failure attempt must either be pre-IO (null http/ack/receipt) or post-eligible-ACK (200/201/202 + accepted/duplicate + matching receiptId)",
                 });
+              }
+
+              if (attMs !== null && nextAttMs !== null && nextAttMs <= attMs) {
+                rejections.push({
+                  code: "retry_attempt_timestamp_invalid",
+                  layer: "B",
+                  path: `${pathPrefix}.attempts[${attIdx + 1}].attemptedAtUtc`,
+                  message:
+                    "Lease recovery attempt timestamp must be strictly after unknown_db_failure attempt timestamp",
+                });
+              }
+              if (
+                attRaw.leaseExpiresAtUtc !== undefined &&
+                attRaw.leaseExpiresAtUtc !== null
+              ) {
+                const leaseExpMs = parseUtcMs(attRaw.leaseExpiresAtUtc);
+                if (
+                  leaseExpMs === null ||
+                  (attMs !== null && leaseExpMs <= attMs) ||
+                  (nextAttMs !== null && nextAttMs < leaseExpMs) ||
+                  (wireEnvelope &&
+                    wireEnvelope.valid &&
+                    leaseExpMs >= wireEnvelope.expiresAtMs)
+                ) {
+                  rejections.push({
+                    code: "retry_lease_recovery_timestamp_invalid",
+                    layer: "B",
+                    path: `${attPath}.leaseExpiresAtUtc`,
+                    message:
+                      "Lease recovery timestamp must satisfy attempt < leaseExpiresAtUtc <= nextAttempt < expires_at",
+                  });
+                }
               }
             } else {
               rejections.push({
@@ -3404,6 +3833,7 @@ function evaluateLayerBInternal(
               attRaw.outcome !== "partner_accepted" ||
               attRaw.retryDisposition !== "none" ||
               attRaw.failureReason !== null ||
+              (attRaw.reason !== undefined && attRaw.reason !== null) ||
               (isPlainObject(httpRaw) &&
                 attRaw.httpStatus !== httpRaw.status) ||
               attRaw.ackStatus !== ackStatus ||
@@ -3417,6 +3847,15 @@ function evaluateLayerBInternal(
                 path: attPath,
                 message:
                   "Final attempt must match partner_accepted, claim fenceToken, HTTP status, ACK status, receipt_id, and partnerAcceptedAtUtc",
+              });
+            }
+            if (tOutDel !== null && attMs !== null && tOutDel < attMs) {
+              rejections.push({
+                code: "segmented_latency_timestamps_invalid",
+                layer: "B",
+                path: `${pathPrefix}.outbox.deliveredAtUtc`,
+                message:
+                  "Outbox deliveredAtUtc must be >= final attempt timestamp",
               });
             }
           }
@@ -3449,6 +3888,39 @@ function evaluateLayerBInternal(
       );
     }
   });
+
+  for (const entries of orderSequenceEntries.values()) {
+    for (let i = 0; i < entries.length; i += 1) {
+      for (let j = i + 1; j < entries.length; j += 1) {
+        const a = entries[i]!;
+        const b = entries[j]!;
+        if (a.outboxId === b.outboxId) continue;
+        const aBeforeB =
+          a.queuedAtMs < b.queuedAtMs ||
+          (a.queuedAtMs === b.queuedAtMs && a.occurredAtMs < b.occurredAtMs);
+        const bBeforeA =
+          b.queuedAtMs < a.queuedAtMs ||
+          (b.queuedAtMs === a.queuedAtMs && b.occurredAtMs < a.occurredAtMs);
+        if (aBeforeB && a.eventSequence >= b.eventSequence) {
+          rejections.push({
+            code: "event_sequence_not_monotonic",
+            layer: "B",
+            path: `layerB.deliveries[${b.index}].eventSequence`,
+            message:
+              "Per-order durable eventSequence must strictly increase with enqueue order",
+          });
+        } else if (bBeforeA && b.eventSequence >= a.eventSequence) {
+          rejections.push({
+            code: "event_sequence_not_monotonic",
+            layer: "B",
+            path: `layerB.deliveries[${a.index}].eventSequence`,
+            message:
+              "Per-order durable eventSequence must strictly increase with enqueue order",
+          });
+        }
+      }
+    }
+  }
 
   const expectedNonDeliveryCount = validateExpectedNonDeliveries(
     layerB!.expectedNonDeliveries,
@@ -3510,6 +3982,14 @@ function evaluateLayerCInternal(
   if (mode === "live") {
     checkLiveAntiSyntheticMarkers(bundleRaw, "C", rejections);
   }
+  if (bundleRaw.layerC !== undefined) {
+    scanForProhibitedContent(
+      bundleRaw.layerC,
+      "bundle.layerC",
+      "C",
+      rejections,
+    );
+  }
   const cMissing: string[] = [];
 
   if (
@@ -3544,6 +4024,18 @@ function evaluateLayerCInternal(
     });
   }
   const auth = isPlainObject(authRaw) ? authRaw : null;
+  if (
+    auth &&
+    auth.authorized !== undefined &&
+    !isStrictBoolean(auth.authorized)
+  ) {
+    rejections.push({
+      code: "invalid_authorization_type",
+      layer: "C",
+      path: "layerC.authorization.authorized",
+      message: "layerC.authorization.authorized must be a strict boolean",
+    });
+  }
 
   if (
     !layerC ||
@@ -3817,6 +4309,14 @@ function evaluateLayerCInternal(
       partnerUserRef: string;
     }
   >();
+  const verifiedDeviceDeliveryByNotifDevice = new Map<
+    string,
+    {
+      record: LayerCDeviceDeliveryRecord;
+      correlatedB: LayerBDeliveryRecord;
+      device: LayerCDevice;
+    }
+  >();
   let latestDeviceEventMs = 0;
 
   deliveries.forEach((recRaw, index) => {
@@ -4081,6 +4581,16 @@ function evaluateLayerCInternal(
           partnerUserRef: device.partnerUserRef,
         },
       );
+      if (correlatedB) {
+        verifiedDeviceDeliveryByNotifDevice.set(
+          `${notificationId}:${deviceCode}`,
+          {
+            record: recRaw as unknown as LayerCDeviceDeliveryRecord,
+            correlatedB,
+            device,
+          },
+        );
+      }
     }
   });
 
@@ -4114,6 +4624,8 @@ function evaluateLayerCInternal(
   }
 
   const dedupes = layerC!.dedupeVerifications;
+  const seenDedupeNotifDeviceKeys = new Set<string>();
+  const verifiedDedupeNotifDeviceKeys = new Set<string>();
   if (!Array.isArray(dedupes) || dedupes.length === 0) {
     rejections.push({
       code: "missing_device_dedupe_verification",
@@ -4154,24 +4666,200 @@ function evaluateLayerCInternal(
             "Expected exactly 1 rendered notification on device (renderedCountOnDevice === 1)",
         });
       }
-      const matchesDelivery =
-        isNonEmptyString(dedupeRaw.notificationId) &&
-        isNonEmptyString(dedupeRaw.deviceCode) &&
-        deliveries.some(
-          (d) =>
-            isPlainObject(d) &&
-            d.notificationId === dedupeRaw.notificationId &&
-            d.deviceCode === dedupeRaw.deviceCode,
-        );
-      if (!matchesDelivery) {
+      const dedupeNotifId = isNonEmptyString(dedupeRaw.notificationId)
+        ? dedupeRaw.notificationId
+        : "";
+      const dedupeDeviceCode = isNonEmptyString(dedupeRaw.deviceCode)
+        ? dedupeRaw.deviceCode
+        : "";
+      const dedupeKey =
+        dedupeNotifId && dedupeDeviceCode
+          ? `${dedupeNotifId}:${dedupeDeviceCode}`
+          : "";
+      if (dedupeKey) {
+        if (seenDedupeNotifDeviceKeys.has(dedupeKey)) {
+          rejections.push({
+            code: "duplicate_dedupe_verification",
+            layer: "C",
+            path: pathPrefix,
+            message:
+              "Duplicate dedupe verification for same notificationId and deviceCode",
+          });
+        } else {
+          seenDedupeNotifDeviceKeys.add(dedupeKey);
+        }
+      }
+
+      const matched = dedupeKey
+        ? verifiedDeviceDeliveryByNotifDevice.get(dedupeKey)
+        : undefined;
+      if (!matched) {
         rejections.push({
           code: "dedupe_uncorrelated_to_device_delivery",
           layer: "C",
           path: pathPrefix,
           message: "Dedupe verification must match a verified device delivery",
         });
+        return;
       }
+
+      const resendSource = dedupeRaw.resendSource;
+      if (
+        resendSource !== undefined &&
+        resendSource !== "layer_b_retry" &&
+        resendSource !== "partner_resend"
+      ) {
+        rejections.push({
+          code: "invalid_dedupe_verification",
+          layer: "C",
+          path: `${pathPrefix}.resendSource`,
+          message:
+            'resendSource must be "layer_b_retry" or "partner_resend" when provided',
+        });
+        return;
+      }
+      if (
+        resendSource === "layer_b_retry" &&
+        dedupeRaw.partnerResendDispatches !== undefined
+      ) {
+        rejections.push({
+          code: "invalid_dedupe_verification",
+          layer: "C",
+          path: `${pathPrefix}.partnerResendDispatches`,
+          message:
+            'partnerResendDispatches cannot be paired with resendSource="layer_b_retry"',
+        });
+        return;
+      }
+
+      if (
+        resendSource === "partner_resend" ||
+        dedupeRaw.partnerResendDispatches !== undefined
+      ) {
+        const dispatchesRaw = dedupeRaw.partnerResendDispatches;
+        if (!Array.isArray(dispatchesRaw) || dispatchesRaw.length < 2) {
+          rejections.push({
+            code: "dedupe_resend_evidence_missing",
+            layer: "C",
+            path: `${pathPrefix}.partnerResendDispatches`,
+            message:
+              "Partner-side resend dedupe requires >= 2 partnerResendDispatches evidence entries",
+          });
+          return;
+        }
+        if (
+          isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
+          dispatchesRaw.length !== dedupeRaw.resendAttemptCount
+        ) {
+          rejections.push({
+            code: "dedupe_resend_count_mismatch",
+            layer: "C",
+            path: `${pathPrefix}.resendAttemptCount`,
+            message:
+              "resendAttemptCount must equal partnerResendDispatches.length",
+          });
+        }
+        const partnerAcceptedMs = parseUtcMs(
+          matched.correlatedB.timestamps.partnerAcceptedAtUtc,
+        );
+        const seenDispatchRefs = new Set<string>();
+        let prevDispatchMs: number | null = null;
+        dispatchesRaw.forEach((dispRaw, dispIdx) => {
+          const dispPath = `${pathPrefix}.partnerResendDispatches[${dispIdx}]`;
+          if (!isPlainObject(dispRaw)) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: dispPath,
+              message: "Partner resend dispatch entry must be an object",
+            });
+            return;
+          }
+          if (dispRaw.resendIndex !== dispIdx + 1) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: `${dispPath}.resendIndex`,
+              message: `partnerResendDispatches[${dispIdx}] must have sequential resendIndex=${dispIdx + 1}`,
+            });
+          }
+          const dispMs = parseUtcMs(dispRaw.dispatchedAtUtc);
+          if (
+            dispMs === null ||
+            (partnerAcceptedMs !== null && dispMs < partnerAcceptedMs) ||
+            (prevDispatchMs !== null && dispMs < prevDispatchMs)
+          ) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: `${dispPath}.dispatchedAtUtc`,
+              message:
+                "Partner resend dispatchedAtUtc must be valid UTC ISO, >= partnerAcceptedAtUtc, and monotonic",
+            });
+          } else {
+            prevDispatchMs = dispMs;
+          }
+          if (!isNonEmptyString(dispRaw.providerDispatchRef)) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: `${dispPath}.providerDispatchRef`,
+              message:
+                "Partner resend dispatch requires non-empty providerDispatchRef",
+            });
+          } else if (seenDispatchRefs.has(dispRaw.providerDispatchRef)) {
+            rejections.push({
+              code: "dedupe_resend_evidence_invalid",
+              layer: "C",
+              path: `${dispPath}.providerDispatchRef`,
+              message:
+                "Duplicate providerDispatchRef in partnerResendDispatches",
+            });
+          } else {
+            seenDispatchRefs.add(dispRaw.providerDispatchRef);
+          }
+        });
+      } else {
+        const layerBAttempts = matched.correlatedB.outbox.attemptCount;
+        if (layerBAttempts < 2) {
+          rejections.push({
+            code: "dedupe_resend_evidence_missing",
+            layer: "C",
+            path: pathPrefix,
+            message:
+              "Notification had only 1 Layer B attempt and no partnerResendDispatches evidence",
+          });
+        } else if (
+          isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
+          dedupeRaw.resendAttemptCount !== layerBAttempts
+        ) {
+          rejections.push({
+            code: "dedupe_resend_count_mismatch",
+            layer: "C",
+            path: `${pathPrefix}.resendAttemptCount`,
+            message:
+              "resendAttemptCount must match actual evidenced resend attempts",
+          });
+        }
+      }
+
+      verifiedDedupeNotifDeviceKeys.add(dedupeKey);
     });
+  }
+
+  for (const [key, entry] of verifiedDeviceDeliveryByNotifDevice.entries()) {
+    if (
+      entry.correlatedB.outbox.attemptCount >= 2 &&
+      !verifiedDedupeNotifDeviceKeys.has(key)
+    ) {
+      rejections.push({
+        code: "missing_retried_delivery_dedupe_verification",
+        layer: "C",
+        path: "layerC.dedupeVerifications",
+        message:
+          "Every retried Layer B delivery (attemptCount >= 2) delivered to a device requires C-1 dedupe verification",
+      });
+    }
   }
 
   const seenClickNotificationKeys = new Set<string>();
@@ -4275,6 +4963,16 @@ function evaluateLayerCInternal(
           )
         : undefined;
 
+    if (!isNonEmptyString(handoffRaw.partnerUserRef)) {
+      rejections.push({
+        code: "click_handoff_recipient_mismatch",
+        layer: "C",
+        path: `${pathPrefix}.partnerUserRef`,
+        message:
+          "Click handoff must record non-empty de-identified authenticated/resolve partnerUserRef",
+      });
+    }
+
     if (
       !matchedDelivery ||
       matchedDelivery.record.appState !== appState ||
@@ -4289,6 +4987,45 @@ function evaluateLayerCInternal(
         message: "Click handoff must correlate to a verified device delivery",
       });
     } else {
+      if (
+        isNonEmptyString(handoffRaw.partnerUserRef) &&
+        handoffRaw.partnerUserRef !== matchedDelivery.partnerUserRef
+      ) {
+        rejections.push({
+          code: "click_handoff_recipient_mismatch",
+          layer: "C",
+          path: `${pathPrefix}.partnerUserRef`,
+          message:
+            "Click handoff authenticated/resolve partnerUserRef does not match notification recipient",
+        });
+      }
+      if (
+        handoffRaw.authenticatedPartnerUserRef !== undefined &&
+        (!isNonEmptyString(handoffRaw.authenticatedPartnerUserRef) ||
+          handoffRaw.authenticatedPartnerUserRef !==
+            matchedDelivery.partnerUserRef)
+      ) {
+        rejections.push({
+          code: "click_handoff_recipient_mismatch",
+          layer: "C",
+          path: `${pathPrefix}.authenticatedPartnerUserRef`,
+          message:
+            "Click handoff authenticatedPartnerUserRef does not match notification recipient",
+        });
+      }
+      if (
+        handoffRaw.resolvedPartnerUserRef !== undefined &&
+        (!isNonEmptyString(handoffRaw.resolvedPartnerUserRef) ||
+          handoffRaw.resolvedPartnerUserRef !== matchedDelivery.partnerUserRef)
+      ) {
+        rejections.push({
+          code: "click_handoff_recipient_mismatch",
+          layer: "C",
+          path: `${pathPrefix}.resolvedPartnerUserRef`,
+          message:
+            "Click handoff resolvedPartnerUserRef does not match notification recipient",
+        });
+      }
       if (!verifiedPlatformSet.has(matchedDelivery.platform)) {
         rejections.push({
           code: "platform_not_in_verified_scope",
@@ -4356,7 +5093,7 @@ function evaluateLayerCInternal(
 
     if (
       !isPositiveSafeInteger(handoffRaw.handoffTtlSeconds) ||
-      handoffRaw.handoffTtlSeconds > 120 ||
+      handoffRaw.handoffTtlSeconds !== EXPECTED_HANDOFF_TTL_SECONDS ||
       handoffRaw.singleUse !== true ||
       handoffRaw.freshHttpOnlySessionIssued !== true ||
       handoffRaw.stalePayloadIgnored !== true ||
@@ -4366,8 +5103,7 @@ function evaluateLayerCInternal(
         code: "fresh_handoff_security_invariant_failed",
         layer: "C",
         path: pathPrefix,
-        message:
-          "Fresh handoff requires singleUse=true, integer TTL in 1..120s, freshHttpOnlySessionIssued=true, stalePayloadIgnored=true, handoffArtifactRedacted=true",
+        message: `Fresh handoff requires singleUse=true, fixed handoffTtlSeconds=${EXPECTED_HANDOFF_TTL_SECONDS}, freshHttpOnlySessionIssued=true, stalePayloadIgnored=true, handoffArtifactRedacted=true`,
       });
     }
 
