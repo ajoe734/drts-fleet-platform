@@ -18,8 +18,13 @@ const TARGETS = [
   },
 ];
 
+/**
+ * @param {(typeof TARGETS)[number]} target
+ * @param {Record<string, any> | undefined} build Untrusted parsed lookup row.
+ */
 function indexBuild(target, build) {
   const { platform, sizeBytes, sha256 } = target;
+  /** @param {string} status @param {string | null} [sourceSha] */
   const unavailable = (status, sourceSha = null) => ({
     platform,
     status,
@@ -31,6 +36,12 @@ function indexBuild(target, build) {
 
   const metadata = build.metadataComparison;
   const artifact = build.artifactReadback;
+  if (
+    artifact?.status !== "verified" &&
+    (artifact?.sha256 != null || artifact?.sizeBytes != null)
+  ) {
+    throw new Error("INVALID_ARTIFACT");
+  }
   if (build.readbackStatus !== "observed") {
     if (metadata != null || (artifact && artifact.status !== "not_available")) {
       throw new Error("INVALID_LOOKUP_RECEIPT");
@@ -57,11 +68,15 @@ function indexBuild(target, build) {
 
   const terminal = metadata.terminalState;
   if (terminal?.status !== "FINISHED") {
-    if (terminal?.isFinished !== false || artifact?.status === "verified") {
+    const errored = terminal?.status === "ERRORED";
+    if (
+      terminal?.isFinished !== false ||
+      artifact?.status !==
+        (errored ? "build_errored_no_artifact" : "not_finished_no_artifact")
+    ) {
       throw new Error("INVALID_LOOKUP_RECEIPT");
     }
-    if (terminal.status === "ERRORED")
-      return unavailable("build_errored", SOURCE);
+    if (errored) return unavailable("build_errored", SOURCE);
     if (terminal.status === "CANCELED")
       return unavailable("build_canceled", SOURCE);
     return unavailable("not_finished", SOURCE);
@@ -75,6 +90,7 @@ function indexBuild(target, build) {
   if (
     terminal.isFinished !== true ||
     terminal.isTerminal !== true ||
+    terminal.isErrored !== false ||
     metadata.project?.matchesConfiguredProjectId !== true ||
     metadata.project?.matchesExpectedSlug !== true ||
     metadata.profileAndDistribution?.buildProfile !== "preview" ||
@@ -97,6 +113,9 @@ function indexBuild(target, build) {
     inspection?.platform !== platform ||
     inspection.size_bytes !== sizeBytes ||
     inspection.sha256 !== sha256 ||
+    inspection.app_identifier !== identity.appIdentifier ||
+    inspection.app_version !== identity.appVersion ||
+    inspection.app_build_version !== identity.appBuildVersion ||
     inspection.signature_verified !== true
   ) {
     throw new Error("INVALID_ARTIFACT");
@@ -110,7 +129,10 @@ function indexBuild(target, build) {
   };
 }
 
-/** Project the exact UTF-8 bytes from lookup.cjs writeReceipt, without I/O. */
+/**
+ * Project a controlled receipt without I/O.
+ * @param {Buffer} receiptBytes Exact UTF-8 bytes from lookup.cjs writeReceipt.
+ */
 function createPublicReceiptIndex(receiptBytes) {
   let receipt;
   try {
@@ -157,6 +179,7 @@ function createPublicReceiptIndex(receiptBytes) {
   );
   const complete =
     receipt.status === "verified_finished_and_signed" &&
+    receipt.awaitingOperatorAction === false &&
     builds.every((build) => build.status === "artifact_indexed");
   return {
     schemaVersion: 1,
