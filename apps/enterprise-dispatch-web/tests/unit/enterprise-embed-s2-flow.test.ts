@@ -534,3 +534,94 @@ it("keeps the actual adapter closed even for direct Server Actions", async () =>
     ),
   ).toBe(true);
 });
+
+it.each(["rejected", "blocked", "cancelled_by_re_evaluation"] as const)(
+  "reports %s without a success heading",
+  async (approvalState) => {
+    const state = bookingApi();
+    state.record.approvalState = approvalState;
+    const view = render(
+      await app.page("submitted", booking.bookingId, booking.orderId),
+    );
+    expect(view.container.textContent).toContain(booking.bookingId);
+    expect(screen.getByRole("heading").textContent).toBe("預約狀態");
+  },
+);
+it("does not disclose a partner booking under the same tenant", async () => {
+  const state = bookingApi();
+  state.record.partnerId = "other-program";
+  const view = render(await app.page("booking/[bookingId]", booking.bookingId));
+  expect(view.container.textContent).toContain("找不到這筆預約");
+  expect(view.container.textContent).not.toContain(booking.passenger.name);
+});
+it("preserves the review on edit and requires a fresh decision for a changed policy", async () => {
+  const state = bookingApi();
+  const view = await toReview();
+  expect(screen.getByRole("link").getAttribute("href")).toBe("/embed/new");
+  view.rerender(wrapped(await app.page("new")));
+  expect(screen.getByDisplayValue("Jordan")).toBeTruthy();
+  expect(screen.getByDisplayValue("West gate")).toBeTruthy();
+  view.rerender(wrapped(await app.page("review")));
+  state.decision = "allow";
+  submit();
+  expect((await screen.findByRole("alert")).textContent).toContain("重新確認");
+  expect(state.posts).toHaveLength(0);
+  submit();
+  await waitFor(() => expect(state.posts).toHaveLength(1));
+});
+it("rejects incomplete, expired and stale directory data on the server", async () => {
+  const state = bookingApi();
+  const { getEmbedAccess } = app.load<
+    typeof import("@/app/embed/access.server")
+  >(resolve(root, "app/embed/access.server.ts"));
+  const { reviewEmbedBooking } = app.load<typeof import("@/app/embed/actions")>(
+    resolve(root, "app/embed/actions.ts"),
+  );
+  const access = await getEmbedAccess();
+  if (access.kind !== "handoff-ok") throw Error("Expected a verified handoff");
+  const form = new FormData();
+  const review = () => reviewEmbedBooking(access.binding, form);
+  expect((await review()).kind).toBe("invalid");
+  Object.entries({
+    pickup: "A",
+    dropoff: "B",
+    passengerMode: "self",
+    bookedBy: "untrusted",
+    reservationDate: "2020-01-01",
+    reservationTime: "10:00",
+    vehicle: "sedan",
+    onsiteContactPhone: "0900000000",
+    costCenterCode: "OPS",
+  }).forEach(([key, value]) => form.set(key, value));
+  expect((await review()).kind).toBe("invalid");
+  form.set("reservationDate", "2099-02-01");
+  expect(await review()).toMatchObject({
+    kind: "review",
+    draft: { passenger: "Avery", bookedBy: "Avery" },
+  });
+  state.active = false;
+  expect((await review()).kind).toBe("invalid");
+  expect(state.posts).toHaveLength(0);
+});
+it.each([
+  "other realm",
+  "unverified identity",
+  "expired session",
+  "no consent proof",
+] as const)("closes the entry for %s", async (why) => {
+  const state = bookingApi();
+  if (why === "other realm") state.identity.realm = "partner";
+  if (why === "unverified identity")
+    state.identity.authMode = "tenant_bootstrap_fixture";
+  if (why === "expired session")
+    state.identity.expiresAt = "2000-01-01T00:00:00Z";
+  if (why === "no consent proof")
+    handoff = {
+      ...grant,
+      consent: undefined,
+    } as unknown as EnterpriseAppHandoff;
+  const view = render(await app.page("new"));
+  expect(screen.getByRole("link").getAttribute("href")).toBe("/");
+  expect(view.container.querySelector("form")).toBeNull();
+  expect(fetchBoundary).toHaveBeenCalledTimes(1);
+});

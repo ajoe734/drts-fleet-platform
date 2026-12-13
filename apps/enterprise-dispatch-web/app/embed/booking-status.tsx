@@ -3,6 +3,7 @@ import {
   BOOKING_STATUSES,
   OWNED_ORDER_STATUSES,
   type BookingRecord,
+  type TenantBookingApprovalState,
 } from "@drts/contracts";
 import { EmbedFrame, EmbedGate } from "@/components/ent-embed-screens";
 import { ECard, EPill, ERow, entBtnStyle } from "@/components/ent-kit";
@@ -47,6 +48,15 @@ export async function upcoming(
   );
 }
 
+const approvalStates: Record<TenantBookingApprovalState, boolean> = {
+  not_required: true,
+  pending: true,
+  approved: true,
+  rejected: false,
+  blocked: false,
+  cancelled_by_re_evaluation: false,
+};
+
 function matchesBooking(
   record: BookingRecord,
   tenantId: string,
@@ -58,11 +68,14 @@ function matchesBooking(
     record.bookingId === bookingId &&
     identifier(record.orderId) &&
     (orderId === undefined || orderId === record.orderId) &&
+    !record.partnerId &&
+    !record.partnerProgramId &&
+    !record.partnerEntrySlug &&
     record.serviceBucket === "business_dispatch" &&
     record.businessDispatchSubtype === "enterprise_dispatch" &&
     BOOKING_STATUSES.includes(record.status) &&
     OWNED_ORDER_STATUSES.includes(record.orderStatus) &&
-    typeof record.approvalState === "string" &&
+    Object.hasOwn(approvalStates, record.approvalState) &&
     typeof record.pickup?.address === "string" &&
     typeof record.dropoff?.address === "string" &&
     typeof record.passenger?.name === "string"
@@ -129,10 +142,12 @@ export async function renderBookingStatus(
   const received =
     screen === "submitted" &&
     booking &&
-    booking.status !== "cancelled" &&
-    booking.approvalState !== "rejected" &&
-    booking.approvalState !== "blocked" &&
-    status !== "cancelled";
+    booking.status === "active" &&
+    approvalStates[booking.approvalState] &&
+    status !== "cancelled" &&
+    status !== "dispatch_failed" &&
+    status !== "no_supply" &&
+    status !== "dispatch_timeout";
   return (
     <EmbedFrame
       locale={locale}

@@ -21,6 +21,10 @@ export const ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP = {
     routes: [
       "GET /api/auth/session",
       "GET /api/tenant/dashboard",
+      "GET /api/tenant/passengers",
+      "GET /api/tenant/addresses",
+      "GET /api/tenant/cost-centers",
+      "GET /api/tenant/cost-centers/:code/quota",
       "POST /api/tenant/bookings/fare-preview",
       "POST /api/tenant/quotas/preview",
       "POST /api/tenant/approval-rules/evaluate",

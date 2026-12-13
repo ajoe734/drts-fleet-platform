@@ -63,33 +63,31 @@ const gateRoutes = [
 ] as const;
 
 const embedRoutes = [
-  {
-    path: "/embed",
-    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
-  },
-  ...["home", "new", "review", "submitted?bookingId=unknown", "booking/unknown", "trip"].map((path) => ({
-    path: `/embed/${path}`,
+  ...[
+    "/embed",
+    "/embed?handoff=ok&consent=granted",
+    "/embed/home",
+    "/embed/new",
+    "/embed/review",
+    "/embed/submitted?bookingId=unknown",
+    "/embed/booking/unknown",
+    "/embed/trip",
+    "/embed/fallback-to-web",
+  ].map((path) => ({
+    path,
     marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
   })),
   {
-    path: "/embed?handoff=ok&consent=granted",
-    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
-  },
-  {
     path: "/embed/reauth-required",
-    marker: /登入狀態已逾時|reauth_required|handoff_token/,
+    marker: /登入狀態已逾時|Sign-in session timed out/,
   },
   {
     path: "/embed/unsupported-host",
-    marker: /無法在此環境開啟|unsupported_host|來源主機未授權/,
+    marker: /無法在此環境開啟|Can't open in this environment/,
   },
   {
     path: "/embed/consent-required",
-    marker: /授權使用企業派車|consent_required|identity.read/,
-  },
-  {
-    path: "/embed/fallback-to-web",
-    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
+    marker: /授權使用企業派車|Authorize Enterprise Dispatch/,
   },
 ] as const;
 
@@ -345,16 +343,22 @@ test.describe("enterprise dispatch surfaces", () => {
       });
 
       expect(response?.status(), route.path).toBe(200);
-      await expect(page.locator("body"), route.path).toContainText(
+      await expect(page.getByRole("heading", { level: 1 }), route.path).toHaveText(
         route.marker,
       );
       await expect(page.locator("body"), route.path).toContainText("webview");
-      await expect(page.locator("body"), route.path).toContainText("內嵌於");
+      await expect(page.locator("body"), route.path).toContainText(
+        /內嵌於|For use inside the enterprise app/,
+      );
       await expect(page.getByRole("banner"), route.path).toHaveCount(0);
-      await expect(page.getByRole("link", { name: /前往企業網站版|Go to enterprise web/ })).toHaveAttribute("href", "/");
-      await expect(page.locator('a[href^="/embed/"], input, button[type="submit"]')).toHaveCount(0);
+      await expect(
+        page.getByRole("link", { name: /前往企業網站版|Go to enterprise web/ }),
+      ).toHaveAttribute("href", "/");
+      await expect(
+        page.locator('a[href^="/embed/"], input, button[type="submit"]'),
+      ).toHaveCount(0);
       await expect(page.locator("body"), route.path).not.toContainText(
-        /已透過企業 App 登入|EB-7K2E1D|已受理|我的預約\s+行程\s+說明|本月額度\s+NT\$ 31,000|後台治理模組/,
+        /已透過企業 App 登入|Signed in via the enterprise app|EB-7K2E1D|已受理|Accepted|我的預約\s+行程\s+說明|本月額度\s+NT\$ 31,000|後台治理模組/,
       );
     }
   });

@@ -54,9 +54,9 @@ function useBooking(binding: string, locale: Locale) {
   const lock = useRef(false);
   const [error, setError] = useState("");
   const tr = (key: TranslationKey) => t(key, undefined, locale);
-  function deny(reason: EmbedDenial) {
+  function deny(reason: Exclude<EmbedDenial, "degraded">) {
     save(null);
-    router.replace(reason === "degraded" ? "/embed" : `/embed/${reason}`);
+    router.replace(`/embed/${reason}`);
   }
   async function run(fields: FormData, confirmed?: EmbedReviewData) {
     if (lock.current) return;
@@ -72,8 +72,10 @@ function useBooking(binding: string, locale: Locale) {
             confirmed.idempotencyKey,
           )
         : await reviewEmbedBooking(binding, fields);
-      if (result.kind === "denied") return deny(result.reason);
-      if (result.kind === "created") {
+      if (result.kind === "denied") {
+        if (result.reason !== "degraded") return deny(result.reason);
+        setError(tr("gate.degraded.title"));
+      } else if (result.kind === "created") {
         save(null);
         const query = new URLSearchParams({
           bookingId: result.bookingId,
@@ -81,8 +83,7 @@ function useBooking(binding: string, locale: Locale) {
         });
         router.replace(`/embed/submitted?${query}`);
         return;
-      }
-      if (result.kind === "review") {
+      } else if (result.kind === "review") {
         save({ binding, fields, review: result });
         if (!confirmed) return router.push("/embed/review");
         setError(

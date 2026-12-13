@@ -157,7 +157,12 @@ async function processBooking(
     const result = await createEnterpriseDispatchSessionClient(
       latest.session,
     ).createBooking(command, { idempotencyKey: confirmation.idempotencyKey });
-    if (!result.bookingId?.trim() || !result.orderId?.trim())
+    if (
+      !result.bookingId?.trim() ||
+      !result.orderId?.trim() ||
+      result.serviceBucket !== "business_dispatch" ||
+      result.businessDispatchSubtype !== "enterprise_dispatch"
+    )
       return { kind: "retry" };
     return {
       kind: "created",
