@@ -1152,6 +1152,26 @@ export class BillingSettlementRepository {
     );
   }
 
+  async listCommittedReconciliationIssuesForTenantChannel(
+    tenantId: string,
+    channelKey: string,
+  ): Promise<ReconciliationIssueRecord[]> {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record
+         FROM billing.phase1_reconciliation_issues
+        WHERE channel_key = $1
+          AND COALESCE(record->>'tenantId', '') = $2
+        ORDER BY updated_at DESC, created_at DESC`,
+      [channelKey, tenantId],
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<ReconciliationIssueRecord>(
+        row.record,
+        "billing.phase1_reconciliation_issues",
+      ),
+    );
+  }
+
   async findCommittedReconciliationIssue(
     issueId: string,
   ): Promise<ReconciliationIssueRecord | null> {

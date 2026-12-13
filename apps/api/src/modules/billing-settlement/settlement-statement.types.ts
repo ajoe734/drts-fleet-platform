@@ -1,4 +1,5 @@
-import type { MoneyAmount } from "@drts/contracts";
+import type { MoneyAmount, ReconciliationIssueStatus } from "@drts/contracts";
+import type { ControlledDownloadMetadata } from "../../common/controlled-download";
 
 /**
  * Card-benefit airport-transfer settlement statement (CCAT).
@@ -44,6 +45,11 @@ export interface SettlementStatementLine {
   /** Masked cardholder reference (PII; NFR-1). */
   cardholderRefMasked: string;
   eligibilityVerificationId: string | null;
+  /** Whether an active (non-resolved) DRTS reconciliation dispute exists for this line. */
+  disputed: boolean;
+  disputeIssueId: string | null;
+  disputeStatus: ReconciliationIssueStatus | null;
+  disputeSummary: string | null;
 }
 
 export interface SettlementStatementTotals {
@@ -61,6 +67,12 @@ export interface SettlementStatementArtifactRef {
   kind: "settlement_statement";
   /** Stable manifest hash over the canonical statement lines. */
   manifestHash: string;
+  /** True when the period has lines and the API can render/serve a signed PDF artifact. */
+  available: boolean;
+  /** MIME type of the downloadable artifact when available. */
+  contentType: "application/pdf" | null;
+  /** Canonical download filename when available. */
+  filename: string | null;
 }
 
 export interface SettlementStatementRecord {
@@ -79,4 +91,39 @@ export interface SettlementStatementRecord {
   totals: SettlementStatementTotals;
   artifactRef: SettlementStatementArtifactRef;
   generatedAt: string;
+}
+
+export interface ReportSettlementStatementDisputeCommand {
+  tripId: string;
+  reason: string;
+  detail?: string | null;
+}
+
+export interface SettlementStatementDisputeReceipt {
+  issueId: string;
+  statementId: string;
+  tenantId: string;
+  period: string;
+  tripId: string;
+  issueType: "partner_sponsor_mismatch";
+  channelKey: typeof SETTLEMENT_STATEMENT_CHANNEL_KEY;
+  status: ReconciliationIssueStatus;
+  summary: string;
+  benefitReference: string;
+  issuerAuthorizationRef: string;
+  openedBy: string;
+  createdAt: string;
+}
+
+export interface SettlementStatementPdfArtifact {
+  statementId: string;
+  tenantId: string;
+  period: string;
+  artifactId: string;
+  filename: string;
+  contentType: "application/pdf";
+  bytes: Buffer;
+  sha256: string;
+  statementManifestHash: string;
+  signature: ControlledDownloadMetadata;
 }

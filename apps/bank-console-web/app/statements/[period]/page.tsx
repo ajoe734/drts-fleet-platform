@@ -24,6 +24,7 @@ import {
 import { tenantDisplayText } from "@/lib/tenant-display";
 import { type StatementStatus } from "@/lib/statements";
 import { t, type Locale } from "@/lib/translations";
+import { StatementDisputeAction } from "./dispute-action";
 
 const statementStatusTone: Record<
   StatementStatus,
@@ -191,12 +192,26 @@ export default async function StatementDetailPage({
               >
                 {t("statements.actions.exportCsv", locale)}
               </a>
-              <a
-                className="statement-link"
-                href={`${statement.signedArtifactHref}?bank=${tenant.code}&locale=${locale}&role=${session.role}`}
-              >
-                {t("statements.actions.downloadSigned", locale)}
-              </a>
+              {statement.artifactAvailable ? (
+                <a
+                  className="statement-link"
+                  href={`${statement.signedArtifactHref}?bank=${tenant.code}&locale=${locale}&role=${session.role}`}
+                >
+                  {t("statements.actions.downloadSigned", locale)}
+                </a>
+              ) : (
+                <span
+                  className="statement-link is-disabled"
+                  data-drt-artifact-state="unavailable"
+                  style={{
+                    opacity: 0.5,
+                    pointerEvents: "none",
+                    cursor: "not-allowed",
+                  }}
+                >
+                  {t("statements.detail.artifactUnavailable", locale)}
+                </span>
+              )}
             </>
           )}
         </div>
@@ -285,9 +300,11 @@ export default async function StatementDetailPage({
               {t("statements.detail.artifactLabel", locale)}
             </span>
             <strong>
-              {statement.artifactExpired
-                ? t("statements.detail.artifactExpired", locale)
-                : t("statements.detail.artifactReady", locale)}
+              {!statement.artifactAvailable
+                ? t("statements.detail.artifactUnavailable", locale)
+                : statement.artifactExpired
+                  ? t("statements.detail.artifactExpired", locale)
+                  : t("statements.detail.artifactReady", locale)}
             </strong>
           </div>
         </div>
@@ -414,22 +431,20 @@ export default async function StatementDetailPage({
                 )}
               </Td>
               <Td>
-                {trip.disputed ? (
-                  <CanvasPill tone="warn" dot>
-                    {t("statements.actions.disputed", locale)}
-                  </CanvasPill>
-                ) : (
-                  <span
-                    className="statement-link is-disabled"
-                    style={{
-                      opacity: 0.5,
-                      pointerEvents: "none",
-                      cursor: "not-allowed",
-                    }}
-                  >
-                    {t("statements.actions.reportDispute", locale)}
-                  </span>
-                )}
+                <StatementDisputeAction
+                  period={statement.period}
+                  tripId={trip.tripId}
+                  bankCode={tenant.code}
+                  role={session.role}
+                  locale={locale}
+                  canReportDispute={
+                    session.role === "bank_finance" ||
+                    session.role === "bank_program_admin"
+                  }
+                  initialDisputed={trip.disputed}
+                  initialIssueId={trip.disputeIssueId}
+                  initialSummary={trip.disputeSummary}
+                />
               </Td>
             </Tr>
           ))}

@@ -166,6 +166,34 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
               return envelope({ items: cathayStatements });
             }
             return envelope({ items: statements });
+          case "/api/tenant/settlement-statements/2026-08/artifact": {
+            const isContoso = tenantHeader === "tenant-contoso-001";
+            const artifactId = isContoso
+              ? "settlement-statement-tenant-contoso-001-2026-08"
+              : "settlement-statement-tenant_acme-2026-08";
+            const pdfPayload = Buffer.from(
+              `%PDF-1.4\n% ${artifactId} ${tenantHeader}\n%%EOF\n`,
+              "utf8",
+            );
+            return new Response(pdfPayload, {
+              status: 200,
+              headers: {
+                "content-type": "application/pdf",
+                "content-disposition": `attachment; filename="${artifactId}.pdf"`,
+                "x-drts-artifact-id": artifactId,
+                "x-drts-artifact-sha256": isContoso
+                  ? "b".repeat(64)
+                  : "a".repeat(64),
+                "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
+                "x-drts-signature-version": "1",
+                "x-drts-signature": isContoso
+                  ? "d".repeat(64)
+                  : "c".repeat(64),
+                "x-drts-signed-at": "2026-08-06T00:00:00.000Z",
+                "x-drts-expires-at": "2026-08-06T00:15:00.000Z",
+              },
+            });
+          }
           case "/api/tenant/users":
             return envelope({ items: users });
           case "/api/tenant/audit":
@@ -197,15 +225,22 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
     });
 
     expect(resFinance.status).toBe(200);
-    expect(resFinance.headers.get("content-type")).toContain("text/plain");
-    expect(resFinance.headers.get("content-disposition")).toContain(
-      "attachment",
+    expect(resFinance.headers.get("content-type")).toBe("application/pdf");
+    expect(resFinance.headers.get("content-disposition")).toBe(
+      'attachment; filename="settlement-statement-tenant_acme-2026-08.pdf"',
+    );
+    expect(resFinance.headers.get("x-drts-artifact-id")).toBe(
+      "settlement-statement-tenant_acme-2026-08",
+    );
+    expect(resFinance.headers.get("x-drts-signature-key-id")).toBe(
+      "phase1-controlled-download-key-v1",
+    );
+    expect(resFinance.headers.get("x-drts-signature")).toMatch(
+      /^[0-9a-f]{64}$/,
     );
 
-    const text = await resFinance.text();
-    expect(text).toContain("DRTS SETTLEMENT STATEMENT (NON-FIXTURE ARTIFACT)");
-    expect(text).toContain("DIGITAL SIGNATURE & AUDIT MANIFEST");
-    expect(text).toContain("Issuer Auth Domain : drts.settlement.issuer");
+    const bytes = Buffer.from(await resFinance.arrayBuffer());
+    expect(bytes.subarray(0, 5).toString("ascii")).toBe("%PDF-");
 
     const reqAdmin = new NextRequest(
       "http://localhost:3000/artifacts/statements/2026-08?bank=acme&role=bank_program_admin",
@@ -215,6 +250,10 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
       params: Promise.resolve({ id: "2026-08" }),
     });
     expect(resAdmin.status).toBe(200);
+    expect(resAdmin.headers.get("content-type")).toBe("application/pdf");
+    expect(resAdmin.headers.get("content-disposition")).toBe(
+      'attachment; filename="settlement-statement-tenant_acme-2026-08.pdf"',
+    );
   });
 
   it("rejects forged unsigned cookie e.g. drts_bank_console_role=bank_finance without valid HMAC signature (403 Forbidden)", async () => {
@@ -1238,9 +1277,16 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
       }),
     });
     expect(resOmitted.status).toBe(200);
-    const text = await resOmitted.text();
-    expect(text).toContain("康拓索銀行銀行");
-    expect(text).toContain("tenant-contoso-001");
+    expect(resOmitted.headers.get("content-type")).toBe("application/pdf");
+    expect(resOmitted.headers.get("content-disposition")).toBe(
+      'attachment; filename="settlement-statement-tenant-contoso-001-2026-08.pdf"',
+    );
+    expect(resOmitted.headers.get("x-drts-artifact-id")).toBe(
+      "settlement-statement-tenant-contoso-001-2026-08",
+    );
+    const pdfBytes = Buffer.from(await resOmitted.arrayBuffer());
+    expect(pdfBytes.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+    expect(pdfBytes.toString("utf8")).toContain("tenant-contoso-001");
 
     // Mismatched ?bank=acme -> 403 Forbidden
     const reqMismatch = new NextRequest(

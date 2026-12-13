@@ -69,6 +69,13 @@ type ApiSettlementStatementRecord = {
     issuerAuthorizationRef?: string;
     cardholder_ref_masked?: string;
     cardholderRefMasked?: string;
+    disputed?: boolean;
+    dispute_issue_id?: string | null;
+    disputeIssueId?: string | null;
+    dispute_status?: string | null;
+    disputeStatus?: string | null;
+    dispute_summary?: string | null;
+    disputeSummary?: string | null;
   }>;
   totals?: {
     trip_count?: number;
@@ -120,6 +127,10 @@ type ApiSettlementStatementRecord = {
     kind?: "settlement_statement";
     manifest_hash?: string;
     manifestHash?: string;
+    available?: boolean;
+    content_type?: string | null;
+    contentType?: string | null;
+    filename?: string | null;
   };
   artifactRef?: {
     artifact_id?: string;
@@ -127,6 +138,10 @@ type ApiSettlementStatementRecord = {
     kind?: "settlement_statement";
     manifest_hash?: string;
     manifestHash?: string;
+    available?: boolean;
+    content_type?: string | null;
+    contentType?: string | null;
+    filename?: string | null;
   };
   generated_at?: string;
   generatedAt?: string;
@@ -154,6 +169,10 @@ export type BankStatement = {
   totalIssuerPayableAmount: number;
   totalTrips: number;
   signedArtifactHref: string;
+  artifactAvailable: boolean;
+  artifactContentType: string | null;
+  artifactFilename: string | null;
+  artifactManifestHash: string | null;
   artifactExpired: boolean;
   trips: Array<{
     tripId: string;
@@ -169,6 +188,9 @@ export type BankStatement = {
     artifactDownloadHref: string;
     disputeHref: string;
     disputed: boolean;
+    disputeIssueId: string | null;
+    disputeStatus: string | null;
+    disputeSummary: string | null;
   }>;
 };
 
@@ -676,8 +698,20 @@ export function mapStatementsFromApi(
     const artifactRef = statement.artifact_ref ?? statement.artifactRef;
     const artifactId =
       artifactRef?.artifact_id ?? artifactRef?.artifactId ?? statementNo;
+    const artifactManifestHash =
+      artifactRef?.manifest_hash ?? artifactRef?.manifestHash ?? null;
 
     const lines = statement.lines ?? [];
+    const artifactAvailable =
+      artifactRef?.available !== undefined
+        ? Boolean(artifactRef.available)
+        : lines.length > 0;
+    const artifactContentType =
+      artifactRef?.content_type ??
+      artifactRef?.contentType ??
+      (artifactAvailable ? "application/pdf" : null);
+    const artifactFilename =
+      artifactRef?.filename ?? (artifactAvailable ? `${artifactId}.pdf` : null);
     const trips = lines.map((line) => {
       const tripId = line.trip_id ?? line.tripId ?? "trip";
       const tripDate = line.completed_at ?? line.completedAt ?? issuedAt;
@@ -686,6 +720,15 @@ export function mapStatementsFromApi(
       const benefitRef = line.benefit_reference ?? line.benefitReference;
       const cardholderRef =
         line.cardholder_ref_masked ?? line.cardholderRefMasked;
+      const disputeIssueId =
+        line.dispute_issue_id ?? line.disputeIssueId ?? null;
+      const disputeStatus = line.dispute_status ?? line.disputeStatus ?? null;
+      const disputeSummary =
+        line.dispute_summary ?? line.disputeSummary ?? null;
+      const disputed =
+        line.disputed !== undefined
+          ? Boolean(line.disputed)
+          : Boolean(disputeIssueId && disputeStatus !== "resolved");
 
       return {
         tripId,
@@ -700,7 +743,10 @@ export function mapStatementsFromApi(
         cardReferenceMasked: "••••",
         artifactDownloadHref: `/artifacts/trips/${tripId}.pdf`,
         disputeHref: `/statements/${period}?dispute=${tripId}`,
-        disputed: false,
+        disputed,
+        disputeIssueId,
+        disputeStatus,
+        disputeSummary,
       };
     });
 
@@ -719,6 +765,10 @@ export function mapStatementsFromApi(
       ),
       totalTrips: tripCount,
       signedArtifactHref: `/artifacts/statements/${artifactId}.pdf`,
+      artifactAvailable,
+      artifactContentType,
+      artifactFilename,
+      artifactManifestHash,
       artifactExpired: statement.status === "due",
       trips,
     };

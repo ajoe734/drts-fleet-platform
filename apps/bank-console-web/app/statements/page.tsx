@@ -337,6 +337,18 @@ export default async function StatementsPage({
                   >
                     {t("statements.actions.download", locale)}
                   </span>
+                ) : !statement.artifactAvailable ? (
+                  <span
+                    className="statement-link is-disabled"
+                    data-drt-artifact-state="unavailable"
+                    style={{
+                      opacity: 0.5,
+                      pointerEvents: "none",
+                      cursor: "not-allowed",
+                    }}
+                  >
+                    {t("statements.detail.artifactUnavailable", locale)}
+                  </span>
                 ) : (
                   <a
                     className="statement-link"
